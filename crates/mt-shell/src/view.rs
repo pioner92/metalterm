@@ -248,7 +248,10 @@ impl TerminalView {
         // marks activity and would always make the answer "no".
         let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
 
-        iv.renderer.borrow_mut().send_input(&bytes, now);
+        let text_deletion = keys::is_text_deletion(key_code, mods);
+        iv.renderer
+            .borrow_mut()
+            .send_input(&bytes, now, text_deletion);
 
         if was_idle {
             // Only wake a sleeping renderer (RENDERER §10). Submitting an extra frame

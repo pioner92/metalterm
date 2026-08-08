@@ -41,6 +41,14 @@ pub struct Modifiers {
     pub command: bool,
 }
 
+/// Whether this physical key expresses deletion of editable text.
+///
+/// The byte sequence alone is not enough: DEL and CSI 3~ may also arrive from paste,
+/// automation, or application output. Decay is armed from the native key event only.
+pub fn is_text_deletion(key_code: u16, mods: Modifiers) -> bool {
+    !mods.command && matches!(key_code, vk::DELETE | vk::FORWARD_DELETE)
+}
+
 /// Translates a key press into bytes for the pty.
 ///
 /// Returns `None` when the key is not ours to send — Command combinations belong to the
@@ -201,6 +209,19 @@ mod tests {
     fn backspace_sends_del() {
         // macOS `stty erase` defaults to DEL. Sending BS breaks readline's backspace.
         assert_eq!(encode(vk::DELETE, "\u{8}", plain()).unwrap(), b"\x7f");
+    }
+
+    #[test]
+    fn only_physical_delete_keys_arm_input_decay() {
+        assert!(is_text_deletion(vk::DELETE, plain()));
+        assert!(is_text_deletion(vk::FORWARD_DELETE, plain()));
+        assert!(!is_text_deletion(vk::RETURN, plain()));
+
+        let command_delete = Modifiers {
+            command: true,
+            ..plain()
+        };
+        assert!(!is_text_deletion(vk::DELETE, command_delete));
     }
 
     #[test]

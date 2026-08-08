@@ -18,7 +18,7 @@ use mt_core::{BatchAnimations, Deletion, GridSource, Session, Theme, WinSize, de
 
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
-use crate::decay::{DecayOrigins, DecayPool, DecayUniforms};
+use crate::decay::{DecayOrigins, DecayPool, DecayUniforms, InputDecayGate};
 use crate::gpu::{DRAWABLE_FORMAT, Gpu, GpuError};
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
@@ -174,6 +174,7 @@ pub struct Renderer {
     pub motion_enabled: bool,
     pub cursor_shape: CursorShape,
     decay: DecayPool,
+    input_decay: InputDecayGate,
     scramble_built_for: Option<(u32, u32)>,
     last_frame_time: f64,
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
@@ -252,6 +253,7 @@ impl Renderer {
                 .and_then(|v| CursorShape::parse(&v))
                 .unwrap_or_default(),
             decay: DecayPool::new(),
+            input_decay: InputDecayGate::default(),
             scramble_built_for: None,
             last_frame_time: 0.0,
             theme: default_theme(),
@@ -286,6 +288,7 @@ impl Renderer {
                     self.needs_warm = true;
                     self.scramble_built_for = None;
                     self.decay.clear();
+                    self.input_decay.clear();
                     self.mark_dirty();
                 }
                 Err(error) => {
@@ -351,7 +354,10 @@ impl Renderer {
 
     /// Sends bytes to the child. Called straight from the key handler, never coalesced
     /// into the frame loop (RENDERER §10).
-    pub fn send_input(&mut self, bytes: &[u8], now: f64) {
+    pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
+        if text_deletion {
+            self.input_decay.arm(now);
+        }
         if let Some(s) = &self.session {
             s.write(bytes);
         }
@@ -419,6 +425,10 @@ impl Renderer {
             self.parse_ms = session.last_parse_ms;
         }
 
+        // Screen mutations alone never authorize this effect. Match at most one
+        // observed deletion to each recent physical Backspace/Forward Delete key.
+        let allowed_deletions = self.input_decay.take(now, deletions.len());
+        deletions.truncate(allowed_deletions);
         if self.flags_mask & fx::DECAY != 0 && self.motion_enabled && !deletions.is_empty() {
             self.spawn_decay(now, deletions);
         }

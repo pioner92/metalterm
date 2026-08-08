@@ -49,8 +49,10 @@ constant float MORPH_DURATION = 0.150;
 constant float MORPH_STAGGER  = 0.008;
 // EFFECTS §1, "Typed input": 130 ms, no stagger.
 constant float MORPH_SHORT_DURATION = 0.130;
-// Below this phase the scramble glyph is shown instead of the real one.
-constant float SCRAMBLE_UNTIL = 0.55;
+// Scramble and real glyph overlap through this interval instead of switching abruptly.
+constant float SCRAMBLE_FADE_START = 0.28;
+constant float SCRAMBLE_FADE_END   = 0.78;
+constant float SCRAMBLE_HZ         = 18.0;
 // EFFECTS §4, line-in: the baseline appearance animation for any non-morphing row.
 constant float LINE_IN_DURATION = 0.220;
 // EFFECTS §3, diff flash.
@@ -81,9 +83,19 @@ struct RowInfo {
     uint  packed;      // row flags, fold alpha (S5)
 };
 
-struct CellOut {
+struct BackgroundOut {
     float4 position [[position]];
     float2 uv;
+    float4 color;
+};
+
+struct CellOut {
+    float4 position [[position]];
+    float2 uv;         // real glyph
+    float2 scrambleUvA;
+    float2 scrambleUvB;
+    float  scrambleFrameMix;
+    float  scrambleMix;
     float4 color;      // linear, straight alpha
 };
 
@@ -146,6 +158,13 @@ static inline float intensityClamped(constant Uniforms& U) {
     return min(1.4, U.intensity);
 }
 
+// Quintic smoothstep: zero velocity and acceleration at both ends. This avoids the
+// mechanical start/stop of a linear interpolation while staying cheaper than a spring.
+static inline float smoother(float t) {
+    t = saturate(t);
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
 static inline float4 toClip(constant Uniforms& U, float2 p) {
     return float4(p.x / U.viewport.x * 2.0 - 1.0,
                   1.0 - p.y / U.viewport.y * 2.0,
@@ -154,14 +173,14 @@ static inline float4 toClip(constant Uniforms& U, float2 p) {
 
 // ---------------------------------------------------------------- backgrounds
 
-vertex CellOut cell_bg_vertex(uint vid                          [[vertex_id]],
-                              uint iid                          [[instance_id]],
-                              const device CellInstance* cells  [[buffer(0)]],
-                              const device RowInfo*      rows   [[buffer(2)]],
-                              constant Uniforms&         U      [[buffer(3)]])
+vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_id]],
+                                    uint iid                          [[instance_id]],
+                                    const device CellInstance* cells  [[buffer(0)]],
+                                    const device RowInfo*      rows   [[buffer(2)]],
+                                    constant Uniforms&         U      [[buffer(3)]])
 {
     CellInstance ci = cells[iid];
-    CellOut out;
+    BackgroundOut out;
 
     // EFFECTS §3: a cell that changed in place gets a brief background pulse. Quadratic
     // falloff over 620 ms, peaking at 0.13 alpha — deliberately subtle, because at 30
@@ -212,7 +231,7 @@ vertex CellOut cell_bg_vertex(uint vid                          [[vertex_id]],
     return out;
 }
 
-fragment float4 cell_bg_fragment(CellOut in [[stage_in]])
+fragment float4 cell_bg_fragment(BackgroundOut in [[stage_in]])
 {
     return float4(in.color.rgb * in.color.a, in.color.a);
 }
@@ -235,6 +254,10 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (g.size.x <= 0.0) {
         out.position = offscreen();
         out.uv = 0.0;
+        out.scrambleUvA = 0.0;
+        out.scrambleUvB = 0.0;
+        out.scrambleFrameMix = 0.0;
+        out.scrambleMix = 0.0;
         out.color = 0.0;
         return out;
     }
@@ -244,12 +267,14 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     RowInfo ri = rows[row];
 
     float age = ageSeconds(U, ci.birthMs);
-    float2 uv0  = g.uv;
-    float2 uvSz = g.uvSize;
     float2 quadOffset = g.offset;
     float2 quadSize   = g.size;
     float  alpha = 1.0;
     float  dy = 0.0;
+    float2 scrambleUvA = 0.0;
+    float2 scrambleUvB = 0.0;
+    float scrambleFrameMix = 0.0;
+    float scrambleMix = 0.0;
 
     float morphEnd = (ci.flags & CF_MORPH_SHORT)
         ? MORPH_SHORT_DURATION
@@ -272,22 +297,38 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
             // Not started: the cell has not appeared yet.
             out.position = offscreen();
             out.uv = 0.0;
+            out.scrambleUvA = 0.0;
+            out.scrambleUvB = 0.0;
+            out.scrambleFrameMix = 0.0;
+            out.scrambleMix = 0.0;
             out.color = 0.0;
             return out;
         }
 
-        alpha = 0.25 + p * 0.75;
-        dy = (1.0 - p) * 2.0;
+        float eased = smoother(p);
+        // Fade up gently, then use the quintic curve for position and quad geometry.
+        alpha = smoothstep(0.0, 0.22, p);
+        dy = (1.0 - eased) * 2.0;
 
-        if (p < SCRAMBLE_UNTIL) {
-            // Re-picked at 25 Hz, hashed with the column so adjacent cells differ.
-            // Never per frame: at 120 Hz that is visual noise, not motion.
-            uint step = uint(U.scrambleTime * 25.0);
-            uint k = hashU(step * 2654435761u + col * 7u + iid) % U.scrambleCount;
-            uv0  = U.scrambleOrigin + float2(U.scrambleStride * float(k), 0.0);
-            uvSz = U.scrambleCell;
-            quadOffset = U.scrambleOffset;
-            quadSize   = U.scrambleSize;
+        // Crossfade scramble → real over half the curve. The old implementation
+        // replaced both UV and quad at p=0.55, producing a visible one-frame snap.
+        scrambleMix = 1.0 - smoothstep(SCRAMBLE_FADE_START, SCRAMBLE_FADE_END, p);
+        float shapeMix = smoother(smoothstep(0.12, 0.88, p));
+        quadOffset = mix(U.scrambleOffset, g.offset, shapeMix);
+        quadSize = mix(U.scrambleSize, g.size, shapeMix);
+
+        if (scrambleMix > 0.0) {
+            // Crossfade between consecutive scramble choices too. Re-picking a hard
+            // glyph at 25 Hz looked like flicker; 18 Hz with eased interpolation reads
+            // as a coherent transform while remaining lively.
+            float scrambleFrame = U.scrambleTime * SCRAMBLE_HZ;
+            uint step = uint(floor(scrambleFrame));
+            scrambleFrameMix = smoother(fract(scrambleFrame));
+            uint seed = col * 7u + iid;
+            uint kA = hashU(step * 2654435761u + seed) % U.scrambleCount;
+            uint kB = hashU((step + 1u) * 2654435761u + seed) % U.scrambleCount;
+            scrambleUvA = U.scrambleOrigin + float2(U.scrambleStride * float(kA), 0.0);
+            scrambleUvB = U.scrambleOrigin + float2(U.scrambleStride * float(kB), 0.0);
         }
     } else {
         // EFFECTS §4, line-in: the baseline appearance animation. Not a toggleable pass.
@@ -302,7 +343,11 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     p.y += dy;
 
     out.position = toClip(U, p);
-    out.uv = uv0 + corner * uvSz;
+    out.uv = g.uv + corner * g.uvSize;
+    out.scrambleUvA = scrambleUvA + corner * U.scrambleCell;
+    out.scrambleUvB = scrambleUvB + corner * U.scrambleCell;
+    out.scrambleFrameMix = scrambleFrameMix;
+    out.scrambleMix = scrambleMix;
 
     float4 fg = unpackSrgb(ci.fg);
     out.color = float4(fg.rgb, fg.a * alpha);
@@ -314,13 +359,18 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
                               constant Uniforms& U       [[buffer(3)]])
 {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float cov = atlas.sample(s, in.uv).r;
+    float cov = pow(atlas.sample(s, in.uv).r, U.gammaBoost);
+
+    if (in.scrambleMix > 0.001) {
+        float covA = pow(atlas.sample(s, in.scrambleUvA).r, U.gammaBoost);
+        float covB = pow(atlas.sample(s, in.scrambleUvB).r, U.gammaBoost);
+        float scrambleCov = mix(covA, covB, in.scrambleFrameMix);
+        cov = mix(cov, scrambleCov, in.scrambleMix);
+    }
 
     // Coverage from CoreText carries its own gamma assumptions. Raw linear blending
     // makes light-on-dark text look thin and grey; this is the standard correction
     // (RENDERER §5.4).
-    cov = pow(cov, U.gammaBoost);
-
     float a = cov * in.color.a;
     return float4(in.color.rgb * a, a);   // premultiplied
 }

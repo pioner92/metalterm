@@ -10,6 +10,8 @@
 //! Dead particles are compacted only when a new burst is spawned. No per-frame CPU or
 //! compute work is needed, while the GPU draws only the live contiguous prefix.
 
+use std::collections::VecDeque;
+
 /// Fixed capacity, as EFFECTS §7 suggests. 4096 covers 273 simultaneous deletions.
 pub const POOL: usize = 4096;
 
@@ -17,6 +19,56 @@ pub const POOL: usize = 4096;
 pub const FRAGMENTS_PER_GLYPH: usize = 14;
 const PER_DELETION: usize = FRAGMENTS_PER_GLYPH + 1;
 const LIFE_RATE: f32 = 1.45;
+
+/// Maximum time between a physical delete key and the matching PTY echo.
+///
+/// The renderer pumps the model at 20 Hz while hidden, so this leaves ample room for a
+/// delayed shell response without letting an unrelated later clear borrow the permit.
+const INPUT_RESPONSE_WINDOW: f64 = 0.400;
+const MAX_INPUT_PERMITS: usize = 64;
+
+/// Decay is input feedback, not a generic screen-erasure effect.
+///
+/// A permit is created only by a physical Backspace/Forward Delete key. Terminal output
+/// may produce any number of erase operations, but only one observed deletion can consume
+/// each unexpired permit. Keeping individual deadlines matters during key repeat: a new
+/// Backspace must not extend the lifetime of older, unmatched permits.
+#[derive(Debug, Default)]
+pub(crate) struct InputDecayGate {
+    deadlines: VecDeque<f64>,
+}
+
+impl InputDecayGate {
+    pub(crate) fn arm(&mut self, now: f64) {
+        self.discard_expired(now);
+        if self.deadlines.len() == MAX_INPUT_PERMITS {
+            self.deadlines.pop_front();
+        }
+        self.deadlines.push_back(now + INPUT_RESPONSE_WINDOW);
+    }
+
+    /// Returns how many of `available` terminal deletions may become decay bursts.
+    pub(crate) fn take(&mut self, now: f64, available: usize) -> usize {
+        self.discard_expired(now);
+        let allowed = available.min(self.deadlines.len());
+        self.deadlines.drain(..allowed);
+        allowed
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.deadlines.clear();
+    }
+
+    fn discard_expired(&mut self, now: f64) {
+        while self
+            .deadlines
+            .front()
+            .is_some_and(|deadline| *deadline <= now)
+        {
+            self.deadlines.pop_front();
+        }
+    }
+}
 
 /// Mirrors `Particle` in `decay.metal`. 48 bytes.
 #[repr(C)]
@@ -29,7 +81,7 @@ pub struct Particle {
     pub size: f32,
     /// Glyph-table index for the ghost; 0 marks an untextured fragment.
     pub glyph: u32,
-    /// Original deleted-cell foreground, already converted to linear RGB.
+    /// Original deleted-cell foreground, already converted to linear RGBA.
     pub colour: [f32; 4],
 }
 
@@ -440,5 +492,35 @@ mod tests {
             [1.0; 4],
         );
         assert_eq!(p.particles().len(), PER_DELETION);
+    }
+
+    #[test]
+    fn screen_erases_without_a_delete_key_get_no_decay() {
+        let mut gate = InputDecayGate::default();
+        assert_eq!(gate.take(10.0, 500), 0);
+    }
+
+    #[test]
+    fn each_delete_key_allows_exactly_one_decay() {
+        let mut gate = InputDecayGate::default();
+        gate.arm(10.0);
+        gate.arm(10.01);
+        assert_eq!(gate.take(10.02, 20), 2);
+        assert_eq!(gate.take(10.03, 20), 0, "permits were reused");
+    }
+
+    #[test]
+    fn a_late_screen_clear_cannot_borrow_an_old_input_permit() {
+        let mut gate = InputDecayGate::default();
+        gate.arm(10.0);
+        assert_eq!(gate.take(10.0 + INPUT_RESPONSE_WINDOW, 1), 0);
+    }
+
+    #[test]
+    fn clearing_the_gate_drops_pending_input() {
+        let mut gate = InputDecayGate::default();
+        gate.arm(10.0);
+        gate.clear();
+        assert_eq!(gate.take(10.01, 1), 0);
     }
 }
