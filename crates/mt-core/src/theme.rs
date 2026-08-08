@@ -60,40 +60,192 @@ macro_rules! theme {
 /// The thirteen palettes, in the order THEMES.md lists them. Graphite ships selected.
 pub const THEMES: [Theme; 13] = [
     // §2 Core five — one per hue family.
-    theme!("graphite", "Graphite", "neutral warm grey",
-        0x111114, 0xeae7e1, 0x75726b, 0xf6f3ec, 0xb4b0a8, 0xd8c48d, 0xe08a83, 0x98a89c),
-    theme!("ember", "Ember", "amber on soot",
-        0x15100c, 0xf0e2d1, 0x836b5a, 0xffb46e, 0xd9a066, 0xf0c674, 0xef7d69, 0xb3ac6c),
-    theme!("abyss", "Abyss", "cyan on ink",
-        0x0a141d, 0xd8e7f2, 0x5a7488, 0x7ed7e0, 0x74a8f0, 0xe2b96b, 0xef8291, 0x6fc9a5),
-    theme!("orchid", "Orchid", "violet, magenta lift",
-        0x120d1b, 0xebe0f4, 0x74678e, 0xd5a6ff, 0xa7a0ff, 0xeec384, 0xff8098, 0x8fc9b5),
-    theme!("phosphor", "Phosphor", "green CRT glass",
-        0x08130e, 0xcbf1db, 0x4e7766, 0x8bf0b6, 0x84ccb3, 0xd6cb8a, 0xe08c8c, 0x6bbf92),
+    theme!(
+        "graphite",
+        "Graphite",
+        "neutral warm grey",
+        0x111114,
+        0xeae7e1,
+        0x75726b,
+        0xf6f3ec,
+        0xb4b0a8,
+        0xd8c48d,
+        0xe08a83,
+        0x98a89c
+    ),
+    theme!(
+        "ember",
+        "Ember",
+        "amber on soot",
+        0x15100c,
+        0xf0e2d1,
+        0x836b5a,
+        0xffb46e,
+        0xd9a066,
+        0xf0c674,
+        0xef7d69,
+        0xb3ac6c
+    ),
+    theme!(
+        "abyss",
+        "Abyss",
+        "cyan on ink",
+        0x0a141d,
+        0xd8e7f2,
+        0x5a7488,
+        0x7ed7e0,
+        0x74a8f0,
+        0xe2b96b,
+        0xef8291,
+        0x6fc9a5
+    ),
+    theme!(
+        "orchid",
+        "Orchid",
+        "violet, magenta lift",
+        0x120d1b,
+        0xebe0f4,
+        0x74678e,
+        0xd5a6ff,
+        0xa7a0ff,
+        0xeec384,
+        0xff8098,
+        0x8fc9b5
+    ),
+    theme!(
+        "phosphor",
+        "Phosphor",
+        "green CRT glass",
+        0x08130e,
+        0xcbf1db,
+        0x4e7766,
+        0x8bf0b6,
+        0x84ccb3,
+        0xd6cb8a,
+        0xe08c8c,
+        0x6bbf92
+    ),
     // §3 Editor-familiar eight.
-    theme!("nocturne", "Nocturne", "slate blue, low glare",
-        0x161c26, 0xdce3ee, 0x6d7a90, 0x8fb8e8, 0x86c7d6, 0xe2c17a, 0xe88b96, 0x8fc9a0),
-    theme!("slate", "Slate", "graphite blue",
-        0x14181f, 0xdfe4ec, 0x6b7585, 0x86b8f0, 0x8fd3c8, 0xe6c07b, 0xe88a92, 0x9bc98a),
-    theme!("solstice", "Solstice", "teal ink, low contrast",
-        0x10201f, 0xd7e2e0, 0x5f8286, 0x6fc7bd, 0x7fb2e0, 0xd9b566, 0xe08a72, 0xa5bf65),
-    theme!("dune", "Dune", "retro earth",
-        0x1d1815, 0xecdcbd, 0x8a7a63, 0xeeb356, 0xb8bb70, 0xefd28a, 0xef7f6a, 0xa9b665),
-    theme!("grape", "Grape", "night purple, candy",
-        0x1a1626, 0xeceaf5, 0x77719a, 0xff9ad0, 0x9ad4f0, 0xf2e08a, 0xff8a8a, 0x8ee2a8),
-    theme!("repo", "Repo", "blue-grey, code host",
-        0x101720, 0xd6dde5, 0x6d7a89, 0x7fb3f2, 0xac93ee, 0xe3b341, 0xee868c, 0x7fce8f),
-    theme!("palenight", "Palenight", "muted indigo pastel",
-        0x1b1e2e, 0xd9dcf0, 0x6f7496, 0xc79ceb, 0x8ad4f0, 0xf0c977, 0xef8391, 0xb8dd8a),
-    theme!("cappuccino", "Cappuccino", "mocha, soft pastels",
-        0x1e1b29, 0xe4dff0, 0x7a748f, 0xf0aecb, 0x90b8f0, 0xf0d296, 0xef8c9b, 0x9fdcb4),
+    theme!(
+        "nocturne",
+        "Nocturne",
+        "slate blue, low glare",
+        0x161c26,
+        0xdce3ee,
+        0x6d7a90,
+        0x8fb8e8,
+        0x86c7d6,
+        0xe2c17a,
+        0xe88b96,
+        0x8fc9a0
+    ),
+    theme!(
+        "slate",
+        "Slate",
+        "graphite blue",
+        0x14181f,
+        0xdfe4ec,
+        0x6b7585,
+        0x86b8f0,
+        0x8fd3c8,
+        0xe6c07b,
+        0xe88a92,
+        0x9bc98a
+    ),
+    theme!(
+        "solstice",
+        "Solstice",
+        "teal ink, low contrast",
+        0x10201f,
+        0xd7e2e0,
+        0x5f8286,
+        0x6fc7bd,
+        0x7fb2e0,
+        0xd9b566,
+        0xe08a72,
+        0xa5bf65
+    ),
+    theme!(
+        "dune",
+        "Dune",
+        "retro earth",
+        0x1d1815,
+        0xecdcbd,
+        0x8a7a63,
+        0xeeb356,
+        0xb8bb70,
+        0xefd28a,
+        0xef7f6a,
+        0xa9b665
+    ),
+    theme!(
+        "grape",
+        "Grape",
+        "night purple, candy",
+        0x1a1626,
+        0xeceaf5,
+        0x77719a,
+        0xff9ad0,
+        0x9ad4f0,
+        0xf2e08a,
+        0xff8a8a,
+        0x8ee2a8
+    ),
+    theme!(
+        "repo",
+        "Repo",
+        "blue-grey, code host",
+        0x101720,
+        0xd6dde5,
+        0x6d7a89,
+        0x7fb3f2,
+        0xac93ee,
+        0xe3b341,
+        0xee868c,
+        0x7fce8f
+    ),
+    theme!(
+        "palenight",
+        "Palenight",
+        "muted indigo pastel",
+        0x1b1e2e,
+        0xd9dcf0,
+        0x6f7496,
+        0xc79ceb,
+        0x8ad4f0,
+        0xf0c977,
+        0xef8391,
+        0xb8dd8a
+    ),
+    theme!(
+        "cappuccino",
+        "Cappuccino",
+        "mocha, soft pastels",
+        0x1e1b29,
+        0xe4dff0,
+        0x7a748f,
+        0xf0aecb,
+        0x90b8f0,
+        0xf0d296,
+        0xef8c9b,
+        0x9fdcb4
+    ),
 ];
 
-/// THEMES §2: "Graphite is the default and ships selected."
-pub const DEFAULT_THEME: usize = 0;
+/// The palette that ships selected.
+///
+/// THEMES §2 says "Graphite is the default and ships selected"; this build ships
+/// **Palenight** instead, by explicit request. Recorded as a deviation rather than
+/// treated as the handoff's position (spec §9e).
+pub const DEFAULT_THEME_KEY: &str = "palenight";
 
+/// The active palette: `MT_THEME` if it names a real one, otherwise the default.
 pub fn default_theme() -> Theme {
-    THEMES[DEFAULT_THEME]
+    std::env::var("MT_THEME")
+        .ok()
+        .and_then(|k| by_key(&k))
+        .or_else(|| by_key(DEFAULT_THEME_KEY))
+        .unwrap_or(THEMES[0])
 }
 
 pub fn by_key(key: &str) -> Option<Theme> {
@@ -121,11 +273,7 @@ fn from_channels(r: f64, g: f64, b: f64) -> u32 {
 fn mix(a: u32, b: u32, t: f64) -> u32 {
     let (ar, ag, ab) = channels(a);
     let (br, bg, bb) = channels(b);
-    from_channels(
-        ar + (br - ar) * t,
-        ag + (bg - ag) * t,
-        ab + (bb - ab) * t,
-    )
+    from_channels(ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t)
 }
 
 /// Lightens toward white by `t`.
@@ -215,10 +363,21 @@ mod tests {
     }
 
     #[test]
-    fn graphite_is_the_default() {
-        assert_eq!(default_theme().key, "graphite");
-        assert_eq!(by_key("graphite"), Some(default_theme()));
+    fn the_shipped_default_is_a_real_palette() {
+        // Deviation from THEMES §2, which names Graphite: this build ships Palenight.
+        assert_eq!(DEFAULT_THEME_KEY, "palenight");
+        assert!(
+            by_key(DEFAULT_THEME_KEY).is_some(),
+            "the default key names no palette"
+        );
         assert_eq!(by_key("nope"), None);
+    }
+
+    #[test]
+    fn an_unknown_theme_name_falls_back_rather_than_failing() {
+        // A bad `MT_THEME` must not leave the terminal unreadable.
+        assert!(by_key("no-such-theme").is_none());
+        assert!(by_key(DEFAULT_THEME_KEY).is_some());
     }
 
     /// THEMES §1 rules 1 and 2: never `#000`, never `#fff`.
@@ -226,8 +385,14 @@ mod tests {
     fn no_palette_uses_pure_black_or_white() {
         for t in THEMES {
             for (role, c) in [
-                ("bg", t.bg), ("fg", t.fg), ("dim", t.dim), ("accent", t.accent),
-                ("link", t.link), ("warn", t.warn), ("err", t.err), ("ok", t.ok),
+                ("bg", t.bg),
+                ("fg", t.fg),
+                ("dim", t.dim),
+                ("accent", t.accent),
+                ("link", t.link),
+                ("warn", t.warn),
+                ("err", t.err),
+                ("ok", t.ok),
             ] {
                 assert_ne!(c, 0x0000_00ff, "{} {role} is pure black", t.key);
                 assert_ne!(c, 0xffff_ffff, "{} {role} is pure white", t.key);
@@ -242,9 +407,18 @@ mod tests {
             let fg = Theme::contrast(t.fg, t.bg);
             assert!(fg >= 9.0, "{}: fg on bg is {fg:.1}:1, floor is 9:1", t.key);
 
-            for (role, c) in [("accent", t.accent), ("warn", t.warn), ("err", t.err), ("ok", t.ok)] {
+            for (role, c) in [
+                ("accent", t.accent),
+                ("warn", t.warn),
+                ("err", t.err),
+                ("ok", t.ok),
+            ] {
                 let r = Theme::contrast(c, t.bg);
-                assert!(r >= 5.0, "{}: {role} on bg is {r:.1}:1, floor is 5:1", t.key);
+                assert!(
+                    r >= 5.0,
+                    "{}: {role} on bg is {r:.1}:1, floor is 5:1",
+                    t.key
+                );
             }
         }
     }

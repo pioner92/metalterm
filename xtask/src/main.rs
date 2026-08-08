@@ -124,7 +124,7 @@ fn launch(app: &Path) -> Result<(), String> {
     cmd.arg("-W");
     // `open` starts the app from launchd, which does not inherit this shell's
     // environment, so the bring-up variables have to be forwarded explicitly.
-    for key in ["MT_RUN_SECONDS", "MT_FORCE_ACTIVE", "MT_CLEAR", "MT_FONT_SIZE", "MT_INPUT"] {
+    for key in ["MT_RUN_SECONDS", "MT_FORCE_ACTIVE", "MT_CLEAR", "MT_FONT_SIZE", "MT_INPUT", "MT_CURSOR", "MT_THEME"] {
         if let Ok(value) = env::var(key) {
             cmd.arg("--env").arg(format!("{key}={value}"));
         }
