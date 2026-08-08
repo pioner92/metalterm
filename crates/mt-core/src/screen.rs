@@ -76,7 +76,7 @@ struct Cell {
     flags: u16,
     birth_ms: u32,
     /// True once anything has been written here. Distinguishes "first appearance" from
-    /// "rewritten", which is the difference between MORPH and MORPH_SHORT|FLASH.
+    /// "rewritten", which is the difference between MORPH and MORPH_SHORT.
     written: bool,
 }
 
@@ -444,7 +444,7 @@ impl Screen {
             // Spec §9.7: in the alternate screen a full redraw rewrites everything, so
             // only genuine content changes animate.
             if old.written && old.ch != ch {
-                flags::MORPH_SHORT | flags::FLASH
+                flags::MORPH_SHORT
             } else {
                 0
             }
@@ -456,7 +456,7 @@ impl Screen {
             // kept scrambling after the gate went in.
             flags::MORPH
         } else {
-            flags::MORPH_SHORT | flags::FLASH
+            flags::MORPH_SHORT
         }
     }
 
@@ -676,13 +676,17 @@ mod tests {
     }
 
     #[test]
-    fn an_in_place_change_uses_the_short_curve_and_flashes() {
+    fn an_in_place_change_uses_the_short_curve_without_a_block_flash() {
         let mut s = screen();
         s.write_row(0, "12", 1000);
         s.write_row(0, "97", 5000);
         let c = s.cell(0, 0).unwrap();
         assert_eq!(c.flags & flags::MORPH_SHORT, flags::MORPH_SHORT);
-        assert_eq!(c.flags & flags::FLASH, flags::FLASH);
+        assert_eq!(
+            c.flags & flags::FLASH,
+            0,
+            "morph should not highlight the cell"
+        );
         assert_eq!(
             c.flags & flags::MORPH,
             0,
@@ -691,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_animation_tracks_the_rightmost_stagger_and_effect_kinds() {
+    fn batch_animation_tracks_morph_without_scheduling_a_flash() {
         let mut s = screen();
         s.begin_batch();
         s.put(7, 0, 'x', FG, 0, 0, 1000);
@@ -702,7 +706,7 @@ mod tests {
         s.put(7, 0, 'y', FG, 0, 0, 2000);
         let animations = s.batch_animations();
         assert!(animations.short_morph);
-        assert!(animations.flash);
+        assert!(!animations.flash);
         assert_eq!(animations.max_morph_col, None);
     }
 
