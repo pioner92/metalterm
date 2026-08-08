@@ -1,83 +1,165 @@
 //! A tab: a pty, a terminal, and the thread that reads one into the other.
 
+use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::pty::{Pty, WinSize};
+use crate::screen::{BatchAnimations, Deletion};
 use crate::source::{GridSource, SourceCell};
 use crate::term::Term;
 
-/// Most bytes parsed in one frame (TERMINAL_CORE §1). A `cat` of a large file carries
-/// the remainder to the next frame instead of stalling the UI.
-const PARSE_CAP_PER_FRAME: usize = 2 * 1024 * 1024;
+/// Main-thread budget for one parser pump. A byte cap does not bound work: UTF-8 and
+/// escape-heavy streams can cost very different amounts per byte.
+const PARSE_BUDGET: Duration = Duration::from_millis(2);
 
 /// Read buffer. Large enough that a flood costs few syscalls.
 const READ_CHUNK: usize = 64 * 1024;
+const PARSE_CHUNK: usize = 16 * 1024;
+
+/// How much unparsed output may queue before the reader stops reading.
+///
+/// Unbounded, the queue grows whenever the consumer is slower than the producer — and an
+/// occluded window consumes nothing at all, so `yes` into a background tab ate memory
+/// until someone noticed. Blocking the reader pushes back through the pty buffer and
+/// then onto the writing process, which is what a terminal is supposed to do.
+const QUEUE_CAP: usize = 8 * 1024 * 1024;
+
+/// What one `pump` actually did.
+///
+/// A bare `bool` reported "something arrived" for a title change, a no-op escape
+/// sequence, or a repaint whose animations were revoked — and the renderer answered
+/// every one with 620 ms of scheduled animation, holding the display at full rate for
+/// output that changed nothing visible.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Update {
+    /// Rows changed and need rebuilding.
+    pub changed: bool,
+    pub animations: BatchAnimations,
+    /// The update was judged a full repaint and its animations revoked.
+    pub repainted: bool,
+    pub title_changed: bool,
+    pub bell: bool,
+}
+
+impl Update {
+    /// Whether the renderer needs to do anything at all.
+    pub fn is_noop(&self) -> bool {
+        !self.changed && self.animations.is_empty() && !self.title_changed && !self.bell
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    bytes: VecDeque<u8>,
+    finished: bool,
+}
 
 pub struct Session {
-    pty: Arc<Pty>,
+    pty: Pty,
     term: Term,
-    incoming: Arc<Mutex<Vec<u8>>>,
-    exited: Arc<AtomicBool>,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    stopping: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    queue_high_water: Arc<AtomicUsize>,
+    reader: Option<JoinHandle<()>>,
+    /// Reused across frames so a busy terminal does not allocate per update.
+    parse_buf: Vec<u8>,
+    title_revision: u64,
     /// Set once the child is gone; the buffer stays visible (TERMINAL_CORE §1).
     pub child_exited: bool,
-    /// True when the last update was a full repaint and its animations were revoked.
-    /// Surfaced so the HUD can show it rather than leaving the suppression invisible.
-    pub repainted: bool,
     /// Rewrites in the last update, and how many updates were judged repaints.
     pub last_batch_rewrites: usize,
     pub max_batch_rewrites: usize,
     pub batches: u32,
     pub repaints: u32,
+    pub last_parse_ms: f64,
+    pub max_parse_ms: f64,
 }
 
 impl Session {
     pub fn spawn(size: WinSize) -> io::Result<Self> {
-        let pty = Arc::new(Pty::spawn(size)?);
+        let pty = Pty::spawn(size)?;
         let term = Term::new(size.cols, size.rows);
-        let incoming = Arc::new(Mutex::new(Vec::new()));
-        let exited = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        let queue_high_water = Arc::new(AtomicUsize::new(0));
 
-        // Reader thread. Never read the pty on the main thread (TERMINAL_CORE §1).
-        {
-            let pty = Arc::clone(&pty);
-            let incoming = Arc::clone(&incoming);
-            let exited = Arc::clone(&exited);
+        // The reader gets its **own** duplicate of the master fd rather than a share of
+        // the `Pty`. Sharing kept the `Pty` alive for as long as the thread blocked in
+        // `read()`, so its cleanup never ran and the shell outlived its window.
+        let reader_fd = pty.dup_reader()?;
+        let reader = {
+            let queue = Arc::clone(&queue);
+            let stopping = Arc::clone(&stopping);
+            let pending = Arc::clone(&pending);
+            let queue_high_water = Arc::clone(&queue_high_water);
             std::thread::Builder::new()
                 .name("mt-pty-read".into())
                 .spawn(move || {
+                    use std::os::fd::AsRawFd;
+                    let fd = reader_fd;
                     let mut buf = vec![0u8; READ_CHUNK];
                     loop {
-                        match pty.read(&mut buf) {
-                            Ok(0) | Err(_) => {
-                                exited.store(true, Ordering::Release);
-                                return;
-                            }
-                            Ok(n) => {
-                                // A panic here would poison the mutex and take the
-                                // frame loop with it, so the lock is never held across
-                                // anything that can fail.
-                                if let Ok(mut q) = incoming.lock() {
-                                    q.extend_from_slice(&buf[..n]);
-                                }
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match Pty::wait_readable(fd.as_raw_fd(), 50) {
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(_) => break,
+                        }
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let n = match Pty::read_fd(fd.as_raw_fd(), &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let (lock, cv) = &*queue;
+                        let Ok(mut q) = lock.lock() else { break };
+                        // Backpressure rather than unbounded growth.
+                        while q.bytes.len() >= QUEUE_CAP && !stopping.load(Ordering::Acquire) {
+                            match cv.wait(q) {
+                                Ok(next) => q = next,
+                                Err(_) => return,
                             }
                         }
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        q.bytes.extend(&buf[..n]);
+                        queue_high_water.fetch_max(q.bytes.len(), Ordering::Relaxed);
+                        pending.store(true, Ordering::Release);
                     }
-                })?;
-        }
+                    let (lock, _) = &*queue;
+                    if let Ok(mut q) = lock.lock() {
+                        q.finished = true;
+                    }
+                })?
+        };
 
         Ok(Self {
             pty,
             term,
-            incoming,
-            exited,
+            queue,
+            stopping,
+            pending,
+            queue_high_water,
+            reader: Some(reader),
+            parse_buf: Vec::with_capacity(READ_CHUNK),
+            title_revision: 0,
             child_exited: false,
-            repainted: false,
             last_batch_rewrites: 0,
             max_batch_rewrites: 0,
             batches: 0,
             repaints: 0,
+            last_parse_ms: 0.0,
+            max_parse_ms: 0.0,
         })
     }
 
@@ -85,40 +167,131 @@ impl Session {
     ///
     /// Returns true when the screen changed. The lock is held only long enough to move
     /// the bytes out — parsing happens outside it.
-    pub fn pump(&mut self, now_ms: u32) -> bool {
-        if self.exited.load(Ordering::Acquire) {
+    pub fn pump(&mut self, now_ms: u32) -> Update {
+        // Reap a child that exited on its own, so it does not sit as a zombie until the
+        // window closes.
+        if !self.child_exited && self.pty.try_wait().is_some() {
             self.child_exited = true;
         }
+        if !self.pending.load(Ordering::Acquire) {
+            return Update::default();
+        }
 
-        let chunk = {
-            let Ok(mut q) = self.incoming.lock() else {
-                return false;
-            };
-            if q.is_empty() {
-                return false;
+        let cursor_before = self.term.cursor();
+        let cursor_visible_before = self.term.state.cursor_visible;
+        let started = Instant::now();
+        let mut parsed = false;
+        loop {
+            self.parse_buf.clear();
+            {
+                let (lock, cv) = &*self.queue;
+                let Ok(mut q) = lock.lock() else {
+                    return Update::default();
+                };
+                if q.finished && q.bytes.is_empty() {
+                    self.child_exited = true;
+                }
+                if q.bytes.is_empty() {
+                    self.pending.store(false, Ordering::Release);
+                    break;
+                }
+                let take = q.bytes.len().min(PARSE_CHUNK);
+                self.parse_buf.extend(q.bytes.drain(..take));
+                self.pending.store(!q.bytes.is_empty(), Ordering::Release);
+                cv.notify_all();
             }
-            let take = q.len().min(PARSE_CAP_PER_FRAME);
-            let chunk: Vec<u8> = q.drain(..take).collect();
-            chunk
-        };
 
-        // One pty read is one update for the repaint test: a program that redraws its
-        // whole screen does so in a single burst of bytes.
-        self.term.state.screen.begin_batch();
-        self.term.advance(&chunk, now_ms);
+            if !parsed {
+                self.term.state.screen.begin_batch();
+                parsed = true;
+            }
+            self.term.advance(&self.parse_buf, now_ms);
+            if started.elapsed() >= PARSE_BUDGET {
+                break;
+            }
+        }
+        if !parsed {
+            return Update::default();
+        }
+
         self.last_batch_rewrites = self.term.state.screen.batch_rewrite_count();
         self.max_batch_rewrites = self.max_batch_rewrites.max(self.last_batch_rewrites);
         self.batches += 1;
-        self.repainted = self.term.state.screen.finish_batch();
-        if self.repainted {
+        let repainted = self.term.state.screen.finish_batch();
+        let animations = self.term.state.screen.batch_animations();
+        if repainted {
             self.repaints += 1;
         }
-        true
+
+        let next_title_revision = self.term.title_revision();
+        let title_changed = next_title_revision != self.title_revision;
+        self.title_revision = next_title_revision;
+        self.last_parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.max_parse_ms = self.max_parse_ms.max(self.last_parse_ms);
+
+        Update {
+            changed: self.term.state.screen.has_dirty_rows()
+                || self.term.cursor() != cursor_before
+                || self.term.state.cursor_visible != cursor_visible_before,
+            animations,
+            repainted,
+            title_changed,
+            bell: std::mem::take(&mut self.term.state.bell),
+        }
     }
 
     /// True when bytes are still waiting, so the caller keeps the frame loop awake.
     pub fn has_pending(&self) -> bool {
-        self.incoming.lock().is_ok_and(|q| !q.is_empty())
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn queue_high_water(&self) -> usize {
+        self.queue_high_water.load(Ordering::Relaxed)
+    }
+
+    /// Ends the session: signal the process group, unblock and join the reader, reap.
+    /// Idempotent, and also run from `Drop`.
+    pub fn shutdown(&mut self) {
+        if self.reader.is_none() && self.pty.is_reaped() {
+            return;
+        }
+        self.stopping.store(true, Ordering::Release);
+
+        {
+            let (lock, cv) = &*self.queue;
+            if let Ok(mut q) = lock.lock() {
+                q.bytes.clear();
+                self.pending.store(false, Ordering::Release);
+            }
+            cv.notify_all();
+        }
+
+        // The poll-bounded reader observes `stopping` within 50 ms. Join it before
+        // closing the master so no duplicate fd can keep the terminal alive.
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        self.pty.close_master();
+
+        // The group, not just the shell: `forkpty` gave it its own session, so a
+        // pipeline it started has children that would otherwise be orphaned.
+        self.pty.signal_group(libc::SIGHUP);
+
+        // The child dying closes the slave, which is what returns EOF to the reader.
+        // Escalate *before* joining: a login shell may ignore SIGHUP, and joining a
+        // reader still parked in `read()` would hang the caller forever.
+        let mut gone = false;
+        for _ in 0..100 {
+            if self.pty.try_wait().is_some() || self.pty.is_reaped() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if !gone {
+            self.pty.signal_group(libc::SIGKILL);
+            self.pty.reap();
+        }
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -147,8 +320,31 @@ impl Session {
         self.term.state.cursor_visible
     }
 
+    pub fn application_cursor(&self) -> bool {
+        self.term.state.application_cursor
+    }
+
+    /// Characters deleted in the last update, for the decay pass.
+    pub fn deletions(&self) -> &[Deletion] {
+        self.term.state.screen.deletions()
+    }
+
+    pub fn take_deletions(&mut self) -> Vec<Deletion> {
+        self.term.state.screen.take_deletions()
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
         self.term.state.screen.take_dirty_rows()
+    }
+
+    pub fn take_dirty_rows_into(&mut self, rows: &mut Vec<u16>) {
+        self.term.state.screen.take_dirty_rows_into(rows);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -252,6 +448,93 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("child exit was never reported");
+    }
+
+    /// A pid is alive if it exists and is not a zombie.
+    fn is_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        // A zombie still accepts signal 0, so ask what state it is in.
+        match std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+        {
+            Ok(o) => {
+                let st = String::from_utf8_lossy(&o.stdout);
+                let st = st.trim();
+                !st.is_empty() && !st.starts_with('Z')
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Closing a session must take the shell with it and leave no zombie.
+    #[test]
+    fn shutdown_kills_the_child_and_reaps_it() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        let pid = s.pty.child_pid();
+        s.write(b"echo ready\n");
+        pump_until(&mut s, "ready", Duration::from_secs(15));
+        assert!(is_alive(pid), "the shell should be running");
+
+        s.shutdown();
+        assert!(s.pty.is_reaped(), "the child was never reaped");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!is_alive(pid), "the shell outlived its session");
+    }
+
+    #[test]
+    fn shutdown_is_idempotent() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.shutdown();
+        s.shutdown();
+    }
+
+    #[test]
+    fn dropping_a_session_takes_the_shell_with_it() {
+        let pid = {
+            let mut s = Session::spawn(size()).expect("could not spawn a session");
+            let pid = s.pty.child_pid();
+            s.write(b"echo ready\n");
+            pump_until(&mut s, "ready", Duration::from_secs(15));
+            pid
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !is_alive(pid),
+            "the shell survived its session being dropped"
+        );
+    }
+
+    /// §5: bytes that change nothing visible must not schedule animation.
+    #[test]
+    fn an_idle_session_reports_nothing_to_do() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            s.pump(1000);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let u = s.pump(2000);
+        assert!(u.is_noop(), "an idle session reported work: {u:?}");
+        assert!(u.animations.is_empty());
+    }
+
+    #[test]
+    fn real_output_does_schedule_animation() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo animate-me\n");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let u = s.pump(1000);
+            if u.changed && !u.animations.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("real output never scheduled animation");
     }
 
     #[test]

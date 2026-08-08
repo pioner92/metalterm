@@ -167,8 +167,9 @@ vertex CellOut cell_bg_vertex(uint vid                          [[vertex_id]],
     // falloff over 620 ms, peaking at 0.13 alpha — deliberately subtle, because at 30
     // updates a second anything stronger strobes.
     float flash = 0.0;
-    if ((ci.flags & CF_FLASH) && (U.flagsMask & FX_FLASH)) {
-        float f = saturate(1.0 - ageSeconds(U, ci.birthMs) / FLASH_DURATION);
+    float age = ageSeconds(U, ci.birthMs);
+    if ((ci.flags & CF_FLASH) && (U.flagsMask & FX_FLASH) && age < FLASH_DURATION) {
+        float f = saturate(1.0 - age / FLASH_DURATION);
         flash = f * f * FLASH_PEAK * intensityClamped(U);
     }
 
@@ -250,7 +251,12 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float  alpha = 1.0;
     float  dy = 0.0;
 
-    bool morphing = (ci.flags & (CF_MORPH | CF_MORPH_SHORT)) && (U.flagsMask & FX_MORPH);
+    float morphEnd = (ci.flags & CF_MORPH_SHORT)
+        ? MORPH_SHORT_DURATION
+        : MORPH_DURATION + float(col) * MORPH_STAGGER;
+    bool morphing = (ci.flags & (CF_MORPH | CF_MORPH_SHORT))
+        && (U.flagsMask & FX_MORPH)
+        && age < morphEnd;
 
     if (morphing) {
         // EFFECTS §1. The staggered curve is for freshly written text; the short one is

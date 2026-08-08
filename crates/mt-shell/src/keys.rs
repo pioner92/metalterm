@@ -19,6 +19,18 @@ pub mod vk {
     pub const RIGHT: u16 = 0x7C;
     pub const DOWN: u16 = 0x7D;
     pub const UP: u16 = 0x7E;
+    pub const F1: u16 = 0x7A;
+    pub const F2: u16 = 0x78;
+    pub const F3: u16 = 0x63;
+    pub const F4: u16 = 0x76;
+    pub const F5: u16 = 0x60;
+    pub const F6: u16 = 0x61;
+    pub const F7: u16 = 0x62;
+    pub const F8: u16 = 0x64;
+    pub const F9: u16 = 0x65;
+    pub const F10: u16 = 0x6D;
+    pub const F11: u16 = 0x67;
+    pub const F12: u16 = 0x6F;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,19 +46,51 @@ pub struct Modifiers {
 /// Returns `None` when the key is not ours to send — Command combinations belong to the
 /// application, not the shell.
 pub fn encode(key_code: u16, chars: &str, mods: Modifiers) -> Option<Vec<u8>> {
+    encode_with_cursor_mode(key_code, chars, mods, false)
+}
+
+/// Like [`encode`], with the terminal's DECCKM state.
+pub fn encode_with_cursor_mode(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
     if mods.command {
         return None;
     }
 
-    // Cursor and editing keys, in the "normal" (non-application) mode. Application
-    // cursor mode (DECCKM) is a later refinement; most programs cope with these.
     let named: Option<&[u8]> = match key_code {
-        vk::UP => Some(b"\x1b[A"),
-        vk::DOWN => Some(b"\x1b[B"),
-        vk::RIGHT => Some(b"\x1b[C"),
-        vk::LEFT => Some(b"\x1b[D"),
-        vk::HOME => Some(b"\x1b[H"),
-        vk::END => Some(b"\x1b[F"),
+        vk::UP => Some(if application_cursor {
+            b"\x1bOA"
+        } else {
+            b"\x1b[A"
+        }),
+        vk::DOWN => Some(if application_cursor {
+            b"\x1bOB"
+        } else {
+            b"\x1b[B"
+        }),
+        vk::RIGHT => Some(if application_cursor {
+            b"\x1bOC"
+        } else {
+            b"\x1b[C"
+        }),
+        vk::LEFT => Some(if application_cursor {
+            b"\x1bOD"
+        } else {
+            b"\x1b[D"
+        }),
+        vk::HOME => Some(if application_cursor {
+            b"\x1bOH"
+        } else {
+            b"\x1b[H"
+        }),
+        vk::END => Some(if application_cursor {
+            b"\x1bOF"
+        } else {
+            b"\x1b[F"
+        }),
         vk::PAGE_UP => Some(b"\x1b[5~"),
         vk::PAGE_DOWN => Some(b"\x1b[6~"),
         vk::FORWARD_DELETE => Some(b"\x1b[3~"),
@@ -56,6 +100,18 @@ pub fn encode(key_code: u16, chars: &str, mods: Modifiers) -> Option<Vec<u8>> {
         vk::RETURN => Some(b"\r"),
         vk::TAB => Some(if mods.shift { b"\x1b[Z" } else { b"\t" }),
         vk::ESCAPE => Some(b"\x1b"),
+        vk::F1 => Some(b"\x1bOP"),
+        vk::F2 => Some(b"\x1bOQ"),
+        vk::F3 => Some(b"\x1bOR"),
+        vk::F4 => Some(b"\x1bOS"),
+        vk::F5 => Some(b"\x1b[15~"),
+        vk::F6 => Some(b"\x1b[17~"),
+        vk::F7 => Some(b"\x1b[18~"),
+        vk::F8 => Some(b"\x1b[19~"),
+        vk::F9 => Some(b"\x1b[20~"),
+        vk::F10 => Some(b"\x1b[21~"),
+        vk::F11 => Some(b"\x1b[23~"),
+        vk::F12 => Some(b"\x1b[24~"),
         _ => None,
     };
     if let Some(bytes) = named {
@@ -156,6 +212,32 @@ mod tests {
     }
 
     #[test]
+    fn application_cursor_mode_sends_ss3_sequences() {
+        assert_eq!(
+            encode_with_cursor_mode(vk::UP, "", plain(), true).unwrap(),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            encode_with_cursor_mode(vk::HOME, "", plain(), true).unwrap(),
+            b"\x1bOH"
+        );
+    }
+
+    #[test]
+    fn function_keys_send_xterm_sequences() {
+        let expected: &[(u16, &[u8])] = &[
+            (vk::F1, b"\x1bOP"),
+            (vk::F4, b"\x1bOS"),
+            (vk::F5, b"\x1b[15~"),
+            (vk::F8, b"\x1b[19~"),
+            (vk::F12, b"\x1b[24~"),
+        ];
+        for &(key, sequence) in expected {
+            assert_eq!(encode(key, "", plain()).as_deref(), Some(sequence));
+        }
+    }
+
+    #[test]
     fn control_letters_map_to_c0() {
         assert_eq!(encode(0, "c", ctrl()).unwrap(), &[0x03], "ctrl-c");
         assert_eq!(encode(0, "d", ctrl()).unwrap(), &[0x04], "ctrl-d");
@@ -167,7 +249,11 @@ mod tests {
 
     #[test]
     fn control_punctuation_maps_correctly() {
-        assert_eq!(encode(0, " ", ctrl()).unwrap(), &[0x00], "ctrl-space is NUL");
+        assert_eq!(
+            encode(0, " ", ctrl()).unwrap(),
+            &[0x00],
+            "ctrl-space is NUL"
+        );
         assert_eq!(encode(0, "[", ctrl()).unwrap(), &[0x1b], "ctrl-[ is ESC");
         assert_eq!(encode(0, "\\", ctrl()).unwrap(), &[0x1c], "ctrl-\\ is quit");
     }
@@ -178,7 +264,11 @@ mod tests {
             option: true,
             ..Default::default()
         };
-        assert_eq!(encode(0, "b", opt).unwrap(), b"\x1bb", "alt-b for word-back");
+        assert_eq!(
+            encode(0, "b", opt).unwrap(),
+            b"\x1bb",
+            "alt-b for word-back"
+        );
     }
 
     #[test]

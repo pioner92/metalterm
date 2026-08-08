@@ -9,11 +9,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSView, NSWindow};
-use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSNotificationCenter, NSRect, NSRunLoop, NSRunLoopCommonModes,
-    NSSize, NSString,
-};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_foundation::{
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString,
+};
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
 
@@ -57,6 +57,7 @@ pub struct Ivars {
     /// so the render path can be measured from a shell where the window never becomes
     /// frontmost. Bring-up only.
     force_active: bool,
+    model_pump_started: Cell<bool>,
 }
 
 define_class!(
@@ -147,15 +148,16 @@ define_class!(
                 self.report_and_stop(current_time());
             });
         }
+
+        #[unsafe(method(pumpSession))]
+        fn pump_session(&self) {
+            guard("pumpSession", || self.on_model_pump());
+        }
     }
 );
 
 impl TerminalView {
-    pub fn new(
-        mtm: MainThreadMarker,
-        frame: NSRect,
-        renderer: Renderer,
-    ) -> Retained<Self> {
+    pub fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
         configure_layer(&layer, &renderer.gpu.device);
 
@@ -173,6 +175,7 @@ impl TerminalView {
                 .ok()
                 .and_then(|v| v.parse().ok()),
             force_active: std::env::var("MT_FORCE_ACTIVE").is_ok_and(|v| v == "1"),
+            model_pump_started: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -210,7 +213,7 @@ impl TerminalView {
 
         iv.sized.set(true);
         let mut renderer = iv.renderer.borrow_mut();
-        renderer.resize(px.width, px.height);
+        renderer.resize(px.width, px.height, scale);
         renderer.pacer.note_activity(current_time());
     }
 
@@ -232,7 +235,9 @@ impl TerminalView {
             .unwrap_or_default();
         let key_code = event.keyCode();
 
-        let Some(bytes) = keys::encode(key_code, &chars, mods) else {
+        let application_cursor = self.ivars().renderer.borrow().application_cursor();
+        let Some(bytes) = keys::encode_with_cursor_mode(key_code, &chars, mods, application_cursor)
+        else {
             return;
         };
 
@@ -262,6 +267,7 @@ impl TerminalView {
             return;
         }
         let mut renderer = iv.renderer.borrow_mut();
+        renderer.poll_session(now);
         if !renderer.pacer.should_render(now) {
             return;
         }
@@ -283,6 +289,43 @@ impl TerminalView {
         renderer.pacer.note_activity(now);
         drop(renderer);
         self.ivars().renderer.borrow_mut().start_session();
+        self.start_model_pump();
+    }
+
+    /// A presentation-independent main-runloop pump. CADisplayLink stops when a window
+    /// is fully offscreen; without this, a hidden `yes` fills the bounded queue and
+    /// blocks the child indefinitely. At 20 Hz the worst-case parser budget is 4% of
+    /// one core under a flood, and an idle tick is just a lock/atomic check.
+    fn start_model_pump(&self) {
+        if self.ivars().model_pump_started.replace(true) {
+            return;
+        }
+        self.schedule_model_pump();
+    }
+
+    fn schedule_model_pump(&self) {
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(pumpSession),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.05f64,
+            ];
+        }
+    }
+
+    fn on_model_pump(&self) {
+        // A delayed selector retains its target. Stop the chain as soon as the view is
+        // detached so a closed terminal can deallocate and drop its Session/PTY.
+        if self.window().is_none() {
+            self.ivars().model_pump_started.set(false);
+            return;
+        }
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .poll_session(current_time());
+        self.schedule_model_pump();
     }
 
     /// Arms `MT_RUN_SECONDS`, if set.
@@ -344,9 +387,7 @@ impl TerminalView {
         let iv = self.ivars();
         let mut renderer = iv.renderer.borrow_mut();
         renderer.pacer.set_key(window.isKeyWindow());
-        renderer
-            .pacer
-            .set_occluded(!is_window_visible(&window));
+        renderer.pacer.set_occluded(!is_window_visible(&window));
         renderer.pacer.note_activity(current_time());
     }
 
@@ -375,6 +416,7 @@ impl TerminalView {
             renderer.pacer.set_key(true);
             renderer.pacer.note_activity(now);
         }
+        renderer.poll_session(now);
         if !renderer.pacer.should_render(now) {
             return;
         }

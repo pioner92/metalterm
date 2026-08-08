@@ -42,6 +42,8 @@ pub struct Font {
     cell_width: f64,
     cell_height: f64,
     baseline: f64,
+    ascent: f64,
+    descent: f64,
     underline_offset: f64,
     underline_thickness: f64,
 }
@@ -97,6 +99,8 @@ impl Font {
             cell_width,
             cell_height,
             baseline,
+            ascent,
+            descent,
             underline_offset,
             underline_thickness,
         }
@@ -124,6 +128,14 @@ impl Font {
     /// Distance from the cell top down to the baseline, in points.
     pub fn baseline(&self) -> f64 {
         self.baseline
+    }
+    /// Height of the glyph box above the baseline, in points.
+    pub fn ascent(&self) -> f64 {
+        self.ascent
+    }
+    /// Depth of the glyph box below the baseline, in points.
+    pub fn descent(&self) -> f64 {
+        self.descent
     }
     pub fn underline_offset(&self) -> f64 {
         self.underline_offset

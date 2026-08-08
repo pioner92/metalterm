@@ -3,11 +3,15 @@
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 
 /// A running child shell attached to a pty master.
 pub struct Pty {
-    master: OwnedFd,
+    master: Option<OwnedFd>,
     child: libc::pid_t,
+    /// The child is reaped exactly once. A second `waitpid` on a reaped pid returns a
+    /// stale or wrong answer, and skipping it entirely leaves a zombie.
+    reaped: bool,
 }
 
 /// Grid geometry the child needs, including pixel dimensions — the inline-graphics
@@ -24,6 +28,14 @@ impl Pty {
     /// Spawns the user's `$SHELL` as a **login shell** in its own session, with the pty
     /// slave as its controlling terminal.
     pub fn spawn(size: WinSize) -> io::Result<Self> {
+        // Build every allocation and environment lookup before `forkpty`. After fork,
+        // another parent thread may own libc/Rust allocator locks; only async-signal-
+        // safe calls are legal in the child until exec.
+        let exec = ShellExec::from_environment()?;
+        let argv = [exec.argv0.as_ptr(), std::ptr::null()];
+        let mut envp: Vec<*const libc::c_char> = exec.env.iter().map(|v| v.as_ptr()).collect();
+        envp.push(std::ptr::null());
+
         let mut ws = libc::winsize {
             ws_row: size.rows.max(1),
             ws_col: size.cols.max(1),
@@ -33,8 +45,7 @@ impl Pty {
         let mut master: RawFd = -1;
 
         // SAFETY: `forkpty` writes the master fd through the out-pointer and returns 0
-        // in the child. Everything the child does before `execvp` must be
-        // async-signal-safe, which is why it is only `setenv`/`execvp`/`_exit`.
+        // in the child. Everything used by `execve` was prepared above.
         let pid = unsafe {
             libc::forkpty(
                 &mut master,
@@ -47,41 +58,156 @@ impl Pty {
         match pid {
             -1 => Err(io::Error::last_os_error()),
             0 => {
-                // Child.
-                unsafe { exec_shell() };
-                // exec_shell never returns; if it somehow did, do not unwind into a
-                // forked copy of the parent's runtime.
-                unsafe { libc::_exit(127) };
+                // SAFETY: `path`, `argv`, and `envp` are NUL-terminated and remain
+                // alive in this forked address space. execve/_exit are async-safe.
+                unsafe {
+                    libc::execve(exec.path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    libc::_exit(127);
+                }
             }
             child => {
                 // SAFETY: forkpty just produced this fd and nothing else owns it.
                 let master = unsafe { OwnedFd::from_raw_fd(master) };
-                Ok(Self { master, child })
+                Ok(Self {
+                    master: Some(master),
+                    child,
+                    reaped: false,
+                })
             }
         }
     }
 
     pub fn raw_fd(&self) -> RawFd {
-        self.master.as_raw_fd()
+        self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
-    /// Writes bytes to the child. Short writes are retried; `EAGAIN` is surfaced.
-    pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() {
-            // SAFETY: the fd is owned and the slice is valid for its length.
-            let n = unsafe {
-                libc::write(
-                    self.master.as_raw_fd(),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                )
-            };
+    pub fn child_pid(&self) -> libc::pid_t {
+        self.child
+    }
+
+    /// A private duplicate of the master fd, for the reader thread.
+    ///
+    /// The reader must not share ownership of the `Pty` itself: it blocks in `read()`,
+    /// so an `Arc` would keep the `Pty` alive and its `Drop` would never run while the
+    /// thread lived — which is how the shell survived its window closing.
+    pub fn dup_reader(&self) -> io::Result<OwnedFd> {
+        let Some(master) = &self.master else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pty is closed"));
+        };
+        // SAFETY: `master` is owned and open.
+        let fd = unsafe { libc::dup(master.as_raw_fd()) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup` just produced this fd and nothing else owns it.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Reads from an arbitrary fd — used by the reader thread with its own duplicate.
+    pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            // SAFETY: the caller owns `fd`, and `buf` is valid for its length.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+
+    /// Waits until a read cannot block. A bounded wait lets the reader observe session
+    /// shutdown even if a descendant keeps the pty slave open forever.
+    pub fn wait_readable(fd: RawFd, timeout_ms: libc::c_int) -> io::Result<bool> {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `pollfd` is valid for one entry for the duration of the call.
+            let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+            if rc > 0 {
+                if pollfd.revents & libc::POLLNVAL != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "pty fd was closed",
+                    ));
+                }
+                return Ok(true);
+            }
+            if rc == 0 {
+                return Ok(false);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    /// Signals the child's whole process group.
+    ///
+    /// The group, not the pid: `forkpty` gives the child its own session, so a pipeline
+    /// it started has children of its own, and killing only the shell orphans them.
+    pub fn signal_group(&self, sig: libc::c_int) {
+        // SAFETY: the pid is ours. Signal both targets: an interactive shell may move
+        // itself to another process group after exec, while descendants may remain in
+        // the original `forkpty` group. Covering only either side can leave shutdown
+        // waiting forever.
+        unsafe {
+            libc::killpg(self.child, sig);
+            libc::kill(self.child, sig);
+        }
+    }
+
+    /// Reaps the child, blocking. Idempotent.
+    pub fn reap(&mut self) -> Option<i32> {
+        if self.reaped {
+            return None;
+        }
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is a valid out-pointer.
+            let rc = unsafe { libc::waitpid(self.child, &mut status, 0) };
+            if rc == self.child {
+                self.reaped = true;
+                return Some(status);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                self.reaped = true;
+            }
+            return None;
+        }
+    }
+
+    /// Writes bytes to the child. Short writes are retried; `EAGAIN` is surfaced.
+    pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+        let Some(master) = &self.master else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pty is closed"));
+        };
+        while !bytes.is_empty() {
+            // SAFETY: the fd is owned and the slice is valid for its length.
+            let n = unsafe { libc::write(master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "pty write returned zero",
+                ));
             }
             bytes = &bytes[n as usize..];
         }
@@ -90,15 +216,12 @@ impl Pty {
 
     /// Reads whatever is available. Returns 0 at EOF, which means the child exited.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(master) = &self.master else {
+            return Ok(0);
+        };
         loop {
             // SAFETY: the fd is owned and the buffer is valid for its length.
-            let n = unsafe {
-                libc::read(
-                    self.master.as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
-            };
+            let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -112,6 +235,9 @@ impl Pty {
 
     /// `TIOCSWINSZ`, on every resize.
     pub fn resize(&self, size: WinSize) -> io::Result<()> {
+        let Some(master) = &self.master else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pty is closed"));
+        };
         let ws = libc::winsize {
             ws_row: size.rows.max(1),
             ws_col: size.cols.max(1),
@@ -119,7 +245,7 @@ impl Pty {
             ws_ypixel: size.height_px,
         };
         // SAFETY: the fd is owned and `ws` outlives the call.
-        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -127,60 +253,124 @@ impl Pty {
     }
 
     /// Non-blocking check for child exit. `Some(status)` once it has gone.
-    pub fn try_wait(&self) -> Option<i32> {
-        let mut status = 0;
-        // SAFETY: `status` is a valid out-pointer.
-        let rc = unsafe { libc::waitpid(self.child, &mut status, libc::WNOHANG) };
-        (rc == self.child).then_some(status)
+    ///
+    /// Reaps when it succeeds, so a child that exits on its own does not linger as a
+    /// zombie waiting for the window to close.
+    pub fn try_wait(&mut self) -> Option<i32> {
+        if self.reaped {
+            return None;
+        }
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is a valid out-pointer.
+            let rc = unsafe { libc::waitpid(self.child, &mut status, libc::WNOHANG) };
+            if rc == self.child {
+                self.reaped = true;
+                return Some(status);
+            }
+            if rc == 0 {
+                return None;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                self.reaped = true;
+            }
+            return None;
+        }
+    }
+
+    pub fn is_reaped(&self) -> bool {
+        self.reaped
+    }
+
+    /// Closes the master side. This drops the final terminal reference after the reader
+    /// duplicate has gone and is an additional, deterministic hangup for the child.
+    pub fn close_master(&mut self) {
+        self.master.take();
     }
 }
 
 impl Drop for Pty {
+    /// Last-resort cleanup. `Session::shutdown` is the orderly path; this catches the
+    /// case where a `Pty` is dropped without one.
     fn drop(&mut self) {
-        // SAFETY: the child pid is ours; a failed kill is not actionable here.
-        unsafe {
-            libc::kill(self.child, libc::SIGHUP);
+        if self.reaped {
+            return;
         }
+        self.close_master();
+        self.signal_group(libc::SIGHUP);
+        // Give the shell a moment to go on its own, then insist.
+        for _ in 0..50 {
+            if self.try_wait().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.signal_group(libc::SIGKILL);
+        self.reap();
     }
 }
 
-/// Replaces the child process with the user's shell.
-///
-/// # Safety
-/// Must only be called in the child of a `fork`, before any allocation that could
-/// deadlock on a lock held by another thread at fork time.
-unsafe fn exec_shell() {
-    unsafe {
-        // TERMINAL_CORE §1. A `metalterm` terminfo entry is a later concern; claiming
-        // xterm-256color is the honest thing until one is shipped.
-        set_env("TERM", "xterm-256color");
-        set_env("COLORTERM", "truecolor");
-        set_env("TERM_PROGRAM", "metalterm");
-        set_env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let Ok(path) = CString::new(shell.clone()) else {
-            libc::_exit(127);
-        };
-
-        // argv[0] with a leading '-' is how a shell is told it is a login shell.
-        let name = shell.rsplit('/').next().unwrap_or("sh");
-        let Ok(argv0) = CString::new(format!("-{name}")) else {
-            libc::_exit(127);
-        };
-
-        let argv = [argv0.as_ptr(), std::ptr::null()];
-        libc::execvp(path.as_ptr(), argv.as_ptr());
-        libc::_exit(127);
-    }
+struct ShellExec {
+    path: CString,
+    argv0: CString,
+    env: Vec<CString>,
 }
 
-unsafe fn set_env(key: &str, value: &str) {
-    let (Ok(k), Ok(v)) = (CString::new(key), CString::new(value)) else {
-        return;
-    };
-    unsafe {
-        libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+impl ShellExec {
+    fn from_environment() -> io::Result<Self> {
+        const OVERRIDES: [&[u8]; 4] = [
+            b"TERM",
+            b"COLORTERM",
+            b"TERM_PROGRAM",
+            b"TERM_PROGRAM_VERSION",
+        ];
+
+        let shell = std::env::var_os("SHELL")
+            .filter(|s| s.as_bytes().starts_with(b"/"))
+            .unwrap_or_else(|| "/bin/zsh".into());
+        let shell_bytes = shell.as_bytes();
+        let path = CString::new(shell_bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHELL contains NUL"))?;
+
+        let name = shell_bytes.rsplit(|&b| b == b'/').next().unwrap_or(b"sh");
+        let mut login_name = Vec::with_capacity(name.len() + 1);
+        login_name.push(b'-');
+        login_name.extend_from_slice(name);
+        let argv0 = CString::new(login_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell name contains NUL"))?;
+
+        let mut env = Vec::new();
+        for (key, value) in std::env::vars_os() {
+            if OVERRIDES
+                .iter()
+                .any(|candidate| key.as_bytes() == *candidate)
+            {
+                continue;
+            }
+            let mut pair = Vec::with_capacity(key.as_bytes().len() + value.as_bytes().len() + 1);
+            pair.extend_from_slice(key.as_bytes());
+            pair.push(b'=');
+            pair.extend_from_slice(value.as_bytes());
+            if let Ok(pair) = CString::new(pair) {
+                env.push(pair);
+            }
+        }
+        for (key, value) in [
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("TERM_PROGRAM", "metalterm"),
+            ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ] {
+            env.push(
+                CString::new(format!("{key}={value}")).expect("static environment has no NUL"),
+            );
+        }
+
+        Ok(Self { path, argv0, env })
     }
 }
 
@@ -227,6 +417,11 @@ mod tests {
         let mut out = String::new();
         let mut buf = [0u8; 4096];
         while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = remaining.as_millis().min(50) as libc::c_int;
+            if !Pty::wait_readable(pty.raw_fd(), timeout_ms).unwrap_or(false) {
+                continue;
+            }
             match pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -258,7 +453,10 @@ mod tests {
         let pty = Pty::spawn(size()).expect("could not spawn a pty");
         pty.write(b"printf 'TP=%s\\n' \"$TERM_PROGRAM\"\n").unwrap();
         let out = read_until(&pty, "TP=metalterm", Duration::from_secs(10));
-        assert!(out.contains("TP=metalterm"), "TERM_PROGRAM not set; got:\n{out}");
+        assert!(
+            out.contains("TP=metalterm"),
+            "TERM_PROGRAM not set; got:\n{out}"
+        );
     }
 
     #[test]
@@ -288,12 +486,15 @@ mod tests {
         pty.write(b"printf 'SZ=%sx%s\\n' \"$(tput cols)\" \"$(tput lines)\"\n")
             .unwrap();
         let out = read_until(&pty, "SZ=120x40", Duration::from_secs(10));
-        assert!(out.contains("SZ=120x40"), "resize did not reach the child; got:\n{out}");
+        assert!(
+            out.contains("SZ=120x40"),
+            "resize did not reach the child; got:\n{out}"
+        );
     }
 
     #[test]
     fn the_child_is_reaped_after_it_exits() {
-        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        let mut pty = Pty::spawn(size()).expect("could not spawn a pty");
         pty.write(b"exit\n").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut buf = [0u8; 1024];
@@ -302,7 +503,9 @@ mod tests {
                 return;
             }
             // Drain so the child is not blocked writing.
-            let _ = pty.read(&mut buf);
+            if Pty::wait_readable(pty.raw_fd(), 20).unwrap_or(false) {
+                let _ = pty.read(&mut buf);
+            }
         }
         panic!("child never exited");
     }

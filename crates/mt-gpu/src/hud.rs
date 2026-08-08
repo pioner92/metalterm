@@ -17,6 +17,8 @@ pub struct FrameStats {
     pub bytes_uploaded: u32,
     pub dirty_rows: u32,
     pub particles: u32,
+    pub queue_high_water: u32,
+    pub parse_ms: f64,
     pub atlas_occupancy: f32,
     pub atlas_evictions: u32,
     pub dropped_drawables: u32,
@@ -63,11 +65,7 @@ impl Hud {
 
     /// Samples oldest-to-newest, for the inspector graph.
     pub fn gpu_series(&self) -> impl Iterator<Item = f32> + '_ {
-        let start = if self.filled < RING {
-            0
-        } else {
-            self.head
-        };
+        let start = if self.filled < RING { 0 } else { self.head };
         (0..self.filled).map(move |i| self.gpu_ms[(start + i) % RING])
     }
 
@@ -136,7 +134,8 @@ impl Hud {
         };
         format!(
             "gpu {} · cpu {:.3} mean ms · {} inst · {} draws · \
-             up {} B now / {} B peak · {}/{} frames uploaded nothing",
+             up {} B now / {} B peak · {}/{} frames uploaded nothing · \
+             {} dirty rows · {} particles · queue peak {} KiB · parse {:.3} ms",
             gpu,
             self.cpu_mean(),
             s.instances,
@@ -145,6 +144,10 @@ impl Hud {
             self.bytes_max(),
             self.silent_frames(),
             self.filled,
+            s.dirty_rows,
+            s.particles,
+            s.queue_high_water / 1024,
+            s.parse_ms,
         )
     }
 }
@@ -215,7 +218,11 @@ mod upload_tests {
             ..Default::default()
         });
         hud.push(FrameStats::default());
-        assert_eq!(hud.bytes_max(), 79_080, "a busy frame hid behind quiet ones");
+        assert_eq!(
+            hud.bytes_max(),
+            79_080,
+            "a busy frame hid behind quiet ones"
+        );
         assert_eq!(hud.silent_frames(), 2);
     }
 

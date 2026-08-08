@@ -95,12 +95,7 @@ mod tests {
     use super::*;
 
     fn grid() -> StaticGrid {
-        StaticGrid::new(
-            &["ab".to_string(), "c d".to_string()],
-            10,
-            5,
-            0xffff_ffff,
-        )
+        StaticGrid::new(&["ab".to_string(), "c d".to_string()], 10, 5, 0xffff_ffff)
     }
 
     #[test]

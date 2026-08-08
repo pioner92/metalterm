@@ -35,6 +35,39 @@ pub mod flags {
     pub const CURSOR_CELL: u16 = 1 << 8;
 }
 
+/// Animation kinds produced by one terminal update. Durations belong to the renderer,
+/// because feature toggles and Reduce Motion decide which of these are actually drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchAnimations {
+    /// Rightmost column using the staggered first-write morph.
+    pub max_morph_col: Option<u16>,
+    pub short_morph: bool,
+    pub flash: bool,
+}
+
+impl BatchAnimations {
+    pub fn is_empty(self) -> bool {
+        self.max_morph_col.is_none() && !self.short_morph && !self.flash
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deletion {
+    pub col: u16,
+    pub row: u16,
+    pub ch: char,
+    pub fg: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeletionCandidate {
+    deletion: Deletion,
+    index: usize,
+    /// DCH semantically deletes the character even though shifted text immediately
+    /// occupies its old cell.
+    force: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cell {
     ch: char,
@@ -122,6 +155,11 @@ pub struct Screen {
     /// before the fix.
     batch_mark: Vec<u32>,
     batch_id: u32,
+    /// Cells that lost a character during the current update (EFFECTS §7).
+    deletions: Vec<Deletion>,
+    deletion_candidates: Vec<DeletionCandidate>,
+    deletion_mark: Vec<u32>,
+    batch_animations: BatchAnimations,
 }
 
 impl Screen {
@@ -136,7 +174,11 @@ impl Screen {
             dirty: vec![false; usize::from(rows)],
             batch_rewrites: Vec::new(),
             batch_mark: vec![0; count],
-            batch_id: 0,
+            batch_id: 1,
+            deletions: Vec::new(),
+            deletion_candidates: Vec::new(),
+            deletion_mark: vec![0; count],
+            batch_animations: BatchAnimations::default(),
         }
     }
 
@@ -144,10 +186,14 @@ impl Screen {
     /// unit for the repaint test.
     pub fn begin_batch(&mut self) {
         self.batch_rewrites.clear();
+        self.deletions.clear();
+        self.deletion_candidates.clear();
+        self.batch_animations = BatchAnimations::default();
         self.batch_id = self.batch_id.wrapping_add(1);
         if self.batch_id == 0 {
             // Wrapped: every mark is now ambiguous, so clear them.
             self.batch_mark.fill(0);
+            self.deletion_mark.fill(0);
             self.batch_id = 1;
         }
     }
@@ -159,6 +205,7 @@ impl Screen {
     /// `ls` output arriving at once is exactly the reveal the design wants, however much
     /// of the grid it covers.
     pub fn finish_batch(&mut self) -> bool {
+        self.finalize_deletions();
         let limit = (self.cells.len() as f64 * REPAINT_FRACTION) as usize;
         if self.batch_rewrites.len() <= limit {
             self.batch_rewrites.clear();
@@ -169,10 +216,27 @@ impl Screen {
             cell.flags &= !(flags::MORPH | flags::MORPH_SHORT | flags::FLASH);
         }
         self.batch_rewrites.clear();
+        // Repaint suppression revokes in-place effects. First appearances are not in
+        // `batch_rewrites` and deliberately retain their staggered morph.
+        self.batch_animations.short_morph = false;
+        self.batch_animations.flash = false;
+        // A repaint clears hundreds of cells; spawning a decay burst for each would
+        // bury the screen in falling debris.
+        self.deletions.clear();
         true
     }
 
     fn note_rewrite(&mut self, index: usize, morph: u16) {
+        if morph & flags::MORPH != 0 {
+            let col = (index % usize::from(self.cols)) as u16;
+            self.batch_animations.max_morph_col = Some(
+                self.batch_animations
+                    .max_morph_col
+                    .map_or(col, |current| current.max(col)),
+            );
+        }
+        self.batch_animations.short_morph |= morph & flags::MORPH_SHORT != 0;
+        self.batch_animations.flash |= morph & flags::FLASH != 0;
         if morph & (flags::MORPH_SHORT | flags::FLASH) == 0 {
             return;
         }
@@ -181,6 +245,57 @@ impl Screen {
         }
         self.batch_mark[index] = self.batch_id;
         self.batch_rewrites.push(index as u32);
+    }
+
+    /// A character that just disappeared earns a decay burst (EFFECTS §7).
+    ///
+    /// Only in the primary screen: §7 says the application-clears case "gets busy in a
+    /// full-screen TUI" and should be behind a setting, and the alternate screen is
+    /// where that happens.
+    fn note_deletion(&mut self, col: u16, row: u16, force: bool) {
+        if self.mode == ScreenMode::Alternate {
+            return;
+        }
+        let Some(index) = self.index(col, row) else {
+            return;
+        };
+        let old = self.cells[index];
+        if old.ch == ' ' || self.deletion_mark[index] == self.batch_id {
+            return;
+        }
+        self.deletion_mark[index] = self.batch_id;
+        self.deletion_candidates.push(DeletionCandidate {
+            deletion: Deletion {
+                col,
+                row,
+                ch: old.ch,
+                fg: old.fg,
+            },
+            index,
+            force,
+        });
+    }
+
+    fn finalize_deletions(&mut self) {
+        let candidates = std::mem::take(&mut self.deletion_candidates);
+        for candidate in candidates {
+            if candidate.force || self.cells[candidate.index].ch == ' ' {
+                self.deletions.push(candidate.deletion);
+            }
+        }
+    }
+
+    pub fn batch_animations(&self) -> BatchAnimations {
+        self.batch_animations
+    }
+
+    /// Characters deleted in the current update.
+    pub fn deletions(&self) -> &[Deletion] {
+        &self.deletions
+    }
+
+    pub fn take_deletions(&mut self) -> Vec<Deletion> {
+        std::mem::take(&mut self.deletions)
     }
 
     /// Cells given a rewrite animation in the current, still-open update.
@@ -217,12 +332,13 @@ impl Screen {
         for row in 0..copy_rows {
             let src_row = row + drop_top;
             for col in 0..cols.min(self.cols) {
-                next[usize::from(row) * usize::from(cols) + usize::from(col)] = self.cells
-                    [usize::from(src_row) * usize::from(self.cols) + usize::from(col)];
+                next[usize::from(row) * usize::from(cols) + usize::from(col)] =
+                    self.cells[usize::from(src_row) * usize::from(self.cols) + usize::from(col)];
             }
         }
         self.cells = next;
         self.batch_mark = vec![0; self.cells.len()];
+        self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
         self.batch_rewrites.clear();
         self.cols = cols;
@@ -265,6 +381,9 @@ impl Screen {
             changed_any = true;
 
             let morph = self.morph_flags(&old, ch);
+            if ch == ' ' {
+                self.note_deletion(col, row, false);
+            }
 
             self.cells[i] = Cell {
                 ch,
@@ -294,11 +413,19 @@ impl Screen {
         };
         let old = self.cells[i];
         let attrs = attrs & ATTR_MASK;
-        if old.written && old.ch == ch && old.fg == fg && old.bg == bg && (old.flags & ATTR_MASK) == attrs {
+        if old.written
+            && old.ch == ch
+            && old.fg == fg
+            && old.bg == bg
+            && (old.flags & ATTR_MASK) == attrs
+        {
             return;
         }
 
         let morph = self.morph_flags(&old, ch);
+        if ch == ' ' {
+            self.note_deletion(col, row, false);
+        }
         self.cells[i] = Cell {
             ch,
             fg,
@@ -321,7 +448,7 @@ impl Screen {
             } else {
                 0
             }
-        } else if !old.written {
+        } else if !old.written && ch != ' ' {
             // First appearance only means *never written*. A cell holding a space that
             // was written before is still a rewrite: in a space-padded table redraw the
             // majority of changes are space↔character, and counting those as first
@@ -335,12 +462,21 @@ impl Screen {
 
     /// Blanks `[from_col, to_col)` on a row.
     pub fn erase_cells(&mut self, row: u16, from_col: u16, to_col: u16, bg: u32) {
+        self.erase_cells_inner(row, from_col, to_col, bg, true);
+    }
+
+    fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, bg: u32, decay: bool) {
         if row >= self.rows {
             return;
         }
         let to = to_col.min(self.cols);
         for col in from_col..to {
-            let Some(i) = self.index(col, row) else { continue };
+            if decay {
+                self.note_deletion(col, row, false);
+            }
+            let Some(i) = self.index(col, row) else {
+                continue;
+            };
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
         if from_col < to {
@@ -357,15 +493,18 @@ impl Screen {
             return;
         }
         let cols = usize::from(self.cols);
-        let n = n.min(bottom - top + 1);
-        for row in top..=bottom - n {
+        let height = bottom - top + 1;
+        let n = n.min(height);
+        let moved = height - n;
+        for offset in 0..moved {
+            let row = top + offset;
             let src = usize::from(row + n) * cols;
             let dst = usize::from(row) * cols;
             self.cells.copy_within(src..src + cols, dst);
             self.dirty[usize::from(row)] = true;
         }
-        for row in bottom - n + 1..=bottom {
-            self.erase_cells(row, 0, self.cols, bg);
+        for row in top + moved..=bottom {
+            self.erase_cells_inner(row, 0, self.cols, bg, false);
         }
     }
 
@@ -383,7 +522,7 @@ impl Screen {
             self.dirty[usize::from(row)] = true;
         }
         for row in top..top + n {
-            self.erase_cells(row, 0, self.cols, bg);
+            self.erase_cells_inner(row, 0, self.cols, bg, false);
         }
     }
 
@@ -412,6 +551,9 @@ impl Screen {
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
         let n = usize::from(n).min(end - start);
+        for offset in 0..n {
+            self.note_deletion(col + offset as u16, row, true);
+        }
         self.cells.copy_within(start + n..end, start);
         for i in end - n..end {
             self.cells[i] = Cell::erased(self.default_fg, bg);
@@ -431,14 +573,20 @@ impl Screen {
     }
 
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
-        let rows: Vec<u16> = self
-            .dirty
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &d)| d.then_some(i as u16))
-            .collect();
-        self.dirty.fill(false);
+        let mut rows = Vec::new();
+        self.take_dirty_rows_into(&mut rows);
         rows
+    }
+
+    pub fn take_dirty_rows_into(&mut self, rows: &mut Vec<u16>) {
+        rows.clear();
+        rows.extend(
+            self.dirty
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &dirty)| dirty.then_some(i as u16)),
+        );
+        self.dirty.fill(false);
     }
 
     pub fn has_dirty_rows(&self) -> bool {
@@ -514,7 +662,10 @@ mod tests {
         // "cpu  " is unchanged and must not re-animate.
         for col in 0..5 {
             if let Some(c) = s.cell(col, 0) {
-                assert_eq!(c.birth_ms, 1000, "column {col} re-animated but did not change");
+                assert_eq!(
+                    c.birth_ms, 1000,
+                    "column {col} re-animated but did not change"
+                );
             }
         }
         // "12" → "97" changed.
@@ -532,7 +683,35 @@ mod tests {
         let c = s.cell(0, 0).unwrap();
         assert_eq!(c.flags & flags::MORPH_SHORT, flags::MORPH_SHORT);
         assert_eq!(c.flags & flags::FLASH, flags::FLASH);
-        assert_eq!(c.flags & flags::MORPH, 0, "should not use the staggered curve");
+        assert_eq!(
+            c.flags & flags::MORPH,
+            0,
+            "should not use the staggered curve"
+        );
+    }
+
+    #[test]
+    fn batch_animation_tracks_the_rightmost_stagger_and_effect_kinds() {
+        let mut s = screen();
+        s.begin_batch();
+        s.put(7, 0, 'x', FG, 0, 0, 1000);
+        assert_eq!(s.batch_animations().max_morph_col, Some(7));
+
+        s.finish_batch();
+        s.begin_batch();
+        s.put(7, 0, 'y', FG, 0, 0, 2000);
+        let animations = s.batch_animations();
+        assert!(animations.short_morph);
+        assert!(animations.flash);
+        assert_eq!(animations.max_morph_col, None);
+    }
+
+    #[test]
+    fn unwritten_blank_tail_does_not_extend_the_morph_stagger() {
+        let mut s = screen();
+        s.begin_batch();
+        s.write_row(0, "x", 1000);
+        assert_eq!(s.batch_animations().max_morph_col, Some(0));
     }
 
     #[test]
@@ -612,6 +791,36 @@ mod tests {
         assert_eq!(s.cell(2, 0).unwrap().ch, 'c');
         assert_eq!(s.cell(3, 0), None);
     }
+
+    #[test]
+    fn scrolling_one_row_shifts_and_blanks_the_bottom() {
+        let mut s = Screen::new(5, 3, FG);
+        s.write_row(0, "one", 1000);
+        s.write_row(1, "two", 1000);
+        s.write_row(2, "three", 1000);
+
+        s.scroll_up(0, 2, 1, 0);
+
+        assert_eq!(s.cell(0, 0).unwrap().ch, 't');
+        assert_eq!(s.cell(0, 1).unwrap().ch, 't');
+        assert_eq!(s.cell(0, 2), None);
+    }
+
+    #[test]
+    fn scrolling_the_full_height_blanks_without_underflow() {
+        for amount in [3, u16::MAX] {
+            let mut s = Screen::new(5, 3, FG);
+            s.write_row(0, "one", 1000);
+            s.write_row(1, "two", 1000);
+            s.write_row(2, "three", 1000);
+
+            s.scroll_up(0, 2, amount, 0);
+
+            for row in 0..3 {
+                assert_eq!(s.cell(0, row), None, "row {row} survived scroll {amount}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -658,7 +867,10 @@ mod repaint_tests {
         for row in 0..10 {
             s.write_row(row, "bbbbbbbbbbbbbbbbbbbb", 5000);
         }
-        assert!(s.finish_batch(), "a whole-grid rewrite should count as a repaint");
+        assert!(
+            s.finish_batch(),
+            "a whole-grid rewrite should count as a repaint"
+        );
 
         for row in 0..10 {
             assert_eq!(
@@ -680,7 +892,10 @@ mod repaint_tests {
         for row in 0..10 {
             s.write_row(row, "first appearance!!!!", 1000);
         }
-        assert!(!s.finish_batch(), "first writes must not count as a repaint");
+        assert!(
+            !s.finish_batch(),
+            "first writes must not count as a repaint"
+        );
         assert_eq!(
             animated(&s, 0, 0) & flags::MORPH,
             flags::MORPH,
@@ -729,7 +944,10 @@ mod repaint_tests {
 
         s.begin_batch();
         s.write_row(0, "Xbbbbbbbbbbbbbbbbbbb", 3000);
-        assert!(!s.finish_batch(), "the previous repaint leaked into this batch");
+        assert!(
+            !s.finish_batch(),
+            "the previous repaint leaked into this batch"
+        );
         assert_ne!(animated(&s, 0, 0), 0, "the small change lost its animation");
     }
 }
@@ -755,7 +973,10 @@ mod batch_dedup_tests {
             counted <= 20,
             "counted {counted} rewrites on a 20-column row — duplicates are not deduped"
         );
-        assert!(!s.finish_batch(), "repeated small writes tripped the repaint gate");
+        assert!(
+            !s.finish_batch(),
+            "repeated small writes tripped the repaint gate"
+        );
     }
 
     #[test]
@@ -777,5 +998,153 @@ mod batch_dedup_tests {
             "counted {} of 200 cells",
             s.batch_rewrite_count()
         );
+    }
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    const FG: u32 = 0xefec_e7ff;
+
+    #[test]
+    fn a_character_becoming_a_space_is_a_deletion() {
+        let mut s = Screen::new(20, 4, FG);
+        s.write_row(0, "abc", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.put(2, 0, ' ', FG, 0, 0, 2000);
+        s.finish_batch();
+        assert_eq!(
+            s.deletions(),
+            &[Deletion {
+                col: 2,
+                row: 0,
+                ch: 'c',
+                fg: FG,
+            }]
+        );
+    }
+
+    #[test]
+    fn writing_a_character_is_not_a_deletion() {
+        let mut s = Screen::new(20, 4, FG);
+        s.begin_batch();
+        s.write_row(0, "abc", 1000);
+        assert!(
+            s.deletions().is_empty(),
+            "a first write reported a deletion"
+        );
+
+        s.finish_batch();
+        s.begin_batch();
+        s.put(0, 0, 'z', FG, 0, 0, 2000);
+        assert!(
+            s.deletions().is_empty(),
+            "a replacement reported a deletion"
+        );
+    }
+
+    #[test]
+    fn the_alternate_screen_does_not_spawn_decay() {
+        // EFFECTS §7 gates the application-clears case; a TUI would be a blizzard.
+        let mut s = Screen::new(20, 4, FG);
+        s.set_mode(ScreenMode::Alternate);
+        s.write_row(0, "abc", 1000);
+        s.finish_batch();
+        s.begin_batch();
+        s.put(0, 0, ' ', FG, 0, 0, 2000);
+        s.finish_batch();
+        assert!(s.deletions().is_empty());
+    }
+
+    #[test]
+    fn a_repaint_discards_its_deletions() {
+        let mut s = Screen::new(20, 10, FG);
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for row in 0..10 {
+            s.write_row(row, "", 2000);
+        }
+        assert!(s.finish_batch(), "clearing the grid should be a repaint");
+        assert!(
+            s.deletions().is_empty(),
+            "a repaint kept {} deletions",
+            s.deletions().len()
+        );
+    }
+
+    #[test]
+    fn deletions_are_drained_each_update() {
+        let mut s = Screen::new(20, 4, FG);
+        s.write_row(0, "abc", 1000);
+        s.finish_batch();
+        s.begin_batch();
+        s.put(0, 0, ' ', FG, 0, 0, 2000);
+        s.finish_batch();
+        assert_eq!(s.deletions().len(), 1);
+        s.begin_batch();
+        assert!(
+            s.deletions().is_empty(),
+            "deletions leaked into the next update"
+        );
+    }
+
+    #[test]
+    fn erase_and_delete_commands_capture_the_removed_character_and_colour() {
+        let red = 0xff00_00ff;
+        let mut s = Screen::new(20, 4, FG);
+        s.put(0, 0, 'a', red, 0, 0, 1000);
+        s.put(1, 0, 'b', FG, 0, 0, 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.erase_cells(0, 0, 1, 0);
+        s.delete_cells(0, 1, 1, 0);
+        s.finish_batch();
+
+        assert!(s.deletions().contains(&Deletion {
+            col: 0,
+            row: 0,
+            ch: 'a',
+            fg: red,
+        }));
+        assert!(s.deletions().contains(&Deletion {
+            col: 1,
+            row: 0,
+            ch: 'b',
+            fg: FG,
+        }));
+    }
+
+    #[test]
+    fn clearing_and_refilling_a_cell_in_one_batch_is_not_a_deletion() {
+        let mut s = Screen::new(20, 4, FG);
+        s.write_row(0, "a", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.erase_cells(0, 0, 1, 0);
+        s.put(0, 0, 'a', FG, 0, 0, 2000);
+        s.finish_batch();
+        assert!(s.deletions().is_empty());
+    }
+
+    #[test]
+    fn scrolling_does_not_turn_moved_text_into_decay() {
+        let mut s = Screen::new(20, 4, FG);
+        s.write_row(0, "one", 1000);
+        s.write_row(1, "two", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.scroll_up(0, 3, 1, 0);
+        s.finish_batch();
+        assert!(s.deletions().is_empty());
     }
 }

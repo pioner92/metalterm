@@ -12,8 +12,8 @@ pub mod term;
 pub mod theme;
 
 pub use pty::{Pty, WinSize};
+pub use screen::{BatchAnimations, Deletion, Screen, ScreenMode, flags};
 pub use session::Session;
-pub use screen::{Screen, ScreenMode, flags};
 pub use source::{GridSource, SourceCell, StaticGrid};
 pub use term::Term;
 pub use theme::{THEMES, Theme, default_theme};

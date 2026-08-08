@@ -5,15 +5,15 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLDevice, MTLOrigin, MTLPixelFormat,
-    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPipelineState, MTLResource,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBlitCommandEncoder, MTLBuffer, MTLDevice, MTLOrigin, MTLPixelFormat, MTLPrimitiveType,
+    MTLRegion, MTLRenderCommandEncoder, MTLRenderPipelineState, MTLResource, MTLResourceOptions,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
 use mt_atlas::{ATLAS_SIZE, Atlas, GlyphEntry, Upload};
 
-use crate::grid::{CellInstance, RowInfo, Uniforms};
 use crate::gpu::{Gpu, GpuError};
+use crate::grid::{CellInstance, RowInfo, Uniforms};
 
 /// Frames in flight. The CPU must not overwrite a buffer the GPU is still reading.
 pub const FRAMES_IN_FLIGHT: usize = 3;
@@ -24,17 +24,22 @@ type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 pub struct TextResources {
     pub atlas_texture: Texture,
-    glyph_buffer: Buffer,
-    glyph_capacity: usize,
-    glyph_uploaded: usize,
-    row_buffer: Buffer,
-    row_capacity: usize,
+    glyph_buffers: Vec<Buffer>,
+    glyph_capacities: [usize; FRAMES_IN_FLIGHT],
+    glyph_uploaded: [usize; FRAMES_IN_FLIGHT],
+    row_buffers: Vec<Buffer>,
+    row_capacities: [usize; FRAMES_IN_FLIGHT],
     instances: Vec<Buffer>,
     instance_capacity: usize,
     bg_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
     cursor_pipeline: Pipeline,
-    cursor_buffer: Buffer,
+    decay_pipeline: Pipeline,
+    decay_buffers: Vec<Buffer>,
+    decay_generations: [u64; FRAMES_IN_FLIGHT],
+    decay_counts: [usize; FRAMES_IN_FLIGHT],
+    atlas_staging: Vec<Buffer>,
+    atlas_staging_capacities: [usize; FRAMES_IN_FLIGHT],
     /// Bytes written to GPU-visible memory this frame. The counter that keeps the
     /// architecture honest — it must read 0 on an idle terminal (RENDERER §11).
     bytes_uploaded: u32,
@@ -58,14 +63,49 @@ impl TextResources {
         // The caret is a plain rect, so it reuses the solid-quad pipeline.
         let cursor_pipeline =
             gpu.pipeline("cell.cursor", "quad_vertex", "quad_fragment", format, true)?;
-        let cursor_buffer = make_buffer(gpu, size_of::<CursorQuad>(), "mt.cursor")?;
+        let decay_pipeline =
+            gpu.pipeline("cell.decay", "decay_vertex", "decay_fragment", format, true)?;
+        let mut decay_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
+        for slot in 0..FRAMES_IN_FLIGHT {
+            decay_buffers.push(make_buffer(
+                gpu,
+                crate::decay::POOL * size_of::<crate::decay::Particle>(),
+                &format!("mt.decay.{slot}"),
+            )?);
+        }
+        let atlas_staging_capacity = 64 * 1024;
+        let atlas_staging = (0..FRAMES_IN_FLIGHT)
+            .map(|i| {
+                make_buffer(
+                    gpu,
+                    atlas_staging_capacity,
+                    &format!("mt.atlas.staging.{i}"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let glyph_capacity = 1024;
         let row_capacity = 256;
         let instance_capacity = 8192;
 
-        let glyph_buffer = make_buffer(gpu, glyph_capacity * size_of::<GlyphEntry>(), "mt.glyphs")?;
-        let row_buffer = make_buffer(gpu, row_capacity * size_of::<RowInfo>(), "mt.rows")?;
+        let glyph_buffers = (0..FRAMES_IN_FLIGHT)
+            .map(|i| {
+                make_buffer(
+                    gpu,
+                    glyph_capacity * size_of::<GlyphEntry>(),
+                    &format!("mt.glyphs.{i}"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let row_buffers = (0..FRAMES_IN_FLIGHT)
+            .map(|i| {
+                make_buffer(
+                    gpu,
+                    row_capacity * size_of::<RowInfo>(),
+                    &format!("mt.rows.{i}"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let instances = (0..FRAMES_IN_FLIGHT)
             .map(|i| {
                 make_buffer(
@@ -78,17 +118,22 @@ impl TextResources {
 
         Ok(Self {
             atlas_texture,
-            glyph_buffer,
-            glyph_capacity,
-            glyph_uploaded: 0,
-            row_buffer,
-            row_capacity,
+            glyph_buffers,
+            glyph_capacities: [glyph_capacity; FRAMES_IN_FLIGHT],
+            glyph_uploaded: [0; FRAMES_IN_FLIGHT],
+            row_buffers,
+            row_capacities: [row_capacity; FRAMES_IN_FLIGHT],
             instances,
             instance_capacity,
             bg_pipeline,
             glyph_pipeline,
             cursor_pipeline,
-            cursor_buffer,
+            decay_pipeline,
+            decay_buffers,
+            decay_generations: [u64::MAX; FRAMES_IN_FLIGHT],
+            decay_counts: [0; FRAMES_IN_FLIGHT],
+            atlas_staging,
+            atlas_staging_capacities: [atlas_staging_capacity; FRAMES_IN_FLIGHT],
             bytes_uploaded: 0,
         })
     }
@@ -111,26 +156,49 @@ impl TextResources {
         encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
         uploads: &[Upload],
     ) -> bool {
+        self.upload_atlas_for_slot(gpu, encoder, 0, uploads)
+    }
+
+    pub fn upload_atlas_for_slot(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+        slot: usize,
+        uploads: &[Upload],
+    ) -> bool {
         if uploads.is_empty() {
             return false;
         }
+        let slot = slot % FRAMES_IN_FLIGHT;
+        const ALIGNMENT: usize = 256;
+        let aligned = |n: usize| (n + ALIGNMENT - 1) & !(ALIGNMENT - 1);
+        let needed: usize = uploads
+            .iter()
+            .map(|upload| aligned(upload.coverage.len()))
+            .sum();
+        if needed > self.atlas_staging_capacities[slot] {
+            let capacity = needed.next_power_of_two();
+            let Ok(staging) = make_buffer(gpu, capacity, &format!("mt.atlas.staging.{slot}"))
+            else {
+                return false;
+            };
+            self.atlas_staging[slot] = staging;
+            self.atlas_staging_capacities[slot] = capacity;
+        }
+
+        let staging = &self.atlas_staging[slot];
+        let mut offset = 0;
         for upload in uploads {
             let len = upload.coverage.len();
-            let Some(staging) = gpu.device.newBufferWithLength_options(
-                len,
-                MTLResourceOptions::StorageModeShared,
-            ) else {
-                continue;
-            };
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     upload.coverage.as_ptr(),
-                    staging.contents().as_ptr().cast::<u8>(),
+                    staging.contents().as_ptr().cast::<u8>().add(offset),
                     len,
                 );
                 encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                    &staging,
-                    0,
+                    staging,
+                    offset,
                     upload.width as usize,
                     len,
                     MTLSize { width: upload.width as usize, height: upload.height as usize, depth: 1 },
@@ -141,6 +209,7 @@ impl TextResources {
                 );
             }
             self.bytes_uploaded = self.bytes_uploaded.saturating_add(len as u32);
+            offset += aligned(len);
         }
         true
     }
@@ -149,47 +218,77 @@ impl TextResources {
     ///
     /// The table only ever grows, so this uploads the tail rather than the whole thing.
     pub fn sync_glyph_table(&mut self, gpu: &Gpu, atlas: &Atlas) -> Result<(), GpuError> {
+        self.sync_glyph_table_for_slot(gpu, 0, atlas)
+    }
+
+    pub fn sync_glyph_table_for_slot(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        atlas: &Atlas,
+    ) -> Result<(), GpuError> {
+        let slot = slot % FRAMES_IN_FLIGHT;
         let entries = atlas.entries();
-        if entries.len() <= self.glyph_uploaded {
+        if entries.len() <= self.glyph_uploaded[slot] {
             return Ok(());
         }
-        if entries.len() > self.glyph_capacity {
+        if entries.len() > self.glyph_capacities[slot] {
             let capacity = entries.len().next_power_of_two();
-            self.glyph_buffer =
-                make_buffer(gpu, capacity * size_of::<GlyphEntry>(), "mt.glyphs")?;
-            self.glyph_capacity = capacity;
+            self.glyph_buffers[slot] = make_buffer(
+                gpu,
+                capacity * size_of::<GlyphEntry>(),
+                &format!("mt.glyphs.{slot}"),
+            )?;
+            self.glyph_capacities[slot] = capacity;
             // A fresh buffer has none of the old contents.
-            self.glyph_uploaded = 0;
+            self.glyph_uploaded[slot] = 0;
         }
 
-        let start = self.glyph_uploaded;
+        let start = self.glyph_uploaded[slot];
         let count = entries.len() - start;
         let bytes = count * size_of::<GlyphEntry>();
         unsafe {
-            let dst = self
-                .glyph_buffer
+            let dst = self.glyph_buffers[slot]
                 .contents()
                 .as_ptr()
                 .cast::<GlyphEntry>()
                 .add(start);
             std::ptr::copy_nonoverlapping(entries[start..].as_ptr(), dst, count);
         }
-        self.glyph_uploaded = entries.len();
+        self.glyph_uploaded[slot] = entries.len();
         self.bytes_uploaded = self.bytes_uploaded.saturating_add(bytes as u32);
         Ok(())
     }
 
+    pub fn reset_glyph_tables(&mut self) {
+        self.glyph_uploaded.fill(0);
+    }
+
     pub fn write_rows(&mut self, gpu: &Gpu, rows: &[RowInfo]) -> Result<(), GpuError> {
-        if rows.len() > self.row_capacity {
+        self.write_rows_for_slot(gpu, 0, rows)
+    }
+
+    pub fn write_rows_for_slot(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        rows: &[RowInfo],
+    ) -> Result<(), GpuError> {
+        let slot = slot % FRAMES_IN_FLIGHT;
+        if rows.len() > self.row_capacities[slot] {
             let capacity = rows.len().next_power_of_two();
-            self.row_buffer = make_buffer(gpu, capacity * size_of::<RowInfo>(), "mt.rows")?;
-            self.row_capacity = capacity;
+            self.row_buffers[slot] = make_buffer(
+                gpu,
+                capacity * size_of::<RowInfo>(),
+                &format!("mt.rows.{slot}"),
+            )?;
+            self.row_capacities[slot] = capacity;
         }
         let bytes = std::mem::size_of_val(rows);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 rows.as_ptr(),
-                self.row_buffer.contents().as_ptr().cast::<RowInfo>(),
+                self.row_buffers[slot].contents().as_ptr().cast::<RowInfo>(),
                 rows.len(),
             );
         }
@@ -207,7 +306,7 @@ impl TextResources {
         slot: usize,
         cells: &[CellInstance],
         cols: u16,
-        rows: &[u16],
+        rows: &mut Vec<u16>,
     ) -> Result<(), GpuError> {
         if rows.is_empty() {
             return Ok(());
@@ -223,18 +322,17 @@ impl TextResources {
             .as_ptr()
             .cast::<CellInstance>();
 
-        let mut sorted: Vec<u16> = rows.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
+        rows.sort_unstable();
+        rows.dedup();
 
         let mut i = 0;
-        while i < sorted.len() {
+        while i < rows.len() {
             // Coalesce a run of consecutive rows into one copy.
-            let first = sorted[i];
+            let first = rows[i];
             let mut last = first;
-            while i + 1 < sorted.len() && sorted[i + 1] == last + 1 {
+            while i + 1 < rows.len() && rows[i + 1] == last + 1 {
                 i += 1;
-                last = sorted[i];
+                last = rows[i];
             }
             i += 1;
 
@@ -305,12 +403,13 @@ impl TextResources {
         if instance_count == 0 {
             return 0;
         }
-        let cells = &self.instances[slot % FRAMES_IN_FLIGHT];
+        let slot = slot % FRAMES_IN_FLIGHT;
+        let cells = &self.instances[slot];
 
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(Some(cells), 0, 0);
-            encoder.setVertexBuffer_offset_atIndex(Some(&self.glyph_buffer), 0, 1);
-            encoder.setVertexBuffer_offset_atIndex(Some(&self.row_buffer), 0, 2);
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.glyph_buffers[slot]), 0, 1);
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.row_buffers[slot]), 0, 2);
             encoder.setVertexBytes_length_atIndex(
                 std::ptr::NonNull::from(uniforms).cast(),
                 size_of::<Uniforms>(),
@@ -370,16 +469,17 @@ impl TextResources {
         quad: CursorQuad,
         viewport: [f32; 2],
     ) -> u32 {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &quad,
-                self.cursor_buffer.contents().as_ptr().cast::<CursorQuad>(),
-                1,
-            );
-        }
         encoder.setRenderPipelineState(&self.cursor_pipeline);
         unsafe {
-            encoder.setVertexBuffer_offset_atIndex(Some(&self.cursor_buffer), 0, 0);
+            // Inline rather than a buffer: at 32 bytes this is well inside the
+            // `setVertexBytes` limit, and a single shared buffer would be rewritten by
+            // the CPU while an earlier in-flight frame is still reading it — the exact
+            // hazard the triple-buffered instance ring exists to avoid.
+            encoder.setVertexBytes_length_atIndex(
+                std::ptr::NonNull::from(&quad).cast(),
+                size_of::<CursorQuad>(),
+                0,
+            );
             encoder.setVertexBytes_length_atIndex(
                 std::ptr::NonNull::from(&viewport).cast(),
                 size_of_val(&viewport),
@@ -390,6 +490,68 @@ impl TextResources {
                 0,
                 4,
                 1,
+            );
+        }
+        1
+    }
+}
+
+impl TextResources {
+    /// Brings one in-flight slot to the current particle generation. Each slot owns a
+    /// buffer, so the CPU never overwrites particles an earlier GPU frame is reading.
+    pub fn sync_particles(
+        &mut self,
+        slot: usize,
+        particles: &[crate::decay::Particle],
+        generation: u64,
+    ) {
+        let slot = slot % FRAMES_IN_FLIGHT;
+        if self.decay_generations[slot] == generation {
+            return;
+        }
+        let bytes = std::mem::size_of_val(particles);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                particles.as_ptr(),
+                self.decay_buffers[slot]
+                    .contents()
+                    .as_ptr()
+                    .cast::<crate::decay::Particle>(),
+                particles.len(),
+            );
+        }
+        self.decay_generations[slot] = generation;
+        self.decay_counts[slot] = particles.len();
+        self.bytes_uploaded = self.bytes_uploaded.saturating_add(bytes as u32);
+    }
+
+    /// Draws the decay pool. Returns the draw count.
+    pub fn encode_decay(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        uniforms: &crate::decay::DecayUniforms,
+    ) -> u32 {
+        let slot = slot % FRAMES_IN_FLIGHT;
+        let count = self.decay_counts[slot];
+        if count == 0 {
+            return 0;
+        }
+        encoder.setRenderPipelineState(&self.decay_pipeline);
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.decay_buffers[slot]), 0, 0);
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.glyph_buffers[slot]), 0, 1);
+            encoder.setVertexBytes_length_atIndex(
+                std::ptr::NonNull::from(uniforms).cast(),
+                size_of::<crate::decay::DecayUniforms>(),
+                2,
+            );
+            encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                count,
             );
         }
         1
@@ -445,9 +607,9 @@ pub fn clear_atlas(
     texture: &ProtocolObject<dyn MTLTexture>,
 ) {
     let row = ATLAS_SIZE as usize;
-    let Some(zeros) =
-        gpu.device
-            .newBufferWithLength_options(row * row, MTLResourceOptions::StorageModeShared)
+    let Some(zeros) = gpu
+        .device
+        .newBufferWithLength_options(row * row, MTLResourceOptions::StorageModeShared)
     else {
         return;
     };

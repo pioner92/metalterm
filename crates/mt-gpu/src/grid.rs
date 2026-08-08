@@ -128,7 +128,8 @@ pub mod fx {
     pub const MORPH: u32 = 1 << 0;
     pub const FLASH: u32 = 1 << 1;
     pub const CURSOR: u32 = 1 << 2;
-    pub const ALL: u32 = MORPH | FLASH | CURSOR;
+    pub const DECAY: u32 = 1 << 3;
+    pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY;
 }
 
 /// Default INTENSITY (EFFECTS preamble: range 0…1.8, default 1.0).
@@ -171,6 +172,10 @@ pub struct GridLayout {
     pub chrome_top: f64,
     pub chrome_bottom: f64,
     pub baseline: f64,
+    /// Font ascent and descent, device pixels. The caret spans these rather than a
+    /// fraction of the cell, so it lines up with the glyphs.
+    pub ascent: f64,
+    pub descent: f64,
     pub viewport: [f64; 2],
 }
 
@@ -227,6 +232,8 @@ impl GridLayout {
             chrome_top,
             chrome_bottom,
             baseline: font.baseline() * scale,
+            ascent: font.ascent() * scale,
+            descent: font.descent() * scale,
             viewport: [width_px, height_px],
         }
     }

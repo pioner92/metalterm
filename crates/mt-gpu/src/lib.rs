@@ -6,6 +6,7 @@
 
 pub mod cadence;
 pub mod counters;
+pub mod decay;
 pub mod gpu;
 pub mod grid;
 pub mod hud;
@@ -16,7 +17,8 @@ pub mod text;
 
 pub use cadence::{Cadence, Pacer};
 pub use gpu::{DRAWABLE_FORMAT, Gpu, GpuError, metallib_path};
+pub use decay::{DecayPool, DecayUniforms, Particle};
 pub use grid::{CellInstance, GridLayout, RowInfo, Uniforms, fx};
-pub use motion::{Clock, Cursor};
+pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use hud::{FrameStats, Hud};
 pub use renderer::{Renderer, RendererError, rgb_bytes, srgb_to_linear, theme_bg_srgb};

@@ -14,18 +14,19 @@ use objc2_metal::{
 use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, Font, FontError};
-use mt_core::{GridSource, Session, Theme, WinSize, default_theme};
+use mt_core::{BatchAnimations, Deletion, GridSource, Session, Theme, WinSize, default_theme};
 
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
+use crate::decay::{DecayOrigins, DecayPool, DecayUniforms};
 use crate::gpu::{DRAWABLE_FORMAT, Gpu, GpuError};
+#[allow(unused_imports)]
+use crate::grid::DEFAULT_INTENSITY;
 use crate::grid::{
     CellInstance, GridLayout, RowInfo, build_instance_rows, build_instances, fx, rgba8,
 };
-#[allow(unused_imports)]
-use crate::grid::DEFAULT_INTENSITY;
-use crate::motion::{Clock, Cursor};
 use crate::hud::{FrameStats, Hud};
+use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
 use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 
 /// The exact piecewise sRGB transfer function.
@@ -67,12 +68,42 @@ pub fn clear_color_srgb() -> [u8; 3] {
     }
 }
 
+/// Unpacks an sRGB `0xRRGGBBAA` into linear premultiplication-ready components.
+fn linear_rgba(c: u32) -> [f32; 4] {
+    [
+        srgb_to_linear((c >> 24) as u8) as f32,
+        srgb_to_linear((c >> 16) as u8) as f32,
+        srgb_to_linear((c >> 8) as u8) as f32,
+        1.0,
+    ]
+}
+
 fn shell_name() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
 
 /// How long the GPU↔CPU clock correlation stays good enough.
 const RESYNC_INTERVAL: f64 = 1.0;
+const MORPH_DURATION: f64 = 0.150;
+const MORPH_STAGGER: f64 = 0.008;
+const MORPH_SHORT_DURATION: f64 = 0.130;
+const FLASH_DURATION: f64 = 0.620;
+
+fn animation_duration(animations: BatchAnimations, flags_mask: u32, motion_enabled: bool) -> f64 {
+    let mut duration: f64 = 0.0;
+    if motion_enabled && flags_mask & fx::MORPH != 0 {
+        if let Some(col) = animations.max_morph_col {
+            duration = duration.max(MORPH_DURATION + f64::from(col) * MORPH_STAGGER);
+        }
+        if animations.short_morph {
+            duration = duration.max(MORPH_SHORT_DURATION);
+        }
+    }
+    if flags_mask & fx::FLASH != 0 && animations.flash {
+        duration = duration.max(FLASH_DURATION);
+    }
+    duration
+}
 
 #[derive(Debug)]
 pub enum RendererError {
@@ -119,6 +150,7 @@ pub struct Renderer {
     /// Rows each slot has not yet received. A row changes once but must be copied into
     /// all three buffers, once each, as their turns come round.
     slot_rows: [Vec<u16>; FRAMES_IN_FLIGHT],
+    changed_rows_scratch: Vec<u16>,
     /// Set until the atlas texture has been zeroed once.
     atlas_needs_clear: bool,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
@@ -140,12 +172,14 @@ pub struct Renderer {
     pub intensity: f32,
     /// False under Reduce Motion.
     pub motion_enabled: bool,
+    pub cursor_shape: CursorShape,
+    decay: DecayPool,
     scramble_built_for: Option<(u32, u32)>,
     last_frame_time: f64,
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
     pub theme: Theme,
     clear_srgb: [u8; 3],
-    timer: GpuTimer,
+    timers: Vec<GpuTimer>,
     last_resync: f64,
     frame_index: usize,
     /// The command buffer most recently submitted for each slot. Writing a slot waits
@@ -153,13 +187,18 @@ pub struct Renderer {
     /// expressed with the objects we already hold rather than a semaphore and a block.
     in_flight: Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
     dropped_drawables: u32,
+    last_dirty_rows: u32,
+    queue_high_water: u32,
+    parse_ms: f64,
 }
 
 impl Renderer {
     pub fn new(scale: f64) -> Result<Self, RendererError> {
         let gpu = Gpu::new()?;
-        let timer = GpuTimer::new(&gpu.device);
-        if !timer.is_available() {
+        let timers: Vec<GpuTimer> = (0..FRAMES_IN_FLIGHT)
+            .map(|_| GpuTimer::new(&gpu.device))
+            .collect();
+        if timers.iter().all(|timer| !timer.is_available()) {
             eprintln!("mt-gpu: device exposes no timestamp counter set; GPU timings will read 0");
         }
 
@@ -195,6 +234,7 @@ impl Renderer {
             grid_dirty: true,
             slot_dirty: [true; FRAMES_IN_FLIGHT],
             slot_rows: [const { Vec::new() }; FRAMES_IN_FLIGHT],
+            changed_rows_scratch: Vec::new(),
             atlas_needs_clear: true,
             needs_warm: true,
             session: None,
@@ -207,20 +247,28 @@ impl Renderer {
             flags_mask: fx::ALL,
             intensity: crate::grid::DEFAULT_INTENSITY,
             motion_enabled: true,
+            cursor_shape: std::env::var("MT_CURSOR")
+                .ok()
+                .and_then(|v| CursorShape::parse(&v))
+                .unwrap_or_default(),
+            decay: DecayPool::new(),
             scramble_built_for: None,
             last_frame_time: 0.0,
             theme: default_theme(),
             clear_srgb: clear_color_srgb(),
-            timer,
+            timers,
             last_resync: f64::NEG_INFINITY,
             frame_index: 0,
             in_flight: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
             dropped_drawables: 0,
+            last_dirty_rows: 0,
+            queue_high_water: 0,
+            parse_ms: 0.0,
         })
     }
 
     pub fn gpu_timing_available(&self) -> bool {
-        self.timer.is_available()
+        self.timers.iter().any(GpuTimer::is_available)
     }
 
     pub fn layout(&self) -> &GridLayout {
@@ -228,7 +276,23 @@ impl Renderer {
     }
 
     /// Recomputes the grid for a new drawable size.
-    pub fn resize(&mut self, width_px: f64, height_px: f64) {
+    pub fn resize(&mut self, width_px: f64, height_px: f64, scale: f64) {
+        if (self.atlas.font().scale() - scale).abs() > f64::EPSILON {
+            match Font::new(self.atlas.font().size(), scale) {
+                Ok(font) => {
+                    self.atlas = Atlas::new(font);
+                    self.text.reset_glyph_tables();
+                    self.atlas_needs_clear = true;
+                    self.needs_warm = true;
+                    self.scramble_built_for = None;
+                    self.decay.clear();
+                    self.mark_dirty();
+                }
+                Err(error) => {
+                    eprintln!("mt-gpu: could not rebuild font for {scale}x scale: {error}")
+                }
+            }
+        }
         let layout = GridLayout::new(&self.atlas, width_px, height_px);
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
@@ -236,12 +300,19 @@ impl Renderer {
             self.layout = layout;
             self.mark_dirty();
         }
+        let size = self.win_size();
+        if let Some(session) = &mut self.session
+            && (session.cols(), session.rows()) != (size.cols, size.rows)
+        {
+            session.resize(size);
+        }
     }
 
     /// Starts the animation clock. Called once the first real frame arrives, so the
     /// epoch is not the process start.
     pub fn start_clock(&mut self, now: f64) {
         self.clock = Clock::new(now);
+        self.cursor.set_epoch(now);
         self.last_frame_time = now;
     }
 
@@ -305,8 +376,68 @@ impl Renderer {
             .filter(|t| !t.is_empty())
     }
 
+    pub fn application_cursor(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(Session::application_cursor)
+    }
+
     pub fn note_keystroke(&mut self, now: f64) {
         self.cursor.note_keystroke(now);
+    }
+
+    /// Advances terminal state without acquiring a drawable or touching an in-flight
+    /// frame slot. Called on every display-link tick, including Idle and Suspended, so
+    /// delayed PTY output can wake the renderer and an occluded window keeps applying
+    /// backpressure instead of accumulating an 8 MiB queue.
+    pub fn poll_session(&mut self, now: f64) {
+        self.clock.tick(now);
+
+        let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
+        changed_rows.clear();
+        self.last_dirty_rows = 0;
+        let mut deletions = Vec::new();
+        if let Some(session) = &mut self.session {
+            let update = session.pump(self.clock.time_ms());
+            if update.changed {
+                session.take_dirty_rows_into(&mut changed_rows);
+                self.pacer.note_activity(now);
+            }
+            let animation =
+                animation_duration(update.animations, self.flags_mask, self.motion_enabled);
+            if animation > 0.0 {
+                self.pacer.note_animation(now, animation);
+            }
+            if update.bell || update.title_changed {
+                self.pacer.note_activity(now);
+            }
+            deletions = session.take_deletions();
+            self.last_batch_rewrites = session.max_batch_rewrites;
+            self.repaints = session.repaints;
+            self.batches = session.batches;
+            self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
+            self.parse_ms = session.last_parse_ms;
+        }
+
+        if self.flags_mask & fx::DECAY != 0 && self.motion_enabled && !deletions.is_empty() {
+            self.spawn_decay(now, deletions);
+        }
+
+        if !changed_rows.is_empty() {
+            self.last_dirty_rows = changed_rows.len().min(u32::MAX as usize) as u32;
+            if let Some(session) = &self.session {
+                build_instance_rows(
+                    &mut self.atlas,
+                    &self.layout,
+                    session,
+                    &changed_rows,
+                    &mut self.cells,
+                );
+            }
+            self.mark_rows_dirty(&changed_rows);
+        }
+        changed_rows.clear();
+        self.changed_rows_scratch = changed_rows;
     }
 
     /// Everything is stale: resize, first paint, a new glyph table.
@@ -327,11 +458,8 @@ impl Renderer {
 
     fn rebuild_grid(&mut self) {
         if self.needs_warm {
-            let buckets = Atlas::reachable_buckets(
-                self.layout.pad_x,
-                self.layout.cell_w,
-                self.layout.cols,
-            );
+            let buckets =
+                Atlas::reachable_buckets(self.layout.pad_x, self.layout.cell_w, self.layout.cols);
             self.atlas.warm_buckets(' '..='~', &buckets);
             self.needs_warm = false;
         }
@@ -397,8 +525,9 @@ impl Renderer {
     /// upload nothing but uniforms (RENDERER §3).
     fn upload_grid(&mut self, slot: usize) -> Result<(), GpuError> {
         if self.slot_dirty[slot] {
-            self.text.sync_glyph_table(&self.gpu, &self.atlas)?;
-            self.text.write_rows(&self.gpu, &self.rows)?;
+            self.text
+                .sync_glyph_table_for_slot(&self.gpu, slot, &self.atlas)?;
+            self.text.write_rows_for_slot(&self.gpu, slot, &self.rows)?;
             self.text.write_instances(&self.gpu, slot, &self.cells)?;
             self.slot_dirty[slot] = false;
             self.slot_rows[slot].clear();
@@ -406,10 +535,18 @@ impl Renderer {
         }
 
         if !self.slot_rows[slot].is_empty() {
-            self.text.sync_glyph_table(&self.gpu, &self.atlas)?;
-            let rows = std::mem::take(&mut self.slot_rows[slot]);
             self.text
-                .write_instance_rows(&self.gpu, slot, &self.cells, self.layout.cols, &rows)?;
+                .sync_glyph_table_for_slot(&self.gpu, slot, &self.atlas)?;
+            let mut rows = std::mem::take(&mut self.slot_rows[slot]);
+            self.text.write_instance_rows(
+                &self.gpu,
+                slot,
+                &self.cells,
+                self.layout.cols,
+                &mut rows,
+            )?;
+            rows.clear();
+            self.slot_rows[slot] = rows;
         }
         Ok(())
     }
@@ -421,65 +558,38 @@ impl Renderer {
 
         // Do not touch a buffer the GPU may still be reading.
         self.wait_for_slot(slot);
-        let gpu_ms = self.timer.last_ms();
+        let gpu_ms = self.timers[slot].last_ms();
 
         if now - self.last_resync > RESYNC_INTERVAL {
-            self.timer.resync(&self.gpu.device);
+            for timer in &mut self.timers {
+                timer.resync(&self.gpu.device);
+            }
             self.last_resync = now;
         }
 
         // ---- advance the animation state ----
         let dt = (now - self.last_frame_time).clamp(0.0, 0.048);
         self.last_frame_time = now;
-        self.clock.tick(now);
-
         self.ensure_scramble_strip();
 
-        // Drain the pty into the terminal, then pick up whatever rows it touched.
-        let mut changed = Vec::new();
-        if let Some(session) = &mut self.session {
-            if session.pump(self.clock.time_ms()) {
-                changed = session.take_dirty_rows();
-                // Morph runs 150 ms plus the column stagger; flash 620 ms.
-                self.pacer.note_animation(now, 0.62);
-            }
-            if session.has_pending() {
-                self.pacer.note_activity(now);
-            }
-            self.last_batch_rewrites = session.max_batch_rewrites;
-            self.repaints = session.repaints;
-            self.batches = session.batches;
-        }
-
-        if !changed.is_empty() {
-            // Rebuild just those rows in the CPU-side buffer, then let each slot pick
-            // them up on its turn (RENDERER §3).
-            if let Some(session) = &self.session {
-                build_instance_rows(
-                    &mut self.atlas,
-                    &self.layout,
-                    session,
-                    &changed,
-                    &mut self.cells,
-                );
-            }
-            self.mark_rows_dirty(&changed);
-        }
-
-        let (ccol, crow) = self
-            .session
-            .as_ref()
-            .map_or((0, 0), Session::cursor);
+        let (ccol, crow) = self.session.as_ref().map_or((0, 0), Session::cursor);
         self.cursor.move_to(ccol, crow);
-        self.cursor.set_easing(self.motion_enabled && self.flags_mask & fx::CURSOR != 0);
+        self.cursor
+            .set_easing(self.motion_enabled && self.flags_mask & fx::CURSOR != 0);
         self.cursor
             .update(now, dt, self.clock.blink_phase(), self.motion_enabled);
         // The blink is the only unbounded animator; wake for its transitions rather than
         // rendering continuously (RENDERER §1).
+        self.cursor
+            .set_blinks(self.session.as_ref().is_none_or(Session::cursor_visible));
         self.pacer
-            .set_next_blink(Some(self.cursor.next_blink_transition(now)));
+            .set_next_blink(self.cursor.next_blink_transition(now, self.motion_enabled));
 
         self.text.begin_frame();
+        if self.decay_live(now) {
+            self.text
+                .sync_particles(slot, self.decay.particles(), self.decay.generation());
+        }
         if self.grid_dirty {
             self.rebuild_grid();
         }
@@ -490,10 +600,6 @@ impl Renderer {
 
         // --- blit: atlas regions, only when new glyphs were rasterized this frame ---
         let uploads = self.atlas.take_uploads();
-        if !uploads.is_empty() {
-            // New glyphs mean a longer table; every slot's view of it is stale.
-            self.slot_dirty = [true; FRAMES_IN_FLIGHT];
-        }
         if (self.atlas_needs_clear || !uploads.is_empty())
             && let Some(blit) = cb.blitCommandEncoder()
         {
@@ -501,7 +607,8 @@ impl Renderer {
                 clear_atlas(&blit, &self.gpu, &self.text.atlas_texture);
                 self.atlas_needs_clear = false;
             }
-            self.text.upload_atlas(&self.gpu, &blit, &uploads);
+            self.text
+                .upload_atlas_for_slot(&self.gpu, &blit, slot, &uploads);
             blit.endEncoding();
         }
 
@@ -524,13 +631,25 @@ impl Renderer {
                 alpha: 1.0,
             });
         }
-        self.timer.attach(&rpd);
+        self.timers[slot].attach(&rpd);
 
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
             return;
         };
         let uniforms = self.uniforms();
         let mut draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
+
+        if self.decay_live(now) {
+            let du = DecayUniforms::new(
+                uniforms.viewport,
+                self.clock.time_ms(),
+                self.intensity,
+                self.flags_mask & fx::DECAY != 0 && self.motion_enabled,
+                self.layout.scale as f32,
+            );
+            draw_calls += self.text.encode_decay(&enc, slot, &du);
+        }
+
         if let Some(quad) = self.cursor_quad() {
             draw_calls += self.text.encode_cursor(&enc, quad, uniforms.viewport);
         }
@@ -547,11 +666,54 @@ impl Renderer {
             instances: self.cells.len() as u32,
             draw_calls,
             bytes_uploaded: self.text.bytes_uploaded(),
+            dirty_rows: self.last_dirty_rows,
+            particles: self.decay.particles().len().min(u32::MAX as usize) as u32,
+            queue_high_water: self.queue_high_water,
+            parse_ms: self.parse_ms,
             atlas_occupancy: self.atlas.occupancy(),
             atlas_evictions: self.atlas.evictions(),
             dropped_drawables: self.dropped_drawables,
-            ..Default::default()
         });
+    }
+
+    /// True while any particle is still alive, so the pass can be skipped entirely
+    /// once the last one has faded.
+    fn decay_live(&self, now: f64) -> bool {
+        now < self.decay.live_until
+    }
+
+    /// Turns the terminal's deletions into decay bursts.
+    fn spawn_decay(&mut self, now: f64, deletions: Vec<Deletion>) {
+        let l = self.layout;
+        let time_ms = self.clock.time_ms();
+        let scale = l.scale as f32;
+
+        let mut longest = 0.0f32;
+        for deletion in deletions {
+            let (col, row, ch) = (deletion.col, deletion.row, deletion.ch);
+            if col >= l.cols || row >= l.rows {
+                continue;
+            }
+            let (pen_x, bucket) = Atlas::split_pen(l.column_x(col));
+            let glyph = self.atlas.index_for(ch, bucket);
+            let row_y = l.row_y(row);
+            longest = longest.max(self.decay.spawn(
+                DecayOrigins {
+                    glyph: [pen_x as f32, (row_y + l.baseline) as f32],
+                    fragments: [l.column_x(col) as f32, row_y as f32],
+                },
+                [l.cell_w as f32, l.cell_h as f32],
+                scale,
+                glyph,
+                time_ms,
+                linear_rgba(deletion.fg),
+            ));
+        }
+
+        if longest > 0.0 {
+            self.decay.live_until = self.decay.live_until.max(now + f64::from(longest));
+            self.pacer.note_animation(now, f64::from(longest));
+        }
     }
 
     /// The caret rect, or `None` when it is hidden or blinked off.
@@ -568,12 +730,20 @@ impl Renderer {
         }
         let [col, row] = self.cursor.position();
         let l = &self.layout;
-        let x = l.pad_x + col * l.cell_w;
-        let y = l.pad_y + row * l.cell_h + l.cell_h * 0.22;
-        let h = l.cell_h * 0.86;
+        let thickness = (CURSOR_THICKNESS_POINTS * l.scale).round().max(1.0);
+        let metrics = CellMetrics {
+            cell_w: l.cell_w,
+            cell_h: l.cell_h,
+            baseline: l.baseline,
+            ascent: l.ascent,
+            descent: l.descent,
+        };
+        let (offset, size) = self.cursor_shape.rect(metrics, thickness);
 
-        // Off the bottom of the grid during a resize: skip rather than draw into the
-        // status bar.
+        let x = l.pad_x + col * l.cell_w + offset[0];
+        let y = l.pad_y + row * l.cell_h + offset[1];
+
+        // Off the grid during a resize: skip rather than draw into the status bar.
         if y > l.viewport[1] || x > l.viewport[0] {
             return None;
         }
@@ -582,7 +752,7 @@ impl Renderer {
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, y as f32],
-            size: [l.cell_w as f32, h as f32],
+            size: [size[0] as f32, size[1] as f32],
             color: [
                 lin((fg >> 24) as u8),
                 lin((fg >> 16) as u8),
@@ -604,7 +774,7 @@ impl Renderer {
         ) {
             cb.waitUntilCompleted();
         }
-        self.timer.resolve();
+        self.timers[slot].resolve();
     }
 
     pub fn note_dropped_drawable(&mut self) {
@@ -637,4 +807,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn staggered_animation_duration_reaches_the_rightmost_column() {
+        let animations = BatchAnimations {
+            max_morph_col: Some(119),
+            ..Default::default()
+        };
+        let duration = animation_duration(animations, fx::ALL, true);
+        assert!((duration - 1.102).abs() < 1e-9, "got {duration}");
+    }
+
+    #[test]
+    fn reduce_motion_keeps_flash_but_drops_morph() {
+        let animations = BatchAnimations {
+            max_morph_col: Some(119),
+            short_morph: true,
+            flash: true,
+        };
+        assert_eq!(
+            animation_duration(animations, fx::ALL, false),
+            FLASH_DURATION
+        );
+        assert_eq!(animation_duration(animations, fx::MORPH, false), 0.0);
+    }
 }

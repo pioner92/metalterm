@@ -155,3 +155,49 @@ mod tests {
         assert_eq!(p.cadence(2.6), Cadence::Active, "blink transition due");
     }
 }
+
+#[cfg(test)]
+mod idle_regression {
+    use super::*;
+
+    /// An idle terminal must submit **no** frames (RENDERER §1), and a scheduled blink
+    /// must not quietly defeat that.
+    ///
+    /// Regression: `Cursor::next_blink_transition` returned `now + 0.05` as a
+    /// placeholder, so every frame scheduled a wake 50 ms later and the pacer never
+    /// reached Idle — roughly 20 fps forever, on a terminal with nothing happening.
+    #[test]
+    fn a_scheduled_blink_does_not_hold_the_pacer_awake() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(2.0), Cadence::Idle, "should be idle before any blink");
+
+        // A blink transition genuinely due wakes us for that instant.
+        p.set_next_blink(Some(2.5));
+        assert_eq!(p.cadence(2.6), Cadence::Active);
+        p.should_render(2.6);
+
+        // Simulate the renderer rescheduling from the frame it just drew. With a real
+        // transition time, the next one is most of a blink period away, so the terminal
+        // goes back to sleep in between.
+        p.set_next_blink(Some(2.6 + 0.9));
+        assert_eq!(
+            p.cadence(2.65),
+            Cadence::Idle,
+            "rescheduling the blink kept the pacer awake"
+        );
+        assert_eq!(p.cadence(3.6), Cadence::Active, "the next transition is due");
+    }
+
+    #[test]
+    fn no_blink_scheduled_means_fully_idle() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_next_blink(None);
+        for t in [2.0, 10.0, 100.0, 10_000.0] {
+            assert_eq!(p.cadence(t), Cadence::Idle, "woke at t={t} with no blink due");
+        }
+    }
+}

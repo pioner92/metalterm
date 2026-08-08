@@ -8,8 +8,8 @@
 use vte::{Params, Perform};
 
 use crate::screen::{Screen, ScreenMode, flags};
-use crate::theme::{Theme, default_theme};
 use crate::source::{GridSource, SourceCell};
+use crate::theme::{Theme, default_theme};
 
 /// A transparent background means "the grid clear already painted this".
 const DEFAULT_BG: u32 = 0;
@@ -54,6 +54,12 @@ pub struct TermState {
     col: u16,
     row: u16,
     saved_cursor: (u16, u16),
+    /// Cursor restored when leaving the alternate screen. Kept separate from DECSC /
+    /// DECRC: an application may use ESC 7/8 while the alternate screen is active.
+    alternate_cursor: Option<(u16, u16)>,
+    /// DECSC/DECRC state belonging to the primary screen while the alternate one has
+    /// its own save slot.
+    primary_dec_saved: Option<((u16, u16), Pen)>,
     pen: Pen,
     saved_pen: Pen,
     /// DECSTBM scroll region, inclusive.
@@ -65,7 +71,10 @@ pub struct TermState {
     autowrap: bool,
     pub cursor_visible: bool,
     pub bracketed_paste: bool,
+    /// DECCKM: cursor keys use SS3 instead of CSI while set.
+    pub application_cursor: bool,
     pub title: String,
+    title_revision: u64,
     pub bell: bool,
     now_ms: u32,
 }
@@ -84,6 +93,8 @@ impl TermState {
             col: 0,
             row: 0,
             saved_cursor: (0, 0),
+            alternate_cursor: None,
+            primary_dec_saved: None,
             pen: Pen::new(&theme),
             saved_pen: Pen::new(&theme),
             scroll_top: 0,
@@ -92,7 +103,9 @@ impl TermState {
             autowrap: true,
             cursor_visible: true,
             bracketed_paste: false,
+            application_cursor: false,
             title: String::new(),
+            title_revision: 0,
             bell: false,
             now_ms: 0,
         }
@@ -132,7 +145,11 @@ impl TermState {
 
     fn line_feed(&mut self) {
         if self.row == self.scroll_bottom {
-            let (top, bottom, bg) = (self.scroll_top, self.scroll_bottom, self.pen.resolved(&self.theme).1);
+            let (top, bottom, bg) = (
+                self.scroll_top,
+                self.scroll_bottom,
+                self.pen.resolved(&self.theme).1,
+            );
             self.screen.scroll_up(top, bottom, 1, bg);
         } else if self.row + 1 < self.rows() {
             self.row += 1;
@@ -141,7 +158,11 @@ impl TermState {
 
     fn reverse_index(&mut self) {
         if self.row == self.scroll_top {
-            let (top, bottom, bg) = (self.scroll_top, self.scroll_bottom, self.pen.resolved(&self.theme).1);
+            let (top, bottom, bg) = (
+                self.scroll_top,
+                self.scroll_bottom,
+                self.pen.resolved(&self.theme).1,
+            );
             self.screen.scroll_down(top, bottom, 1, bg);
         } else if self.row > 0 {
             self.row -= 1;
@@ -164,9 +185,13 @@ impl TermState {
         let mut fresh = Screen::new(self.cols(), self.rows(), self.theme.fg);
         fresh.set_mode(ScreenMode::Alternate);
         self.saved_primary = Some(std::mem::replace(&mut self.screen, fresh));
-        self.saved_cursor = (self.col, self.row);
+        self.alternate_cursor = Some((self.col, self.row));
+        self.primary_dec_saved = Some((self.saved_cursor, self.saved_pen));
+        self.saved_cursor = (0, 0);
+        self.saved_pen = self.pen;
         self.col = 0;
         self.row = 0;
+        self.wrap_pending = false;
     }
 
     fn leave_alternate(&mut self) {
@@ -175,9 +200,14 @@ impl TermState {
         };
         primary.mark_all_dirty();
         self.screen = primary;
-        (self.col, self.row) = self.saved_cursor;
+        (self.col, self.row) = self.alternate_cursor.take().unwrap_or((0, 0));
+        if let Some((cursor, pen)) = self.primary_dec_saved.take() {
+            self.saved_cursor = cursor;
+            self.saved_pen = pen;
+        }
         self.col = self.col.min(self.cols().saturating_sub(1));
         self.row = self.row.min(self.rows().saturating_sub(1));
+        self.wrap_pending = false;
     }
 
     fn apply_sgr(&mut self, params: &Params) {
@@ -225,13 +255,12 @@ impl TermState {
 ///
 /// Both the colon form (`38:2::r:g:b`, all in one parameter) and the legacy semicolon
 /// form (`38;2;r;g;b`, spread across parameters) appear in the wild.
-fn extended_colour(
-    param: &[u16],
-    iter: &mut vte::ParamsIter<'_>,
-    theme: &Theme,
-) -> Option<u32> {
+fn extended_colour(param: &[u16], iter: &mut vte::ParamsIter<'_>, theme: &Theme) -> Option<u32> {
     let mut sub = param.iter().skip(1).copied();
-    let mut next = || sub.next().or_else(|| iter.next().and_then(|p| p.first().copied()));
+    let mut next = || {
+        sub.next()
+            .or_else(|| iter.next().and_then(|p| p.first().copied()))
+    };
 
     match next()? {
         2 => {
@@ -244,9 +273,9 @@ fn extended_colour(
                 g = b;
                 b = extra;
             }
-            Some(pack(r as u8, g as u8, b as u8))
+            Some(pack(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8))
         }
-        5 => Some(theme.xterm256(next()? as u8)),
+        5 => Some(theme.xterm256(next()?.min(255) as u8)),
         _ => None,
     }
 }
@@ -277,7 +306,9 @@ impl Perform for Performer<'_> {
         let t = &mut *self.0;
         match byte {
             b'\n' | 0x0b | 0x0c => {
-                t.flush_wrap();
+                // A control character cancels deferred autowrap. Flushing it first and
+                // then applying LF moved two rows after an exactly full line.
+                t.wrap_pending = false;
                 t.line_feed();
             }
             b'\r' => {
@@ -292,9 +323,9 @@ impl Perform for Performer<'_> {
                 }
             }
             b'\t' => {
-                t.flush_wrap();
-                let next = ((t.col / 8) + 1) * 8;
-                t.col = next.min(t.cols().saturating_sub(1));
+                t.wrap_pending = false;
+                let next = ((u32::from(t.col) / 8) + 1) * 8;
+                t.col = (next.min(u32::from(t.cols().saturating_sub(1)))) as u16;
             }
             0x07 => t.bell = true,
             _ => {}
@@ -315,18 +346,36 @@ impl Perform for Performer<'_> {
         let bg = t.pen.resolved(&t.theme).1;
 
         match action {
-            'A' => t.row = t.row.saturating_sub(arg(0, 1)),
-            'B' | 'e' => t.row = (t.row + arg(0, 1)).min(t.rows().saturating_sub(1)),
+            'A' => {
+                t.row = t.row.saturating_sub(arg(0, 1));
+                t.wrap_pending = false;
+            }
+            'B' | 'e' => {
+                t.row = t
+                    .row
+                    .saturating_add(arg(0, 1))
+                    .min(t.rows().saturating_sub(1));
+                t.wrap_pending = false;
+            }
             'C' | 'a' => {
-                t.col = (t.col + arg(0, 1)).min(t.cols().saturating_sub(1));
+                t.col = t
+                    .col
+                    .saturating_add(arg(0, 1))
+                    .min(t.cols().saturating_sub(1));
                 t.wrap_pending = false;
             }
             'D' => {
                 t.col = t.col.saturating_sub(arg(0, 1));
                 t.wrap_pending = false;
             }
-            'G' | '`' => t.col = (arg(0, 1) - 1).min(t.cols().saturating_sub(1)),
-            'd' => t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1)),
+            'G' | '`' => {
+                t.col = (arg(0, 1) - 1).min(t.cols().saturating_sub(1));
+                t.wrap_pending = false;
+            }
+            'd' => {
+                t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1));
+                t.wrap_pending = false;
+            }
             'H' | 'f' => {
                 t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1));
                 t.col = (arg(1, 1) - 1).min(t.cols().saturating_sub(1));
@@ -334,7 +383,12 @@ impl Perform for Performer<'_> {
             }
             'J' => {
                 let (cols, rows, row, col) = (t.cols(), t.rows(), t.row, t.col);
-                match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
+                match params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0)
+                {
                     0 => {
                         t.screen.erase_cells(row, col, cols, bg);
                         for r in row + 1..rows {
@@ -347,19 +401,28 @@ impl Perform for Performer<'_> {
                         }
                         t.screen.erase_cells(row, 0, col + 1, bg);
                     }
-                    _ => {
+                    2 => {
                         for r in 0..rows {
                             t.screen.erase_cells(r, 0, cols, bg);
                         }
                     }
+                    // ED 3 erases scrollback. There is no scrollback model yet, so it
+                    // must not destroy the visible display. Unknown modes are ignored.
+                    _ => {}
                 }
             }
             'K' => {
                 let (cols, row, col) = (t.cols(), t.row, t.col);
-                match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
+                match params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(0)
+                {
                     0 => t.screen.erase_cells(row, col, cols, bg),
                     1 => t.screen.erase_cells(row, 0, col + 1, bg),
-                    _ => t.screen.erase_cells(row, 0, cols, bg),
+                    2 => t.screen.erase_cells(row, 0, cols, bg),
+                    _ => {}
                 }
             }
             'L' => {
@@ -384,7 +447,8 @@ impl Perform for Performer<'_> {
             }
             'X' => {
                 let (row, col, n, cols) = (t.row, t.col, arg(0, 1), t.cols());
-                t.screen.erase_cells(row, col, (col + n).min(cols), bg);
+                t.screen
+                    .erase_cells(row, col, col.saturating_add(n).min(cols), bg);
             }
             'S' => {
                 let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
@@ -416,6 +480,7 @@ impl Perform for Performer<'_> {
                 let set = action == 'h';
                 for p in params.iter() {
                     match p.first().copied().unwrap_or(0) {
+                        1 => t.application_cursor = set,
                         7 => t.autowrap = set,
                         25 => t.cursor_visible = set,
                         2004 => t.bracketed_paste = set,
@@ -463,7 +528,12 @@ impl Perform for Performer<'_> {
         match *kind {
             b"0" | b"1" | b"2" => {
                 if let Some(title) = params.get(1) {
-                    t.title = String::from_utf8_lossy(title).into_owned();
+                    let title = String::from_utf8_lossy(title);
+                    if t.title != title {
+                        t.title.clear();
+                        t.title.push_str(&title);
+                        t.title_revision = t.title_revision.wrapping_add(1);
+                    }
                 }
             }
             _ => {}
@@ -505,6 +575,10 @@ impl Term {
 
     pub fn cursor(&self) -> (u16, u16) {
         self.state.cursor()
+    }
+
+    pub fn title_revision(&self) -> u64 {
+        self.state.title_revision
     }
 }
 
@@ -571,10 +645,27 @@ mod tests {
     }
 
     #[test]
+    fn line_feed_after_a_pending_wrap_moves_only_one_row() {
+        let mut t = term(5, 4);
+        feed(&mut t, "abcde\nX");
+        assert_eq!(line(&t, 0), "abcde");
+        assert_eq!(line(&t, 1), "    X");
+        assert_eq!(
+            line(&t, 2),
+            "",
+            "LF applied both deferred wrap and line feed"
+        );
+    }
+
+    #[test]
     fn backspace_over_a_pending_wrap_stays_on_the_row() {
         let mut t = term(5, 3);
         feed(&mut t, "abcde\x08X");
-        assert_eq!(line(&t, 0), "abcdX", "backspace after a full row misbehaved");
+        assert_eq!(
+            line(&t, 0),
+            "abcdX",
+            "backspace after a full row misbehaved"
+        );
         assert_eq!(line(&t, 1), "");
     }
 
@@ -601,6 +692,22 @@ mod tests {
         assert_eq!(line(&t, 0), "aaa");
         assert_eq!(line(&t, 1), "");
         assert_eq!(line(&t, 2), "");
+    }
+
+    #[test]
+    fn erase_scrollback_does_not_clear_the_visible_display() {
+        let mut t = term(10, 3);
+        feed(&mut t, "visible");
+        feed(&mut t, "\x1b[3J");
+        assert_eq!(line(&t, 0), "visible");
+    }
+
+    #[test]
+    fn unknown_erase_modes_are_ignored() {
+        let mut t = term(10, 3);
+        feed(&mut t, "visible");
+        feed(&mut t, "\x1b[99J\x1b[99K");
+        assert_eq!(line(&t, 0), "visible");
     }
 
     #[test]
@@ -667,12 +774,27 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_sgr_colours_clamp_instead_of_wrapping() {
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[38;2;999;300;256mX");
+        assert_eq!(t.cell(0, 0).unwrap().fg, pack(255, 255, 255));
+    }
+
+    #[test]
     fn inverse_video_swaps_and_gives_the_background_a_colour() {
         let mut t = term(10, 2);
         feed(&mut t, "\x1b[7mX");
         let c = t.cell(0, 0).unwrap();
-        assert_ne!(c.bg & 0xff, 0, "inverse cell must have an opaque background");
-        assert_eq!(c.bg, default_theme().fg, "background should be the old foreground");
+        assert_ne!(
+            c.bg & 0xff,
+            0,
+            "inverse cell must have an opaque background"
+        );
+        assert_eq!(
+            c.bg,
+            default_theme().fg,
+            "background should be the old foreground"
+        );
     }
 
     #[test]
@@ -690,6 +812,20 @@ mod tests {
         feed(&mut t, "\x1b[3;7H\x1b7\x1b[1;1HX\x1b8Y");
         assert_eq!(t.cell(0, 0).unwrap().ch, 'X');
         assert_eq!(t.cell(6, 2).unwrap().ch, 'Y');
+    }
+
+    #[test]
+    fn alternate_screen_cursor_does_not_clobber_dec_saved_cursor() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[2;3H\x1b7");
+        feed(&mut t, "\x1b[4;5H\x1b[?1049h\x1b[1;1H\x1b7\x1b[?1049l");
+        assert_eq!(
+            t.cursor(),
+            (4, 3),
+            "alternate-screen cursor was not restored"
+        );
+        feed(&mut t, "\x1b8X");
+        assert_eq!(t.cell(2, 1).unwrap().ch, 'X', "DECRC save was overwritten");
     }
 
     /// The alternate screen must not leak into the primary one, and coming back must
@@ -741,6 +877,16 @@ mod tests {
     }
 
     #[test]
+    fn private_mode_one_toggles_application_cursor_keys() {
+        let mut t = term(20, 3);
+        assert!(!t.state.application_cursor);
+        feed(&mut t, "\x1b[?1h");
+        assert!(t.state.application_cursor);
+        feed(&mut t, "\x1b[?1l");
+        assert!(!t.state.application_cursor);
+    }
+
+    #[test]
     fn tabs_advance_to_eight_column_stops() {
         let mut t = term(40, 2);
         feed(&mut t, "a\tb\tc");
@@ -785,6 +931,20 @@ mod tests {
         t.advance(b"\x1b]0;unterminated", 0);
         assert!(t.cursor().0 < 20);
     }
+
+    #[test]
+    fn maximum_csi_parameters_saturate_without_overflow() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[65535B\x1b[65535C\x1b[65535X");
+        assert_eq!(t.cursor(), (19, 4));
+    }
+
+    #[test]
+    fn tab_at_the_largest_grid_width_does_not_overflow() {
+        let mut t = term(u16::MAX, 1);
+        feed(&mut t, "\x1b[65535G\t");
+        assert_eq!(t.cursor(), (u16::MAX - 1, 0));
+    }
 }
 
 #[cfg(test)]
@@ -817,7 +977,10 @@ mod resize_tests {
         t.resize(20, 3);
 
         let (_, row_after) = t.cursor();
-        assert!(row_after < 3, "cursor {row_after} outside the shrunken grid");
+        assert!(
+            row_after < 3,
+            "cursor {row_after} outside the shrunken grid"
+        );
         assert_eq!(
             line(&t, row_after),
             cursor_line,
@@ -832,8 +995,14 @@ mod resize_tests {
         t.resize(20, 2);
         // "eee" is the cursor's line and must remain; "aaa" is the oldest and must go.
         let visible: Vec<String> = (0..2).map(|r| line(&t, r)).collect();
-        assert!(visible.contains(&"eee".to_string()), "newest row lost: {visible:?}");
-        assert!(!visible.contains(&"aaa".to_string()), "oldest row kept: {visible:?}");
+        assert!(
+            visible.contains(&"eee".to_string()),
+            "newest row lost: {visible:?}"
+        );
+        assert!(
+            !visible.contains(&"aaa".to_string()),
+            "oldest row kept: {visible:?}"
+        );
     }
 
     #[test]
@@ -854,6 +1023,10 @@ mod resize_tests {
         let before = t.cursor();
         t.resize(20, 5);
         assert_eq!(t.cursor(), before, "cursor moved when it did not need to");
-        assert_eq!(line(&t, 0), "aaa", "content scrolled when it did not need to");
+        assert_eq!(
+            line(&t, 0),
+            "aaa",
+            "content scrolled when it did not need to"
+        );
     }
 }
