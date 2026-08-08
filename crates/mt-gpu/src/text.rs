@@ -32,8 +32,13 @@ pub struct TextResources {
     instances: Vec<Buffer>,
     instance_capacity: usize,
     bg_pipeline: Pipeline,
+    gutter_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
     cursor_pipeline: Pipeline,
+    overlay_buffers: Vec<Buffer>,
+    overlay_capacity: usize,
+    overlay_generations: [u64; FRAMES_IN_FLIGHT],
+    overlay_counts: [usize; FRAMES_IN_FLIGHT],
     decay_pipeline: Pipeline,
     decay_buffers: Vec<Buffer>,
     decay_generations: [u64; FRAMES_IN_FLIGHT],
@@ -58,11 +63,28 @@ impl TextResources {
             format,
             true,
         )?;
+        let gutter_pipeline = gpu.pipeline(
+            "cell.command-gutter",
+            "block_gutter_vertex",
+            "block_gutter_fragment",
+            format,
+            true,
+        )?;
         let glyph_pipeline =
             gpu.pipeline("cell.glyph", "cell_vertex", "cell_fragment", format, true)?;
         // The caret is a plain rect, so it reuses the solid-quad pipeline.
         let cursor_pipeline =
             gpu.pipeline("cell.cursor", "quad_vertex", "quad_fragment", format, true)?;
+        let overlay_capacity = 256;
+        let overlay_buffers = (0..FRAMES_IN_FLIGHT)
+            .map(|slot| {
+                make_buffer(
+                    gpu,
+                    overlay_capacity * size_of::<CursorQuad>(),
+                    &format!("mt.overlays.{slot}"),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let decay_pipeline =
             gpu.pipeline("cell.decay", "decay_vertex", "decay_fragment", format, true)?;
         let mut decay_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
@@ -126,8 +148,13 @@ impl TextResources {
             instances,
             instance_capacity,
             bg_pipeline,
+            gutter_pipeline,
             glyph_pipeline,
             cursor_pipeline,
+            overlay_buffers,
+            overlay_capacity,
+            overlay_generations: [u64::MAX; FRAMES_IN_FLIGHT],
+            overlay_counts: [0; FRAMES_IN_FLIGHT],
             decay_pipeline,
             decay_buffers,
             decay_generations: [u64::MAX; FRAMES_IN_FLIGHT],
@@ -405,6 +432,7 @@ impl TextResources {
         }
         let slot = slot % FRAMES_IN_FLIGHT;
         let cells = &self.instances[slot];
+        let row_count = instance_count.div_ceil(uniforms.cols.max(1) as usize);
 
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(Some(cells), 0, 0);
@@ -423,8 +451,18 @@ impl TextResources {
             encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
         }
 
-        // Backgrounds first, then glyphs: correct z-order from two draws over the same
-        // buffer, with no depth testing (RENDERER §6).
+        // The semantic gutter sits outside the grid, then backgrounds and glyphs share
+        // the cell buffer in their normal z-order.
+        encoder.setRenderPipelineState(&self.gutter_pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                row_count,
+            );
+        }
+
         encoder.setRenderPipelineState(&self.bg_pipeline);
         unsafe {
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
@@ -445,7 +483,7 @@ impl TextResources {
             );
         }
 
-        2
+        3
     }
 }
 
@@ -490,6 +528,76 @@ impl TextResources {
                 0,
                 4,
                 1,
+            );
+        }
+        1
+    }
+
+    pub fn sync_overlays(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        quads: &[CursorQuad],
+        generation: u64,
+    ) -> Result<(), GpuError> {
+        let slot = slot % FRAMES_IN_FLIGHT;
+        if self.overlay_generations[slot] == generation {
+            return Ok(());
+        }
+        if quads.len() > self.overlay_capacity {
+            let capacity = quads.len().next_power_of_two();
+            for (index, buffer) in self.overlay_buffers.iter_mut().enumerate() {
+                *buffer = make_buffer(
+                    gpu,
+                    capacity * size_of::<CursorQuad>(),
+                    &format!("mt.overlays.{index}"),
+                )?;
+            }
+            self.overlay_capacity = capacity;
+            self.overlay_generations.fill(u64::MAX);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                quads.as_ptr(),
+                self.overlay_buffers[slot]
+                    .contents()
+                    .as_ptr()
+                    .cast::<CursorQuad>(),
+                quads.len(),
+            );
+        }
+        self.overlay_counts[slot] = quads.len();
+        self.overlay_generations[slot] = generation;
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(std::mem::size_of_val(quads) as u32);
+        Ok(())
+    }
+
+    pub fn encode_overlays(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        viewport: [f32; 2],
+    ) -> u32 {
+        let slot = slot % FRAMES_IN_FLIGHT;
+        let count = self.overlay_counts[slot];
+        if count == 0 {
+            return 0;
+        }
+        encoder.setRenderPipelineState(&self.cursor_pipeline);
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.overlay_buffers[slot]), 0, 0);
+            encoder.setVertexBytes_length_atIndex(
+                std::ptr::NonNull::from(&viewport).cast(),
+                size_of_val(&viewport),
+                1,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                count,
             );
         }
         1

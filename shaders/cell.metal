@@ -33,6 +33,16 @@ struct Uniforms {
     float2 scrambleSize;   // strip quad size, device px
 
     uint   themeBg;        // RGBA8 sRGB, what the grid was cleared to
+    uint   themeDim;
+    uint   themeAccent;
+    uint   themeError;
+    uint   themeSuccess;
+    float  gutterX;
+    float  gutterWidth;
+    uint   semanticEventMs;
+    uint   semanticBlock;
+    uint   semanticPhase;
+    float  revealScale;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -43,6 +53,17 @@ constant ushort CF_FLASH       = 1 << 2;
 // Inspector toggles.
 constant uint FX_MORPH = 1u << 0;
 constant uint FX_FLASH = 1u << 1;
+constant uint FX_BLOCKS = 1u << 4;
+constant uint FX_DEPTH  = 1u << 5;
+constant uint FX_BLOOM  = 1u << 6;
+
+constant uint RF_PROMPT   = 1u << 0;
+constant uint RF_OUTPUT   = 1u << 2;
+constant uint RF_RUNNING  = 1u << 3;
+constant uint RF_FAILED   = 1u << 4;
+constant uint RF_COMPLETE = 1u << 5;
+constant uint RF_FOCUSED  = 1u << 6;
+constant uint RF_DIMMED   = 1u << 7;
 
 // EFFECTS §1: 150 ms resolve, columns staggered 8 ms apart.
 constant float MORPH_DURATION = 0.150;
@@ -96,6 +117,7 @@ struct CellOut {
     float2 scrambleUvB;
     float  scrambleFrameMix;
     float  scrambleMix;
+    float  glow;
     float4 color;      // linear, straight alpha
 };
 
@@ -171,6 +193,70 @@ static inline float4 toClip(constant Uniforms& U, float2 p) {
                   0.0, 1.0);
 }
 
+// --------------------------------------------------------------- command gutter
+
+vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id]],
+                                          uint iid                    [[instance_id]],
+                                          const device RowInfo* rows  [[buffer(2)]],
+                                          constant Uniforms& U        [[buffer(3)]])
+{
+    RowInfo row = rows[iid];
+    BackgroundOut out;
+    uint flags = row.packed & 0xFFu;
+    float foldAlpha = float((row.packed >> 8) & 0xFFu) / 255.0;
+    if (row.block == 0u || !(U.flagsMask & FX_BLOCKS)) {
+        out.position = offscreen();
+        out.uv = 0.0;
+        out.color = 0.0;
+        return out;
+    }
+
+    uint packed = U.themeAccent;
+    float alpha = 0.72;
+    if (flags & RF_FAILED) {
+        packed = U.themeError;
+        alpha = 0.92;
+    } else if (flags & RF_RUNNING) {
+        float pulse = 0.5 + 0.5 * sin(float(U.timeMs) * 0.0065);
+        alpha = mix(0.58, 0.96, pulse);
+    } else if (flags & RF_COMPLETE) {
+        packed = U.themeDim;
+        alpha = 0.48;
+    }
+
+    float width = U.gutterWidth + ((flags & RF_PROMPT) ? U.gutterWidth * 0.55 : 0.0);
+    if (flags & RF_FOCUSED) {
+        width += U.gutterWidth;
+        alpha = 1.0;
+    } else if (flags & RF_DIMMED) {
+        alpha *= 0.34;
+    }
+    if (row.block == U.semanticBlock) {
+        float eventAge = float(U.timeMs - U.semanticEventMs) * 0.001;
+        if (U.semanticPhase == 3u && eventAge < 0.42) {
+            float launch = smoother(1.0 - eventAge / 0.42);
+            width += U.gutterWidth * launch;
+            alpha = max(alpha, 0.72 + 0.28 * launch);
+        } else if (U.semanticPhase == 4u && eventAge < 0.48) {
+            float completion = sin(saturate(eventAge / 0.48) * M_PI_F);
+            width += U.gutterWidth * 0.8 * completion;
+            alpha = max(alpha, 0.72 + 0.28 * completion);
+        }
+    }
+    const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
+    float2 p = float2(U.gutterX, row.y) + corner * float2(width, U.cellH + 0.5);
+    out.position = toClip(U, p);
+    out.uv = 0.0;
+    float4 color = unpackSrgb(packed);
+    out.color = float4(color.rgb, color.a * alpha * foldAlpha);
+    return out;
+}
+
+fragment float4 block_gutter_fragment(BackgroundOut in [[stage_in]])
+{
+    return float4(in.color.rgb * in.color.a, in.color.a);
+}
+
 // ---------------------------------------------------------------- backgrounds
 
 vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_id]],
@@ -204,6 +290,10 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     uint col = iid % U.cols;
     uint row = iid / U.cols;
     RowInfo ri = rows[row];
+    float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
+    if (ri.packed & RF_DIMMED) {
+        flash *= 0.28;
+    }
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     // Backgrounds tile, so they use the unsnapped cell edges — snapping each one
@@ -227,7 +317,7 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         float3 mixedSrgb = mix(base.rgb, float3(1.0), flash);
         bg = float4(srgbToLinear(mixedSrgb), 1.0);
     }
-    out.color = bg;
+    out.color = float4(bg.rgb, bg.a * foldAlpha);
     return out;
 }
 
@@ -258,6 +348,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         out.scrambleUvB = 0.0;
         out.scrambleFrameMix = 0.0;
         out.scrambleMix = 0.0;
+        out.glow = 0.0;
         out.color = 0.0;
         return out;
     }
@@ -265,6 +356,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     uint col = iid % U.cols;
     uint row = iid / U.cols;
     RowInfo ri = rows[row];
+    float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
 
     float age = ageSeconds(U, ci.birthMs);
     float2 quadOffset = g.offset;
@@ -276,9 +368,10 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float scrambleFrameMix = 0.0;
     float scrambleMix = 0.0;
 
+    float revealScale = (ri.packed & RF_OUTPUT) ? clamp(U.revealScale, 0.24, 1.0) : 1.0;
     float morphEnd = (ci.flags & CF_MORPH_SHORT)
         ? MORPH_SHORT_DURATION
-        : MORPH_DURATION + float(col) * MORPH_STAGGER;
+        : (MORPH_DURATION + float(col) * MORPH_STAGGER) * revealScale;
     bool morphing = (ci.flags & (CF_MORPH | CF_MORPH_SHORT))
         && (U.flagsMask & FX_MORPH)
         && age < morphEnd;
@@ -290,7 +383,10 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         if (ci.flags & CF_MORPH_SHORT) {
             p = saturate(age / MORPH_SHORT_DURATION);
         } else {
-            p = saturate((age - float(col) * MORPH_STAGGER) / MORPH_DURATION);
+            p = saturate(
+                (age - float(col) * MORPH_STAGGER * revealScale)
+                / (MORPH_DURATION * revealScale)
+            );
         }
 
         if (p <= 0.0) {
@@ -301,6 +397,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
             out.scrambleUvB = 0.0;
             out.scrambleFrameMix = 0.0;
             out.scrambleMix = 0.0;
+            out.glow = 0.0;
             out.color = 0.0;
             return out;
         }
@@ -332,7 +429,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         }
     } else {
         // EFFECTS §4, line-in: the baseline appearance animation. Not a toggleable pass.
-        float inP = saturate(age / LINE_IN_DURATION);
+        float inP = saturate(age / (LINE_IN_DURATION * revealScale));
         alpha = 0.15 + inP * 0.85;
         dy = (1.0 - inP) * 5.0;
     }
@@ -348,8 +445,25 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     out.scrambleUvB = scrambleUvB + corner * U.scrambleCell;
     out.scrambleFrameMix = scrambleFrameMix;
     out.scrambleMix = scrambleMix;
+    out.glow = 0.0;
 
     float4 fg = unpackSrgb(ci.fg);
+    if ((U.flagsMask & FX_DEPTH)
+        && ri.block != 0u
+        && U.semanticBlock > ri.block
+        && !(ri.packed & RF_FOCUSED)) {
+        float depth = min(5.0, float(U.semanticBlock - ri.block));
+        alpha *= max(0.68, 1.0 - depth * 0.065);
+    }
+    if ((U.flagsMask & FX_BLOOM)
+        && ri.block == U.semanticBlock
+        && (ri.packed & (RF_RUNNING | RF_FOCUSED))) {
+        out.glow = 0.20 * min(1.4, U.intensity);
+    }
+    if (ri.packed & RF_DIMMED) {
+        alpha *= 0.34;
+    }
+    alpha *= foldAlpha;
     out.color = float4(fg.rgb, fg.a * alpha);
     return out;
 }
@@ -366,6 +480,17 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
         float covB = pow(atlas.sample(s, in.scrambleUvB).r, U.gammaBoost);
         float scrambleCov = mix(covA, covB, in.scrambleFrameMix);
         cov = mix(cov, scrambleCov, in.scrambleMix);
+    }
+
+    if (in.glow > 0.0) {
+        float2 texel = 1.0 / float2(atlas.get_width(), atlas.get_height());
+        float halo = 0.0;
+        halo = max(halo, atlas.sample(s, in.uv + float2( texel.x, 0.0)).r);
+        halo = max(halo, atlas.sample(s, in.uv + float2(-texel.x, 0.0)).r);
+        halo = max(halo, atlas.sample(s, in.uv + float2(0.0,  texel.y)).r);
+        halo = max(halo, atlas.sample(s, in.uv + float2(0.0, -texel.y)).r);
+        halo = max(0.0, pow(halo, U.gammaBoost) - cov);
+        cov = min(1.0, cov + halo * in.glow);
     }
 
     // Coverage from CoreText carries its own gamma assumptions. Raw linear blending

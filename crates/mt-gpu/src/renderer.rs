@@ -5,6 +5,8 @@
 //! the fast path from RENDERER §7, which is the state the terminal is in ~95% of the
 //! time. The offscreen target and composite arrive at S6.
 
+use std::collections::HashSet;
+
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
@@ -14,7 +16,9 @@ use objc2_metal::{
 use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, Font, FontError};
-use mt_core::{BatchAnimations, Deletion, GridSource, Session, Theme, WinSize, default_theme};
+use mt_core::{
+    BatchAnimations, Deletion, GridSource, SemanticPhase, Session, Theme, WinSize, default_theme,
+};
 
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
@@ -23,7 +27,7 @@ use crate::gpu::{DRAWABLE_FORMAT, Gpu, GpuError};
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
 use crate::grid::{
-    CellInstance, GridLayout, RowInfo, build_instance_rows, build_instances, fx, rgba8,
+    CellInstance, GridLayout, RowInfo, build_instance_rows, build_instances, fx, rgba8, row_flags,
 };
 use crate::hud::{FrameStats, Hud};
 use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
@@ -100,6 +104,13 @@ const MORPH_DURATION: f64 = 0.150;
 const MORPH_STAGGER: f64 = 0.008;
 const MORPH_SHORT_DURATION: f64 = 0.130;
 const FLASH_DURATION: f64 = 0.620;
+const FOLD_DURATION: f64 = 0.180;
+
+struct FoldTransition {
+    started: f64,
+    from: Vec<RowInfo>,
+    to: Vec<RowInfo>,
+}
 
 fn animation_duration(animations: BatchAnimations, flags_mask: u32, motion_enabled: bool) -> f64 {
     let mut duration: f64 = 0.0;
@@ -155,10 +166,26 @@ pub struct Renderer {
     layout: GridLayout,
     cells: Vec<CellInstance>,
     rows: Vec<RowInfo>,
+    /// Keyboard-selected command block. Other blocks become a low-contrast focus lane.
+    focused_block: Option<u32>,
+    folded_blocks: HashSet<u32>,
+    fold_transition: Option<FoldTransition>,
+    semantic_event_ms: u32,
+    semantic_event_block: u32,
+    semantic_event_phase: SemanticPhase,
+    reveal_scale: f32,
+    selection_anchor: Option<(u16, u16)>,
+    selection_head: Option<(u16, u16)>,
+    search_query: String,
+    overlays: Vec<CursorQuad>,
+    overlay_generation: u64,
     /// Set when the grid content changed and the instance data must be rebuilt.
     grid_dirty: bool,
     /// Per-slot "everything is stale" flag, set on resize and first paint.
     slot_dirty: [bool; FRAMES_IN_FLIGHT],
+    /// Semantic row metadata is only 16 bytes per row and changes independently of
+    /// glyph instances when OSC 133 advances a command lifecycle.
+    slot_row_info_dirty: [bool; FRAMES_IN_FLIGHT],
     /// Rows each slot has not yet received. A row changes once but must be copied into
     /// all three buffers, once each, as their turns come round.
     slot_rows: [Vec<u16>; FRAMES_IN_FLIGHT],
@@ -252,8 +279,21 @@ impl Renderer {
             layout,
             cells: Vec::new(),
             rows: Vec::new(),
+            focused_block: None,
+            folded_blocks: HashSet::new(),
+            fold_transition: None,
+            semantic_event_ms: 0,
+            semantic_event_block: 0,
+            semantic_event_phase: SemanticPhase::Unknown,
+            reveal_scale: 1.0,
+            selection_anchor: None,
+            selection_head: None,
+            search_query: String::new(),
+            overlays: Vec::new(),
+            overlay_generation: 0,
             grid_dirty: true,
             slot_dirty: [true; FRAMES_IN_FLIGHT],
+            slot_row_info_dirty: [true; FRAMES_IN_FLIGHT],
             slot_rows: [const { Vec::new() }; FRAMES_IN_FLIGHT],
             changed_rows_scratch: Vec::new(),
             atlas_needs_clear: true,
@@ -383,6 +423,10 @@ impl Renderer {
     /// Sends bytes to the child. Called straight from the key handler, never coalesced
     /// into the frame loop (RENDERER §10).
     pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
+        if self.focused_block.take().is_some() {
+            self.refresh_row_infos();
+            self.slot_row_info_dirty.fill(true);
+        }
         if text_deletion {
             self.input_decay.arm(now);
         }
@@ -414,6 +458,159 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(Session::application_cursor)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::bracketed_paste)
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let (anchor, head) = (self.selection_anchor?, self.selection_head?);
+        let cols = self.layout.cols;
+        let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
+        let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
+        let (start, end) = if a <= b {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        let mut text = String::new();
+        for row in start.1..=end.1.min(self.layout.rows.saturating_sub(1)) {
+            if row != start.1 {
+                text.push('\n');
+            }
+            let first = if row == start.1 { start.0 } else { 0 };
+            let last = if row == end.1 {
+                end.0.saturating_add(1).min(cols)
+            } else {
+                cols
+            };
+            let row_start = text.len();
+            for col in first..last {
+                text.push(session.cell(col, row).map_or(' ', |cell| cell.ch));
+            }
+            while text.len() > row_start && text.ends_with(' ') {
+                text.pop();
+            }
+        }
+        Some(text)
+    }
+
+    pub fn grid_cell_at(&self, x: f64, y: f64) -> Option<(u16, u16)> {
+        if x < self.layout.pad_x || x >= self.layout.viewport[0] {
+            return None;
+        }
+        let col = ((x - self.layout.pad_x) / self.layout.cell_w).floor() as u16;
+        if col >= self.layout.cols {
+            return None;
+        }
+        self.rows.iter().enumerate().find_map(|(index, row)| {
+            let alpha = (row.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
+            (alpha != 0 && y >= f64::from(row.y) && y < f64::from(row.y) + self.layout.cell_h)
+                .then_some((col, index as u16))
+        })
+    }
+
+    pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
+        self.selection_anchor = Some(cell);
+        self.selection_head = Some(cell);
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    pub fn update_selection(&mut self, cell: (u16, u16), now: f64) {
+        if self.selection_anchor.is_none() || self.selection_head == Some(cell) {
+            return;
+        }
+        self.selection_head = Some(cell);
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    pub fn set_search_query(&mut self, query: &str, now: f64) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_query.clear();
+        self.search_query.push_str(query);
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    pub fn toggle_effect(&mut self, effect: u32, now: f64) {
+        self.flags_mask ^= effect;
+        self.pacer.note_activity(now);
+    }
+
+    /// Moves the command focus without sending an arrow key to the shell.
+    pub fn focus_command(&mut self, direction: i8, now: f64) -> bool {
+        self.refresh_row_infos();
+        let mut blocks = Vec::new();
+        for row in &self.rows {
+            if row.block != 0 && blocks.last().copied() != Some(row.block) {
+                blocks.push(row.block);
+            }
+        }
+        if blocks.is_empty() {
+            return false;
+        }
+
+        let next = match self
+            .focused_block
+            .and_then(|focused| blocks.iter().position(|block| *block == focused))
+        {
+            Some(index) if direction < 0 => index.saturating_sub(1),
+            Some(index) => (index + 1).min(blocks.len() - 1),
+            None if direction < 0 => blocks.len() - 1,
+            None => 0,
+        };
+        self.focused_block = Some(blocks[next]);
+        self.refresh_row_infos();
+        self.slot_row_info_dirty.fill(true);
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Collapses or expands the focused command's output rows.
+    pub fn toggle_focused_fold(&mut self, now: f64) -> bool {
+        self.refresh_row_infos();
+        let block = self.focused_block.or_else(|| {
+            self.rows
+                .iter()
+                .rev()
+                .find_map(|row| (row.block != 0).then_some(row.block))
+        });
+        let Some(block) = block else { return false };
+        let output_rows = self
+            .rows
+            .iter()
+            .filter(|row| row.block == block && row.packed & (1 << 2) != 0)
+            .count();
+        if output_rows < 2 {
+            return false;
+        }
+
+        let from = self.rows.clone();
+        if !self.folded_blocks.remove(&block) {
+            self.folded_blocks.insert(block);
+        }
+        self.focused_block = Some(block);
+        let to = self.build_row_infos();
+        if self.motion_enabled {
+            self.fold_transition = Some(FoldTransition {
+                started: now,
+                from,
+                to,
+            });
+            self.pacer.note_animation(now, FOLD_DURATION);
+        } else {
+            self.rows = to;
+            self.fold_transition = None;
+        }
+        self.slot_row_info_dirty.fill(true);
+        self.pacer.note_activity(now);
+        true
     }
 
     /// Enters or leaves a live window drag.
@@ -449,6 +646,9 @@ impl Renderer {
         changed_rows.clear();
         self.last_dirty_rows = 0;
         let mut deletions = Vec::new();
+        let mut semantic_changed = false;
+        let mut semantic_event = None;
+        let mut batch_rewrites = 0usize;
         if let Some(session) = &mut self.session {
             let update = session.pump(self.clock.time_ms());
             if update.changed {
@@ -460,15 +660,46 @@ impl Renderer {
             if animation > 0.0 {
                 self.pacer.note_animation(now, animation);
             }
-            if update.bell || update.title_changed {
+            if update.bell || update.title_changed || update.semantic_changed {
                 self.pacer.note_activity(now);
+            }
+            semantic_changed = update.semantic_changed;
+            if semantic_changed {
+                semantic_event = session
+                    .command_blocks()
+                    .next_back()
+                    .map(|block| (block.id, session.semantic_phase()));
             }
             deletions = session.take_deletions();
             self.last_batch_rewrites = session.max_batch_rewrites;
+            batch_rewrites = session.last_batch_rewrites;
             self.repaints = session.repaints;
             self.batches = session.batches;
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
+        }
+
+        if semantic_changed {
+            if let Some((block, phase)) = semantic_event {
+                self.semantic_event_ms = self.clock.time_ms();
+                self.semantic_event_block = block;
+                self.semantic_event_phase = phase;
+                self.pacer.note_animation(now, 0.48);
+            }
+            self.refresh_row_infos();
+            self.slot_row_info_dirty.fill(true);
+        }
+
+        if !changed_rows.is_empty() {
+            let row_density = changed_rows.len() as f32 / f32::from(self.layout.rows.max(1));
+            let cell_density =
+                batch_rewrites as f32 / (self.layout.cell_count().max(1) as f32 * 0.35);
+            let pressure = row_density.max(cell_density).clamp(0.0, 1.0);
+            self.reveal_scale = if self.semantic_event_phase == SemanticPhase::Input {
+                1.0
+            } else {
+                (1.0 - pressure * 0.76).clamp(0.24, 1.0)
+            };
         }
 
         // Screen mutations alone never authorize this effect. Match at most one
@@ -491,6 +722,9 @@ impl Renderer {
                 );
             }
             self.mark_rows_dirty(&changed_rows);
+            if !self.search_query.is_empty() {
+                self.rebuild_overlays();
+            }
         }
         changed_rows.clear();
         self.changed_rows_scratch = changed_rows;
@@ -500,6 +734,7 @@ impl Renderer {
     fn mark_dirty(&mut self) {
         self.grid_dirty = true;
         self.slot_dirty = [true; FRAMES_IN_FLIGHT];
+        self.slot_row_info_dirty = [true; FRAMES_IN_FLIGHT];
         for rows in &mut self.slot_rows {
             rows.clear();
         }
@@ -510,6 +745,181 @@ impl Renderer {
         for slot in &mut self.slot_rows {
             slot.extend_from_slice(rows);
         }
+    }
+
+    fn refresh_row_infos(&mut self) {
+        self.fold_transition = None;
+        self.rows = self.build_row_infos();
+        if self
+            .focused_block
+            .is_some_and(|focused| !self.rows.iter().any(|row| row.block == focused))
+        {
+            self.focused_block = None;
+            self.rows = self.build_row_infos();
+        }
+        self.rebuild_overlays();
+    }
+
+    fn build_row_infos(&self) -> Vec<RowInfo> {
+        let mut rows = self.session.as_ref().map_or_else(
+            || self.layout.row_infos(),
+            |session| self.layout.row_infos_from(session),
+        );
+        if let Some(focused) = self.focused_block {
+            for row in &mut rows {
+                if row.block == focused {
+                    row.packed |= row_flags::FOCUSED;
+                } else if row.block != 0 {
+                    row.packed |= row_flags::DIMMED;
+                }
+            }
+        }
+
+        let mut first_output = HashSet::new();
+        let mut hidden_before = 0u16;
+        for row in &mut rows {
+            row.y -= f32::from(hidden_before) * self.layout.cell_h as f32;
+            let output = row.packed & (1 << 2) != 0;
+            let hidden = self.folded_blocks.contains(&row.block)
+                && output
+                && !first_output.insert(row.block);
+            let alpha = if hidden { 0 } else { 0xff };
+            row.packed =
+                (row.packed & !row_flags::FOLD_ALPHA_MASK) | (alpha << row_flags::FOLD_ALPHA_SHIFT);
+            if hidden {
+                hidden_before = hidden_before.saturating_add(1);
+            }
+        }
+        rows
+    }
+
+    fn advance_fold(&mut self, now: f64) {
+        let Some(transition) = &self.fold_transition else {
+            return;
+        };
+        let p = ((now - transition.started) / FOLD_DURATION).clamp(0.0, 1.0);
+        let p = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
+        self.rows.clear();
+        self.rows.extend(
+            transition
+                .from
+                .iter()
+                .zip(&transition.to)
+                .map(|(from, to)| {
+                    let from_alpha =
+                        (from.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
+                    let to_alpha =
+                        (to.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
+                    let alpha = (f64::from(from_alpha)
+                        + (f64::from(to_alpha) - f64::from(from_alpha)) * p)
+                        .round() as u32;
+                    RowInfo {
+                        y: from.y + (to.y - from.y) * p as f32,
+                        prev_y: from.y,
+                        block: to.block,
+                        packed: (to.packed & !row_flags::FOLD_ALPHA_MASK)
+                            | (alpha << row_flags::FOLD_ALPHA_SHIFT),
+                    }
+                }),
+        );
+        self.slot_row_info_dirty.fill(true);
+        if p >= 1.0 {
+            self.rows.clone_from(&transition.to);
+            self.fold_transition = None;
+        }
+        self.rebuild_overlays();
+    }
+
+    fn rebuild_overlays(&mut self) {
+        let mut overlays = Vec::new();
+        let cols = self.layout.cols;
+
+        if let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) {
+            let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
+            let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
+            let (start, end) = if a <= b {
+                (anchor, head)
+            } else {
+                (head, anchor)
+            };
+            let mut color = linear_rgba(self.theme.accent);
+            color[3] = 0.20;
+            for row in start.1..=end.1.min(self.layout.rows.saturating_sub(1)) {
+                let first = if row == start.1 { start.0 } else { 0 };
+                let last = if row == end.1 {
+                    end.0.saturating_add(1).min(cols)
+                } else {
+                    cols
+                };
+                self.push_overlay(&mut overlays, row, first, last, color);
+            }
+        }
+
+        let query: Vec<char> = self.search_query.chars().collect();
+        if !query.is_empty()
+            && query.len() <= usize::from(cols)
+            && let Some(session) = &self.session
+        {
+            let mut color = linear_rgba(self.theme.warn);
+            color[3] = 0.16;
+            'rows: for row in 0..self.layout.rows {
+                let chars: Vec<char> = (0..cols)
+                    .map(|col| session.cell(col, row).map_or(' ', |cell| cell.ch))
+                    .collect();
+                for col in 0..=chars.len() - query.len() {
+                    let matches = chars[col..col + query.len()]
+                        .iter()
+                        .zip(&query)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b));
+                    if matches {
+                        self.push_overlay(
+                            &mut overlays,
+                            row,
+                            col as u16,
+                            (col + query.len()) as u16,
+                            color,
+                        );
+                        if overlays.len() >= 2048 {
+                            break 'rows;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.overlays = overlays;
+        self.overlay_generation = self.overlay_generation.wrapping_add(1);
+    }
+
+    fn push_overlay(
+        &self,
+        overlays: &mut Vec<CursorQuad>,
+        row: u16,
+        first_col: u16,
+        end_col: u16,
+        color: [f32; 4],
+    ) {
+        if first_col >= end_col {
+            return;
+        }
+        let Some(info) = self.rows.get(usize::from(row)) else {
+            return;
+        };
+        let alpha = (info.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
+        if alpha == 0 {
+            return;
+        }
+        overlays.push(CursorQuad {
+            origin: [
+                (self.layout.pad_x + f64::from(first_col) * self.layout.cell_w) as f32,
+                info.y,
+            ],
+            size: [
+                (f64::from(end_col - first_col) * self.layout.cell_w) as f32,
+                self.layout.cell_h as f32,
+            ],
+            color,
+        });
     }
 
     fn rebuild_grid(&mut self) {
@@ -539,7 +949,7 @@ impl Renderer {
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
         }
-        self.rows = self.layout.row_infos();
+        self.refresh_row_infos();
         self.grid_dirty = false;
     }
 
@@ -578,6 +988,20 @@ impl Renderer {
         u.scramble_size = strip.quad_size;
         let bg = self.clear_srgb;
         u.theme_bg = rgba8(bg[0], bg[1], bg[2], 0xff);
+        u.theme_dim = self.theme.dim;
+        u.theme_accent = self.theme.accent;
+        u.theme_error = self.theme.err;
+        u.theme_success = self.theme.ok;
+        u.semantic_event_ms = self.semantic_event_ms;
+        u.semantic_block = self.semantic_event_block;
+        u.semantic_phase = match self.semantic_event_phase {
+            SemanticPhase::Unknown => 0,
+            SemanticPhase::Prompt => 1,
+            SemanticPhase::Input => 2,
+            SemanticPhase::Output => 3,
+            SemanticPhase::Complete => 4,
+        };
+        u.reveal_scale = self.reveal_scale;
         u
     }
 
@@ -592,8 +1016,14 @@ impl Renderer {
             self.text.write_rows_for_slot(&self.gpu, slot, &self.rows)?;
             self.text.write_instances(&self.gpu, slot, &self.cells)?;
             self.slot_dirty[slot] = false;
+            self.slot_row_info_dirty[slot] = false;
             self.slot_rows[slot].clear();
             return Ok(());
+        }
+
+        if self.slot_row_info_dirty[slot] {
+            self.text.write_rows_for_slot(&self.gpu, slot, &self.rows)?;
+            self.slot_row_info_dirty[slot] = false;
         }
 
         if !self.slot_rows[slot].is_empty() {
@@ -632,6 +1062,7 @@ impl Renderer {
         // ---- advance the animation state ----
         let dt = (now - self.last_frame_time).clamp(0.0, 0.048);
         self.last_frame_time = now;
+        self.reveal_scale += (1.0 - self.reveal_scale) * (1.0 - (-dt * 4.5).exp()) as f32;
         self.ensure_scramble_strip();
 
         let (ccol, crow) = self.session.as_ref().map_or((0, 0), Session::cursor);
@@ -654,6 +1085,14 @@ impl Renderer {
         }
         if self.grid_dirty {
             self.rebuild_grid();
+        }
+        self.advance_fold(now);
+        if self
+            .text
+            .sync_overlays(&self.gpu, slot, &self.overlays, self.overlay_generation)
+            .is_err()
+        {
+            return;
         }
 
         let Some(cb) = self.gpu.queue.commandBuffer() else {
@@ -700,6 +1139,7 @@ impl Renderer {
         };
         let uniforms = self.uniforms();
         let mut draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
+        draw_calls += self.text.encode_overlays(&enc, slot, uniforms.viewport);
 
         if self.decay_live(now) {
             let du = DecayUniforms::new(
@@ -758,7 +1198,10 @@ impl Renderer {
             }
             let (pen_x, bucket) = Atlas::split_pen(l.column_x(col));
             let glyph = self.atlas.index_for(ch, bucket);
-            let row_y = l.row_y(row);
+            let row_y = self
+                .rows
+                .get(usize::from(row))
+                .map_or_else(|| l.row_y(row), |info| f64::from(info.y));
             longest = longest.max(self.decay.spawn(
                 DecayOrigins {
                     glyph: [pen_x as f32, (row_y + l.baseline) as f32],
@@ -803,7 +1246,19 @@ impl Renderer {
         let (offset, size) = self.cursor_shape.rect(metrics, thickness);
 
         let x = l.pad_x + col * l.cell_w + offset[0];
-        let y = l.pad_y + row * l.cell_h + offset[1];
+        let row_index = row.floor().max(0.0) as usize;
+        let fraction = row.fract();
+        let row_y = self
+            .rows
+            .get(row_index)
+            .map_or(l.pad_y + row * l.cell_h, |info| {
+                let next = self
+                    .rows
+                    .get(row_index + 1)
+                    .map_or(f64::from(info.y) + l.cell_h, |next| f64::from(next.y));
+                f64::from(info.y) + (next - f64::from(info.y)) * fraction
+            });
+        let y = row_y + offset[1];
 
         // Off the grid during a resize: skip rather than draw into the status bar.
         if y > l.viewport[1] || x > l.viewport[0] {

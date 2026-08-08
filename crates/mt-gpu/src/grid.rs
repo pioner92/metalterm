@@ -57,6 +57,14 @@ pub mod flags {
     pub const CURSOR_CELL: u16 = 1 << 8;
 }
 
+/// Renderer-owned row presentation flags. Core semantic flags occupy bits 0..=5.
+pub mod row_flags {
+    pub const FOCUSED: u32 = 1 << 6;
+    pub const DIMMED: u32 = 1 << 7;
+    pub const FOLD_ALPHA_SHIFT: u32 = 8;
+    pub const FOLD_ALPHA_MASK: u32 = 0xff << FOLD_ALPHA_SHIFT;
+}
+
 /// Per-row vertical state. 16 bytes, one per visible row plus margin.
 ///
 /// This is the buffer that makes fold expressible without touching the instance buffer:
@@ -121,6 +129,16 @@ pub struct Uniforms {
 
     /// RGBA8 sRGB of the grid clear, so the flash can composite in gamma space.
     pub theme_bg: u32,
+    pub theme_dim: u32,
+    pub theme_accent: u32,
+    pub theme_error: u32,
+    pub theme_success: u32,
+    pub gutter_x: f32,
+    pub gutter_width: f32,
+    pub semantic_event_ms: u32,
+    pub semantic_block: u32,
+    pub semantic_phase: u32,
+    pub reveal_scale: f32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -129,7 +147,10 @@ pub mod fx {
     pub const FLASH: u32 = 1 << 1;
     pub const CURSOR: u32 = 1 << 2;
     pub const DECAY: u32 = 1 << 3;
-    pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY;
+    pub const BLOCKS: u32 = 1 << 4;
+    pub const DEPTH: u32 = 1 << 5;
+    pub const BLOOM: u32 = 1 << 6;
+    pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY | BLOCKS | DEPTH | BLOOM;
 }
 
 /// Default INTENSITY (EFFECTS preamble: range 0…1.8, default 1.0).
@@ -143,6 +164,8 @@ pub const GAMMA_BOOST: f32 = 1.0 / 1.4;
 pub const PAD_X_POINTS: f64 = 34.0;
 pub const PAD_RIGHT_POINTS: f64 = 26.0;
 pub const PAD_Y_POINTS: f64 = 16.0;
+pub const GUTTER_X_POINTS: f64 = 14.0;
+pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 
 /// Window chrome the grid must not draw under (DESIGN_TOKENS §3).
 ///
@@ -264,19 +287,32 @@ impl GridLayout {
             cols: u32::from(self.cols),
             intensity: DEFAULT_INTENSITY,
             flags_mask: fx::ALL,
+            gutter_x: (GUTTER_X_POINTS * self.scale) as f32,
+            gutter_width: (GUTTER_WIDTH_POINTS * self.scale) as f32,
+            reveal_scale: 1.0,
             ..Default::default()
         }
     }
 
     pub fn row_infos(&self) -> Vec<RowInfo> {
+        self.row_infos_with(None)
+    }
+
+    pub fn row_infos_from(&self, source: &dyn GridSource) -> Vec<RowInfo> {
+        self.row_infos_with(Some(source))
+    }
+
+    fn row_infos_with(&self, source: Option<&dyn GridSource>) -> Vec<RowInfo> {
         (0..self.rows)
             .map(|row| {
                 let y = self.row_y(row) as f32;
+                let semantic =
+                    source.map_or_else(Default::default, |source| source.row_semantic(row));
                 RowInfo {
                     y,
                     prev_y: y,
-                    block: 0,
-                    packed: 0,
+                    block: semantic.block,
+                    packed: u32::from(semantic.flags) | (0xff << 8),
                 }
             })
             .collect()
@@ -407,7 +443,7 @@ mod tests {
         use std::mem::offset_of;
         // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
         // and a shorter Rust struct would leave the shader reading past the binding.
-        assert_eq!(size_of::<Uniforms>(), 96);
+        assert_eq!(size_of::<Uniforms>(), 136);
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
 
@@ -508,7 +544,10 @@ mod tests {
         assert!((step - l.cell_w).abs() < 1e-9);
         // Over a long line the fractional advance must not be rounded away.
         let far = l.column_x(100) - l.column_x(0);
-        assert!((far - 100.0 * l.cell_w).abs() < 1e-6, "column advance drifted");
+        assert!(
+            (far - 100.0 * l.cell_w).abs() < 1e-6,
+            "column advance drifted"
+        );
     }
 
     #[test]
@@ -622,8 +661,7 @@ mod dirty_row_tests {
         screen.write_row(0, "ab", 200);
         build_instance_rows(&mut a, &l, &screen, &[0], &mut cells);
         assert_eq!(
-            cells[5].glyph,
-            BLANK_INDEX,
+            cells[5].glyph, BLANK_INDEX,
             "a cell that became blank kept its old glyph"
         );
     }
@@ -660,6 +698,9 @@ mod dirty_row_tests {
         let mut full = Vec::new();
         build_instances(&mut a, &l, &screen, &mut full);
 
-        assert_eq!(incremental, full, "incremental rebuild diverged from a full one");
+        assert_eq!(
+            incremental, full,
+            "incremental rebuild diverged from a full one"
+        );
     }
 }
