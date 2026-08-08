@@ -120,6 +120,25 @@ define_class!(
             });
         }
 
+        #[unsafe(method(viewWillStartLiveResize))]
+        fn view_will_start_live_resize(&self) {
+            guard("viewWillStartLiveResize", || {
+                let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
+                self.ivars().renderer.borrow_mut().set_live_resizing(true);
+            });
+        }
+
+        #[unsafe(method(viewDidEndLiveResize))]
+        fn view_did_end_live_resize(&self) {
+            guard("viewDidEndLiveResize", || {
+                let _: () = unsafe { msg_send![super(self), viewDidEndLiveResize] };
+                let now = current_time();
+                let mut renderer = self.ivars().renderer.borrow_mut();
+                renderer.set_live_resizing(false);
+                renderer.pacer.note_activity(now);
+            });
+        }
+
         #[unsafe(method(viewDidMoveToWindow))]
         fn view_did_move_to_window(&self) {
             guard("viewDidMoveToWindow", || {

@@ -78,6 +78,18 @@ fn linear_rgba(c: u32) -> [f32; 4] {
     ]
 }
 
+/// Whether the child should be told about the window's new geometry now.
+///
+/// Never during a live drag. Each distinct column count while dragging would otherwise
+/// be its own `TIOCSWINSZ`, its own `SIGWINCH`, and its own prompt redraw — a wide drag
+/// stacked twenty prompts. One resize on release instead.
+///
+/// Real terminals hide this by reflowing the scrollback (TERMINAL_CORE §5); until that
+/// lands, coalescing is what keeps a drag usable.
+fn should_resize_pty(live_resizing: bool, pending: bool, stale: bool) -> bool {
+    !live_resizing && (pending || stale)
+}
+
 fn shell_name() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
@@ -165,6 +177,14 @@ pub struct Renderer {
     pub last_batch_rewrites: usize,
     pub repaints: u32,
     pub batches: u32,
+    /// While the user is dragging the window edge, the child is not told about it.
+    ///
+    /// Each distinct column count during a drag would otherwise be its own
+    /// `TIOCSWINSZ`, its own `SIGWINCH`, and its own prompt redraw — a wide drag
+    /// produced a stack of twenty prompts. Real terminals reflow, which hides it; until
+    /// reflow lands (TERMINAL_CORE §5) the fix is to ask the shell once, at the end.
+    live_resizing: bool,
+    pty_resize_pending: bool,
     clock: Clock,
     cursor: Cursor,
     /// Inspector pass toggles; all on by default.
@@ -243,6 +263,8 @@ impl Renderer {
             last_batch_rewrites: 0,
             repaints: 0,
             batches: 0,
+            live_resizing: false,
+            pty_resize_pending: true,
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             flags_mask: fx::ALL,
@@ -304,10 +326,16 @@ impl Renderer {
             self.mark_dirty();
         }
         let size = self.win_size();
-        if let Some(session) = &mut self.session
-            && (session.cols(), session.rows()) != (size.cols, size.rows)
+        // Hold the child at its old geometry until the drag ends.
+        let stale = self
+            .session
+            .as_ref()
+            .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
+        if should_resize_pty(self.live_resizing, self.pty_resize_pending, stale)
+            && let Some(session) = &mut self.session
         {
             session.resize(size);
+            self.pty_resize_pending = false;
         }
     }
 
@@ -386,6 +414,24 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(Session::application_cursor)
+    }
+
+    /// Enters or leaves a live window drag.
+    ///
+    /// Leaving flushes the one resize the child actually needs.
+    pub fn set_live_resizing(&mut self, live: bool) {
+        if self.live_resizing == live {
+            return;
+        }
+        self.live_resizing = live;
+        if !live {
+            self.pty_resize_pending = true;
+            self.grid_dirty = true;
+        }
+    }
+
+    pub fn is_live_resizing(&self) -> bool {
+        self.live_resizing
     }
 
     pub fn note_keystroke(&mut self, now: f64) {
@@ -475,10 +521,16 @@ impl Renderer {
         }
 
         let size = self.win_size();
-        if let Some(session) = &mut self.session
-            && (session.cols(), session.rows()) != (size.cols, size.rows)
+        // Hold the child at its old geometry until the drag ends.
+        let stale = self
+            .session
+            .as_ref()
+            .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
+        if should_resize_pty(self.live_resizing, self.pty_resize_pending, stale)
+            && let Some(session) = &mut self.session
         {
             session.resize(size);
+            self.pty_resize_pending = false;
         }
         if let Some(session) = &self.session {
             build_instances(&mut self.atlas, &self.layout, session, &mut self.cells);
@@ -795,6 +847,23 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_child_is_not_told_about_the_window_mid_drag() {
+        // Dragging: never, however stale the geometry gets.
+        assert!(!should_resize_pty(true, true, true));
+        assert!(!should_resize_pty(true, false, true));
+
+        // Released with a pending flush, or simply out of date: exactly once.
+        assert!(
+            should_resize_pty(false, true, false),
+            "the deferred resize never fired"
+        );
+        assert!(should_resize_pty(false, false, true));
+
+        // Nothing to do.
+        assert!(!should_resize_pty(false, false, false));
+    }
 
     #[test]
     fn srgb_transfer_matches_known_points() {
