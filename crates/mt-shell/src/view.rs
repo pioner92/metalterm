@@ -8,10 +8,13 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSView, NSWindow};
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
+    NSSearchField, NSSplitView, NSSplitViewDividerStyle, NSView, NSWindow,
+};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSNotificationCenter, NSRect, NSRunLoop,
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop,
     NSRunLoopCommonModes, NSSize, NSString,
 };
 use objc2_metal::MTLDevice;
@@ -58,6 +61,7 @@ pub struct Ivars {
     /// frontmost. Bring-up only.
     force_active: bool,
     model_pump_started: Cell<bool>,
+    search: Retained<NSSearchField>,
 }
 
 define_class!(
@@ -98,10 +102,86 @@ define_class!(
             guard("keyDown:", || self.on_key(event));
         }
 
-        /// Swallow the system beep for keys we handled ourselves.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            guard("mouseDown:", || {
+                if let Some(cell) = self.event_grid_cell(event) {
+                    self.ivars()
+                        .renderer
+                        .borrow_mut()
+                        .begin_selection(cell, current_time());
+                }
+            });
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            guard("mouseDragged:", || {
+                if let Some(cell) = self.event_grid_cell(event) {
+                    self.ivars()
+                        .renderer
+                        .borrow_mut()
+                        .update_selection(cell, current_time());
+                }
+            });
+        }
+
+        #[unsafe(method(searchChanged:))]
+        fn search_changed(&self, sender: &NSSearchField) {
+            guard("searchChanged:", || {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .set_search_query(&sender.stringValue().to_string(), current_time());
+            });
+        }
+
+        #[unsafe(method(commandPaletteAction:))]
+        fn command_palette_action(&self, sender: &NSMenuItem) {
+            guard("commandPaletteAction:", || {
+                let effect = match sender.tag() {
+                    1 => mt_gpu::fx::MORPH,
+                    2 => mt_gpu::fx::DECAY,
+                    3 => mt_gpu::fx::BLOCKS,
+                    4 => mt_gpu::fx::DEPTH,
+                    5 => mt_gpu::fx::BLOOM,
+                    _ => return,
+                };
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_effect(effect, current_time());
+            });
+        }
+
         #[unsafe(method(performKeyEquivalent:))]
-        fn perform_key_equivalent(&self, _event: &NSEvent) -> bool {
-            false
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            let flags = event.modifierFlags();
+            let command = flags.contains(NSEventModifierFlags::Command);
+            let chars = event
+                .charactersIgnoringModifiers()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let key_code = event.keyCode();
+            let plain_command = command
+                && !flags.intersects(
+                    NSEventModifierFlags::Control | NSEventModifierFlags::Option,
+                );
+            let shifted = flags.contains(NSEventModifierFlags::Shift);
+            let handled = plain_command
+                && (matches!(
+                    key_code,
+                    keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
+                ) || matches!(chars.to_ascii_lowercase().as_str(), "f" | "c" | "v" | "t")
+                    || shifted
+                        && matches!(
+                            chars.to_ascii_lowercase().as_str(),
+                            "p" | "d" | "[" | "]"
+                        ));
+            if handled {
+                guard("performKeyEquivalent:", || self.on_key(event));
+            }
+            handled
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
@@ -158,6 +238,17 @@ define_class!(
             guard("windowStateChanged:", || self.sync_window_state());
         }
 
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, note: &NSNotification) {
+            guard("windowWillClose:", || {
+                if let Some(object) = note.object()
+                    && let Some(window) = object.downcast_ref::<NSWindow>()
+                {
+                    crate::app::release_window(window.windowNumber());
+                }
+            });
+        }
+
         /// Bring-up mode's deadline. Fired from a run-loop timer rather than the frame
         /// loop, because the display link stops delivering callbacks when the window is
         /// not on screen — which is exactly the case in a headless CI run.
@@ -179,6 +270,13 @@ impl TerminalView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
         configure_layer(&layer, &renderer.gpu.device);
+        let search = NSSearchField::initWithFrame(
+            NSSearchField::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 28.0)),
+        );
+        search.setHidden(true);
+        search.setSendsSearchStringImmediately(true);
+        search.setPlaceholderString(Some(&NSString::from_str("Find in visible output")));
 
         let this = Self::alloc(mtm).set_ivars(Ivars {
             layer,
@@ -195,9 +293,17 @@ impl TerminalView {
                 .and_then(|v| v.parse().ok()),
             force_active: std::env::var("MT_FORCE_ACTIVE").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
+            search,
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
+        let search = &this.ivars().search;
+        unsafe {
+            search.setTarget(Some(this.as_ref()));
+            search.setAction(Some(sel!(searchChanged:)));
+        }
+        this.addSubview(search);
+        this.layout_search_field();
         this
     }
 
@@ -234,6 +340,103 @@ impl TerminalView {
         let mut renderer = iv.renderer.borrow_mut();
         renderer.resize(px.width, px.height, scale);
         renderer.pacer.note_activity(current_time());
+        drop(renderer);
+        self.layout_search_field();
+    }
+
+    fn layout_search_field(&self) {
+        let bounds = self.bounds();
+        let width = 260.0_f64.min((bounds.size.width - 40.0).max(120.0));
+        self.ivars().search.setFrame(NSRect::new(
+            NSPoint::new(
+                (bounds.size.width - width - 20.0).max(20.0),
+                (bounds.size.height - 70.0).max(8.0),
+            ),
+            NSSize::new(width, 28.0),
+        ));
+    }
+
+    fn show_search(&self) {
+        let search = &self.ivars().search;
+        search.setHidden(false);
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(search));
+        }
+        unsafe { search.selectText(None) };
+    }
+
+    fn show_command_palette(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Commands"));
+        for (title, tag) in [
+            ("Toggle morph", 1),
+            ("Toggle decay", 2),
+            ("Toggle command gutter", 3),
+            ("Toggle block depth", 4),
+            ("Toggle selective bloom", 5),
+        ] {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(sel!(commandPaletteAction:)),
+                    &NSString::new(),
+                )
+            };
+            item.setTag(tag);
+            unsafe { item.setTarget(Some(self)) };
+            menu.addItem(&item);
+        }
+        let bounds = self.bounds();
+        menu.popUpMenuPositioningItem_atLocation_inView(
+            None,
+            NSPoint::new(bounds.size.width * 0.5, bounds.size.height - 90.0),
+            Some(self),
+        );
+    }
+
+    pub(crate) fn split_terminal(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(window) = self.window() else { return };
+        let renderer = match Renderer::new(window.backingScaleFactor()) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                eprintln!("metalterm: could not create split: {error}");
+                return;
+            }
+        };
+        let bounds = self.bounds();
+        let split = NSSplitView::initWithFrame(NSSplitView::alloc(mtm), bounds);
+        split.setVertical(true);
+        split.setDividerStyle(NSSplitViewDividerStyle::Thin);
+        let second = TerminalView::new(mtm, bounds, renderer);
+
+        // Adding the existing content view moves it under the split while retaining it;
+        // the local `split` owner remains alive until the window takes ownership.
+        split.addSubview(self);
+        split.addSubview(&second);
+        window.setContentView(Some(&split));
+        split.adjustSubviews();
+        split.setPosition_ofDividerAtIndex(bounds.size.width * 0.5, 0);
+        window.makeFirstResponder(Some(&second));
+        second.start_clock();
+        second.start_display_link();
+    }
+
+    fn event_grid_cell(&self, event: &NSEvent) -> Option<(u16, u16)> {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let bounds = self.bounds();
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        self.ivars()
+            .renderer
+            .borrow()
+            .grid_cell_at(point.x * scale, (bounds.size.height - point.y) * scale)
     }
 
     /// Translates a key press and writes it straight to the pty.
@@ -253,6 +456,104 @@ impl TerminalView {
             .map(|s| s.to_string())
             .unwrap_or_default();
         let key_code = event.keyCode();
+
+        if mods.command
+            && mods.shift
+            && !mods.control
+            && !mods.option
+            && chars.eq_ignore_ascii_case("p")
+        {
+            self.show_command_palette();
+            return;
+        }
+
+        if mods.command
+            && mods.shift
+            && !mods.control
+            && !mods.option
+            && chars.eq_ignore_ascii_case("d")
+        {
+            self.split_terminal();
+            return;
+        }
+
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("t") {
+            if let Some(window) = self.window() {
+                crate::app::open_tab(&window);
+            }
+            return;
+        }
+
+        if mods.command && mods.shift && !mods.control && !mods.option && chars == "]" {
+            if let Some(window) = self.window() {
+                window.selectNextTab(None);
+            }
+            return;
+        }
+
+        if mods.command && mods.shift && !mods.control && !mods.option && chars == "[" {
+            if let Some(window) = self.window() {
+                window.selectPreviousTab(None);
+            }
+            return;
+        }
+
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("f") {
+            self.show_search();
+            return;
+        }
+
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("c") {
+            if let Some(text) = self.ivars().renderer.borrow().selected_text() {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                pasteboard.clearContents();
+                // SAFETY: AppKit initializes this process-wide constant.
+                let string_type = unsafe { NSPasteboardTypeString };
+                pasteboard.setString_forType(&NSString::from_str(&text), string_type);
+            }
+            return;
+        }
+
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("v") {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            // SAFETY: AppKit initializes this process-wide constant.
+            let string_type = unsafe { NSPasteboardTypeString };
+            if let Some(text) = pasteboard.stringForType(string_type) {
+                let now = current_time();
+                let iv = self.ivars();
+                let mut renderer = iv.renderer.borrow_mut();
+                let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
+                renderer.send_input(&bytes, now, false);
+            }
+            return;
+        }
+
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && matches!(key_code, keys::vk::UP | keys::vk::DOWN)
+        {
+            let now = current_time();
+            let iv = self.ivars();
+            let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
+            let direction = if key_code == keys::vk::UP { -1 } else { 1 };
+            let handled = iv.renderer.borrow_mut().focus_command(direction, now);
+            if handled && was_idle {
+                self.render_now(now);
+            }
+            return;
+        }
+
+        if mods.command && !mods.control && !mods.option && key_code == keys::vk::RETURN {
+            let now = current_time();
+            let iv = self.ivars();
+            let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
+            let handled = iv.renderer.borrow_mut().toggle_focused_fold(now);
+            if handled && was_idle {
+                self.render_now(now);
+            }
+            return;
+        }
 
         let application_cursor = self.ivars().renderer.borrow().application_cursor();
         let Some(bytes) = keys::encode_with_cursor_mode(key_code, &chars, mods, application_cursor)
@@ -390,12 +691,17 @@ impl TerminalView {
             "NSWindowDidBecomeKeyNotification",
             "NSWindowDidResignKeyNotification",
             "NSWindowDidChangeOcclusionStateNotification",
+            "NSWindowWillCloseNotification",
         ];
         for name in names {
             unsafe {
                 center.addObserver_selector_name_object(
                     self.as_ref(),
-                    sel!(windowStateChanged:),
+                    if name == "NSWindowWillCloseNotification" {
+                        sel!(windowWillClose:)
+                    } else {
+                        sel!(windowStateChanged:)
+                    },
                     Some(&NSString::from_str(name)),
                     Some(&window),
                 );

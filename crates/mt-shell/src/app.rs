@@ -1,10 +1,12 @@
 //! Application bootstrap: window, view, and the startup failure path.
 
+use std::cell::RefCell;
+
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSScreen, NSWindow, NSWindowStyleMask,
+    NSScreen, NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -16,6 +18,12 @@ use crate::view::TerminalView;
 /// surfaces"); in the real app this is just the initial size of a normal resizable
 /// macOS window.
 const DEFAULT_SIZE: NSSize = NSSize::new(1240.0, 772.0);
+
+thread_local! {
+    /// Native tab groups retain their windows in AppKit, but keeping explicit Rust
+    /// owners makes the lifetime unambiguous across the FFI boundary.
+    static EXTRA_WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Runs the application. Returns only when the user quits.
 pub fn run() {
@@ -82,9 +90,40 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {
     // Titlebar is 40 pt with the traffic lights drawn by AppKit (DESIGN_TOKENS §4);
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
+    window.setTabbingMode(NSWindowTabbingMode::Preferred);
+    window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
     window.setMinSize(NSSize::new(400.0, 240.0));
     unsafe { window.setReleasedWhenClosed(false) };
     window
+}
+
+pub(crate) fn open_tab(parent: &NSWindow) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let renderer = match Renderer::new(parent.backingScaleFactor()) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("metalterm: cannot open tab: {error}");
+            return;
+        }
+    };
+    let frame = parent.frame();
+    let window = make_window(mtm, frame);
+    let view = TerminalView::new(mtm, window.contentLayoutRect(), renderer);
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+    parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
+    window.makeKeyAndOrderFront(None);
+    view.start_clock();
+    view.start_display_link();
+    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
+}
+
+pub(crate) fn release_window(window_number: isize) {
+    EXTRA_WINDOWS.with_borrow_mut(|windows| {
+        windows.retain(|window| window.windowNumber() != window_number);
+    });
 }
 
 fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
