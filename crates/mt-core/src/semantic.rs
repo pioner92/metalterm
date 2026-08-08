@@ -1,0 +1,212 @@
+//! Semantic shell-integration state derived from OSC 133 markers.
+//!
+//! The terminal grid is deliberately dumb: it knows cells, not prompts or commands.
+//! OSC 133 gives us stable command boundaries without scraping prompt text, which is
+//! the foundation for command blocks, navigation, status badges, and targeted effects.
+
+use std::collections::VecDeque;
+
+/// Keep semantic metadata bounded even during very long sessions.
+const MAX_COMMAND_BLOCKS: usize = 4096;
+
+/// A location in the terminal's logical output stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemanticPoint {
+    pub line: u64,
+    pub col: u16,
+}
+
+/// The shell's current semantic phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SemanticPhase {
+    #[default]
+    Unknown,
+    Prompt,
+    Input,
+    Output,
+    Complete,
+}
+
+/// One prompt / command / output lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandBlock {
+    pub id: u32,
+    pub prompt_start: SemanticPoint,
+    pub input_start: Option<SemanticPoint>,
+    pub output_start: Option<SemanticPoint>,
+    pub finished_at: Option<SemanticPoint>,
+    pub started_ms: Option<u32>,
+    pub finished_ms: Option<u32>,
+    pub exit_code: Option<i32>,
+}
+
+impl CommandBlock {
+    pub fn duration_ms(&self) -> Option<u32> {
+        Some(self.finished_ms?.wrapping_sub(self.started_ms?))
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.finished_at.is_some()
+    }
+}
+
+/// Incrementally consumes OSC 133 A/B/C/D markers.
+#[derive(Debug, Default)]
+pub struct SemanticTracker {
+    blocks: VecDeque<CommandBlock>,
+    phase: SemanticPhase,
+    revision: u64,
+    next_id: u32,
+}
+
+impl SemanticTracker {
+    pub fn phase(&self) -> SemanticPhase {
+        self.phase
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn blocks(&self) -> &VecDeque<CommandBlock> {
+        &self.blocks
+    }
+
+    pub fn marker(&mut self, marker: u8, point: SemanticPoint, now_ms: u32, status: Option<i32>) {
+        match marker {
+            b'A' => self.prompt(point),
+            b'B' => {
+                let block = self.current_or_insert(point);
+                block.input_start = Some(point);
+                self.phase = SemanticPhase::Input;
+            }
+            b'C' => {
+                let block = self.current_or_insert(point);
+                block.output_start = Some(point);
+                block.started_ms.get_or_insert(now_ms);
+                self.phase = SemanticPhase::Output;
+            }
+            b'D' => {
+                let block = self.current_or_insert(point);
+                block.finished_at = Some(point);
+                block.finished_ms = Some(now_ms);
+                block.exit_code = status;
+                self.phase = SemanticPhase::Complete;
+            }
+            _ => return,
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn prompt(&mut self, point: SemanticPoint) {
+        // A new prompt is also a reliable boundary when a shell integration omits D
+        // (for example after `exec`, interrupt, or a partially installed hook).
+        if let Some(previous) = self.blocks.back_mut()
+            && !previous.is_complete()
+        {
+            previous.finished_at = Some(point);
+        }
+        self.push_block(point);
+        self.phase = SemanticPhase::Prompt;
+    }
+
+    fn current_or_insert(&mut self, point: SemanticPoint) -> &mut CommandBlock {
+        let needs_block = self.blocks.back().is_none_or(CommandBlock::is_complete);
+        if needs_block {
+            self.push_block(point);
+        }
+        self.blocks
+            .back_mut()
+            .expect("a command block was inserted")
+    }
+
+    fn push_block(&mut self, point: SemanticPoint) {
+        if self.blocks.len() == MAX_COMMAND_BLOCKS {
+            self.blocks.pop_front();
+        }
+        let id = self.next_id.wrapping_add(1).max(1);
+        self.next_id = id;
+        self.blocks.push_back(CommandBlock {
+            id,
+            prompt_start: point,
+            input_start: None,
+            output_start: None,
+            finished_at: None,
+            started_ms: None,
+            finished_ms: None,
+            exit_code: None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(line: u64, col: u16) -> SemanticPoint {
+        SemanticPoint { line, col }
+    }
+
+    #[test]
+    fn tracks_a_complete_command_lifecycle() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(4, 0), 100, None);
+        tracker.marker(b'B', point(4, 3), 110, None);
+        tracker.marker(b'C', point(5, 0), 200, None);
+        tracker.marker(b'D', point(7, 0), 275, Some(17));
+
+        let block = tracker.blocks().back().unwrap();
+        assert_eq!(block.prompt_start, point(4, 0));
+        assert_eq!(block.input_start, Some(point(4, 3)));
+        assert_eq!(block.output_start, Some(point(5, 0)));
+        assert_eq!(block.finished_at, Some(point(7, 0)));
+        assert_eq!(block.exit_code, Some(17));
+        assert_eq!(block.duration_ms(), Some(75));
+        assert_eq!(tracker.phase(), SemanticPhase::Complete);
+        assert_eq!(tracker.revision(), 4);
+    }
+
+    #[test]
+    fn missing_markers_still_produce_a_usable_block() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'C', point(2, 0), 50, None);
+        tracker.marker(b'D', point(3, 0), 80, None);
+
+        let block = tracker.blocks().back().unwrap();
+        assert_eq!(block.prompt_start, point(2, 0));
+        assert_eq!(block.output_start, Some(point(2, 0)));
+        assert_eq!(block.exit_code, None);
+        assert_eq!(block.duration_ms(), Some(30));
+    }
+
+    #[test]
+    fn a_new_prompt_closes_an_incomplete_previous_block() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(1, 0), 10, None);
+        tracker.marker(b'C', point(1, 8), 20, None);
+        tracker.marker(b'A', point(3, 0), 30, None);
+
+        assert_eq!(tracker.blocks().len(), 2);
+        assert_eq!(tracker.blocks()[0].finished_at, Some(point(3, 0)));
+        assert_eq!(tracker.blocks()[1].prompt_start, point(3, 0));
+    }
+
+    #[test]
+    fn unknown_markers_do_not_change_state() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'Z', point(0, 0), 0, None);
+        assert!(tracker.blocks().is_empty());
+        assert_eq!(tracker.revision(), 0);
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut tracker = SemanticTracker::default();
+        for line in 0..MAX_COMMAND_BLOCKS as u64 + 8 {
+            tracker.marker(b'A', point(line, 0), line as u32, None);
+            tracker.marker(b'D', point(line, 1), line as u32, Some(0));
+        }
+        assert_eq!(tracker.blocks().len(), MAX_COMMAND_BLOCKS);
+        assert_eq!(tracker.blocks().front().unwrap().prompt_start.line, 8);
+    }
+}

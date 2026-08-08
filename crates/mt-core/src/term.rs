@@ -5,10 +5,13 @@
 //! already diffs against the old cell, so morph and flash come out of a real terminal
 //! session for free.
 
+use std::collections::VecDeque;
+
 use vte::{Params, Perform};
 
 use crate::screen::{Screen, ScreenMode, flags};
-use crate::source::{GridSource, SourceCell};
+use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
+use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
 
 /// A transparent background means "the grid clear already painted this".
@@ -75,6 +78,9 @@ pub struct TermState {
     pub application_cursor: bool,
     pub title: String,
     title_revision: u64,
+    semantic: SemanticTracker,
+    /// Absolute logical line represented by visible row zero on the primary screen.
+    viewport_line: u64,
     pub bell: bool,
     now_ms: u32,
 }
@@ -106,6 +112,8 @@ impl TermState {
             application_cursor: false,
             title: String::new(),
             title_revision: 0,
+            semantic: SemanticTracker::default(),
+            viewport_line: 0,
             bell: false,
             now_ms: 0,
         }
@@ -113,6 +121,13 @@ impl TermState {
 
     pub fn cursor(&self) -> (u16, u16) {
         (self.col, self.row)
+    }
+
+    fn semantic_point(&self) -> SemanticPoint {
+        SemanticPoint {
+            line: self.viewport_line + u64::from(self.row),
+            col: self.col,
+        }
     }
 
     fn cols(&self) -> u16 {
@@ -130,7 +145,11 @@ impl TermState {
         // content up by exactly the overflow instead of truncating the bottom.
         let drop_top = (self.row + 1).saturating_sub(rows);
 
+        let primary = self.screen.mode() == ScreenMode::Primary;
         self.screen.resize_dropping(cols, rows, drop_top);
+        if primary {
+            self.viewport_line = self.viewport_line.saturating_add(u64::from(drop_top));
+        }
         if let Some(saved) = &mut self.saved_primary {
             // The alternate screen is re-requested by the application, so it only needs
             // to be the right shape.
@@ -150,9 +169,20 @@ impl TermState {
                 self.scroll_bottom,
                 self.pen.resolved(&self.theme).1,
             );
-            self.screen.scroll_up(top, bottom, 1, bg);
+            self.scroll_up(top, bottom, 1, bg);
         } else if self.row + 1 < self.rows() {
             self.row += 1;
+        }
+    }
+
+    fn scroll_up(&mut self, top: u16, bottom: u16, count: u16, bg: u32) {
+        self.screen.scroll_up(top, bottom, count, bg);
+        if self.screen.mode() == ScreenMode::Primary
+            && top == 0
+            && bottom == self.rows().saturating_sub(1)
+        {
+            let moved = count.min(bottom.saturating_add(1));
+            self.viewport_line = self.viewport_line.saturating_add(u64::from(moved));
         }
     }
 
@@ -434,7 +464,7 @@ impl Perform for Performer<'_> {
             'M' => {
                 let (top, bottom, row, n) = (t.scroll_top, t.scroll_bottom, t.row, arg(0, 1));
                 if row >= top && row <= bottom {
-                    t.screen.scroll_up(row, bottom, n, bg);
+                    t.scroll_up(row, bottom, n, bg);
                 }
             }
             'P' => {
@@ -452,7 +482,7 @@ impl Perform for Performer<'_> {
             }
             'S' => {
                 let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
-                t.screen.scroll_up(top, bottom, n, bg);
+                t.scroll_up(top, bottom, n, bg);
             }
             'T' => {
                 let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
@@ -536,6 +566,21 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
+            b"133" => {
+                let marker = match params.get(1).copied() {
+                    Some(b"A") => b'A',
+                    Some(b"B") => b'B',
+                    Some(b"C") => b'C',
+                    Some(b"D") => b'D',
+                    _ => return,
+                };
+                let status = params
+                    .get(2)
+                    .and_then(|value| std::str::from_utf8(value).ok())
+                    .and_then(|value| value.parse::<i32>().ok());
+                let point = t.semantic_point();
+                t.semantic.marker(marker, point, t.now_ms, status);
+            }
             _ => {}
         }
     }
@@ -580,6 +625,18 @@ impl Term {
     pub fn title_revision(&self) -> u64 {
         self.state.title_revision
     }
+
+    pub fn semantic_revision(&self) -> u64 {
+        self.state.semantic.revision()
+    }
+
+    pub fn semantic_phase(&self) -> SemanticPhase {
+        self.state.semantic.phase()
+    }
+
+    pub fn command_blocks(&self) -> &VecDeque<CommandBlock> {
+        self.state.semantic.blocks()
+    }
 }
 
 impl GridSource for Term {
@@ -593,6 +650,47 @@ impl GridSource for Term {
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
         self.state.screen.cell(col, row)
+    }
+
+    fn row_semantic(&self, row: u16) -> RowSemantic {
+        if row >= self.rows() || self.state.screen.mode() == ScreenMode::Alternate {
+            return RowSemantic::default();
+        }
+        let line = self.state.viewport_line + u64::from(row);
+        let Some(block) = self
+            .command_blocks()
+            .iter()
+            .rev()
+            .find(|block| block.prompt_start.line <= line)
+        else {
+            return RowSemantic::default();
+        };
+        if block.finished_at.is_some_and(|end| line > end.line) {
+            return RowSemantic::default();
+        }
+
+        let mut flags = 0;
+        if line == block.prompt_start.line {
+            flags |= row_flags::PROMPT;
+        }
+        if block.input_start.is_some_and(|start| line >= start.line) {
+            flags |= row_flags::INPUT;
+        }
+        if block.output_start.is_some_and(|start| line >= start.line) {
+            flags |= row_flags::OUTPUT;
+        }
+        if block.is_complete() {
+            flags |= row_flags::COMPLETE;
+            if block.exit_code.is_some_and(|code| code != 0) {
+                flags |= row_flags::FAILED;
+            }
+        } else if block.output_start.is_some() {
+            flags |= row_flags::RUNNING;
+        }
+        RowSemantic {
+            block: block.id,
+            flags,
+        }
     }
 }
 
@@ -860,6 +958,51 @@ mod tests {
         let mut t = term(20, 3);
         feed(&mut t, "\x1b]0;my title\x07");
         assert_eq!(t.state.title, "my title");
+    }
+
+    #[test]
+    fn osc_133_tracks_command_boundaries_without_rendering_them() {
+        let mut t = term(20, 3);
+        t.advance(b"\x1b]133;A\x07", 100);
+        t.advance(b"$ \x1b]133;B\x1b\\echo hi\r\n", 110);
+        t.advance(b"\x1b]133;C\x07hi\r\n", 200);
+        t.advance(b"\x1b]133;D;0\x07", 275);
+
+        assert_eq!(line(&t, 0), "$ echo hi");
+        assert_eq!(line(&t, 1), "hi");
+        let block = t.command_blocks().back().unwrap();
+        assert_eq!(block.prompt_start, SemanticPoint { line: 0, col: 0 });
+        assert_eq!(block.input_start, Some(SemanticPoint { line: 0, col: 2 }));
+        assert_eq!(block.output_start, Some(SemanticPoint { line: 1, col: 0 }));
+        assert_eq!(block.exit_code, Some(0));
+        assert_eq!(block.duration_ms(), Some(75));
+        assert_eq!(t.semantic_phase(), SemanticPhase::Complete);
+        assert_eq!(t.semantic_revision(), 4);
+    }
+
+    #[test]
+    fn osc_133_survives_parser_chunk_boundaries_and_bad_status() {
+        let mut t = term(10, 2);
+        t.advance(b"\x1b]13", 10);
+        t.advance(b"3;A\x1b", 10);
+        t.advance(b"\\\x1b]133;D;not-a-number\x07", 20);
+
+        assert_eq!(t.command_blocks().len(), 1);
+        assert_eq!(t.command_blocks()[0].exit_code, None);
+        assert_eq!(t.cursor(), (0, 0));
+        assert_eq!(line(&t, 0), "");
+    }
+
+    #[test]
+    fn semantic_points_remain_absolute_after_visible_scrolling() {
+        let mut t = term(10, 2);
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n", 100);
+        t.advance(b"\x1b]133;C\x07out\r\n\x1b]133;D;3\x07", 150);
+
+        let block = t.command_blocks().back().unwrap();
+        assert_eq!(block.prompt_start.line, 0);
+        assert_eq!(block.output_start.unwrap().line, 1);
+        assert_eq!(block.finished_at.unwrap().line, 2);
     }
 
     #[test]

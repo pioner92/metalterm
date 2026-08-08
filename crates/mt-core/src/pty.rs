@@ -1,9 +1,12 @@
 //! The pseudoterminal and the child shell (TERMINAL_CORE §1).
 
 use std::ffi::{CStr, CString};
+use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 /// A running child shell attached to a pty master.
 pub struct Pty {
@@ -322,13 +325,6 @@ struct ShellExec {
 
 impl ShellExec {
     fn from_environment() -> io::Result<Self> {
-        const OVERRIDES: [&[u8]; 4] = [
-            b"TERM",
-            b"COLORTERM",
-            b"TERM_PROGRAM",
-            b"TERM_PROGRAM_VERSION",
-        ];
-
         let shell = std::env::var_os("SHELL")
             .filter(|s| s.as_bytes().starts_with(b"/"))
             .unwrap_or_else(|| "/bin/zsh".into());
@@ -343,12 +339,21 @@ impl ShellExec {
         let argv0 = CString::new(login_name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell name contains NUL"))?;
 
+        let zsh_integration = (name == b"zsh").then(prepare_zsh_integration).transpose()?;
+        let overridden = |key: &[u8]| {
+            matches!(
+                key,
+                b"TERM" | b"COLORTERM" | b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"
+            ) || zsh_integration.is_some()
+                && matches!(
+                    key,
+                    b"ZDOTDIR" | b"METALTERM_USER_ZDOTDIR" | b"METALTERM_ZDOTDIR"
+                )
+        };
+
         let mut env = Vec::new();
         for (key, value) in std::env::vars_os() {
-            if OVERRIDES
-                .iter()
-                .any(|candidate| key.as_bytes() == *candidate)
-            {
+            if overridden(key.as_bytes()) {
                 continue;
             }
             let mut pair = Vec::with_capacity(key.as_bytes().len() + value.as_bytes().len() + 1);
@@ -369,9 +374,97 @@ impl ShellExec {
                 CString::new(format!("{key}={value}")).expect("static environment has no NUL"),
             );
         }
+        if let Some(integration) = zsh_integration {
+            push_env(
+                &mut env,
+                "ZDOTDIR",
+                integration.wrapper.as_os_str().as_bytes(),
+            )?;
+            push_env(
+                &mut env,
+                "METALTERM_ZDOTDIR",
+                integration.wrapper.as_os_str().as_bytes(),
+            )?;
+            if let Some(user_zdotdir) = integration.user_zdotdir {
+                push_env(
+                    &mut env,
+                    "METALTERM_USER_ZDOTDIR",
+                    user_zdotdir.as_os_str().as_bytes(),
+                )?;
+            }
+        }
 
         Ok(Self { path, argv0, env })
     }
+}
+
+struct ZshIntegration {
+    wrapper: PathBuf,
+    user_zdotdir: Option<PathBuf>,
+}
+
+fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
+    let user_zdotdir = std::env::var_os("ZDOTDIR")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    // macOS gives each user a private TMPDIR. The uid and app version keep the path
+    // isolated and make integration updates atomic from the shell's point of view.
+    let wrapper = std::env::temp_dir().join(format!(
+        "metalterm-zsh-{}-{}",
+        // SAFETY: getuid has no preconditions and does not allocate.
+        unsafe { libc::getuid() },
+        env!("CARGO_PKG_VERSION")
+    ));
+    fs::create_dir_all(&wrapper)?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+
+    write_integration_file(
+        &wrapper.join("metalterm-integration.zsh"),
+        include_bytes!("shell_integration.zsh"),
+    )?;
+    for startup in [".zshenv", ".zprofile", ".zlogin", ".zlogout"] {
+        write_integration_file(
+            &wrapper.join(startup),
+            zsh_startup_wrapper(startup).as_bytes(),
+        )?;
+    }
+    write_integration_file(
+        &wrapper.join(".zshrc"),
+        zsh_interactive_wrapper().as_bytes(),
+    )?;
+
+    Ok(ZshIntegration {
+        wrapper,
+        user_zdotdir,
+    })
+}
+
+fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    fs::write(path, contents)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+fn zsh_startup_wrapper(name: &str) -> String {
+    format!(
+        "[[ -n \"$METALTERM_USER_ZDOTDIR\" && -r \"$METALTERM_USER_ZDOTDIR/{name}\" ]] && source \"$METALTERM_USER_ZDOTDIR/{name}\"\nZDOTDIR=\"$METALTERM_ZDOTDIR\"\n"
+    )
+}
+
+fn zsh_interactive_wrapper() -> String {
+    "[[ -n \"$METALTERM_USER_ZDOTDIR\" && -r \"$METALTERM_USER_ZDOTDIR/.zshrc\" ]] && source \"$METALTERM_USER_ZDOTDIR/.zshrc\"\nZDOTDIR=\"$METALTERM_ZDOTDIR\"\nsource \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n".to_owned()
+}
+
+fn push_env(env: &mut Vec<CString>, key: &str, value: &[u8]) -> io::Result<()> {
+    let mut pair = Vec::with_capacity(key.len() + value.len() + 1);
+    pair.extend_from_slice(key.as_bytes());
+    pair.push(b'=');
+    pair.extend_from_slice(value);
+    env.push(
+        CString::new(pair).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("{key} contains NUL"))
+        })?,
+    );
+    Ok(())
 }
 
 /// The foreground process name, for the tab title (TERMINAL_CORE §9).
@@ -466,6 +559,31 @@ mod tests {
             .unwrap();
         let out = read_until(&pty, "SZ=80x24", Duration::from_secs(10));
         assert!(out.contains("SZ=80x24"), "wrong winsize; got:\n{out}");
+    }
+
+    #[test]
+    fn zsh_integration_emits_osc_133_command_boundaries() {
+        let shell = std::env::var_os("SHELL").unwrap_or_default();
+        if !shell.as_bytes().ends_with(b"/zsh") {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+        assert!(
+            prompt.contains("\x1b]133;A\x07") && prompt.contains("\x1b]133;B\x07"),
+            "initial prompt omitted OSC 133 A/B; got:\n{prompt}"
+        );
+
+        pty.write(b"false\r").unwrap();
+        let command = read_until(&pty, "\x1b]133;D;1\x07", Duration::from_secs(10));
+        assert!(
+            command.contains("\x1b]133;C\x07"),
+            "command start omitted OSC 133 C; got:\n{command}"
+        );
+        assert!(
+            command.contains("\x1b]133;D;1\x07"),
+            "command completion omitted its status; got:\n{command}"
+        );
     }
 
     #[test]

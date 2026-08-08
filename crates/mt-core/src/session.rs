@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::pty::{Pty, WinSize};
 use crate::screen::{BatchAnimations, Deletion};
-use crate::source::{GridSource, SourceCell};
+use crate::semantic::{CommandBlock, SemanticPhase};
+use crate::source::{GridSource, RowSemantic, SourceCell};
 use crate::term::Term;
 
 /// Main-thread budget for one parser pump. A byte cap does not bound work: UTF-8 and
@@ -42,13 +43,19 @@ pub struct Update {
     /// The update was judged a full repaint and its animations revoked.
     pub repainted: bool,
     pub title_changed: bool,
+    /// Shell semantic state (OSC 133 command boundaries) changed.
+    pub semantic_changed: bool,
     pub bell: bool,
 }
 
 impl Update {
     /// Whether the renderer needs to do anything at all.
     pub fn is_noop(&self) -> bool {
-        !self.changed && self.animations.is_empty() && !self.title_changed && !self.bell
+        !self.changed
+            && self.animations.is_empty()
+            && !self.title_changed
+            && !self.semantic_changed
+            && !self.bell
     }
 }
 
@@ -69,6 +76,7 @@ pub struct Session {
     /// Reused across frames so a busy terminal does not allocate per update.
     parse_buf: Vec<u8>,
     title_revision: u64,
+    semantic_revision: u64,
     /// Set once the child is gone; the buffer stays visible (TERMINAL_CORE §1).
     pub child_exited: bool,
     /// Rewrites in the last update, and how many updates were judged repaints.
@@ -153,6 +161,7 @@ impl Session {
             reader: Some(reader),
             parse_buf: Vec::with_capacity(READ_CHUNK),
             title_revision: 0,
+            semantic_revision: 0,
             child_exited: false,
             last_batch_rewrites: 0,
             max_batch_rewrites: 0,
@@ -226,6 +235,9 @@ impl Session {
         let next_title_revision = self.term.title_revision();
         let title_changed = next_title_revision != self.title_revision;
         self.title_revision = next_title_revision;
+        let next_semantic_revision = self.term.semantic_revision();
+        let semantic_changed = next_semantic_revision != self.semantic_revision;
+        self.semantic_revision = next_semantic_revision;
         self.last_parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.max_parse_ms = self.max_parse_ms.max(self.last_parse_ms);
 
@@ -236,6 +248,7 @@ impl Session {
             animations,
             repainted,
             title_changed,
+            semantic_changed,
             bell: std::mem::take(&mut self.term.state.bell),
         }
     }
@@ -324,6 +337,18 @@ impl Session {
         self.term.state.application_cursor
     }
 
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.state.bracketed_paste
+    }
+
+    pub fn semantic_phase(&self) -> SemanticPhase {
+        self.term.semantic_phase()
+    }
+
+    pub fn command_blocks(&self) -> impl DoubleEndedIterator<Item = &CommandBlock> {
+        self.term.command_blocks().iter()
+    }
+
     /// Characters deleted in the last update, for the decay pass.
     pub fn deletions(&self) -> &[Deletion] {
         self.term.state.screen.deletions()
@@ -359,6 +384,10 @@ impl GridSource for Session {
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
         self.term.cell(col, row)
+    }
+
+    fn row_semantic(&self, row: u16) -> RowSemantic {
+        self.term.row_semantic(row)
     }
 }
 

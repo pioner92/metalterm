@@ -6,6 +6,7 @@
 
 pub mod pty;
 pub mod screen;
+pub mod semantic;
 pub mod session;
 pub mod source;
 pub mod term;
@@ -13,7 +14,8 @@ pub mod theme;
 
 pub use pty::{Pty, WinSize};
 pub use screen::{BatchAnimations, Deletion, Screen, ScreenMode, flags};
+pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::Session;
-pub use source::{GridSource, SourceCell, StaticGrid};
+pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags};
 pub use term::Term;
 pub use theme::{THEMES, Theme, default_theme};

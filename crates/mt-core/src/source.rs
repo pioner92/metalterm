@@ -34,6 +34,24 @@ impl SourceCell {
     }
 }
 
+/// Semantic metadata for one visible row. Kept separate from cells so block-only
+/// changes update a tiny row buffer instead of rebuilding every glyph instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowSemantic {
+    /// Non-zero OSC 133 command-block id.
+    pub block: u32,
+    pub flags: u8,
+}
+
+pub mod row_flags {
+    pub const PROMPT: u8 = 1 << 0;
+    pub const INPUT: u8 = 1 << 1;
+    pub const OUTPUT: u8 = 1 << 2;
+    pub const RUNNING: u8 = 1 << 3;
+    pub const FAILED: u8 = 1 << 4;
+    pub const COMPLETE: u8 = 1 << 5;
+}
+
 pub trait GridSource {
     fn cols(&self) -> u16;
     fn rows(&self) -> u16;
@@ -43,6 +61,12 @@ pub trait GridSource {
     /// Out-of-range coordinates must return `None` rather than panicking: the renderer's
     /// grid and the model's grid can disagree for a frame during a resize.
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell>;
+
+    /// Command-block membership for a visible row. Sources without shell semantics
+    /// keep the default, which means no gutter decoration.
+    fn row_semantic(&self, _row: u16) -> RowSemantic {
+        RowSemantic::default()
+    }
 }
 
 /// A fixed screen of text. The S2/S3 stand-in for a terminal.
