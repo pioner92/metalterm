@@ -1,0 +1,141 @@
+//! The seam between the terminal model and the renderer.
+//!
+//! `mt-gpu` builds its instance buffer against this trait and nothing else. At S2/S3 a
+//! `StaticGrid` implements it; at S4 the real `Term` does, and that stage becomes a swap
+//! rather than a rewrite of the instance builder (spec §3).
+//!
+//! The trait deliberately hands back a `char` rather than a glyph id: glyph resolution
+//! belongs to the atlas, which knows the font, and keeping it out of here is what lets
+//! this crate stay free of Apple dependencies.
+
+/// What the renderer needs to know about one cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceCell {
+    pub ch: char,
+    /// RGBA8, sRGB.
+    pub fg: u32,
+    /// RGBA8, sRGB. Alpha 0 means "no background quad".
+    pub bg: u32,
+    /// Cell attribute bits; see `mt_gpu::grid::flags`.
+    pub flags: u16,
+    /// Milliseconds since the renderer epoch. Drives morph and line-in at S3.
+    pub birth_ms: u32,
+}
+
+impl SourceCell {
+    pub const fn new(ch: char, fg: u32) -> Self {
+        Self {
+            ch,
+            fg,
+            bg: 0,
+            flags: 0,
+            birth_ms: 0,
+        }
+    }
+}
+
+pub trait GridSource {
+    fn cols(&self) -> u16;
+    fn rows(&self) -> u16;
+
+    /// The cell at `(col, row)`, or `None` for a blank that should emit no glyph.
+    ///
+    /// Out-of-range coordinates must return `None` rather than panicking: the renderer's
+    /// grid and the model's grid can disagree for a frame during a resize.
+    fn cell(&self, col: u16, row: u16) -> Option<SourceCell>;
+}
+
+/// A fixed screen of text. The S2/S3 stand-in for a terminal.
+pub struct StaticGrid {
+    lines: Vec<Vec<char>>,
+    cols: u16,
+    rows: u16,
+    fg: u32,
+}
+
+impl StaticGrid {
+    pub fn new(lines: &[String], cols: u16, rows: u16, fg: u32) -> Self {
+        Self {
+            lines: lines.iter().map(|l| l.chars().collect()).collect(),
+            cols,
+            rows,
+            fg,
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = cols;
+        self.rows = rows;
+    }
+}
+
+impl GridSource for StaticGrid {
+    fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
+        if col >= self.cols || row >= self.rows {
+            return None;
+        }
+        let ch = *self.lines.get(usize::from(row))?.get(usize::from(col))?;
+        if ch == ' ' {
+            return None;
+        }
+        Some(SourceCell::new(ch, self.fg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid() -> StaticGrid {
+        StaticGrid::new(
+            &["ab".to_string(), "c d".to_string()],
+            10,
+            5,
+            0xffff_ffff,
+        )
+    }
+
+    #[test]
+    fn reports_characters_at_their_coordinates() {
+        let g = grid();
+        assert_eq!(g.cell(0, 0).unwrap().ch, 'a');
+        assert_eq!(g.cell(1, 0).unwrap().ch, 'b');
+        assert_eq!(g.cell(0, 1).unwrap().ch, 'c');
+        assert_eq!(g.cell(2, 1).unwrap().ch, 'd');
+    }
+
+    #[test]
+    fn spaces_and_short_lines_are_blank() {
+        let g = grid();
+        assert_eq!(g.cell(1, 1), None, "space");
+        assert_eq!(g.cell(5, 0), None, "past the end of a short line");
+        assert_eq!(g.cell(0, 4), None, "row with no content");
+    }
+
+    #[test]
+    fn out_of_range_returns_none_rather_than_panicking() {
+        // The renderer's grid and the model's can disagree for a frame during a resize,
+        // and that must not be a crash.
+        let g = grid();
+        assert_eq!(g.cell(u16::MAX, 0), None);
+        assert_eq!(g.cell(0, u16::MAX), None);
+        assert_eq!(g.cell(10, 5), None);
+    }
+
+    #[test]
+    fn resize_changes_the_reported_bounds() {
+        let mut g = grid();
+        g.resize(1, 1);
+        assert_eq!((g.cols(), g.rows()), (1, 1));
+        assert_eq!(g.cell(1, 0), None, "now out of range");
+        assert_eq!(g.cell(0, 0).unwrap().ch, 'a');
+    }
+}

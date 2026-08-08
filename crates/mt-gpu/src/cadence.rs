@@ -1,0 +1,153 @@
+//! Three-state present pacing (RENDERER §1).
+//!
+//! Burning 120 fps to redraw an unchanged grid is indefensible on a laptop. Frames are
+//! submitted only when something is actually moving, and every effect has a known
+//! finite duration, so "something is moving" is a timestamp comparison rather than a
+//! guess.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cadence {
+    /// Display-native rate: input, PTY output, or a live animation.
+    Active,
+    /// Nothing to draw. No frames submitted at all.
+    Idle,
+    /// Window occluded or not key. No frames submitted.
+    Suspended,
+}
+
+/// Idle threshold: how long after the last activity we stop submitting frames.
+const IDLE_AFTER: f64 = 0.400;
+
+pub struct Pacer {
+    dirty: bool,
+    last_activity: f64,
+    animations_live_until: f64,
+    /// Next scheduled cursor-blink transition. The blink is the only unbounded
+    /// animator, so on an otherwise idle terminal we wake for its two transition
+    /// instants rather than rendering continuously.
+    next_blink: Option<f64>,
+    occluded: bool,
+    key: bool,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pacer {
+    pub fn new() -> Self {
+        Self {
+            dirty: true,
+            last_activity: 0.0,
+            animations_live_until: 0.0,
+            next_blink: None,
+            occluded: false,
+            key: true,
+        }
+    }
+
+    /// A keystroke, PTY output, or pointer movement over the grid.
+    pub fn note_activity(&mut self, now: f64) {
+        self.dirty = true;
+        self.last_activity = now;
+    }
+
+    /// Called when an effect is enqueued. `duration` is the effect's known length.
+    pub fn note_animation(&mut self, now: f64, duration: f64) {
+        self.dirty = true;
+        self.animations_live_until = self.animations_live_until.max(now + duration);
+    }
+
+    pub fn set_next_blink(&mut self, at: Option<f64>) {
+        self.next_blink = at;
+    }
+
+    pub fn set_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+    }
+
+    pub fn set_key(&mut self, key: bool) {
+        self.key = key;
+    }
+
+    pub fn cadence(&self, now: f64) -> Cadence {
+        if self.occluded || !self.key {
+            return Cadence::Suspended;
+        }
+        if self.dirty
+            || now < self.animations_live_until
+            || now - self.last_activity < IDLE_AFTER
+            || self.next_blink.is_some_and(|t| now >= t)
+        {
+            Cadence::Active
+        } else {
+            Cadence::Idle
+        }
+    }
+
+    /// Whether to submit a frame now. Clears the one-shot dirty flag.
+    pub fn should_render(&mut self, now: f64) -> bool {
+        let render = self.cadence(now) == Cadence::Active;
+        if render {
+            self.dirty = false;
+        }
+        render
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goes_idle_after_the_threshold_with_no_animation() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        assert!(p.should_render(1.0));
+        assert_eq!(p.cadence(1.2), Cadence::Active, "inside the idle window");
+        assert_eq!(p.cadence(1.5), Cadence::Idle, "past the idle window");
+    }
+
+    #[test]
+    fn a_live_animation_holds_the_active_state_past_the_idle_window() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.note_animation(1.0, 2.0);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(2.5), Cadence::Active);
+        assert_eq!(p.cadence(3.5), Cadence::Idle, "animation has expired");
+    }
+
+    #[test]
+    fn animation_windows_extend_but_never_shorten() {
+        let mut p = Pacer::new();
+        p.note_animation(1.0, 2.0);
+        p.note_animation(1.1, 0.1);
+        assert_eq!(p.cadence(2.9), Cadence::Active, "the longer window wins");
+    }
+
+    #[test]
+    fn occlusion_and_resign_key_beat_everything() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.note_animation(1.0, 10.0);
+        p.set_occluded(true);
+        assert_eq!(p.cadence(1.0), Cadence::Suspended);
+        p.set_occluded(false);
+        p.set_key(false);
+        assert_eq!(p.cadence(1.0), Cadence::Suspended);
+    }
+
+    #[test]
+    fn an_idle_terminal_wakes_for_a_blink_transition() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(2.0), Cadence::Idle);
+        p.set_next_blink(Some(2.5));
+        assert_eq!(p.cadence(2.4), Cadence::Idle, "not yet");
+        assert_eq!(p.cadence(2.6), Cadence::Active, "blink transition due");
+    }
+}

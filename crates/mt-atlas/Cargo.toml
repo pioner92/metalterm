@@ -1,0 +1,11 @@
+[package]
+name = "mt-atlas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+core-text = { workspace = true }
+core-graphics = { workspace = true }
+core-foundation = "0.10"

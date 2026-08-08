@@ -1,0 +1,383 @@
+//! The terminal surface: a plain `NSView` backed by a `CAMetalLayer`.
+//!
+//! Not `MTKView` — we need manual control over drawable acquisition and present timing
+//! (RENDERER §1).
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{NSView, NSWindow};
+use objc2_foundation::{
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSString,
+};
+use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_metal::MTLDevice;
+use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
+
+use mt_gpu::{DRAWABLE_FORMAT, Renderer};
+
+/// Wraps a closure so a panic can never unwind across the Objective-C boundary
+/// (spec §6). A panic here is a bug, but tearing down the ObjC runtime mid-callback
+/// turns a bug into an unexplainable crash.
+fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("mt-shell: panic in {what}, swallowed at the ObjC boundary");
+            T::default()
+        }
+    }
+}
+
+pub struct Ivars {
+    layer: Retained<CAMetalLayer>,
+    renderer: RefCell<Renderer>,
+    /// Display-link timestamp of the previous frame, for `dt`.
+    last_timestamp: Cell<f64>,
+    /// Set once the layer has a non-zero drawable size.
+    sized: Cell<bool>,
+    link: RefCell<Option<Retained<CADisplayLink>>>,
+    /// Frames actually submitted, versus display-link callbacks received. The gap is
+    /// the pacer doing its job.
+    ticks: Cell<u64>,
+    submitted: Cell<u64>,
+    first_timestamp: Cell<f64>,
+    /// Wall-clock start of a bring-up run. The display-link timestamp cannot be used:
+    /// it stays 0 if no callback ever arrives.
+    start_wall: Cell<f64>,
+    /// `MT_RUN_SECONDS=n` quits after n seconds and prints the frame report. Bring-up
+    /// and CI only — there is no way to reach it from the UI.
+    run_seconds: Option<f64>,
+    /// `MT_FORCE_ACTIVE=1` keeps the pacer in Active regardless of key/occlusion state,
+    /// so the render path can be measured from a shell where the window never becomes
+    /// frontmost. Bring-up only.
+    force_active: bool,
+}
+
+define_class!(
+    // SAFETY: NSView imposes no subclassing requirements we violate, and this type
+    // has no Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTTerminalView"]
+    #[ivars = Ivars]
+    pub struct TerminalView;
+
+    impl TerminalView {
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            self.ivars().layer.clone().into_super()
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            // Window transparency is a setting, default off (DESIGN_TOKENS §1):
+            // translucency makes the compositor blend the whole window every frame and
+            // gives back a meaningful slice of the latency win.
+            true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            guard("viewDidChangeBackingProperties", || {
+                let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
+                self.resize_drawable();
+            });
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            guard("setFrameSize:", || {
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                self.resize_drawable();
+            });
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            guard("viewDidMoveToWindow", || {
+                let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+                self.resize_drawable();
+                self.observe_window();
+            });
+        }
+
+        #[unsafe(method(step:))]
+        fn step(&self, link: &CADisplayLink) {
+            guard("displayLink step:", || self.on_frame(link));
+        }
+
+        #[unsafe(method(windowStateChanged:))]
+        fn window_state_changed(&self, _note: &NSNotification) {
+            guard("windowStateChanged:", || self.sync_window_state());
+        }
+
+        /// Bring-up mode's deadline. Fired from a run-loop timer rather than the frame
+        /// loop, because the display link stops delivering callbacks when the window is
+        /// not on screen — which is exactly the case in a headless CI run.
+        #[unsafe(method(bringUpDeadline))]
+        fn bring_up_deadline(&self) {
+            guard("bringUpDeadline", || {
+                self.report_and_stop(current_time());
+            });
+        }
+    }
+);
+
+impl TerminalView {
+    pub fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        renderer: Renderer,
+    ) -> Retained<Self> {
+        let layer = CAMetalLayer::new();
+        configure_layer(&layer, &renderer.gpu.device);
+
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            layer,
+            renderer: RefCell::new(renderer),
+            last_timestamp: Cell::new(0.0),
+            sized: Cell::new(false),
+            link: RefCell::new(None),
+            ticks: Cell::new(0),
+            submitted: Cell::new(0),
+            first_timestamp: Cell::new(0.0),
+            start_wall: Cell::new(0.0),
+            run_seconds: std::env::var("MT_RUN_SECONDS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            force_active: std::env::var("MT_FORCE_ACTIVE").is_ok_and(|v| v == "1"),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        this.setWantsLayer(true);
+        this
+    }
+
+    /// Frames submitted versus display-link callbacks received. On an idle terminal the
+    /// second number keeps climbing and the first does not — that is the pacer working.
+    pub fn frame_counts(&self) -> (u64, u64) {
+        (self.ivars().submitted.get(), self.ivars().ticks.get())
+    }
+
+    pub fn hud_summary(&self) -> String {
+        self.ivars().renderer.borrow().hud.summary()
+    }
+
+    fn resize_drawable(&self) {
+        let iv = self.ivars();
+        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        let bounds = self.bounds();
+        let px = NSSize::new(bounds.size.width * scale, bounds.size.height * scale);
+
+        if px.width < 1.0 || px.height < 1.0 {
+            iv.sized.set(false);
+            return;
+        }
+
+        // One CATransaction with actions disabled, so the drawable resize does not get
+        // an implicit animation (RENDERER §9.3).
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        iv.layer.setContentsScale(scale);
+        iv.layer.setDrawableSize(px);
+        CATransaction::commit();
+
+        iv.sized.set(true);
+        let mut renderer = iv.renderer.borrow_mut();
+        renderer.resize(px.width, px.height);
+        renderer.pacer.note_activity(current_time());
+    }
+
+    /// Arms `MT_RUN_SECONDS`, if set.
+    pub fn arm_bring_up_deadline(&self) {
+        let Some(seconds) = self.ivars().run_seconds else {
+            return;
+        };
+        self.ivars().start_wall.set(current_time());
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(bringUpDeadline),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: seconds,
+            ];
+        }
+    }
+
+    /// Starts the frame loop. Must be called **after** the window is on screen.
+    ///
+    /// `NSView.displayLink(target:selector:)` binds to the display the view currently
+    /// occupies. Called from `viewDidMoveToWindow` — which runs during
+    /// `setContentView`, before the window has a screen — it returns a link that is
+    /// never bound and never fires. Measured: 0 ticks in 6 s.
+    pub fn start_display_link(&self) {
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() || self.window().is_none() {
+            return;
+        }
+        let target: &AnyObject = self.as_ref();
+        let link = unsafe { self.displayLinkWithTarget_selector(target, sel!(step:)) };
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        *iv.link.borrow_mut() = Some(link);
+    }
+
+    fn observe_window(&self) {
+        let Some(window) = self.window() else { return };
+        let center = NSNotificationCenter::defaultCenter();
+        let names = [
+            "NSWindowDidBecomeKeyNotification",
+            "NSWindowDidResignKeyNotification",
+            "NSWindowDidChangeOcclusionStateNotification",
+        ];
+        for name in names {
+            unsafe {
+                center.addObserver_selector_name_object(
+                    self.as_ref(),
+                    sel!(windowStateChanged:),
+                    Some(&NSString::from_str(name)),
+                    Some(&window),
+                );
+            }
+        }
+        self.sync_window_state();
+    }
+
+    fn sync_window_state(&self) {
+        let Some(window) = self.window() else { return };
+        let iv = self.ivars();
+        let mut renderer = iv.renderer.borrow_mut();
+        renderer.pacer.set_key(window.isKeyWindow());
+        renderer
+            .pacer
+            .set_occluded(!is_window_visible(&window));
+        renderer.pacer.note_activity(current_time());
+    }
+
+    fn on_frame(&self, link: &CADisplayLink) {
+        let iv = self.ivars();
+        iv.ticks.set(iv.ticks.get() + 1);
+
+        if !iv.sized.get() {
+            return;
+        }
+
+        let now = link.timestamp();
+        let target = link.targetTimestamp();
+        // A stalled frame must not teleport animations (RENDERER §1).
+        let _dt = (target - now).clamp(0.0, 0.048);
+        iv.last_timestamp.set(now);
+        if iv.first_timestamp.get() == 0.0 {
+            iv.first_timestamp.set(now);
+        }
+
+        let mut renderer = iv.renderer.borrow_mut();
+        if iv.force_active {
+            // Occlusion and key state gate ahead of everything else, so the override
+            // has to clear them, not just mark the frame dirty.
+            renderer.pacer.set_occluded(false);
+            renderer.pacer.set_key(true);
+            renderer.pacer.note_activity(now);
+        }
+        if !renderer.pacer.should_render(now) {
+            return;
+        }
+
+        // Acquire the drawable as late as possible and never block on it
+        // (RENDERER §10).
+        let Some(drawable) = iv.layer.nextDrawable() else {
+            renderer.note_dropped_drawable();
+            return;
+        };
+
+        renderer.encode_frame(now, &drawable);
+        iv.submitted.set(iv.submitted.get() + 1);
+    }
+
+    /// Prints what the bring-up run measured, then quits.
+    ///
+    /// `submitted` versus `ticks` is the pacer's report card: the display link keeps
+    /// firing on an idle terminal, and the gap is every frame we did not burn.
+    fn report_and_stop(&self, now: f64) {
+        let iv = self.ivars();
+        let elapsed = (now - iv.start_wall.get()).max(f64::EPSILON);
+        let (submitted, ticks) = (iv.submitted.get(), iv.ticks.get());
+        println!(
+            "elapsed {elapsed:.3}s · display link {ticks} ticks ({:.1} Hz) · \
+             submitted {submitted} frames ({:.1} Hz) · skipped {}",
+            ticks as f64 / elapsed,
+            submitted as f64 / elapsed,
+            ticks.saturating_sub(submitted),
+        );
+        println!("{}", iv.renderer.borrow().hud.summary());
+        if let Some(w) = self.window() {
+            println!(
+                "state: key={} visible={} cadence={:?}",
+                w.isKeyWindow(),
+                is_window_visible(&w),
+                iv.renderer.borrow().pacer.cadence(now),
+            );
+        }
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        self.stop();
+    }
+
+    /// Tears down the display link and quits. Used by the bring-up mode.
+    fn stop(&self) {
+        if let Some(link) = self.ivars().link.borrow_mut().take() {
+            link.invalidate();
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
+            objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
+        }
+    }
+}
+
+fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>) {
+    layer.setDevice(Some(device));
+    layer.setPixelFormat(DRAWABLE_FORMAT);
+    layer.setFramebufferOnly(true);
+    layer.setMaximumDrawableCount(3);
+    layer.setDisplaySyncEnabled(true);
+    layer.setPresentsWithTransaction(false);
+
+    // Tag the layer sRGB explicitly (RENDERER §1). Without this the drawable is
+    // interpreted in the display's native space, and on a machine with a P3 built-in
+    // and a wider external panel the same buffer reads as two different colours.
+    // Display P3 is out of scope for v1 (RENDERER §5.6) precisely so this stays fixed.
+    // SAFETY: `kCGColorSpaceSRGB` is an immutable CFString constant exported by
+    // CoreGraphics; reading it is always valid.
+    let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+    layer.setColorspace(srgb.as_deref());
+
+    // Left at the default `true`: `nextDrawable()` blocks rather than returning nil
+    // when the pool is exhausted. The handoff sets it false, which trades a stall for
+    // a dropped frame; revisit at S1's latency A/B rather than guessing now. The
+    // `note_dropped_drawable` path therefore fires on real nil returns only, which are
+    // rare — it is instrumentation, not the common case.
+}
+
+fn is_window_visible(window: &NSWindow) -> bool {
+    use objc2_app_kit::NSWindowOcclusionState;
+    window
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible)
+}
+
+/// `CACurrentMediaTime()`, the same clock the display link timestamps use.
+pub fn current_time() -> f64 {
+    objc2_quartz_core::CACurrentMediaTime()
+}

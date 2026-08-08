@@ -1,0 +1,97 @@
+//! Application bootstrap: window, view, and the startup failure path.
+
+use objc2::MainThreadOnly;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
+    NSScreen, NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+
+use mt_gpu::Renderer;
+
+use crate::view::TerminalView;
+
+/// Default window size. The handoff's prototype frame is 1240×772 (README, "The two
+/// surfaces"); in the real app this is just the initial size of a normal resizable
+/// macOS window.
+const DEFAULT_SIZE: NSSize = NSSize::new(1240.0, 772.0);
+
+/// Runs the application. Returns only when the user quits.
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    // Startup failures are reported and exit non-zero; they never panic (spec §6).
+    // The window is not on screen yet, so take the main screen's scale; the view
+    // re-creates the atlas if it lands on a display with a different one.
+    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
+    let renderer = match Renderer::new(scale) {
+        Ok(r) => r,
+        Err(e) => {
+            fatal(mtm, "Metalterm cannot start", &e.to_string());
+            return;
+        }
+    };
+
+    if !renderer.gpu_timing_available() {
+        eprintln!("metalterm: GPU timestamp counters unavailable; the HUD will show 0 GPU ms");
+    }
+
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
+    let window = make_window(mtm, frame);
+    let view = TerminalView::new(mtm, frame, renderer);
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+
+    window.center();
+    window.makeKeyAndOrderFront(None);
+    app.activate();
+
+    // Only now does the view have a screen, which is what the display link binds to.
+    view.start_display_link();
+    view.arm_bring_up_deadline();
+
+    if std::env::var_os("MT_RUN_SECONDS").is_some() {
+        // Lets a bring-up script capture exactly this window and nothing else.
+        println!("window-number {}", window.windowNumber());
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
+    app.run();
+}
+
+fn make_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setTitle(&NSString::from_str("metalterm"));
+    // Titlebar is 40 pt with the traffic lights drawn by AppKit (DESIGN_TOKENS §4);
+    // the chrome that sits in it arrives at S8.
+    window.setTitlebarAppearsTransparent(true);
+    window.setMinSize(NSSize::new(400.0, 240.0));
+    unsafe { window.setReleasedWhenClosed(false) };
+    window
+}
+
+fn fatal(mtm: MainThreadMarker, title: &str, detail: &str) {
+    eprintln!("metalterm: {title}: {detail}");
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Critical);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(detail));
+    alert.runModal();
+    std::process::exit(1);
+}

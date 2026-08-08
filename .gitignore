@@ -1,0 +1,7 @@
+/target
+/dist
+**/*.rs.bk
+.DS_Store
+
+# MCP server logs, not part of the project
+/logs

@@ -1,0 +1,10 @@
+//! AppKit shell: window, view, display link, input.
+//!
+//! Everything that touches AppKit lives here. `mt-gpu` below it knows about Metal and
+//! nothing about windows.
+
+pub mod app;
+pub mod view;
+
+pub use app::run;
+pub use view::{TerminalView, current_time};

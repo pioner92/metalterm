@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mt-core",
+    "crates/mt-atlas",
+    "crates/mt-gpu",
+    "crates/mt-shell",
+    "crates/mt-app",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+
+[workspace.dependencies]
+mt-core = { path = "crates/mt-core" }
+mt-atlas = { path = "crates/mt-atlas" }
+mt-gpu = { path = "crates/mt-gpu" }
+mt-shell = { path = "crates/mt-shell" }
+
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+objc2-quartz-core = "0.3"
+core-text = "22"
+core-graphics = "0.25"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"    # required: define_class! bodies catch_unwind at the ObjC boundary
+debug = 1           # keep frame pointers and line tables for Instruments
+
+[profile.bench]
+inherits = "release"

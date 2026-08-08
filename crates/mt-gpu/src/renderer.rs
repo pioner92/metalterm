@@ -1,0 +1,403 @@
+//! The frame graph.
+//!
+//! S2 shape: an optional blit for newly rasterized glyphs, then one render pass with
+//! two instanced draws — backgrounds, then glyphs — straight into the drawable. That is
+//! the fast path from RENDERER §7, which is the state the terminal is in ~95% of the
+//! time. The offscreen target and composite arrive at S6.
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction,
+};
+use objc2_quartz_core::CAMetalDrawable;
+
+use mt_atlas::{Atlas, Font, FontError};
+use mt_core::StaticGrid;
+
+use crate::cadence::Pacer;
+use crate::counters::GpuTimer;
+use crate::gpu::{DRAWABLE_FORMAT, Gpu, GpuError};
+use crate::grid::{CellInstance, GridLayout, RowInfo, build_instances, rgba8};
+use crate::hud::{FrameStats, Hud};
+use crate::text::{FRAMES_IN_FLIGHT, TextResources, clear_atlas};
+
+/// The exact piecewise sRGB transfer function.
+///
+/// The drawable is `_srgb`, so the hardware encodes on write and clear colours must be
+/// supplied in linear space. Every Graphite value lands on the linear segment, but the
+/// full curve is here so a light theme is not silently wrong.
+pub fn srgb_to_linear(byte: u8) -> f64 {
+    let c = byte as f64 / 255.0;
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Graphite palette (DESIGN_TOKENS §1).
+pub const THEME_BG_SRGB: [u8; 3] = [0x08, 0x08, 0x0a];
+pub const THEME_FG_SRGB: [u8; 3] = [0xef, 0xec, 0xe7];
+pub const THEME_DIM_SRGB: [u8; 3] = [0x6b, 0x69, 0x62];
+
+/// Default grid font size in points (DESIGN_TOKENS §2: 12–22, default 15).
+pub const DEFAULT_FONT_SIZE: f64 = 15.0;
+
+/// `MT_CLEAR=rrggbb` overrides the clear colour. Bring-up only: it exists so the
+/// on-screen colour pipeline can be probed with two known points instead of one.
+pub fn clear_color_srgb() -> [u8; 3] {
+    match std::env::var("MT_CLEAR") {
+        Ok(v) if v.len() == 6 => {
+            let p = |i: usize| u8::from_str_radix(&v[i..i + 2], 16).unwrap_or(0);
+            [p(0), p(2), p(4)]
+        }
+        _ => THEME_BG_SRGB,
+    }
+}
+
+/// How long the GPU↔CPU clock correlation stays good enough.
+const RESYNC_INTERVAL: f64 = 1.0;
+
+#[derive(Debug)]
+pub enum RendererError {
+    Gpu(GpuError),
+    Font(FontError),
+}
+
+impl std::fmt::Display for RendererError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gpu(e) => write!(f, "{e}"),
+            Self::Font(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for RendererError {}
+
+impl From<GpuError> for RendererError {
+    fn from(e: GpuError) -> Self {
+        Self::Gpu(e)
+    }
+}
+
+impl From<FontError> for RendererError {
+    fn from(e: FontError) -> Self {
+        Self::Font(e)
+    }
+}
+
+pub struct Renderer {
+    pub gpu: Gpu,
+    pub pacer: Pacer,
+    pub hud: Hud,
+    pub atlas: Atlas,
+    text: TextResources,
+    layout: GridLayout,
+    cells: Vec<CellInstance>,
+    rows: Vec<RowInfo>,
+    /// Set when the grid content changed and the instance data must be rebuilt.
+    grid_dirty: bool,
+    /// Per-slot upload state. Content changes dirty every slot, because each frame
+    /// writes a different buffer and all three must eventually carry the new data.
+    /// Without this the renderer re-uploads an unchanged grid every frame and the
+    /// "0 bytes on an idle terminal" criterion is quietly false.
+    slot_dirty: [bool; FRAMES_IN_FLIGHT],
+    /// Set until the atlas texture has been zeroed once.
+    atlas_needs_clear: bool,
+    /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
+    /// because the reachable subpixel buckets depend on the cell width and warming all
+    /// three at an integral cell width rasterizes 3x what can ever be indexed.
+    needs_warm: bool,
+    content: Vec<String>,
+    clear_srgb: [u8; 3],
+    timer: GpuTimer,
+    last_resync: f64,
+    frame_index: usize,
+    /// The command buffer most recently submitted for each slot. Writing a slot waits
+    /// on its previous frame, which is the triple-buffering guarantee from RENDERER §4
+    /// expressed with the objects we already hold rather than a semaphore and a block.
+    in_flight: Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    dropped_drawables: u32,
+}
+
+impl Renderer {
+    pub fn new(scale: f64) -> Result<Self, RendererError> {
+        let gpu = Gpu::new()?;
+        let timer = GpuTimer::new(&gpu.device);
+        if !timer.is_available() {
+            eprintln!("mt-gpu: device exposes no timestamp counter set; GPU timings will read 0");
+        }
+
+        // `MT_FONT_SIZE` is a bring-up override. It matters because the default 15 pt
+        // gives JetBrains Mono a whole-pixel cell, so subpixel bucket 1 and 2 are never
+        // exercised there; 13 pt does exercise them.
+        let size = std::env::var("MT_FONT_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|s| (8.0..=48.0).contains(s))
+            .unwrap_or(DEFAULT_FONT_SIZE);
+        let font = Font::new(size, scale)?;
+        eprintln!(
+            "mt-gpu: grid font {} {}pt @ {scale}x, cell {:.2}×{:.2} pt",
+            font.family(),
+            font.size(),
+            font.cell_width(),
+            font.cell_height()
+        );
+        let atlas = Atlas::new(font);
+        let text = TextResources::new(&gpu, DRAWABLE_FORMAT)?;
+        let layout = GridLayout::new(&atlas, 1.0, 1.0);
+
+        Ok(Self {
+            gpu,
+            pacer: Pacer::new(),
+            hud: Hud::new(),
+            atlas,
+            text,
+            layout,
+            cells: Vec::new(),
+            rows: Vec::new(),
+            grid_dirty: true,
+            slot_dirty: [true; FRAMES_IN_FLIGHT],
+            atlas_needs_clear: true,
+            needs_warm: true,
+            content: demo_screen(),
+            clear_srgb: clear_color_srgb(),
+            timer,
+            last_resync: f64::NEG_INFINITY,
+            frame_index: 0,
+            in_flight: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
+            dropped_drawables: 0,
+        })
+    }
+
+    pub fn gpu_timing_available(&self) -> bool {
+        self.timer.is_available()
+    }
+
+    pub fn layout(&self) -> &GridLayout {
+        &self.layout
+    }
+
+    /// Recomputes the grid for a new drawable size.
+    pub fn resize(&mut self, width_px: f64, height_px: f64) {
+        let layout = GridLayout::new(&self.atlas, width_px, height_px);
+        if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
+            || layout.viewport != self.layout.viewport
+        {
+            self.layout = layout;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_content(&mut self, lines: Vec<String>) {
+        self.content = lines;
+        self.mark_dirty();
+    }
+
+    fn mark_dirty(&mut self) {
+        self.grid_dirty = true;
+        self.slot_dirty = [true; FRAMES_IN_FLIGHT];
+    }
+
+    fn rebuild_grid(&mut self) {
+        if self.needs_warm {
+            let buckets = Atlas::reachable_buckets(
+                self.layout.pad_x,
+                self.layout.cell_w,
+                self.layout.cols,
+            );
+            self.atlas.warm_buckets(' '..='~', &buckets);
+            self.needs_warm = false;
+        }
+
+        let source = StaticGrid::new(
+            &self.content,
+            self.layout.cols,
+            self.layout.rows,
+            rgba8(THEME_FG_SRGB[0], THEME_FG_SRGB[1], THEME_FG_SRGB[2], 0xff),
+        );
+        build_instances(&mut self.atlas, &self.layout, &source, &mut self.cells);
+        self.rows = self.layout.row_infos();
+        self.grid_dirty = false;
+    }
+
+    /// Uploads grid buffers for `slot`, but only when they hold stale data.
+    ///
+    /// This is what makes the HUD's byte counter meaningful: a still terminal must
+    /// upload nothing but uniforms (RENDERER §3).
+    fn upload_grid(&mut self, slot: usize) -> Result<(), GpuError> {
+        if !self.slot_dirty[slot] {
+            return Ok(());
+        }
+        self.text.sync_glyph_table(&self.gpu, &self.atlas)?;
+        self.text.write_rows(&self.gpu, &self.rows)?;
+        self.text.write_instances(&self.gpu, slot, &self.cells)?;
+        self.slot_dirty[slot] = false;
+        Ok(())
+    }
+
+    /// Encodes and presents one frame. `now` is the display link's timestamp.
+    pub fn encode_frame(&mut self, now: f64, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
+        let cpu_start = std::time::Instant::now();
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
+
+        // Do not touch a buffer the GPU may still be reading.
+        self.wait_for_slot(slot);
+        let gpu_ms = self.timer.last_ms();
+
+        if now - self.last_resync > RESYNC_INTERVAL {
+            self.timer.resync(&self.gpu.device);
+            self.last_resync = now;
+        }
+
+        self.text.begin_frame();
+        if self.grid_dirty {
+            self.rebuild_grid();
+        }
+
+        let Some(cb) = self.gpu.queue.commandBuffer() else {
+            return;
+        };
+
+        // --- blit: atlas regions, only when new glyphs were rasterized this frame ---
+        let uploads = self.atlas.take_uploads();
+        if !uploads.is_empty() {
+            // New glyphs mean a longer table; every slot's view of it is stale.
+            self.slot_dirty = [true; FRAMES_IN_FLIGHT];
+        }
+        if (self.atlas_needs_clear || !uploads.is_empty())
+            && let Some(blit) = cb.blitCommandEncoder()
+        {
+            if self.atlas_needs_clear {
+                clear_atlas(&blit, &self.gpu, &self.text.atlas_texture);
+                self.atlas_needs_clear = false;
+            }
+            self.text.upload_atlas(&self.gpu, &blit, &uploads);
+            blit.endEncoding();
+        }
+
+        if self.upload_grid(slot).is_err() {
+            return;
+        }
+
+        // --- render pass: straight into the drawable (the fast path) ---
+        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+        {
+            let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+            att.setTexture(Some(&drawable.texture()));
+            att.setLoadAction(MTLLoadAction::Clear);
+            att.setStoreAction(MTLStoreAction::Store);
+            let bg = self.clear_srgb;
+            att.setClearColor(MTLClearColor {
+                red: srgb_to_linear(bg[0]),
+                green: srgb_to_linear(bg[1]),
+                blue: srgb_to_linear(bg[2]),
+                alpha: 1.0,
+            });
+        }
+        self.timer.attach(&rpd);
+
+        let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
+            return;
+        };
+        let uniforms = self.layout.uniforms();
+        let draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
+        enc.endEncoding();
+
+        cb.presentDrawable(ProtocolObject::from_ref(drawable));
+        cb.commit();
+        self.in_flight[slot] = Some(cb);
+        self.frame_index += 1;
+
+        self.hud.push(FrameStats {
+            cpu_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
+            gpu_ms,
+            instances: self.cells.len() as u32,
+            draw_calls,
+            bytes_uploaded: self.text.bytes_uploaded(),
+            atlas_occupancy: self.atlas.occupancy(),
+            atlas_evictions: self.atlas.evictions(),
+            dropped_drawables: self.dropped_drawables,
+            ..Default::default()
+        });
+    }
+
+    /// Blocks until the frame that last used `slot` has completed, then resolves its
+    /// GPU timestamps.
+    fn wait_for_slot(&mut self, slot: usize) {
+        let Some(cb) = self.in_flight[slot].take() else {
+            return;
+        };
+        if !matches!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            cb.waitUntilCompleted();
+        }
+        self.timer.resolve();
+    }
+
+    pub fn note_dropped_drawable(&mut self) {
+        self.dropped_drawables += 1;
+    }
+}
+
+/// The S2 stand-in for a terminal: a hard-coded screen that exercises the printable
+/// ASCII range, so a rasterization or packing fault is visible rather than subtle.
+fn demo_screen() -> Vec<String> {
+    let mut lines = vec![
+        "metalterm — S2 static text".to_string(),
+        String::new(),
+        "  the quick brown fox jumps over the lazy dog".to_string(),
+        "  THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG".to_string(),
+        "  0123456789  !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".to_string(),
+        String::new(),
+        "  iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii  narrow".to_string(),
+        "  MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM  wide".to_string(),
+        "  ||||||||||||||||||||||||||||||||||||||||  stems".to_string(),
+        String::new(),
+    ];
+    // A ruler: every tenth column marked, so subpixel drift shows up as a wobble.
+    let ruler: String = (0..78)
+        .map(|i| if i % 10 == 0 { '|' } else { '.' })
+        .collect();
+    lines.push(format!("  {ruler}"));
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srgb_transfer_matches_known_points() {
+        assert!((srgb_to_linear(0) - 0.0).abs() < 1e-9);
+        assert!((srgb_to_linear(255) - 1.0).abs() < 1e-9);
+        // 8/255 = 0.031373, on the linear segment: /12.92
+        assert!((srgb_to_linear(8) - 0.031_372_549 / 12.92).abs() < 1e-9);
+        // 128/255 is on the power segment; the midpoint must not be 0.5.
+        let mid = srgb_to_linear(128);
+        assert!(mid > 0.21 && mid < 0.22, "got {mid}");
+    }
+
+    #[test]
+    fn transfer_is_monotonic() {
+        let mut prev = -1.0;
+        for b in 0..=255u8 {
+            let v = srgb_to_linear(b);
+            assert!(v > prev, "not monotonic at {b}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn the_demo_screen_fits_eighty_columns() {
+        for line in demo_screen() {
+            assert!(line.chars().count() <= 80, "line too long: {line:?}");
+        }
+    }
+}
