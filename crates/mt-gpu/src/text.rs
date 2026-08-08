@@ -33,6 +33,8 @@ pub struct TextResources {
     instance_capacity: usize,
     bg_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
+    cursor_pipeline: Pipeline,
+    cursor_buffer: Buffer,
     /// Bytes written to GPU-visible memory this frame. The counter that keeps the
     /// architecture honest — it must read 0 on an idle terminal (RENDERER §11).
     bytes_uploaded: u32,
@@ -53,6 +55,10 @@ impl TextResources {
         )?;
         let glyph_pipeline =
             gpu.pipeline("cell.glyph", "cell_vertex", "cell_fragment", format, true)?;
+        // The caret is a plain rect, so it reuses the solid-quad pipeline.
+        let cursor_pipeline =
+            gpu.pipeline("cell.cursor", "quad_vertex", "quad_fragment", format, true)?;
+        let cursor_buffer = make_buffer(gpu, size_of::<CursorQuad>(), "mt.cursor")?;
 
         let glyph_capacity = 1024;
         let row_capacity = 256;
@@ -81,6 +87,8 @@ impl TextResources {
             instance_capacity,
             bg_pipeline,
             glyph_pipeline,
+            cursor_pipeline,
+            cursor_buffer,
             bytes_uploaded: 0,
         })
     }
@@ -339,6 +347,52 @@ impl TextResources {
         }
 
         2
+    }
+}
+
+/// Matches `QuadInstance` in `quad.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CursorQuad {
+    pub origin: [f32; 2],
+    pub size: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl TextResources {
+    /// Draws the caret. Returns the draw count.
+    ///
+    /// A separate draw from the grid so it can update on its own cadence and so the
+    /// blink stays trivial (RENDERER §7, passes 7–9).
+    pub fn encode_cursor(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        quad: CursorQuad,
+        viewport: [f32; 2],
+    ) -> u32 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &quad,
+                self.cursor_buffer.contents().as_ptr().cast::<CursorQuad>(),
+                1,
+            );
+        }
+        encoder.setRenderPipelineState(&self.cursor_pipeline);
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.cursor_buffer), 0, 0);
+            encoder.setVertexBytes_length_atIndex(
+                std::ptr::NonNull::from(&viewport).cast(),
+                size_of_val(&viewport),
+                1,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+            );
+        }
+        1
     }
 }
 

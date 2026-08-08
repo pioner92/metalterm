@@ -22,6 +22,14 @@ pub struct Session {
     exited: Arc<AtomicBool>,
     /// Set once the child is gone; the buffer stays visible (TERMINAL_CORE §1).
     pub child_exited: bool,
+    /// True when the last update was a full repaint and its animations were revoked.
+    /// Surfaced so the HUD can show it rather than leaving the suppression invisible.
+    pub repainted: bool,
+    /// Rewrites in the last update, and how many updates were judged repaints.
+    pub last_batch_rewrites: usize,
+    pub max_batch_rewrites: usize,
+    pub batches: u32,
+    pub repaints: u32,
 }
 
 impl Session {
@@ -65,6 +73,11 @@ impl Session {
             incoming,
             exited,
             child_exited: false,
+            repainted: false,
+            last_batch_rewrites: 0,
+            max_batch_rewrites: 0,
+            batches: 0,
+            repaints: 0,
         })
     }
 
@@ -89,7 +102,17 @@ impl Session {
             chunk
         };
 
+        // One pty read is one update for the repaint test: a program that redraws its
+        // whole screen does so in a single burst of bytes.
+        self.term.state.screen.begin_batch();
         self.term.advance(&chunk, now_ms);
+        self.last_batch_rewrites = self.term.state.screen.batch_rewrite_count();
+        self.max_batch_rewrites = self.max_batch_rewrites.max(self.last_batch_rewrites);
+        self.batches += 1;
+        self.repainted = self.term.state.screen.finish_batch();
+        if self.repainted {
+            self.repaints += 1;
+        }
         true
     }
 

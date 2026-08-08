@@ -48,6 +48,7 @@ struct Cell {
 }
 
 impl Cell {
+    /// A never-used cell.
     const fn blank(fg: u32) -> Self {
         Self {
             ch: ' ',
@@ -56,6 +57,25 @@ impl Cell {
             flags: 0,
             birth_ms: 0,
             written: false,
+        }
+    }
+
+    /// A cell blanked by an erase or a scroll.
+    ///
+    /// `written` survives: the position has held content in this session, so the next
+    /// write to it is a rewrite, not a first appearance. Resetting it here is what made
+    /// the repaint gate useless against `top`, which erases each line before redrawing
+    /// it — every write then looked like text appearing for the first time, took the
+    /// 150 ms staggered morph, and was exempt from the gate. Measured: the largest
+    /// update classified 1 cell out of 3406 as a rewrite.
+    const fn erased(fg: u32, bg: u32) -> Self {
+        Self {
+            ch: ' ',
+            fg,
+            bg,
+            flags: 0,
+            birth_ms: 0,
+            written: true,
         }
     }
 }
@@ -71,6 +91,20 @@ pub enum ScreenMode {
     Alternate,
 }
 
+/// Fraction of the grid which, rewritten inside a single update, marks that update a
+/// **repaint** rather than a change.
+///
+/// EFFECTS §1a's premise is that only the changed cells animate, so the eye finds the
+/// delta. That premise fails when almost everything changes at once: `top` redraws its
+/// whole table each sample and does not use the alternate screen, so the §9.7 gate does
+/// not apply and most of the visible characters end up mid-scramble.
+///
+/// 0.25 is chosen against the two workloads that matter. A `watch`-style row update or
+/// htop's percentages touch well under a tenth of the grid and must keep animating —
+/// that behaviour is the design's whole argument. A full-table repaint touches nearly
+/// all of it. Nothing observed lands between the two.
+const REPAINT_FRACTION: f64 = 0.25;
+
 pub struct Screen {
     cells: Vec<Cell>,
     cols: u16,
@@ -79,6 +113,15 @@ pub struct Screen {
     mode: ScreenMode,
     /// Rows touched since the last `take_dirty_rows`.
     dirty: Vec<bool>,
+    /// Cells given a rewrite animation during the current update, so a repaint can take
+    /// it back at the batch boundary. Deduplicated via `batch_mark`.
+    batch_rewrites: Vec<u32>,
+    /// Batch number in which each cell was last counted, so a cell rewritten many times
+    /// inside one update counts once. Without this a program that redraws a small region
+    /// repeatedly inflates the count and trips the gate — measured at 4819 % of the grid
+    /// before the fix.
+    batch_mark: Vec<u32>,
+    batch_id: u32,
 }
 
 impl Screen {
@@ -91,7 +134,58 @@ impl Screen {
             default_fg,
             mode: ScreenMode::Primary,
             dirty: vec![false; usize::from(rows)],
+            batch_rewrites: Vec::new(),
+            batch_mark: vec![0; count],
+            batch_id: 0,
         }
+    }
+
+    /// Opens an update. Everything between here and [`Screen::finish_batch`] is one
+    /// unit for the repaint test.
+    pub fn begin_batch(&mut self) {
+        self.batch_rewrites.clear();
+        self.batch_id = self.batch_id.wrapping_add(1);
+        if self.batch_id == 0 {
+            // Wrapped: every mark is now ambiguous, so clear them.
+            self.batch_mark.fill(0);
+            self.batch_id = 1;
+        }
+    }
+
+    /// Closes an update, revoking the rewrite animations if it turned out to be a
+    /// repaint. Returns true when it did.
+    ///
+    /// Only *rewrites* are revoked. First appearances keep their morph: a screenful of
+    /// `ls` output arriving at once is exactly the reveal the design wants, however much
+    /// of the grid it covers.
+    pub fn finish_batch(&mut self) -> bool {
+        let limit = (self.cells.len() as f64 * REPAINT_FRACTION) as usize;
+        if self.batch_rewrites.len() <= limit {
+            self.batch_rewrites.clear();
+            return false;
+        }
+        for &i in &self.batch_rewrites {
+            let cell = &mut self.cells[i as usize];
+            cell.flags &= !(flags::MORPH | flags::MORPH_SHORT | flags::FLASH);
+        }
+        self.batch_rewrites.clear();
+        true
+    }
+
+    fn note_rewrite(&mut self, index: usize, morph: u16) {
+        if morph & (flags::MORPH_SHORT | flags::FLASH) == 0 {
+            return;
+        }
+        if self.batch_mark[index] == self.batch_id {
+            return;
+        }
+        self.batch_mark[index] = self.batch_id;
+        self.batch_rewrites.push(index as u32);
+    }
+
+    /// Cells given a rewrite animation in the current, still-open update.
+    pub fn batch_rewrite_count(&self) -> usize {
+        self.batch_rewrites.len()
     }
 
     pub fn mode(&self) -> ScreenMode {
@@ -104,17 +198,33 @@ impl Screen {
 
     /// Resizes, preserving overlapping content. Real reflow lands at S9.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        if (cols, rows) == (self.cols, self.rows) {
+        self.resize_dropping(cols, rows, 0);
+    }
+
+    /// Resizes, discarding `drop_top` rows from the top before copying.
+    ///
+    /// Shrinking has to drop rows from the *top*, not the bottom. The cursor sits near
+    /// the bottom, so keeping rows 0..n and discarding the rest throws away the line the
+    /// shell is about to redraw — it then repaints its prompt at the clamped row while
+    /// the old prompt is still on screen above, which reads as the prompt duplicating
+    /// itself on every resize.
+    pub fn resize_dropping(&mut self, cols: u16, rows: u16, drop_top: u16) {
+        if (cols, rows) == (self.cols, self.rows) && drop_top == 0 {
             return;
         }
         let mut next = vec![Cell::blank(self.default_fg); usize::from(cols) * usize::from(rows)];
-        for row in 0..rows.min(self.rows) {
+        let copy_rows = rows.min(self.rows.saturating_sub(drop_top));
+        for row in 0..copy_rows {
+            let src_row = row + drop_top;
             for col in 0..cols.min(self.cols) {
-                next[usize::from(row) * usize::from(cols) + usize::from(col)] =
-                    self.cells[usize::from(row) * usize::from(self.cols) + usize::from(col)];
+                next[usize::from(row) * usize::from(cols) + usize::from(col)] = self.cells
+                    [usize::from(src_row) * usize::from(self.cols) + usize::from(col)];
             }
         }
         self.cells = next;
+        self.batch_mark = vec![0; self.cells.len()];
+        self.batch_id = 0;
+        self.batch_rewrites.clear();
         self.cols = cols;
         self.rows = rows;
         self.dirty = vec![true; usize::from(rows)];
@@ -164,6 +274,7 @@ impl Screen {
                 birth_ms: now_ms,
                 written: true,
             };
+            self.note_rewrite(i, morph);
         }
 
         if changed_any {
@@ -196,6 +307,7 @@ impl Screen {
             birth_ms: now_ms,
             written: true,
         };
+        self.note_rewrite(i, morph);
         self.dirty[usize::from(row)] = true;
     }
 
@@ -209,7 +321,12 @@ impl Screen {
             } else {
                 0
             }
-        } else if !old.written || old.ch == ' ' {
+        } else if !old.written {
+            // First appearance only means *never written*. A cell holding a space that
+            // was written before is still a rewrite: in a space-padded table redraw the
+            // majority of changes are space↔character, and counting those as first
+            // appearances made them exempt from the repaint gate — which is why `top`
+            // kept scrambling after the gate went in.
             flags::MORPH
         } else {
             flags::MORPH_SHORT | flags::FLASH
@@ -224,10 +341,7 @@ impl Screen {
         let to = to_col.min(self.cols);
         for col in from_col..to {
             let Some(i) = self.index(col, row) else { continue };
-            self.cells[i] = Cell {
-                bg,
-                ..Cell::blank(self.default_fg)
-            };
+            self.cells[i] = Cell::erased(self.default_fg, bg);
         }
         if from_col < to {
             self.dirty[usize::from(row)] = true;
@@ -284,10 +398,7 @@ impl Screen {
         let n = usize::from(n).min(end - start);
         self.cells.copy_within(start..end - n, start + n);
         for i in start..start + n {
-            self.cells[i] = Cell {
-                bg,
-                ..Cell::blank(self.default_fg)
-            };
+            self.cells[i] = Cell::erased(self.default_fg, bg);
         }
         self.dirty[usize::from(row)] = true;
     }
@@ -303,10 +414,7 @@ impl Screen {
         let n = usize::from(n).min(end - start);
         self.cells.copy_within(start + n..end, start);
         for i in end - n..end {
-            self.cells[i] = Cell {
-                bg,
-                ..Cell::blank(self.default_fg)
-            };
+            self.cells[i] = Cell::erased(self.default_fg, bg);
         }
         self.dirty[usize::from(row)] = true;
     }
@@ -503,5 +611,171 @@ mod tests {
         assert_eq!(s.cell(0, 0).unwrap().ch, 'a');
         assert_eq!(s.cell(2, 0).unwrap().ch, 'c');
         assert_eq!(s.cell(3, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+
+    const FG: u32 = 0xefec_e7ff;
+
+    /// A 20x10 grid: 200 cells, so the repaint threshold is 50.
+    fn screen() -> Screen {
+        Screen::new(20, 10, FG)
+    }
+
+    fn animated(s: &Screen, col: u16, row: u16) -> u16 {
+        s.cell(col, row).map_or(0, |c| {
+            c.flags & (flags::MORPH | flags::MORPH_SHORT | flags::FLASH)
+        })
+    }
+
+    #[test]
+    fn a_small_in_place_update_keeps_its_animation() {
+        // The behaviour EFFECTS §1a exists for: a few characters change and they morph.
+        let mut s = screen();
+        s.write_row(0, "cpu  12%", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.write_row(0, "cpu  97%", 5000);
+        assert!(!s.finish_batch(), "a two-character change is not a repaint");
+        assert_ne!(animated(&s, 5, 0), 0, "the changed digit should animate");
+    }
+
+    /// The `top` case: one update rewrites most of the grid, so it is a repaint and
+    /// nothing should scramble.
+    #[test]
+    fn a_full_table_repaint_revokes_its_animations() {
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for row in 0..10 {
+            s.write_row(row, "bbbbbbbbbbbbbbbbbbbb", 5000);
+        }
+        assert!(s.finish_batch(), "a whole-grid rewrite should count as a repaint");
+
+        for row in 0..10 {
+            assert_eq!(
+                animated(&s, 0, row),
+                0,
+                "row {row} still animates after a repaint"
+            );
+        }
+        // The content and birth still updated — only the animation was revoked.
+        assert_eq!(s.cell(0, 0).unwrap().ch, 'b');
+    }
+
+    /// First appearances are never revoked, however much of the grid they cover: a
+    /// screenful of `ls` output arriving at once is the reveal the design wants.
+    #[test]
+    fn a_first_paint_of_the_whole_grid_still_morphs() {
+        let mut s = screen();
+        s.begin_batch();
+        for row in 0..10 {
+            s.write_row(row, "first appearance!!!!", 1000);
+        }
+        assert!(!s.finish_batch(), "first writes must not count as a repaint");
+        assert_eq!(
+            animated(&s, 0, 0) & flags::MORPH,
+            flags::MORPH,
+            "a first paint lost its morph"
+        );
+    }
+
+    #[test]
+    fn the_threshold_sits_between_the_two_workloads() {
+        // Just under: 4 rows of 20 = 80 cells... too many. Use 2 rows = 40 < 50.
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for row in 0..2 {
+            s.write_row(row, "bbbbbbbbbbbbbbbbbbbb", 5000);
+        }
+        assert!(!s.finish_batch(), "40 of 200 cells should not be a repaint");
+        assert_ne!(animated(&s, 0, 0), 0);
+
+        s.begin_batch();
+        for row in 0..4 {
+            s.write_row(row, "cccccccccccccccccccc", 9000);
+        }
+        assert!(s.finish_batch(), "80 of 200 cells should be a repaint");
+        assert_eq!(animated(&s, 0, 0), 0);
+    }
+
+    #[test]
+    fn batches_do_not_leak_into_each_other() {
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        // A repaint, then a small change. The small change must keep its animation.
+        s.begin_batch();
+        for row in 0..10 {
+            s.write_row(row, "bbbbbbbbbbbbbbbbbbbb", 2000);
+        }
+        assert!(s.finish_batch());
+
+        s.begin_batch();
+        s.write_row(0, "Xbbbbbbbbbbbbbbbbbbb", 3000);
+        assert!(!s.finish_batch(), "the previous repaint leaked into this batch");
+        assert_ne!(animated(&s, 0, 0), 0, "the small change lost its animation");
+    }
+}
+
+#[cfg(test)]
+mod batch_dedup_tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_rewritten_twice_in_one_update_counts_once() {
+        // A program redrawing the same small region repeatedly must not be mistaken for
+        // a full repaint.
+        let mut s = Screen::new(20, 10, 0xefec_e7ff);
+        s.write_row(0, "aaaa", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        for i in 0..50 {
+            s.write_row(0, if i % 2 == 0 { "bbbb" } else { "cccc" }, 2000);
+        }
+        let counted = s.batch_rewrite_count();
+        assert!(
+            counted <= 20,
+            "counted {counted} rewrites on a 20-column row — duplicates are not deduped"
+        );
+        assert!(!s.finish_batch(), "repeated small writes tripped the repaint gate");
+    }
+
+    #[test]
+    fn the_count_never_exceeds_the_grid() {
+        let mut s = Screen::new(20, 10, 0xefec_e7ff);
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for _ in 0..5 {
+            for row in 0..10 {
+                s.write_row(row, "bbbbbbbbbbbbbbbbbbbb", 2000);
+            }
+        }
+        assert!(
+            s.batch_rewrite_count() <= 200,
+            "counted {} of 200 cells",
+            s.batch_rewrite_count()
+        );
     }
 }

@@ -26,7 +26,7 @@ use crate::grid::{
 use crate::grid::DEFAULT_INTENSITY;
 use crate::motion::{Clock, Cursor};
 use crate::hud::{FrameStats, Hud};
-use crate::text::{FRAMES_IN_FLIGHT, TextResources, clear_atlas};
+use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 
 /// The exact piecewise sRGB transfer function.
 ///
@@ -129,6 +129,10 @@ pub struct Renderer {
     /// opens and says so rather than vanishing.
     session: Option<Session>,
     pub startup_error: Option<String>,
+    /// Repaint-gate telemetry (spec §9f).
+    pub last_batch_rewrites: usize,
+    pub repaints: u32,
+    pub batches: u32,
     clock: Clock,
     cursor: Cursor,
     /// Inspector pass toggles; all on by default.
@@ -195,6 +199,9 @@ impl Renderer {
             needs_warm: true,
             session: None,
             startup_error: None,
+            last_batch_rewrites: 0,
+            repaints: 0,
+            batches: 0,
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             flags_mask: fx::ALL,
@@ -279,6 +286,12 @@ impl Renderer {
         }
         self.cursor.note_keystroke(now);
         self.pacer.note_activity(now);
+    }
+
+    /// Cells rewritten in the last pty update, and how many updates the repaint gate
+    /// has suppressed.
+    pub fn repaint_stats(&self) -> (usize, u32, u32) {
+        (self.last_batch_rewrites, self.repaints, self.batches)
     }
 
     pub fn child_exited(&self) -> bool {
@@ -433,6 +446,9 @@ impl Renderer {
             if session.has_pending() {
                 self.pacer.note_activity(now);
             }
+            self.last_batch_rewrites = session.max_batch_rewrites;
+            self.repaints = session.repaints;
+            self.batches = session.batches;
         }
 
         if !changed.is_empty() {
@@ -514,7 +530,10 @@ impl Renderer {
             return;
         };
         let uniforms = self.uniforms();
-        let draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
+        let mut draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
+        if let Some(quad) = self.cursor_quad() {
+            draw_calls += self.text.encode_cursor(&enc, quad, uniforms.viewport);
+        }
         enc.endEncoding();
 
         cb.presentDrawable(ProtocolObject::from_ref(drawable));
@@ -533,6 +552,44 @@ impl Renderer {
             dropped_drawables: self.dropped_drawables,
             ..Default::default()
         });
+    }
+
+    /// The caret rect, or `None` when it is hidden or blinked off.
+    ///
+    /// EFFECTS §8: a filled block, `cellWidth × cellHeight · 0.86`, sitting
+    /// `cellHeight · 0.22` below the row top. Those two add to 1.08, so the block
+    /// overhangs the cell bottom by 8 % — the handoff's numbers, kept as given.
+    fn cursor_quad(&self) -> Option<CursorQuad> {
+        if !self.cursor.visible() {
+            return None;
+        }
+        if self.session.as_ref().is_some_and(|s| !s.cursor_visible()) {
+            return None;
+        }
+        let [col, row] = self.cursor.position();
+        let l = &self.layout;
+        let x = l.pad_x + col * l.cell_w;
+        let y = l.pad_y + row * l.cell_h + l.cell_h * 0.22;
+        let h = l.cell_h * 0.86;
+
+        // Off the bottom of the grid during a resize: skip rather than draw into the
+        // status bar.
+        if y > l.viewport[1] || x > l.viewport[0] {
+            return None;
+        }
+
+        let fg = self.theme.fg;
+        let lin = |b: u8| srgb_to_linear(b) as f32;
+        Some(CursorQuad {
+            origin: [x as f32, y as f32],
+            size: [l.cell_w as f32, h as f32],
+            color: [
+                lin((fg >> 24) as u8),
+                lin((fg >> 16) as u8),
+                lin((fg >> 8) as u8),
+                1.0,
+            ],
+        })
     }
 
     /// Blocks until the frame that last used `slot` has completed, then resolves its

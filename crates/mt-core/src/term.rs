@@ -112,14 +112,21 @@ impl TermState {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = (cols.max(1), rows.max(1));
-        self.screen.resize(cols, rows);
+
+        // Keep the cursor's line. If it would fall outside the shorter grid, scroll the
+        // content up by exactly the overflow instead of truncating the bottom.
+        let drop_top = (self.row + 1).saturating_sub(rows);
+
+        self.screen.resize_dropping(cols, rows, drop_top);
         if let Some(saved) = &mut self.saved_primary {
+            // The alternate screen is re-requested by the application, so it only needs
+            // to be the right shape.
             saved.resize(cols, rows);
         }
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.col = self.col.min(cols - 1);
-        self.row = self.row.min(rows - 1);
+        self.row = (self.row - drop_top).min(rows - 1);
         self.wrap_pending = false;
     }
 
@@ -777,5 +784,76 @@ mod tests {
         t.advance(&[0xff, 0xfe, 0x00, 0x1b, b'[', b'?'], 0);
         t.advance(b"\x1b]0;unterminated", 0);
         assert!(t.cursor().0 < 20);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    fn line(t: &Term, row: u16) -> String {
+        (0..t.cols())
+            .map(|c| t.cell(c, row).map_or(' ', |x| x.ch))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// The user-visible bug: after shrinking the window, the prompt appeared twice.
+    ///
+    /// Shrinking used to keep rows 0..n and discard the bottom, which threw away the
+    /// cursor's line. The shell then redrew its prompt at the clamped row while the old
+    /// one was still on screen.
+    #[test]
+    fn shrinking_keeps_the_cursor_line_and_drops_from_the_top() {
+        let mut t = Term::new(20, 6);
+        for i in 0..6 {
+            t.advance(format!("line{i}\r\n").as_bytes(), 1000);
+        }
+        // After six lines with scrolling, the cursor is on the last row.
+        let (_, row_before) = t.cursor();
+        let cursor_line = line(&t, row_before);
+
+        t.resize(20, 3);
+
+        let (_, row_after) = t.cursor();
+        assert!(row_after < 3, "cursor {row_after} outside the shrunken grid");
+        assert_eq!(
+            line(&t, row_after),
+            cursor_line,
+            "the cursor's line did not survive the shrink"
+        );
+    }
+
+    #[test]
+    fn shrinking_discards_the_oldest_rows_not_the_newest() {
+        let mut t = Term::new(20, 5);
+        t.advance(b"aaa\r\nbbb\r\nccc\r\nddd\r\neee", 1000);
+        t.resize(20, 2);
+        // "eee" is the cursor's line and must remain; "aaa" is the oldest and must go.
+        let visible: Vec<String> = (0..2).map(|r| line(&t, r)).collect();
+        assert!(visible.contains(&"eee".to_string()), "newest row lost: {visible:?}");
+        assert!(!visible.contains(&"aaa".to_string()), "oldest row kept: {visible:?}");
+    }
+
+    #[test]
+    fn growing_keeps_content_anchored_at_the_top() {
+        let mut t = Term::new(20, 3);
+        t.advance(b"aaa\r\nbbb", 1000);
+        t.resize(20, 6);
+        assert_eq!(line(&t, 0), "aaa");
+        assert_eq!(line(&t, 1), "bbb");
+        let (_, row) = t.cursor();
+        assert_eq!(row, 1, "cursor moved on grow");
+    }
+
+    #[test]
+    fn a_cursor_already_inside_the_new_grid_does_not_move() {
+        let mut t = Term::new(20, 10);
+        t.advance(b"aaa\r\nbbb", 1000);
+        let before = t.cursor();
+        t.resize(20, 5);
+        assert_eq!(t.cursor(), before, "cursor moved when it did not need to");
+        assert_eq!(line(&t, 0), "aaa", "content scrolled when it did not need to");
     }
 }

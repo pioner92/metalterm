@@ -16,6 +16,10 @@ pub enum Cadence {
 }
 
 /// Idle threshold: how long after the last activity we stop submitting frames.
+///
+/// RENDERER §1 specifies 400 ms. It matters for latency as well as power: a keystroke
+/// marks activity, and the shell's echo lands one or two frames later, so the window has
+/// to outlast the round trip comfortably.
 const IDLE_AFTER: f64 = 0.400;
 
 pub struct Pacer {

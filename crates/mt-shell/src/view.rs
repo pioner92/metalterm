@@ -238,13 +238,24 @@ impl TerminalView {
 
         let now = current_time();
         let iv = self.ivars();
+
+        // Was the renderer asleep? Decide *before* the write, because `send_input`
+        // marks activity and would always make the answer "no".
+        let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
+
         iv.renderer.borrow_mut().send_input(&bytes, now);
 
-        // If the pacer had gone idle, do not wait for the next display-link callback.
-        self.render_now(now);
+        if was_idle {
+            // Only wake a sleeping renderer (RENDERER §10). Submitting an extra frame
+            // while the display link is already running does the opposite of helping:
+            // with three drawables and vsync, the pool empties and `nextDrawable()`
+            // blocks the main thread — which is the thread handling keystrokes. That
+            // reads as laggy typing, which is exactly the symptom it was meant to cure.
+            self.render_now(now);
+        }
     }
 
-    /// Submits a frame outside the display-link callback, for input latency.
+    /// Submits a frame outside the display-link callback, to wake an idle renderer.
     fn render_now(&self, now: f64) {
         let iv = self.ivars();
         if !iv.sized.get() {
@@ -394,7 +405,17 @@ impl TerminalView {
             submitted as f64 / elapsed,
             ticks.saturating_sub(submitted),
         );
-        println!("{}", iv.renderer.borrow().hud.summary());
+        {
+            let r = iv.renderer.borrow();
+            println!("{}", r.hud.summary());
+            let (max_rewrites, repaints, batches) = r.repaint_stats();
+            let cells = r.layout().cell_count();
+            println!(
+                "repaint gate: {batches} updates, largest rewrote {max_rewrites} of {cells} cells \
+                 ({:.0}%), {repaints} suppressed",
+                max_rewrites as f64 / cells.max(1) as f64 * 100.0
+            );
+        }
         if let Some(w) = self.window() {
             println!(
                 "state: key={} visible={} cadence={:?}",
