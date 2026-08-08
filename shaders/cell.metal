@@ -17,7 +17,45 @@ struct Uniforms {
     float  baseline;     // device pixels below the row top
     float  gammaBoost;   // coverage correction, ~0.714 for light-on-dark
     uint   cols;
+
+    // ---- motion (S3). All of it derives from these plus per-cell birthMs, which is
+    // why an animating terminal uploads nothing per frame.
+    uint   timeMs;         // ms since the renderer epoch; wrapping u32 arithmetic
+    float  scrambleTime;   // seconds, reduced mod 1024, for the 25 Hz glyph pick
+    float  intensity;      // the INTENSITY slider, 0…1.8
+    uint   flagsMask;      // which passes are enabled (inspector toggles)
+
+    float2 scrambleOrigin; // normalized atlas coords of the strip's first cell
+    float2 scrambleCell;   // normalized size of one strip cell
+    float  scrambleStride; // normalized distance between cells
+    uint   scrambleCount;  // derived from the alphabet, not the handoff's "36"
+    float2 scrambleOffset; // strip quad offset from the pen, device px
+    float2 scrambleSize;   // strip quad size, device px
+
+    uint   themeBg;        // RGBA8 sRGB, what the grid was cleared to
 };
+
+// Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
+constant ushort CF_MORPH       = 1 << 0;
+constant ushort CF_MORPH_SHORT = 1 << 1;
+constant ushort CF_FLASH       = 1 << 2;
+
+// Inspector toggles.
+constant uint FX_MORPH = 1u << 0;
+constant uint FX_FLASH = 1u << 1;
+
+// EFFECTS §1: 150 ms resolve, columns staggered 8 ms apart.
+constant float MORPH_DURATION = 0.150;
+constant float MORPH_STAGGER  = 0.008;
+// EFFECTS §1, "Typed input": 130 ms, no stagger.
+constant float MORPH_SHORT_DURATION = 0.130;
+// Below this phase the scramble glyph is shown instead of the real one.
+constant float SCRAMBLE_UNTIL = 0.55;
+// EFFECTS §4, line-in: the baseline appearance animation for any non-morphing row.
+constant float LINE_IN_DURATION = 0.220;
+// EFFECTS §3, diff flash.
+constant float FLASH_DURATION = 0.620;
+constant float FLASH_PEAK = 0.13;
 
 // 20 bytes. See spec §4.2.
 struct CellInstance {
@@ -60,6 +98,14 @@ static inline float3 srgbToLinear(float3 c) {
                   c <= 0.04045);
 }
 
+// The raw sRGB components, without the transfer function applied.
+static inline float4 unpackRaw(uint packed) {
+    return float4(float((packed >> 24) & 0xFFu),
+                  float((packed >> 16) & 0xFFu),
+                  float((packed >>  8) & 0xFFu),
+                  float( packed        & 0xFFu)) / 255.0;
+}
+
 static inline float4 unpackSrgb(uint packed) {
     float4 c = float4(float((packed >> 24) & 0xFFu),
                       float((packed >> 16) & 0xFFu),
@@ -82,6 +128,24 @@ static inline float4 offscreen() {
     return float4(0.0, 0.0, 2.0, 1.0);
 }
 
+// Cheap integer hash, used to pick a scramble glyph per (cell, time step).
+static inline uint hashU(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16; return x;
+}
+
+// Age in seconds. `birthMs` and `timeMs` are u32 milliseconds rather than f32 seconds
+// because f32 loses ~12 ms of resolution after a day of uptime, against an 8 ms
+// per-column stagger (spec §4.5). Wrapping subtraction keeps it exact for 49 days.
+static inline float ageSeconds(constant Uniforms& U, uint birthMs) {
+    return float(U.timeMs - birthMs) * 0.001;
+}
+
+static inline float intensityClamped(constant Uniforms& U) {
+    return min(1.4, U.intensity);
+}
+
 static inline float4 toClip(constant Uniforms& U, float2 p) {
     return float4(p.x / U.viewport.x * 2.0 - 1.0,
                   1.0 - p.y / U.viewport.y * 2.0,
@@ -99,8 +163,18 @@ vertex CellOut cell_bg_vertex(uint vid                          [[vertex_id]],
     CellInstance ci = cells[iid];
     CellOut out;
 
-    // A transparent background emits nothing: the grid clear already painted it.
-    if ((ci.bg & 0xFFu) == 0u) {
+    // EFFECTS §3: a cell that changed in place gets a brief background pulse. Quadratic
+    // falloff over 620 ms, peaking at 0.13 alpha — deliberately subtle, because at 30
+    // updates a second anything stronger strobes.
+    float flash = 0.0;
+    if ((ci.flags & CF_FLASH) && (U.flagsMask & FX_FLASH)) {
+        float f = saturate(1.0 - ageSeconds(U, ci.birthMs) / FLASH_DURATION);
+        flash = f * f * FLASH_PEAK * intensityClamped(U);
+    }
+
+    // A transparent background with no flash emits nothing: the grid clear already
+    // painted it.
+    if ((ci.bg & 0xFFu) == 0u && flash <= 0.0) {
         out.position = offscreen();
         out.uv = 0.0;
         out.color = 0.0;
@@ -119,7 +193,21 @@ vertex CellOut cell_bg_vertex(uint vid                          [[vertex_id]],
 
     out.position = toClip(U, p);
     out.uv = 0.0;
-    out.color = unpackSrgb(ci.bg);
+
+    float4 bg = unpackSrgb(ci.bg);
+    if (flash > 0.0) {
+        // Composite the flash in **sRGB**, not linear.
+        //
+        // EFFECTS §3 specifies alpha 0.13 and calls it "barely a wash". That figure
+        // comes from the Canvas 2D prototype, which composites in gamma space. Applying
+        // 0.13 as a linear alpha instead makes the pulse roughly three times brighter
+        // than designed — it reads as a solid grey block rather than a hint. So the mix
+        // happens on sRGB values and only the result is converted.
+        float4 base = (ci.bg & 0xFFu) != 0u ? unpackRaw(ci.bg) : unpackRaw(U.themeBg);
+        float3 mixedSrgb = mix(base.rgb, float3(1.0), flash);
+        bg = float4(srgbToLinear(mixedSrgb), 1.0);
+    }
+    out.color = bg;
     return out;
 }
 
@@ -154,13 +242,64 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     uint row = iid / U.cols;
     RowInfo ri = rows[row];
 
+    float age = ageSeconds(U, ci.birthMs);
+    float2 uv0  = g.uv;
+    float2 uvSz = g.uvSize;
+    float2 quadOffset = g.offset;
+    float2 quadSize   = g.size;
+    float  alpha = 1.0;
+    float  dy = 0.0;
+
+    bool morphing = (ci.flags & (CF_MORPH | CF_MORPH_SHORT)) && (U.flagsMask & FX_MORPH);
+
+    if (morphing) {
+        // EFFECTS §1. The staggered curve is for freshly written text; the short one is
+        // for typed input and in-place updates, which arrive on their own clock.
+        float p;
+        if (ci.flags & CF_MORPH_SHORT) {
+            p = saturate(age / MORPH_SHORT_DURATION);
+        } else {
+            p = saturate((age - float(col) * MORPH_STAGGER) / MORPH_DURATION);
+        }
+
+        if (p <= 0.0) {
+            // Not started: the cell has not appeared yet.
+            out.position = offscreen();
+            out.uv = 0.0;
+            out.color = 0.0;
+            return out;
+        }
+
+        alpha = 0.25 + p * 0.75;
+        dy = (1.0 - p) * 2.0;
+
+        if (p < SCRAMBLE_UNTIL) {
+            // Re-picked at 25 Hz, hashed with the column so adjacent cells differ.
+            // Never per frame: at 120 Hz that is visual noise, not motion.
+            uint step = uint(U.scrambleTime * 25.0);
+            uint k = hashU(step * 2654435761u + col * 7u + iid) % U.scrambleCount;
+            uv0  = U.scrambleOrigin + float2(U.scrambleStride * float(k), 0.0);
+            uvSz = U.scrambleCell;
+            quadOffset = U.scrambleOffset;
+            quadSize   = U.scrambleSize;
+        }
+    } else {
+        // EFFECTS §4, line-in: the baseline appearance animation. Not a toggleable pass.
+        float inP = saturate(age / LINE_IN_DURATION);
+        alpha = 0.15 + inP * 0.85;
+        dy = (1.0 - inP) * 5.0;
+    }
+
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 pen = float2(penX(U, col), ri.y + U.baseline);
-    float2 p = pen + g.offset + corner * g.size;
+    float2 p = pen + quadOffset + corner * quadSize;
+    p.y += dy;
 
     out.position = toClip(U, p);
-    out.uv = g.uv + corner * g.uvSize;
-    out.color = unpackSrgb(ci.fg);
+    out.uv = uv0 + corner * uvSz;
+
+    float4 fg = unpackSrgb(ci.fg);
+    out.color = float4(fg.rgb, fg.a * alpha);
     return out;
 }
 

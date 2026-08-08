@@ -50,6 +50,7 @@ pub fn run() {
     app.activate();
 
     // Only now does the view have a screen, which is what the display link binds to.
+    view.start_clock();
     view.start_display_link();
     view.arm_bring_up_deadline();
 

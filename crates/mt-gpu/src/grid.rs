@@ -88,7 +88,15 @@ impl Default for RowInfo {
 }
 
 /// Mirrors `Uniforms` in `cell.metal`. Device pixels throughout.
-#[repr(C)]
+///
+/// This whole struct is ≤ 256 bytes and is the *only* thing written per frame on an
+/// idle-but-animating terminal. That is the architecture's central claim.
+///
+/// `align(8)` is load-bearing, not cosmetic: MSL gives `float2` an 8-byte alignment, so
+/// the shader's struct is padded to a multiple of 8 while Rust's default `repr(C)`
+/// would stop at 4. Without this the two sizes diverge and the buffer bound with
+/// `setVertexBytes` is shorter than the struct the shader reads.
+#[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Uniforms {
     pub viewport: [f32; 2],
@@ -98,7 +106,33 @@ pub struct Uniforms {
     pub baseline: f32,
     pub gamma_boost: f32,
     pub cols: u32,
+
+    pub time_ms: u32,
+    pub scramble_time: f32,
+    pub intensity: f32,
+    pub flags_mask: u32,
+
+    pub scramble_origin: [f32; 2],
+    pub scramble_cell: [f32; 2],
+    pub scramble_stride: f32,
+    pub scramble_count: u32,
+    pub scramble_offset: [f32; 2],
+    pub scramble_size: [f32; 2],
+
+    /// RGBA8 sRGB of the grid clear, so the flash can composite in gamma space.
+    pub theme_bg: u32,
 }
+
+/// Inspector pass toggles (EFFECTS: each pass has one, default on).
+pub mod fx {
+    pub const MORPH: u32 = 1 << 0;
+    pub const FLASH: u32 = 1 << 1;
+    pub const CURSOR: u32 = 1 << 2;
+    pub const ALL: u32 = MORPH | FLASH | CURSOR;
+}
+
+/// Default INTENSITY (EFFECTS preamble: range 0…1.8, default 1.0).
+pub const DEFAULT_INTENSITY: f32 = 1.0;
 
 /// Default coverage correction for light-on-dark text (RENDERER §5.4).
 pub const GAMMA_BOOST: f32 = 1.0 / 1.4;
@@ -175,6 +209,9 @@ impl GridLayout {
             baseline: self.baseline as f32,
             gamma_boost: GAMMA_BOOST,
             cols: u32::from(self.cols),
+            intensity: DEFAULT_INTENSITY,
+            flags_mask: fx::ALL,
+            ..Default::default()
         }
     }
 
@@ -222,23 +259,62 @@ pub fn build_instances(
         .collect();
 
     for row in 0..layout.rows {
-        for col in 0..layout.cols {
-            let Some(cell) = source.cell(col, row) else {
-                continue;
-            };
-            let glyph = atlas.index_for(cell.ch, buckets[usize::from(col)]);
-            if glyph == BLANK_INDEX && cell.bg == 0 {
-                continue;
-            }
-            out[usize::from(row) * usize::from(layout.cols) + usize::from(col)] = CellInstance {
-                glyph,
-                fg: cell.fg,
-                bg: cell.bg,
-                birth_ms: cell.birth_ms,
-                flags: cell.flags,
-                prev_col: NO_PREV_COL,
-            };
+        fill_row(atlas, layout, source, &buckets, row, out);
+    }
+}
+
+/// Rebuilds only the given rows, in place.
+///
+/// This is the hot path once the terminal is live: RENDERER §3's dirty-row rebuild. A
+/// three-row update touches 3 × cols × 20 bytes instead of the whole grid.
+pub fn build_instance_rows(
+    atlas: &mut Atlas,
+    layout: &GridLayout,
+    source: &dyn GridSource,
+    rows: &[u16],
+    out: &mut Vec<CellInstance>,
+) {
+    if out.len() != layout.cell_count() {
+        out.resize(layout.cell_count(), CellInstance::blank());
+    }
+    let buckets: Vec<u8> = (0..layout.cols)
+        .map(|col| Atlas::split_pen(layout.column_x(col)).1)
+        .collect();
+
+    for &row in rows {
+        if row >= layout.rows {
+            continue;
         }
+        let start = usize::from(row) * usize::from(layout.cols);
+        out[start..start + usize::from(layout.cols)].fill(CellInstance::blank());
+        fill_row(atlas, layout, source, &buckets, row, out);
+    }
+}
+
+fn fill_row(
+    atlas: &mut Atlas,
+    layout: &GridLayout,
+    source: &dyn GridSource,
+    buckets: &[u8],
+    row: u16,
+    out: &mut [CellInstance],
+) {
+    for col in 0..layout.cols {
+        let Some(cell) = source.cell(col, row) else {
+            continue;
+        };
+        let glyph = atlas.index_for(cell.ch, buckets[usize::from(col)]);
+        if glyph == BLANK_INDEX && cell.bg == 0 {
+            continue;
+        }
+        out[usize::from(row) * usize::from(layout.cols) + usize::from(col)] = CellInstance {
+            glyph,
+            fg: cell.fg,
+            bg: cell.bg,
+            birth_ms: cell.birth_ms,
+            flags: cell.flags,
+            prev_col: NO_PREV_COL,
+        };
     }
 }
 
@@ -266,7 +342,40 @@ mod tests {
         assert_eq!(align_of::<CellInstance>(), 4);
         assert_eq!(size_of::<RowInfo>(), 16);
         assert_eq!(size_of::<mt_atlas::GlyphEntry>(), 32);
-        assert_eq!(size_of::<Uniforms>(), 32);
+    }
+
+    /// Rust's `[f32; 2]` aligns to 4; MSL's `float2` aligns to 8. The offsets in
+    /// `Uniforms` currently coincide only because every pair happens to land on an
+    /// 8-byte boundary. Inserting a single scalar in the wrong place would shift the
+    /// vectors in the shader but not in Rust, and the symptom would be garbled motion
+    /// rather than a compile error. So the offsets are pinned.
+    #[test]
+    fn uniform_offsets_match_metal_alignment_rules() {
+        use std::mem::offset_of;
+        // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
+        // and a shorter Rust struct would leave the shader reading past the binding.
+        assert_eq!(size_of::<Uniforms>(), 96);
+        assert_eq!(align_of::<Uniforms>(), 8);
+        assert_eq!(size_of::<Uniforms>() % 8, 0);
+
+        // Every float2 must sit on a multiple of 8.
+        for (name, off) in [
+            ("viewport", offset_of!(Uniforms, viewport)),
+            ("scramble_origin", offset_of!(Uniforms, scramble_origin)),
+            ("scramble_cell", offset_of!(Uniforms, scramble_cell)),
+            ("scramble_offset", offset_of!(Uniforms, scramble_offset)),
+            ("scramble_size", offset_of!(Uniforms, scramble_size)),
+        ] {
+            assert_eq!(off % 8, 0, "{name} at offset {off} is not float2-aligned");
+        }
+
+        // And the scalars must be exactly where the shader's struct puts them.
+        assert_eq!(offset_of!(Uniforms, pad_x), 8);
+        assert_eq!(offset_of!(Uniforms, cols), 28);
+        assert_eq!(offset_of!(Uniforms, time_ms), 32);
+        assert_eq!(offset_of!(Uniforms, flags_mask), 44);
+        assert_eq!(offset_of!(Uniforms, scramble_stride), 64);
+        assert_eq!(offset_of!(Uniforms, scramble_count), 68);
     }
 
     #[test]
@@ -390,5 +499,94 @@ mod tests {
             assert_eq!(f64::from(r.y), l.row_y(i as u16));
             assert_eq!(r.y, r.prev_y, "prev_y should start equal to y");
         }
+    }
+}
+
+#[cfg(test)]
+mod dirty_row_tests {
+    use super::*;
+    use mt_atlas::Font;
+    use mt_core::{Screen, StaticGrid};
+
+    fn atlas() -> Atlas {
+        Atlas::new(Font::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    const FG: u32 = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    #[test]
+    fn rebuilding_one_row_leaves_the_others_untouched() {
+        let mut a = atlas();
+        let l = GridLayout::new(&a, 1200.0, 600.0);
+        let mut screen = Screen::new(l.cols, l.rows, FG);
+        screen.write_row(0, "aaaa", 100);
+        screen.write_row(1, "bbbb", 100);
+
+        let mut cells = Vec::new();
+        build_instances(&mut a, &l, &screen, &mut cells);
+        let row1_before: Vec<CellInstance> =
+            cells[usize::from(l.cols)..usize::from(l.cols) * 2].to_vec();
+
+        screen.write_row(0, "cccc", 200);
+        build_instance_rows(&mut a, &l, &screen, &[0], &mut cells);
+
+        let row1_after = &cells[usize::from(l.cols)..usize::from(l.cols) * 2];
+        assert_eq!(row1_before, row1_after, "an untouched row was rewritten");
+        assert_eq!(cells[0].birth_ms, 200, "the dirty row was not rebuilt");
+    }
+
+    #[test]
+    fn a_rebuilt_row_clears_cells_that_became_blank() {
+        let mut a = atlas();
+        let l = GridLayout::new(&a, 1200.0, 600.0);
+        let mut screen = Screen::new(l.cols, l.rows, FG);
+        screen.write_row(0, "abcdef", 100);
+
+        let mut cells = Vec::new();
+        build_instances(&mut a, &l, &screen, &mut cells);
+        assert_ne!(cells[5].glyph, BLANK_INDEX);
+
+        screen.write_row(0, "ab", 200);
+        build_instance_rows(&mut a, &l, &screen, &[0], &mut cells);
+        assert_eq!(
+            cells[5].glyph,
+            BLANK_INDEX,
+            "a cell that became blank kept its old glyph"
+        );
+    }
+
+    #[test]
+    fn a_row_beyond_the_grid_is_ignored() {
+        let mut a = atlas();
+        let l = GridLayout::new(&a, 1200.0, 600.0);
+        let owned = vec!["x".to_string()];
+        let src = StaticGrid::new(&owned, l.cols, l.rows, FG);
+        let mut cells = Vec::new();
+        build_instances(&mut a, &l, &src, &mut cells);
+        // Must not panic or write out of bounds.
+        build_instance_rows(&mut a, &l, &src, &[u16::MAX, l.rows, 0], &mut cells);
+        assert_eq!(cells.len(), l.cell_count());
+    }
+
+    #[test]
+    fn a_full_rebuild_and_a_row_rebuild_agree() {
+        // The incremental path must produce exactly what the full path would.
+        let mut a = atlas();
+        let l = GridLayout::new(&a, 1200.0, 600.0);
+        let mut screen = Screen::new(l.cols, l.rows, FG);
+        for row in 0..6u16 {
+            screen.write_row(row, &format!("row {row} content"), 100);
+        }
+        let mut incremental = Vec::new();
+        build_instances(&mut a, &l, &screen, &mut incremental);
+
+        screen.write_row(2, "row 2 CHANGED", 500);
+        screen.write_row(4, "row 4 CHANGED", 500);
+        build_instance_rows(&mut a, &l, &screen, &[2, 4], &mut incremental);
+
+        let mut full = Vec::new();
+        build_instances(&mut a, &l, &screen, &mut full);
+
+        assert_eq!(incremental, full, "incremental rebuild diverged from a full one");
     }
 }

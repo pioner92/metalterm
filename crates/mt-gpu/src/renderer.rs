@@ -14,12 +14,18 @@ use objc2_metal::{
 use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, Font, FontError};
-use mt_core::StaticGrid;
+use mt_core::{GridSource, Screen};
 
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
 use crate::gpu::{DRAWABLE_FORMAT, Gpu, GpuError};
-use crate::grid::{CellInstance, GridLayout, RowInfo, build_instances, rgba8};
+use crate::grid::{
+    CellInstance, GridLayout, RowInfo, build_instance_rows, build_instances, fx, rgba8,
+};
+#[allow(unused_imports)]
+use crate::grid::DEFAULT_INTENSITY;
+use crate::motion::{Clock, Cursor};
+use crate::demo::Demo;
 use crate::hud::{FrameStats, Hud};
 use crate::text::{FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 
@@ -100,18 +106,28 @@ pub struct Renderer {
     rows: Vec<RowInfo>,
     /// Set when the grid content changed and the instance data must be rebuilt.
     grid_dirty: bool,
-    /// Per-slot upload state. Content changes dirty every slot, because each frame
-    /// writes a different buffer and all three must eventually carry the new data.
-    /// Without this the renderer re-uploads an unchanged grid every frame and the
-    /// "0 bytes on an idle terminal" criterion is quietly false.
+    /// Per-slot "everything is stale" flag, set on resize and first paint.
     slot_dirty: [bool; FRAMES_IN_FLIGHT],
+    /// Rows each slot has not yet received. A row changes once but must be copied into
+    /// all three buffers, once each, as their turns come round.
+    slot_rows: [Vec<u16>; FRAMES_IN_FLIGHT],
     /// Set until the atlas texture has been zeroed once.
     atlas_needs_clear: bool,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
     /// because the reachable subpixel buckets depend on the cell width and warming all
     /// three at an integral cell width rasterizes 3x what can ever be indexed.
     needs_warm: bool,
-    content: Vec<String>,
+    screen: Screen,
+    demo: Demo,
+    clock: Clock,
+    cursor: Cursor,
+    /// Inspector pass toggles; all on by default.
+    pub flags_mask: u32,
+    pub intensity: f32,
+    /// False under Reduce Motion.
+    pub motion_enabled: bool,
+    scramble_built_for: Option<(u32, u32)>,
+    last_frame_time: f64,
     clear_srgb: [u8; 3],
     timer: GpuTimer,
     last_resync: f64,
@@ -162,9 +178,18 @@ impl Renderer {
             rows: Vec::new(),
             grid_dirty: true,
             slot_dirty: [true; FRAMES_IN_FLIGHT],
+            slot_rows: [const { Vec::new() }; FRAMES_IN_FLIGHT],
             atlas_needs_clear: true,
             needs_warm: true,
-            content: demo_screen(),
+            screen: Screen::new(1, 1, rgba8(THEME_FG_SRGB[0], THEME_FG_SRGB[1], THEME_FG_SRGB[2], 0xff)),
+            demo: Demo::new(),
+            clock: Clock::new(0.0),
+            cursor: Cursor::new(),
+            flags_mask: fx::ALL,
+            intensity: crate::grid::DEFAULT_INTENSITY,
+            motion_enabled: true,
+            scramble_built_for: None,
+            last_frame_time: 0.0,
             clear_srgb: clear_color_srgb(),
             timer,
             last_resync: f64::NEG_INFINITY,
@@ -193,14 +218,31 @@ impl Renderer {
         }
     }
 
-    pub fn set_content(&mut self, lines: Vec<String>) {
-        self.content = lines;
-        self.mark_dirty();
+    /// Starts the animation clock. Called once the first real frame arrives, so the
+    /// epoch is not the process start.
+    pub fn start_clock(&mut self, now: f64) {
+        self.clock = Clock::new(now);
+        self.last_frame_time = now;
     }
 
+    pub fn note_keystroke(&mut self, now: f64) {
+        self.cursor.note_keystroke(now);
+    }
+
+    /// Everything is stale: resize, first paint, a new glyph table.
     fn mark_dirty(&mut self) {
         self.grid_dirty = true;
         self.slot_dirty = [true; FRAMES_IN_FLIGHT];
+        for rows in &mut self.slot_rows {
+            rows.clear();
+        }
+    }
+
+    /// These rows changed. Each slot still needs its own copy.
+    fn mark_rows_dirty(&mut self, rows: &[u16]) {
+        for slot in &mut self.slot_rows {
+            slot.extend_from_slice(rows);
+        }
     }
 
     fn rebuild_grid(&mut self) {
@@ -214,15 +256,50 @@ impl Renderer {
             self.needs_warm = false;
         }
 
-        let source = StaticGrid::new(
-            &self.content,
-            self.layout.cols,
-            self.layout.rows,
-            rgba8(THEME_FG_SRGB[0], THEME_FG_SRGB[1], THEME_FG_SRGB[2], 0xff),
-        );
-        build_instances(&mut self.atlas, &self.layout, &source, &mut self.cells);
+        if (self.screen.cols(), self.screen.rows()) != (self.layout.cols, self.layout.rows) {
+            self.screen.resize(self.layout.cols, self.layout.rows);
+        }
+        build_instances(&mut self.atlas, &self.layout, &self.screen, &mut self.cells);
         self.rows = self.layout.row_infos();
         self.grid_dirty = false;
+    }
+
+    /// Builds the scramble strip for the current cell size, once per size.
+    fn ensure_scramble_strip(&mut self) {
+        let key = (
+            self.layout.cell_w.ceil() as u32,
+            self.layout.cell_h.ceil() as u32,
+        );
+        if self.scramble_built_for == Some(key) {
+            return;
+        }
+        self.atlas
+            .build_scramble_strip(self.layout.cell_w, self.layout.cell_h);
+        self.scramble_built_for = Some(key);
+    }
+
+    fn uniforms(&self) -> crate::grid::Uniforms {
+        let mut u = self.layout.uniforms();
+        let strip = self.atlas.scramble();
+        u.time_ms = self.clock.time_ms();
+        u.scramble_time = self.clock.scramble_time();
+        u.intensity = self.intensity;
+        u.flags_mask = if self.motion_enabled {
+            self.flags_mask
+        } else {
+            // Reduce Motion: keep the passes that carry information, drop the rest
+            // (EFFECTS §11).
+            self.flags_mask & fx::FLASH
+        };
+        u.scramble_origin = strip.origin;
+        u.scramble_cell = strip.cell_uv;
+        u.scramble_stride = strip.stride;
+        u.scramble_count = strip.count.max(1);
+        u.scramble_offset = strip.quad_offset;
+        u.scramble_size = strip.quad_size;
+        let bg = self.clear_srgb;
+        u.theme_bg = rgba8(bg[0], bg[1], bg[2], 0xff);
+        u
     }
 
     /// Uploads grid buffers for `slot`, but only when they hold stale data.
@@ -230,13 +307,21 @@ impl Renderer {
     /// This is what makes the HUD's byte counter meaningful: a still terminal must
     /// upload nothing but uniforms (RENDERER §3).
     fn upload_grid(&mut self, slot: usize) -> Result<(), GpuError> {
-        if !self.slot_dirty[slot] {
+        if self.slot_dirty[slot] {
+            self.text.sync_glyph_table(&self.gpu, &self.atlas)?;
+            self.text.write_rows(&self.gpu, &self.rows)?;
+            self.text.write_instances(&self.gpu, slot, &self.cells)?;
+            self.slot_dirty[slot] = false;
+            self.slot_rows[slot].clear();
             return Ok(());
         }
-        self.text.sync_glyph_table(&self.gpu, &self.atlas)?;
-        self.text.write_rows(&self.gpu, &self.rows)?;
-        self.text.write_instances(&self.gpu, slot, &self.cells)?;
-        self.slot_dirty[slot] = false;
+
+        if !self.slot_rows[slot].is_empty() {
+            self.text.sync_glyph_table(&self.gpu, &self.atlas)?;
+            let rows = std::mem::take(&mut self.slot_rows[slot]);
+            self.text
+                .write_instance_rows(&self.gpu, slot, &self.cells, self.layout.cols, &rows)?;
+        }
         Ok(())
     }
 
@@ -253,6 +338,43 @@ impl Renderer {
             self.timer.resync(&self.gpu.device);
             self.last_resync = now;
         }
+
+        // ---- advance the animation state ----
+        let dt = (now - self.last_frame_time).clamp(0.0, 0.048);
+        self.last_frame_time = now;
+        self.clock.tick(now);
+
+        self.ensure_scramble_strip();
+
+        let animation = self
+            .demo
+            .update(&mut self.screen, now, self.clock.time_ms());
+        if animation > 0.0 {
+            self.pacer.note_animation(now, animation);
+        }
+        let changed = self.screen.take_dirty_rows();
+        if !changed.is_empty() {
+            // Rebuild just those rows in the CPU-side buffer, then let each slot pick
+            // them up on its turn (RENDERER §3).
+            build_instance_rows(
+                &mut self.atlas,
+                &self.layout,
+                &self.screen,
+                &changed,
+                &mut self.cells,
+            );
+            self.mark_rows_dirty(&changed);
+        }
+
+        let (ccol, crow) = self.demo.cursor_cell();
+        self.cursor.move_to(ccol, crow);
+        self.cursor.set_easing(self.motion_enabled && self.flags_mask & fx::CURSOR != 0);
+        self.cursor
+            .update(now, dt, self.clock.blink_phase(), self.motion_enabled);
+        // The blink is the only unbounded animator; wake for its transitions rather than
+        // rendering continuously (RENDERER §1).
+        self.pacer
+            .set_next_blink(Some(self.cursor.next_blink_transition(now)));
 
         self.text.begin_frame();
         if self.grid_dirty {
@@ -304,7 +426,7 @@ impl Renderer {
         let Some(enc) = cb.renderCommandEncoderWithDescriptor(&rpd) else {
             return;
         };
-        let uniforms = self.layout.uniforms();
+        let uniforms = self.uniforms();
         let draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
         enc.endEncoding();
 
@@ -346,29 +468,6 @@ impl Renderer {
     }
 }
 
-/// The S2 stand-in for a terminal: a hard-coded screen that exercises the printable
-/// ASCII range, so a rasterization or packing fault is visible rather than subtle.
-fn demo_screen() -> Vec<String> {
-    let mut lines = vec![
-        "metalterm — S2 static text".to_string(),
-        String::new(),
-        "  the quick brown fox jumps over the lazy dog".to_string(),
-        "  THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG".to_string(),
-        "  0123456789  !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~".to_string(),
-        String::new(),
-        "  iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii  narrow".to_string(),
-        "  MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM  wide".to_string(),
-        "  ||||||||||||||||||||||||||||||||||||||||  stems".to_string(),
-        String::new(),
-    ];
-    // A ruler: every tenth column marked, so subpixel drift shows up as a wobble.
-    let ruler: String = (0..78)
-        .map(|i| if i % 10 == 0 { '|' } else { '.' })
-        .collect();
-    lines.push(format!("  {ruler}"));
-    lines
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,10 +493,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_demo_screen_fits_eighty_columns() {
-        for line in demo_screen() {
-            assert!(line.chars().count() <= 80, "line too long: {line:?}");
-        }
-    }
 }

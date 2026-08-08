@@ -189,27 +189,88 @@ impl TextResources {
         Ok(())
     }
 
-    /// Writes the whole instance buffer for a frame slot.
+    /// Writes only the given rows of the instance buffer for a frame slot.
     ///
-    /// S3 replaces this with a dirty-row rebuild; at S2 the grid is static, so a full
-    /// write on change is both simpler and equally honest about the byte counter.
+    /// The dirty-row path from RENDERER §3. Rows are copied as contiguous spans, and
+    /// adjacent rows are coalesced into a single `copy_nonoverlapping`.
+    pub fn write_instance_rows(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        cells: &[CellInstance],
+        cols: u16,
+        rows: &[u16],
+    ) -> Result<(), GpuError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.ensure_instance_capacity(gpu, cells.len())?;
+        let cols = usize::from(cols);
+        if cols == 0 {
+            return Ok(());
+        }
+
+        let base = self.instances[slot % FRAMES_IN_FLIGHT]
+            .contents()
+            .as_ptr()
+            .cast::<CellInstance>();
+
+        let mut sorted: Vec<u16> = rows.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        let mut i = 0;
+        while i < sorted.len() {
+            // Coalesce a run of consecutive rows into one copy.
+            let first = sorted[i];
+            let mut last = first;
+            while i + 1 < sorted.len() && sorted[i + 1] == last + 1 {
+                i += 1;
+                last = sorted[i];
+            }
+            i += 1;
+
+            let start = usize::from(first) * cols;
+            let end = ((usize::from(last) + 1) * cols).min(cells.len());
+            if start >= end {
+                continue;
+            }
+            let count = end - start;
+            unsafe {
+                std::ptr::copy_nonoverlapping(cells[start..].as_ptr(), base.add(start), count);
+            }
+            self.bytes_uploaded = self
+                .bytes_uploaded
+                .saturating_add((count * size_of::<CellInstance>()) as u32);
+        }
+        Ok(())
+    }
+
+    fn ensure_instance_capacity(&mut self, gpu: &Gpu, len: usize) -> Result<(), GpuError> {
+        if len <= self.instance_capacity {
+            return Ok(());
+        }
+        let capacity = len.next_power_of_two();
+        for (i, buffer) in self.instances.iter_mut().enumerate() {
+            *buffer = make_buffer(
+                gpu,
+                capacity * size_of::<CellInstance>(),
+                &format!("mt.cells.{i}"),
+            )?;
+        }
+        self.instance_capacity = capacity;
+        Ok(())
+    }
+
+    /// Writes the whole instance buffer for a frame slot. Used on resize and first
+    /// paint, where every row is new anyway.
     pub fn write_instances(
         &mut self,
         gpu: &Gpu,
         slot: usize,
         cells: &[CellInstance],
     ) -> Result<(), GpuError> {
-        if cells.len() > self.instance_capacity {
-            let capacity = cells.len().next_power_of_two();
-            for (i, buffer) in self.instances.iter_mut().enumerate() {
-                *buffer = make_buffer(
-                    gpu,
-                    capacity * size_of::<CellInstance>(),
-                    &format!("mt.cells.{i}"),
-                )?;
-            }
-            self.instance_capacity = capacity;
-        }
+        self.ensure_instance_capacity(gpu, cells.len())?;
         let bytes = std::mem::size_of_val(cells);
         unsafe {
             std::ptr::copy_nonoverlapping(

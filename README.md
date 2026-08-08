@@ -9,10 +9,12 @@ Look and motion are specified by the handoff in
 
 ## Status
 
-**S2 — static text.** CoreText → coverage atlas → glyph table → two instanced draws,
-on top of S1's `CAMetalLayer`, display-link frame loop, three-state pacing, and GPU
-timestamp counters. A static grid uploads 0 bytes per frame. Motion lands at S3; the
-PTY and VT parser at S4.
+**S3 — motion.** Glyph morph with a scramble resolve, line-in, diff flash, and an eased
+blinking caret — all driven from a `time` uniform and a per-cell `birth`, so an animating
+terminal uploads nothing. Content changes rebuild only dirty rows. On top of S2's
+CoreText atlas and S1's display-link frame loop with three-state pacing.
+
+The PTY and VT parser land at S4; until then a scripted demo drives the screen.
 
 ## Requirements
 

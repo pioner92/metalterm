@@ -201,6 +201,16 @@ impl TerminalView {
         renderer.pacer.note_activity(current_time());
     }
 
+    /// Starts the animation clock, so the epoch is the first visible frame rather than
+    /// process start.
+    pub fn start_clock(&self) {
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        renderer.start_clock(now);
+        renderer.motion_enabled = !reduce_motion();
+        renderer.pacer.note_activity(now);
+    }
+
     /// Arms `MT_RUN_SECONDS`, if set.
     pub fn arm_bring_up_deadline(&self) {
         let Some(seconds) = self.ivars().run_seconds else {
@@ -375,6 +385,14 @@ fn is_window_visible(window: &NSWindow) -> bool {
     window
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
+}
+
+/// The system's Reduce Motion setting (EFFECTS §11).
+///
+/// Under it, morph and the cursor ease are dropped and the flash is kept: the flash
+/// carries information about what changed, the others are motion for its own sake.
+fn reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.

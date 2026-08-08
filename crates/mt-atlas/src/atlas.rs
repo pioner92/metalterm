@@ -44,6 +44,38 @@ pub struct GlyphEntry {
     pub uv_size: [f32; 2],
 }
 
+/// The morph alphabet (EFFECTS §1), in exactly this order.
+///
+/// The handoff calls this "36 glyphs" in three places and then gives a string of **39**.
+/// Hardcoding 36 as `scrambleCount` would make `hash % count` silently unable to ever
+/// select the last three (`F`, `X`, `Z`), so the count is derived from the string.
+pub const SCRAMBLE_ALPHABET: &str = r"#%&@$*/\|<>[]{}?!=+~^0123456789ABCDEFXZ";
+
+/// Clear texels between strip cells, so sampling a cell edge never reaches its
+/// neighbour.
+const STRIP_GUTTER: u32 = 2;
+
+/// Where the contiguous scramble strip lives in the atlas, and how to index it.
+///
+/// The strip is packed as fixed-size cells in a single run so the shader can pick a
+/// glyph by arithmetic instead of a lookup table — that is what makes glyph morph free
+/// (RENDERER §2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrambleStrip {
+    /// Normalized atlas coordinates of the first cell.
+    pub origin: [f32; 2],
+    /// Normalized size of one cell.
+    pub cell_uv: [f32; 2],
+    /// Normalized horizontal stride between cells. Larger than `cell_uv[0]` by the
+    /// gutter, so linear sampling at a cell edge pulls clear texels rather than the
+    /// neighbouring glyph.
+    pub stride: f32,
+    pub count: u32,
+    /// Quad geometry for a strip cell, device pixels relative to the pen origin.
+    pub quad_offset: [f32; 2],
+    pub quad_size: [f32; 2],
+}
+
 /// A region of the atlas texture waiting to be blitted.
 pub struct Upload {
     pub x: u32,
@@ -64,6 +96,7 @@ pub struct Atlas {
     /// Incremented when a glyph could not be packed. The HUD shows this and it should
     /// read 0 forever in a normal session.
     evictions: u32,
+    scramble: ScrambleStrip,
 }
 
 impl Atlas {
@@ -78,7 +111,87 @@ impl Atlas {
             pending: Vec::new(),
             rasterized: 0,
             evictions: 0,
+            scramble: ScrambleStrip::default(),
         }
+    }
+
+    pub fn scramble(&self) -> ScrambleStrip {
+        self.scramble
+    }
+
+    /// Packs the morph alphabet as a contiguous run of fixed-size cells.
+    ///
+    /// Fixed-size matters: the shader indexes by multiplying the stride, so the cells
+    /// cannot be tightly fitted to each glyph the way ordinary atlas entries are. Each
+    /// scramble glyph is drawn into a full cell box at the same pen offset it would have
+    /// in the grid, so swapping a real glyph for a scramble one does not move the quad.
+    pub fn build_scramble_strip(&mut self, cell_w_px: f64, cell_h_px: f64) -> ScrambleStrip {
+        let chars: Vec<char> = SCRAMBLE_ALPHABET.chars().collect();
+        let cw = cell_w_px.ceil().max(1.0) as u32;
+        let ch = cell_h_px.ceil().max(1.0) as u32;
+        let baseline = (self.font.baseline() * self.font.scale()).round();
+
+        // A wide glyph like '%' fills its whole advance, so cells cannot simply abut:
+        // linear sampling at the shared edge would pull in the neighbour. The gutter is
+        // never sampled, so a bleed reads as transparent instead.
+        let stride = cw + STRIP_GUTTER;
+        let total_w = stride * chars.len() as u32;
+        let Some(slot) = self.packer.insert(total_w, ch) else {
+            self.evictions += 1;
+            return ScrambleStrip::default();
+        };
+
+        // One buffer for the whole strip, so it goes up as a single blit.
+        let mut coverage = vec![0u8; (total_w * ch) as usize];
+        for (i, &c) in chars.iter().enumerate() {
+            let Some(glyph) = self.font.glyph(c) else {
+                continue;
+            };
+            let Some(raster) = self.rasterizer.rasterize(&self.font, glyph, 0) else {
+                continue;
+            };
+            // Place the glyph where it would sit in a real cell: pen at x = 0, baseline
+            // at y = baseline.
+            let dx = raster.left;
+            let dy = baseline as i32 + raster.top;
+            for y in 0..raster.height as i32 {
+                let ty = dy + y;
+                if ty < 0 || ty >= ch as i32 {
+                    continue;
+                }
+                for x in 0..raster.width as i32 {
+                    let cell_left = i as i32 * stride as i32;
+                    let tx = cell_left + dx + x;
+                    // Clip to the cell's sampled region, never into the gutter.
+                    if tx < cell_left || tx >= cell_left + cw as i32 {
+                        continue;
+                    }
+                    let src = raster.coverage[(y as u32 * raster.width + x as u32) as usize];
+                    let dst = &mut coverage[(ty as u32 * total_w + tx as u32) as usize];
+                    *dst = (*dst).max(src);
+                }
+            }
+        }
+
+        self.pending.push(Upload {
+            x: slot.x,
+            y: slot.y,
+            width: total_w,
+            height: ch,
+            coverage,
+        });
+
+        let size = ATLAS_SIZE as f32;
+        let strip = ScrambleStrip {
+            origin: [slot.x as f32 / size, slot.y as f32 / size],
+            cell_uv: [cw as f32 / size, ch as f32 / size],
+            stride: stride as f32 / size,
+            count: chars.len() as u32,
+            quad_offset: [0.0, -baseline as f32],
+            quad_size: [cw as f32, ch as f32],
+        };
+        self.scramble = strip;
+        strip
     }
 
     pub fn font(&self) -> &Font {
@@ -460,5 +573,98 @@ mod subpixel_question {
             worst_variant <= 1.0 / 6.0 + 1e-9,
             "variant placement error {worst_variant} exceeds a sixth of a pixel"
         );
+    }
+}
+
+#[cfg(test)]
+mod scramble_tests {
+    use super::*;
+    use crate::font::Font;
+
+    fn atlas() -> Atlas {
+        Atlas::new(Font::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    /// The handoff says 36 in three places. It is 39, and using 36 would make three
+    /// glyphs unreachable through `hash % count`.
+    #[test]
+    fn the_alphabet_length_is_derived_not_assumed() {
+        assert_eq!(SCRAMBLE_ALPHABET.chars().count(), 39);
+        assert_ne!(SCRAMBLE_ALPHABET.chars().count(), 36);
+        // Spot-check the tail the handoff's count would have hidden.
+        let chars: Vec<char> = SCRAMBLE_ALPHABET.chars().collect();
+        assert_eq!(&chars[36..], &['F', 'X', 'Z']);
+    }
+
+    #[test]
+    fn the_strip_is_contiguous_and_uniformly_spaced() {
+        let mut a = atlas();
+        let strip = a.build_scramble_strip(18.0, 48.0);
+        assert_eq!(strip.count, 39);
+        assert!(strip.stride > strip.cell_uv[0], "stride must leave a gutter");
+
+        // The whole strip must stay inside the atlas.
+        let right = strip.origin[0] + strip.stride * strip.count as f32;
+        assert!(right <= 1.0, "strip runs past the atlas edge at {right}");
+        assert!(strip.origin[1] + strip.cell_uv[1] <= 1.0);
+    }
+
+    #[test]
+    fn the_strip_uploads_as_a_single_region() {
+        let mut a = atlas();
+        a.build_scramble_strip(18.0, 48.0);
+        let uploads = a.take_uploads();
+        assert_eq!(uploads.len(), 1, "the strip should be one blit, not 39");
+        let u = &uploads[0];
+        assert_eq!(u.coverage.len(), (u.width * u.height) as usize);
+        assert_eq!(u.width, (18 + STRIP_GUTTER) * 39);
+    }
+
+    #[test]
+    fn every_strip_cell_has_ink() {
+        // A blank cell in the strip means a glyph failed to rasterize or landed outside
+        // its box, and the morph would flicker to nothing for that index.
+        let mut a = atlas();
+        a.build_scramble_strip(18.0, 48.0);
+        let uploads = a.take_uploads();
+        let u = &uploads[0];
+        let (cw, stride) = (18u32, 18 + STRIP_GUTTER);
+        for i in 0..39u32 {
+            let ink: u32 = (0..u.height)
+                .flat_map(|y| (0..cw).map(move |x| (x, y)))
+                .map(|(x, y)| u32::from(u.coverage[(y * u.width + i * stride + x) as usize]))
+                .sum();
+            assert!(ink > 0, "strip cell {i} is blank");
+        }
+    }
+
+    #[test]
+    fn the_gutter_between_strip_cells_is_clear() {
+        // Wide glyphs like '%' fill their whole advance, so the cells themselves may be
+        // ink to the edge. What must be clear is the gutter, which is what linear
+        // sampling reaches past a cell boundary.
+        let mut a = atlas();
+        a.build_scramble_strip(18.0, 48.0);
+        let uploads = a.take_uploads();
+        let u = &uploads[0];
+        let (cw, stride) = (18u32, 18 + STRIP_GUTTER);
+        for i in 0..39u32 {
+            for g in 0..STRIP_GUTTER {
+                let x = i * stride + cw + g;
+                let ink: u32 = (0..u.height)
+                    .map(|y| u32::from(u.coverage[(y * u.width + x) as usize]))
+                    .sum();
+                assert_eq!(ink, 0, "gutter column {g} after cell {i} has ink");
+            }
+        }
+    }
+
+    #[test]
+    fn the_quad_places_the_strip_where_a_real_glyph_would_sit() {
+        let mut a = atlas();
+        let baseline = (a.font().baseline() * a.font().scale()).round() as f32;
+        let strip = a.build_scramble_strip(18.0, 48.0);
+        assert_eq!(strip.quad_offset, [0.0, -baseline]);
+        assert_eq!(strip.quad_size, [18.0, 48.0]);
     }
 }

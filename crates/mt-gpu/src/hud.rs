@@ -25,6 +25,7 @@ pub struct FrameStats {
 pub struct Hud {
     gpu_ms: [f32; RING],
     cpu_ms: [f32; RING],
+    bytes: [u32; RING],
     head: usize,
     filled: usize,
     pub last: FrameStats,
@@ -42,6 +43,7 @@ impl Hud {
         Self {
             gpu_ms: [0.0; RING],
             cpu_ms: [0.0; RING],
+            bytes: [0; RING],
             head: 0,
             filled: 0,
             last: FrameStats::default(),
@@ -52,6 +54,7 @@ impl Hud {
     pub fn push(&mut self, stats: FrameStats) {
         self.gpu_ms[self.head] = stats.gpu_ms.unwrap_or(0.0) as f32;
         self.cpu_ms[self.head] = stats.cpu_ms as f32;
+        self.bytes[self.head] = stats.bytes_uploaded;
         self.head = (self.head + 1) % RING;
         self.filled = (self.filled + 1).min(RING);
         self.last = stats;
@@ -79,6 +82,27 @@ impl Hud {
             return 0.0;
         }
         self.gpu_series().sum::<f32>() / self.filled as f32
+    }
+
+    /// Largest single-frame upload over the ring.
+    ///
+    /// Reporting only the last frame would let a rebuild hide behind the quiet frames
+    /// either side of it. The claim being tested is that *animation* costs nothing, not
+    /// that some particular frame did.
+    pub fn bytes_max(&self) -> u32 {
+        let start = if self.filled < RING { 0 } else { self.head };
+        (0..self.filled)
+            .map(|i| self.bytes[(start + i) % RING])
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Frames in the ring that uploaded nothing at all.
+    pub fn silent_frames(&self) -> usize {
+        let start = if self.filled < RING { 0 } else { self.head };
+        (0..self.filled)
+            .filter(|i| self.bytes[(start + i) % RING] == 0)
+            .count()
     }
 
     /// Mean CPU frame time over the ring.
@@ -111,13 +135,16 @@ impl Hud {
             )
         };
         format!(
-            "gpu {} · cpu {:.3} mean ms · {} inst · {} draws · {} B up · {} dirty",
+            "gpu {} · cpu {:.3} mean ms · {} inst · {} draws · \
+             up {} B now / {} B peak · {}/{} frames uploaded nothing",
             gpu,
             self.cpu_mean(),
             s.instances,
             s.draw_calls,
             s.bytes_uploaded,
-            s.dirty_rows,
+            self.bytes_max(),
+            self.silent_frames(),
+            self.filled,
         )
     }
 }
@@ -172,5 +199,33 @@ mod tests {
         hud.push(stats(4.0));
         assert_eq!(hud.gpu_max(), 4.0);
         assert_eq!(hud.gpu_mean(), 3.0);
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn peak_uploads_survive_quiet_frames_around_them() {
+        let mut hud = Hud::new();
+        hud.push(FrameStats::default());
+        hud.push(FrameStats {
+            bytes_uploaded: 79_080,
+            ..Default::default()
+        });
+        hud.push(FrameStats::default());
+        assert_eq!(hud.bytes_max(), 79_080, "a busy frame hid behind quiet ones");
+        assert_eq!(hud.silent_frames(), 2);
+    }
+
+    #[test]
+    fn an_entirely_silent_window_reports_zero() {
+        let mut hud = Hud::new();
+        for _ in 0..10 {
+            hud.push(FrameStats::default());
+        }
+        assert_eq!(hud.bytes_max(), 0);
+        assert_eq!(hud.silent_frames(), 10);
     }
 }
