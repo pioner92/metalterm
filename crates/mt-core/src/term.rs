@@ -1,0 +1,781 @@
+//! The terminal: cursor state, SGR, and the VT parser driving a [`Screen`].
+//!
+//! The parser is `vte`, which is the Paul Williams ANSI DFA that TERMINAL_CORE §2(b)
+//! describes writing by hand. Damage tracking is not the parser's job — `Screen::put`
+//! already diffs against the old cell, so morph and flash come out of a real terminal
+//! session for free.
+
+use vte::{Params, Perform};
+
+use crate::screen::{Screen, ScreenMode, flags};
+use crate::theme::{Theme, default_theme};
+use crate::source::{GridSource, SourceCell};
+
+/// A transparent background means "the grid clear already painted this".
+const DEFAULT_BG: u32 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pen {
+    fg: u32,
+    bg: u32,
+    attrs: u16,
+    /// Set by SGR 7; swaps fg and bg at write time.
+    inverse: bool,
+}
+
+impl Pen {
+    fn new(theme: &Theme) -> Self {
+        Self {
+            fg: theme.fg,
+            bg: DEFAULT_BG,
+            attrs: 0,
+            inverse: false,
+        }
+    }
+
+    fn resolved(self, theme: &Theme) -> (u32, u32) {
+        if self.inverse {
+            // An inverse cell needs an opaque background, so substitute the theme's.
+            let bg = if self.bg == 0 { theme.bg } else { self.bg };
+            (bg, self.fg)
+        } else {
+            (self.fg, self.bg)
+        }
+    }
+}
+
+/// Mutable terminal state, separate from the parser so `vte` can borrow it.
+pub struct TermState {
+    pub screen: Screen,
+    pub theme: Theme,
+    ansi: [u32; 16],
+    /// Saved primary-screen contents while the alternate screen is active.
+    saved_primary: Option<Screen>,
+    col: u16,
+    row: u16,
+    saved_cursor: (u16, u16),
+    pen: Pen,
+    saved_pen: Pen,
+    /// DECSTBM scroll region, inclusive.
+    scroll_top: u16,
+    scroll_bottom: u16,
+    /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
+    /// character arrives, which is what stops a full-width line from scrolling early.
+    wrap_pending: bool,
+    autowrap: bool,
+    pub cursor_visible: bool,
+    pub bracketed_paste: bool,
+    pub title: String,
+    pub bell: bool,
+    now_ms: u32,
+}
+
+impl TermState {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self::with_theme(cols, rows, default_theme())
+    }
+
+    pub fn with_theme(cols: u16, rows: u16, theme: Theme) -> Self {
+        Self {
+            screen: Screen::new(cols.max(1), rows.max(1), theme.fg),
+            theme,
+            ansi: theme.ansi(),
+            saved_primary: None,
+            col: 0,
+            row: 0,
+            saved_cursor: (0, 0),
+            pen: Pen::new(&theme),
+            saved_pen: Pen::new(&theme),
+            scroll_top: 0,
+            scroll_bottom: rows.saturating_sub(1),
+            wrap_pending: false,
+            autowrap: true,
+            cursor_visible: true,
+            bracketed_paste: false,
+            title: String::new(),
+            bell: false,
+            now_ms: 0,
+        }
+    }
+
+    pub fn cursor(&self) -> (u16, u16) {
+        (self.col, self.row)
+    }
+
+    fn cols(&self) -> u16 {
+        self.screen.cols()
+    }
+
+    fn rows(&self) -> u16 {
+        self.screen.rows()
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        self.screen.resize(cols, rows);
+        if let Some(saved) = &mut self.saved_primary {
+            saved.resize(cols, rows);
+        }
+        self.scroll_top = 0;
+        self.scroll_bottom = rows - 1;
+        self.col = self.col.min(cols - 1);
+        self.row = self.row.min(rows - 1);
+        self.wrap_pending = false;
+    }
+
+    fn line_feed(&mut self) {
+        if self.row == self.scroll_bottom {
+            let (top, bottom, bg) = (self.scroll_top, self.scroll_bottom, self.pen.resolved(&self.theme).1);
+            self.screen.scroll_up(top, bottom, 1, bg);
+        } else if self.row + 1 < self.rows() {
+            self.row += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        if self.row == self.scroll_top {
+            let (top, bottom, bg) = (self.scroll_top, self.scroll_bottom, self.pen.resolved(&self.theme).1);
+            self.screen.scroll_down(top, bottom, 1, bg);
+        } else if self.row > 0 {
+            self.row -= 1;
+        }
+    }
+
+    /// Applies the deferred wrap, if one is pending.
+    fn flush_wrap(&mut self) {
+        if self.wrap_pending {
+            self.col = 0;
+            self.line_feed();
+            self.wrap_pending = false;
+        }
+    }
+
+    fn enter_alternate(&mut self) {
+        if self.saved_primary.is_some() {
+            return;
+        }
+        let mut fresh = Screen::new(self.cols(), self.rows(), self.theme.fg);
+        fresh.set_mode(ScreenMode::Alternate);
+        self.saved_primary = Some(std::mem::replace(&mut self.screen, fresh));
+        self.saved_cursor = (self.col, self.row);
+        self.col = 0;
+        self.row = 0;
+    }
+
+    fn leave_alternate(&mut self) {
+        let Some(mut primary) = self.saved_primary.take() else {
+            return;
+        };
+        primary.mark_all_dirty();
+        self.screen = primary;
+        (self.col, self.row) = self.saved_cursor;
+        self.col = self.col.min(self.cols().saturating_sub(1));
+        self.row = self.row.min(self.rows().saturating_sub(1));
+    }
+
+    fn apply_sgr(&mut self, params: &Params) {
+        let mut iter = params.iter();
+        if params.is_empty() {
+            self.pen = Pen::new(&self.theme);
+            return;
+        }
+        while let Some(p) = iter.next() {
+            match p.first().copied().unwrap_or(0) {
+                0 => self.pen = Pen::new(&self.theme),
+                1 => self.pen.attrs |= flags::BOLD,
+                3 => self.pen.attrs |= flags::ITALIC,
+                4 => self.pen.attrs |= flags::UNDERLINE,
+                7 => self.pen.inverse = true,
+                9 => self.pen.attrs |= flags::STRIKE,
+                22 => self.pen.attrs &= !flags::BOLD,
+                23 => self.pen.attrs &= !flags::ITALIC,
+                24 => self.pen.attrs &= !flags::UNDERLINE,
+                27 => self.pen.inverse = false,
+                29 => self.pen.attrs &= !flags::STRIKE,
+                n @ 30..=37 => self.pen.fg = self.ansi[(n - 30) as usize],
+                38 => {
+                    if let Some(c) = extended_colour(p, &mut iter, &self.theme) {
+                        self.pen.fg = c;
+                    }
+                }
+                39 => self.pen.fg = self.theme.fg,
+                n @ 40..=47 => self.pen.bg = self.ansi[(n - 40) as usize],
+                48 => {
+                    if let Some(c) = extended_colour(p, &mut iter, &self.theme) {
+                        self.pen.bg = c;
+                    }
+                }
+                49 => self.pen.bg = DEFAULT_BG,
+                n @ 90..=97 => self.pen.fg = self.ansi[(n - 90 + 8) as usize],
+                n @ 100..=107 => self.pen.bg = self.ansi[(n - 100 + 8) as usize],
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Reads a 256-colour or 24-bit colour from an SGR 38/48 sequence.
+///
+/// Both the colon form (`38:2::r:g:b`, all in one parameter) and the legacy semicolon
+/// form (`38;2;r;g;b`, spread across parameters) appear in the wild.
+fn extended_colour(
+    param: &[u16],
+    iter: &mut vte::ParamsIter<'_>,
+    theme: &Theme,
+) -> Option<u32> {
+    let mut sub = param.iter().skip(1).copied();
+    let mut next = || sub.next().or_else(|| iter.next().and_then(|p| p.first().copied()));
+
+    match next()? {
+        2 => {
+            let mut r = next()?;
+            let mut g = next()?;
+            let mut b = next()?;
+            // The colon form has an empty colour-space id at index 2: `38:2::r:g:b`.
+            if let (0, Some(extra)) = (r, sub.next()) {
+                r = g;
+                g = b;
+                b = extra;
+            }
+            Some(pack(r as u8, g as u8, b as u8))
+        }
+        5 => Some(theme.xterm256(next()? as u8)),
+        _ => None,
+    }
+}
+
+const fn pack(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff
+}
+
+struct Performer<'a>(&'a mut TermState);
+
+impl Perform for Performer<'_> {
+    fn print(&mut self, c: char) {
+        let t = &mut *self.0;
+        t.flush_wrap();
+        let (fg, bg) = t.pen.resolved(&t.theme);
+        let (col, row, attrs, now) = (t.col, t.row, t.pen.attrs, t.now_ms);
+        t.screen.put(col, row, c, fg, bg, attrs, now);
+
+        if t.col + 1 < t.cols() {
+            t.col += 1;
+        } else if t.autowrap {
+            // Defer: the cursor stays put until the next character actually arrives.
+            t.wrap_pending = true;
+        }
+    }
+
+    fn execute(&mut self, byte: u8) {
+        let t = &mut *self.0;
+        match byte {
+            b'\n' | 0x0b | 0x0c => {
+                t.flush_wrap();
+                t.line_feed();
+            }
+            b'\r' => {
+                t.col = 0;
+                t.wrap_pending = false;
+            }
+            0x08 => {
+                if t.wrap_pending {
+                    t.wrap_pending = false;
+                } else if t.col > 0 {
+                    t.col -= 1;
+                }
+            }
+            b'\t' => {
+                t.flush_wrap();
+                let next = ((t.col / 8) + 1) * 8;
+                t.col = next.min(t.cols().saturating_sub(1));
+            }
+            0x07 => t.bell = true,
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        let t = &mut *self.0;
+        let arg = |n: usize, default: u16| -> u16 {
+            params
+                .iter()
+                .nth(n)
+                .and_then(|p| p.first().copied())
+                .filter(|&v| v != 0)
+                .unwrap_or(default)
+        };
+        let private = intermediates.first() == Some(&b'?');
+        let bg = t.pen.resolved(&t.theme).1;
+
+        match action {
+            'A' => t.row = t.row.saturating_sub(arg(0, 1)),
+            'B' | 'e' => t.row = (t.row + arg(0, 1)).min(t.rows().saturating_sub(1)),
+            'C' | 'a' => {
+                t.col = (t.col + arg(0, 1)).min(t.cols().saturating_sub(1));
+                t.wrap_pending = false;
+            }
+            'D' => {
+                t.col = t.col.saturating_sub(arg(0, 1));
+                t.wrap_pending = false;
+            }
+            'G' | '`' => t.col = (arg(0, 1) - 1).min(t.cols().saturating_sub(1)),
+            'd' => t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1)),
+            'H' | 'f' => {
+                t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1));
+                t.col = (arg(1, 1) - 1).min(t.cols().saturating_sub(1));
+                t.wrap_pending = false;
+            }
+            'J' => {
+                let (cols, rows, row, col) = (t.cols(), t.rows(), t.row, t.col);
+                match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
+                    0 => {
+                        t.screen.erase_cells(row, col, cols, bg);
+                        for r in row + 1..rows {
+                            t.screen.erase_cells(r, 0, cols, bg);
+                        }
+                    }
+                    1 => {
+                        for r in 0..row {
+                            t.screen.erase_cells(r, 0, cols, bg);
+                        }
+                        t.screen.erase_cells(row, 0, col + 1, bg);
+                    }
+                    _ => {
+                        for r in 0..rows {
+                            t.screen.erase_cells(r, 0, cols, bg);
+                        }
+                    }
+                }
+            }
+            'K' => {
+                let (cols, row, col) = (t.cols(), t.row, t.col);
+                match params.iter().next().and_then(|p| p.first().copied()).unwrap_or(0) {
+                    0 => t.screen.erase_cells(row, col, cols, bg),
+                    1 => t.screen.erase_cells(row, 0, col + 1, bg),
+                    _ => t.screen.erase_cells(row, 0, cols, bg),
+                }
+            }
+            'L' => {
+                let (top, bottom, row, n) = (t.scroll_top, t.scroll_bottom, t.row, arg(0, 1));
+                if row >= top && row <= bottom {
+                    t.screen.scroll_down(row, bottom, n, bg);
+                }
+            }
+            'M' => {
+                let (top, bottom, row, n) = (t.scroll_top, t.scroll_bottom, t.row, arg(0, 1));
+                if row >= top && row <= bottom {
+                    t.screen.scroll_up(row, bottom, n, bg);
+                }
+            }
+            'P' => {
+                let (row, col, n) = (t.row, t.col, arg(0, 1));
+                t.screen.delete_cells(row, col, n, bg);
+            }
+            '@' => {
+                let (row, col, n) = (t.row, t.col, arg(0, 1));
+                t.screen.insert_cells(row, col, n, bg);
+            }
+            'X' => {
+                let (row, col, n, cols) = (t.row, t.col, arg(0, 1), t.cols());
+                t.screen.erase_cells(row, col, (col + n).min(cols), bg);
+            }
+            'S' => {
+                let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
+                t.screen.scroll_up(top, bottom, n, bg);
+            }
+            'T' => {
+                let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
+                t.screen.scroll_down(top, bottom, n, bg);
+            }
+            'r' => {
+                let rows = t.rows();
+                let top = arg(0, 1) - 1;
+                let bottom = params
+                    .iter()
+                    .nth(1)
+                    .and_then(|p| p.first().copied())
+                    .filter(|&v| v != 0)
+                    .map_or(rows - 1, |v| v - 1);
+                if top < bottom && bottom < rows {
+                    t.scroll_top = top;
+                    t.scroll_bottom = bottom;
+                    // DECSTBM homes the cursor.
+                    t.col = 0;
+                    t.row = top;
+                }
+            }
+            'm' => t.apply_sgr(params),
+            'h' | 'l' if private => {
+                let set = action == 'h';
+                for p in params.iter() {
+                    match p.first().copied().unwrap_or(0) {
+                        7 => t.autowrap = set,
+                        25 => t.cursor_visible = set,
+                        2004 => t.bracketed_paste = set,
+                        1047 | 1049 => {
+                            if set {
+                                t.enter_alternate();
+                            } else {
+                                t.leave_alternate();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+        let t = &mut *self.0;
+        match byte {
+            b'7' => {
+                t.saved_cursor = (t.col, t.row);
+                t.saved_pen = t.pen;
+            }
+            b'8' => {
+                (t.col, t.row) = t.saved_cursor;
+                t.pen = t.saved_pen;
+                t.col = t.col.min(t.cols().saturating_sub(1));
+                t.row = t.row.min(t.rows().saturating_sub(1));
+            }
+            b'M' => t.reverse_index(),
+            b'D' => t.line_feed(),
+            b'E' => {
+                t.col = 0;
+                t.line_feed();
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let t = &mut *self.0;
+        let Some(kind) = params.first() else { return };
+        match *kind {
+            b"0" | b"1" | b"2" => {
+                if let Some(title) = params.get(1) {
+                    t.title = String::from_utf8_lossy(title).into_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A terminal: the parser plus the state it drives.
+pub struct Term {
+    parser: vte::Parser,
+    pub state: TermState,
+}
+
+impl Term {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            parser: vte::Parser::new(),
+            state: TermState::new(cols, rows),
+        }
+    }
+
+    pub fn with_theme(cols: u16, rows: u16, theme: Theme) -> Self {
+        Self {
+            parser: vte::Parser::new(),
+            state: TermState::with_theme(cols, rows, theme),
+        }
+    }
+
+    /// Feeds bytes from the pty.
+    pub fn advance(&mut self, bytes: &[u8], now_ms: u32) {
+        self.state.now_ms = now_ms;
+        let mut performer = Performer(&mut self.state);
+        self.parser.advance(&mut performer, bytes);
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.state.resize(cols, rows);
+    }
+
+    pub fn cursor(&self) -> (u16, u16) {
+        self.state.cursor()
+    }
+}
+
+impl GridSource for Term {
+    fn cols(&self) -> u16 {
+        self.state.screen.cols()
+    }
+
+    fn rows(&self) -> u16 {
+        self.state.screen.rows()
+    }
+
+    fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
+        self.state.screen.cell(col, row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(cols: u16, rows: u16) -> Term {
+        Term::new(cols, rows)
+    }
+
+    /// The plain text of a row, trailing blanks trimmed.
+    fn line(t: &Term, row: u16) -> String {
+        let s: String = (0..t.cols())
+            .map(|c| t.cell(c, row).map_or(' ', |x| x.ch))
+            .collect();
+        s.trim_end().to_string()
+    }
+
+    fn feed(t: &mut Term, bytes: &str) {
+        t.advance(bytes.as_bytes(), 1000);
+    }
+
+    #[test]
+    fn plain_text_lands_on_the_first_row() {
+        let mut t = term(20, 5);
+        feed(&mut t, "hello");
+        assert_eq!(line(&t, 0), "hello");
+        assert_eq!(t.cursor(), (5, 0));
+    }
+
+    #[test]
+    fn carriage_return_and_line_feed_move_correctly() {
+        let mut t = term(20, 5);
+        feed(&mut t, "abc\r\ndef");
+        assert_eq!(line(&t, 0), "abc");
+        assert_eq!(line(&t, 1), "def");
+    }
+
+    /// Deferred wrap. Writing exactly `cols` characters must leave the cursor on the
+    /// last column, not scroll — otherwise every full-width line eats a blank row.
+    #[test]
+    fn a_full_width_line_does_not_wrap_until_one_more_character() {
+        let mut t = term(5, 3);
+        feed(&mut t, "abcde");
+        assert_eq!(line(&t, 0), "abcde");
+        assert_eq!(line(&t, 1), "", "wrapped too early");
+        feed(&mut t, "f");
+        assert_eq!(line(&t, 1), "f");
+    }
+
+    #[test]
+    fn backspace_over_a_pending_wrap_stays_on_the_row() {
+        let mut t = term(5, 3);
+        feed(&mut t, "abcde\x08X");
+        assert_eq!(line(&t, 0), "abcdX", "backspace after a full row misbehaved");
+        assert_eq!(line(&t, 1), "");
+    }
+
+    #[test]
+    fn cursor_addressing_is_one_based() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[3;5HX");
+        assert_eq!(t.cell(4, 2).unwrap().ch, 'X');
+    }
+
+    #[test]
+    fn erase_in_line_clears_the_right_span() {
+        let mut t = term(10, 3);
+        feed(&mut t, "abcdefghij");
+        feed(&mut t, "\x1b[1;4H\x1b[K"); // cursor to col 4, erase to end
+        assert_eq!(line(&t, 0), "abc");
+    }
+
+    #[test]
+    fn erase_in_display_clears_below() {
+        let mut t = term(10, 3);
+        feed(&mut t, "aaa\r\nbbb\r\nccc");
+        feed(&mut t, "\x1b[2;1H\x1b[J");
+        assert_eq!(line(&t, 0), "aaa");
+        assert_eq!(line(&t, 1), "");
+        assert_eq!(line(&t, 2), "");
+    }
+
+    #[test]
+    fn scrolling_at_the_bottom_shifts_content_up() {
+        let mut t = term(10, 3);
+        feed(&mut t, "one\r\ntwo\r\nthree\r\nfour");
+        assert_eq!(line(&t, 0), "two");
+        assert_eq!(line(&t, 1), "three");
+        assert_eq!(line(&t, 2), "four");
+    }
+
+    /// DECSTBM. htop and tmux both depend on a scroll region confining the scroll.
+    #[test]
+    fn a_scroll_region_confines_scrolling() {
+        let mut t = term(10, 5);
+        feed(&mut t, "L0\r\nL1\r\nL2\r\nL3\r\nL4");
+        // Region rows 2..4 (1-based), i.e. index 1..=3.
+        feed(&mut t, "\x1b[2;4r");
+        feed(&mut t, "\x1b[4;1H\n"); // at the region bottom, line feed
+        assert_eq!(line(&t, 0), "L0", "row outside the region moved");
+        assert_eq!(line(&t, 1), "L2");
+        assert_eq!(line(&t, 2), "L3");
+        assert_eq!(line(&t, 3), "");
+        assert_eq!(line(&t, 4), "L4", "row below the region moved");
+    }
+
+    #[test]
+    fn reverse_index_at_the_top_scrolls_down() {
+        let mut t = term(10, 3);
+        feed(&mut t, "a\r\nb\r\nc");
+        feed(&mut t, "\x1b[1;1H\x1bM");
+        assert_eq!(line(&t, 0), "");
+        assert_eq!(line(&t, 1), "a");
+        assert_eq!(line(&t, 2), "b");
+    }
+
+    #[test]
+    fn insert_and_delete_characters_shift_the_row() {
+        let mut t = term(10, 2);
+        feed(&mut t, "abcdef");
+        feed(&mut t, "\x1b[1;3H\x1b[2P"); // delete 2 at col 3
+        assert_eq!(line(&t, 0), "abef");
+        feed(&mut t, "\x1b[1;3H\x1b[2@"); // insert 2 at col 3
+        assert_eq!(line(&t, 0), "ab  ef");
+    }
+
+    #[test]
+    fn sgr_sets_and_resets_colour() {
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[31mR\x1b[0mN");
+        assert_eq!(t.cell(0, 0).unwrap().fg, default_theme().ansi()[1]);
+        assert_eq!(t.cell(1, 0).unwrap().fg, default_theme().fg);
+    }
+
+    #[test]
+    fn truecolor_sgr_is_understood_in_both_forms() {
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[38;2;10;20;30mA");
+        assert_eq!(t.cell(0, 0).unwrap().fg, pack(10, 20, 30));
+
+        let mut t2 = term(10, 2);
+        feed(&mut t2, "\x1b[38:2::40:50:60mB");
+        assert_eq!(t2.cell(0, 0).unwrap().fg, pack(40, 50, 60));
+    }
+
+    #[test]
+    fn inverse_video_swaps_and_gives_the_background_a_colour() {
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[7mX");
+        let c = t.cell(0, 0).unwrap();
+        assert_ne!(c.bg & 0xff, 0, "inverse cell must have an opaque background");
+        assert_eq!(c.bg, default_theme().fg, "background should be the old foreground");
+    }
+
+    #[test]
+    fn bold_and_underline_reach_the_cell_flags() {
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[1;4mX");
+        let c = t.cell(0, 0).unwrap();
+        assert_ne!(c.flags & flags::BOLD, 0);
+        assert_ne!(c.flags & flags::UNDERLINE, 0);
+    }
+
+    #[test]
+    fn save_and_restore_cursor_round_trips() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[3;7H\x1b7\x1b[1;1HX\x1b8Y");
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'X');
+        assert_eq!(t.cell(6, 2).unwrap().ch, 'Y');
+    }
+
+    /// The alternate screen must not leak into the primary one, and coming back must
+    /// restore what was there.
+    #[test]
+    fn the_alternate_screen_is_separate_and_restores() {
+        let mut t = term(20, 3);
+        feed(&mut t, "primary content");
+        feed(&mut t, "\x1b[?1049h");
+        assert_eq!(line(&t, 0), "", "alternate screen was not blank");
+        feed(&mut t, "alt content");
+        assert_eq!(line(&t, 0), "alt content");
+        feed(&mut t, "\x1b[?1049l");
+        assert_eq!(line(&t, 0), "primary content", "primary was not restored");
+    }
+
+    /// Spec §9.7: a redraw in the alternate screen must not scramble the whole screen.
+    #[test]
+    fn a_redraw_in_the_alternate_screen_does_not_re_animate_unchanged_cells() {
+        let mut t = term(20, 3);
+        feed(&mut t, "\x1b[?1049h");
+        t.advance(b"\x1b[1;1H-- INSERT --", 1000);
+        t.advance(b"\x1b[1;1H-- INSERT --", 5000);
+        let c = t.cell(0, 0).unwrap();
+        assert_eq!(c.birth_ms, 1000, "an identical redraw re-birthed the cell");
+        assert_eq!(c.flags & flags::MORPH, 0);
+        assert_eq!(c.flags & flags::MORPH_SHORT, 0);
+    }
+
+    #[test]
+    fn osc_sets_the_window_title() {
+        let mut t = term(20, 3);
+        feed(&mut t, "\x1b]0;my title\x07");
+        assert_eq!(t.state.title, "my title");
+    }
+
+    #[test]
+    fn private_modes_toggle_cursor_and_bracketed_paste() {
+        let mut t = term(20, 3);
+        assert!(t.state.cursor_visible);
+        feed(&mut t, "\x1b[?25l");
+        assert!(!t.state.cursor_visible);
+        feed(&mut t, "\x1b[?25h");
+        assert!(t.state.cursor_visible);
+
+        assert!(!t.state.bracketed_paste);
+        feed(&mut t, "\x1b[?2004h");
+        assert!(t.state.bracketed_paste);
+    }
+
+    #[test]
+    fn tabs_advance_to_eight_column_stops() {
+        let mut t = term(40, 2);
+        feed(&mut t, "a\tb\tc");
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'a');
+        assert_eq!(t.cell(8, 0).unwrap().ch, 'b');
+        assert_eq!(t.cell(16, 0).unwrap().ch, 'c');
+    }
+
+    #[test]
+    fn a_scroll_keeps_moved_cells_from_re_animating() {
+        // Scrolling moves content; it does not change it. Re-birthing on scroll would
+        // make every screenful of output morph twice.
+        let mut t = term(10, 3);
+        t.advance(b"one\r\ntwo\r\nthree", 1000);
+        let before = t.cell(0, 1).unwrap().birth_ms;
+        t.advance(b"\r\nfour", 9000);
+        // "two" moved from row 1 to row 0.
+        assert_eq!(line(&t, 0), "two");
+        assert_eq!(
+            t.cell(0, 0).unwrap().birth_ms,
+            before,
+            "a scrolled cell was re-birthed"
+        );
+    }
+
+    #[test]
+    fn resize_clamps_the_cursor_into_the_new_grid() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[5;20H");
+        t.resize(10, 2);
+        let (c, r) = t.cursor();
+        assert!(c < 10 && r < 2, "cursor {c},{r} outside the resized grid");
+    }
+
+    #[test]
+    fn garbage_bytes_do_not_panic() {
+        let mut t = term(20, 5);
+        // Truncated sequences, invalid UTF-8, huge parameters.
+        t.advance(b"\x1b[", 0);
+        t.advance(b"\x1b[999999999;999999999H", 0);
+        t.advance(&[0xff, 0xfe, 0x00, 0x1b, b'[', b'?'], 0);
+        t.advance(b"\x1b]0;unterminated", 0);
+        assert!(t.cursor().0 < 20);
+    }
+}

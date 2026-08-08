@@ -14,7 +14,7 @@ use objc2_metal::{
 use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, Font, FontError};
-use mt_core::{GridSource, Screen};
+use mt_core::{GridSource, Session, Theme, WinSize, default_theme};
 
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
@@ -25,7 +25,6 @@ use crate::grid::{
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
 use crate::motion::{Clock, Cursor};
-use crate::demo::Demo;
 use crate::hud::{FrameStats, Hud};
 use crate::text::{FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 
@@ -43,10 +42,15 @@ pub fn srgb_to_linear(byte: u8) -> f64 {
     }
 }
 
-/// Graphite palette (DESIGN_TOKENS §1).
-pub const THEME_BG_SRGB: [u8; 3] = [0x08, 0x08, 0x0a];
-pub const THEME_FG_SRGB: [u8; 3] = [0xef, 0xec, 0xe7];
-pub const THEME_DIM_SRGB: [u8; 3] = [0x6b, 0x69, 0x62];
+/// Splits a packed `0xRRGGBBAA` into sRGB bytes.
+pub fn rgb_bytes(c: u32) -> [u8; 3] {
+    [(c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8]
+}
+
+/// The active palette's background, as sRGB bytes.
+pub fn theme_bg_srgb() -> [u8; 3] {
+    rgb_bytes(default_theme().bg)
+}
 
 /// Default grid font size in points (DESIGN_TOKENS §2: 12–22, default 15).
 pub const DEFAULT_FONT_SIZE: f64 = 15.0;
@@ -59,8 +63,12 @@ pub fn clear_color_srgb() -> [u8; 3] {
             let p = |i: usize| u8::from_str_radix(&v[i..i + 2], 16).unwrap_or(0);
             [p(0), p(2), p(4)]
         }
-        _ => THEME_BG_SRGB,
+        _ => theme_bg_srgb(),
     }
+}
+
+fn shell_name() -> String {
+    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
 
 /// How long the GPU↔CPU clock correlation stays good enough.
@@ -117,8 +125,10 @@ pub struct Renderer {
     /// because the reachable subpixel buckets depend on the cell width and warming all
     /// three at an integral cell width rasterizes 3x what can ever be indexed.
     needs_warm: bool,
-    screen: Screen,
-    demo: Demo,
+    /// The live terminal. `None` when the pty could not be spawned; the window still
+    /// opens and says so rather than vanishing.
+    session: Option<Session>,
+    pub startup_error: Option<String>,
     clock: Clock,
     cursor: Cursor,
     /// Inspector pass toggles; all on by default.
@@ -128,6 +138,8 @@ pub struct Renderer {
     pub motion_enabled: bool,
     scramble_built_for: Option<(u32, u32)>,
     last_frame_time: f64,
+    /// The active palette. Everything drawn reads its colours from here (THEMES §1).
+    pub theme: Theme,
     clear_srgb: [u8; 3],
     timer: GpuTimer,
     last_resync: f64,
@@ -181,8 +193,8 @@ impl Renderer {
             slot_rows: [const { Vec::new() }; FRAMES_IN_FLIGHT],
             atlas_needs_clear: true,
             needs_warm: true,
-            screen: Screen::new(1, 1, rgba8(THEME_FG_SRGB[0], THEME_FG_SRGB[1], THEME_FG_SRGB[2], 0xff)),
-            demo: Demo::new(),
+            session: None,
+            startup_error: None,
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             flags_mask: fx::ALL,
@@ -190,6 +202,7 @@ impl Renderer {
             motion_enabled: true,
             scramble_built_for: None,
             last_frame_time: 0.0,
+            theme: default_theme(),
             clear_srgb: clear_color_srgb(),
             timer,
             last_resync: f64::NEG_INFINITY,
@@ -225,6 +238,60 @@ impl Renderer {
         self.last_frame_time = now;
     }
 
+    /// Spawns the shell. Called once the grid has a real size, so the child is told the
+    /// truth in its first `TIOCGWINSZ`.
+    pub fn start_session(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        match Session::spawn(self.win_size()) {
+            Ok(session) => {
+                // `MT_INPUT` types a command at startup. Bring-up only: it is how the
+                // input → shell → grid → pixels loop gets verified without driving the
+                // GUI. `\n` in the value becomes a newline.
+                if let Ok(script) = std::env::var("MT_INPUT") {
+                    session.write(script.replace("\\n", "\r").as_bytes());
+                }
+                self.session = Some(session);
+            }
+            Err(e) => {
+                let msg = format!("could not start {}: {e}", shell_name());
+                eprintln!("metalterm: {msg}");
+                self.startup_error = Some(msg);
+            }
+        }
+    }
+
+    fn win_size(&self) -> WinSize {
+        WinSize {
+            cols: self.layout.cols,
+            rows: self.layout.rows,
+            width_px: self.layout.viewport[0] as u16,
+            height_px: self.layout.viewport[1] as u16,
+        }
+    }
+
+    /// Sends bytes to the child. Called straight from the key handler, never coalesced
+    /// into the frame loop (RENDERER §10).
+    pub fn send_input(&mut self, bytes: &[u8], now: f64) {
+        if let Some(s) = &self.session {
+            s.write(bytes);
+        }
+        self.cursor.note_keystroke(now);
+        self.pacer.note_activity(now);
+    }
+
+    pub fn child_exited(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.child_exited)
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(Session::title)
+            .filter(|t| !t.is_empty())
+    }
+
     pub fn note_keystroke(&mut self, now: f64) {
         self.cursor.note_keystroke(now);
     }
@@ -256,10 +323,19 @@ impl Renderer {
             self.needs_warm = false;
         }
 
-        if (self.screen.cols(), self.screen.rows()) != (self.layout.cols, self.layout.rows) {
-            self.screen.resize(self.layout.cols, self.layout.rows);
+        let size = self.win_size();
+        if let Some(session) = &mut self.session
+            && (session.cols(), session.rows()) != (size.cols, size.rows)
+        {
+            session.resize(size);
         }
-        build_instances(&mut self.atlas, &self.layout, &self.screen, &mut self.cells);
+        if let Some(session) = &self.session {
+            build_instances(&mut self.atlas, &self.layout, session, &mut self.cells);
+        } else {
+            self.cells.clear();
+            self.cells
+                .resize(self.layout.cell_count(), CellInstance::blank());
+        }
         self.rows = self.layout.row_infos();
         self.grid_dirty = false;
     }
@@ -346,27 +422,38 @@ impl Renderer {
 
         self.ensure_scramble_strip();
 
-        let animation = self
-            .demo
-            .update(&mut self.screen, now, self.clock.time_ms());
-        if animation > 0.0 {
-            self.pacer.note_animation(now, animation);
+        // Drain the pty into the terminal, then pick up whatever rows it touched.
+        let mut changed = Vec::new();
+        if let Some(session) = &mut self.session {
+            if session.pump(self.clock.time_ms()) {
+                changed = session.take_dirty_rows();
+                // Morph runs 150 ms plus the column stagger; flash 620 ms.
+                self.pacer.note_animation(now, 0.62);
+            }
+            if session.has_pending() {
+                self.pacer.note_activity(now);
+            }
         }
-        let changed = self.screen.take_dirty_rows();
+
         if !changed.is_empty() {
             // Rebuild just those rows in the CPU-side buffer, then let each slot pick
             // them up on its turn (RENDERER §3).
-            build_instance_rows(
-                &mut self.atlas,
-                &self.layout,
-                &self.screen,
-                &changed,
-                &mut self.cells,
-            );
+            if let Some(session) = &self.session {
+                build_instance_rows(
+                    &mut self.atlas,
+                    &self.layout,
+                    session,
+                    &changed,
+                    &mut self.cells,
+                );
+            }
             self.mark_rows_dirty(&changed);
         }
 
-        let (ccol, crow) = self.demo.cursor_cell();
+        let (ccol, crow) = self
+            .session
+            .as_ref()
+            .map_or((0, 0), Session::cursor);
         self.cursor.move_to(ccol, crow);
         self.cursor.set_easing(self.motion_enabled && self.flags_mask & fx::CURSOR != 0);
         self.cursor

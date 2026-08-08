@@ -5,16 +5,20 @@ or animation libraries.
 
 Design: [`docs/superpowers/specs/2026-08-08-metalterm-design.md`](docs/superpowers/specs/2026-08-08-metalterm-design.md).
 Look and motion are specified by the handoff in
-`~/Downloads/Metal Terminal App Design/design_handoff_metalterm/`.
+`~/Downloads/Metal Terminal App Design2/design_handoff_metalterm/`.
 
 ## Status
 
-**S3 — motion.** Glyph morph with a scramble resolve, line-in, diff flash, and an eased
-blinking caret — all driven from a `time` uniform and a per-cell `birth`, so an animating
-terminal uploads nothing. Content changes rebuild only dirty rows. On top of S2's
-CoreText atlas and S1's display-link frame loop with three-state pacing.
+**S4 (partial) — a real terminal.** Runs your `$SHELL` over a pty with a `vte`-based VT
+parser, keyboard input, and live resize. `vim` runs without corruption. On top of S3's
+shader-side motion, S2's CoreText atlas, and S1's display-link frame loop.
 
-The PTY and VT parser land at S4; until then a scripted demo drives the screen.
+All thirteen palettes from `THEMES.md` are in, with the ANSI table derived per theme and
+the 256-colour cube left untinted.
+
+Not yet built: scrollback, reflow on resize, selection and clipboard, mouse reporting,
+IME/CJK input, tabs, and the chrome that goes in the reserved titlebar / tab strip /
+status bar bands. See §9d and §9e of the spec.
 
 ## Requirements
 
@@ -56,6 +60,7 @@ All three are read from the environment and unreachable from the UI.
 | `MT_FORCE_ACTIVE=1` | Hold the pacer in Active regardless of key/occlusion state |
 | `MT_CLEAR=rrggbb` | Override the clear colour, for probing the on-screen colour path |
 | `MT_FONT_SIZE=n` | Grid font size in points. Use 13 to exercise subpixel buckets 1 and 2, which the default 15 pt never reaches |
+| `MT_INPUT=cmd\n` | Type a command into the shell at startup, for verifying the input → shell → grid → pixels loop headlessly |
 
 ```bash
 MT_RUN_SECONDS=4 caffeinate -d -u ./dist/Metalterm.app/Contents/MacOS/Metalterm

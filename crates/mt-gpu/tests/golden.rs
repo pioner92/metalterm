@@ -10,7 +10,7 @@ use objc2_metal::{
 
 use mt_gpu::gpu::{DRAWABLE_FORMAT, Gpu};
 use mt_gpu::offscreen::{Offscreen, Rgba};
-use mt_gpu::renderer::{THEME_BG_SRGB, srgb_to_linear};
+use mt_gpu::renderer::{srgb_to_linear, theme_bg_srgb};
 
 const W: usize = 64;
 const H: usize = 64;
@@ -34,9 +34,9 @@ fn theme_background_round_trips_through_the_srgb_drawable() {
     target.render(
         &gpu,
         MTLClearColor {
-            red: srgb_to_linear(THEME_BG_SRGB[0]),
-            green: srgb_to_linear(THEME_BG_SRGB[1]),
-            blue: srgb_to_linear(THEME_BG_SRGB[2]),
+            red: srgb_to_linear(theme_bg_srgb()[0]),
+            green: srgb_to_linear(theme_bg_srgb()[1]),
+            blue: srgb_to_linear(theme_bg_srgb()[2]),
             alpha: 1.0,
         },
         |_enc| {},
@@ -44,7 +44,8 @@ fn theme_background_round_trips_through_the_srgb_drawable() {
 
     let pixels = target.read_bgra8();
     let got = target.pixel(&pixels, W / 2, H / 2);
-    let want = Rgba(THEME_BG_SRGB[0], THEME_BG_SRGB[1], THEME_BG_SRGB[2], 255);
+    let bg = theme_bg_srgb();
+    let want = Rgba(bg[0], bg[1], bg[2], 255);
 
     // One LSB of slack: the sRGB encode is a hardware rounding step.
     for (g, w) in [(got.0, want.0), (got.1, want.1), (got.2, want.2)] {
@@ -341,7 +342,8 @@ fn text_harness() -> Option<TextHarness> {
     let target = Offscreen::new(&gpu, TEXT_W, TEXT_H, DRAWABLE_FORMAT)?;
     let atlas = Atlas::new(Font::new(15.0, 2.0).ok()?);
     let text = TextResources::new(&gpu, DRAWABLE_FORMAT).ok()?;
-    let layout = GridLayout::new(&atlas, TEXT_W as f64, TEXT_H as f64);
+    // No chrome: this target is 320x96, smaller than the real titlebar band.
+    let layout = GridLayout::bare(&atlas, TEXT_W as f64, TEXT_H as f64);
     Some(TextHarness {
         gpu,
         target,
@@ -675,7 +677,7 @@ fn the_flash_peak_matches_the_designed_wash() {
     h.text.write_rows(&h.gpu, &h.layout.row_infos()).unwrap();
     h.text.write_instances(&h.gpu, 0, &cells).unwrap();
 
-    let bg = mt_gpu::THEME_BG_SRGB;
+    let bg = mt_gpu::theme_bg_srgb();
     let mut u = h.layout.uniforms();
     u.time_ms = 0;
     u.theme_bg = rgba8(bg[0], bg[1], bg[2], 0xff);

@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSView, NSWindow};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSView, NSWindow};
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSNotificationCenter, NSRect, NSRunLoop, NSRunLoopCommonModes,
     NSSize, NSString,
@@ -18,6 +18,8 @@ use objc2_metal::MTLDevice;
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
 
 use mt_gpu::{DRAWABLE_FORMAT, Renderer};
+
+use crate::keys::{self, Modifiers};
 
 /// Wraps a closure so a panic can never unwind across the Objective-C boundary
 /// (spec §6). A panic here is a bug, but tearing down the ObjC runtime mid-callback
@@ -88,6 +90,17 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            guard("keyDown:", || self.on_key(event));
+        }
+
+        /// Swallow the system beep for keys we handled ourselves.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, _event: &NSEvent) -> bool {
+            false
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
@@ -201,6 +214,54 @@ impl TerminalView {
         renderer.pacer.note_activity(current_time());
     }
 
+    /// Translates a key press and writes it straight to the pty.
+    ///
+    /// Never coalesced into the frame loop, and it submits a frame immediately if the
+    /// renderer was idle — that is the whole latency argument (RENDERER §10).
+    fn on_key(&self, event: &NSEvent) {
+        let flags = event.modifierFlags();
+        let mods = Modifiers {
+            control: flags.contains(NSEventModifierFlags::Control),
+            option: flags.contains(NSEventModifierFlags::Option),
+            shift: flags.contains(NSEventModifierFlags::Shift),
+            command: flags.contains(NSEventModifierFlags::Command),
+        };
+        let chars = event
+            .charactersIgnoringModifiers()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let key_code = event.keyCode();
+
+        let Some(bytes) = keys::encode(key_code, &chars, mods) else {
+            return;
+        };
+
+        let now = current_time();
+        let iv = self.ivars();
+        iv.renderer.borrow_mut().send_input(&bytes, now);
+
+        // If the pacer had gone idle, do not wait for the next display-link callback.
+        self.render_now(now);
+    }
+
+    /// Submits a frame outside the display-link callback, for input latency.
+    fn render_now(&self, now: f64) {
+        let iv = self.ivars();
+        if !iv.sized.get() {
+            return;
+        }
+        let mut renderer = iv.renderer.borrow_mut();
+        if !renderer.pacer.should_render(now) {
+            return;
+        }
+        let Some(drawable) = iv.layer.nextDrawable() else {
+            renderer.note_dropped_drawable();
+            return;
+        };
+        renderer.encode_frame(now, &drawable);
+        iv.submitted.set(iv.submitted.get() + 1);
+    }
+
     /// Starts the animation clock, so the epoch is the first visible frame rather than
     /// process start.
     pub fn start_clock(&self) {
@@ -209,6 +270,8 @@ impl TerminalView {
         renderer.start_clock(now);
         renderer.motion_enabled = !reduce_motion();
         renderer.pacer.note_activity(now);
+        drop(renderer);
+        self.ivars().renderer.borrow_mut().start_session();
     }
 
     /// Arms `MT_RUN_SECONDS`, if set.

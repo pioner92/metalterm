@@ -143,6 +143,18 @@ pub const PAD_X_POINTS: f64 = 34.0;
 pub const PAD_RIGHT_POINTS: f64 = 26.0;
 pub const PAD_Y_POINTS: f64 = 16.0;
 
+/// Window chrome the grid must not draw under (DESIGN_TOKENS §3).
+///
+/// The window uses `FullSizeContentView` so the chrome can be ours rather than
+/// AppKit's, which means the content view covers the titlebar too. Without these insets
+/// the first grid row renders under the traffic lights.
+pub const TITLEBAR_POINTS: f64 = 40.0;
+pub const TAB_STRIP_POINTS: f64 = 36.0;
+pub const STATUS_BAR_POINTS: f64 = 28.0;
+
+pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS + TAB_STRIP_POINTS;
+pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
+
 /// Geometry of the grid for one drawable size and font.
 #[derive(Debug, Clone, Copy)]
 pub struct GridLayout {
@@ -153,24 +165,56 @@ pub struct GridLayout {
     pub cell_w: f64,
     pub cell_h: f64,
     pub pad_x: f64,
+    /// Top of the first row, device pixels: chrome plus the grid's own padding.
     pub pad_y: f64,
+    /// Reserved chrome bands, device pixels.
+    pub chrome_top: f64,
+    pub chrome_bottom: f64,
     pub baseline: f64,
     pub viewport: [f64; 2],
 }
 
 impl GridLayout {
-    /// Computes columns and rows for a drawable size (RENDERER §9.1).
+    /// Computes columns and rows for a drawable size (RENDERER §9.1), reserving the
+    /// window chrome bands.
     pub fn new(atlas: &Atlas, width_px: f64, height_px: f64) -> Self {
+        Self::with_chrome(
+            atlas,
+            width_px,
+            height_px,
+            CHROME_TOP_POINTS,
+            CHROME_BOTTOM_POINTS,
+        )
+    }
+
+    /// A layout with no window chrome. For offscreen rendering, where there is no
+    /// titlebar to avoid and the target is deliberately small.
+    pub fn bare(atlas: &Atlas, width_px: f64, height_px: f64) -> Self {
+        Self::with_chrome(atlas, width_px, height_px, 0.0, 0.0)
+    }
+
+    pub fn with_chrome(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        chrome_top_pt: f64,
+        chrome_bottom_pt: f64,
+    ) -> Self {
         let font = atlas.font();
         let scale = font.scale();
         let cell_w = font.cell_width() * scale;
         let cell_h = font.cell_height() * scale;
         let pad_x = PAD_X_POINTS * scale;
-        let pad_y = PAD_Y_POINTS * scale;
         let pad_right = PAD_RIGHT_POINTS * scale;
+        // The grid starts below the titlebar and tab strip and stops above the status
+        // bar; PAD_Y is the breathing room *inside* that band.
+        let chrome_top = chrome_top_pt * scale;
+        let chrome_bottom = chrome_bottom_pt * scale;
+        let pad_y = chrome_top + PAD_Y_POINTS * scale;
 
         let usable_w = (width_px - pad_x - pad_right).max(0.0);
-        let usable_h = (height_px - 2.0 * pad_y).max(0.0);
+        let usable_h =
+            (height_px - chrome_top - chrome_bottom - 2.0 * PAD_Y_POINTS * scale).max(0.0);
 
         Self {
             cols: (usable_w / cell_w).floor().max(1.0) as u16,
@@ -180,6 +224,8 @@ impl GridLayout {
             cell_h,
             pad_x,
             pad_y,
+            chrome_top,
+            chrome_bottom,
             baseline: font.baseline() * scale,
             viewport: [width_px, height_px],
         }
@@ -399,6 +445,26 @@ mod tests {
         );
         // And one more column would not.
         assert!(l.column_x(l.cols) + l.cell_w > limit);
+    }
+
+    #[test]
+    fn the_grid_starts_below_the_window_chrome() {
+        // Regression: with FullSizeContentView the content view covers the titlebar, so
+        // a grid starting at pad_y alone draws its first row under the traffic lights.
+        let a = atlas();
+        let l = GridLayout::new(&a, 2480.0, 1544.0);
+        let chrome = CHROME_TOP_POINTS * l.scale;
+        assert!(
+            l.row_y(0) >= chrome,
+            "row 0 top {} is inside the chrome band ending at {chrome}",
+            l.row_y(0)
+        );
+        let bottom = l.row_y(l.rows - 1) + l.cell_h;
+        let limit = 1544.0 - CHROME_BOTTOM_POINTS * l.scale;
+        assert!(
+            bottom <= limit,
+            "last row ends at {bottom}, inside the status bar starting at {limit}"
+        );
     }
 
     #[test]

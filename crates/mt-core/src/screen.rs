@@ -11,6 +11,15 @@
 use crate::source::{GridSource, SourceCell};
 
 /// Cell attribute bits. Must match `mt_gpu::grid::flags`.
+/// Bits that describe appearance rather than animation. Preserved across a write and
+/// compared when deciding whether a cell changed.
+pub const ATTR_MASK: u16 = flags::BOLD
+    | flags::ITALIC
+    | flags::UNDERLINE
+    | flags::STRIKE
+    | flags::WIDE
+    | flags::CURSOR_CELL;
+
 pub mod flags {
     /// Newly written: 150 ms resolve with a per-column stagger (EFFECTS §1).
     pub const MORPH: u16 = 1 << 0;
@@ -145,20 +154,7 @@ impl Screen {
             }
             changed_any = true;
 
-            let first_appearance = !old.written || old.ch == ' ';
-            // In the alternate screen a full redraw rewrites everything, so first
-            // appearance is not a meaningful signal; only real content changes animate.
-            let morph = if self.mode == ScreenMode::Alternate {
-                if old.written && old.ch != ch {
-                    flags::MORPH_SHORT | flags::FLASH
-                } else {
-                    0
-                }
-            } else if first_appearance {
-                flags::MORPH
-            } else {
-                flags::MORPH_SHORT | flags::FLASH
-            };
+            let morph = self.morph_flags(&old, ch);
 
             self.cells[i] = Cell {
                 ch,
@@ -175,12 +171,157 @@ impl Screen {
         }
     }
 
+    /// Writes one cell, preserving the diff semantics: an unchanged cell keeps its
+    /// birth and does not re-animate.
+    ///
+    /// This is the primitive the VT parser uses. `write_row` is the same logic applied
+    /// to a whole row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put(&mut self, col: u16, row: u16, ch: char, fg: u32, bg: u32, attrs: u16, now_ms: u32) {
+        let Some(i) = self.index(col, row) else {
+            return;
+        };
+        let old = self.cells[i];
+        let attrs = attrs & ATTR_MASK;
+        if old.written && old.ch == ch && old.fg == fg && old.bg == bg && (old.flags & ATTR_MASK) == attrs {
+            return;
+        }
+
+        let morph = self.morph_flags(&old, ch);
+        self.cells[i] = Cell {
+            ch,
+            fg,
+            bg,
+            flags: morph | attrs,
+            birth_ms: now_ms,
+            written: true,
+        };
+        self.dirty[usize::from(row)] = true;
+    }
+
+    /// Which animation a write earns, given what was there before.
+    fn morph_flags(&self, old: &Cell, ch: char) -> u16 {
+        if self.mode == ScreenMode::Alternate {
+            // Spec §9.7: in the alternate screen a full redraw rewrites everything, so
+            // only genuine content changes animate.
+            if old.written && old.ch != ch {
+                flags::MORPH_SHORT | flags::FLASH
+            } else {
+                0
+            }
+        } else if !old.written || old.ch == ' ' {
+            flags::MORPH
+        } else {
+            flags::MORPH_SHORT | flags::FLASH
+        }
+    }
+
+    /// Blanks `[from_col, to_col)` on a row.
+    pub fn erase_cells(&mut self, row: u16, from_col: u16, to_col: u16, bg: u32) {
+        if row >= self.rows {
+            return;
+        }
+        let to = to_col.min(self.cols);
+        for col in from_col..to {
+            let Some(i) = self.index(col, row) else { continue };
+            self.cells[i] = Cell {
+                bg,
+                ..Cell::blank(self.default_fg)
+            };
+        }
+        if from_col < to {
+            self.dirty[usize::from(row)] = true;
+        }
+    }
+
+    /// Scrolls `[top, bottom]` up by `n` rows, blanking the rows exposed at the bottom.
+    ///
+    /// Moved cells keep their `birth_ms`: they did not change, they moved. Re-birthing
+    /// them would make every scroll re-animate the whole screen.
+    pub fn scroll_up(&mut self, top: u16, bottom: u16, n: u16, bg: u32) {
+        if n == 0 || top > bottom || bottom >= self.rows {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let n = n.min(bottom - top + 1);
+        for row in top..=bottom - n {
+            let src = usize::from(row + n) * cols;
+            let dst = usize::from(row) * cols;
+            self.cells.copy_within(src..src + cols, dst);
+            self.dirty[usize::from(row)] = true;
+        }
+        for row in bottom - n + 1..=bottom {
+            self.erase_cells(row, 0, self.cols, bg);
+        }
+    }
+
+    /// Scrolls `[top, bottom]` down by `n` rows.
+    pub fn scroll_down(&mut self, top: u16, bottom: u16, n: u16, bg: u32) {
+        if n == 0 || top > bottom || bottom >= self.rows {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let n = n.min(bottom - top + 1);
+        for row in (top + n..=bottom).rev() {
+            let src = usize::from(row - n) * cols;
+            let dst = usize::from(row) * cols;
+            self.cells.copy_within(src..src + cols, dst);
+            self.dirty[usize::from(row)] = true;
+        }
+        for row in top..top + n {
+            self.erase_cells(row, 0, self.cols, bg);
+        }
+    }
+
+    /// Inserts `n` blank cells at `col`, shifting the rest of the row right.
+    pub fn insert_cells(&mut self, row: u16, col: u16, n: u16, bg: u32) {
+        if row >= self.rows || col >= self.cols || n == 0 {
+            return;
+        }
+        let base = usize::from(row) * usize::from(self.cols);
+        let start = base + usize::from(col);
+        let end = base + usize::from(self.cols);
+        let n = usize::from(n).min(end - start);
+        self.cells.copy_within(start..end - n, start + n);
+        for i in start..start + n {
+            self.cells[i] = Cell {
+                bg,
+                ..Cell::blank(self.default_fg)
+            };
+        }
+        self.dirty[usize::from(row)] = true;
+    }
+
+    /// Deletes `n` cells at `col`, shifting the rest of the row left.
+    pub fn delete_cells(&mut self, row: u16, col: u16, n: u16, bg: u32) {
+        if row >= self.rows || col >= self.cols || n == 0 {
+            return;
+        }
+        let base = usize::from(row) * usize::from(self.cols);
+        let start = base + usize::from(col);
+        let end = base + usize::from(self.cols);
+        let n = usize::from(n).min(end - start);
+        self.cells.copy_within(start + n..end, start);
+        for i in end - n..end {
+            self.cells[i] = Cell {
+                bg,
+                ..Cell::blank(self.default_fg)
+            };
+        }
+        self.dirty[usize::from(row)] = true;
+    }
+
     pub fn clear(&mut self) {
         self.cells.fill(Cell::blank(self.default_fg));
         self.dirty.fill(true);
     }
 
     /// Rows changed since the last call.
+    /// Marks every row dirty. Used when a whole screen is swapped in.
+    pub fn mark_all_dirty(&mut self) {
+        self.dirty.fill(true);
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
         let rows: Vec<u16> = self
             .dirty

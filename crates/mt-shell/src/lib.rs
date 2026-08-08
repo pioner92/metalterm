@@ -4,6 +4,7 @@
 //! nothing about windows.
 
 pub mod app;
+pub mod keys;
 pub mod view;
 
 pub use app::run;
