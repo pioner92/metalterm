@@ -20,7 +20,7 @@ use objc2_foundation::{
     NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
 };
 use objc2_metal::MTLDevice;
-use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CALayer, CAMetalLayer, CATransaction};
 
 use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
@@ -96,6 +96,10 @@ pub struct Ivars {
     /// so the render path can be measured from a shell where the window never becomes
     /// frontmost. Bring-up only.
     force_active: bool,
+    /// `MT_SCROLL_TEST=<lines per second>` drags the viewport continuously, so the frame
+    /// report can answer "does a scroll hold the display's rate?" without a hand on the
+    /// trackpad. Bring-up only, like the flags above.
+    scroll_test: Option<f64>,
     model_pump_started: Cell<bool>,
     search: Retained<NSSearchField>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
@@ -104,6 +108,9 @@ pub struct Ivars {
     /// Sub-line remainder of a scroll gesture. A trackpad delivers fractions of a line
     /// at a time; dropping them would make slow scrolling do nothing at all.
     scroll_carry: Cell<f64>,
+    /// Last rate asked of the display link, so a move between screens is reported once
+    /// rather than on every focus and occlusion change.
+    last_refresh: Cell<f32>,
     /// The composition in progress, if an input method has one open. Not drawn into the
     /// grid — the input method shows it in its own window, positioned by
     /// `firstRectForCharacterRange:`.
@@ -375,34 +382,37 @@ define_class!(
         fn scroll_wheel(&self, event: &NSEvent) {
             guard("scrollWheel:", || {
                 let iv = self.ivars();
-                // A trackpad reports fractional pixel deltas at ~120 Hz; a wheel reports
-                // whole notches. Accumulating and taking whole lines is what makes both
-                // feel like the same gesture instead of one crawling and one jumping.
                 let raw = event.scrollingDeltaY();
-                let lines_delta = if event.hasPreciseScrollingDeltas() {
-                    // Already a distance: points of content, so divide by the row height
-                    // to get lines. The notch multiplier must not apply here or a
-                    // trackpad would scroll three times as far as the finger moved.
+                if raw == 0.0 {
+                    return;
+                }
+
+                // A trackpad reports a distance the finger has already travelled, in
+                // points; a wheel reports notches. Only the first is a position, so only
+                // the first may be applied directly.
+                let precise = event.hasPreciseScrollingDeltas();
+                let lines_delta = if precise {
                     let cell_h_points = {
                         let renderer = iv.renderer.borrow();
-                        renderer.layout().cell_h / renderer.layout().scale
+                        renderer.layout().cell_h / renderer.layout().scale.max(1.0)
                     };
                     raw / cell_h_points.max(1.0)
                 } else {
                     raw * SCROLL_LINES_PER_NOTCH
                 };
 
-                let carried = iv.scroll_carry.get() + lines_delta;
-                let lines = carried.trunc();
-                iv.scroll_carry.set(carried - lines);
-                if lines == 0.0 {
-                    return;
-                }
-
                 // A program running the mouse gets the wheel as button 4/5 events, one
-                // per line: that is what makes `less` and `man` scroll under the pointer
-                // rather than the terminal scrolling its own history behind them.
+                // per whole line — that is what makes `less` scroll under the pointer
+                // rather than the terminal scrolling history behind it. This is the only
+                // path that needs whole lines, so it is the only one that accumulates:
+                // gating the smooth path on a whole line is what made it step.
                 if iv.renderer.borrow().mouse_tracking_active() {
+                    let carried = iv.scroll_carry.get() + lines_delta;
+                    let lines = carried.trunc();
+                    iv.scroll_carry.set(carried - lines);
+                    if lines == 0.0 {
+                        return;
+                    }
                     let Some(cell) = self.event_grid_location(event).1 else {
                         return;
                     };
@@ -419,11 +429,19 @@ define_class!(
                     }
                     return;
                 }
+
+                iv.scroll_carry.set(0.0);
+                let now = current_time();
+                let mut renderer = iv.renderer.borrow_mut();
                 // Positive deltaY is a push away from the user, which walks back through
                 // history.
-                iv.renderer
-                    .borrow_mut()
-                    .scroll_lines(lines as isize, current_time());
+                if precise {
+                    // The finger is the animation: land exactly where it says, fractions
+                    // of a line included.
+                    renderer.scroll_drag(lines_delta, now);
+                } else {
+                    renderer.scroll_glide(lines_delta, now);
+                }
             });
         }
 
@@ -593,7 +611,11 @@ define_class!(
 
         #[unsafe(method(windowStateChanged:))]
         fn window_state_changed(&self, _note: &NSNotification) {
-            guard("windowStateChanged:", || self.sync_window_state());
+            guard("windowStateChanged:", || {
+                self.sync_window_state();
+                // A move between displays can change the panel's rate.
+                self.sync_frame_rate_range();
+            });
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -650,11 +672,16 @@ impl TerminalView {
                 .ok()
                 .and_then(|v| v.parse().ok()),
             force_active: std::env::var("MT_FORCE_ACTIVE").is_ok_and(|v| v == "1"),
+            scroll_test: std::env::var("MT_SCROLL_TEST")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|rate| *rate > 0.0),
             model_pump_started: Cell::new(false),
             search,
             selection_origin: Cell::new(None),
             selection_dragging: Cell::new(false),
             scroll_carry: Cell::new(0.0),
+            last_refresh: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -1018,6 +1045,13 @@ impl TerminalView {
         if !renderer.pacer.should_render(now) {
             return;
         }
+
+        // Same order as the display-link path, and for the same reason: every buffer
+        // `encode_frame` writes belongs to this slot, and the GPU may still be reading
+        // it. Waiting here rather than while holding a drawable also keeps a stall from
+        // costing the next acquisition (RENDERER §10).
+        renderer.prepare_frame();
+
         let Some(drawable) = iv.layer.nextDrawable() else {
             renderer.note_dropped_drawable();
             return;
@@ -1104,8 +1138,47 @@ impl TerminalView {
         }
         let target: &AnyObject = self.as_ref();
         let link = unsafe { self.displayLinkWithTarget_selector(target, sel!(step:)) };
+
+        // Ask for the panel's full rate.
+        //
+        // On a ProMotion display `CADisplayLink` is variable-rate, and with no stated
+        // preference the system settles it at 60 Hz — half the panel — because nothing
+        // told it otherwise. The pacer already decides *whether* to draw a frame, so a
+        // high ceiling costs nothing on an idle terminal: it only means that when there
+        // is something to show, there are twice as many moments to show it at. A scroll
+        // is exactly that case.
+        //
+        // `minimum` stays low so the system may still throttle when the pacer is not
+        // asking for frames; only `maximum` and `preferred` need to reach the panel.
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         *iv.link.borrow_mut() = Some(link);
+        self.sync_frame_rate_range();
+    }
+
+    /// Asks the link for the rate of the display the window is actually on.
+    ///
+    /// Re-applied whenever the window changes screen: a laptop docked to a 60 Hz panel
+    /// and then undocked onto its own 120 Hz one would otherwise stay capped at the
+    /// rate it saw at startup, which is the wrong half of the difference to keep.
+    fn sync_frame_rate_range(&self) {
+        let Some(link) = self.ivars().link.borrow().clone() else {
+            return;
+        };
+        let refresh = self
+            .window()
+            .and_then(|window| window.screen())
+            .map_or(0, |screen| screen.maximumFramesPerSecond()) as f32;
+        if refresh <= 0.0 {
+            return;
+        }
+        link.setPreferredFrameRateRange(CAFrameRateRange {
+            minimum: 30.0_f32.min(refresh),
+            maximum: refresh,
+            preferred: refresh,
+        });
+        if self.ivars().last_refresh.replace(refresh) != refresh {
+            eprintln!("mt-shell: display link asking for up to {refresh} Hz");
+        }
     }
 
     fn observe_window(&self) {
@@ -1115,6 +1188,7 @@ impl TerminalView {
             "NSWindowDidBecomeKeyNotification",
             "NSWindowDidResignKeyNotification",
             "NSWindowDidChangeOcclusionStateNotification",
+            "NSWindowDidChangeScreenNotification",
             "NSWindowWillCloseNotification",
         ];
         for name in names {
@@ -1168,6 +1242,18 @@ impl TerminalView {
             renderer.pacer.set_key(true);
             renderer.pacer.note_activity(now);
         }
+        // Synthetic trackpad drag, through the entry point a real gesture uses, so the
+        // measurement covers the path that actually runs. `last_timestamp` was already
+        // advanced above, so the frame interval comes from the link itself.
+        if let Some(rate) = iv.scroll_test {
+            let frame = (target - now).clamp(0.0, 0.05);
+            if !renderer.scroll_drag(rate * frame, now) {
+                // Reached the oldest line: start over, so the run keeps measuring
+                // scrolling rather than measuring a stuck viewport.
+                renderer.scroll_to_bottom(now);
+            }
+        }
+
         renderer.poll_session(now);
         // OSC 52: the child asked for something to be put on the pasteboard. Only a
         // write is honoured — `mt-core` never answers a read, so nothing here can leak

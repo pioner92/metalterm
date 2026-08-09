@@ -330,7 +330,25 @@ impl GridLayout {
         }
     }
 
+    /// Rows the renderer actually builds: the visible ones plus one.
+    ///
+    /// The spare row is what a sub-line scroll offset needs. At a fractional position
+    /// the grid slides up by part of a cell, and without a row above the first visible
+    /// one the top of the viewport would be a gap. It costs one row of instances —
+    /// about 4 KB — and is blank whenever the view is at the bottom, so it is simply
+    /// always there rather than allocated and freed as the user scrolls.
+    pub fn render_rows(&self) -> u16 {
+        self.rows.saturating_add(1)
+    }
+
+    /// Instances the renderer builds: `render_rows` worth, so the spare row a
+    /// sub-line scroll needs always has somewhere to live.
     pub fn cell_count(&self) -> usize {
+        usize::from(self.cols) * usize::from(self.render_rows())
+    }
+
+    /// Cells actually on screen. What the pty is told about.
+    pub fn visible_cell_count(&self) -> usize {
         usize::from(self.cols) * usize::from(self.rows)
     }
 
@@ -367,27 +385,31 @@ impl GridLayout {
     }
 
     pub fn row_infos(&self) -> Vec<RowInfo> {
-        self.row_infos_with(None)
+        let mut out = Vec::new();
+        self.write_row_infos(None, &mut out);
+        out
     }
 
-    pub fn row_infos_from(&self, source: &dyn GridSource) -> Vec<RowInfo> {
-        self.row_infos_with(Some(source))
+    /// Fills `out` with the row buffer, reusing its allocation.
+    ///
+    /// This runs once per sub-line scroll event — up to 120 a second under a finger —
+    /// so it takes a buffer rather than returning one.
+    pub fn write_row_infos_from(&self, source: &dyn GridSource, out: &mut Vec<RowInfo>) {
+        self.write_row_infos(Some(source), out);
     }
 
-    fn row_infos_with(&self, source: Option<&dyn GridSource>) -> Vec<RowInfo> {
-        (0..self.rows)
-            .map(|row| {
-                let y = self.row_y(row) as f32;
-                let semantic =
-                    source.map_or_else(Default::default, |source| source.row_semantic(row));
-                RowInfo {
-                    y,
-                    prev_y: y,
-                    block: semantic.block,
-                    packed: u32::from(semantic.flags) | (0xff << 8),
-                }
-            })
-            .collect()
+    fn write_row_infos(&self, source: Option<&dyn GridSource>, out: &mut Vec<RowInfo>) {
+        out.clear();
+        out.extend((0..self.render_rows()).map(|row| {
+            let y = self.row_y(row) as f32;
+            let semantic = source.map_or_else(Default::default, |source| source.row_semantic(row));
+            RowInfo {
+                y,
+                prev_y: y,
+                block: semantic.block,
+                packed: u32::from(semantic.flags) | (0xff << 8),
+            }
+        }));
     }
 }
 
@@ -419,7 +441,7 @@ pub fn build_instances(
         .map(|col| Atlas::split_pen(layout.column_x(col)).1)
         .collect();
 
-    for row in 0..layout.rows {
+    for row in 0..layout.render_rows() {
         fill_row(atlas, layout, source, &buckets, row, out);
     }
 }
@@ -699,7 +721,12 @@ mod tests {
         let a = atlas();
         let l = GridLayout::new(&a, 1200.0, 600.0);
         let rows = l.row_infos();
-        assert_eq!(rows.len(), usize::from(l.rows));
+        assert_eq!(
+            rows.len(),
+            usize::from(l.rows) + 1,
+            "one row past the bottom, for the partial row a sub-line scroll slides in"
+        );
+        assert_eq!(rows.len(), usize::from(l.render_rows()));
         for (i, r) in rows.iter().enumerate() {
             assert_eq!(f64::from(r.y), l.row_y(i as u16));
             assert_eq!(r.y, r.prev_y, "prev_y should start equal to y");

@@ -36,6 +36,7 @@ use crate::grid::{
 };
 use crate::hud::{FrameStats, Hud};
 use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
+use crate::scroll::ScrollAnimator;
 use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 
 /// The exact piecewise sRGB transfer function.
@@ -97,6 +98,20 @@ fn linear_rgba(c: u32) -> [f32; 4] {
 /// lands, coalescing is what keeps a drag usable.
 fn should_resize_pty(live_resizing: bool, pending: bool, stale: bool) -> bool {
     !live_resizing && (pending || stale)
+}
+
+/// Where the cursor's live-screen row lands in the viewport, or `None` when it has been
+/// scrolled out of sight.
+///
+/// The session reports the cursor against the **live** screen, which is the only row
+/// space it knows. The row buffer is indexed by **viewport** row. Scrolled back by `n`
+/// lines the content has moved down by `n`, so live row `r` is drawn at `r + n` — and
+/// past the bottom edge it is not drawn at all. Using the live row directly pins the
+/// caret to a fixed place on screen and leaves it blinking there over unrelated
+/// history, which is exactly what it looked like.
+fn cursor_view_row(live_row: f64, scroll_lines: usize, visible_rows: u16) -> Option<f64> {
+    let view_row = live_row + scroll_lines as f64;
+    (view_row < f64::from(visible_rows)).then_some(view_row)
 }
 
 fn shell_name() -> String {
@@ -246,6 +261,11 @@ pub struct Renderer {
     /// When the atlas was last repacked, so a texture that cannot hold the working set
     /// degrades to a periodic blink rather than a per-frame one.
     last_atlas_reset: f64,
+    /// Sub-line viewport position. Whole lines go to the model; the remainder is a
+    /// pixel shift on every row, which is why a smooth scroll is nearly free.
+    scroll: ScrollAnimator,
+    scroll_shift: f64,
+    applied_scroll_lines: usize,
     /// The atlas generation this terminal's glyph tables and instance buffer describe.
     ///
     /// The atlas is shared, so the terminal that repacks it is not necessarily the one
@@ -363,6 +383,9 @@ impl Renderer {
             input_decay: InputDecayGate::default(),
             scramble_built_for: None,
             last_atlas_reset: f64::NEG_INFINITY,
+            scroll: ScrollAnimator::new(),
+            scroll_shift: 0.0,
+            applied_scroll_lines: 0,
             seen_atlas_generation: 0,
             last_frame_time: 0.0,
             theme: default_theme(),
@@ -560,44 +583,81 @@ impl Renderer {
         self.session.as_mut()?.take_clipboard_request()
     }
 
-    /// Moves the viewport through scrollback by whole lines. Returns whether anything
-    /// moved, so the caller can leave a wheel gesture that hit the end alone.
-    pub fn scroll_lines(&mut self, delta: isize, now: f64) -> bool {
-        let Some(session) = &mut self.session else {
-            return false;
-        };
-        let before = session.view_offset();
-        let after = session.scroll_view(delta);
-        if after == before {
+    /// Scrolls the way a finger does: the gesture has already done the animating, so
+    /// the viewport lands exactly where the delta says, fractional lines and all.
+    pub fn scroll_drag(&mut self, delta_lines: f64, now: f64) -> bool {
+        let max = self.scrollback_lines();
+        let before = self.scroll.position();
+        self.scroll.drag(delta_lines, max);
+        if (self.scroll.position() - before).abs() < f64::EPSILON {
             return false;
         }
-        self.after_view_change(now);
+        self.apply_scroll(now, true);
         true
     }
 
-    pub fn scroll_to_bottom(&mut self, now: f64) {
-        let Some(session) = &mut self.session else {
-            return;
+    /// Scrolls the way a wheel notch does: a discrete step with no motion of its own,
+    /// so the viewport eases toward it over the next few frames.
+    pub fn scroll_glide(&mut self, delta_lines: f64, now: f64) -> bool {
+        let max = self.scrollback_lines();
+        let before = self.scroll.position();
+        self.scroll.glide(delta_lines, max);
+        if !self.scroll.is_animating() && (self.scroll.position() - before).abs() < f64::EPSILON {
+            return false;
+        }
+        self.pacer.note_activity(now);
+        true
+    }
+
+    fn scrollback_lines(&self) -> f64 {
+        self.session
+            .as_ref()
+            .map_or(0.0, |s| s.scrollback_len() as f64)
+    }
+
+    /// Pushes the animator's position into the model and the row buffer.
+    ///
+    /// The split is the point of the whole feature: whole lines are a model change and
+    /// rebuild the instance buffer, while the sub-line remainder is a float in
+    /// `RowInfo.y` — 16 bytes a row, no glyph data touched. A finger dragging within one
+    /// line therefore uploads a few hundred bytes a frame instead of the whole grid.
+    fn apply_scroll(&mut self, now: f64, user_gesture: bool) {
+        let placement = self.scroll.placement(self.layout.cell_h);
+        let reached = match &mut self.session {
+            Some(session) => session.set_view_lines(placement.lines),
+            None => 0,
         };
-        if session.is_at_bottom() {
+        let lines_changed = reached != self.applied_scroll_lines;
+        self.applied_scroll_lines = reached;
+        self.scroll_shift = placement.shift;
+
+        if lines_changed {
+            // Different content in every row: the instance buffer has to be rebuilt.
+            self.grid_dirty = true;
+            self.mark_dirty();
+        } else {
+            // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
+            // the one a smooth gesture spends almost all of its time on.
+            self.refresh_row_infos();
+            self.slot_dirty.mark_row_info();
+        }
+        if user_gesture {
+            self.clear_selection(now);
+        }
+        self.pacer.note_activity(now);
+    }
+
+    pub fn scroll_to_bottom(&mut self, now: f64) {
+        if self.scroll.is_at_bottom() {
             return;
         }
-        session.scroll_to_bottom();
-        self.after_view_change(now);
+        self.scroll.jump_to_bottom();
+        self.apply_scroll(now, true);
     }
 
     /// Whether the viewport is showing the live screen rather than history.
     pub fn is_at_bottom(&self) -> bool {
-        self.session.as_ref().is_none_or(Session::is_at_bottom)
-    }
-
-    /// Every visible row shows different content after the viewport moves, so the whole
-    /// grid is rebuilt — cheaper than it sounds, and it is a user gesture, not a frame.
-    fn after_view_change(&mut self, now: f64) {
-        self.grid_dirty = true;
-        self.mark_dirty();
-        self.clear_selection(now);
-        self.pacer.note_activity(now);
+        self.scroll.is_at_bottom()
     }
 
     /// Cells rewritten in the last pty update, and how many updates the repaint gate
@@ -837,6 +897,7 @@ impl Renderer {
     /// backpressure instead of accumulating an 8 MiB queue.
     pub fn poll_session(&mut self, now: f64) {
         self.clock.tick(now);
+        let history_before = self.scrollback_lines();
 
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
         changed_rows.clear();
@@ -874,6 +935,20 @@ impl Renderer {
             self.batches = session.batches;
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
+        }
+
+        // Output that pushed lines into history moved the content the viewport is
+        // anchored to. The model shifts its own offset to hold that content still; the
+        // animator is the authority here, so it has to be told, or the next frame would
+        // write the stale position back and the view would snap.
+        let history_now = self.scrollback_lines();
+        if history_now > history_before && !self.scroll.is_at_bottom() {
+            self.scroll
+                .follow_history(history_now - history_before, history_now);
+            self.apply_scroll(now, false);
+        } else if history_now < history_before {
+            self.scroll.clamp(history_now);
+            self.apply_scroll(now, false);
         }
 
         if semantic_changed {
@@ -948,24 +1023,40 @@ impl Renderer {
 
     fn refresh_row_infos(&mut self) {
         self.fold_transition = None;
-        self.rows = self.build_row_infos();
+        let mut rows = std::mem::take(&mut self.rows);
+        self.build_row_infos_into(&mut rows);
         if self
             .focused_block
-            .is_some_and(|focused| !self.rows.iter().any(|row| row.block == focused))
+            .is_some_and(|focused| !rows.iter().any(|row| row.block == focused))
         {
             self.focused_block = None;
-            self.rows = self.build_row_infos();
+            self.build_row_infos_into(&mut rows);
         }
+        self.rows = rows;
         self.rebuild_overlays();
     }
 
     fn build_row_infos(&self) -> Vec<RowInfo> {
-        let mut rows = self.session.as_ref().map_or_else(
-            || self.layout.row_infos(),
-            |session| self.layout.row_infos_from(session),
-        );
+        let mut rows = Vec::new();
+        self.build_row_infos_into(&mut rows);
+        rows
+    }
+
+    /// Builds the row buffer into `rows`, reusing its allocation.
+    ///
+    /// On the smooth-scroll path this is the whole per-event cost, so it allocates
+    /// nothing: the buffer is lent by the caller and the fold bookkeeping reuses a
+    /// scratch set rather than building one each time.
+    fn build_row_infos_into(&self, rows: &mut Vec<RowInfo>) {
+        match self.session.as_ref() {
+            Some(session) => self.layout.write_row_infos_from(session, rows),
+            None => {
+                rows.clear();
+                rows.extend(self.layout.row_infos());
+            }
+        }
         if let Some(focused) = self.focused_block {
-            for row in &mut rows {
+            for row in rows.iter_mut() {
                 if row.block == focused {
                     row.packed |= row_flags::FOCUSED;
                 } else if row.block != 0 {
@@ -974,14 +1065,29 @@ impl Renderer {
             }
         }
 
-        let mut first_output = HashSet::new();
+        // A folded block keeps its first output row visible and hides the rest. The
+        // rows of a block are contiguous by construction — a command occupies a run of
+        // consecutive lines — so "first output row of this block" is just "the block
+        // changed since the previous output row". That is one `u32` of state instead of
+        // a set built and thrown away on every scroll event.
+        //
+        // Block ids start at 1, so 0 is a safe "no block yet".
+        let mut previous_output_block = 0u32;
         let mut hidden_before = 0u16;
-        for row in &mut rows {
+        // The sub-line scroll offset. Applied here rather than in the layout because
+        // this is the one place every row's y is written, and it has to compose with
+        // the fold displacement rather than fight it.
+        let scroll_shift = self.scroll_shift as f32;
+        for row in rows.iter_mut() {
+            row.y += scroll_shift;
             row.y -= f32::from(hidden_before) * self.layout.cell_h as f32;
             let output = row.packed & (1 << 2) != 0;
-            let hidden = self.folded_blocks.contains(&row.block)
-                && output
-                && !first_output.insert(row.block);
+            let continues_block = output && row.block == previous_output_block;
+            if output {
+                previous_output_block = row.block;
+            }
+            let hidden =
+                continues_block && self.folded_blocks.contains(&row.block);
             let alpha = if hidden { 0 } else { 0xff };
             row.packed =
                 (row.packed & !row_flags::FOLD_ALPHA_MASK) | (alpha << row_flags::FOLD_ALPHA_SHIFT);
@@ -989,7 +1095,6 @@ impl Renderer {
                 hidden_before = hidden_before.saturating_add(1);
             }
         }
-        rows
     }
 
     fn advance_fold(&mut self, now: f64) {
@@ -1158,7 +1263,7 @@ impl Renderer {
                 .resize(self.layout.cell_count(), CellInstance::blank());
         }
         self.rule_rows
-            .update_all(&self.cells, self.layout.cols, self.layout.rows);
+            .update_all(&self.cells, self.layout.cols, self.layout.render_rows());
         self.refresh_row_infos();
         self.grid_dirty = false;
     }
@@ -1323,10 +1428,17 @@ impl Renderer {
         let cpu_start = std::time::Instant::now();
         let slot = self.frame_index % FRAMES_IN_FLIGHT;
 
+        // Calling `prepare_frame` first is the contract, and the assert says so loudly
+        // in a debug build — a caller that skips it is holding a drawable it need not
+        // hold. But forgetting must not corrupt a frame in a release build, and the
+        // wait is idempotent (it takes the buffer out of `in_flight`), so it is repeated
+        // here rather than assumed.
         debug_assert!(
             self.in_flight[slot].is_none(),
             "encode_frame without prepare_frame: slot {slot} is still in flight"
         );
+        self.wait_for_slot(slot);
+
         let gpu_ms = self.timers[slot].last_ms();
 
         if now - self.last_resync > RESYNC_INTERVAL {
@@ -1340,6 +1452,15 @@ impl Renderer {
         let dt = (now - self.last_frame_time).clamp(0.0, 0.048);
         self.last_frame_time = now;
         self.reveal_scale += (1.0 - self.reveal_scale) * (1.0 - (-dt * 4.5).exp()) as f32;
+        // An eased scroll is an animation like any other: advanced on the frame clock so
+        // it takes the same time whatever the display is doing.
+        if self.scroll.advance(dt) {
+            self.apply_scroll(now, false);
+            if self.scroll.is_animating() {
+                self.pacer.note_animation(now, 0.016);
+            }
+        }
+
         // Before anything reads a glyph index this frame: a repack renumbers them all.
         self.recover_full_atlas(now);
         self.adopt_atlas_generation();
@@ -1352,9 +1473,14 @@ impl Renderer {
         self.cursor
             .update(now, dt, self.clock.blink_phase(), self.motion_enabled);
         // The blink is the only unbounded animator; wake for its transitions rather than
-        // rendering continuously (RENDERER §1).
-        self.cursor
-            .set_blinks(self.session.as_ref().is_none_or(Session::cursor_visible));
+        // rendering continuously (RENDERER §1). A caret scrolled off the bottom is not
+        // drawn, so blinking it would wake the display twice a second to change nothing.
+        let caret_on_screen =
+            cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows)
+                .is_some();
+        self.cursor.set_blinks(
+            caret_on_screen && self.session.as_ref().is_none_or(Session::cursor_visible),
+        );
         self.pacer
             .set_next_blink(self.cursor.next_blink_transition(now, self.motion_enabled));
 
@@ -1523,6 +1649,9 @@ impl Renderer {
             return None;
         }
         let [col, row] = self.cursor.position();
+        // The caret belongs to a cell, not to a place on the glass: scrolled back, it
+        // travels down with its line and leaves the screen with it.
+        let row = cursor_view_row(row, self.applied_scroll_lines, self.layout.rows)?;
         let l = &self.layout;
         let thickness = (CURSOR_THICKNESS_POINTS * l.scale).round().max(1.0);
         let metrics = CellMetrics {
@@ -1638,6 +1767,35 @@ mod tests {
         };
         let duration = animation_duration(animations, fx::ALL, true);
         assert!((duration - 1.102).abs() < 1e-9, "got {duration}");
+    }
+
+    /// The caret belongs to a cell. Scrolled back, it must travel down with its line
+    /// rather than stay put and blink over whatever history happens to be there.
+    #[test]
+    fn the_caret_follows_its_line_down_as_the_view_scrolls_back() {
+        // Prompt on the last row of a 24-row screen, view at the bottom.
+        assert_eq!(cursor_view_row(23.0, 0, 24), Some(23.0));
+
+        // Scrolled back one line: the prompt is now off the bottom edge.
+        assert_eq!(cursor_view_row(23.0, 1, 24), None);
+
+        // A caret higher up stays visible, one row further down for each line back.
+        assert_eq!(cursor_view_row(10.0, 0, 24), Some(10.0));
+        assert_eq!(cursor_view_row(10.0, 5, 24), Some(15.0));
+        assert_eq!(cursor_view_row(10.0, 13, 24), Some(23.0));
+        assert_eq!(cursor_view_row(10.0, 14, 24), None, "scrolled past the bottom");
+    }
+
+    /// The caret's row is animated, so it arrives fractional. The offset must ride on
+    /// top of that rather than replace it.
+    #[test]
+    fn a_mid_animation_caret_keeps_its_fraction_through_the_offset() {
+        assert_eq!(cursor_view_row(4.25, 3, 24), Some(7.25));
+    }
+
+    #[test]
+    fn a_caret_deep_in_history_is_not_drawn_at_all() {
+        assert_eq!(cursor_view_row(12.0, 5_000, 24), None);
     }
 
     #[test]

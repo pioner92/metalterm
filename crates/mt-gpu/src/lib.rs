@@ -15,6 +15,7 @@ pub mod hud;
 pub mod motion;
 pub mod offscreen;
 pub mod renderer;
+pub mod scroll;
 pub mod text;
 
 pub use cadence::{Cadence, Pacer};
@@ -26,4 +27,5 @@ pub use grid::{CellInstance, GridLayout, RowInfo, Uniforms, fx};
 pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use hud::{FrameStats, Hud};
 pub use mt_core::{Button, MouseEvent, MouseModifiers};
+pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use renderer::{Renderer, RendererError, rgb_bytes, srgb_to_linear, theme_bg_srgb};

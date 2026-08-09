@@ -75,6 +75,18 @@ pub fn run() {
         }
     };
 
+    // Which panels this machine has, and what each can do. A window opens on the main
+    // screen, which is not necessarily the fastest one.
+    for screen in NSScreen::screens(mtm) {
+        let frame = screen.frame();
+        eprintln!(
+            "mt-shell: screen {:.0}x{:.0} at up to {} Hz",
+            frame.size.width,
+            frame.size.height,
+            screen.maximumFramesPerSecond()
+        );
+    }
+
     if !renderer.gpu_timing_available() {
         eprintln!("metalterm: GPU timestamp counters unavailable; the HUD will show 0 GPU ms");
     }

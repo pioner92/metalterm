@@ -484,6 +484,12 @@ impl Screen {
         self.set_view_offset(0);
     }
 
+    /// Places the viewport at an absolute number of lines back. Returns what was
+    /// reachable.
+    pub fn set_view_lines(&mut self, lines: usize) -> usize {
+        self.set_view_offset(lines)
+    }
+
     fn set_view_offset(&mut self, offset: usize) -> usize {
         let offset = offset.min(self.history.len());
         if offset != self.view_offset {
@@ -535,7 +541,10 @@ impl Screen {
     /// The cell at a viewport position, reading history for rows scrolled above the
     /// live screen.
     fn view_cell(&self, col: u16, row: u16) -> Option<(Cell, Marks)> {
-        if col >= self.cols || row >= self.rows {
+        // One row past the bottom is addressable: a sub-line scroll offset slides the
+        // grid up by part of a cell and needs the row that comes into view underneath.
+        // With the view at the bottom it resolves to nothing, as it should.
+        if col >= self.cols || row > self.rows {
             return None;
         }
         let offset = self.view_offset;
@@ -544,7 +553,7 @@ impl Screen {
             let line = self.history.get(index)?;
             return Some((line.cell(col, self.default_fg), line.marks(col)));
         }
-        let live_row = row - offset as u16;
+        let live_row = row.checked_sub(offset as u16)?;
         let index = self.index(col, live_row)?;
         Some((self.cells[index], self.marks_at(index)))
     }

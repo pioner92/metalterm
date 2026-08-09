@@ -378,6 +378,11 @@ impl Session {
         self.term.state.screen.scroll_view(delta)
     }
 
+    /// Places the viewport at an absolute number of lines back.
+    pub fn set_view_lines(&mut self, lines: usize) -> usize {
+        self.term.state.screen.set_view_lines(lines)
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.term.state.screen.scroll_to_bottom();
     }
