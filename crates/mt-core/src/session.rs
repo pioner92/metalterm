@@ -363,6 +363,37 @@ impl Session {
         self.term.state.screen.take_deletions_into(out);
     }
 
+    /// Which pointer events the child has asked to see.
+    pub fn mouse_tracking(&self) -> crate::mouse::Tracking {
+        self.term.state.mouse
+    }
+
+    /// Takes the pending OSC 52 clipboard write, if any.
+    pub fn take_clipboard_request(&mut self) -> Option<String> {
+        self.term.state.clipboard_request.take()
+    }
+
+    /// Moves the viewport through scrollback. Returns the offset reached.
+    pub fn scroll_view(&mut self, delta: isize) -> usize {
+        self.term.state.screen.scroll_view(delta)
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.state.screen.scroll_to_bottom();
+    }
+
+    pub fn view_offset(&self) -> usize {
+        self.term.state.screen.view_offset()
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        self.term.state.screen.is_at_bottom()
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.term.state.screen.scrollback_len()
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
         self.term.state.screen.take_dirty_rows()
     }

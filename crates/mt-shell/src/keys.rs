@@ -5,6 +5,35 @@
 
 /// Virtual key codes we handle specially. These are `kVK_*` from `Carbon/Events.h`,
 /// which is still the canonical table for `NSEvent.keyCode`.
+/// Whether a key produces an editing action rather than text.
+///
+/// These never go through an input method: a Japanese input source must not be given
+/// the chance to swallow Return or an arrow key, and the direct encoding in this module
+/// is already the right answer for them. Everything else is text, and text is what
+/// composition is for.
+pub fn is_editing_key(key_code: u16) -> bool {
+    use vk::*;
+    matches!(
+        key_code,
+        RETURN
+            | KEYPAD_ENTER
+            | TAB
+            | DELETE
+            | ESCAPE
+            | INSERT
+            | FORWARD_DELETE
+            | HOME
+            | END
+            | PAGE_UP
+            | PAGE_DOWN
+            | LEFT
+            | RIGHT
+            | DOWN
+            | UP
+            | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15
+    )
+}
+
 pub mod vk {
     pub const RETURN: u16 = 0x24;
     pub const KEYPAD_ENTER: u16 = 0x4C;

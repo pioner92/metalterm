@@ -25,4 +25,5 @@ pub use decay::{DecayPool, DecayUniforms, Particle};
 pub use grid::{CellInstance, GridLayout, RowInfo, Uniforms, fx};
 pub use motion::{CellMetrics, Clock, Cursor, CursorShape};
 pub use hud::{FrameStats, Hud};
+pub use mt_core::{Button, MouseEvent, MouseModifiers};
 pub use renderer::{Renderer, RendererError, rgb_bytes, srgb_to_linear, theme_bg_srgb};

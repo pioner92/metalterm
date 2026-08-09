@@ -8,6 +8,8 @@
 //! At S3 the writer is a scripted demo. At S4 it is the VT parser, calling the same
 //! `write_row`.
 
+use std::collections::VecDeque;
+
 use crate::source::{GridSource, SourceCell};
 
 /// Cell attribute bits. Must match `mt_gpu::grid::flags`.
@@ -156,6 +158,37 @@ pub enum ScreenMode {
 /// all of it. Nothing observed lands between the two.
 const REPAINT_FRACTION: f64 = 0.25;
 
+/// How many scrolled-off lines the primary screen keeps by default.
+pub const DEFAULT_SCROLLBACK_LIMIT: usize = 10_000;
+
+/// One line that has scrolled off the top.
+///
+/// Trailing blanks are trimmed. A terminal's history is mostly short lines in a wide
+/// window, so storing each at the full width would cost several times more for nothing:
+/// 10 000 lines at 200 columns would be 40 MB of mostly spaces.
+#[derive(Debug, Clone)]
+struct HistoryLine {
+    cells: Box<[Cell]>,
+    /// Allocated only for lines that actually carry combining marks.
+    marks: Option<Box<[Marks]>>,
+}
+
+impl HistoryLine {
+    fn cell(&self, col: u16, default_fg: u32) -> Cell {
+        self.cells
+            .get(usize::from(col))
+            .copied()
+            .unwrap_or_else(|| Cell::blank(default_fg))
+    }
+
+    fn marks(&self, col: u16) -> Marks {
+        self.marks
+            .as_ref()
+            .and_then(|m| m.get(usize::from(col)).copied())
+            .unwrap_or(NO_MARKS)
+    }
+}
+
 pub struct Screen {
     cells: Vec<Cell>,
     /// Combining marks, indexed exactly like `cells`.
@@ -185,6 +218,14 @@ pub struct Screen {
     deletion_candidates: Vec<DeletionCandidate>,
     deletion_mark: Vec<u32>,
     batch_animations: BatchAnimations,
+    /// Lines that have scrolled off the top, oldest first. Primary screen only: the
+    /// alternate screen's scrolling is an application redrawing its own canvas, not
+    /// history being made.
+    history: VecDeque<HistoryLine>,
+    history_limit: usize,
+    /// How many lines above the live screen the viewport is showing. 0 is the bottom,
+    /// which is where a terminal spends nearly all of its time.
+    view_offset: usize,
 }
 
 impl Screen {
@@ -204,6 +245,9 @@ impl Screen {
             deletions: Vec::new(),
             deletion_candidates: Vec::new(),
             deletion_mark: vec![0; count],
+            history: VecDeque::new(),
+            history_limit: DEFAULT_SCROLLBACK_LIMIT,
+            view_offset: 0,
             batch_animations: BatchAnimations::default(),
         }
     }
@@ -391,11 +435,118 @@ impl Screen {
         self.cols = cols;
         self.rows = rows;
         self.dirty = vec![true; usize::from(rows)];
+        self.clamp_view();
     }
 
     fn index(&self, col: u16, row: u16) -> Option<usize> {
         (col < self.cols && row < self.rows)
             .then(|| usize::from(row) * usize::from(self.cols) + usize::from(col))
+    }
+
+    // ---- scrollback -------------------------------------------------------------
+
+    /// Lines of history kept.
+    pub fn scrollback_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Cells of history kept. Trailing blanks are trimmed, so this is well under
+    /// `scrollback_len() * cols`.
+    pub fn scrollback_cells(&self) -> usize {
+        self.history.iter().map(|line| line.cells.len()).sum()
+    }
+
+    pub fn set_scrollback_limit(&mut self, lines: usize) {
+        self.history_limit = lines;
+        while self.history.len() > self.history_limit {
+            self.history.pop_front();
+        }
+        self.clamp_view();
+    }
+
+    /// Lines above the live screen currently on show. 0 is the live bottom.
+    pub fn view_offset(&self) -> usize {
+        self.view_offset
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        self.view_offset == 0
+    }
+
+    /// Moves the viewport `delta` lines back through history (negative moves forward).
+    /// Returns the offset actually reached, which is clamped to what history exists.
+    pub fn scroll_view(&mut self, delta: isize) -> usize {
+        let target = self.view_offset.saturating_add_signed(delta);
+        self.set_view_offset(target)
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.set_view_offset(0);
+    }
+
+    fn set_view_offset(&mut self, offset: usize) -> usize {
+        let offset = offset.min(self.history.len());
+        if offset != self.view_offset {
+            self.view_offset = offset;
+            // Every visible row now shows different content.
+            self.dirty.fill(true);
+        }
+        self.view_offset
+    }
+
+    fn clamp_view(&mut self) {
+        let capped = self.view_offset.min(self.history.len());
+        self.set_view_offset(capped);
+    }
+
+    /// Copies row 0 into history, trimming the blank tail, before it is scrolled away.
+    fn push_history(&mut self, row: u16) {
+        if self.mode == ScreenMode::Alternate || self.history_limit == 0 {
+            return;
+        }
+        let base = usize::from(row) * usize::from(self.cols);
+        let full = &self.cells[base..base + usize::from(self.cols)];
+        // A cell is worth keeping if it draws anything: a character, a background, or a
+        // decoration. `written` is not enough — an erased cell is written but blank.
+        let keep = full
+            .iter()
+            .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & ATTR_MASK != 0)
+            .map_or(0, |last| last + 1);
+
+        let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
+            .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
+
+        if self.history.len() == self.history_limit {
+            self.history.pop_front();
+            // The view is anchored to a line that no longer exists; shift with it.
+            self.view_offset = self.view_offset.saturating_sub(1);
+        }
+        self.history.push_back(HistoryLine {
+            cells: full[..keep].to_vec().into_boxed_slice(),
+            marks,
+        });
+        // Reading history while output arrives must not yank the view: hold the same
+        // content on screen and let the live rows move under it.
+        if self.view_offset > 0 {
+            self.view_offset = (self.view_offset + 1).min(self.history.len());
+        }
+    }
+
+    /// The cell at a viewport position, reading history for rows scrolled above the
+    /// live screen.
+    fn view_cell(&self, col: u16, row: u16) -> Option<(Cell, Marks)> {
+        if col >= self.cols || row >= self.rows {
+            return None;
+        }
+        let offset = self.view_offset;
+        if usize::from(row) < offset {
+            let index = self.history.len() - offset + usize::from(row);
+            let line = self.history.get(index)?;
+            return Some((line.cell(col, self.default_fg), line.marks(col)));
+        }
+        let live_row = row - offset as u16;
+        let index = self.index(col, live_row)?;
+        Some((self.cells[index], self.marks_at(index)))
     }
 
     // ---- combining marks -------------------------------------------------------
@@ -671,6 +822,13 @@ impl Screen {
         let cols = usize::from(self.cols);
         let height = bottom - top + 1;
         let n = n.min(height);
+        // Only a scroll of the whole screen makes history. A scroll inside a region is
+        // an application moving its own content around.
+        if top == 0 && bottom == self.rows - 1 {
+            for row in 0..n {
+                self.push_history(row);
+            }
+        }
         let moved = height - n;
         for offset in 0..moved {
             let row = top + offset;
@@ -762,8 +920,26 @@ impl Screen {
         rows
     }
 
+    /// Rows of the **viewport** that need redrawing.
+    ///
+    /// Damage is recorded against live-screen rows, which is what every writer here
+    /// knows about. Those indices only name viewport rows while the view is at the
+    /// bottom; scrolled back, live row *n* is at viewport row *n + offset*, or off the
+    /// bottom of the view entirely, and reporting the live index would have the renderer
+    /// rebuild the wrong row and leave the changed one stale.
+    ///
+    /// Rather than map each index — output can also push a line into history and slide
+    /// everything, which is not a per-row shift — a scrolled view reports every row.
+    /// It is a transient state a human is holding open, not a hot path.
     pub fn take_dirty_rows_into(&mut self, rows: &mut Vec<u16>) {
         rows.clear();
+        if self.view_offset > 0 {
+            if self.dirty.iter().any(|&d| d) {
+                rows.extend(0..self.rows);
+            }
+            self.dirty.fill(false);
+            return;
+        }
         rows.extend(
             self.dirty
                 .iter()
@@ -788,8 +964,7 @@ impl GridSource for Screen {
     }
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
-        let index = self.index(col, row)?;
-        let cell = self.cells[index];
+        let (cell, marks) = self.view_cell(col, row)?;
         // "Nothing here" means no glyph, no background, no decoration, and not a
         // continuation column:
         //
@@ -807,8 +982,220 @@ impl GridSource for Screen {
             bg: cell.bg,
             flags: cell.flags,
             birth_ms: cell.birth_ms,
-            marks: self.marks_at(index),
+            marks,
         })
+    }
+}
+
+#[cfg(test)]
+mod scrollback_tests {
+    use super::*;
+
+    const FG: u32 = 0xffff_ffff;
+
+    fn screen() -> Screen {
+        Screen::new(10, 3, FG)
+    }
+
+    /// The text of one visible row, trailing blanks trimmed.
+    fn line(s: &Screen, row: u16) -> String {
+        let text: String = (0..s.cols())
+            .map(|col| s.cell(col, row).map_or(' ', |c| c.ch))
+            .collect();
+        text.trim_end().to_string()
+    }
+
+    fn fill(s: &mut Screen, rows: &[&str]) {
+        for (i, text) in rows.iter().enumerate() {
+            s.write_row(i as u16, text, 100);
+        }
+    }
+
+    #[test]
+    fn a_line_scrolled_off_the_top_is_kept() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        assert_eq!(s.scrollback_len(), 0);
+
+        s.scroll_up(0, 2, 1, 0);
+        assert_eq!(s.scrollback_len(), 1);
+        assert_eq!(line(&s, 0), "two", "the live screen shifted up");
+    }
+
+    #[test]
+    fn scrolling_the_view_back_shows_the_kept_line() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+
+        assert_eq!(s.scroll_view(1), 1, "one line of history to show");
+        assert_eq!(line(&s, 0), "one", "the scrolled-off line is back on screen");
+        assert_eq!(line(&s, 1), "two");
+        assert_eq!(line(&s, 2), "three");
+    }
+
+    #[test]
+    fn the_view_cannot_scroll_past_the_oldest_line() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+
+        assert_eq!(s.scroll_view(100), 1, "clamped to what history exists");
+        assert_eq!(s.view_offset(), 1);
+    }
+
+    #[test]
+    fn scrolling_forward_returns_to_the_live_screen() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+        s.scroll_view(1);
+
+        s.scroll_view(-1);
+        assert_eq!(s.view_offset(), 0);
+        assert_eq!(line(&s, 0), "two");
+        assert!(s.is_at_bottom());
+    }
+
+    /// Output arriving while the user is reading history must not yank the view: the
+    /// content they are looking at stays where it is and the live screen moves under it.
+    #[test]
+    fn new_output_leaves_a_scrolled_view_on_the_same_content() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+        s.scroll_view(1);
+        assert_eq!(line(&s, 0), "one");
+
+        s.scroll_up(0, 2, 1, 0);
+        assert_eq!(
+            line(&s, 0),
+            "one",
+            "the view jumped when new output arrived"
+        );
+        assert_eq!(s.view_offset(), 2);
+    }
+
+    #[test]
+    fn returning_to_the_bottom_is_one_call() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+        s.scroll_view(1);
+        s.scroll_to_bottom();
+        assert!(s.is_at_bottom());
+        assert_eq!(line(&s, 0), "two");
+    }
+
+    /// The alternate screen is a full-screen application's own canvas. Its scrolling is
+    /// that application redrawing, not history.
+    #[test]
+    fn the_alternate_screen_keeps_no_history() {
+        let mut s = screen();
+        s.set_mode(ScreenMode::Alternate);
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+
+        assert_eq!(s.scrollback_len(), 0);
+        assert_eq!(s.scroll_view(5), 0, "nothing to scroll back to");
+    }
+
+    #[test]
+    fn history_is_capped_and_drops_the_oldest_first() {
+        let mut s = Screen::new(10, 3, FG);
+        s.set_scrollback_limit(4);
+        for i in 0..20 {
+            s.write_row(2, &format!("l{i}"), 100);
+            s.scroll_up(0, 2, 1, 0);
+        }
+        assert_eq!(s.scrollback_len(), 4);
+
+        // Each pass writes the bottom row and scrolls, so a line reaches history two
+        // passes after it is written: `l19` and `l18` are still on the live screen.
+        // With a limit of 4, history holds l14..=l17.
+        s.scroll_view(4);
+        assert_eq!(line(&s, 0), "l14", "the oldest kept line");
+        assert_eq!(line(&s, 1), "l15");
+        assert_eq!(line(&s, 2), "l16");
+    }
+
+    /// A terminal's history is mostly short lines in a wide window. Storing each at the
+    /// full width would cost several times more for nothing.
+    #[test]
+    fn a_stored_line_does_not_keep_its_trailing_blanks() {
+        let mut wide = Screen::new(200, 3, FG);
+        wide.write_row(0, "hi", 100);
+        wide.scroll_up(0, 2, 1, 0);
+        assert_eq!(wide.scrollback_cells(), 2, "the blank tail was stored");
+    }
+
+    #[test]
+    fn a_scrolled_view_still_reports_wide_pairs_and_marks() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put(2, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(2, 0, '\u{0301}');
+        s.scroll_up(0, 2, 1, 0);
+        s.scroll_view(1);
+
+        assert_eq!(s.cell(0, 0).unwrap().ch, '中');
+        assert!(s.cell(1, 0).unwrap().is_wide_trail());
+        assert_eq!(s.cell(2, 0).unwrap().marks[0], '\u{0301}');
+    }
+
+    /// Damage is recorded against **live** rows; the renderer reads back through the
+    /// viewport. Scrolled up, those are different rows — live row 2 might be showing at
+    /// viewport row 4, or not be on screen at all. Reporting the live index would have
+    /// the renderer rebuild the wrong row and leave the changed one stale.
+    #[test]
+    fn damage_while_scrolled_back_is_reported_against_what_is_on_screen() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+        s.scroll_view(1);
+        s.take_dirty_rows();
+
+        // Live row 2 is viewport row 2 + 1 offset = off the bottom of the view entirely.
+        s.write_row(2, "changed", 200);
+        let dirty = s.take_dirty_rows();
+
+        for row in &dirty {
+            assert!(
+                *row < s.rows(),
+                "row {row} is not a viewport row at all"
+            );
+        }
+        assert!(
+            !dirty.is_empty(),
+            "the change was dropped: nothing was reported as damaged"
+        );
+        // Whatever is reported must describe the viewport, so rebuilding exactly those
+        // rows reproduces the screen.
+        assert_eq!(
+            dirty,
+            (0..s.rows()).collect::<Vec<_>>(),
+            "a scrolled viewport cannot map live damage, so it must report everything"
+        );
+    }
+
+    #[test]
+    fn damage_at_the_bottom_is_still_precise_when_not_scrolled() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.take_dirty_rows();
+
+        s.write_row(1, "changed", 200);
+        assert_eq!(s.take_dirty_rows(), vec![1], "the live path must stay precise");
+    }
+
+    #[test]
+    fn a_resize_clamps_a_view_that_no_longer_fits() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+        s.scroll_up(0, 2, 1, 0);
+        s.scroll_view(1);
+        s.resize(10, 3);
+        assert!(s.view_offset() <= s.scrollback_len());
     }
 }
 

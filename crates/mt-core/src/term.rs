@@ -13,10 +13,46 @@ use crate::screen::{Screen, ScreenMode, flags};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
+use crate::mouse::Tracking;
 use crate::width::char_width;
 
 /// A transparent background means "the grid clear already painted this".
 const DEFAULT_BG: u32 = 0;
+
+/// Decodes standard base64, rejecting anything malformed rather than guessing.
+///
+/// Written out rather than pulled in: it is twenty lines, it is on the path of data an
+/// arbitrary program can write to the tty, and a dependency here would be a dependency
+/// in the crate that is deliberately free of them.
+fn decode_base64(input: &[u8]) -> Option<String> {
+    const INVALID: u8 = 0xff;
+    let value = |b: u8| match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => INVALID,
+    };
+
+    let trimmed: Vec<u8> = input.iter().copied().filter(|b| *b != b'=').collect();
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for byte in trimmed {
+        let v = value(byte);
+        if v == INVALID {
+            return None;
+        }
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pen {
@@ -74,6 +110,18 @@ pub struct TermState {
     wrap_pending: bool,
     autowrap: bool,
     pub cursor_visible: bool,
+    /// Which pointer events the child has asked to see. Inactive almost always, and
+    /// that is what leaves selection and wheel-scrolling to the terminal.
+    pub mouse: Tracking,
+    /// The most recent OSC 52 clipboard request, for the shell to act on.
+    pub clipboard_request: Option<String>,
+    /// The hyperlink OSC 8 last opened, or `None` between links.
+    ///
+    /// Tracked but not yet stored per cell: that needs an id in `Cell` or a side table
+    /// that moves with scrolling the way combining marks do, and without it there is
+    /// nothing to hit-test a click against. Parsing it here at least keeps the sequence
+    /// from being mistaken for text.
+    pub link: Option<String>,
     pub bracketed_paste: bool,
     /// DECCKM: cursor keys use SS3 instead of CSI while set.
     pub application_cursor: bool,
@@ -109,6 +157,9 @@ impl TermState {
             wrap_pending: false,
             autowrap: true,
             cursor_visible: true,
+            mouse: Tracking::default(),
+            clipboard_request: None,
+            link: None,
             bracketed_paste: false,
             application_cursor: false,
             title: String::new(),
@@ -577,6 +628,7 @@ impl Perform for Performer<'_> {
                         7 => t.autowrap = set,
                         25 => t.cursor_visible = set,
                         2004 => t.bracketed_paste = set,
+                        code if t.mouse.set_mode(code, set) => {}
                         1047 | 1049 => {
                             if set {
                                 t.enter_alternate();
@@ -627,6 +679,24 @@ impl Perform for Performer<'_> {
                         t.title.push_str(&title);
                         t.title_revision = t.title_revision.wrapping_add(1);
                     }
+                }
+            }
+            b"8" => {
+                // `OSC 8 ; params ; uri ST`. The uri is remembered as the pen's link
+                // and cleared by an empty one, exactly like an SGR attribute — which is
+                // what makes it survive line wraps and scrolling for free.
+                let uri = params.get(2).map(|u| String::from_utf8_lossy(u).into_owned());
+                t.link = uri.filter(|u| !u.is_empty());
+            }
+            b"52" => {
+                // `OSC 52 ; selection ; base64`. Only a *set* is honoured here; a read
+                // (`?`) would let any program that can write to the tty exfiltrate the
+                // clipboard, which is why it stays unimplemented rather than gated.
+                if let Some(data) = params.get(2)
+                    && *data != b"?"
+                    && let Some(text) = decode_base64(data)
+                {
+                    t.clipboard_request = Some(text);
                 }
             }
             b"133" => {
@@ -763,6 +833,85 @@ impl GridSource for Term {
             block: block.id,
             flags,
         }
+    }
+}
+
+#[cfg(test)]
+mod osc_and_mouse_tests {
+    use super::*;
+
+    fn feed(t: &mut Term, text: &str) {
+        t.advance(text.as_bytes(), 1000);
+    }
+
+    #[test]
+    fn the_three_mouse_modes_are_set_and_cleared_independently() {
+        let mut t = Term::new(20, 5);
+        assert!(!t.state.mouse.active());
+
+        feed(&mut t, "\x1b[?1000h\x1b[?1006h");
+        assert!(t.state.mouse.buttons && t.state.mouse.sgr);
+        assert!(!t.state.mouse.drag);
+
+        feed(&mut t, "\x1b[?1002h");
+        assert!(t.state.mouse.drag);
+
+        feed(&mut t, "\x1b[?1002l");
+        assert!(!t.state.mouse.drag);
+        assert!(t.state.mouse.buttons, "1002l must not clear 1000");
+        assert!(t.state.mouse.sgr);
+    }
+
+    /// The modes arrive in one sequence in practice, and a private-mode list must not
+    /// stop at the first parameter it does not recognize.
+    #[test]
+    fn a_combined_mode_sequence_sets_every_mode_in_it() {
+        let mut t = Term::new(20, 5);
+        feed(&mut t, "\x1b[?1000;1002;1006h");
+        assert!(t.state.mouse.buttons && t.state.mouse.drag && t.state.mouse.sgr);
+    }
+
+    #[test]
+    fn osc_52_decodes_a_clipboard_write() {
+        let mut t = Term::new(20, 5);
+        // "hello" in base64.
+        feed(&mut t, "\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(t.state.clipboard_request.as_deref(), Some("hello"));
+    }
+
+    /// A read request would let anything that can write to the tty exfiltrate the
+    /// clipboard, so it is not answered.
+    #[test]
+    fn osc_52_does_not_answer_a_read_request() {
+        let mut t = Term::new(20, 5);
+        feed(&mut t, "\x1b]52;c;?\x07");
+        assert_eq!(t.state.clipboard_request, None);
+    }
+
+    #[test]
+    fn osc_52_rejects_payloads_that_are_not_base64() {
+        let mut t = Term::new(20, 5);
+        feed(&mut t, "\x1b]52;c;not base64!!\x07");
+        assert_eq!(t.state.clipboard_request, None);
+    }
+
+    #[test]
+    fn osc_8_opens_and_closes_a_link_without_printing_it() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "\x1b]8;;https://example.com\x07text\x1b]8;;\x07");
+
+        assert_eq!(t.state.link, None, "the empty uri closes the link");
+        let line: String = (0..4)
+            .map(|c| t.cell(c, 0).map_or(' ', |x| x.ch))
+            .collect();
+        assert_eq!(line, "text", "the uri leaked into the grid");
+    }
+
+    #[test]
+    fn osc_8_remembers_the_uri_while_the_link_is_open() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "\x1b]8;;https://example.com\x07");
+        assert_eq!(t.state.link.as_deref(), Some("https://example.com"));
     }
 }
 

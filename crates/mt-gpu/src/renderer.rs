@@ -18,7 +18,8 @@ use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, FontError, Style};
 use mt_core::{
-    BatchAnimations, Deletion, GridSource, SemanticPhase, Session, Theme, WinSize, default_theme,
+    BatchAnimations, Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase,
+    Session, Theme, WinSize, default_theme, mouse,
 };
 
 use crate::cadence::Pacer;
@@ -209,6 +210,7 @@ pub struct Renderer {
     /// that a fresh allocation each time showed up as steady churn.
     deletions_scratch: Vec<Deletion>,
     query_scratch: Vec<char>,
+    mouse_scratch: Vec<u8>,
     row_chars_scratch: Vec<char>,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
     /// because the reachable subpixel buckets depend on the cell width and warming all
@@ -338,6 +340,7 @@ impl Renderer {
             changed_rows_scratch: Vec::new(),
             deletions_scratch: Vec::new(),
             query_scratch: Vec::new(),
+            mouse_scratch: Vec::new(),
             row_chars_scratch: Vec::new(),
             needs_warm: true,
             session: None,
@@ -494,6 +497,10 @@ impl Renderer {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
         }
+        // Typing means you want to see what you are typing. Every terminal snaps back
+        // to the live screen here, and a shell that echoed into a viewport you were not
+        // looking at would be unusable.
+        self.scroll_to_bottom(now);
         if text_deletion {
             self.input_decay.arm(now);
         }
@@ -501,6 +508,95 @@ impl Renderer {
             s.write(bytes);
         }
         self.cursor.note_keystroke(now);
+        self.pacer.note_activity(now);
+    }
+
+    /// Reports a pointer event to the child, if it asked to see them.
+    ///
+    /// Returns true when the report was sent, which is the caller's signal to leave the
+    /// gesture alone: a program running the mouse owns selection and scrolling too, and
+    /// the terminal doing both would fight it.
+    pub fn report_mouse(
+        &mut self,
+        kind: MouseEvent,
+        button: Button,
+        cell: (u16, u16),
+        modifiers: MouseModifiers,
+        now: f64,
+    ) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let tracking = session.mouse_tracking();
+        if !tracking.wants(kind) {
+            return false;
+        }
+        let mut out = std::mem::take(&mut self.mouse_scratch);
+        out.clear();
+        let sent = mouse::encode(tracking, kind, button, cell.0, cell.1, modifiers, &mut out);
+        if sent {
+            session.write(&out);
+            self.pacer.note_activity(now);
+        }
+        self.mouse_scratch = out;
+        sent
+    }
+
+    /// The caret's grid position, for placing something at it — the input method's
+    /// candidate window, for one.
+    pub fn cursor_cell(&self) -> (u16, u16) {
+        self.session.as_ref().map_or((0, 0), Session::cursor)
+    }
+
+    /// Whether the child is currently running the mouse.
+    pub fn mouse_tracking_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.mouse_tracking().active())
+    }
+
+    /// Takes a pending OSC 52 clipboard write for the shell to put on the pasteboard.
+    pub fn take_clipboard_request(&mut self) -> Option<String> {
+        self.session.as_mut()?.take_clipboard_request()
+    }
+
+    /// Moves the viewport through scrollback by whole lines. Returns whether anything
+    /// moved, so the caller can leave a wheel gesture that hit the end alone.
+    pub fn scroll_lines(&mut self, delta: isize, now: f64) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let before = session.view_offset();
+        let after = session.scroll_view(delta);
+        if after == before {
+            return false;
+        }
+        self.after_view_change(now);
+        true
+    }
+
+    pub fn scroll_to_bottom(&mut self, now: f64) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if session.is_at_bottom() {
+            return;
+        }
+        session.scroll_to_bottom();
+        self.after_view_change(now);
+    }
+
+    /// Whether the viewport is showing the live screen rather than history.
+    pub fn is_at_bottom(&self) -> bool {
+        self.session.as_ref().is_none_or(Session::is_at_bottom)
+    }
+
+    /// Every visible row shows different content after the viewport moves, so the whole
+    /// grid is rebuilt — cheaper than it sounds, and it is a user gesture, not a frame.
+    fn after_view_change(&mut self, now: f64) {
+        self.grid_dirty = true;
+        self.mark_dirty();
+        self.clear_selection(now);
         self.pacer.note_activity(now);
     }
 

@@ -4,6 +4,7 @@
 //! anywhere and run fast. The real `Term` lands at S4; what exists now is the seam it
 //! will plug into.
 
+pub mod mouse;
 pub mod pty;
 pub mod screen;
 pub mod semantic;
@@ -13,6 +14,7 @@ pub mod term;
 pub mod theme;
 pub mod width;
 
+pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, WinSize};
 pub use screen::{BatchAnimations, Deletion, Screen, ScreenMode, flags};
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};

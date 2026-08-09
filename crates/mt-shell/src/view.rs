@@ -12,22 +12,26 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
     NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSSearchField, NSSplitView,
-    NSSplitViewDividerStyle, NSView, NSWindow,
+    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop,
-    NSRunLoopCommonModes, NSSize, NSString,
+    MainThreadMarker, NSArray, NSNotFound, NSNotification, NSNotificationCenter, NSPoint, NSRange,
+    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
 };
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
 
 use mt_gpu::grid::TITLEBAR_POINTS;
-use mt_gpu::{DRAWABLE_FORMAT, Renderer};
+use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
 
 use crate::keys::{self, Modifiers};
 
 const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
+
+/// Grid lines per wheel notch. Three is the platform convention and what every other
+/// terminal on this machine does.
+const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
 
 #[derive(Clone, Copy)]
 struct SelectionOrigin {
@@ -97,6 +101,13 @@ pub struct Ivars {
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
     selection_dragging: Cell<bool>,
+    /// Sub-line remainder of a scroll gesture. A trackpad delivers fractions of a line
+    /// at a time; dropping them would make slow scrolling do nothing at all.
+    scroll_carry: Cell<f64>,
+    /// The composition in progress, if an input method has one open. Not drawn into the
+    /// grid — the input method shows it in its own window, positioned by
+    /// `firstRectForCharacterRange:`.
+    marked_text: RefCell<String>,
 }
 
 define_class!(
@@ -134,8 +145,157 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            guard("keyDown:", || self.on_key(event));
+            guard("keyDown:", || {
+                // Text keys go to the input method first, so a Japanese or Chinese
+                // source can compose. Editing keys never do: an input source must not
+                // get the chance to swallow Return or an arrow, and this module already
+                // has the right encoding for them.
+                if self.route_through_input_method(event) {
+                    return;
+                }
+                self.on_key(event);
+            });
         }
+
+    }
+
+    /// The protocol the input method talks to.
+    ///
+    /// Declared as a conformance rather than as loose methods: `NSTextInputContext`
+    /// checks `conformsToProtocol:`, so a class that merely responds to the selectors
+    /// is not offered a composition at all.
+    ///
+    /// `insertText:` is where a committed composition arrives — one call with the
+    /// finished text, however many keystrokes went into it — and
+    /// `firstRectForCharacterRange:` is what puts the candidate window under the caret
+    /// instead of in the corner of the screen.
+    unsafe impl NSTextInputClient for TerminalView {
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            !self.ivars().marked_text.borrow().is_empty()
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            let len = self.ivars().marked_text.borrow().chars().count();
+            if len == 0 {
+                NSRange::new(NSNotFound as usize, 0)
+            } else {
+                NSRange::new(0, len)
+            }
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            NSRange::new(NSNotFound as usize, 0)
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(
+            &self,
+            string: &AnyObject,
+            _selected: NSRange,
+            _replacement: NSRange,
+        ) {
+            guard("setMarkedText:", || {
+                *self.ivars().marked_text.borrow_mut() = text_of(string);
+            });
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            guard("unmarkText", || {
+                self.ivars().marked_text.borrow_mut().clear();
+            });
+        }
+
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+            guard("insertText:", || {
+                self.ivars().marked_text.borrow_mut().clear();
+                let text = text_of(string);
+                if text.is_empty() {
+                    return;
+                }
+                let now = current_time();
+                let iv = self.ivars();
+                let was_idle =
+                    iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
+                iv.renderer
+                    .borrow_mut()
+                    .send_input(text.as_bytes(), now, false);
+                if was_idle {
+                    self.render_now(now);
+                }
+            });
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes(&self) -> Retained<NSArray<NSString>> {
+            // No styled preedit: the composition is shown by the input method's own
+            // window, not drawn into the grid.
+            NSArray::new()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring(
+            &self,
+            _range: NSRange,
+            _actual: *mut NSRange,
+        ) -> Option<Retained<AnyObject>> {
+            None
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index_for_point(&self, _point: NSPoint) -> usize {
+            NSNotFound as usize
+        }
+
+        /// Where the input method should put its candidate window: at the caret, in
+        /// screen coordinates.
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect_for_range(&self, _range: NSRange, _actual: *mut NSRange) -> NSRect {
+            guard("firstRectForCharacterRange:", || {
+                let iv = self.ivars();
+                let (rect, scale) = {
+                    let renderer = iv.renderer.borrow();
+                    let layout = renderer.layout();
+                    let (col, row) = renderer.cursor_cell();
+                    let scale = layout.scale.max(1.0);
+                    (
+                        NSRect::new(
+                            NSPoint::new(
+                                layout.column_x(col) / scale,
+                                layout.row_y(row) / scale,
+                            ),
+                            NSSize::new(layout.cell_w / scale, layout.cell_h / scale),
+                        ),
+                        scale,
+                    )
+                };
+                let _ = scale;
+                // The grid's y runs down from the top; AppKit's runs up from the bottom.
+                let height = self.bounds().size.height;
+                let flipped = NSRect::new(
+                    NSPoint::new(rect.origin.x, height - rect.origin.y - rect.size.height),
+                    rect.size,
+                );
+                let in_window = self.convertRect_toView(flipped, None);
+                match self.window() {
+                    Some(window) => window.convertRectToScreen(in_window),
+                    None => in_window,
+                }
+            })
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, _selector: objc2::runtime::Sel) {
+            // Editing keys never reach the input method (see `key_down`), so anything
+            // arriving here is a command we have already handled or do not want.
+        }
+    }
+
+    impl TerminalView {
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
@@ -150,12 +310,27 @@ define_class!(
                     }
                     return;
                 }
+                let now = current_time();
+                // A program running the mouse owns the pointer: reporting the press and
+                // also starting a selection would have the terminal fighting it.
+                if let Some(cell) = cell
+                    && iv.renderer.borrow_mut().report_mouse(
+                        MouseEvent::Press,
+                        button_of(event),
+                        cell,
+                        modifiers_of(event),
+                        now,
+                    )
+                {
+                    iv.selection_origin.set(None);
+                    return;
+                }
                 iv.selection_origin.set(cell.map(|cell| SelectionOrigin {
                     point: [point.x, point.y],
                     cell,
                 }));
                 iv.selection_dragging.set(false);
-                iv.renderer.borrow_mut().clear_selection(current_time());
+                iv.renderer.borrow_mut().clear_selection(now);
             });
         }
 
@@ -163,6 +338,19 @@ define_class!(
         fn mouse_dragged(&self, event: &NSEvent) {
             guard("mouseDragged:", || {
                 let iv = self.ivars();
+                if iv.renderer.borrow().mouse_tracking_active() {
+                    let (_, Some(cell)) = self.event_grid_location(event) else {
+                        return;
+                    };
+                    iv.renderer.borrow_mut().report_mouse(
+                        MouseEvent::Drag,
+                        button_of(event),
+                        cell,
+                        modifiers_of(event),
+                        current_time(),
+                    );
+                    return;
+                }
                 let Some(origin) = iv.selection_origin.get() else {
                     return;
                 };
@@ -183,12 +371,107 @@ define_class!(
             });
         }
 
-        #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
-            guard("mouseUp:", || {
-                self.ivars().selection_origin.set(None);
-                self.ivars().selection_dragging.set(false);
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            guard("scrollWheel:", || {
+                let iv = self.ivars();
+                // A trackpad reports fractional pixel deltas at ~120 Hz; a wheel reports
+                // whole notches. Accumulating and taking whole lines is what makes both
+                // feel like the same gesture instead of one crawling and one jumping.
+                let raw = event.scrollingDeltaY();
+                let lines_delta = if event.hasPreciseScrollingDeltas() {
+                    // Already a distance: points of content, so divide by the row height
+                    // to get lines. The notch multiplier must not apply here or a
+                    // trackpad would scroll three times as far as the finger moved.
+                    let cell_h_points = {
+                        let renderer = iv.renderer.borrow();
+                        renderer.layout().cell_h / renderer.layout().scale
+                    };
+                    raw / cell_h_points.max(1.0)
+                } else {
+                    raw * SCROLL_LINES_PER_NOTCH
+                };
+
+                let carried = iv.scroll_carry.get() + lines_delta;
+                let lines = carried.trunc();
+                iv.scroll_carry.set(carried - lines);
+                if lines == 0.0 {
+                    return;
+                }
+
+                // A program running the mouse gets the wheel as button 4/5 events, one
+                // per line: that is what makes `less` and `man` scroll under the pointer
+                // rather than the terminal scrolling its own history behind them.
+                if iv.renderer.borrow().mouse_tracking_active() {
+                    let Some(cell) = self.event_grid_location(event).1 else {
+                        return;
+                    };
+                    let button = if lines > 0.0 {
+                        Button::WheelUp
+                    } else {
+                        Button::WheelDown
+                    };
+                    let modifiers = modifiers_of(event);
+                    let now = current_time();
+                    let mut renderer = iv.renderer.borrow_mut();
+                    for _ in 0..lines.abs() as u32 {
+                        renderer.report_mouse(MouseEvent::Wheel, button, cell, modifiers, now);
+                    }
+                    return;
+                }
+                // Positive deltaY is a push away from the user, which walks back through
+                // history.
+                iv.renderer
+                    .borrow_mut()
+                    .scroll_lines(lines as isize, current_time());
             });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            guard("mouseUp:", || {
+                let iv = self.ivars();
+                if iv.renderer.borrow().mouse_tracking_active()
+                    && let (_, Some(cell)) = self.event_grid_location(event)
+                {
+                    iv.renderer.borrow_mut().report_mouse(
+                        MouseEvent::Release,
+                        button_of(event),
+                        cell,
+                        modifiers_of(event),
+                        current_time(),
+                    );
+                }
+                iv.selection_origin.set(None);
+                iv.selection_dragging.set(false);
+            });
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            guard("rightMouseDown:", || self.report_button(event, MouseEvent::Press));
+        }
+
+        /// The matching release. Without it a program tracking button state sees the
+        /// right button stuck down forever, which is worse than never reporting it.
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            guard("rightMouseUp:", || self.report_button(event, MouseEvent::Release));
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            guard("rightMouseDragged:", || self.report_button(event, MouseEvent::Drag));
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            guard("otherMouseDown:", || self.report_button(event, MouseEvent::Press));
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            guard("otherMouseUp:", || self.report_button(event, MouseEvent::Release));
         }
 
         #[unsafe(method(searchChanged:))]
@@ -371,6 +654,8 @@ impl TerminalView {
             search,
             selection_origin: Cell::new(None),
             selection_dragging: Cell::new(false),
+            scroll_carry: Cell::new(0.0),
+            marked_text: RefCell::new(String::new()),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -530,6 +815,49 @@ impl TerminalView {
     ///
     /// Never coalesced into the frame loop, and it submits a frame immediately if the
     /// renderer was idle — that is the whole latency argument (RENDERER §10).
+    /// Reports a non-left button event, if the child asked for pointer events.
+    fn report_button(&self, event: &NSEvent, kind: MouseEvent) {
+        if let (_, Some(cell)) = self.event_grid_location(event) {
+            self.ivars().renderer.borrow_mut().report_mouse(
+                kind,
+                button_of(event),
+                cell,
+                modifiers_of(event),
+                current_time(),
+            );
+        }
+    }
+
+    /// Hands a key event to the input method, returning true when it was consumed.
+    ///
+    /// Text keys only. Once a composition is open every key belongs to it — including
+    /// Return, which commits rather than sending a carriage return — so marked text
+    /// overrides the editing-key exclusion.
+    fn route_through_input_method(&self, event: &NSEvent) -> bool {
+        let composing = !self.ivars().marked_text.borrow().is_empty();
+        if !composing {
+            let flags = event.modifierFlags();
+            // Option is excluded along with Command and Control: this terminal treats
+            // Option as Meta (`keys::encode`), so Option-f must send `ESC f` for
+            // readline's word motion. Handing it to the input method would compose `ƒ`
+            // and insert that instead. No input source needs Option to compose.
+            if flags.intersects(
+                NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Control
+                    | NSEventModifierFlags::Option,
+            ) {
+                return false;
+            }
+            if keys::is_editing_key(event.keyCode()) {
+                return false;
+            }
+        }
+        let Some(context) = self.inputContext() else {
+            return false;
+        };
+        context.handleEvent(event)
+    }
+
     fn on_key(&self, event: &NSEvent) {
         let flags = event.modifierFlags();
         let mods = Modifiers {
@@ -678,6 +1006,15 @@ impl TerminalView {
         }
         let mut renderer = iv.renderer.borrow_mut();
         renderer.poll_session(now);
+        // OSC 52: the child asked for something to be put on the pasteboard. Only a
+        // write is honoured — `mt-core` never answers a read, so nothing here can leak
+        // the clipboard back to a program that merely has the tty.
+        if let Some(text) = renderer.take_clipboard_request() {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            let string_type = unsafe { NSPasteboardTypeString };
+            pasteboard.setString_forType(&NSString::from_str(&text), string_type);
+        }
         if !renderer.pacer.should_render(now) {
             return;
         }
@@ -832,6 +1169,15 @@ impl TerminalView {
             renderer.pacer.note_activity(now);
         }
         renderer.poll_session(now);
+        // OSC 52: the child asked for something to be put on the pasteboard. Only a
+        // write is honoured — `mt-core` never answers a read, so nothing here can leak
+        // the clipboard back to a program that merely has the tty.
+        if let Some(text) = renderer.take_clipboard_request() {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            let string_type = unsafe { NSPasteboardTypeString };
+            pasteboard.setString_forType(&NSString::from_str(&text), string_type);
+        }
         if !renderer.pacer.should_render(now) {
             return;
         }
@@ -942,6 +1288,36 @@ fn reduce_motion() -> bool {
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.
 pub fn current_time() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
+}
+
+/// Which button an event names. AppKit reports it as a number; the protocol wants a
+/// name, and anything past the third is not expressible in a report.
+fn button_of(event: &NSEvent) -> Button {
+    match event.buttonNumber() {
+        1 => Button::Right,
+        2 => Button::Middle,
+        _ => Button::Left,
+    }
+}
+
+fn modifiers_of(event: &NSEvent) -> MouseModifiers {
+    let flags = event.modifierFlags();
+    MouseModifiers {
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        alt: flags.contains(NSEventModifierFlags::Option),
+        control: flags.contains(NSEventModifierFlags::Control),
+    }
+}
+
+/// The text of an `NSString` or `NSAttributedString`, which is what an input method
+/// may hand to `insertText:` or `setMarkedText:` — the protocol allows either.
+fn text_of(object: &AnyObject) -> String {
+    if let Some(string) = object.downcast_ref::<NSString>() {
+        return string.to_string();
+    }
+    // An attributed string answers `string` with its plain text.
+    let plain: Option<Retained<NSString>> = unsafe { msg_send![object, string] };
+    plain.map(|s| s.to_string()).unwrap_or_default()
 }
 
 fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> bool {
