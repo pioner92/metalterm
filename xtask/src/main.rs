@@ -10,6 +10,9 @@ use std::{env, fs};
 
 const APP_NAME: &str = "Metalterm";
 const BUNDLE_ID: &str = "dev.metalterm.Metalterm";
+/// Base name of the icon: `assets/icon/<ICON_NAME>.iconset` in, `<ICON_NAME>.icns` out,
+/// and the extensionless value `CFBundleIconFile` wants.
+const ICON_NAME: &str = "Filament";
 
 fn main() -> ExitCode {
     let task = env::args().nth(1).unwrap_or_default();
@@ -78,6 +81,8 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
     fs::copy(&metallib, resources.join("default.metallib"))
         .map_err(|e| format!("copying the metallib: {e}"))?;
 
+    build_icon(&root, &resources)?;
+
     // Ad-hoc signature. Real signing and notarization are a release concern, but an
     // unsigned bundle gets killed on some configurations, so sign now and cheaply.
     let status = Command::new("codesign")
@@ -119,6 +124,32 @@ fn find_metallib(root: &Path, profile: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no default.metallib under {}", build_dir.display()))
 }
 
+/// Compile the iconset into the bundle. Hard-errors like the metallib copy does: a
+/// bundle that quietly falls back to the generic Dock icon is worse than a failed build.
+fn build_icon(root: &Path, resources: &Path) -> Result<(), String> {
+    let iconset = root.join("assets/icon").join(format!("{ICON_NAME}.iconset"));
+    if !iconset.is_dir() {
+        return Err(format!("no iconset at {}", iconset.display()));
+    }
+
+    let icns = resources.join(format!("{ICON_NAME}.icns"));
+    let output = Command::new("iconutil")
+        .args(["-c", "icns", "-o"])
+        .arg(&icns)
+        .arg(&iconset)
+        .output()
+        .map_err(|e| format!("iconutil: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "iconutil failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
+}
+
 fn launch(app: &Path) -> Result<(), String> {
     let mut cmd = Command::new("open");
     cmd.arg("-W");
@@ -150,6 +181,7 @@ fn info_plist() -> String {
     <key>CFBundleDisplayName</key><string>{APP_NAME}</string>
     <key>CFBundleExecutable</key><string>{APP_NAME}</string>
     <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
+    <key>CFBundleIconFile</key><string>{ICON_NAME}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>{version}</string>
     <key>CFBundleVersion</key><string>{version}</string>

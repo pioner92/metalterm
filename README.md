@@ -37,8 +37,8 @@ cargo xtask bundle --release
 ```
 
 The bundle lands in `dist/Metalterm.app`. `build.rs` compiles `shaders/*.metal` into a
-single `default.metallib`; `xtask` copies it into `Contents/Resources` and ad-hoc signs
-the bundle.
+single `default.metallib`; `xtask` copies it into `Contents/Resources`, runs `iconutil`
+over `assets/icon/Filament.iconset` into the same place, and ad-hoc signs the bundle.
 
 ## Test
 
@@ -82,6 +82,7 @@ crates/mt-gpu      Metal: device, buffers, pipelines, frame graph, counters
 crates/mt-shell    AppKit: window, view, display link, input
 crates/mt-app      entry point
 shaders/           MSL, compiled to default.metallib by mt-gpu/build.rs
+assets/icon/       Filament.iconset, compiled to Filament.icns by xtask
 xtask/             bundling, signing, run
 ```
 
