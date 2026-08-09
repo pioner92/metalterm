@@ -97,9 +97,19 @@ pub fn run() {
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
 
-    window.center();
+    if !center_on_requested_screen_for_bring_up(&window, mtm) {
+        window.center();
+    }
     window.makeKeyAndOrderFront(None);
-    app.activate();
+    if std::env::var_os("MT_FORCE_ACTIVE").is_some() {
+        // Bring-up runs are launched from another foreground app. Keep their test
+        // window visible so macOS does not throttle its display link as occluded.
+        window.orderFrontRegardless();
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    } else {
+        app.activate();
+    }
 
     // Only now does the view have a screen, which is what the display link binds to.
     view.start_clock();
@@ -114,6 +124,44 @@ pub fn run() {
     }
 
     app.run();
+}
+
+/// Moves a bring-up window to an explicitly requested display before its display
+/// link is created. Normal launches retain AppKit's usual main-screen placement.
+fn center_on_requested_screen_for_bring_up(window: &NSWindow, mtm: MainThreadMarker) -> bool {
+    let prefer_fastest = std::env::var_os("MT_PREFER_MAX_REFRESH").is_some();
+    let prefer_slowest = std::env::var_os("MT_PREFER_MIN_REFRESH").is_some();
+    if !prefer_fastest && !prefer_slowest {
+        return false;
+    }
+
+    let screens = NSScreen::screens(mtm);
+    let screen = if prefer_fastest {
+        screens
+            .iter()
+            .max_by_key(|screen| screen.maximumFramesPerSecond())
+    } else {
+        screens
+            .iter()
+            .min_by_key(|screen| screen.maximumFramesPerSecond())
+    };
+    let Some(screen) = screen else {
+        return false;
+    };
+
+    let visible = screen.visibleFrame();
+    let size = window.frame().size;
+    window.setFrameOrigin(NSPoint::new(
+        visible.origin.x + (visible.size.width - size.width) * 0.5,
+        visible.origin.y + (visible.size.height - size.height) * 0.5,
+    ));
+    eprintln!(
+        "mt-shell: bring-up window placed on {:.0}x{:.0} screen at up to {} Hz",
+        screen.frame().size.width,
+        screen.frame().size.height,
+        screen.maximumFramesPerSecond()
+    );
+    true
 }
 
 fn make_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {

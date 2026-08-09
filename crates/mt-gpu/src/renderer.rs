@@ -282,7 +282,6 @@ pub struct Renderer {
     /// holding stale indices — every other tab drawing from it is too, and nothing else
     /// would tell them.
     seen_atlas_generation: u32,
-    last_frame_time: f64,
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
     pub theme: Theme,
     clear_srgb: [u8; 3],
@@ -400,7 +399,6 @@ impl Renderer {
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
             seen_atlas_generation: 0,
-            last_frame_time: 0.0,
             theme: default_theme(),
             clear_srgb: clear_color_srgb(),
             timers,
@@ -491,7 +489,6 @@ impl Renderer {
     pub fn start_clock(&mut self, now: f64) {
         self.clock = Clock::new(now);
         self.cursor.set_epoch(now);
-        self.last_frame_time = now;
     }
 
     /// Spawns the shell. Called once the grid has a real size, so the child is told the
@@ -637,6 +634,7 @@ impl Renderer {
     /// line therefore uploads a few hundred bytes a frame instead of the whole grid.
     fn apply_scroll(&mut self, now: f64, user_gesture: bool) {
         let placement = self.scroll.placement(self.layout.cell_h);
+        let previous_shift = self.scroll_shift;
         let reached = match &mut self.session {
             Some(session) => session.set_view_lines(placement.lines),
             None => 0,
@@ -645,18 +643,37 @@ impl Renderer {
         self.applied_scroll_lines = reached;
         self.scroll_shift = placement.shift;
 
+        if user_gesture {
+            self.clear_selection(now);
+        }
+
         if lines_changed {
             // Different content in every row: the instance buffer has to be rebuilt.
             self.grid_dirty = true;
             self.mark_dirty();
-        } else {
-            // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
-            // the one a smooth gesture spends almost all of its time on.
+        } else if self.fold_transition.is_some() {
+            // Preserve the existing behaviour for the rare overlap with a fold: the
+            // transition owns row positions, so rebuild its settled destination.
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
-        }
-        if user_gesture {
-            self.clear_selection(now);
+        } else if !self.grid_dirty {
+            // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
+            // the one a smooth gesture spends almost all of its time on. Every row and
+            // overlay receives the same delta; semantic metadata and search matches do
+            // not need to be rediscovered for each trackpad event.
+            let delta = (self.scroll_shift - previous_shift) as f32;
+            if delta != 0.0 {
+                for row in &mut self.rows {
+                    row.y += delta;
+                }
+                for overlay in &mut self.overlays {
+                    overlay.origin[1] += delta;
+                }
+                if !self.overlays.is_empty() {
+                    self.overlay_generation = self.overlay_generation.wrapping_add(1);
+                }
+                self.slot_dirty.mark_row_info();
+            }
         }
         self.pacer.note_activity(now);
     }
@@ -1433,38 +1450,16 @@ impl Renderer {
         Ok(())
     }
 
-    /// Waits for the slot the next frame will write, and resolves its GPU timestamps.
+    /// Prepares all CPU-side state and buffers for the next frame. Returns the CPU
+    /// timing origin when preparation succeeded.
     ///
-    /// Separate from `encode_frame`, and called **before** the drawable is acquired.
-    /// Blocking on the GPU while holding a drawable keeps that drawable out of the pool
-    /// for the whole stall, which makes the next `nextDrawable()` more likely to block
-    /// too — with `maximumDrawableCount(3)` and no next-drawable timeout, that feeds
-    /// back on itself. The wait almost never fires at three frames in flight; when it
-    /// does, it must not cost a drawable as well.
-    pub fn prepare_frame(&mut self) {
-        self.wait_for_slot(self.frame_index % FRAMES_IN_FLIGHT);
-    }
-
-    /// Encodes and presents one frame. `now` is the display link's timestamp.
-    ///
-    /// [`Self::prepare_frame`] must have run first: every buffer written below belongs
-    /// to `slot`, and the GPU may still be reading it until then.
-    pub fn encode_frame(&mut self, now: f64, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
-        let cpu_start = std::time::Instant::now();
+    /// Waiting for the GPU, advancing animation state, rebuilding a crossed scroll row,
+    /// and writing shared buffers can all take time. Doing them before command encoding
+    /// keeps the callback-to-present critical path explicit and measurable.
+    pub fn prepare_frame(&mut self, now: f64, frame_dt: f64) -> Option<std::time::Instant> {
         let slot = self.frame_index % FRAMES_IN_FLIGHT;
-
-        // Calling `prepare_frame` first is the contract, and the assert says so loudly
-        // in a debug build — a caller that skips it is holding a drawable it need not
-        // hold. But forgetting must not corrupt a frame in a release build, and the
-        // wait is idempotent (it takes the buffer out of `in_flight`), so it is repeated
-        // here rather than assumed.
-        debug_assert!(
-            self.in_flight[slot].is_none(),
-            "encode_frame without prepare_frame: slot {slot} is still in flight"
-        );
         self.wait_for_slot(slot);
-
-        let gpu_ms = self.timers[slot].last_ms();
+        let cpu_start = std::time::Instant::now();
 
         if now - self.last_resync > RESYNC_INTERVAL {
             for timer in &mut self.timers {
@@ -1474,8 +1469,10 @@ impl Renderer {
         }
 
         // ---- advance the animation state ----
-        let dt = (now - self.last_frame_time).clamp(0.0, 0.048);
-        self.last_frame_time = now;
+        // Supplied by consecutive display-link ticks, including ticks on which no frame
+        // was submitted. This prevents the first wheel frame after idle from consuming
+        // the entire idle gap and jumping several animation frames ahead.
+        let dt = frame_dt.clamp(0.0, 0.048);
         self.reveal_scale += (1.0 - self.reveal_scale) * (1.0 - (-dt * 4.5).exp()) as f32;
         // An eased scroll is an animation like any other: advanced on the frame clock so
         // it takes the same time whatever the display is doing.
@@ -1518,13 +1515,34 @@ impl Renderer {
             self.rebuild_grid();
         }
         self.advance_fold(now);
-        if self
-            .text
+        self.text
             .sync_overlays(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
-            .is_err()
-        {
-            return;
-        }
+            .ok()?;
+        self.upload_grid(slot).ok()?;
+        Some(cpu_start)
+    }
+
+    /// Encodes and presents one already-prepared frame. `now` is the display link's
+    /// timestamp, and `cpu_start` came from [`Self::prepare_frame`].
+    pub fn encode_frame(
+        &mut self,
+        now: f64,
+        cpu_start: std::time::Instant,
+        drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    ) {
+        let slot = self.frame_index % FRAMES_IN_FLIGHT;
+
+        // Calling `prepare_frame` first is the contract, and the assert says so loudly
+        // in a debug build. But forgetting must not corrupt a frame in a release build,
+        // and the wait is idempotent (it takes the buffer out of `in_flight`), so it is
+        // repeated here rather than assumed.
+        debug_assert!(
+            self.in_flight[slot].is_none(),
+            "encode_frame without prepare_frame: slot {slot} is still in flight"
+        );
+        self.wait_for_slot(slot);
+
+        let gpu_ms = self.timers[slot].last_ms();
 
         let Some(cb) = self.ctx.gpu.queue.commandBuffer() else {
             return;
@@ -1545,10 +1563,6 @@ impl Renderer {
             self.text
                 .upload_atlas_for_slot(&self.ctx.gpu, &blit, slot, &uploads);
             blit.endEncoding();
-        }
-
-        if self.upload_grid(slot).is_err() {
-            return;
         }
 
         // --- render pass: straight into the drawable (the fast path) ---

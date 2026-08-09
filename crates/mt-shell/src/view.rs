@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
     NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSSearchField, NSSplitView,
@@ -20,7 +20,10 @@ use objc2_foundation::{
     NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
 };
 use objc2_metal::MTLDevice;
-use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CALayer, CAMetalLayer, CATransaction};
+use objc2_quartz_core::{
+    CAFrameRateRange, CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
+    CAMetalDisplayLinkUpdate, CAMetalLayer, CATransaction,
+};
 
 use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
@@ -80,12 +83,17 @@ pub struct Ivars {
     last_timestamp: Cell<f64>,
     /// Set once the layer has a non-zero drawable size.
     sized: Cell<bool>,
-    link: RefCell<Option<Retained<CADisplayLink>>>,
+    link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
     /// Frames actually submitted, versus display-link callbacks received. The gap is
     /// the pacer doing its job.
     ticks: Cell<u64>,
     submitted: Cell<u64>,
     first_timestamp: Cell<f64>,
+    steady_first_timestamp: Cell<f64>,
+    steady_ticks: Cell<u64>,
+    /// Display-link intervals longer than 1.5 nominal frames after startup warm-up.
+    long_intervals: Cell<u64>,
+    max_interval: Cell<f64>,
     /// Wall-clock start of a bring-up run. The display-link timestamp cannot be used:
     /// it stays 0 if no callback ever arrives.
     start_wall: Cell<f64>,
@@ -225,15 +233,10 @@ define_class!(
                     return;
                 }
                 let now = current_time();
-                let iv = self.ivars();
-                let was_idle =
-                    iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
-                iv.renderer
+                self.ivars()
+                    .renderer
                     .borrow_mut()
                     .send_input(text.as_bytes(), now, false);
-                if was_idle {
-                    self.render_now(now);
-                }
             });
         }
 
@@ -609,11 +612,6 @@ define_class!(
             });
         }
 
-        #[unsafe(method(step:))]
-        fn step(&self, link: &CADisplayLink) {
-            guard("displayLink step:", || self.on_frame(link));
-        }
-
         #[unsafe(method(windowStateChanged:))]
         fn window_state_changed(&self, _note: &NSNotification) {
             guard("windowStateChanged:", || {
@@ -650,6 +648,17 @@ define_class!(
             guard("pumpSession", || self.on_model_pump());
         }
     }
+
+    unsafe impl CAMetalDisplayLinkDelegate for TerminalView {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn metal_display_link_needs_update(
+            &self,
+            _link: &CAMetalDisplayLink,
+            update: &CAMetalDisplayLinkUpdate,
+        ) {
+            guard("metalDisplayLink:needsUpdate:", || self.on_frame(update));
+        }
+    }
 );
 
 impl TerminalView {
@@ -673,6 +682,10 @@ impl TerminalView {
             ticks: Cell::new(0),
             submitted: Cell::new(0),
             first_timestamp: Cell::new(0.0),
+            steady_first_timestamp: Cell::new(0.0),
+            steady_ticks: Cell::new(0),
+            long_intervals: Cell::new(0),
+            max_interval: Cell::new(0.0),
             start_wall: Cell::new(0.0),
             run_seconds: std::env::var("MT_RUN_SECONDS")
                 .ok()
@@ -844,10 +857,6 @@ impl TerminalView {
         (point, cell)
     }
 
-    /// Translates a key press and writes it straight to the pty.
-    ///
-    /// Never coalesced into the frame loop, and it submits a frame immediately if the
-    /// renderer was idle — that is the whole latency argument (RENDERER §10).
     /// Reports a non-left button event, if the child asked for pointer events.
     fn report_button(&self, event: &NSEvent, kind: MouseEvent) {
         if let (_, Some(cell)) = self.event_grid_location(event) {
@@ -983,23 +992,17 @@ impl TerminalView {
         {
             let now = current_time();
             let iv = self.ivars();
-            let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
             let direction = if key_code == keys::vk::UP { -1 } else { 1 };
-            let handled = iv.renderer.borrow_mut().focus_command(direction, now);
-            if handled && was_idle {
-                self.render_now(now);
-            }
+            iv.renderer.borrow_mut().focus_command(direction, now);
             return;
         }
 
         if mods.command && !mods.control && !mods.option && key_code == keys::vk::RETURN {
             let now = current_time();
-            let iv = self.ivars();
-            let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
-            let handled = iv.renderer.borrow_mut().toggle_focused_fold(now);
-            if handled && was_idle {
-                self.render_now(now);
-            }
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .toggle_focused_fold(now);
             return;
         }
 
@@ -1010,60 +1013,11 @@ impl TerminalView {
         };
 
         let now = current_time();
-        let iv = self.ivars();
-
-        // Was the renderer asleep? Decide *before* the write, because `send_input`
-        // marks activity and would always make the answer "no".
-        let was_idle = iv.renderer.borrow().pacer.cadence(now) != mt_gpu::Cadence::Active;
-
         let text_deletion = keys::is_text_deletion(key_code, mods);
-        iv.renderer
+        self.ivars()
+            .renderer
             .borrow_mut()
             .send_input(&bytes, now, text_deletion);
-
-        if was_idle {
-            // Only wake a sleeping renderer (RENDERER §10). Submitting an extra frame
-            // while the display link is already running does the opposite of helping:
-            // with three drawables and vsync, the pool empties and `nextDrawable()`
-            // blocks the main thread — which is the thread handling keystrokes. That
-            // reads as laggy typing, which is exactly the symptom it was meant to cure.
-            self.render_now(now);
-        }
-    }
-
-    /// Submits a frame outside the display-link callback, to wake an idle renderer.
-    fn render_now(&self, now: f64) {
-        let iv = self.ivars();
-        if !iv.sized.get() {
-            return;
-        }
-        let mut renderer = iv.renderer.borrow_mut();
-        renderer.poll_session(now);
-        // OSC 52: the child asked for something to be put on the pasteboard. Only a
-        // write is honoured — `mt-core` never answers a read, so nothing here can leak
-        // the clipboard back to a program that merely has the tty.
-        if let Some(text) = renderer.take_clipboard_request() {
-            let pasteboard = NSPasteboard::generalPasteboard();
-            pasteboard.clearContents();
-            let string_type = unsafe { NSPasteboardTypeString };
-            pasteboard.setString_forType(&NSString::from_str(&text), string_type);
-        }
-        if !renderer.pacer.should_render(now) {
-            return;
-        }
-
-        // Same order as the display-link path, and for the same reason: every buffer
-        // `encode_frame` writes belongs to this slot, and the GPU may still be reading
-        // it. Waiting here rather than while holding a drawable also keeps a stall from
-        // costing the next acquisition (RENDERER §10).
-        renderer.prepare_frame();
-
-        let Some(drawable) = iv.layer.nextDrawable() else {
-            renderer.note_dropped_drawable();
-            return;
-        };
-        renderer.encode_frame(now, &drawable);
-        iv.submitted.set(iv.submitted.get() + 1);
     }
 
     /// Starts the animation clock, so the epoch is the first visible frame rather than
@@ -1133,32 +1087,37 @@ impl TerminalView {
 
     /// Starts the frame loop. Must be called **after** the window is on screen.
     ///
-    /// `NSView.displayLink(target:selector:)` binds to the display the view currently
-    /// occupies. Called from `viewDidMoveToWindow` — which runs during
-    /// `setContentView`, before the window has a screen — it returns a link that is
-    /// never bound and never fires. Measured: 0 ticks in 6 s.
+    /// A `CAMetalDisplayLink` binds to its layer's current display. Called from
+    /// `viewDidMoveToWindow` — which runs during `setContentView`, before the window
+    /// has a screen — it can bind to no display and never fire. Measured: 0 ticks in
+    /// 6 s.
     pub fn start_display_link(&self) {
         let iv = self.ivars();
         if iv.link.borrow().is_some() || self.window().is_none() {
             return;
         }
-        let target: &AnyObject = self.as_ref();
-        let link = unsafe { self.displayLinkWithTarget_selector(target, sel!(step:)) };
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &iv.layer);
+        let delegate: &ProtocolObject<dyn CAMetalDisplayLinkDelegate> =
+            ProtocolObject::from_ref(self);
+        link.setDelegate(Some(delegate));
+        // One frame gives this lightweight renderer the lowest input-to-photon latency;
+        // Apple only permits 1.0 or 2.0 here.
+        link.setPreferredFrameLatency(1.0);
 
         // Ask for the panel's full rate.
         //
-        // On a ProMotion display `CADisplayLink` is variable-rate, and with no stated
-        // preference the system settles it at 60 Hz — half the panel — because nothing
-        // told it otherwise. The pacer already decides *whether* to draw a frame, so a
-        // high ceiling costs nothing on an idle terminal: it only means that when there
-        // is something to show, there are twice as many moments to show it at. A scroll
-        // is exactly that case.
+        // The generic CADisplayLink previously settled at 60 Hz on this MacBook's
+        // ProMotion panel. The Metal-specific link follows this range and reaches the
+        // panel's full rate. The pacer still prevents command encoding and presentation
+        // when the terminal is idle; while active, the higher ceiling provides twice as
+        // many presentation opportunities.
         //
-        // `minimum` stays low so the system may still throttle when the pacer is not
-        // asking for frames; only `maximum` and `preferred` need to reach the panel.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        *iv.link.borrow_mut() = Some(link);
+        // Keep the lower bound flexible so the system may save power when appropriate;
+        // maximum and preferred still request the panel's full rate. A measured fixed
+        // 120...120 range did not eliminate the occasional 60 Hz ProMotion interval.
+        *iv.link.borrow_mut() = Some(link.clone());
         self.sync_frame_rate_range();
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
     }
 
     /// Asks the link for the rate of the display the window is actually on.
@@ -1238,7 +1197,7 @@ impl TerminalView {
         renderer.pacer.note_activity(current_time());
     }
 
-    fn on_frame(&self, link: &CADisplayLink) {
+    fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
         let iv = self.ivars();
         iv.ticks.set(iv.ticks.get() + 1);
 
@@ -1246,13 +1205,29 @@ impl TerminalView {
             return;
         }
 
-        let now = link.timestamp();
-        let target = link.targetTimestamp();
-        // A stalled frame must not teleport animations (RENDERER §1).
-        let _dt = (target - now).clamp(0.0, 0.048);
-        iv.last_timestamp.set(now);
-        if iv.first_timestamp.get() == 0.0 {
+        // Apple defines this as the animation timestamp for a CAMetalDisplayLink
+        // update. It stays correct when ProMotion changes cadence dynamically.
+        let now = update.targetPresentationTimestamp();
+        let nominal = 1.0 / f64::from(iv.last_refresh.get().max(1.0));
+        let previous = iv.last_timestamp.replace(now);
+        let frame_dt = display_frame_delta(previous, now, nominal);
+        let first = if iv.first_timestamp.get() == 0.0 {
             iv.first_timestamp.set(now);
+            now
+        } else {
+            iv.first_timestamp.get()
+        };
+        let warmed_up = now - first >= 0.5;
+        if warmed_up {
+            if iv.steady_first_timestamp.get() == 0.0 {
+                iv.steady_first_timestamp.set(now);
+            }
+            iv.steady_ticks.set(iv.steady_ticks.get() + 1);
+            let interval = now - previous;
+            iv.max_interval.set(iv.max_interval.get().max(interval));
+            if interval > nominal * 1.5 {
+                iv.long_intervals.set(iv.long_intervals.get() + 1);
+            }
         }
 
         let mut renderer = iv.renderer.borrow_mut();
@@ -1264,15 +1239,16 @@ impl TerminalView {
             renderer.pacer.note_activity(now);
         }
         // Synthetic trackpad drag, through the entry point a real gesture uses, so the
-        // measurement covers the path that actually runs. `last_timestamp` was already
-        // advanced above, so the frame interval comes from the link itself.
-        if let Some(rate) = iv.scroll_test {
-            let frame = (target - now).clamp(0.0, 0.05);
-            if !renderer.scroll_drag(rate * frame, now) {
-                // Reached the oldest line: start over, so the run keeps measuring
-                // scrolling rather than measuring a stuck viewport.
-                renderer.scroll_to_bottom(now);
-            }
+        // measurement covers the path that actually runs. The distance uses the same
+        // display interval as the animation state, so 60 and 120 Hz cover equal ground
+        // over equal wall-clock time.
+        if warmed_up
+            && let Some(rate) = iv.scroll_test
+            && !renderer.scroll_drag(rate * frame_dt, now)
+        {
+            // Reached the oldest line: start over, so the run keeps measuring
+            // scrolling rather than measuring a stuck viewport.
+            renderer.scroll_to_bottom(now);
         }
 
         renderer.poll_session(now);
@@ -1289,17 +1265,15 @@ impl TerminalView {
             return;
         }
 
-        // Wait out the GPU *before* taking a drawable, never while holding one
-        // (RENDERER §10). A stall that also parks a drawable makes the next
-        // acquisition block in turn.
-        renderer.prepare_frame();
-
-        let Some(drawable) = iv.layer.nextDrawable() else {
-            renderer.note_dropped_drawable();
+        // CAMetalDisplayLink already owns this update's drawable. Prepare immediately
+        // and commit before its targetTimestamp deadline; keeping this CPU section
+        // small is what preserves the one-frame latency requested above.
+        let Some(cpu_start) = renderer.prepare_frame(now, frame_dt) else {
             return;
         };
 
-        renderer.encode_frame(now, &drawable);
+        let drawable = update.drawable();
+        renderer.encode_frame(now, cpu_start, &drawable);
         iv.submitted.set(iv.submitted.get() + 1);
     }
 
@@ -1311,10 +1285,20 @@ impl TerminalView {
         let iv = self.ivars();
         let elapsed = (now - iv.start_wall.get()).max(f64::EPSILON);
         let (submitted, ticks) = (iv.submitted.get(), iv.ticks.get());
+        let steady_ticks = iv.steady_ticks.get();
+        let presentation_span = iv.last_timestamp.get() - iv.steady_first_timestamp.get();
+        let cadence_hz = if steady_ticks > 1 && presentation_span > 0.0 {
+            steady_ticks.saturating_sub(1) as f64 / presentation_span
+        } else {
+            0.0
+        };
         println!(
-            "elapsed {elapsed:.3}s · display link {ticks} ticks ({:.1} Hz) · \
+            "elapsed {elapsed:.3}s · display link {ticks} ticks \
+             ({:.1}/s wall · {cadence_hz:.1} Hz steady · {} long · {:.2} ms max) · \
              submitted {submitted} frames ({:.1} Hz) · skipped {}",
             ticks as f64 / elapsed,
+            iv.long_intervals.get(),
+            iv.max_interval.get() * 1_000.0,
             submitted as f64 / elapsed,
             ticks.saturating_sub(submitted),
         );
@@ -1368,11 +1352,8 @@ fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>)
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
     layer.setColorspace(srgb.as_deref());
 
-    // Left at the default `true`: `nextDrawable()` blocks rather than returning nil
-    // when the pool is exhausted. The handoff sets it false, which trades a stall for
-    // a dropped frame; revisit at S1's latency A/B rather than guessing now. The
-    // `note_dropped_drawable` path therefore fires on real nil returns only, which are
-    // rare — it is instrumentation, not the common case.
+    // CAMetalDisplayLink owns drawable acquisition and hands each update its drawable;
+    // no independent `nextDrawable()` call may compete with it on the main thread.
 }
 
 fn is_window_visible(window: &NSWindow) -> bool {
@@ -1393,6 +1374,23 @@ fn reduce_motion() -> bool {
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.
 pub fn current_time() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
+}
+
+/// Time represented by one display-link tick.
+///
+/// The link keeps ticking while the renderer is idle, so consecutive timestamps retain
+/// the real 8.33/16.67 ms cadence even when no frame was submitted. A long pause means
+/// the link itself stalled; use its next-target interval then instead of teleporting an
+/// animation by the whole gap.
+fn display_frame_delta(previous: f64, now: f64, nominal: f64) -> f64 {
+    const MAX_STEP: f64 = 0.048;
+    let nominal = nominal.clamp(0.0, MAX_STEP);
+    let observed = now - previous;
+    if previous > 0.0 && observed.is_finite() && (0.0..=MAX_STEP).contains(&observed) {
+        observed
+    } else {
+        nominal
+    }
 }
 
 /// Which button an event names. AppKit reports it as a number; the protocol wants a
@@ -1437,7 +1435,24 @@ fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{guard, panic_message, selection_drag_started, titlebar_contains_y};
+    use super::{
+        display_frame_delta, guard, panic_message, selection_drag_started,
+        titlebar_contains_y,
+    };
+
+    #[test]
+    fn display_delta_tracks_60_and_120_hz_ticks() {
+        let at_120 = display_frame_delta(10.0, 10.0 + 1.0 / 120.0, 1.0 / 120.0);
+        let at_60 = display_frame_delta(10.0, 10.0 + 1.0 / 60.0, 1.0 / 60.0);
+        assert!((at_120 - 1.0 / 120.0).abs() < 1e-9);
+        assert!((at_60 - 1.0 / 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_stale_display_timestamp_does_not_teleport_an_animation() {
+        let dt = display_frame_delta(1.0, 10.0, 1.0 / 120.0);
+        assert!((dt - 1.0 / 120.0).abs() < 1e-9);
+    }
 
     /// A swallowed panic that logs only its callback name is a bug report with the
     /// evidence removed.
