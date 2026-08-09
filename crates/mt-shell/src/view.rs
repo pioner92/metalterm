@@ -9,8 +9,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
-    NSSearchField, NSSplitView, NSSplitViewDividerStyle, NSView, NSWindow,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSSearchField, NSSplitView,
+    NSSplitViewDividerStyle, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -23,6 +24,14 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
 use mt_gpu::{DRAWABLE_FORMAT, Renderer};
 
 use crate::keys::{self, Modifiers};
+
+const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
+
+#[derive(Clone, Copy)]
+struct SelectionOrigin {
+    point: [f64; 2],
+    cell: (u16, u16),
+}
 
 /// Wraps a closure so a panic can never unwind across the Objective-C boundary
 /// (spec §6). A panic here is a bug, but tearing down the ObjC runtime mid-callback
@@ -62,6 +71,9 @@ pub struct Ivars {
     force_active: bool,
     model_pump_started: Cell<bool>,
     search: Retained<NSSearchField>,
+    /// The pointer-down location and cell, retained until the gesture becomes a drag.
+    selection_origin: Cell<Option<SelectionOrigin>>,
+    selection_dragging: Cell<bool>,
 }
 
 define_class!(
@@ -105,24 +117,46 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             guard("mouseDown:", || {
-                if let Some(cell) = self.event_grid_cell(event) {
-                    self.ivars()
-                        .renderer
-                        .borrow_mut()
-                        .begin_selection(cell, current_time());
-                }
+                let (point, cell) = self.event_grid_location(event);
+                let iv = self.ivars();
+                iv.selection_origin.set(cell.map(|cell| SelectionOrigin {
+                    point: [point.x, point.y],
+                    cell,
+                }));
+                iv.selection_dragging.set(false);
+                iv.renderer.borrow_mut().clear_selection(current_time());
             });
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             guard("mouseDragged:", || {
-                if let Some(cell) = self.event_grid_cell(event) {
-                    self.ivars()
-                        .renderer
-                        .borrow_mut()
-                        .update_selection(cell, current_time());
+                let iv = self.ivars();
+                let Some(origin) = iv.selection_origin.get() else {
+                    return;
+                };
+                let (point, Some(cell)) = self.event_grid_location(event) else {
+                    return;
+                };
+                if !iv.selection_dragging.get()
+                    && !selection_drag_started(origin.point, [point.x, point.y])
+                {
+                    return;
                 }
+                let now = current_time();
+                let mut renderer = iv.renderer.borrow_mut();
+                if !iv.selection_dragging.replace(true) {
+                    renderer.begin_selection(origin.cell, now);
+                }
+                renderer.update_selection(cell, now);
+            });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            guard("mouseUp:", || {
+                self.ivars().selection_origin.set(None);
+                self.ivars().selection_dragging.set(false);
             });
         }
 
@@ -151,33 +185,43 @@ define_class!(
                     .renderer
                     .borrow_mut()
                     .toggle_effect(effect, current_time());
+                sender.setState(if self.ivars().renderer.borrow().effect_enabled(effect) {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
             });
         }
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             let flags = event.modifierFlags();
-            let command = flags.contains(NSEventModifierFlags::Command);
+            let mods = Modifiers {
+                control: flags.contains(NSEventModifierFlags::Control),
+                option: flags.contains(NSEventModifierFlags::Option),
+                shift: flags.contains(NSEventModifierFlags::Shift),
+                command: flags.contains(NSEventModifierFlags::Command),
+            };
             let chars = event
                 .charactersIgnoringModifiers()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
             let key_code = event.keyCode();
-            let plain_command = command
+            let plain_command = mods.command
                 && !flags.intersects(
                     NSEventModifierFlags::Control | NSEventModifierFlags::Option,
                 );
-            let shifted = flags.contains(NSEventModifierFlags::Shift);
-            let handled = plain_command
-                && (matches!(
-                    key_code,
-                    keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
-                ) || matches!(chars.to_ascii_lowercase().as_str(), "f" | "c" | "v" | "t")
-                    || shifted
-                        && matches!(
-                            chars.to_ascii_lowercase().as_str(),
-                            "p" | "d" | "[" | "]"
-                        ));
+            let handled = keys::is_command_editing_shortcut(key_code, mods)
+                || plain_command
+                    && (matches!(
+                        key_code,
+                        keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
+                    ) || matches!(chars.to_ascii_lowercase().as_str(), "f" | "c" | "v" | "t")
+                        || mods.shift
+                            && matches!(
+                                chars.to_ascii_lowercase().as_str(),
+                                "p" | "d" | "[" | "]"
+                            ));
             if handled {
                 guard("performKeyEquivalent:", || self.on_key(event));
             }
@@ -294,6 +338,8 @@ impl TerminalView {
             force_active: std::env::var("MT_FORCE_ACTIVE").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
             search,
+            selection_origin: Cell::new(None),
+            selection_dragging: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -370,12 +416,12 @@ impl TerminalView {
             return;
         };
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Commands"));
-        for (title, tag) in [
-            ("Toggle morph", 1),
-            ("Toggle decay", 2),
-            ("Toggle command gutter", 3),
-            ("Toggle block depth", 4),
-            ("Toggle selective bloom", 5),
+        for (title, tag, effect) in [
+            ("Morph", 1, mt_gpu::fx::MORPH),
+            ("Decay", 2, mt_gpu::fx::DECAY),
+            ("Command gutter", 3, mt_gpu::fx::BLOCKS),
+            ("Block depth", 4, mt_gpu::fx::DEPTH),
+            ("Selective bloom", 5, mt_gpu::fx::BLOOM),
         ] {
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -386,6 +432,11 @@ impl TerminalView {
                 )
             };
             item.setTag(tag);
+            item.setState(if self.ivars().renderer.borrow().effect_enabled(effect) {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
             unsafe { item.setTarget(Some(self)) };
             menu.addItem(&item);
         }
@@ -427,16 +478,18 @@ impl TerminalView {
         second.start_display_link();
     }
 
-    fn event_grid_cell(&self, event: &NSEvent) -> Option<(u16, u16)> {
+    fn event_grid_location(&self, event: &NSEvent) -> (NSPoint, Option<(u16, u16)>) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let bounds = self.bounds();
         let scale = self
             .window()
             .map_or(2.0, |window| window.backingScaleFactor());
-        self.ivars()
+        let cell = self
+            .ivars()
             .renderer
             .borrow()
-            .grid_cell_at(point.x * scale, (bounds.size.height - point.y) * scale)
+            .grid_cell_at(point.x * scale, (bounds.size.height - point.y) * scale);
+        (point, cell)
     }
 
     /// Translates a key press and writes it straight to the pty.
@@ -852,4 +905,22 @@ fn reduce_motion() -> bool {
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.
 pub fn current_time() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
+}
+
+fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> bool {
+    let dx = current[0] - origin[0];
+    let dy = current[1] - origin[1];
+    dx * dx + dy * dy >= SELECTION_DRAG_THRESHOLD_POINTS * SELECTION_DRAG_THRESHOLD_POINTS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection_drag_started;
+
+    #[test]
+    fn selection_requires_a_real_pointer_drag() {
+        assert!(!selection_drag_started([100.0, 80.0], [100.0, 80.0]));
+        assert!(!selection_drag_started([100.0, 80.0], [102.0, 82.0]));
+        assert!(selection_drag_started([100.0, 80.0], [103.0, 80.0]));
+    }
 }

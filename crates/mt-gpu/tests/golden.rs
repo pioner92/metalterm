@@ -744,3 +744,54 @@ fn clearing_the_flash_bit_disables_the_pass() {
         "clearing the FLASH bit did not disable the pass"
     );
 }
+
+/// Block depth must create a visible text hierarchy without painting block backgrounds.
+#[test]
+fn block_depth_dims_only_the_text() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let owned = vec!["MMMM".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    let mut cells = Vec::new();
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    let mut rows = h.layout.row_infos();
+    rows[0].block = 1;
+    h.flush_atlas();
+
+    let sample = |h: &mut TextHarness, mask: u32| {
+        h.text.begin_frame();
+        h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
+        h.text.write_rows(&h.gpu, &rows).unwrap();
+        h.text.write_instances(&h.gpu, 0, &cells).unwrap();
+
+        let mut uniforms = h.layout.uniforms();
+        uniforms.time_ms = SETTLED_MS;
+        uniforms.flags_mask = mask;
+        uniforms.semantic_block = 2;
+        let count = cells.len();
+        h.target.render(&h.gpu, black(), |enc| {
+            h.text.encode(enc, 0, count, &uniforms);
+        });
+        let pixels = h.target.read_bgra8();
+        let ink = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).sum::<u64>();
+        let x = (h.layout.column_x(6) + h.layout.cell_w / 2.0) as usize;
+        let y = (h.layout.row_y(0) + h.layout.cell_h / 2.0) as usize;
+        (ink, h.target.pixel(&pixels, x, y))
+    };
+
+    let enabled = sample(&mut h, mt_gpu::fx::ALL);
+    let disabled = sample(&mut h, mt_gpu::fx::ALL & !mt_gpu::fx::DEPTH);
+    assert!(
+        enabled.0 * 100 < disabled.0 * 95,
+        "depth did not visibly dim old text: {} -> {}",
+        disabled.0,
+        enabled.0,
+    );
+    assert_eq!(
+        enabled.1, disabled.1,
+        "depth changed a blank background pixel"
+    );
+}

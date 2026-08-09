@@ -519,6 +519,16 @@ impl Renderer {
         self.pacer.note_activity(now);
     }
 
+    pub fn clear_selection(&mut self, now: f64) {
+        let had_anchor = self.selection_anchor.take().is_some();
+        let had_head = self.selection_head.take().is_some();
+        if !had_anchor && !had_head {
+            return;
+        }
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
     pub fn update_selection(&mut self, cell: (u16, u16), now: f64) {
         if self.selection_anchor.is_none() || self.selection_head == Some(cell) {
             return;
@@ -541,6 +551,10 @@ impl Renderer {
     pub fn toggle_effect(&mut self, effect: u32, now: f64) {
         self.flags_mask ^= effect;
         self.pacer.note_activity(now);
+    }
+
+    pub fn effect_enabled(&self, effect: u32) -> bool {
+        self.flags_mask & effect != 0
     }
 
     /// Moves the command focus without sending an arrow key to the shell.

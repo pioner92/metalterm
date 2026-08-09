@@ -7,9 +7,11 @@
 /// which is still the canonical table for `NSEvent.keyCode`.
 pub mod vk {
     pub const RETURN: u16 = 0x24;
+    pub const KEYPAD_ENTER: u16 = 0x4C;
     pub const TAB: u16 = 0x30;
     pub const DELETE: u16 = 0x33; // Backspace
     pub const ESCAPE: u16 = 0x35;
+    pub const INSERT: u16 = 0x72; // Help / Insert on extended keyboards
     pub const FORWARD_DELETE: u16 = 0x75;
     pub const HOME: u16 = 0x73;
     pub const END: u16 = 0x77;
@@ -31,9 +33,17 @@ pub mod vk {
     pub const F10: u16 = 0x6D;
     pub const F11: u16 = 0x67;
     pub const F12: u16 = 0x6F;
+    pub const F13: u16 = 0x69;
+    pub const F14: u16 = 0x6B;
+    pub const F15: u16 = 0x71;
+    pub const F16: u16 = 0x6A;
+    pub const F17: u16 = 0x40;
+    pub const F18: u16 = 0x4F;
+    pub const F19: u16 = 0x50;
+    pub const F20: u16 = 0x5A;
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub control: bool,
     pub option: bool,
@@ -45,8 +55,21 @@ pub struct Modifiers {
 ///
 /// The byte sequence alone is not enough: DEL and CSI 3~ may also arrive from paste,
 /// automation, or application output. Decay is armed from the native key event only.
-pub fn is_text_deletion(key_code: u16, mods: Modifiers) -> bool {
-    !mods.command && matches!(key_code, vk::DELETE | vk::FORWARD_DELETE)
+pub fn is_text_deletion(key_code: u16, _mods: Modifiers) -> bool {
+    matches!(key_code, vk::DELETE | vk::FORWARD_DELETE)
+}
+
+/// Command-key editing bindings that belong to the shell rather than an app menu.
+///
+/// AppKit routes Command events through `performKeyEquivalent:` before `keyDown:`, so
+/// the view uses this predicate to retain the four macOS text-editing gestures.
+pub fn is_command_editing_shortcut(key_code: u16, mods: Modifiers) -> bool {
+    mods.command
+        && !mods.control
+        && matches!(
+            key_code,
+            vk::LEFT | vk::RIGHT | vk::DELETE | vk::FORWARD_DELETE
+        )
 }
 
 /// Translates a key press into bytes for the pty.
@@ -64,66 +87,15 @@ pub fn encode_with_cursor_mode(
     mods: Modifiers,
     application_cursor: bool,
 ) -> Option<Vec<u8>> {
+    if let Some(sequence) = command_editing_sequence(key_code, mods) {
+        return Some(sequence);
+    }
     if mods.command {
         return None;
     }
 
-    let named: Option<&[u8]> = match key_code {
-        vk::UP => Some(if application_cursor {
-            b"\x1bOA"
-        } else {
-            b"\x1b[A"
-        }),
-        vk::DOWN => Some(if application_cursor {
-            b"\x1bOB"
-        } else {
-            b"\x1b[B"
-        }),
-        vk::RIGHT => Some(if application_cursor {
-            b"\x1bOC"
-        } else {
-            b"\x1b[C"
-        }),
-        vk::LEFT => Some(if application_cursor {
-            b"\x1bOD"
-        } else {
-            b"\x1b[D"
-        }),
-        vk::HOME => Some(if application_cursor {
-            b"\x1bOH"
-        } else {
-            b"\x1b[H"
-        }),
-        vk::END => Some(if application_cursor {
-            b"\x1bOF"
-        } else {
-            b"\x1b[F"
-        }),
-        vk::PAGE_UP => Some(b"\x1b[5~"),
-        vk::PAGE_DOWN => Some(b"\x1b[6~"),
-        vk::FORWARD_DELETE => Some(b"\x1b[3~"),
-        // DEL, not BS: this is what `stty erase` defaults to on macOS, and sending
-        // 0x08 instead makes backspace stop working in readline.
-        vk::DELETE => Some(b"\x7f"),
-        vk::RETURN => Some(b"\r"),
-        vk::TAB => Some(if mods.shift { b"\x1b[Z" } else { b"\t" }),
-        vk::ESCAPE => Some(b"\x1b"),
-        vk::F1 => Some(b"\x1bOP"),
-        vk::F2 => Some(b"\x1bOQ"),
-        vk::F3 => Some(b"\x1bOR"),
-        vk::F4 => Some(b"\x1bOS"),
-        vk::F5 => Some(b"\x1b[15~"),
-        vk::F6 => Some(b"\x1b[17~"),
-        vk::F7 => Some(b"\x1b[18~"),
-        vk::F8 => Some(b"\x1b[19~"),
-        vk::F9 => Some(b"\x1b[20~"),
-        vk::F10 => Some(b"\x1b[21~"),
-        vk::F11 => Some(b"\x1b[23~"),
-        vk::F12 => Some(b"\x1b[24~"),
-        _ => None,
-    };
-    if let Some(bytes) = named {
-        return Some(bytes.to_vec());
+    if let Some(sequence) = named_key_sequence(key_code, mods, application_cursor) {
+        return Some(sequence);
     }
 
     let mut out = Vec::new();
@@ -131,6 +103,9 @@ pub fn encode_with_cursor_mode(
         if mods.control
             && let Some(c) = control_byte(ch)
         {
+            if mods.option {
+                out.push(0x1b);
+            }
             out.push(c);
             continue;
         }
@@ -145,17 +120,141 @@ pub fn encode_with_cursor_mode(
     (!out.is_empty()).then_some(out)
 }
 
+fn command_editing_sequence(key_code: u16, mods: Modifiers) -> Option<Vec<u8>> {
+    if !is_command_editing_shortcut(key_code, mods) {
+        return None;
+    }
+    let byte = match key_code {
+        vk::LEFT => 0x01,           // Ctrl-A: beginning of line
+        vk::RIGHT => 0x05,          // Ctrl-E: end of line
+        vk::DELETE => 0x15,         // Ctrl-U: discard line / to beginning
+        vk::FORWARD_DELETE => 0x0b, // Ctrl-K: delete to end of line
+        _ => return None,
+    };
+    Some(vec![byte])
+}
+
+fn named_key_sequence(key_code: u16, mods: Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
+    let sequence = match key_code {
+        vk::UP => cursor_key(b'A', mods, application_cursor),
+        vk::DOWN => cursor_key(b'B', mods, application_cursor),
+        vk::RIGHT if option_only(mods) => b"\x1bf".to_vec(),
+        vk::RIGHT => cursor_key(b'C', mods, application_cursor),
+        vk::LEFT if option_only(mods) => b"\x1bb".to_vec(),
+        vk::LEFT => cursor_key(b'D', mods, application_cursor),
+        vk::HOME => cursor_key(b'H', mods, application_cursor),
+        vk::END => cursor_key(b'F', mods, application_cursor),
+        vk::PAGE_UP => tilde_key(5, mods),
+        vk::PAGE_DOWN => tilde_key(6, mods),
+        vk::INSERT => tilde_key(2, mods),
+        vk::FORWARD_DELETE if option_only(mods) => b"\x1bd".to_vec(),
+        vk::FORWARD_DELETE => tilde_key(3, mods),
+        vk::DELETE => backspace_key(mods),
+        vk::RETURN | vk::KEYPAD_ENTER => meta_prefix(b"\r", mods.option),
+        vk::TAB if mods.shift && (mods.option || mods.control) => {
+            csi_key(1, b'Z', mods).expect("modified tab has a modifier")
+        }
+        vk::TAB if mods.shift => b"\x1b[Z".to_vec(),
+        vk::TAB => meta_prefix(b"\t", mods.option),
+        vk::ESCAPE => meta_prefix(b"\x1b", mods.option),
+        vk::F1 => function_key(b'P', mods),
+        vk::F2 => function_key(b'Q', mods),
+        vk::F3 => function_key(b'R', mods),
+        vk::F4 => function_key(b'S', mods),
+        vk::F5 => tilde_key(15, mods),
+        vk::F6 => tilde_key(17, mods),
+        vk::F7 => tilde_key(18, mods),
+        vk::F8 => tilde_key(19, mods),
+        vk::F9 => tilde_key(20, mods),
+        vk::F10 => tilde_key(21, mods),
+        vk::F11 => tilde_key(23, mods),
+        vk::F12 => tilde_key(24, mods),
+        vk::F13 => tilde_key(25, mods),
+        vk::F14 => tilde_key(26, mods),
+        vk::F15 => tilde_key(28, mods),
+        vk::F16 => tilde_key(29, mods),
+        vk::F17 => tilde_key(31, mods),
+        vk::F18 => tilde_key(32, mods),
+        vk::F19 => tilde_key(33, mods),
+        vk::F20 => tilde_key(34, mods),
+        _ => return None,
+    };
+    Some(sequence)
+}
+
+fn option_only(mods: Modifiers) -> bool {
+    mods.option && !mods.shift && !mods.control
+}
+
+fn backspace_key(mods: Modifiers) -> Vec<u8> {
+    if mods.option {
+        // ZLE/readline accept both Meta-DEL and Meta-Control-H for word deletion.
+        meta_prefix(if mods.control { b"\x08" } else { b"\x7f" }, true)
+    } else if mods.control {
+        // Apple Terminal documents Control-H as backward delete.
+        vec![0x08]
+    } else {
+        // DEL, not BS: this is what `stty erase` defaults to on macOS.
+        vec![0x7f]
+    }
+}
+
+fn cursor_key(final_byte: u8, mods: Modifiers, application_cursor: bool) -> Vec<u8> {
+    if let Some(sequence) = csi_key(1, final_byte, mods) {
+        sequence
+    } else if application_cursor {
+        vec![0x1b, b'O', final_byte]
+    } else {
+        vec![0x1b, b'[', final_byte]
+    }
+}
+
+fn function_key(final_byte: u8, mods: Modifiers) -> Vec<u8> {
+    csi_key(1, final_byte, mods).unwrap_or_else(|| vec![0x1b, b'O', final_byte])
+}
+
+fn tilde_key(parameter: u8, mods: Modifiers) -> Vec<u8> {
+    csi_key(parameter, b'~', mods).unwrap_or_else(|| {
+        let mut sequence = format!("\x1b[{parameter}").into_bytes();
+        sequence.push(b'~');
+        sequence
+    })
+}
+
+fn csi_key(parameter: u8, final_byte: u8, mods: Modifiers) -> Option<Vec<u8>> {
+    let modifier = xterm_modifier(mods)?;
+    let mut sequence = format!("\x1b[{parameter};{modifier}").into_bytes();
+    sequence.push(final_byte);
+    Some(sequence)
+}
+
+/// Xterm's modifier parameter: 1 + Shift + 2*Alt + 4*Control.
+fn xterm_modifier(mods: Modifiers) -> Option<u8> {
+    let bits = u8::from(mods.shift) + 2 * u8::from(mods.option) + 4 * u8::from(mods.control);
+    (bits != 0).then_some(bits + 1)
+}
+
+fn meta_prefix(bytes: &[u8], meta: bool) -> Vec<u8> {
+    let mut sequence = Vec::with_capacity(bytes.len() + usize::from(meta));
+    if meta {
+        sequence.push(0x1b);
+    }
+    sequence.extend_from_slice(bytes);
+    sequence
+}
+
 /// The C0 code for a Control combination, if there is one.
 fn control_byte(ch: char) -> Option<u8> {
     match ch {
         'a'..='z' => Some(ch as u8 - b'a' + 1),
         'A'..='Z' => Some(ch as u8 - b'A' + 1),
-        '@' | ' ' => Some(0),
-        '[' => Some(0x1b),
-        '\\' => Some(0x1c),
-        ']' => Some(0x1d),
-        '^' => Some(0x1e),
-        '_' | '?' => Some(0x1f),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '{' | '3' => Some(0x1b),
+        '\\' | '|' | '4' => Some(0x1c),
+        ']' | '}' | '5' => Some(0x1d),
+        '^' | '~' | '6' => Some(0x1e),
+        '_' | '/' | '7' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
         _ => None,
     }
 }
@@ -192,6 +291,15 @@ mod tests {
         }
     }
 
+    fn modified(shift: bool, option: bool, control: bool, command: bool) -> Modifiers {
+        Modifiers {
+            control,
+            option,
+            shift,
+            command,
+        }
+    }
+
     #[test]
     fn plain_characters_pass_through_as_utf8() {
         assert_eq!(encode(0, "a", plain()).unwrap(), b"a");
@@ -212,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn only_physical_delete_keys_arm_input_decay() {
+    fn every_physical_delete_key_arms_input_decay() {
         assert!(is_text_deletion(vk::DELETE, plain()));
         assert!(is_text_deletion(vk::FORWARD_DELETE, plain()));
         assert!(!is_text_deletion(vk::RETURN, plain()));
@@ -221,7 +329,7 @@ mod tests {
             command: true,
             ..plain()
         };
-        assert!(!is_text_deletion(vk::DELETE, command_delete));
+        assert!(is_text_deletion(vk::DELETE, command_delete));
     }
 
     #[test]
@@ -242,6 +350,140 @@ mod tests {
             encode_with_cursor_mode(vk::HOME, "", plain(), true).unwrap(),
             b"\x1bOH"
         );
+        assert_eq!(
+            encode_with_cursor_mode(vk::UP, "", modified(true, false, false, false), true,)
+                .unwrap(),
+            b"\x1b[1;2A",
+            "modified cursor keys use CSI even in DECCKM mode"
+        );
+    }
+
+    #[test]
+    fn macos_command_editing_shortcuts_map_to_shell_controls() {
+        let cmd = modified(false, false, false, true);
+        let cmd_shift = modified(true, false, false, true);
+
+        assert!(is_command_editing_shortcut(vk::LEFT, cmd));
+        assert_eq!(encode(vk::LEFT, "", cmd).unwrap(), &[0x01], "cmd-left");
+        assert_eq!(encode(vk::RIGHT, "", cmd).unwrap(), &[0x05], "cmd-right");
+        assert_eq!(
+            encode(vk::DELETE, "", cmd).unwrap(),
+            &[0x15],
+            "cmd-backspace"
+        );
+        assert_eq!(
+            encode(vk::FORWARD_DELETE, "", cmd).unwrap(),
+            &[0x0b],
+            "cmd-forward-delete"
+        );
+        assert_eq!(
+            encode(vk::LEFT, "", cmd_shift).unwrap(),
+            &[0x01],
+            "shift does not turn cmd-left into an unhandled app shortcut"
+        );
+    }
+
+    #[test]
+    fn option_editing_moves_and_deletes_by_word() {
+        let option = modified(false, true, false, false);
+        assert_eq!(encode(vk::LEFT, "", option).unwrap(), b"\x1bb");
+        assert_eq!(encode(vk::RIGHT, "", option).unwrap(), b"\x1bf");
+        assert_eq!(encode(vk::DELETE, "", option).unwrap(), b"\x1b\x7f");
+        assert_eq!(encode(vk::FORWARD_DELETE, "", option).unwrap(), b"\x1bd");
+        assert_eq!(
+            encode(vk::DELETE, "", modified(false, true, true, false),).unwrap(),
+            b"\x1b\x08"
+        );
+    }
+
+    #[test]
+    fn modified_navigation_uses_xterm_modifier_parameters() {
+        assert_eq!(
+            encode(vk::LEFT, "", modified(true, false, false, false)).unwrap(),
+            b"\x1b[1;2D",
+            "shift-left"
+        );
+        assert_eq!(
+            encode(vk::RIGHT, "", modified(false, false, true, false)).unwrap(),
+            b"\x1b[1;5C",
+            "control-right"
+        );
+        assert_eq!(
+            encode(vk::UP, "", modified(true, true, true, false)).unwrap(),
+            b"\x1b[1;8A",
+            "shift-option-control-up"
+        );
+        assert_eq!(
+            encode(vk::HOME, "", modified(true, false, false, false)).unwrap(),
+            b"\x1b[1;2H"
+        );
+        assert_eq!(
+            encode(vk::PAGE_UP, "", modified(false, true, false, false)).unwrap(),
+            b"\x1b[5;3~"
+        );
+        assert_eq!(
+            encode(vk::FORWARD_DELETE, "", modified(false, false, true, false),).unwrap(),
+            b"\x1b[3;5~"
+        );
+    }
+
+    #[test]
+    fn left_and_right_cover_the_full_terminal_modifier_matrix() {
+        let cases: &[(Modifiers, &[u8], &[u8])] = &[
+            (modified(false, false, false, false), b"\x1b[D", b"\x1b[C"),
+            (
+                modified(true, false, false, false),
+                b"\x1b[1;2D",
+                b"\x1b[1;2C",
+            ),
+            (modified(false, true, false, false), b"\x1bb", b"\x1bf"),
+            (
+                modified(true, true, false, false),
+                b"\x1b[1;4D",
+                b"\x1b[1;4C",
+            ),
+            (
+                modified(false, false, true, false),
+                b"\x1b[1;5D",
+                b"\x1b[1;5C",
+            ),
+            (
+                modified(true, false, true, false),
+                b"\x1b[1;6D",
+                b"\x1b[1;6C",
+            ),
+            (
+                modified(false, true, true, false),
+                b"\x1b[1;7D",
+                b"\x1b[1;7C",
+            ),
+            (
+                modified(true, true, true, false),
+                b"\x1b[1;8D",
+                b"\x1b[1;8C",
+            ),
+        ];
+        for &(mods, left, right) in cases {
+            assert_eq!(encode(vk::LEFT, "", mods).as_deref(), Some(left));
+            assert_eq!(encode(vk::RIGHT, "", mods).as_deref(), Some(right));
+        }
+    }
+
+    #[test]
+    fn backspace_covers_the_full_terminal_modifier_matrix() {
+        let cases: &[(Modifiers, &[u8])] = &[
+            (modified(false, false, false, false), b"\x7f"),
+            (modified(true, false, false, false), b"\x7f"),
+            (modified(false, true, false, false), b"\x1b\x7f"),
+            (modified(true, true, false, false), b"\x1b\x7f"),
+            (modified(false, false, true, false), b"\x08"),
+            (modified(true, false, true, false), b"\x08"),
+            (modified(false, true, true, false), b"\x1b\x08"),
+            (modified(true, true, true, false), b"\x1b\x08"),
+        ];
+        for &(mods, expected) in cases {
+            assert_eq!(encode(vk::DELETE, "", mods).as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -252,10 +494,20 @@ mod tests {
             (vk::F5, b"\x1b[15~"),
             (vk::F8, b"\x1b[19~"),
             (vk::F12, b"\x1b[24~"),
+            (vk::F20, b"\x1b[34~"),
         ];
         for &(key, sequence) in expected {
             assert_eq!(encode(key, "", plain()).as_deref(), Some(sequence));
         }
+
+        assert_eq!(
+            encode(vk::F1, "", modified(false, true, false, false)).unwrap(),
+            b"\x1b[1;3P"
+        );
+        assert_eq!(
+            encode(vk::F5, "", modified(true, false, false, false)).unwrap(),
+            b"\x1b[15;2~"
+        );
     }
 
     #[test]
@@ -277,6 +529,15 @@ mod tests {
         );
         assert_eq!(encode(0, "[", ctrl()).unwrap(), &[0x1b], "ctrl-[ is ESC");
         assert_eq!(encode(0, "\\", ctrl()).unwrap(), &[0x1c], "ctrl-\\ is quit");
+        assert_eq!(encode(0, "2", ctrl()).unwrap(), &[0x00]);
+        assert_eq!(encode(0, "6", ctrl()).unwrap(), &[0x1e]);
+        assert_eq!(encode(0, "?", ctrl()).unwrap(), &[0x7f]);
+    }
+
+    #[test]
+    fn option_control_prefixes_the_control_byte_with_escape() {
+        let mods = modified(false, true, true, false);
+        assert_eq!(encode(0, "a", mods).unwrap(), &[0x1b, 0x01]);
     }
 
     #[test]
@@ -310,6 +571,7 @@ mod tests {
         };
         assert_eq!(encode(0, "c", cmd), None, "cmd-c must not reach the shell");
         assert_eq!(encode(vk::RETURN, "\r", cmd), None);
+        assert!(!is_command_editing_shortcut(0, cmd));
     }
 
     #[test]

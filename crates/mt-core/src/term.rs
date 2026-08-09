@@ -665,7 +665,16 @@ impl GridSource for Term {
         else {
             return RowSemantic::default();
         };
-        if block.finished_at.is_some_and(|end| line > end.line) {
+        let cursor = self.state.semantic_point();
+        let end = block.finished_at.unwrap_or(cursor);
+        if line > end.line {
+            return RowSemantic::default();
+        }
+        // `B` is emitted immediately after the prompt, before the user has entered
+        // anything. Treat that zero-length input range as idle so an empty terminal
+        // does not show a command gutter beside the prompt.
+        if !block.is_complete() && block.output_start.is_none() && block.input_start == Some(cursor)
+        {
             return RowSemantic::default();
         }
 
@@ -978,6 +987,27 @@ mod tests {
         assert_eq!(block.duration_ms(), Some(75));
         assert_eq!(t.semantic_phase(), SemanticPhase::Complete);
         assert_eq!(t.semantic_revision(), 4);
+    }
+
+    #[test]
+    fn an_idle_prompt_does_not_fill_empty_rows_with_command_semantics() {
+        let mut t = term(20, 4);
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07", 100);
+
+        for row in 0..4 {
+            assert_eq!(t.row_semantic(row), RowSemantic::default());
+        }
+    }
+
+    #[test]
+    fn an_active_command_block_stops_at_the_cursor_line() {
+        let mut t = term(20, 4);
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo", 100);
+
+        assert_ne!(t.row_semantic(0).block, 0);
+        for row in 1..4 {
+            assert_eq!(t.row_semantic(row), RowSemantic::default());
+        }
     }
 
     #[test]

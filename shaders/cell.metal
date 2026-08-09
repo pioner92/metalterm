@@ -193,6 +193,16 @@ static inline float4 toClip(constant Uniforms& U, float2 p) {
                   0.0, 1.0);
 }
 
+static inline float semanticDepth(constant Uniforms& U, RowInfo row) {
+    if (!(U.flagsMask & FX_DEPTH)
+        || row.block == 0u
+        || U.semanticBlock <= row.block
+        || (row.packed & RF_FOCUSED)) {
+        return 0.0;
+    }
+    return min(5.0, float(U.semanticBlock - row.block));
+}
+
 // --------------------------------------------------------------- command gutter
 
 vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id]],
@@ -448,12 +458,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     out.glow = 0.0;
 
     float4 fg = unpackSrgb(ci.fg);
-    if ((U.flagsMask & FX_DEPTH)
-        && ri.block != 0u
-        && U.semanticBlock > ri.block
-        && !(ri.packed & RF_FOCUSED)) {
-        float depth = min(5.0, float(U.semanticBlock - ri.block));
-        alpha *= max(0.68, 1.0 - depth * 0.065);
+    float depth = semanticDepth(U, ri);
+    if (depth > 0.0) {
+        alpha *= max(0.58, 1.0 - depth * 0.14);
     }
     if ((U.flagsMask & FX_BLOOM)
         && ri.block == U.semanticBlock
