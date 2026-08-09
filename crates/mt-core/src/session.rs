@@ -358,6 +358,11 @@ impl Session {
         self.term.state.screen.take_deletions()
     }
 
+    /// Drains deletions into a caller-owned buffer, keeping both allocations.
+    pub fn take_deletions_into(&mut self, out: &mut Vec<Deletion>) {
+        self.term.state.screen.take_deletions_into(out);
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
         self.term.state.screen.take_dirty_rows()
     }

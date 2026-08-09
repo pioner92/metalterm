@@ -3,10 +3,12 @@
 
 pub mod atlas;
 pub mod font;
+pub mod fontset;
 pub mod packer;
 pub mod raster;
 
 pub use atlas::{ATLAS_SIZE, Atlas, BLANK_INDEX, GlyphEntry, GlyphKey, Upload};
 pub use font::{Font, FontError};
+pub use fontset::{FontId, FontSet, Resolved, STYLES, Style};
 pub use packer::ShelfPacker;
 pub use raster::{RasterGlyph, Rasterizer, SUBPIXEL_BUCKETS};

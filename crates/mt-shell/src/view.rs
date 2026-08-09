@@ -4,6 +4,7 @@
 //! (RENDERER §1).
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -21,6 +22,7 @@ use objc2_foundation::{
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalLayer, CATransaction};
 
+use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{DRAWABLE_FORMAT, Renderer};
 
 use crate::keys::{self, Modifiers};
@@ -33,14 +35,35 @@ struct SelectionOrigin {
     cell: (u16, u16),
 }
 
+/// The message a panic carried, from the payload `catch_unwind` hands back.
+///
+/// `panic!` produces a `&'static str` for a literal and a `String` once it formats
+/// arguments; anything else is a `panic_any` and only its type is knowable here.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
 /// Wraps a closure so a panic can never unwind across the Objective-C boundary
 /// (spec §6). A panic here is a bug, but tearing down the ObjC runtime mid-callback
 /// turns a bug into an unexplainable crash.
+///
+/// The payload is logged, not just the callback name: swallowing the message is what
+/// turns "a bug" into "an unexplainable bug". The default panic hook has already
+/// printed the location and, when `RUST_BACKTRACE` is set, the trace.
 fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
-        Err(_) => {
-            eprintln!("mt-shell: panic in {what}, swallowed at the ObjC boundary");
+        Err(payload) => {
+            eprintln!(
+                "mt-shell: panic in {what}, swallowed at the ObjC boundary: {}",
+                panic_message(payload.as_ref())
+            );
             T::default()
         }
     }
@@ -119,6 +142,14 @@ define_class!(
             guard("mouseDown:", || {
                 let (point, cell) = self.event_grid_location(event);
                 let iv = self.ivars();
+                if titlebar_contains_y(self.bounds().size.height, point.y) {
+                    iv.selection_origin.set(None);
+                    iv.selection_dragging.set(false);
+                    if let Some(window) = self.window() {
+                        window.performWindowDragWithEvent(event);
+                    }
+                    return;
+                }
                 iv.selection_origin.set(cell.map(|cell| SelectionOrigin {
                     point: [point.x, point.y],
                     cell,
@@ -313,7 +344,7 @@ define_class!(
 impl TerminalView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
-        configure_layer(&layer, &renderer.gpu.device);
+        configure_layer(&layer, &renderer.gpu().device);
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 28.0)),
@@ -453,7 +484,10 @@ impl TerminalView {
             return;
         };
         let Some(window) = self.window() else { return };
-        let renderer = match Renderer::new(window.backingScaleFactor()) {
+        // The split draws through the same context as its parent: same device, same
+        // pipelines, same 16 MB glyph atlas.
+        let ctx = Rc::clone(self.ivars().renderer.borrow().context());
+        let renderer = match Renderer::new(ctx, window.backingScaleFactor()) {
             Ok(renderer) => renderer,
             Err(error) => {
                 eprintln!("metalterm: could not create split: {error}");
@@ -802,8 +836,11 @@ impl TerminalView {
             return;
         }
 
-        // Acquire the drawable as late as possible and never block on it
-        // (RENDERER §10).
+        // Wait out the GPU *before* taking a drawable, never while holding one
+        // (RENDERER §10). A stall that also parks a drawable makes the next
+        // acquisition block in turn.
+        renderer.prepare_frame();
+
         let Some(drawable) = iv.layer.nextDrawable() else {
             renderer.note_dropped_drawable();
             return;
@@ -913,14 +950,53 @@ fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> bool {
     dx * dx + dy * dy >= SELECTION_DRAG_THRESHOLD_POINTS * SELECTION_DRAG_THRESHOLD_POINTS
 }
 
+fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
+    y >= (view_height - TITLEBAR_POINTS).max(0.0) && y <= view_height
+}
+
 #[cfg(test)]
 mod tests {
-    use super::selection_drag_started;
+    use super::{guard, panic_message, selection_drag_started, titlebar_contains_y};
+
+    /// A swallowed panic that logs only its callback name is a bug report with the
+    /// evidence removed.
+    #[test]
+    fn a_swallowed_panic_keeps_its_message() {
+        let literal = std::panic::catch_unwind(|| panic!("invariant broken")).unwrap_err();
+        assert_eq!(panic_message(literal.as_ref()), "invariant broken");
+
+        let formatted =
+            std::panic::catch_unwind(|| panic!("slot {} is still in flight", 2)).unwrap_err();
+        assert_eq!(panic_message(formatted.as_ref()), "slot 2 is still in flight");
+    }
+
+    #[test]
+    fn a_payload_that_is_not_a_string_is_described_rather_than_dropped() {
+        let odd = std::panic::catch_unwind(|| std::panic::panic_any(7u32)).unwrap_err();
+        assert_eq!(panic_message(odd.as_ref()), "<non-string panic payload>");
+    }
+
+    #[test]
+    fn a_panicking_callback_returns_the_default_instead_of_unwinding() {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let value: u32 = guard("test", || panic!("boom"));
+        std::panic::set_hook(hook);
+        assert_eq!(value, 0);
+    }
 
     #[test]
     fn selection_requires_a_real_pointer_drag() {
         assert!(!selection_drag_started([100.0, 80.0], [100.0, 80.0]));
         assert!(!selection_drag_started([100.0, 80.0], [102.0, 82.0]));
         assert!(selection_drag_started([100.0, 80.0], [103.0, 80.0]));
+    }
+
+    #[test]
+    fn only_the_top_titlebar_band_starts_a_window_drag() {
+        assert!(!titlebar_contains_y(772.0, 731.9));
+        assert!(titlebar_contains_y(772.0, 732.0));
+        assert!(titlebar_contains_y(772.0, 772.0));
+        assert!(!titlebar_contains_y(772.0, 772.1));
     }
 }

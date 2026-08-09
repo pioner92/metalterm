@@ -46,6 +46,7 @@ pub struct Font {
     descent: f64,
     underline_offset: f64,
     underline_thickness: f64,
+    strike_offset: f64,
 }
 
 impl Font {
@@ -74,6 +75,19 @@ impl Font {
         Ok(Self::from_ct(ct, family, size, scale))
     }
 
+    /// Wraps a face that is **not** the metrics authority: a bold or italic cut, or a
+    /// fallback font CoreText substituted.
+    ///
+    /// Its metrics are computed all the same — the rasterizer needs its baseline — but
+    /// the grid must never read `cell_width` from one of these. A CJK fallback has a
+    /// different advance, and deriving the column from it would make the grid's width
+    /// depend on which script happened to be on screen. `FontSet::primary` is the only
+    /// sanctioned source.
+    pub fn from_variant(ct: CTFont, size: f64, scale: f64) -> Self {
+        let family = ct.family_name();
+        Self::from_ct(ct, family, size, scale)
+    }
+
     fn from_ct(ct: CTFont, family: String, size: f64, scale: f64) -> Self {
         // cellWidth = advance("M"), fractional, do not round (DESIGN_TOKENS §2).
         let cell_width = advance_of(&ct, 'M').unwrap_or(size * 0.6);
@@ -91,6 +105,16 @@ impl Font {
         let underline_offset = snap(baseline - ct.underline_position(), scale);
         let underline_thickness = (ct.underline_thickness() * scale).round().max(1.0) / scale;
 
+        // Strike-through sits at half the x-height above the baseline, which is where
+        // it crosses lowercase text rather than skimming its top or bottom. Fonts do
+        // not publish a strike position the way they publish an underline one.
+        let x_height = if ct.x_height() > 0.0 {
+            ct.x_height()
+        } else {
+            ascent * 0.5
+        };
+        let strike_offset = snap(baseline - x_height / 2.0, scale);
+
         Self {
             ct,
             family,
@@ -103,6 +127,7 @@ impl Font {
             descent,
             underline_offset,
             underline_thickness,
+            strike_offset,
         }
     }
 
@@ -144,23 +169,27 @@ impl Font {
         self.underline_thickness
     }
 
+    /// Distance from the cell top down to the strike-through rule, in points.
+    pub fn strike_offset(&self) -> f64 {
+        self.strike_offset
+    }
+
     /// Maps a character to a glyph id, or `None` when this font has no glyph for it.
     ///
-    /// Characters outside the BMP need a surrogate pair; CoreText returns a glyph for
-    /// the leading unit only, so those are rejected here and handled by fallback later.
+    /// A codepoint above the BMP is two UTF-16 units and both must be handed over:
+    /// CoreText maps the pair to one glyph and reports it in the first position, with 0
+    /// in the second. Passing only the lead unit asks for an unpaired surrogate, which
+    /// no font maps — that is why every emoji used to look missing.
     pub fn glyph(&self, c: char) -> Option<u16> {
         let mut utf16 = [0u16; 2];
-        let encoded = c.encode_utf16(&mut utf16);
-        if encoded.len() != 1 {
-            return None;
-        }
-        let mut glyph = [0u16; 1];
+        let units = c.encode_utf16(&mut utf16).len();
+        let mut glyphs = [0u16; 2];
         let ok = unsafe {
             self.ct
-                .get_glyphs_for_characters(utf16.as_ptr(), glyph.as_mut_ptr(), 1)
+                .get_glyphs_for_characters(utf16.as_ptr(), glyphs.as_mut_ptr(), units as isize)
         };
         // Glyph 0 is .notdef — a miss, not a result.
-        (ok && glyph[0] != 0).then_some(glyph[0])
+        (ok && glyphs[0] != 0).then_some(glyphs[0])
     }
 
     pub fn bounding_rect(&self, glyph: u16) -> CGRect {
@@ -251,6 +280,24 @@ mod tests {
     }
 
     #[test]
+    fn the_rules_sit_where_they_belong_in_the_cell() {
+        let font = Font::new(15.0, 2.0).unwrap();
+        assert!(
+            font.strike_offset() < font.baseline(),
+            "strike-through must cross the glyph, not sit on the baseline"
+        );
+        assert!(
+            font.underline_offset() > font.baseline(),
+            "underline must sit below the baseline"
+        );
+        assert!(
+            font.underline_offset() < font.cell_height(),
+            "underline fell out of the cell"
+        );
+        assert!(font.underline_thickness() >= 1.0 / font.scale());
+    }
+
+    #[test]
     fn the_baseline_leaves_room_for_descenders() {
         let font = Font::new(15.0, 2.0).unwrap();
         assert!(font.baseline() > 0.0);
@@ -269,6 +316,22 @@ mod tests {
         assert!(font.glyph(' ').is_some());
         // U+E000 is a private-use codepoint no plain monospace font maps.
         assert!(font.glyph('\u{E000}').is_none());
+    }
+
+    /// A codepoint above the BMP needs both halves of its surrogate pair handed to
+    /// CoreText. Passing only the lead unit asks for an unpaired surrogate, which no
+    /// font maps — so every emoji looked "missing" regardless of the font.
+    #[test]
+    fn an_astral_codepoint_resolves_in_a_font_that_has_it() {
+        let Ok(font) = Font::with_family("Apple Color Emoji", 15.0, 2.0) else {
+            eprintln!("Apple Color Emoji unavailable; skipping");
+            return;
+        };
+        assert!(
+            font.glyph('🚀').is_some(),
+            "U+1F680 is in this font but did not resolve"
+        );
+        assert!(font.glyph('\u{10FFFF}').is_none(), "unassigned plane 16");
     }
 
     #[test]

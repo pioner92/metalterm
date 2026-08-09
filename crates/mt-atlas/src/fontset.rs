@@ -1,0 +1,402 @@
+//! The family of faces a terminal draws with, and the per-character resolution that
+//! picks one.
+//!
+//! Three things live here that cannot live in [`Font`](crate::font::Font):
+//!
+//! * **Faces.** Bold and italic are separate fonts, not a shader effect.
+//! * **Fallback.** No monospace font covers Unicode. A codepoint the primary family
+//!   lacks is looked up through CoreText's cascade, once, and remembered.
+//! * **Metrics authority.** Only the primary regular face defines the cell. A fallback
+//!   font has its own advance, and deriving the grid from it would make the column
+//!   width depend on which script happened to be on screen.
+//!
+//! Resolution is on the render path — once per cell per rebuild — so printable ASCII
+//! resolves through a direct table with no hashing and no round trip into CoreText.
+
+use std::collections::HashMap;
+
+use core_foundation::array::CFArray;
+use core_text::font::{cascade_list_for_languages, new_from_descriptor};
+use core_text::font_descriptor::{
+    CTFontDescriptor, CTFontSymbolicTraits, kCTFontBoldTrait, kCTFontItalicTrait,
+};
+
+use crate::font::{Font, FontError};
+
+/// CoreText's own last-ditch font. It maps *every* codepoint to a script-hint box, so
+/// it must be tried only after every real candidate — and it is why the cascade is
+/// walked explicitly here rather than delegated to `CTFontCreateForString`, which hands
+/// back `.LastResort` for CJK and emoji alike and would draw both as the same box.
+const LAST_RESORT: &str = ".LastResort";
+
+/// Which face of the family a cell asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Style {
+    #[default]
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+/// Number of distinct faces, and the length of every per-style table here.
+pub const STYLES: usize = 4;
+
+impl Style {
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The face a cell's bold and italic attributes name.
+    ///
+    /// Takes booleans rather than the attribute word: the bit layout is owned by
+    /// `mt-core`, and a fourth private copy of those constants is exactly how the
+    /// shader and the model drift apart.
+    #[inline]
+    pub const fn new(bold: bool, italic: bool) -> Self {
+        match (bold, italic) {
+            (false, false) => Self::Regular,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (true, true) => Self::BoldItalic,
+        }
+    }
+
+    const fn traits(self) -> CTFontSymbolicTraits {
+        match self {
+            Self::Regular => 0,
+            Self::Bold => kCTFontBoldTrait,
+            Self::Italic => kCTFontItalicTrait,
+            Self::BoldItalic => kCTFontBoldTrait | kCTFontItalicTrait,
+        }
+    }
+
+    pub const ALL: [Self; STYLES] = [Self::Regular, Self::Bold, Self::Italic, Self::BoldItalic];
+}
+
+/// Index into a [`FontSet`]'s fonts. Part of the atlas key: glyph ids are per-font, so
+/// two fonts in one atlas without this would silently share entries.
+pub type FontId = u16;
+
+/// Where a character was found. `glyph == 0` is .notdef — nothing has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Resolved {
+    pub font: FontId,
+    pub glyph: u16,
+}
+
+impl Resolved {
+    pub const MISSING: Self = Self { font: 0, glyph: 0 };
+
+    #[inline]
+    pub const fn found(self) -> Option<Self> {
+        if self.glyph == 0 { None } else { Some(self) }
+    }
+}
+
+/// Printable ASCII, the range the direct table covers.
+const ASCII_FIRST: u8 = b' ';
+const ASCII_LAST: u8 = b'~';
+const ASCII_COUNT: usize = (ASCII_LAST - ASCII_FIRST) as usize + 1;
+
+pub struct FontSet {
+    /// One per [`Style`]. A family without a real bold or italic reuses the regular
+    /// face rather than faking one — synthetic slanting looks worse than no slant.
+    faces: Vec<Font>,
+    /// Fallback faces, opened as new scripts appear. Never a metrics authority.
+    fallback: Vec<Font>,
+    /// The system cascade, in priority order. Descriptors are cheap; the fonts behind
+    /// them are not, so they are instantiated one at a time on demand.
+    cascade: CFArray<CTFontDescriptor>,
+    /// Position in `fallback` of each cascade entry that has been opened.
+    cascade_open: Vec<Option<u16>>,
+    /// Printable ASCII per style, resolved once at construction. This is the path
+    /// almost every cell takes, and it costs one array index.
+    ascii: Vec<[Resolved; ASCII_COUNT]>,
+    /// Everything else, resolved on first sight and remembered — including misses, so
+    /// a codepoint no font has is not re-queried on every frame.
+    other: HashMap<(char, Style), Resolved>,
+    size: f64,
+    scale: f64,
+}
+
+impl FontSet {
+    pub fn new(size: f64, scale: f64) -> Result<Self, FontError> {
+        let regular = Font::new(size, scale)?;
+        let faces: Vec<Font> = Style::ALL
+            .iter()
+            .map(|style| styled_face(&regular, *style, size, scale))
+            .collect();
+
+        let cascade = cascade_list_for_languages(regular.ct(), &CFArray::from_CFTypes(&[]));
+        let cascade_open = vec![None; cascade.len() as usize];
+
+        let mut set = Self {
+            faces,
+            fallback: Vec::new(),
+            cascade,
+            cascade_open,
+            ascii: vec![[Resolved::MISSING; ASCII_COUNT]; STYLES],
+            other: HashMap::new(),
+            size,
+            scale,
+        };
+        set.fill_ascii();
+        Ok(set)
+    }
+
+    fn fill_ascii(&mut self) {
+        for style in Style::ALL {
+            for i in 0..ASCII_COUNT {
+                let c = char::from(ASCII_FIRST + i as u8);
+                let id = style.index() as FontId;
+                let resolved = match self.faces[style.index()].glyph(c) {
+                    Some(glyph) => Resolved { font: id, glyph },
+                    None => Resolved::MISSING,
+                };
+                self.ascii[style.index()][i] = resolved;
+            }
+        }
+    }
+
+    /// The face the grid takes its metrics from. Nothing else may define the cell.
+    pub fn primary(&self) -> &Font {
+        &self.faces[Style::Regular.index()]
+    }
+
+    pub fn size(&self) -> f64 {
+        self.size
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// The font behind a [`FontId`]. Panics only on an id this set never issued.
+    pub fn font(&self, id: FontId) -> &Font {
+        let id = usize::from(id);
+        self.faces.get(id).unwrap_or_else(|| {
+            &self.fallback[id - STYLES]
+        })
+    }
+
+    /// How many fonts this set has opened. Fallback discovery grows it.
+    pub fn len(&self) -> usize {
+        self.faces.len() + self.fallback.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Finds the font that can draw `c` in `style`, opening a fallback face if the
+    /// family cannot.
+    ///
+    /// The answer is memoized either way: a miss is as expensive to recompute as a hit,
+    /// and box-drawing characters missing from a font would otherwise re-enter the
+    /// CoreText cascade on every rebuild.
+    pub fn resolve(&mut self, c: char, style: Style) -> Option<Resolved> {
+        // Fast path: printable ASCII in a table indexed by subtraction.
+        if let Some(offset) = ascii_offset(c) {
+            return self.ascii[style.index()][offset].found();
+        }
+        if let Some(&hit) = self.other.get(&(c, style)) {
+            return hit.found();
+        }
+        let resolved = self.resolve_uncached(c, style);
+        self.other.insert((c, style), resolved);
+        resolved.found()
+    }
+
+    fn resolve_uncached(&mut self, c: char, style: Style) -> Resolved {
+        // The requested face first, then the regular face of the same family: a bold
+        // face often has narrower coverage, and the upright glyph beats a blank.
+        for candidate in [style.index(), Style::Regular.index()] {
+            if let Some(glyph) = self.faces[candidate].glyph(c) {
+                return Resolved {
+                    font: candidate as FontId,
+                    glyph,
+                };
+            }
+        }
+
+        self.open_fallback(c)
+    }
+
+    /// Walks the system cascade for the first font that actually has `c`, and adopts it.
+    ///
+    /// Explicitly rather than through `CTFontCreateForString`: that call answers
+    /// `.LastResort` for anything outside the primary family, so CJK, emoji and an
+    /// unassigned codepoint all come back as the same placeholder box. Walking the list
+    /// and testing coverage per candidate is what distinguishes them, and it leaves
+    /// `.LastResort` where it belongs — after every real candidate has declined.
+    fn open_fallback(&mut self, c: char) -> Resolved {
+        let mut last_resort = None;
+        for index in 0..self.cascade.len() as usize {
+            let Some(font) = self.cascade_font(index) else {
+                continue;
+            };
+            let Some(glyph) = self.fallback[font].glyph(c) else {
+                continue;
+            };
+            let id = (STYLES + font) as FontId;
+            if self.fallback[font].family() == LAST_RESORT {
+                last_resort = Some(Resolved { font: id, glyph });
+                continue;
+            }
+            return Resolved { font: id, glyph };
+        }
+        // A box beats a blank: the user can see that something is there.
+        last_resort.unwrap_or(Resolved::MISSING)
+    }
+
+    /// The cascade entry at `index`, instantiated on first use.
+    ///
+    /// The list has dozens of descriptors and opening them all at startup would cost
+    /// more than the whole atlas. Returns its position in `fallback`.
+    fn cascade_font(&mut self, index: usize) -> Option<usize> {
+        if let Some(slot) = self.cascade_open[index] {
+            return Some(usize::from(slot));
+        }
+        let descriptor = self.cascade.get(index as isize)?;
+        let font = Font::from_variant(
+            new_from_descriptor(&descriptor, self.size),
+            self.size,
+            self.scale,
+        );
+        self.fallback.push(font);
+        let slot = self.fallback.len() - 1;
+        self.cascade_open[index] = Some(slot as u16);
+        Some(slot)
+    }
+}
+
+#[inline]
+fn ascii_offset(c: char) -> Option<usize> {
+    let b = u32::from(c);
+    (u32::from(ASCII_FIRST)..=u32::from(ASCII_LAST))
+        .contains(&b)
+        .then(|| (b - u32::from(ASCII_FIRST)) as usize)
+}
+
+/// The family's face for `style`, or the regular face when the family has no such cut.
+fn styled_face(regular: &Font, style: Style, size: f64, scale: f64) -> Font {
+    if style == Style::Regular {
+        return Font::from_variant(regular.ct().clone(), size, scale);
+    }
+    let traits = style.traits();
+    let mask = kCTFontBoldTrait | kCTFontItalicTrait;
+    match regular.ct().clone_with_symbolic_traits(traits, mask) {
+        Some(ct) => Font::from_variant(ct, size, scale),
+        None => Font::from_variant(regular.ct().clone(), size, scale),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set() -> FontSet {
+        FontSet::new(15.0, 2.0).expect("no usable monospace font on this system")
+    }
+
+    #[test]
+    fn styles_name_the_four_faces() {
+        assert_eq!(Style::new(false, false), Style::Regular);
+        assert_eq!(Style::new(true, false), Style::Bold);
+        assert_eq!(Style::new(false, true), Style::Italic);
+        assert_eq!(Style::new(true, true), Style::BoldItalic);
+        assert_eq!(Style::ALL.len(), STYLES);
+    }
+
+    #[test]
+    fn ascii_resolves_in_every_style() {
+        let mut s = set();
+        for style in Style::ALL {
+            for c in [' ', 'a', 'M', '~', '0'] {
+                assert!(
+                    s.resolve(c, style).is_some(),
+                    "{c:?} missing in {style:?}"
+                );
+            }
+        }
+    }
+
+    /// The grid's column width must not depend on which script is on screen.
+    #[test]
+    fn the_cell_comes_from_the_regular_face_only() {
+        let mut s = set();
+        let cell = (s.primary().cell_width(), s.primary().cell_height());
+        // Force a fallback face to open.
+        s.resolve('中', Style::Regular);
+        assert_eq!(
+            (s.primary().cell_width(), s.primary().cell_height()),
+            cell,
+            "opening a fallback font moved the grid"
+        );
+    }
+
+    /// Glyph ids are per-font. Two fonts resolving the same id must be distinguishable,
+    /// or the atlas hands back one font's picture for the other's character.
+    #[test]
+    fn a_fallback_character_reports_a_different_font_than_ascii() {
+        let mut s = set();
+        let Some(cjk) = s.resolve('中', Style::Regular) else {
+            eprintln!("no CJK font on this system; skipping");
+            return;
+        };
+        let ascii = s.resolve('M', Style::Regular).unwrap();
+        assert_ne!(
+            cjk.font, ascii.font,
+            "a fallback glyph claimed the primary font's id"
+        );
+        assert!(cjk.glyph != 0);
+    }
+
+    #[test]
+    fn a_second_character_from_the_same_script_reuses_the_open_fallback() {
+        let mut s = set();
+        let Some(a) = s.resolve('中', Style::Regular) else {
+            eprintln!("no CJK font; skipping");
+            return;
+        };
+        let before = s.len();
+        let b = s.resolve('文', Style::Regular).expect("second CJK character");
+        assert_eq!(a.font, b.font);
+        assert_eq!(s.len(), before, "opened a redundant fallback font");
+    }
+
+    #[test]
+    fn a_character_no_font_has_resolves_to_nothing_and_stays_cached() {
+        let mut s = set();
+        // Plane 16 private use: assigned to no font by default.
+        assert_eq!(s.resolve('\u{10FFFD}', Style::Regular), None);
+        let opened = s.len();
+        assert_eq!(s.resolve('\u{10FFFD}', Style::Regular), None);
+        assert_eq!(s.len(), opened, "a miss re-entered the cascade");
+    }
+
+    #[test]
+    fn an_astral_character_resolves_through_the_cascade() {
+        let mut s = set();
+        let Some(rocket) = s.resolve('🚀', Style::Regular) else {
+            eprintln!("no emoji font; skipping");
+            return;
+        };
+        assert!(rocket.glyph != 0);
+        assert!(
+            usize::from(rocket.font) >= STYLES,
+            "emoji came from the monospace family, which does not have it"
+        );
+    }
+
+    #[test]
+    fn every_style_index_addresses_a_real_face() {
+        let s = set();
+        for style in Style::ALL {
+            let font = s.font(style.index() as FontId);
+            assert!(font.cell_height() > 0.0);
+        }
+    }
+}

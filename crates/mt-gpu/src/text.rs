@@ -12,6 +12,8 @@ use objc2_metal::{
 
 use mt_atlas::{ATLAS_SIZE, Atlas, GlyphEntry, Upload};
 
+use crate::context::Pipelines;
+
 use crate::gpu::{Gpu, GpuError};
 use crate::grid::{CellInstance, RowInfo, Uniforms};
 
@@ -32,6 +34,7 @@ pub struct TextResources {
     instances: Vec<Buffer>,
     instance_capacity: usize,
     bg_pipeline: Pipeline,
+    rule_pipeline: Pipeline,
     gutter_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
     cursor_pipeline: Pipeline,
@@ -51,30 +54,19 @@ pub struct TextResources {
 }
 
 impl TextResources {
-    pub fn new(gpu: &Gpu, format: MTLPixelFormat) -> Result<Self, GpuError> {
-        let atlas_texture = make_atlas_texture(gpu)?;
-
-        // Backgrounds blend over the clear; glyphs blend over the backgrounds. Both
-        // premultiplied (RENDERER §5.5).
-        let bg_pipeline = gpu.pipeline(
-            "cell.bg",
-            "cell_bg_vertex",
-            "cell_bg_fragment",
-            format,
-            true,
-        )?;
-        let gutter_pipeline = gpu.pipeline(
-            "cell.command-gutter",
-            "block_gutter_vertex",
-            "block_gutter_fragment",
-            format,
-            true,
-        )?;
-        let glyph_pipeline =
-            gpu.pipeline("cell.glyph", "cell_vertex", "cell_fragment", format, true)?;
-        // The caret is a plain rect, so it reuses the solid-quad pipeline.
-        let cursor_pipeline =
-            gpu.pipeline("cell.cursor", "quad_vertex", "quad_fragment", format, true)?;
+    /// Per-terminal buffers, drawing with pipelines and a texture that belong to the
+    /// shared [`GpuContext`](crate::context::GpuContext).
+    ///
+    /// The pipeline and texture handles are `Retained` clones: retain/release on the
+    /// same Metal objects, not copies of them. That is what makes a second tab cost its
+    /// buffers and nothing else.
+    pub fn new(gpu: &Gpu, pipelines: &Pipelines, atlas_texture: Texture) -> Result<Self, GpuError> {
+        let bg_pipeline = pipelines.bg.clone();
+        let rule_pipeline = pipelines.rule.clone();
+        let gutter_pipeline = pipelines.gutter.clone();
+        let glyph_pipeline = pipelines.glyph.clone();
+        let cursor_pipeline = pipelines.cursor.clone();
+        let decay_pipeline = pipelines.decay.clone();
         let overlay_capacity = 256;
         let overlay_buffers = (0..FRAMES_IN_FLIGHT)
             .map(|slot| {
@@ -85,8 +77,6 @@ impl TextResources {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let decay_pipeline =
-            gpu.pipeline("cell.decay", "decay_vertex", "decay_fragment", format, true)?;
         let mut decay_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for slot in 0..FRAMES_IN_FLIGHT {
             decay_buffers.push(make_buffer(
@@ -148,6 +138,7 @@ impl TextResources {
             instances,
             instance_capacity,
             bg_pipeline,
+            rule_pipeline,
             gutter_pipeline,
             glyph_pipeline,
             cursor_pipeline,
@@ -285,6 +276,12 @@ impl TextResources {
         self.glyph_uploaded[slot] = entries.len();
         self.bytes_uploaded = self.bytes_uploaded.saturating_add(bytes as u32);
         Ok(())
+    }
+
+    /// Points at a different atlas texture — a window moved to a display with another
+    /// backing scale draws from that scale's atlas.
+    pub fn set_atlas_texture(&mut self, texture: Texture) {
+        self.atlas_texture = texture;
     }
 
     pub fn reset_glyph_tables(&mut self) {
@@ -426,6 +423,7 @@ impl TextResources {
         slot: usize,
         instance_count: usize,
         uniforms: &Uniforms,
+        rules: bool,
     ) -> u32 {
         if instance_count == 0 {
             return 0;
@@ -483,7 +481,22 @@ impl TextResources {
             );
         }
 
-        3
+        if !rules {
+            return 3;
+        }
+
+        // Two instances per cell — underline and strike — after the glyphs, so a strike
+        // crosses the text instead of hiding under it.
+        encoder.setRenderPipelineState(&self.rule_pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                instance_count * 2,
+            );
+        }
+        4
     }
 }
 
@@ -666,13 +679,18 @@ impl TextResources {
     }
 }
 
-fn make_atlas_texture(gpu: &Gpu) -> Result<Texture, GpuError> {
+/// Exposed for the golden tests, which build a `TextResources` directly.
+pub fn make_atlas_texture_for_test(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
+    make_atlas_texture(gpu, size)
+}
+
+pub(crate) fn make_atlas_texture(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
     let desc = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             // One channel: the atlas stores coverage, not colour (RENDERER §2).
             MTLPixelFormat::R8Unorm,
-            ATLAS_SIZE as usize,
-            ATLAS_SIZE as usize,
+            size as usize,
+            size as usize,
             false,
         )
     };

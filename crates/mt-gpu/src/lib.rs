@@ -5,8 +5,10 @@
 //! `mt-shell`.
 
 pub mod cadence;
+pub mod context;
 pub mod counters;
 pub mod decay;
+pub mod dirty;
 pub mod gpu;
 pub mod grid;
 pub mod hud;
@@ -16,7 +18,9 @@ pub mod renderer;
 pub mod text;
 
 pub use cadence::{Cadence, Pacer};
+pub use context::{AtlasHandle, GpuContext, Pipelines, SharedAtlas};
 pub use gpu::{DRAWABLE_FORMAT, Gpu, GpuError, metallib_path};
+pub use dirty::{SlotDirty, SlotWork};
 pub use decay::{DecayPool, DecayUniforms, Particle};
 pub use grid::{CellInstance, GridLayout, RowInfo, Uniforms, fx};
 pub use motion::{CellMetrics, Clock, Cursor, CursorShape};

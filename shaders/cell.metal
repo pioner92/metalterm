@@ -43,12 +43,21 @@ struct Uniforms {
     uint   semanticBlock;
     uint   semanticPhase;
     float  revealScale;
+
+    // Text decoration rules, device pixels below the row top. Both come from the
+    // primary face's own metrics, so they line up with its glyphs rather than with a
+    // guessed fraction of the cell.
+    float  underlineY;
+    float  strikeY;
+    float  ruleThickness;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
 constant ushort CF_MORPH       = 1 << 0;
 constant ushort CF_MORPH_SHORT = 1 << 1;
 constant ushort CF_FLASH       = 1 << 2;
+constant ushort CF_UNDERLINE   = 1 << 5;
+constant ushort CF_STRIKE      = 1 << 6;
 
 // Inspector toggles.
 constant uint FX_MORPH = 1u << 0;
@@ -332,6 +341,65 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
 }
 
 fragment float4 cell_bg_fragment(BackgroundOut in [[stage_in]])
+{
+    return float4(in.color.rgb * in.color.a, in.color.a);
+}
+
+// ------------------------------------------------------- underline / strike rules
+//
+// A third instanced draw over the same buffer, after the glyphs so a strike crosses
+// the text rather than hiding under it.
+//
+// Two instances per cell rather than eight vertices per cell: a triangle strip is one
+// connected run, so a second quad in the same strip would be joined to the first by a
+// wedge across the gap between the two rules. Separate instances are separate strips.
+//
+// The whole pass is skipped on the CPU when no cell in the frame is decorated, which
+// is almost every frame.
+
+vertex BackgroundOut cell_rule_vertex(uint vid                          [[vertex_id]],
+                                      uint iid                          [[instance_id]],
+                                      const device CellInstance* cells  [[buffer(0)]],
+                                      const device RowInfo*      rows   [[buffer(2)]],
+                                      constant Uniforms&         U      [[buffer(3)]])
+{
+    const uint cell = iid >> 1;
+    const bool strike = (iid & 1u) != 0u;
+    CellInstance ci = cells[cell];
+    BackgroundOut out;
+    out.uv = 0.0;
+    out.color = 0.0;
+
+    const ushort want = strike ? CF_STRIKE : CF_UNDERLINE;
+    if ((ci.flags & want) == 0) {
+        out.position = offscreen();
+        return out;
+    }
+
+    uint col = cell % U.cols;
+    uint row = cell / U.cols;
+    RowInfo ri = rows[row];
+    float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
+    if (foldAlpha <= 0.0) {
+        out.position = offscreen();
+        return out;
+    }
+
+    // Rules tile with their neighbours, so they use the unsnapped cell edges for the
+    // same reason backgrounds do: snapping each independently opens gaps mid-word.
+    float x0 = U.padX + float(col) * U.cellW;
+    float y0 = ri.y + (strike ? U.strikeY : U.underlineY);
+
+    const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
+    float2 p = float2(x0, y0) + corner * float2(U.cellW, U.ruleThickness);
+    out.position = toClip(U, p);
+
+    float4 fg = unpackSrgb(ci.fg);
+    out.color = float4(fg.rgb, fg.a * foldAlpha);
+    return out;
+}
+
+fragment float4 cell_rule_fragment(BackgroundOut in [[stage_in]])
 {
     return float4(in.color.rgb * in.color.a, in.color.a);
 }

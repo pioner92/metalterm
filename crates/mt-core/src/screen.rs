@@ -18,7 +18,21 @@ pub const ATTR_MASK: u16 = flags::BOLD
     | flags::UNDERLINE
     | flags::STRIKE
     | flags::WIDE
+    | flags::WIDE_TRAIL
     | flags::CURSOR_CELL;
+
+/// How many combining marks one cell keeps.
+///
+/// Two covers what actually occurs — a base plus an accent, or Vietnamese base plus
+/// tone plus diacritic. Anything past that is dropped rather than paid for on every
+/// cell of every grid.
+pub const MAX_MARKS: usize = 2;
+
+/// A cell's combining marks. `'\0'` is the empty slot.
+pub type Marks = [char; MAX_MARKS];
+
+/// The empty mark set, and what a cell without marks reports.
+pub const NO_MARKS: Marks = ['\0'; MAX_MARKS];
 
 pub mod flags {
     /// Newly written: 150 ms resolve with a per-column stagger (EFFECTS §1).
@@ -31,8 +45,12 @@ pub mod flags {
     pub const ITALIC: u16 = 1 << 4;
     pub const UNDERLINE: u16 = 1 << 5;
     pub const STRIKE: u16 = 1 << 6;
+    /// Leading column of a double-width character.
     pub const WIDE: u16 = 1 << 7;
     pub const CURSOR_CELL: u16 = 1 << 8;
+    /// Second column of a double-width character. Carries the pair's background but no
+    /// glyph, and is never a cursor stop.
+    pub const WIDE_TRAIL: u16 = 1 << 9;
 }
 
 /// Animation kinds produced by one terminal update. Durations belong to the renderer,
@@ -140,6 +158,13 @@ const REPAINT_FRACTION: f64 = 0.25;
 
 pub struct Screen {
     cells: Vec<Cell>,
+    /// Combining marks, indexed exactly like `cells`.
+    ///
+    /// Parallel rather than inline: it stays empty for the whole life of an ASCII or
+    /// CJK session and costs nothing there, and when it is allocated every cell
+    /// operation is the same `copy_within` applied twice instead of a hash lookup per
+    /// cell in the render path.
+    marks: Vec<Marks>,
     cols: u16,
     rows: u16,
     default_fg: u32,
@@ -167,6 +192,7 @@ impl Screen {
         let count = usize::from(cols) * usize::from(rows);
         Self {
             cells: vec![Cell::blank(default_fg); count],
+            marks: Vec::new(),
             cols,
             rows,
             default_fg,
@@ -298,6 +324,16 @@ impl Screen {
         std::mem::take(&mut self.deletions)
     }
 
+    /// Drains the deletions into a caller-owned buffer, keeping both allocations.
+    ///
+    /// The pumped path calls this every frame. `take_deletions` hands the `Vec` itself
+    /// over, which leaves this screen to allocate a fresh one on the next deletion —
+    /// two allocations per frame for a list that is usually empty.
+    pub fn take_deletions_into(&mut self, out: &mut Vec<Deletion>) {
+        out.clear();
+        out.append(&mut self.deletions);
+    }
+
     /// Cells given a rewrite animation in the current, still-open update.
     pub fn batch_rewrite_count(&self) -> usize {
         self.batch_rewrites.len()
@@ -327,16 +363,27 @@ impl Screen {
         if (cols, rows) == (self.cols, self.rows) && drop_top == 0 {
             return;
         }
-        let mut next = vec![Cell::blank(self.default_fg); usize::from(cols) * usize::from(rows)];
+        let count = usize::from(cols) * usize::from(rows);
+        let mut next = vec![Cell::blank(self.default_fg); count];
+        let mut next_marks = if self.marks.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_MARKS; count]
+        };
         let copy_rows = rows.min(self.rows.saturating_sub(drop_top));
         for row in 0..copy_rows {
             let src_row = row + drop_top;
             for col in 0..cols.min(self.cols) {
-                next[usize::from(row) * usize::from(cols) + usize::from(col)] =
-                    self.cells[usize::from(src_row) * usize::from(self.cols) + usize::from(col)];
+                let dst = usize::from(row) * usize::from(cols) + usize::from(col);
+                let src = usize::from(src_row) * usize::from(self.cols) + usize::from(col);
+                next[dst] = self.cells[src];
+                if !next_marks.is_empty() {
+                    next_marks[dst] = self.marks[src];
+                }
             }
         }
         self.cells = next;
+        self.marks = next_marks;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
@@ -349,6 +396,115 @@ impl Screen {
     fn index(&self, col: u16, row: u16) -> Option<usize> {
         (col < self.cols && row < self.rows)
             .then(|| usize::from(row) * usize::from(self.cols) + usize::from(col))
+    }
+
+    // ---- combining marks -------------------------------------------------------
+    //
+    // Every one of these is a no-op while `marks` is empty, which is the case for any
+    // session that never prints a combining character.
+
+    /// Bytes held by the combining-mark table. Zero until the first mark arrives.
+    pub fn mark_storage_bytes(&self) -> usize {
+        self.marks.len() * size_of::<Marks>()
+    }
+
+    #[inline]
+    fn marks_at(&self, index: usize) -> Marks {
+        self.marks.get(index).copied().unwrap_or(NO_MARKS)
+    }
+
+    /// Drops the marks on one cell. Called wherever a cell's character is replaced.
+    #[inline]
+    fn clear_marks(&mut self, index: usize) {
+        if let Some(slot) = self.marks.get_mut(index) {
+            *slot = NO_MARKS;
+        }
+    }
+
+    #[inline]
+    fn clear_marks_range(&mut self, range: std::ops::Range<usize>) {
+        if self.marks.is_empty() {
+            return;
+        }
+        self.marks[range].fill(NO_MARKS);
+    }
+
+    #[inline]
+    fn marks_copy_within(&mut self, src: std::ops::Range<usize>, dst: usize) {
+        if self.marks.is_empty() {
+            return;
+        }
+        self.marks.copy_within(src, dst);
+    }
+
+    /// Attaches a zero-width character to the cell that already holds a base character.
+    ///
+    /// A mark claims no column of its own — that is the whole point. Writing one into
+    /// its own cell is what pushes the rest of an accented line one column right of
+    /// where the shell believes it is.
+    pub fn add_combining(&mut self, col: u16, row: u16, mark: char) {
+        let Some(index) = self.index(col, row) else {
+            return;
+        };
+        // Nothing to combine with: a mark that opens a line has no base.
+        if !self.cells[index].written {
+            return;
+        }
+        if self.marks.is_empty() {
+            self.marks = vec![NO_MARKS; self.cells.len()];
+        }
+        let slot = &mut self.marks[index];
+        if let Some(free) = slot.iter_mut().find(|c| **c == '\0') {
+            *free = mark;
+            self.dirty[usize::from(row)] = true;
+        }
+    }
+
+    // ---- double-width characters -----------------------------------------------
+
+    /// Writes a character that occupies two columns, plus its continuation cell.
+    ///
+    /// A pair that does not fit is dropped rather than clipped: half a CJK glyph in the
+    /// last column is worse than a blank, and the parser wraps before calling this.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_wide(
+        &mut self,
+        col: u16,
+        row: u16,
+        ch: char,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        now_ms: u32,
+    ) {
+        if col + 1 >= self.cols {
+            return;
+        }
+        self.put(col, row, ch, fg, bg, attrs | flags::WIDE, now_ms);
+        self.put(col + 1, row, ' ', fg, bg, attrs | flags::WIDE_TRAIL, now_ms);
+    }
+
+    /// Breaks the pair `col` belongs to, blanking whichever half is not about to be
+    /// overwritten. Half a pair is not a character.
+    fn break_pair(&mut self, col: u16, row: u16) {
+        let Some(index) = self.index(col, row) else {
+            return;
+        };
+        let flags = self.cells[index].flags;
+        let partner = if flags & flags::WIDE != 0 {
+            col.checked_add(1)
+        } else if flags & flags::WIDE_TRAIL != 0 {
+            col.checked_sub(1)
+        } else {
+            None
+        };
+        let Some(partner) = partner else { return };
+        let Some(partner_index) = self.index(partner, row) else {
+            return;
+        };
+        let bg = self.cells[partner_index].bg;
+        self.cells[partner_index] = Cell::erased(self.default_fg, bg);
+        self.clear_marks(partner_index);
     }
 
     /// Writes a row, giving a fresh `birth_ms` **only** to cells whose content changed.
@@ -413,17 +569,27 @@ impl Screen {
         };
         let old = self.cells[i];
         let attrs = attrs & ATTR_MASK;
+        // Marks count as content: re-printing a bare `e` over an `e` that carries an
+        // acute must produce a bare `e`, not silently keep the accent.
         if old.written
             && old.ch == ch
             && old.fg == fg
             && old.bg == bg
             && (old.flags & ATTR_MASK) == attrs
+            && (self.marks.is_empty() || self.marks[i] == NO_MARKS)
         {
             return;
         }
 
+        // Writing into either column of a double-width pair destroys the pair.
+        if old.flags & (flags::WIDE | flags::WIDE_TRAIL) != 0
+            && attrs & (flags::WIDE | flags::WIDE_TRAIL) == 0
+        {
+            self.break_pair(col, row);
+        }
+
         let morph = self.morph_flags(&old, ch);
-        if ch == ' ' {
+        if ch == ' ' && attrs & flags::WIDE_TRAIL == 0 {
             self.note_deletion(col, row, false);
         }
         self.cells[i] = Cell {
@@ -434,6 +600,7 @@ impl Screen {
             birth_ms: now_ms,
             written: true,
         };
+        self.clear_marks(i);
         self.note_rewrite(i, morph);
         self.dirty[usize::from(row)] = true;
     }
@@ -470,6 +637,14 @@ impl Screen {
             return;
         }
         let to = to_col.min(self.cols);
+        // A range can clip a pair at either end. The half hanging outside the range has
+        // to go too — only the two boundary columns can straddle it.
+        if from_col < to {
+            self.break_pair(from_col, row);
+            if to - 1 != from_col {
+                self.break_pair(to - 1, row);
+            }
+        }
         for col in from_col..to {
             if decay {
                 self.note_deletion(col, row, false);
@@ -478,6 +653,7 @@ impl Screen {
                 continue;
             };
             self.cells[i] = Cell::erased(self.default_fg, bg);
+            self.clear_marks(i);
         }
         if from_col < to {
             self.dirty[usize::from(row)] = true;
@@ -501,6 +677,7 @@ impl Screen {
             let src = usize::from(row + n) * cols;
             let dst = usize::from(row) * cols;
             self.cells.copy_within(src..src + cols, dst);
+            self.marks_copy_within(src..src + cols, dst);
             self.dirty[usize::from(row)] = true;
         }
         for row in top + moved..=bottom {
@@ -519,6 +696,7 @@ impl Screen {
             let src = usize::from(row - n) * cols;
             let dst = usize::from(row) * cols;
             self.cells.copy_within(src..src + cols, dst);
+            self.marks_copy_within(src..src + cols, dst);
             self.dirty[usize::from(row)] = true;
         }
         for row in top..top + n {
@@ -536,9 +714,11 @@ impl Screen {
         let end = base + usize::from(self.cols);
         let n = usize::from(n).min(end - start);
         self.cells.copy_within(start..end - n, start + n);
+        self.marks_copy_within(start..end - n, start + n);
         for i in start..start + n {
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
+        self.clear_marks_range(start..start + n);
         self.dirty[usize::from(row)] = true;
     }
 
@@ -555,14 +735,18 @@ impl Screen {
             self.note_deletion(col + offset as u16, row, true);
         }
         self.cells.copy_within(start + n..end, start);
+        self.marks_copy_within(start + n..end, start);
         for i in end - n..end {
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
+        self.clear_marks_range(end - n..end);
         self.dirty[usize::from(row)] = true;
     }
 
     pub fn clear(&mut self) {
         self.cells.fill(Cell::blank(self.default_fg));
+        self.marks.clear();
+        self.marks.shrink_to_fit();
         self.dirty.fill(true);
     }
 
@@ -604,8 +788,17 @@ impl GridSource for Screen {
     }
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
-        let cell = self.cells[self.index(col, row)?];
-        if cell.ch == ' ' && cell.bg == 0 {
+        let index = self.index(col, row)?;
+        let cell = self.cells[index];
+        // "Nothing here" means no glyph, no background, no decoration, and not a
+        // continuation column:
+        //
+        // * an underlined or struck space still has a rule to draw;
+        // * a continuation cell is reported even though it draws no glyph, because
+        //   selection and hit-testing have to know the column is spoken for — the
+        //   instance builder skips it on the blank-glyph test it already applies.
+        const OCCUPIED: u16 = flags::WIDE_TRAIL | flags::UNDERLINE | flags::STRIKE;
+        if cell.ch == ' ' && cell.bg == 0 && cell.flags & OCCUPIED == 0 {
             return None;
         }
         Some(SourceCell {
@@ -614,7 +807,234 @@ impl GridSource for Screen {
             bg: cell.bg,
             flags: cell.flags,
             birth_ms: cell.birth_ms,
+            marks: self.marks_at(index),
         })
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+
+    const FG: u32 = 0xffff_ffff;
+
+    fn screen() -> Screen {
+        Screen::new(10, 3, FG)
+    }
+
+    #[test]
+    fn a_wide_character_claims_two_columns() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+
+        let lead = s.cell(0, 0).expect("lead cell");
+        assert_eq!(lead.ch, '中');
+        assert_ne!(lead.flags & flags::WIDE, 0, "lead must be marked wide");
+
+        let trail = s.cell(1, 0).expect("trail cell");
+        assert_ne!(
+            trail.flags & flags::WIDE_TRAIL,
+            0,
+            "the second column must be a continuation, not a blank"
+        );
+        assert_eq!(trail.ch, ' ', "a continuation draws no glyph of its own");
+    }
+
+    /// Half a wide pair is not a character. Overwriting either column must take the
+    /// other with it, or the row keeps a continuation cell with nothing to continue.
+    #[test]
+    fn overwriting_the_lead_of_a_pair_clears_its_trail() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put(0, 0, 'x', FG, 0, 0, 200);
+
+        assert_eq!(s.cell(0, 0).unwrap().ch, 'x');
+        assert_eq!(s.cell(1, 0), None, "the orphaned continuation must be gone");
+    }
+
+    #[test]
+    fn overwriting_the_trail_of_a_pair_clears_its_lead() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put(1, 0, 'x', FG, 0, 0, 200);
+
+        assert_eq!(s.cell(0, 0), None, "the orphaned lead must be gone");
+        assert_eq!(s.cell(1, 0).unwrap().ch, 'x');
+    }
+
+    #[test]
+    fn a_wide_character_at_the_last_column_is_dropped_rather_than_split() {
+        let mut s = screen();
+        s.put_wide(9, 0, '中', FG, 0, 0, 100);
+        assert_eq!(s.cell(9, 0), None, "no room for the pair, so nothing lands");
+    }
+
+    #[test]
+    fn erasing_the_continuation_of_a_pair_erases_its_lead() {
+        let mut s = screen();
+        s.put_wide(4, 0, '中', FG, 0, 0, 100);
+        s.erase_cells(0, 5, 6, 0);
+        assert_eq!(s.cell(4, 0), None);
+        assert_eq!(s.cell(5, 0), None);
+    }
+
+    #[test]
+    fn erasing_the_lead_of_a_pair_erases_its_continuation() {
+        let mut s = screen();
+        s.put_wide(4, 0, '中', FG, 0, 0, 100);
+        s.erase_cells(0, 4, 5, 0);
+        assert_eq!(s.cell(4, 0), None);
+        assert_eq!(s.cell(5, 0), None);
+    }
+
+    /// A range erase can clip a pair at either end while fully containing others in
+    /// between. Every partial pair has to lose its half outside the range too.
+    #[test]
+    fn a_range_erase_takes_the_halves_that_hang_off_both_ends() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put_wide(2, 0, '文', FG, 0, 0, 100);
+        s.put_wide(6, 0, '字', FG, 0, 0, 100);
+
+        // Starts on the continuation of the first pair, ends on the lead of the last.
+        s.erase_cells(0, 1, 7, 0);
+
+        for col in 0..8 {
+            assert_eq!(s.cell(col, 0), None, "column {col} survived the erase");
+        }
+    }
+
+    #[test]
+    fn erasing_a_single_column_that_is_a_whole_pairs_lead_is_not_a_double_break() {
+        let mut s = screen();
+        s.put_wide(4, 0, '中', FG, 0, 0, 100);
+        s.put(6, 0, 'z', FG, 0, 0, 100);
+        s.erase_cells(0, 4, 5, 0);
+        assert_eq!(s.cell(6, 0).unwrap().ch, 'z', "an innocent neighbour was hit");
+    }
+}
+
+#[cfg(test)]
+mod combining_tests {
+    use super::*;
+
+    const FG: u32 = 0xffff_ffff;
+
+    fn screen() -> Screen {
+        Screen::new(10, 3, FG)
+    }
+
+    #[test]
+    fn a_combining_mark_attaches_to_the_preceding_cell() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0301}');
+
+        let cell = s.cell(0, 0).unwrap();
+        assert_eq!(cell.ch, 'e');
+        assert_eq!(cell.marks[0], '\u{0301}');
+        assert_eq!(s.cell(1, 0), None, "a mark must not claim a column");
+    }
+
+    #[test]
+    fn a_second_mark_stacks_on_the_first() {
+        let mut s = screen();
+        s.put(0, 0, 'a', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0323}');
+        s.add_combining(0, 0, '\u{0302}');
+
+        let cell = s.cell(0, 0).unwrap();
+        assert_eq!(cell.marks, ['\u{0323}', '\u{0302}']);
+    }
+
+    #[test]
+    fn overwriting_a_cell_drops_the_marks_it_carried() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0301}');
+        s.put(0, 0, 'e', FG, 0, 0, 200);
+
+        assert_eq!(
+            s.cell(0, 0).unwrap().marks[0],
+            '\0',
+            "a rewrite must not inherit the old cell's accents"
+        );
+    }
+
+    #[test]
+    fn erasing_a_cell_drops_the_marks_it_carried() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0301}');
+        s.erase_cells(0, 0, 1, 0);
+        s.put(0, 0, 'o', FG, 0, 0, 200);
+
+        assert_eq!(s.cell(0, 0).unwrap().marks[0], '\0');
+    }
+
+    /// Marks live in an array parallel to the cells, so every operation that moves a
+    /// cell has to move them too — otherwise an accent stays behind on the old row.
+    #[test]
+    fn marks_travel_with_their_cell_through_a_scroll() {
+        let mut s = screen();
+        s.put(0, 1, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 1, '\u{0301}');
+        s.scroll_up(0, 2, 1, 0);
+
+        assert_eq!(s.cell(0, 0).unwrap().marks[0], '\u{0301}');
+        assert_eq!(s.cell(0, 1), None, "the source row was blanked");
+    }
+
+    #[test]
+    fn marks_travel_with_their_cell_through_an_insert() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0301}');
+        s.insert_cells(0, 0, 2, 0);
+
+        assert_eq!(s.cell(2, 0).unwrap().marks[0], '\u{0301}');
+        assert_eq!(s.cell(0, 0), None);
+    }
+
+    #[test]
+    fn marks_travel_with_their_cell_through_a_delete() {
+        let mut s = screen();
+        s.put(3, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(3, 0, '\u{0301}');
+        s.delete_cells(0, 0, 2, 0);
+
+        assert_eq!(s.cell(1, 0).unwrap().marks[0], '\u{0301}');
+    }
+
+    #[test]
+    fn marks_survive_a_resize_that_keeps_the_cell() {
+        let mut s = screen();
+        s.put(1, 1, 'e', FG, 0, 0, 100);
+        s.add_combining(1, 1, '\u{0301}');
+        s.resize(8, 3);
+
+        assert_eq!(s.cell(1, 1).unwrap().marks[0], '\u{0301}');
+    }
+
+    /// The parallel array costs nothing until a mark actually arrives.
+    #[test]
+    fn a_screen_with_no_marks_allocates_nothing_for_them() {
+        let mut s = screen();
+        s.put(0, 0, 'a', FG, 0, 0, 100);
+        s.scroll_up(0, 2, 1, 0);
+        assert_eq!(s.mark_storage_bytes(), 0);
+
+        s.put(0, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0301}');
+        assert!(s.mark_storage_bytes() > 0);
+    }
+
+    #[test]
+    fn a_mark_with_no_base_character_is_ignored() {
+        let mut s = screen();
+        s.add_combining(0, 0, '\u{0301}');
+        assert_eq!(s.cell(0, 0), None);
+        assert_eq!(s.mark_storage_bytes(), 0);
     }
 }
 

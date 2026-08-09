@@ -6,6 +6,7 @@
 //! time. The offscreen target and composite arrive at S6.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -15,7 +16,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::CAMetalDrawable;
 
-use mt_atlas::{Atlas, Font, FontError};
+use mt_atlas::{Atlas, FontError, Style};
 use mt_core::{
     BatchAnimations, Deletion, GridSource, SemanticPhase, Session, Theme, WinSize, default_theme,
 };
@@ -23,11 +24,14 @@ use mt_core::{
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
 use crate::decay::{DecayOrigins, DecayPool, DecayUniforms, InputDecayGate};
-use crate::gpu::{DRAWABLE_FORMAT, Gpu, GpuError};
+use crate::dirty::{SlotDirty, SlotWork};
+use crate::context::{AtlasHandle, GpuContext};
+use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
 use crate::grid::{
-    CellInstance, GridLayout, RowInfo, build_instance_rows, build_instances, fx, rgba8, row_flags,
+    CellInstance, GridLayout, RowInfo, RuleRows, build_instance_rows, build_instances, fx, rgba8,
+    row_flags,
 };
 use crate::hud::{FrameStats, Hud};
 use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
@@ -100,6 +104,15 @@ fn shell_name() -> String {
 
 /// How long the GPU↔CPU clock correlation stays good enough.
 const RESYNC_INTERVAL: f64 = 1.0;
+
+/// Minimum spacing between atlas resets.
+///
+/// A reset repacks the texture from whatever is on screen now, which is the right
+/// answer when the working set has churned. If the working set genuinely does not fit —
+/// which would take tens of thousands of distinct glyph variants — resetting every
+/// frame would be a strobe. This bounds the damage to one repack every two seconds,
+/// with the HUD's pack-failure counter saying why.
+const ATLAS_RESET_COOLDOWN: f64 = 2.0;
 const MORPH_DURATION: f64 = 0.150;
 const MORPH_STAGGER: f64 = 0.008;
 const MORPH_SHORT_DURATION: f64 = 0.130;
@@ -158,10 +171,14 @@ impl From<FontError> for RendererError {
 }
 
 pub struct Renderer {
-    pub gpu: Gpu,
+    /// Device, queue, pipelines and the atlas cache, shared with every other terminal
+    /// in the process.
+    ctx: Rc<GpuContext>,
+    /// This terminal's atlas and texture. Shared with any terminal at the same font
+    /// size and backing scale, which is why it is behind a `RefCell`.
+    atlas_handle: AtlasHandle,
     pub pacer: Pacer,
     pub hud: Hud,
-    pub atlas: Atlas,
     text: TextResources,
     layout: GridLayout,
     cells: Vec<CellInstance>,
@@ -181,17 +198,18 @@ pub struct Renderer {
     overlay_generation: u64,
     /// Set when the grid content changed and the instance data must be rebuilt.
     grid_dirty: bool,
-    /// Per-slot "everything is stale" flag, set on resize and first paint.
-    slot_dirty: [bool; FRAMES_IN_FLIGHT],
-    /// Semantic row metadata is only 16 bytes per row and changes independently of
-    /// glyph instances when OSC 133 advances a command lifecycle.
-    slot_row_info_dirty: [bool; FRAMES_IN_FLIGHT],
-    /// Rows each slot has not yet received. A row changes once but must be copied into
-    /// all three buffers, once each, as their turns come round.
-    slot_rows: [Vec<u16>; FRAMES_IN_FLIGHT],
+    /// Which rows carry an underline or strike. Empty for almost every frame of almost
+    /// every session, and that skips the decoration pass entirely.
+    rule_rows: RuleRows,
+    /// Which slot still owes which upload. Bounded: a slot that never renders collapses
+    /// to a full upload rather than queueing rows forever (`dirty::SlotDirty`).
+    slot_dirty: SlotDirty,
     changed_rows_scratch: Vec<u16>,
-    /// Set until the atlas texture has been zeroed once.
-    atlas_needs_clear: bool,
+    /// Buffers reused every pump and every overlay rebuild. All three are hot enough
+    /// that a fresh allocation each time showed up as steady churn.
+    deletions_scratch: Vec<Deletion>,
+    query_scratch: Vec<char>,
+    row_chars_scratch: Vec<char>,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
     /// because the reachable subpixel buckets depend on the cell width and warming all
     /// three at an integral cell width rasterizes 3x what can ever be indexed.
@@ -223,6 +241,15 @@ pub struct Renderer {
     decay: DecayPool,
     input_decay: InputDecayGate,
     scramble_built_for: Option<(u32, u32)>,
+    /// When the atlas was last repacked, so a texture that cannot hold the working set
+    /// degrades to a periodic blink rather than a per-frame one.
+    last_atlas_reset: f64,
+    /// The atlas generation this terminal's glyph tables and instance buffer describe.
+    ///
+    /// The atlas is shared, so the terminal that repacks it is not necessarily the one
+    /// holding stale indices — every other tab drawing from it is too, and nothing else
+    /// would tell them.
+    seen_atlas_generation: u32,
     last_frame_time: f64,
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
     pub theme: Theme,
@@ -240,41 +267,55 @@ pub struct Renderer {
     parse_ms: f64,
 }
 
+/// Grid font size in points, from `MT_FONT_SIZE` or the design default.
+///
+/// The override is a bring-up affordance: the default 15 pt gives JetBrains Mono a
+/// whole-pixel cell, so subpixel buckets 1 and 2 are never exercised there; 13 pt does
+/// exercise them.
+pub fn configured_font_size() -> f64 {
+    std::env::var("MT_FONT_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| (8.0..=48.0).contains(s))
+        .unwrap_or(DEFAULT_FONT_SIZE)
+}
+
 impl Renderer {
-    pub fn new(scale: f64) -> Result<Self, RendererError> {
-        let gpu = Gpu::new()?;
+    /// A terminal drawing through a shared context.
+    ///
+    /// Everything expensive — device, queue, shader library, pipelines, glyph atlas and
+    /// its 16 MB texture — comes from `ctx` and is shared with every other terminal at
+    /// the same font size and backing scale. What is built here is this terminal's own
+    /// per-slot buffers and its grid state.
+    pub fn new(ctx: Rc<GpuContext>, scale: f64) -> Result<Self, RendererError> {
         let timers: Vec<GpuTimer> = (0..FRAMES_IN_FLIGHT)
-            .map(|_| GpuTimer::new(&gpu.device))
+            .map(|_| GpuTimer::new(&ctx.gpu.device))
             .collect();
         if timers.iter().all(|timer| !timer.is_available()) {
             eprintln!("mt-gpu: device exposes no timestamp counter set; GPU timings will read 0");
         }
 
-        // `MT_FONT_SIZE` is a bring-up override. It matters because the default 15 pt
-        // gives JetBrains Mono a whole-pixel cell, so subpixel bucket 1 and 2 are never
-        // exercised there; 13 pt does exercise them.
-        let size = std::env::var("MT_FONT_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|s| (8.0..=48.0).contains(s))
-            .unwrap_or(DEFAULT_FONT_SIZE);
-        let font = Font::new(size, scale)?;
-        eprintln!(
-            "mt-gpu: grid font {} {}pt @ {scale}x, cell {:.2}×{:.2} pt",
-            font.family(),
-            font.size(),
-            font.cell_width(),
-            font.cell_height()
-        );
-        let atlas = Atlas::new(font);
-        let text = TextResources::new(&gpu, DRAWABLE_FORMAT)?;
-        let layout = GridLayout::new(&atlas, 1.0, 1.0);
+        let size = configured_font_size();
+        let handle = ctx.atlas(size, scale)?;
+        {
+            let atlas = handle.atlas.borrow();
+            let font = atlas.font();
+            eprintln!(
+                "mt-gpu: grid font {} {}pt @ {scale}x, cell {:.2}×{:.2} pt",
+                font.family(),
+                font.size(),
+                font.cell_width(),
+                font.cell_height()
+            );
+        }
+        let text = TextResources::new(&ctx.gpu, &ctx.pipelines, handle.texture.clone())?;
+        let layout = GridLayout::new(&handle.atlas.borrow(), 1.0, 1.0);
 
         Ok(Self {
-            gpu,
+            ctx,
+            atlas_handle: handle,
             pacer: Pacer::new(),
             hud: Hud::new(),
-            atlas,
             text,
             layout,
             cells: Vec::new(),
@@ -292,11 +333,12 @@ impl Renderer {
             overlays: Vec::new(),
             overlay_generation: 0,
             grid_dirty: true,
-            slot_dirty: [true; FRAMES_IN_FLIGHT],
-            slot_row_info_dirty: [true; FRAMES_IN_FLIGHT],
-            slot_rows: [const { Vec::new() }; FRAMES_IN_FLIGHT],
+            rule_rows: RuleRows::default(),
+            slot_dirty: SlotDirty::new(),
             changed_rows_scratch: Vec::new(),
-            atlas_needs_clear: true,
+            deletions_scratch: Vec::new(),
+            query_scratch: Vec::new(),
+            row_chars_scratch: Vec::new(),
             needs_warm: true,
             session: None,
             startup_error: None,
@@ -317,6 +359,8 @@ impl Renderer {
             decay: DecayPool::new(),
             input_decay: InputDecayGate::default(),
             scramble_built_for: None,
+            last_atlas_reset: f64::NEG_INFINITY,
+            seen_atlas_generation: 0,
             last_frame_time: 0.0,
             theme: default_theme(),
             clear_srgb: clear_color_srgb(),
@@ -331,6 +375,25 @@ impl Renderer {
         })
     }
 
+    /// The Metal device and queue this terminal draws with.
+    pub fn gpu(&self) -> &crate::gpu::Gpu {
+        &self.ctx.gpu
+    }
+
+    /// The shared context, for opening another terminal against it.
+    pub fn context(&self) -> &Rc<GpuContext> {
+        &self.ctx
+    }
+
+    /// The glyph atlas. Borrowed rather than owned: other terminals draw from it too.
+    pub fn atlas(&self) -> std::cell::Ref<'_, Atlas> {
+        self.atlas_handle.atlas.borrow()
+    }
+
+    fn atlas_mut(&self) -> std::cell::RefMut<'_, Atlas> {
+        self.atlas_handle.atlas.borrow_mut()
+    }
+
     pub fn gpu_timing_available(&self) -> bool {
         self.timers.iter().any(GpuTimer::is_available)
     }
@@ -341,12 +404,16 @@ impl Renderer {
 
     /// Recomputes the grid for a new drawable size.
     pub fn resize(&mut self, width_px: f64, height_px: f64, scale: f64) {
-        if (self.atlas.font().scale() - scale).abs() > f64::EPSILON {
-            match Font::new(self.atlas.font().size(), scale) {
-                Ok(font) => {
-                    self.atlas = Atlas::new(font);
+        // A window dragged to a display with a different backing scale needs glyphs
+        // rasterized for that scale. The context keys its atlases on scale, so this is
+        // a lookup that usually finds an existing one rather than a rebuild.
+        let font_size = self.atlas().font().size();
+        if (self.atlas().font().scale() - scale).abs() > f64::EPSILON {
+            match self.ctx.atlas(font_size, scale) {
+                Ok(handle) => {
+                    self.text.set_atlas_texture(handle.texture.clone());
+                    self.atlas_handle = handle;
                     self.text.reset_glyph_tables();
-                    self.atlas_needs_clear = true;
                     self.needs_warm = true;
                     self.scramble_built_for = None;
                     self.decay.clear();
@@ -358,7 +425,7 @@ impl Renderer {
                 }
             }
         }
-        let layout = GridLayout::new(&self.atlas, width_px, height_px);
+        let layout = GridLayout::new(&self.atlas(), width_px, height_px);
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
         {
@@ -425,7 +492,7 @@ impl Renderer {
     pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
         if self.focused_block.take().is_some() {
             self.refresh_row_infos();
-            self.slot_row_info_dirty.fill(true);
+            self.slot_dirty.mark_row_info();
         }
         if text_deletion {
             self.input_decay.arm(now);
@@ -488,7 +555,17 @@ impl Renderer {
             };
             let row_start = text.len();
             for col in first..last {
-                text.push(session.cell(col, row).map_or(' ', |cell| cell.ch));
+                // A continuation column is not a character. Copying its placeholder
+                // space would put a gap after every CJK glyph in the pasted text.
+                let Some(cell) = session.cell(col, row) else {
+                    text.push(' ');
+                    continue;
+                };
+                if cell.is_wide_trail() {
+                    continue;
+                }
+                text.push(cell.ch);
+                text.extend(cell.marks.iter().take_while(|c| **c != '\0'));
             }
             while text.len() > row_start && text.ends_with(' ') {
                 text.pop();
@@ -505,11 +582,20 @@ impl Renderer {
         if col >= self.layout.cols {
             return None;
         }
-        self.rows.iter().enumerate().find_map(|(index, row)| {
+        let (col, row) = self.rows.iter().enumerate().find_map(|(index, row)| {
             let alpha = (row.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
             (alpha != 0 && y >= f64::from(row.y) && y < f64::from(row.y) + self.layout.cell_h)
                 .then_some((col, index as u16))
-        })
+        })?;
+
+        // Clicking the right half of a double-width character selects the character,
+        // not the empty column it happens to occupy.
+        let on_trail = self
+            .session
+            .as_ref()
+            .and_then(|session| session.cell(col, row))
+            .is_some_and(|cell| cell.is_wide_trail());
+        Some((if on_trail { col - 1 } else { col }, row))
     }
 
     pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
@@ -581,7 +667,7 @@ impl Renderer {
         };
         self.focused_block = Some(blocks[next]);
         self.refresh_row_infos();
-        self.slot_row_info_dirty.fill(true);
+        self.slot_dirty.mark_row_info();
         self.pacer.note_activity(now);
         true
     }
@@ -622,7 +708,7 @@ impl Renderer {
             self.rows = to;
             self.fold_transition = None;
         }
-        self.slot_row_info_dirty.fill(true);
+        self.slot_dirty.mark_row_info();
         self.pacer.note_activity(now);
         true
     }
@@ -659,7 +745,8 @@ impl Renderer {
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
         changed_rows.clear();
         self.last_dirty_rows = 0;
-        let mut deletions = Vec::new();
+        let mut deletions = std::mem::take(&mut self.deletions_scratch);
+        deletions.clear();
         let mut semantic_changed = false;
         let mut semantic_event = None;
         let mut batch_rewrites = 0usize;
@@ -684,7 +771,7 @@ impl Renderer {
                     .next_back()
                     .map(|block| (block.id, session.semantic_phase()));
             }
-            deletions = session.take_deletions();
+            session.take_deletions_into(&mut deletions);
             self.last_batch_rewrites = session.max_batch_rewrites;
             batch_rewrites = session.last_batch_rewrites;
             self.repaints = session.repaints;
@@ -701,7 +788,7 @@ impl Renderer {
                 self.pacer.note_animation(now, 0.48);
             }
             self.refresh_row_infos();
-            self.slot_row_info_dirty.fill(true);
+            self.slot_dirty.mark_row_info();
         }
 
         if !changed_rows.is_empty() {
@@ -721,19 +808,27 @@ impl Renderer {
         let allowed_deletions = self.input_decay.take(now, deletions.len());
         deletions.truncate(allowed_deletions);
         if self.flags_mask & fx::DECAY != 0 && self.motion_enabled && !deletions.is_empty() {
-            self.spawn_decay(now, deletions);
+            self.spawn_decay(now, &deletions);
         }
+        deletions.clear();
+        self.deletions_scratch = deletions;
 
         if !changed_rows.is_empty() {
             self.last_dirty_rows = changed_rows.len().min(u32::MAX as usize) as u32;
             if let Some(session) = &self.session {
+                // Cloned out of `self` first: `atlas_mut` borrows all of `self`, and
+                // the instance buffer being written is part of `self` too.
+                let atlas = Rc::clone(&self.atlas_handle.atlas);
                 build_instance_rows(
-                    &mut self.atlas,
+                    &mut atlas.borrow_mut(),
                     &self.layout,
                     session,
                     &changed_rows,
                     &mut self.cells,
                 );
+                for &row in &changed_rows {
+                    self.rule_rows.update(&self.cells, self.layout.cols, row);
+                }
             }
             self.mark_rows_dirty(&changed_rows);
             if !self.search_query.is_empty() {
@@ -747,18 +842,12 @@ impl Renderer {
     /// Everything is stale: resize, first paint, a new glyph table.
     fn mark_dirty(&mut self) {
         self.grid_dirty = true;
-        self.slot_dirty = [true; FRAMES_IN_FLIGHT];
-        self.slot_row_info_dirty = [true; FRAMES_IN_FLIGHT];
-        for rows in &mut self.slot_rows {
-            rows.clear();
-        }
+        self.slot_dirty.mark_all();
     }
 
     /// These rows changed. Each slot still needs its own copy.
     fn mark_rows_dirty(&mut self, rows: &[u16]) {
-        for slot in &mut self.slot_rows {
-            slot.extend_from_slice(rows);
-        }
+        self.slot_dirty.mark_rows(rows, self.layout.rows);
     }
 
     fn refresh_row_infos(&mut self) {
@@ -836,7 +925,7 @@ impl Renderer {
                     }
                 }),
         );
-        self.slot_row_info_dirty.fill(true);
+        self.slot_dirty.mark_row_info();
         if p >= 1.0 {
             self.rows.clone_from(&transition.to);
             self.fold_transition = None;
@@ -845,7 +934,8 @@ impl Renderer {
     }
 
     fn rebuild_overlays(&mut self) {
-        let mut overlays = Vec::new();
+        let mut overlays = std::mem::take(&mut self.overlays);
+        overlays.clear();
         let cols = self.layout.cols;
 
         if let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) {
@@ -869,17 +959,21 @@ impl Renderer {
             }
         }
 
-        let query: Vec<char> = self.search_query.chars().collect();
+        let mut query = std::mem::take(&mut self.query_scratch);
+        query.clear();
+        query.extend(self.search_query.chars());
         if !query.is_empty()
             && query.len() <= usize::from(cols)
             && let Some(session) = &self.session
         {
             let mut color = linear_rgba(self.theme.warn);
             color[3] = 0.16;
+            let mut chars = std::mem::take(&mut self.row_chars_scratch);
             'rows: for row in 0..self.layout.rows {
-                let chars: Vec<char> = (0..cols)
-                    .map(|col| session.cell(col, row).map_or(' ', |cell| cell.ch))
-                    .collect();
+                chars.clear();
+                chars.extend(
+                    (0..cols).map(|col| session.cell(col, row).map_or(' ', |cell| cell.ch)),
+                );
                 for col in 0..=chars.len() - query.len() {
                     let matches = chars[col..col + query.len()]
                         .iter()
@@ -899,7 +993,10 @@ impl Renderer {
                     }
                 }
             }
+            self.row_chars_scratch = chars;
         }
+        query.clear();
+        self.query_scratch = query;
 
         self.overlays = overlays;
         self.overlay_generation = self.overlay_generation.wrapping_add(1);
@@ -940,7 +1037,7 @@ impl Renderer {
         if self.needs_warm {
             let buckets =
                 Atlas::reachable_buckets(self.layout.pad_x, self.layout.cell_w, self.layout.cols);
-            self.atlas.warm_buckets(' '..='~', &buckets);
+            self.atlas_mut().warm_buckets(' '..='~', &buckets);
             self.needs_warm = false;
         }
 
@@ -957,17 +1054,64 @@ impl Renderer {
             self.pty_resize_pending = false;
         }
         if let Some(session) = &self.session {
-            build_instances(&mut self.atlas, &self.layout, session, &mut self.cells);
+            let atlas = Rc::clone(&self.atlas_handle.atlas);
+            build_instances(&mut atlas.borrow_mut(), &self.layout, session, &mut self.cells);
         } else {
             self.cells.clear();
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
         }
+        self.rule_rows
+            .update_all(&self.cells, self.layout.cols, self.layout.rows);
         self.refresh_row_infos();
         self.grid_dirty = false;
     }
 
     /// Builds the scramble strip for the current cell size, once per size.
+    /// Repacks the atlas when it has run out of room.
+    ///
+    /// A pack failure means some character on screen is drawing blank, and — because
+    /// the miss is cached — would keep drawing blank for the rest of the session. The
+    /// fix is to throw the texture away and let the next frame repack it from what is
+    /// actually visible, which is a far smaller set than everything the session has
+    /// ever shown.
+    ///
+    /// Done between frames, never mid-build: a reset renumbers every entry, so indices
+    /// already written into the instance buffer would name the wrong pictures. The
+    /// overflowing glyphs are blank for this one frame and correct from the next.
+    fn recover_full_atlas(&mut self, now: f64) {
+        if !self.atlas().is_full() || now - self.last_atlas_reset < ATLAS_RESET_COOLDOWN {
+            return;
+        }
+        eprintln!(
+            "mt-gpu: glyph atlas full at {:.0}% occupancy; repacking",
+            self.atlas().occupancy() * 100.0
+        );
+        self.atlas_mut().reset();
+        self.last_atlas_reset = now;
+        // Everyone drawing from this atlas is now holding void indices. The texture is
+        // stale for all of them, and each picks up the rest through the generation.
+        self.atlas_handle.mark_needs_clear();
+    }
+
+    /// Notices that the shared atlas was repacked — by this terminal or another one —
+    /// and throws away everything that described the old one.
+    ///
+    /// `sync_glyph_table_for_slot` uploads only the entries past what a slot has already
+    /// seen, so without this a terminal that did not trigger the repack would decide it
+    /// was already up to date and keep drawing with indices that now name other glyphs.
+    fn adopt_atlas_generation(&mut self) {
+        let generation = self.atlas().generation();
+        if generation == self.seen_atlas_generation {
+            return;
+        }
+        self.seen_atlas_generation = generation;
+        self.text.reset_glyph_tables();
+        self.scramble_built_for = None;
+        self.needs_warm = true;
+        self.mark_dirty();
+    }
+
     fn ensure_scramble_strip(&mut self) {
         let key = (
             self.layout.cell_w.ceil() as u32,
@@ -976,14 +1120,14 @@ impl Renderer {
         if self.scramble_built_for == Some(key) {
             return;
         }
-        self.atlas
+        self.atlas_mut()
             .build_scramble_strip(self.layout.cell_w, self.layout.cell_h);
         self.scramble_built_for = Some(key);
     }
 
     fn uniforms(&self) -> crate::grid::Uniforms {
         let mut u = self.layout.uniforms();
-        let strip = self.atlas.scramble();
+        let strip = self.atlas().scramble();
         u.time_ms = self.clock.time_ms();
         u.scramble_time = self.clock.scramble_time();
         u.intensity = self.intensity;
@@ -1024,51 +1168,74 @@ impl Renderer {
     /// This is what makes the HUD's byte counter meaningful: a still terminal must
     /// upload nothing but uniforms (RENDERER §3).
     fn upload_grid(&mut self, slot: usize) -> Result<(), GpuError> {
-        if self.slot_dirty[slot] {
-            self.text
-                .sync_glyph_table_for_slot(&self.gpu, slot, &self.atlas)?;
-            self.text.write_rows_for_slot(&self.gpu, slot, &self.rows)?;
-            self.text.write_instances(&self.gpu, slot, &self.cells)?;
-            self.slot_dirty[slot] = false;
-            self.slot_row_info_dirty[slot] = false;
-            self.slot_rows[slot].clear();
-            return Ok(());
-        }
-
-        if self.slot_row_info_dirty[slot] {
-            self.text.write_rows_for_slot(&self.gpu, slot, &self.rows)?;
-            self.slot_row_info_dirty[slot] = false;
-        }
-
-        if !self.slot_rows[slot].is_empty() {
-            self.text
-                .sync_glyph_table_for_slot(&self.gpu, slot, &self.atlas)?;
-            let mut rows = std::mem::take(&mut self.slot_rows[slot]);
-            self.text.write_instance_rows(
-                &self.gpu,
-                slot,
-                &self.cells,
-                self.layout.cols,
-                &mut rows,
-            )?;
-            rows.clear();
-            self.slot_rows[slot] = rows;
+        match self.slot_dirty.work(slot) {
+            SlotWork::None => {}
+            SlotWork::Everything => {
+                let atlas = Rc::clone(&self.atlas_handle.atlas);
+                self.text
+                    .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())?;
+                self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
+                self.text.write_instances(&self.ctx.gpu, slot, &self.cells)?;
+                self.slot_dirty.clear(slot);
+            }
+            SlotWork::RowInfo => {
+                self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
+                self.slot_dirty.clear_row_info(slot);
+            }
+            SlotWork::Rows { row_info } => {
+                if row_info {
+                    self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
+                    self.slot_dirty.clear_row_info(slot);
+                }
+                let atlas = Rc::clone(&self.atlas_handle.atlas);
+                self.text
+                    .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())?;
+                // Lent out rather than borrowed: the upload needs `&mut self.text` while
+                // the queue lives in `self`.
+                let mut rows = self.slot_dirty.take_rows(slot);
+                let result = self.text.write_instance_rows(
+                    &self.ctx.gpu,
+                    slot,
+                    &self.cells,
+                    self.layout.cols,
+                    &mut rows,
+                );
+                self.slot_dirty.restore_rows(slot, rows);
+                result?;
+            }
         }
         Ok(())
     }
 
+    /// Waits for the slot the next frame will write, and resolves its GPU timestamps.
+    ///
+    /// Separate from `encode_frame`, and called **before** the drawable is acquired.
+    /// Blocking on the GPU while holding a drawable keeps that drawable out of the pool
+    /// for the whole stall, which makes the next `nextDrawable()` more likely to block
+    /// too — with `maximumDrawableCount(3)` and no next-drawable timeout, that feeds
+    /// back on itself. The wait almost never fires at three frames in flight; when it
+    /// does, it must not cost a drawable as well.
+    pub fn prepare_frame(&mut self) {
+        self.wait_for_slot(self.frame_index % FRAMES_IN_FLIGHT);
+    }
+
     /// Encodes and presents one frame. `now` is the display link's timestamp.
+    ///
+    /// [`Self::prepare_frame`] must have run first: every buffer written below belongs
+    /// to `slot`, and the GPU may still be reading it until then.
     pub fn encode_frame(&mut self, now: f64, drawable: &ProtocolObject<dyn CAMetalDrawable>) {
         let cpu_start = std::time::Instant::now();
         let slot = self.frame_index % FRAMES_IN_FLIGHT;
 
-        // Do not touch a buffer the GPU may still be reading.
-        self.wait_for_slot(slot);
+        debug_assert!(
+            self.in_flight[slot].is_none(),
+            "encode_frame without prepare_frame: slot {slot} is still in flight"
+        );
         let gpu_ms = self.timers[slot].last_ms();
 
         if now - self.last_resync > RESYNC_INTERVAL {
             for timer in &mut self.timers {
-                timer.resync(&self.gpu.device);
+                timer.resync(&self.ctx.gpu.device);
             }
             self.last_resync = now;
         }
@@ -1077,6 +1244,9 @@ impl Renderer {
         let dt = (now - self.last_frame_time).clamp(0.0, 0.048);
         self.last_frame_time = now;
         self.reveal_scale += (1.0 - self.reveal_scale) * (1.0 - (-dt * 4.5).exp()) as f32;
+        // Before anything reads a glyph index this frame: a repack renumbers them all.
+        self.recover_full_atlas(now);
+        self.adopt_atlas_generation();
         self.ensure_scramble_strip();
 
         let (ccol, crow) = self.session.as_ref().map_or((0, 0), Session::cursor);
@@ -1103,27 +1273,30 @@ impl Renderer {
         self.advance_fold(now);
         if self
             .text
-            .sync_overlays(&self.gpu, slot, &self.overlays, self.overlay_generation)
+            .sync_overlays(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
             .is_err()
         {
             return;
         }
 
-        let Some(cb) = self.gpu.queue.commandBuffer() else {
+        let Some(cb) = self.ctx.gpu.queue.commandBuffer() else {
             return;
         };
 
         // --- blit: atlas regions, only when new glyphs were rasterized this frame ---
-        let uploads = self.atlas.take_uploads();
-        if (self.atlas_needs_clear || !uploads.is_empty())
+        let uploads = self.atlas_mut().take_uploads();
+        // The clear is claimed from the shared handle, so exactly one terminal zeroes a
+        // given texture. Per-renderer, a second tab would wipe the glyphs the first had
+        // already uploaded into the atlas they share.
+        let needs_clear = self.atlas_handle.take_clear();
+        if (needs_clear || !uploads.is_empty())
             && let Some(blit) = cb.blitCommandEncoder()
         {
-            if self.atlas_needs_clear {
-                clear_atlas(&blit, &self.gpu, &self.text.atlas_texture);
-                self.atlas_needs_clear = false;
+            if needs_clear {
+                clear_atlas(&blit, &self.ctx.gpu, &self.text.atlas_texture);
             }
             self.text
-                .upload_atlas_for_slot(&self.gpu, &blit, slot, &uploads);
+                .upload_atlas_for_slot(&self.ctx.gpu, &blit, slot, &uploads);
             blit.endEncoding();
         }
 
@@ -1152,7 +1325,9 @@ impl Renderer {
             return;
         };
         let uniforms = self.uniforms();
-        let mut draw_calls = self.text.encode(&enc, slot, self.cells.len(), &uniforms);
+        let mut draw_calls =
+            self.text
+                .encode(&enc, slot, self.cells.len(), &uniforms, self.rule_rows.any());
         draw_calls += self.text.encode_overlays(&enc, slot, uniforms.viewport);
 
         if self.decay_live(now) {
@@ -1176,6 +1351,10 @@ impl Renderer {
         self.in_flight[slot] = Some(cb);
         self.frame_index += 1;
 
+        let (atlas_occupancy, atlas_evictions) = {
+            let atlas = self.atlas();
+            (atlas.occupancy(), atlas.pack_failures())
+        };
         self.hud.push(FrameStats {
             cpu_ms: cpu_start.elapsed().as_secs_f64() * 1000.0,
             gpu_ms,
@@ -1186,8 +1365,8 @@ impl Renderer {
             particles: self.decay.particles().len().min(u32::MAX as usize) as u32,
             queue_high_water: self.queue_high_water,
             parse_ms: self.parse_ms,
-            atlas_occupancy: self.atlas.occupancy(),
-            atlas_evictions: self.atlas.evictions(),
+            atlas_occupancy,
+            atlas_evictions,
             dropped_drawables: self.dropped_drawables,
         });
     }
@@ -1199,7 +1378,7 @@ impl Renderer {
     }
 
     /// Turns the terminal's deletions into decay bursts.
-    fn spawn_decay(&mut self, now: f64, deletions: Vec<Deletion>) {
+    fn spawn_decay(&mut self, now: f64, deletions: &[Deletion]) {
         let l = self.layout;
         let time_ms = self.clock.time_ms();
         let scale = l.scale as f32;
@@ -1211,7 +1390,7 @@ impl Renderer {
                 continue;
             }
             let (pen_x, bucket) = Atlas::split_pen(l.column_x(col));
-            let glyph = self.atlas.index_for(ch, bucket);
+            let glyph = self.atlas_mut().index_for(ch, Style::Regular, bucket);
             let row_y = self
                 .rows
                 .get(usize::from(row))

@@ -4,7 +4,7 @@
 //! Layout rationale is in spec §4. The short version: the instance carries no geometry,
 //! so a row can scroll or fold by rewriting 16 bytes instead of a megabyte.
 
-use mt_atlas::{Atlas, BLANK_INDEX};
+use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::GridSource;
 
 /// One cell. **20 bytes** — see the note in `tests::layout_is_what_the_shader_expects`.
@@ -55,6 +55,63 @@ pub mod flags {
     pub const STRIKE: u16 = 1 << 6;
     pub const WIDE: u16 = 1 << 7;
     pub const CURSOR_CELL: u16 = 1 << 8;
+    /// Second column of a double-width character. Emits no glyph of its own.
+    pub const WIDE_TRAIL: u16 = 1 << 9;
+}
+
+/// Attributes drawn as a rule rather than as part of a glyph.
+pub const RULE_FLAGS: u16 = flags::UNDERLINE | flags::STRIKE;
+
+/// Which rows carry an underline or strike, so the decoration pass can be skipped
+/// entirely on the frames — almost all of them — where nothing is decorated.
+///
+/// Tracked per row rather than recomputed per frame: the dirty-row path already knows
+/// which rows it rebuilt, so keeping this current costs nothing over the work being
+/// done anyway, while a full scan would touch every cell in the grid every frame.
+#[derive(Debug, Default)]
+pub struct RuleRows {
+    decorated: Vec<bool>,
+    count: usize,
+}
+
+impl RuleRows {
+    /// Forgets everything. Call when the grid is resized or rebuilt wholesale.
+    pub fn reset(&mut self, rows: u16) {
+        self.decorated.clear();
+        self.decorated.resize(usize::from(rows), false);
+        self.count = 0;
+    }
+
+    /// Re-examines one row of the instance buffer.
+    pub fn update(&mut self, cells: &[CellInstance], cols: u16, row: u16) {
+        let Some(slot) = self.decorated.get_mut(usize::from(row)) else {
+            return;
+        };
+        let start = usize::from(row) * usize::from(cols);
+        let end = (start + usize::from(cols)).min(cells.len());
+        let now = cells[start..end]
+            .iter()
+            .any(|cell| cell.flags & RULE_FLAGS != 0);
+        if now != *slot {
+            *slot = now;
+            if now {
+                self.count += 1;
+            } else {
+                self.count -= 1;
+            }
+        }
+    }
+
+    pub fn update_all(&mut self, cells: &[CellInstance], cols: u16, rows: u16) {
+        self.reset(rows);
+        for row in 0..rows {
+            self.update(cells, cols, row);
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.count > 0
+    }
 }
 
 /// Renderer-owned row presentation flags. Core semantic flags occupy bits 0..=5.
@@ -139,6 +196,12 @@ pub struct Uniforms {
     pub semantic_block: u32,
     pub semantic_phase: u32,
     pub reveal_scale: f32,
+
+    /// Text-decoration rules, device pixels below the row top. Taken from the primary
+    /// face's own metrics so they line up with its glyphs.
+    pub underline_y: f32,
+    pub strike_y: f32,
+    pub rule_thickness: f32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -159,12 +222,12 @@ pub const DEFAULT_INTENSITY: f32 = 1.0;
 /// Default coverage correction for light-on-dark text (RENDERER §5.4).
 pub const GAMMA_BOOST: f32 = 1.0 / 1.4;
 
-/// Grid padding in points (DESIGN_TOKENS §2). 34 left leaves room for the 2 pt block
-/// gutter at x = 14; 26 right is the scrollbar and meta column.
-pub const PAD_X_POINTS: f64 = 34.0;
-pub const PAD_RIGHT_POINTS: f64 = 26.0;
-pub const PAD_Y_POINTS: f64 = 16.0;
-pub const GUTTER_X_POINTS: f64 = 14.0;
+/// Compact terminal-style grid padding in points. The left inset still leaves room
+/// for the 2 pt command gutter without pushing the text noticeably into the window.
+pub const PAD_X_POINTS: f64 = 12.0;
+pub const PAD_RIGHT_POINTS: f64 = 12.0;
+pub const PAD_Y_POINTS: f64 = 8.0;
+pub const GUTTER_X_POINTS: f64 = 4.0;
 pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 
 /// Window chrome the grid must not draw under (DESIGN_TOKENS §3).
@@ -173,11 +236,11 @@ pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 /// AppKit's, which means the content view covers the titlebar too. Without these insets
 /// the first grid row renders under the traffic lights.
 pub const TITLEBAR_POINTS: f64 = 40.0;
-pub const TAB_STRIP_POINTS: f64 = 36.0;
-pub const STATUS_BAR_POINTS: f64 = 28.0;
 
-pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS + TAB_STRIP_POINTS;
-pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
+// AppKit lays out its native tab strip itself. Reserving space here too leaves an
+// empty 36 pt band whenever the strip is hidden (the common single-tab case).
+pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS;
+pub const CHROME_BOTTOM_POINTS: f64 = 0.0;
 
 /// Geometry of the grid for one drawable size and font.
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +262,10 @@ pub struct GridLayout {
     /// fraction of the cell, so it lines up with the glyphs.
     pub ascent: f64,
     pub descent: f64,
+    /// Underline and strike-through rules, device pixels below the row top.
+    pub underline_y: f64,
+    pub strike_y: f64,
+    pub rule_thickness: f64,
     pub viewport: [f64; 2],
 }
 
@@ -234,8 +301,7 @@ impl GridLayout {
         let cell_h = font.cell_height() * scale;
         let pad_x = PAD_X_POINTS * scale;
         let pad_right = PAD_RIGHT_POINTS * scale;
-        // The grid starts below the titlebar and tab strip and stops above the status
-        // bar; PAD_Y is the breathing room *inside* that band.
+        // PAD_Y is the breathing room inside the visible chrome band.
         let chrome_top = chrome_top_pt * scale;
         let chrome_bottom = chrome_bottom_pt * scale;
         let pad_y = chrome_top + PAD_Y_POINTS * scale;
@@ -257,6 +323,9 @@ impl GridLayout {
             baseline: font.baseline() * scale,
             ascent: font.ascent() * scale,
             descent: font.descent() * scale,
+            underline_y: font.underline_offset() * scale,
+            strike_y: font.strike_offset() * scale,
+            rule_thickness: (font.underline_thickness() * scale).max(1.0),
             viewport: [width_px, height_px],
         }
     }
@@ -290,6 +359,9 @@ impl GridLayout {
             gutter_x: (GUTTER_X_POINTS * self.scale) as f32,
             gutter_width: (GUTTER_WIDTH_POINTS * self.scale) as f32,
             reveal_scale: 1.0,
+            underline_y: self.underline_y as f32,
+            strike_y: self.strike_y as f32,
+            rule_thickness: self.rule_thickness as f32,
             ..Default::default()
         }
     }
@@ -392,8 +464,21 @@ fn fill_row(
         let Some(cell) = source.cell(col, row) else {
             continue;
         };
-        let glyph = atlas.index_for(cell.ch, buckets[usize::from(col)]);
-        if glyph == BLANK_INDEX && cell.bg == 0 {
+        let style = Style::new(
+            cell.flags & flags::BOLD != 0,
+            cell.flags & flags::ITALIC != 0,
+        );
+        let bucket = buckets[usize::from(col)];
+        // The mark check is one comparison, and it is false for every cell of an
+        // ordinary session — the cluster path never gets walked there.
+        let glyph = if cell.marks[0] == '\0' {
+            atlas.index_for(cell.ch, style, bucket)
+        } else {
+            atlas.index_for_cluster(cell.ch, &cell.marks, style, bucket)
+        };
+        // An underlined space still has a rule to draw, so "nothing to see here" is
+        // no glyph, no background *and* no decoration.
+        if glyph == BLANK_INDEX && cell.bg == 0 && cell.flags & RULE_FLAGS == 0 {
             continue;
         }
         out[usize::from(row) * usize::from(layout.cols) + usize::from(col)] = CellInstance {
@@ -410,7 +495,7 @@ fn fill_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mt_atlas::Font;
+    use mt_atlas::FontSet;
     use mt_core::StaticGrid;
 
     fn source(lines: &[&str], cols: u16, rows: u16, fg: u32) -> StaticGrid {
@@ -419,7 +504,7 @@ mod tests {
     }
 
     fn atlas() -> Atlas {
-        Atlas::new(Font::new(15.0, 2.0).expect("no usable monospace font"))
+        Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
     }
 
     #[test]
@@ -443,7 +528,7 @@ mod tests {
         use std::mem::offset_of;
         // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
         // and a shorter Rust struct would leave the shader reading past the binding.
-        assert_eq!(size_of::<Uniforms>(), 136);
+        assert_eq!(size_of::<Uniforms>(), 144);
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
 
@@ -465,6 +550,10 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, flags_mask), 44);
         assert_eq!(offset_of!(Uniforms, scramble_stride), 64);
         assert_eq!(offset_of!(Uniforms, scramble_count), 68);
+        // The decoration rules were appended, so they sit past everything above.
+        assert_eq!(offset_of!(Uniforms, underline_y), 132);
+        assert_eq!(offset_of!(Uniforms, strike_y), 136);
+        assert_eq!(offset_of!(Uniforms, rule_thickness), 140);
     }
 
     #[test]
@@ -491,12 +580,16 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_starts_below_the_window_chrome() {
+    fn the_grid_uses_only_visible_chrome_and_compact_edge_insets() {
         // Regression: with FullSizeContentView the content view covers the titlebar, so
         // a grid starting at pad_y alone draws its first row under the traffic lights.
         let a = atlas();
         let l = GridLayout::new(&a, 2480.0, 1544.0);
         let chrome = CHROME_TOP_POINTS * l.scale;
+        assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.scale);
+        assert_eq!(l.chrome_bottom, 0.0);
+        assert_eq!(l.pad_x, PAD_X_POINTS * l.scale);
+        assert_eq!(l.pad_y, (TITLEBAR_POINTS + PAD_Y_POINTS) * l.scale);
         assert!(
             l.row_y(0) >= chrome,
             "row 0 top {} is inside the chrome band ending at {chrome}",
@@ -506,7 +599,7 @@ mod tests {
         let limit = 1544.0 - CHROME_BOTTOM_POINTS * l.scale;
         assert!(
             bottom <= limit,
-            "last row ends at {bottom}, inside the status bar starting at {limit}"
+            "last row ends at {bottom}, past the bottom inset at {limit}"
         );
     }
 
@@ -617,11 +710,11 @@ mod tests {
 #[cfg(test)]
 mod dirty_row_tests {
     use super::*;
-    use mt_atlas::Font;
+    use mt_atlas::FontSet;
     use mt_core::{Screen, StaticGrid};
 
     fn atlas() -> Atlas {
-        Atlas::new(Font::new(15.0, 2.0).expect("no usable monospace font"))
+        Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
     }
 
     const FG: u32 = rgba8(0xff, 0xff, 0xff, 0xff);

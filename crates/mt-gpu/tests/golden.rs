@@ -315,8 +315,8 @@ fn full_screen_quad(
 
 // ---------------------------------------------------------------- text pipeline
 
-use mt_atlas::{Atlas, Font};
-use mt_core::StaticGrid;
+use mt_atlas::{Atlas, FontSet};
+use mt_core::{GridSource, StaticGrid, Term};
 use mt_gpu::grid::{GridLayout, build_instances, rgba8};
 use mt_gpu::text::TextResources;
 
@@ -340,8 +340,10 @@ struct TextHarness {
 fn text_harness() -> Option<TextHarness> {
     let gpu = Gpu::new().ok()?;
     let target = Offscreen::new(&gpu, TEXT_W, TEXT_H, DRAWABLE_FORMAT)?;
-    let atlas = Atlas::new(Font::new(15.0, 2.0).ok()?);
-    let text = TextResources::new(&gpu, DRAWABLE_FORMAT).ok()?;
+    let atlas = Atlas::new(FontSet::new(15.0, 2.0).ok()?);
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).ok()?;
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).ok()?;
+    let text = TextResources::new(&gpu, &pipelines, texture).ok()?;
     // No chrome: this target is 320x96, smaller than the real titlebar band.
     let layout = GridLayout::bare(&atlas, TEXT_W as f64, TEXT_H as f64);
     Some(TextHarness {
@@ -364,10 +366,16 @@ impl TextHarness {
 
     /// As `draw`, but at a chosen point on the animation clock.
     fn draw_at(&mut self, lines: &[&str], fg: u32, time_ms: u32) -> Vec<u8> {
-        let mut cells = Vec::new();
         let owned: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
         let source = StaticGrid::new(&owned, self.layout.cols, self.layout.rows, fg);
-        build_instances(&mut self.atlas, &self.layout, &source, &mut cells);
+        self.draw_source(&source, time_ms)
+    }
+
+    /// Draws whatever a `GridSource` reports, so a real `Term` can be put through the
+    /// same instance builder the renderer uses.
+    fn draw_source(&mut self, source: &dyn GridSource, time_ms: u32) -> Vec<u8> {
+        let mut cells = Vec::new();
+        build_instances(&mut self.atlas, &self.layout, source, &mut cells);
         let rows = self.layout.row_infos();
 
         // The atlas blit needs its own encoder, ahead of the render pass.
@@ -384,7 +392,7 @@ impl TextHarness {
         uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
         self.target.render(&self.gpu, black(), |enc| {
-            self.text.encode(enc, 0, count, &uniforms);
+            self.text.encode(enc, 0, count, &uniforms, true);
         });
         self.target.read_bgra8()
     }
@@ -419,6 +427,23 @@ impl TextHarness {
     }
 
     /// Total luminance inside the cell at (col, row).
+    /// Ink in a horizontal band of a run of cells, as a fraction of the cell height.
+    /// `0.0..1.0` is the whole cell.
+    fn band_ink(&self, pixels: &[u8], row: u16, cols: u16, top: f64, bottom: f64) -> u64 {
+        let x0 = self.layout.column_x(0).floor().max(0.0) as usize;
+        let x1 = ((self.layout.column_x(cols)).ceil() as usize).min(TEXT_W);
+        let y0 = (self.layout.row_y(row) + self.layout.cell_h * top).max(0.0) as usize;
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h * bottom) as usize).min(TEXT_H);
+        let mut sum = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = self.target.pixel(pixels, x, y);
+                sum += u64::from(p.0) + u64::from(p.1) + u64::from(p.2);
+            }
+        }
+        sum
+    }
+
     fn cell_ink(&self, pixels: &[u8], col: u16, row: u16) -> u64 {
         let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
         let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
@@ -458,6 +483,145 @@ fn glyphs_reach_the_framebuffer_in_the_right_cells() {
     );
 }
 
+/// A double-width character owns two columns, and the text after it must land on the
+/// column the shell believes it does.
+///
+/// This runs a real `Term` through the instance builder rather than `StaticGrid`,
+/// because the failure it guards against is silent: if the continuation cell were
+/// skipped or treated as a character, `b` would drift one column left and the whole
+/// line would disagree with the program that drew it. No crash, just wrong pixels.
+#[test]
+fn text_after_a_double_width_character_keeps_its_column() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // Born at t=0 and drawn at SETTLED_MS, so the morph has finished and the pixels
+    // are the steady state rather than a scramble frame.
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    term.advance("a中b".as_bytes(), 0);
+    let pixels = h.draw_source(&term, SETTLED_MS);
+    let wide: Vec<u64> = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).collect();
+
+    // The same layout with the pair's two columns left empty. If the character were
+    // treated as one column wide, `b` would land on column 2 and this reference would
+    // disagree at both 2 and 3.
+    let mut spaced = Term::new(h.layout.cols, h.layout.rows);
+    spaced.advance(b"a  b", 0);
+    let pixels = h.draw_source(&spaced, SETTLED_MS);
+    let reference: Vec<u64> = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).collect();
+
+    assert!(wide[0] > 0, "column 0 lost its 'a'");
+    assert_eq!(
+        wide[0], reference[0],
+        "'a' does not match the reference — the comparison is not measuring what it thinks"
+    );
+    assert!(
+        reference[3] > 0,
+        "the reference 'b' never rendered; the test cannot conclude anything"
+    );
+    assert_eq!(
+        wide[3], reference[3],
+        "'b' is not on the column the pair reserved for it"
+    );
+
+    // The glyph itself has to cover both of its columns, or the pair is reserving
+    // space for something that only draws in half of it.
+    assert!(
+        wide[1] > 0 && wide[2] > 0,
+        "the double-width glyph covered only one column: {} and {}",
+        wide[1],
+        wide[2]
+    );
+}
+
+/// A combining mark claims no column: the character after it must not shift right.
+#[test]
+fn a_combining_mark_does_not_displace_the_text_after_it() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let mut plain = Term::new(h.layout.cols, h.layout.rows);
+    plain.advance(b"eM", 0);
+    let pixels = h.draw_source(&plain, SETTLED_MS);
+    let plain_ink = h.cell_ink(&pixels, 1, 0);
+
+    let mut accented = Term::new(h.layout.cols, h.layout.rows);
+    accented.advance("e\u{0301}M".as_bytes(), 0);
+    let pixels = h.draw_source(&accented, SETTLED_MS);
+    let accented_ink = h.cell_ink(&pixels, 1, 0);
+
+    assert!(plain_ink > 0, "the reference 'M' never rendered");
+    assert_eq!(
+        plain_ink, accented_ink,
+        "the accent moved the following 'M' off its column"
+    );
+}
+
+/// SGR 4 has been parsed into the cell's flags since S4 and carried to the GPU ever
+/// since; nothing drew it. The rule must land below the glyph, inside the cell.
+#[test]
+fn underline_draws_a_rule_under_the_glyph() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let mut plain = Term::new(h.layout.cols, h.layout.rows);
+    plain.advance(b"MMMM", 0);
+    let pixels = h.draw_source(&plain, SETTLED_MS);
+    let plain_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
+    let plain_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
+
+    let mut lined = Term::new(h.layout.cols, h.layout.rows);
+    lined.advance(b"\x1b[4mMMMM\x1b[0m", 0);
+    let pixels = h.draw_source(&lined, SETTLED_MS);
+    let lined_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
+    let lined_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
+
+    assert!(plain_total > 0, "the reference glyphs never rendered");
+    assert!(
+        lined_total > plain_total,
+        "underline added no ink at all: {lined_total} vs {plain_total}"
+    );
+    assert!(
+        lined_lower > plain_lower,
+        "the extra ink is not in the lower quarter of the cell, so it is not a rule: \
+         {lined_lower} vs {plain_lower}"
+    );
+}
+
+/// Strike-through must cross the glyph, not sit under it.
+#[test]
+fn strikethrough_draws_a_rule_across_the_glyph() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let mut plain = Term::new(h.layout.cols, h.layout.rows);
+    plain.advance(b"    ", 0);
+    let pixels = h.draw_source(&plain, SETTLED_MS);
+    let plain_mid = h.band_ink(&pixels, 0, 4, 0.35, 0.65);
+
+    // Spaces, so the only ink in the band can be the rule itself.
+    let mut struck = Term::new(h.layout.cols, h.layout.rows);
+    struck.advance(b"\x1b[9m    \x1b[0m", 0);
+    let pixels = h.draw_source(&struck, SETTLED_MS);
+    let struck_mid = h.band_ink(&pixels, 0, 4, 0.35, 0.65);
+    let struck_lower = h.band_ink(&pixels, 0, 4, 0.85, 1.0);
+
+    assert_eq!(plain_mid, 0, "blank spaces should leave the band empty");
+    assert!(struck_mid > 0, "strike-through drew nothing");
+    assert!(
+        struck_mid > struck_lower,
+        "the rule is at the bottom of the cell, which is an underline, not a strike"
+    );
+}
+
 /// A cell background must fill its cell and tile with its neighbour without a seam.
 #[test]
 fn cell_backgrounds_tile_without_seams() {
@@ -481,7 +645,7 @@ fn cell_backgrounds_tile_without_seams() {
     uniforms.time_ms = SETTLED_MS;
     let count = cells.len();
     h.target.render(&h.gpu, black(), |enc| {
-        h.text.encode(enc, 0, count, &uniforms);
+        h.text.encode(enc, 0, count, &uniforms, true);
     });
     let pixels = h.target.read_bgra8();
 
@@ -600,7 +764,7 @@ fn morph_shows_a_scramble_glyph_before_it_resolves() {
         u.scramble_size = strip.quad_size;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &u);
+            h.text.encode(enc, 0, count, &u, true);
         });
         let px = h.target.read_bgra8();
         h.total_ink(&px)
@@ -641,7 +805,7 @@ fn diff_flash_pulses_and_decays() {
         u.time_ms = ms;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &u);
+            h.text.encode(enc, 0, count, &u, true);
         });
         let px = h.target.read_bgra8();
         h.total_ink(&px)
@@ -691,7 +855,7 @@ fn the_flash_peak_matches_the_designed_wash() {
         alpha: 1.0,
     };
     h.target.render(&h.gpu, clear, |enc| {
-        h.text.encode(enc, 0, count, &u);
+        h.text.encode(enc, 0, count, &u, true);
     });
     let pixels = h.target.read_bgra8();
 
@@ -731,7 +895,7 @@ fn clearing_the_flash_bit_disables_the_pass() {
         u.flags_mask = mask;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &u);
+            h.text.encode(enc, 0, count, &u, true);
         });
         let px = h.target.read_bgra8();
         h.total_ink(&px)
@@ -773,7 +937,7 @@ fn block_depth_dims_only_the_text() {
         uniforms.semantic_block = 2;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &uniforms);
+            h.text.encode(enc, 0, count, &uniforms, true);
         });
         let pixels = h.target.read_bgra8();
         let ink = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).sum::<u64>();

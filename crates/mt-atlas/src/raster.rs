@@ -71,20 +71,48 @@ impl Rasterizer {
     /// Returns `None` for a glyph with no ink — a space, for example. Blank cells emit
     /// no instance at all, so there is nothing to store.
     pub fn rasterize(&self, font: &Font, glyph: u16, bucket: u8) -> Option<RasterGlyph> {
-        let scale = font.scale();
-        let rect = font.bounding_rect(glyph);
-        if !rect.size.width.is_finite() || !rect.size.height.is_finite() {
-            return None;
+        self.rasterize_cluster(&[(font, glyph)], bucket)
+    }
+
+    /// Rasterizes a base glyph with its combining marks stacked on it, as one picture.
+    ///
+    /// All parts are drawn at the **same pen position**. That is the correct placement,
+    /// not an approximation: a combining mark has zero advance and its outline is
+    /// designed against the base's origin, so stacking at one pen is what the font
+    /// intends. It also means marks need no shaping pass and no layout engine.
+    ///
+    /// One picture rather than a second instance per mark, because the instance buffer
+    /// is indexed `row * cols + col` — there is no second slot at a cell's index to put
+    /// an overlay in.
+    ///
+    /// Parts may come from different fonts: an accent absent from the primary family
+    /// resolves through the cascade like any other character.
+    pub fn rasterize_cluster(&self, parts: &[(&Font, u16)], bucket: u8) -> Option<RasterGlyph> {
+        let (first_font, _) = *parts.first()?;
+        let scale = first_font.scale();
+
+        // The union of every part's box: a mark can reach above or beside the base.
+        let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+        let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+        for &(font, glyph) in parts {
+            let rect = font.bounding_rect(glyph);
+            if !rect.size.width.is_finite() || !rect.size.height.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(rect.origin.x);
+            min_y = min_y.min(rect.origin.y);
+            max_x = max_x.max(rect.origin.x + rect.size.width);
+            max_y = max_y.max(rect.origin.y + rect.size.height);
         }
 
         let subpixel = f64::from(bucket % SUBPIXEL_BUCKETS) / f64::from(SUBPIXEL_BUCKETS);
 
         // Bounding box in device pixels, padded. The right edge gets an extra pixel
         // because the subpixel shift moves ink rightwards by up to 2/3 px.
-        let left = (rect.origin.x * scale).floor() as i32 - PAD;
-        let right = ((rect.origin.x + rect.size.width) * scale).ceil() as i32 + PAD + 1;
-        let bottom = (rect.origin.y * scale).floor() as i32 - PAD;
-        let top = ((rect.origin.y + rect.size.height) * scale).ceil() as i32 + PAD;
+        let left = (min_x * scale).floor() as i32 - PAD;
+        let right = (max_x * scale).ceil() as i32 + PAD + 1;
+        let bottom = (min_y * scale).floor() as i32 - PAD;
+        let top = (max_y * scale).ceil() as i32 + PAD;
 
         let width = (right - left) as u32;
         let height = (top - bottom) as u32;
@@ -126,7 +154,10 @@ impl Rasterizer {
             (f64::from(-left) + subpixel) / scale,
             f64::from(-bottom) / scale,
         );
-        font.ct().draw_glyphs(&[glyph], &[position], ctx.clone());
+        // One call per distinct font; the shared pen is what stacks the marks.
+        for &(font, glyph) in parts {
+            font.ct().draw_glyphs(&[glyph], &[position], ctx.clone());
+        }
 
         // A CGBitmapContext stores row 0 at the *top* of the image even though its
         // drawing origin is bottom-left, so the buffer is already in the atlas's
@@ -246,6 +277,50 @@ mod tests {
             a.coverage, c.coverage,
             "bucket 0 and bucket 2 are identical — subpixel positioning is being quantized away"
         );
+    }
+
+    /// A combining mark must add ink to the base without displacing it — that is the
+    /// difference between "é" and "e" followed by a stray accent in the next column.
+    #[test]
+    fn a_cluster_stacks_its_mark_onto_the_base() {
+        let f = font();
+        let r = Rasterizer::new();
+        let e = f.glyph('e').unwrap();
+        let Some(acute) = f.glyph('\u{0301}') else {
+            eprintln!("font has no combining acute; skipping");
+            return;
+        };
+
+        let plain = r.rasterize(&f, e, 0).unwrap();
+        let cluster = r.rasterize_cluster(&[(&f, e), (&f, acute)], 0).unwrap();
+
+        let ink = |g: &RasterGlyph| g.coverage.iter().map(|&c| u64::from(c)).sum::<u64>();
+        assert!(
+            ink(&cluster) > ink(&plain),
+            "the accent contributed no ink: {} vs {}",
+            ink(&cluster),
+            ink(&plain)
+        );
+        assert!(
+            cluster.top <= plain.top,
+            "the accent sits above the base, so the cluster box must start higher"
+        );
+    }
+
+    #[test]
+    fn a_cluster_of_one_matches_a_plain_glyph() {
+        let f = font();
+        let r = Rasterizer::new();
+        let g = f.glyph('M').unwrap();
+        let single = r.rasterize(&f, g, 1).unwrap();
+        let cluster = r.rasterize_cluster(&[(&f, g)], 1).unwrap();
+        assert_eq!((single.width, single.height), (cluster.width, cluster.height));
+        assert_eq!(single.coverage, cluster.coverage);
+    }
+
+    #[test]
+    fn an_empty_cluster_rasterizes_to_nothing() {
+        assert!(Rasterizer::new().rasterize_cluster(&[], 0).is_none());
     }
 
     #[test]

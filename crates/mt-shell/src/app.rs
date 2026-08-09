@@ -1,6 +1,7 @@
 //! Application bootstrap: window, view, and the startup failure path.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
@@ -10,7 +11,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
-use mt_gpu::Renderer;
+use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 
 use crate::view::TerminalView;
 
@@ -23,6 +24,33 @@ thread_local! {
     /// Native tab groups retain their windows in AppKit, but keeping explicit Rust
     /// owners makes the lifetime unambiguous across the FFI boundary.
     static EXTRA_WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
+
+    /// Device, queue, shader library, pipelines and glyph atlases, shared by every
+    /// terminal in the process. Thread-local rather than global because all of it is
+    /// main-thread-only by construction.
+    static CONTEXT: RefCell<Option<Rc<GpuContext>>> = const { RefCell::new(None) };
+}
+
+/// The shared GPU context, built on first use.
+///
+/// A tab or split that cannot reach this has nothing to draw with, so the error is
+/// reported where it happens rather than papered over.
+pub(crate) fn context() -> Option<Rc<GpuContext>> {
+    CONTEXT.with_borrow_mut(|slot| {
+        if let Some(ctx) = slot {
+            return Some(Rc::clone(ctx));
+        }
+        match GpuContext::new(DRAWABLE_FORMAT) {
+            Ok(ctx) => {
+                *slot = Some(Rc::clone(&ctx));
+                Some(ctx)
+            }
+            Err(error) => {
+                eprintln!("metalterm: cannot create the Metal context: {error}");
+                None
+            }
+        }
+    })
 }
 
 /// Runs the application. Returns only when the user quits.
@@ -35,7 +63,11 @@ pub fn run() {
     // The window is not on screen yet, so take the main screen's scale; the view
     // re-creates the atlas if it lands on a display with a different one.
     let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
-    let renderer = match Renderer::new(scale) {
+    let Some(ctx) = context() else {
+        fatal(mtm, "Metalterm cannot start", "no Metal context");
+        return;
+    };
+    let renderer = match Renderer::new(ctx, scale) {
         Ok(r) => r,
         Err(e) => {
             fatal(mtm, "Metalterm cannot start", &e.to_string());
@@ -101,7 +133,8 @@ pub(crate) fn open_tab(parent: &NSWindow) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let renderer = match Renderer::new(parent.backingScaleFactor()) {
+    let Some(ctx) = context() else { return };
+    let renderer = match Renderer::new(ctx, parent.backingScaleFactor()) {
         Ok(renderer) => renderer,
         Err(error) => {
             eprintln!("metalterm: cannot open tab: {error}");

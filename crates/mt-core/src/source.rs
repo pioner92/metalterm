@@ -20,6 +20,9 @@ pub struct SourceCell {
     pub flags: u16,
     /// Milliseconds since the renderer epoch. Drives morph and line-in at S3.
     pub birth_ms: u32,
+    /// Combining marks stacked on `ch`. `'\0'` in the first slot means none, which is
+    /// the overwhelmingly common case and the one the atlas fast path checks for.
+    pub marks: crate::screen::Marks,
 }
 
 impl SourceCell {
@@ -30,7 +33,15 @@ impl SourceCell {
             bg: 0,
             flags: 0,
             birth_ms: 0,
+            marks: crate::screen::NO_MARKS,
         }
+    }
+
+    /// Whether this cell is the second column of a double-width character. It draws its
+    /// background and nothing else, and it is not a cursor or selection stop.
+    #[inline]
+    pub const fn is_wide_trail(&self) -> bool {
+        self.flags & crate::screen::flags::WIDE_TRAIL != 0
     }
 }
 

@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 
 use crate::font::Font;
+use crate::fontset::{FontId, FontSet, Style};
 use crate::packer::ShelfPacker;
-use crate::raster::{Rasterizer, SUBPIXEL_BUCKETS};
+use crate::raster::{RasterGlyph, Rasterizer, SUBPIXEL_BUCKETS};
 
 /// 4096², R8. At 16 MB it holds tens of thousands of subpixel variants comfortably.
 pub const ATLAS_SIZE: u32 = 4096;
@@ -19,10 +20,28 @@ pub const ATLAS_SIZE: u32 = 4096;
 /// handles blanks with no extra branch.
 pub const BLANK_INDEX: u32 = 0;
 
+/// What identifies one rasterized picture in the atlas.
+///
+/// `font` is load-bearing: glyph ids are indices into a particular font's table, so
+/// two fonts in one atlas without it would silently hand back one font's picture for
+/// the other's character. Adding fallback without adding this field is exactly that
+/// bug.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
+    pub font: FontId,
     pub glyph: u16,
     pub bucket: u8,
+}
+
+/// A base character plus the combining marks it can carry. Mirrors
+/// `mt_core::screen::MAX_MARKS` plus the base.
+pub const MAX_CLUSTER_PARTS: usize = 3;
+
+/// A composed cluster: the base and its marks, each as (font, glyph), zero-padded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ClusterKey {
+    parts: [(FontId, u16); MAX_CLUSTER_PARTS],
+    bucket: u8,
 }
 
 /// One row of the glyph table, indexed by `CellInstance.glyph`.
@@ -86,33 +105,87 @@ pub struct Upload {
 }
 
 pub struct Atlas {
-    font: Font,
+    fonts: FontSet,
     rasterizer: Rasterizer,
+    /// Texture edge, texels. Square. Injectable so exhaustion is testable without
+    /// rasterizing the tens of thousands of glyphs it takes to fill 4096².
+    size: u32,
     packer: ShelfPacker,
     map: HashMap<GlyphKey, u32>,
+    /// Composed base-plus-marks pictures. Consulted only for cells that carry marks,
+    /// so an ASCII session never touches it.
+    clusters: HashMap<ClusterKey, u32>,
     entries: Vec<GlyphEntry>,
     pending: Vec<Upload>,
     rasterized: u32,
-    /// Incremented when a glyph could not be packed. The HUD shows this and it should
-    /// read 0 forever in a normal session.
-    evictions: u32,
+    /// Glyphs the texture had no room for **since the last reset**. Non-zero means the
+    /// atlas is full and characters are drawing blank.
+    pack_failures: u32,
+    /// Bumped on every reset. `mt-gpu` watches it to know its texture and glyph tables
+    /// describe an atlas that no longer exists.
+    generation: u32,
     scramble: ScrambleStrip,
 }
 
 impl Atlas {
-    pub fn new(font: Font) -> Self {
+    pub fn new(fonts: FontSet) -> Self {
+        Self::with_size(fonts, ATLAS_SIZE)
+    }
+
+    pub fn with_size(fonts: FontSet, size: u32) -> Self {
         Self {
-            font,
+            fonts,
             rasterizer: Rasterizer::new(),
-            packer: ShelfPacker::new(ATLAS_SIZE, ATLAS_SIZE),
+            size,
+            packer: ShelfPacker::new(size, size),
             map: HashMap::new(),
+            clusters: HashMap::new(),
             // Index 0 is the blank entry, and it is never packed.
             entries: vec![GlyphEntry::default()],
             pending: Vec::new(),
             rasterized: 0,
-            evictions: 0,
+            pack_failures: 0,
+            generation: 0,
             scramble: ScrambleStrip::default(),
         }
+    }
+
+    /// Texture edge in texels.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Bumped whenever the atlas is emptied. A caller holding indices or a texture from
+    /// an older generation must throw them away.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Whether the texture ran out of room since the last reset.
+    pub fn is_full(&self) -> bool {
+        self.pack_failures > 0
+    }
+
+    /// Empties the atlas so a full texture can be repacked from what is on screen now.
+    ///
+    /// Without this a session that exhausts the atlas — a long CJK log, a font-heavy
+    /// TUI — draws every *subsequent* new character blank for as long as it runs, and
+    /// nothing ever recovers, because the misses are cached as blanks too.
+    ///
+    /// Every index handed out before this call is void. The generation is what tells
+    /// the renderer so: it re-clears the texture and re-uploads the glyph tables rather
+    /// than reading entries that now describe different pictures.
+    pub fn reset(&mut self) {
+        self.packer = ShelfPacker::new(self.size, self.size);
+        self.map.clear();
+        self.clusters.clear();
+        self.entries.clear();
+        self.entries.push(GlyphEntry::default());
+        self.pending.clear();
+        self.pack_failures = 0;
+        self.rasterized = 0;
+        self.scramble = ScrambleStrip::default();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn scramble(&self) -> ScrambleStrip {
@@ -129,7 +202,7 @@ impl Atlas {
         let chars: Vec<char> = SCRAMBLE_ALPHABET.chars().collect();
         let cw = cell_w_px.ceil().max(1.0) as u32;
         let ch = cell_h_px.ceil().max(1.0) as u32;
-        let baseline = (self.font.baseline() * self.font.scale()).round();
+        let baseline = (self.fonts.primary().baseline() * self.fonts.primary().scale()).round();
 
         // A wide glyph like '%' fills its whole advance, so cells cannot simply abut:
         // linear sampling at the shared edge would pull in the neighbour. The gutter is
@@ -137,17 +210,17 @@ impl Atlas {
         let stride = cw + STRIP_GUTTER;
         let total_w = stride * chars.len() as u32;
         let Some(slot) = self.packer.insert(total_w, ch) else {
-            self.evictions += 1;
+            self.pack_failures += 1;
             return ScrambleStrip::default();
         };
 
         // One buffer for the whole strip, so it goes up as a single blit.
         let mut coverage = vec![0u8; (total_w * ch) as usize];
         for (i, &c) in chars.iter().enumerate() {
-            let Some(glyph) = self.font.glyph(c) else {
+            let Some(glyph) = self.fonts.primary().glyph(c) else {
                 continue;
             };
-            let Some(raster) = self.rasterizer.rasterize(&self.font, glyph, 0) else {
+            let Some(raster) = self.rasterizer.rasterize(self.fonts.primary(), glyph, 0) else {
                 continue;
             };
             // Place the glyph where it would sit in a real cell: pen at x = 0, baseline
@@ -181,7 +254,7 @@ impl Atlas {
             coverage,
         });
 
-        let size = ATLAS_SIZE as f32;
+        let size = self.size as f32;
         let strip = ScrambleStrip {
             origin: [slot.x as f32 / size, slot.y as f32 / size],
             cell_uv: [cw as f32 / size, ch as f32 / size],
@@ -194,8 +267,23 @@ impl Atlas {
         strip
     }
 
+    /// The face the grid takes its metrics from.
+    ///
+    /// Never a bold, italic or fallback face: those have their own advances, and a grid
+    /// whose column width depended on which script was on screen would reflow itself
+    /// every time a CJK character appeared.
     pub fn font(&self) -> &Font {
-        &self.font
+        self.fonts.primary()
+    }
+
+    pub fn fonts(&self) -> &FontSet {
+        &self.fonts
+    }
+
+    /// Resolution memoizes, so it needs `&mut`. Exposed for callers that must know
+    /// *which* font a character landed in rather than just its atlas index.
+    pub fn fonts_mut(&mut self) -> &mut FontSet {
+        &mut self.fonts
     }
 
     /// Splits a device-pixel x into the whole-pixel pen position and the subpixel
@@ -216,15 +304,76 @@ impl Atlas {
     /// and packing it on first use.
     ///
     /// Characters with no glyph, and glyphs with no ink, resolve to `BLANK_INDEX`.
-    pub fn index_for(&mut self, c: char, bucket: u8) -> u32 {
-        let Some(glyph) = self.font.glyph(c) else {
+    pub fn index_for(&mut self, c: char, style: Style, bucket: u8) -> u32 {
+        let Some(resolved) = self.fonts.resolve(c, style) else {
             return BLANK_INDEX;
         };
-        self.index_for_glyph(glyph, bucket)
+        self.index_for_glyph(resolved.font, resolved.glyph, bucket)
     }
 
-    pub fn index_for_glyph(&mut self, glyph: u16, bucket: u8) -> u32 {
+    /// The index for a base character carrying combining marks, rasterized as one
+    /// picture.
+    ///
+    /// `marks` is terminated by `'\0'`, matching how a cell stores them. With no marks
+    /// this is exactly [`Atlas::index_for`] and costs nothing extra — which matters,
+    /// because the caller cannot know without checking and the check is one comparison.
+    pub fn index_for_cluster(
+        &mut self,
+        base: char,
+        marks: &[char],
+        style: Style,
+        bucket: u8,
+    ) -> u32 {
+        let Some(resolved) = self.fonts.resolve(base, style) else {
+            return BLANK_INDEX;
+        };
+        let bucket = bucket % SUBPIXEL_BUCKETS;
+
+        let mut key = ClusterKey {
+            parts: [(0, 0); MAX_CLUSTER_PARTS],
+            bucket,
+        };
+        key.parts[0] = (resolved.font, resolved.glyph);
+        let mut count = 1;
+        for &mark in marks.iter().take_while(|c| **c != '\0') {
+            if count == MAX_CLUSTER_PARTS {
+                break;
+            }
+            // A mark the primary family lacks cascades like any other character.
+            if let Some(part) = self.fonts.resolve(mark, style) {
+                key.parts[count] = (part.font, part.glyph);
+                count += 1;
+            }
+        }
+        if count == 1 {
+            return self.index_for_glyph(resolved.font, resolved.glyph, bucket);
+        }
+
+        if let Some(&index) = self.clusters.get(&key) {
+            return index;
+        }
+        let index = self.pack_cluster(&key.parts[..count], bucket);
+        self.clusters.insert(key, index);
+        index
+    }
+
+    fn pack_cluster(&mut self, parts: &[(FontId, u16)], bucket: u8) -> u32 {
+        let fonts: Vec<(&Font, u16)> = parts
+            .iter()
+            .map(|&(font, glyph)| (self.fonts.font(font), glyph))
+            .collect();
+        let Some(raster) = self.rasterizer.rasterize_cluster(&fonts, bucket) else {
+            return BLANK_INDEX;
+        };
+        if raster.is_blank() {
+            return BLANK_INDEX;
+        }
+        self.pack_raster(raster)
+    }
+
+    pub fn index_for_glyph(&mut self, font: FontId, glyph: u16, bucket: u8) -> u32 {
         let key = GlyphKey {
+            font,
             glyph,
             bucket: bucket % SUBPIXEL_BUCKETS,
         };
@@ -232,7 +381,10 @@ impl Atlas {
             return index;
         }
 
-        let Some(raster) = self.rasterizer.rasterize(&self.font, glyph, key.bucket) else {
+        let Some(raster) = self
+            .rasterizer
+            .rasterize(self.fonts.font(font), glyph, key.bucket)
+        else {
             self.map.insert(key, BLANK_INDEX);
             return BLANK_INDEX;
         };
@@ -241,15 +393,24 @@ impl Atlas {
             return BLANK_INDEX;
         }
 
+        let index = self.pack_raster(raster);
+        self.map.insert(key, index);
+        index
+    }
+
+    /// Finds a home in the texture for a rasterized picture and records its table entry.
+    ///
+    /// Shared by single glyphs and clusters: everything past rasterization is identical,
+    /// and the shader cannot tell the two apart — nor should it.
+    fn pack_raster(&mut self, raster: RasterGlyph) -> u32 {
         let Some(slot) = self.packer.insert(raster.width, raster.height) else {
             // A full atlas is not fatal: the glyph renders blank this session and the
             // counter makes it visible rather than mysterious.
-            self.evictions += 1;
-            self.map.insert(key, BLANK_INDEX);
+            self.pack_failures += 1;
             return BLANK_INDEX;
         };
 
-        let size = f32::from(u16::try_from(ATLAS_SIZE).unwrap_or(u16::MAX));
+        let size = self.size as f32;
         let entry = GlyphEntry {
             offset: [raster.left as f32, raster.top as f32],
             size: [raster.width as f32, raster.height as f32],
@@ -266,7 +427,6 @@ impl Atlas {
             height: raster.height,
             coverage: raster.coverage,
         });
-        self.map.insert(key, index);
         self.rasterized += 1;
         index
     }
@@ -303,7 +463,7 @@ impl Atlas {
     pub fn warm_buckets(&mut self, chars: impl IntoIterator<Item = char>, buckets: &[u8]) {
         for c in chars {
             for &bucket in buckets {
-                self.index_for(c, bucket);
+                self.index_for(c, Style::Regular, bucket);
             }
         }
     }
@@ -329,8 +489,10 @@ impl Atlas {
         self.rasterized
     }
 
-    pub fn evictions(&self) -> u32 {
-        self.evictions
+    /// Glyphs the texture had no room for. Should read 0 for a whole session; when it
+    /// does not, the atlas is full and those characters are drawing blank.
+    pub fn pack_failures(&self) -> u32 {
+        self.pack_failures
     }
 }
 
@@ -339,7 +501,7 @@ mod tests {
     use super::*;
 
     fn atlas() -> Atlas {
-        Atlas::new(Font::new(15.0, 2.0).expect("no usable monospace font"))
+        Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
     }
 
     #[test]
@@ -351,17 +513,17 @@ mod tests {
     #[test]
     fn a_glyph_is_rasterized_once_and_then_cached() {
         let mut a = atlas();
-        let first = a.index_for('M', 0);
+        let first = a.index_for('M', Style::Regular, 0);
         assert_ne!(first, BLANK_INDEX);
         assert_eq!(a.rasterized(), 1);
-        assert_eq!(a.index_for('M', 0), first, "second lookup must hit the cache");
+        assert_eq!(a.index_for('M', Style::Regular, 0), first, "second lookup must hit the cache");
         assert_eq!(a.rasterized(), 1, "second lookup rasterized again");
     }
 
     #[test]
     fn each_subpixel_bucket_gets_its_own_entry() {
         let mut a = atlas();
-        let indices: Vec<u32> = (0..SUBPIXEL_BUCKETS).map(|b| a.index_for('M', b)).collect();
+        let indices: Vec<u32> = (0..SUBPIXEL_BUCKETS).map(|b| a.index_for('M', Style::Regular, b)).collect();
         let unique: std::collections::HashSet<_> = indices.iter().collect();
         assert_eq!(unique.len(), SUBPIXEL_BUCKETS as usize, "buckets share an entry");
     }
@@ -369,21 +531,153 @@ mod tests {
     #[test]
     fn buckets_wrap_rather_than_panicking() {
         let mut a = atlas();
-        assert_eq!(a.index_for('M', 0), a.index_for('M', SUBPIXEL_BUCKETS));
+        assert_eq!(a.index_for('M', Style::Regular, 0), a.index_for('M', Style::Regular, SUBPIXEL_BUCKETS));
+    }
+
+    /// A full atlas used to be permanent: the miss was cached as a blank, so every
+    /// character first seen after exhaustion drew nothing for the rest of the session
+    /// and nothing ever recovered.
+    #[test]
+    fn a_full_atlas_recovers_after_a_reset() {
+        // Small enough that a handful of glyphs fills it.
+        let mut a = Atlas::with_size(FontSet::new(15.0, 2.0).unwrap(), 64);
+
+        let mut filled = false;
+        for c in '!'..='~' {
+            a.index_for(c, Style::Regular, 0);
+            if a.is_full() {
+                filled = true;
+                break;
+            }
+        }
+        assert!(filled, "a 64² atlas should not hold all of ASCII");
+
+        // The defining symptom: a *new* character now draws blank, permanently.
+        assert_eq!(a.index_for('W', Style::Regular, 0), BLANK_INDEX);
+
+        let before = a.generation();
+        a.reset();
+        assert_eq!(a.generation(), before + 1, "the reset must be observable");
+        assert!(!a.is_full());
+
+        assert_ne!(
+            a.index_for('W', Style::Regular, 0),
+            BLANK_INDEX,
+            "the glyph is still blank after a reset — the miss was cached through it"
+        );
+    }
+
+    #[test]
+    fn a_reset_voids_every_index_it_had_handed_out() {
+        let mut a = atlas();
+        let m = a.index_for('M', Style::Regular, 0);
+        let w = a.index_for('W', Style::Regular, 0);
+        assert_ne!(m, w);
+
+        a.reset();
+        assert_eq!(a.entries().len(), 1, "only the blank entry should survive");
+
+        // Renumbered from scratch, so a stale index would now name a different picture.
+        assert_eq!(a.index_for('W', Style::Regular, 0), m);
+    }
+
+    #[test]
+    fn a_reset_re_queues_the_uploads_for_what_is_asked_for_again() {
+        let mut a = atlas();
+        a.index_for('M', Style::Regular, 0);
+        a.take_uploads();
+        assert!(!a.has_uploads());
+
+        a.reset();
+        a.index_for('M', Style::Regular, 0);
+        assert!(
+            a.has_uploads(),
+            "after a reset the texture is stale, so the glyph must be re-uploaded"
+        );
     }
 
     #[test]
     fn a_space_resolves_to_blank() {
         let mut a = atlas();
-        assert_eq!(a.index_for(' ', 0), BLANK_INDEX);
-        assert_eq!(a.index_for('\u{E000}', 0), BLANK_INDEX, "unmapped codepoint");
+        assert_eq!(a.index_for(' ', Style::Regular, 0), BLANK_INDEX);
+    }
+
+    /// A character the primary family lacks used to resolve to a blank. With the
+    /// cascade in place it must reach a font that has it — that is the whole feature.
+    #[test]
+    fn a_character_outside_the_primary_family_still_gets_a_picture() {
+        let mut a = atlas();
+        let cjk = a.index_for('中', Style::Regular, 0);
+        assert_ne!(cjk, BLANK_INDEX, "CJK fell through to a blank");
+
+        let entry = a.entries()[cjk as usize];
+        assert!(
+            entry.size[0] > 0.0 && entry.size[1] > 0.0,
+            "the fallback glyph packed an empty box"
+        );
+    }
+
+    /// Glyph ids are per-font. The same id in two fonts must not collide in the table.
+    #[test]
+    fn two_fonts_sharing_a_glyph_id_get_separate_entries() {
+        let mut a = atlas();
+        let m = a.index_for('M', Style::Regular, 0);
+        let cjk = a.index_for('中', Style::Regular, 0);
+        assert_ne!(m, cjk);
+
+        // Same id, different font: distinct keys, so distinct entries.
+        let latin_font = a.fonts_mut().resolve('M', Style::Regular).unwrap();
+        let cjk_font = a.fonts_mut().resolve('中', Style::Regular).unwrap();
+        assert_ne!(latin_font.font, cjk_font.font);
+        assert_eq!(a.index_for_glyph(latin_font.font, latin_font.glyph, 0), m);
+        assert_eq!(a.index_for_glyph(cjk_font.font, cjk_font.glyph, 0), cjk);
+    }
+
+    /// A cluster is one picture, cached like any other, and distinct from its base.
+    #[test]
+    fn a_combining_mark_produces_its_own_entry() {
+        let mut a = atlas();
+        let plain = a.index_for('e', Style::Regular, 0);
+        let accented = a.index_for_cluster('e', &['\u{0301}', '\0'], Style::Regular, 0);
+        assert_ne!(accented, BLANK_INDEX);
+        assert_ne!(accented, plain, "the accent was dropped");
+        assert_eq!(
+            a.index_for_cluster('e', &['\u{0301}', '\0'], Style::Regular, 0),
+            accented,
+            "second lookup must hit the cluster cache"
+        );
+    }
+
+    #[test]
+    fn a_cluster_with_no_marks_is_the_plain_glyph() {
+        let mut a = atlas();
+        let plain = a.index_for('e', Style::Regular, 0);
+        assert_eq!(
+            a.index_for_cluster('e', &['\0', '\0'], Style::Regular, 0),
+            plain
+        );
+    }
+
+    /// Bold and regular are different fonts, so they must not share a cache entry.
+    #[test]
+    fn bold_and_regular_get_separate_pictures_when_the_family_has_both() {
+        let mut a = atlas();
+        let regular = a.index_for('M', Style::Regular, 0);
+        let bold = a.index_for('M', Style::Bold, 0);
+        let same_font = a.fonts_mut().resolve('M', Style::Regular).unwrap().font
+            == a.fonts_mut().resolve('M', Style::Bold).unwrap().font;
+        if same_font {
+            eprintln!("family has no separate bold cut; skipping");
+            return;
+        }
+        assert_ne!(regular, bold, "bold reused the regular picture");
     }
 
     #[test]
     fn uploads_are_produced_once_and_drained() {
         let mut a = atlas();
-        a.index_for('M', 0);
-        a.index_for('W', 0);
+        a.index_for('M', Style::Regular, 0);
+        a.index_for('W', Style::Regular, 0);
         let uploads = a.take_uploads();
         assert_eq!(uploads.len(), 2);
         for u in &uploads {
@@ -410,7 +704,7 @@ mod tests {
     fn warming_printable_ascii_stays_well_inside_the_atlas() {
         let mut a = atlas();
         a.warm((' '..='~').collect::<Vec<_>>());
-        assert_eq!(a.evictions(), 0, "ASCII should never fill a 4096² atlas");
+        assert_eq!(a.pack_failures(), 0, "ASCII should never fill a 4096² atlas");
         assert!(
             a.occupancy() < 0.05,
             "ASCII at three buckets used {:.1}% of the atlas",
@@ -458,7 +752,6 @@ mod tests {
 #[cfg(test)]
 mod subpixel_question {
     use super::*;
-    use crate::font::Font;
     use std::collections::BTreeSet;
 
     /// Grid padding, device pixels at 2× (DESIGN_TOKENS §2: padX = 34 pt).
@@ -500,11 +793,11 @@ mod subpixel_question {
     fn variants_cost_nothing_at_sizes_that_do_not_need_them() {
         // Only the buckets a size actually uses get rasterized, so the 3× figure is a
         // worst case, not a fixed tax.
-        let mut atlas = Atlas::new(Font::new(15.0, 2.0).unwrap());
+        let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
         let cell_w = atlas.font().cell_width() * 2.0;
         for col in 0..80u16 {
             let (_, bucket) = Atlas::split_pen(PAD_X + f64::from(col) * cell_w);
-            atlas.index_for('M', bucket);
+            atlas.index_for('M', Style::Regular, bucket);
         }
         assert_eq!(
             atlas.rasterized(),
@@ -528,13 +821,13 @@ mod subpixel_question {
     fn warming_the_way_the_renderer_does_rasterizes_only_reachable_variants() {
         let font = Font::new(15.0, 2.0).unwrap();
         let cell_w = font.cell_width() * 2.0;
-        let mut atlas = Atlas::new(font);
+        let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
 
         let buckets = Atlas::reachable_buckets(PAD_X, cell_w, 200);
         atlas.warm_buckets('!'..='~', &buckets);
         let reachable = atlas.rasterized();
 
-        let mut naive = Atlas::new(Font::new(15.0, 2.0).unwrap());
+        let mut naive = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
         naive.warm('!'..='~');
 
         assert_eq!(
@@ -579,10 +872,9 @@ mod subpixel_question {
 #[cfg(test)]
 mod scramble_tests {
     use super::*;
-    use crate::font::Font;
 
     fn atlas() -> Atlas {
-        Atlas::new(Font::new(15.0, 2.0).expect("no usable monospace font"))
+        Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
     }
 
     /// The handoff says 36 in three places. It is 39, and using 36 would make three
