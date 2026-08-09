@@ -534,10 +534,6 @@ define_class!(
                 shift: flags.contains(NSEventModifierFlags::Shift),
                 command: flags.contains(NSEventModifierFlags::Command),
             };
-            let chars = event
-                .charactersIgnoringModifiers()
-                .map(|value| value.to_string())
-                .unwrap_or_default();
             let key_code = event.keyCode();
             let plain_command = mods.command
                 && !flags.intersects(
@@ -548,12 +544,21 @@ define_class!(
                     && (matches!(
                         key_code,
                         keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
-                    ) || matches!(chars.to_ascii_lowercase().as_str(), "f" | "c" | "v" | "t")
-                        || mods.shift
-                            && matches!(
-                                chars.to_ascii_lowercase().as_str(),
-                                "p" | "d" | "[" | "]"
-                            ));
+                    ) || {
+                        let chars = event
+                            .charactersIgnoringModifiers()
+                            .map(|value| value.to_string())
+                            .unwrap_or_default();
+                        chars.eq_ignore_ascii_case("f")
+                            || chars.eq_ignore_ascii_case("c")
+                            || chars.eq_ignore_ascii_case("v")
+                            || chars.eq_ignore_ascii_case("t")
+                            || mods.shift
+                                && (chars.eq_ignore_ascii_case("p")
+                                    || chars.eq_ignore_ascii_case("d")
+                                    || chars == "["
+                                    || chars == "]")
+                    });
             if handled {
                 guard("performKeyEquivalent:", || self.on_key(event));
             }
@@ -621,6 +626,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, note: &NSNotification) {
             guard("windowWillClose:", || {
+                self.teardown_window_runtime();
                 if let Some(object) = note.object()
                     && let Some(window) = object.downcast_ref::<NSWindow>()
                 {
@@ -1098,7 +1104,7 @@ impl TerminalView {
     fn on_model_pump(&self) {
         // A delayed selector retains its target. Stop the chain as soon as the view is
         // detached so a closed terminal can deallocate and drop its Session/PTY.
-        if self.window().is_none() {
+        if !self.ivars().model_pump_started.get() || self.window().is_none() {
             self.ivars().model_pump_started.set(false);
             return;
         }
@@ -1182,8 +1188,11 @@ impl TerminalView {
     }
 
     fn observe_window(&self) {
-        let Some(window) = self.window() else { return };
         let center = NSNotificationCenter::defaultCenter();
+        // `viewDidMoveToWindow` can fire more than once. Selector registrations stack,
+        // so clear the previous window's notifications before observing the new one.
+        unsafe { center.removeObserver(self.as_ref()) };
+        let Some(window) = self.window() else { return };
         let names = [
             "NSWindowDidBecomeKeyNotification",
             "NSWindowDidResignKeyNotification",
@@ -1206,6 +1215,18 @@ impl TerminalView {
             }
         }
         self.sync_window_state();
+    }
+
+    /// Breaks the display-link/target retain cycle and stops callbacks owned by the
+    /// window. The pending model-pump selector may retain the view for at most one
+    /// final tick, but the flag makes that tick terminate instead of scheduling again.
+    fn teardown_window_runtime(&self) {
+        let iv = self.ivars();
+        iv.model_pump_started.set(false);
+        if let Some(link) = iv.link.borrow_mut().take() {
+            link.invalidate();
+        }
+        unsafe { NSNotificationCenter::defaultCenter().removeObserver(self.as_ref()) };
     }
 
     fn sync_window_state(&self) {
@@ -1323,9 +1344,7 @@ impl TerminalView {
 
     /// Tears down the display link and quits. Used by the bring-up mode.
     fn stop(&self) {
-        if let Some(link) = self.ivars().link.borrow_mut().take() {
-            link.invalidate();
-        }
+        self.teardown_window_runtime();
         if let Some(mtm) = MainThreadMarker::new() {
             objc2_app_kit::NSApplication::sharedApplication(mtm).terminate(None);
         }

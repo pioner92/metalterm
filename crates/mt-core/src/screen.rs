@@ -839,14 +839,12 @@ impl Screen {
             }
         }
         let moved = height - n;
-        for offset in 0..moved {
-            let row = top + offset;
-            let src = usize::from(row + n) * cols;
-            let dst = usize::from(row) * cols;
-            self.cells.copy_within(src..src + cols, dst);
-            self.marks_copy_within(src..src + cols, dst);
-            self.dirty[usize::from(row)] = true;
-        }
+        let dst = usize::from(top) * cols;
+        let src = usize::from(top + n) * cols;
+        let moved_cells = usize::from(moved) * cols;
+        self.cells.copy_within(src..src + moved_cells, dst);
+        self.marks_copy_within(src..src + moved_cells, dst);
+        self.dirty[usize::from(top)..usize::from(top + moved)].fill(true);
         for row in top + moved..=bottom {
             self.erase_cells_inner(row, 0, self.cols, bg, false);
         }
@@ -858,14 +856,15 @@ impl Screen {
             return;
         }
         let cols = usize::from(self.cols);
-        let n = n.min(bottom - top + 1);
-        for row in (top + n..=bottom).rev() {
-            let src = usize::from(row - n) * cols;
-            let dst = usize::from(row) * cols;
-            self.cells.copy_within(src..src + cols, dst);
-            self.marks_copy_within(src..src + cols, dst);
-            self.dirty[usize::from(row)] = true;
-        }
+        let height = bottom - top + 1;
+        let n = n.min(height);
+        let moved = height - n;
+        let src = usize::from(top) * cols;
+        let dst = usize::from(top + n) * cols;
+        let moved_cells = usize::from(moved) * cols;
+        self.cells.copy_within(src..src + moved_cells, dst);
+        self.marks_copy_within(src..src + moved_cells, dst);
+        self.dirty[usize::from(top + n)..=usize::from(bottom)].fill(true);
         for row in top..top + n {
             self.erase_cells_inner(row, 0, self.cols, bg, false);
         }

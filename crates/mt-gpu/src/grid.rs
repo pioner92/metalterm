@@ -432,17 +432,33 @@ pub fn build_instances(
     source: &dyn GridSource,
     out: &mut Vec<CellInstance>,
 ) {
+    let mut buckets = Vec::new();
+    write_column_buckets(layout, &mut buckets);
+    build_instances_with_buckets(atlas, layout, source, &buckets, out);
+}
+
+/// Writes the subpixel bucket for every column, retaining `out` for later layouts.
+/// A renderer's buckets change only on resize, not on each dirty-row rebuild.
+pub(crate) fn write_column_buckets(layout: &GridLayout, out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(
+        (0..layout.cols).map(|col| Atlas::split_pen(layout.column_x(col)).1),
+    );
+}
+
+pub(crate) fn build_instances_with_buckets(
+    atlas: &mut Atlas,
+    layout: &GridLayout,
+    source: &dyn GridSource,
+    buckets: &[u8],
+    out: &mut Vec<CellInstance>,
+) {
+    debug_assert_eq!(buckets.len(), usize::from(layout.cols));
     out.clear();
     out.resize(layout.cell_count(), CellInstance::blank());
 
-    // Each column's subpixel bucket depends only on the layout, so resolve it once per
-    // column rather than once per cell.
-    let buckets: Vec<u8> = (0..layout.cols)
-        .map(|col| Atlas::split_pen(layout.column_x(col)).1)
-        .collect();
-
     for row in 0..layout.render_rows() {
-        fill_row(atlas, layout, source, &buckets, row, out);
+        fill_row(atlas, layout, source, buckets, row, out);
     }
 }
 
@@ -457,12 +473,23 @@ pub fn build_instance_rows(
     rows: &[u16],
     out: &mut Vec<CellInstance>,
 ) {
+    let mut buckets = Vec::new();
+    write_column_buckets(layout, &mut buckets);
+    build_instance_rows_with_buckets(atlas, layout, source, rows, &buckets, out);
+}
+
+pub(crate) fn build_instance_rows_with_buckets(
+    atlas: &mut Atlas,
+    layout: &GridLayout,
+    source: &dyn GridSource,
+    rows: &[u16],
+    buckets: &[u8],
+    out: &mut Vec<CellInstance>,
+) {
+    debug_assert_eq!(buckets.len(), usize::from(layout.cols));
     if out.len() != layout.cell_count() {
         out.resize(layout.cell_count(), CellInstance::blank());
     }
-    let buckets: Vec<u8> = (0..layout.cols)
-        .map(|col| Atlas::split_pen(layout.column_x(col)).1)
-        .collect();
 
     for &row in rows {
         if row >= layout.rows {
@@ -470,7 +497,7 @@ pub fn build_instance_rows(
         }
         let start = usize::from(row) * usize::from(layout.cols);
         out[start..start + usize::from(layout.cols)].fill(CellInstance::blank());
-        fill_row(atlas, layout, source, &buckets, row, out);
+        fill_row(atlas, layout, source, buckets, row, out);
     }
 }
 

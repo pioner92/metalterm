@@ -73,7 +73,6 @@ impl SlotDirty {
             self.rows[slot].extend_from_slice(changed);
             if self.rows[slot].len() > cap {
                 self.rows[slot].clear();
-                self.rows[slot].shrink_to_fit();
                 self.all[slot] = true;
             }
         }

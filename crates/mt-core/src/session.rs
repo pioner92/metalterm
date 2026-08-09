@@ -131,7 +131,9 @@ impl Session {
                         let (lock, cv) = &*queue;
                         let Ok(mut q) = lock.lock() else { break };
                         // Backpressure rather than unbounded growth.
-                        while q.bytes.len() >= QUEUE_CAP && !stopping.load(Ordering::Acquire) {
+                        while q.bytes.len().saturating_add(n) > QUEUE_CAP
+                            && !stopping.load(Ordering::Acquire)
+                        {
                             match cv.wait(q) {
                                 Ok(next) => q = next,
                                 Err(_) => return,

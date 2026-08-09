@@ -125,19 +125,25 @@ impl GpuTimer {
         let buffer = self.buffer.as_ref()?;
         let data = unsafe { buffer.resolveCounterRange(NSRange::new(0, 2)) }?;
 
-        let bytes = data.to_vec();
+        // SAFETY: `data` is immutable and retained for the lifetime of this slice.
+        let bytes = unsafe { data.as_bytes_unchecked() };
         let need = 2 * size_of::<MTLCounterResultTimestamp>();
         if bytes.len() < need {
             return None;
         }
-        // SAFETY: MTLCounterResultTimestamp is a repr(C) struct of a single u64, and
-        // the resolved buffer is exactly an array of them.
-        let samples = unsafe {
-            std::slice::from_raw_parts(bytes.as_ptr().cast::<MTLCounterResultTimestamp>(), 2)
+        // SAFETY: Metal returned at least two complete timestamp records. `NSData` is
+        // byte-aligned, so use unaligned reads rather than imposing stronger alignment.
+        let sample = |index: usize| unsafe {
+            std::ptr::read_unaligned(
+                bytes
+                    .as_ptr()
+                    .add(index * size_of::<MTLCounterResultTimestamp>())
+                    .cast::<MTLCounterResultTimestamp>(),
+            )
         };
 
         const ERROR_VALUE: u64 = u64::MAX;
-        let (start, end) = (samples[0].timestamp, samples[1].timestamp);
+        let (start, end) = (sample(0).timestamp, sample(1).timestamp);
         // `end == 0` is the common case for a pass with no fragment work: the GPU
         // never reaches the end-of-fragment boundary, so the sample is never written.
         // That is not an error, but it is also not a measurement — report neither.

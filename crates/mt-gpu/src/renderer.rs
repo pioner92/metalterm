@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -31,8 +32,8 @@ use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
 use crate::grid::{
-    CellInstance, GridLayout, RowInfo, RuleRows, build_instance_rows, build_instances, fx, rgba8,
-    row_flags,
+    CellInstance, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
+    build_instances_with_buckets, fx, rgba8, row_flags, write_column_buckets,
 };
 use crate::hud::{FrameStats, Hud};
 use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
@@ -45,6 +46,12 @@ use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
 /// supplied in linear space. Every Graphite value lands on the linear segment, but the
 /// full curve is here so a light theme is not silently wrong.
 pub fn srgb_to_linear(byte: u8) -> f64 {
+    static TABLE: OnceLock<[f64; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| srgb_to_linear_uncached(i as u8)))
+        [usize::from(byte)]
+}
+
+fn srgb_to_linear_uncached(byte: u8) -> f64 {
     let c = byte as f64 / 255.0;
     if c <= 0.040_45 {
         c / 12.92
@@ -197,6 +204,9 @@ pub struct Renderer {
     pub hud: Hud,
     text: TextResources,
     layout: GridLayout,
+    /// Subpixel glyph bucket per column. Recomputed only with the layout; dirty-row
+    /// updates reuse it instead of allocating and filling a `Vec` for every PTY pump.
+    column_buckets: Vec<u8>,
     cells: Vec<CellInstance>,
     rows: Vec<RowInfo>,
     /// Keyboard-selected command block. Other blocks become a low-contrast focus lane.
@@ -332,6 +342,8 @@ impl Renderer {
         }
         let text = TextResources::new(&ctx.gpu, &ctx.pipelines, handle.texture.clone())?;
         let layout = GridLayout::new(&handle.atlas.borrow(), 1.0, 1.0);
+        let mut column_buckets = Vec::new();
+        write_column_buckets(&layout, &mut column_buckets);
 
         Ok(Self {
             ctx,
@@ -340,6 +352,7 @@ impl Renderer {
             hud: Hud::new(),
             text,
             layout,
+            column_buckets,
             cells: Vec::new(),
             rows: Vec::new(),
             focused_block: None,
@@ -455,6 +468,7 @@ impl Renderer {
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
         {
+            write_column_buckets(&layout, &mut self.column_buckets);
             self.layout = layout;
             self.mark_dirty();
         }
@@ -986,24 +1000,29 @@ impl Renderer {
 
         if !changed_rows.is_empty() {
             self.last_dirty_rows = changed_rows.len().min(u32::MAX as usize) as u32;
-            if let Some(session) = &self.session {
-                // Cloned out of `self` first: `atlas_mut` borrows all of `self`, and
-                // the instance buffer being written is part of `self` too.
-                let atlas = Rc::clone(&self.atlas_handle.atlas);
-                build_instance_rows(
-                    &mut atlas.borrow_mut(),
-                    &self.layout,
-                    session,
-                    &changed_rows,
-                    &mut self.cells,
-                );
-                for &row in &changed_rows {
-                    self.rule_rows.update(&self.cells, self.layout.cols, row);
+            // A resize/atlas reset already requires a complete rebuild in
+            // `encode_frame`; rebuilding these rows now would do the same work twice.
+            if !self.grid_dirty {
+                if let Some(session) = &self.session {
+                    // Cloned out of `self` first: `atlas_mut` borrows all of `self`, and
+                    // the instance buffer being written is part of `self` too.
+                    let atlas = Rc::clone(&self.atlas_handle.atlas);
+                    build_instance_rows_with_buckets(
+                        &mut atlas.borrow_mut(),
+                        &self.layout,
+                        session,
+                        &changed_rows,
+                        &self.column_buckets,
+                        &mut self.cells,
+                    );
+                    for &row in &changed_rows {
+                        self.rule_rows.update(&self.cells, self.layout.cols, row);
+                    }
                 }
-            }
-            self.mark_rows_dirty(&changed_rows);
-            if !self.search_query.is_empty() {
-                self.rebuild_overlays();
+                self.mark_rows_dirty(&changed_rows);
+                if !self.search_query.is_empty() {
+                    self.rebuild_overlays();
+                }
             }
         }
         changed_rows.clear();
@@ -1256,7 +1275,13 @@ impl Renderer {
         }
         if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
-            build_instances(&mut atlas.borrow_mut(), &self.layout, session, &mut self.cells);
+            build_instances_with_buckets(
+                &mut atlas.borrow_mut(),
+                &self.layout,
+                session,
+                &self.column_buckets,
+                &mut self.cells,
+            );
         } else {
             self.cells.clear();
             self.cells
