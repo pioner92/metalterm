@@ -194,6 +194,64 @@ fn word_class(c: char) -> WordClass {
 
 /// Inclusive column span of the run of one class around `col`.
 ///
+/// A free function for the reason `find_matches` is one: it is the whole of the
+/// behaviour, and this way it is tested without a GPU.
+fn word_bounds(source: &dyn GridSource, cols: u16, col: u16, row: u16) -> (u16, u16) {
+    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
+    let class = word_class(at(col));
+    let mut first = col;
+    while first > 0 && word_class(at(first - 1)) == class {
+        first -= 1;
+    }
+    let mut last = col;
+    while last + 1 < cols && word_class(at(last + 1)) == class {
+        last += 1;
+    }
+    (first, last)
+}
+
+/// Inclusive column span of a row's content, trailing blanks dropped.
+///
+/// The *visible* row, not a logical line: the screen keeps no soft-wrap flag, so a
+/// wrapped line is several rows here and a triple click takes one of them. Worth knowing
+/// before someone reports it as a bug — it is a missing model field, not a selection one.
+fn line_bounds(source: &dyn GridSource, cols: u16, row: u16) -> Option<(u16, u16)> {
+    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
+    let last = (0..cols).rev().find(|&c| at(c) != ' ')?;
+    Some((0, last))
+}
+
+/// when the match count passes the high-water mark `out` has already reached.
+fn find_matches(
+    source: &dyn GridSource,
+    query: &[char],
+    cols: u16,
+    rows: u16,
+    cap: usize,
+    out: &mut Vec<(u16, u16, u16)>,
+) {
+    out.clear();
+    if query.is_empty() || query.len() > usize::from(cols) {
+        return;
+    }
+    let last = usize::from(cols) - query.len();
+    for row in 0..rows {
+        for col in 0..=last {
+            let hit = query.iter().enumerate().all(|(i, want)| {
+                source
+                    .cell((col + i) as u16, row)
+                    .map_or(' ', |cell| cell.ch)
+                    .eq_ignore_ascii_case(want)
+            });
+            if hit {
+                out.push((row, col as u16, query.len() as u16));
+                if out.len() >= cap {
+                    return;
+                }
+            }
+        }
+    }
+}
 
 /// Recolours the matched cells' foreground.
 ///
@@ -444,8 +502,6 @@ pub struct Renderer {
     /// that a fresh allocation each time showed up as steady churn.
     deletions_scratch: Vec<Deletion>,
     query_scratch: Vec<char>,
-    /// `Search Panel.dc.html`'s `Options`: the three switches that change results.
-    search_options: crate::search::SearchOptions,
     mouse_scratch: Vec<u8>,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
     /// because the reachable subpixel buckets depend on the cell width and warming all
@@ -640,7 +696,6 @@ impl Renderer {
             changed_rows_scratch: Vec::new(),
             deletions_scratch: Vec::new(),
             query_scratch: Vec::new(),
-            search_options: crate::search::SearchOptions::default(),
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
@@ -2616,23 +2671,19 @@ impl Renderer {
         let Some(session) = &self.session else {
             return;
         };
-        // The pattern is recompiled per refresh rather than cached: it is at most a few
-        // dozen nodes, and caching it would need invalidating on every switch as well as
-        // every keystroke — two states to keep in step for no measurable gain.
-        let pattern = crate::search::Pattern::compile(&self.search_query, self.search_options);
-        let mut line = std::mem::take(&mut self.query_scratch);
-        crate::search::find(
+        let mut query = std::mem::take(&mut self.query_scratch);
+        query.clear();
+        query.extend(self.search_query.chars());
+        find_matches(
             session,
-            &pattern,
-            self.search_options,
+            &query,
             self.layout.cols,
             self.layout.rows,
             MAX_MATCHES,
             &mut self.matches,
-            &mut line,
         );
-        line.clear();
-        self.query_scratch = line;
+        query.clear();
+        self.query_scratch = query;
         // Output arriving under a live query moves every match, so an index kept from
         // before it would now point at a different hit. Clamping rather than clearing
         // keeps the user roughly where they were walking.
