@@ -615,12 +615,14 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
         &wrapper.join("metalterm-integration.zsh"),
         include_bytes!("shell_integration.zsh"),
     )?;
-    for startup in [".zshenv", ".zprofile", ".zlogin", ".zlogout"] {
-        write_integration_file(
-            &wrapper.join(startup),
-            zsh_startup_wrapper(startup).as_bytes(),
-        )?;
-    }
+    // No `.zshenv` / `.zprofile` / `.zlogin` here. `ZDOTDIR` points at this directory,
+    // and zsh simply skips a startup file it does not find — it does not fall back to
+    // `$HOME`. That absence is the whole mechanism: the user's own startup files are not
+    // read, so nothing installs a prompt theme.
+    //
+    // `/etc/zshenv` and `/etc/zprofile` still run, which is what keeps `PATH` sane —
+    // `path_helper` lives there. Anything the user added to `~/.zshenv` does not, and
+    // `~/.metaltermrc` is where it goes instead.
     write_integration_file(
         &wrapper.join(".zshrc"),
         zsh_interactive_wrapper().as_bytes(),
@@ -647,14 +649,44 @@ fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     fs::rename(&temp, path)
 }
 
-fn zsh_startup_wrapper(name: &str) -> String {
-    format!(
-        "[[ -n \"$METALTERM_USER_ZDOTDIR\" && -r \"$METALTERM_USER_ZDOTDIR/{name}\" ]] && source \"$METALTERM_USER_ZDOTDIR/{name}\"\nZDOTDIR=\"$METALTERM_ZDOTDIR\"\n"
-    )
-}
-
+/// The interactive startup file the shell is given, in place of the user's.
+///
+/// The terminal owns the input surface (`SESSION.md` §6): the prompt, what is typed, and
+/// the caret are all drawn by the dock, from the buffer the shell reports. For that to be
+/// true the shell has to paint no prompt of its own — and a prompt theme cannot be talked
+/// out of painting one. Blanking `PROMPT` from a `precmd` that runs after every other
+/// hook leaves powerlevel10k's segments exactly where they were; it renders past `PROMPT`
+/// itself. Measured, not assumed.
+///
+/// So the user's `.zshrc` is not read, and no theme is ever installed. What the shell
+/// then paints between a new prompt and the line editor being ready is zero bytes.
+///
+/// `~/.metaltermrc` is where aliases, functions, `PATH` and plugins go. `source
+/// ~/.zshrc` from it brings the old behaviour back wholesale, prompt included — that is
+/// the escape hatch, and it is one line.
 fn zsh_interactive_wrapper() -> String {
-    "[[ -n \"$METALTERM_USER_ZDOTDIR\" && -r \"$METALTERM_USER_ZDOTDIR/.zshrc\" ]] && source \"$METALTERM_USER_ZDOTDIR/.zshrc\"\nZDOTDIR=\"$METALTERM_ZDOTDIR\"\nsource \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n".to_owned()
+    // The integration first, so its `precmd` ordering is in place before anything the
+    // user's file adds; `~/.metaltermrc` second, so it can override what it wants to.
+    //
+    // `PROMPT` is set last and unconditionally, to the two characters `SESSION.md` §6
+    // draws and nothing else. Not empty: a committed command keeps its `❯` in the feed,
+    // which is exactly the committed row the handoff shows, and it comes for free from
+    // the shell echoing its own prompt. The *live* one is still hidden and redrawn by
+    // the dock — but it is now one row, two columns, and the same whatever the user
+    // runs, instead of a theme's block of segments ending somewhere only it knows.
+    //
+    // `RPROMPT` is emptied because a right-hand prompt shares the input's row, and
+    // `_metalterm_precmd_prompt_end` appends the zero-width OSC 133 `B` marker after
+    // this, so the input boundary is still reported.
+    concat!(
+        "ZDOTDIR=\"$METALTERM_ZDOTDIR\"\n",
+        "source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n",
+        "[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]",
+        " && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n",
+        "PROMPT='\u{276f} '\n",
+        "RPROMPT=''\n",
+    )
+    .to_owned()
 }
 
 fn push_env(env: &mut Vec<CString>, key: &str, value: &[u8]) -> io::Result<()> {
@@ -697,6 +729,31 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// The whole point of the bare shell: the user's own startup file is not read, so no
+    /// prompt theme is ever installed. A theme cannot be talked out of painting — the
+    /// only thing that works is never loading one.
+    #[test]
+    fn the_zsh_wrapper_starts_a_shell_with_no_prompt_of_its_own() {
+        let rc = zsh_interactive_wrapper();
+        assert!(
+            !rc.contains("METALTERM_USER_ZDOTDIR"),
+            "the wrapper still sources the user's startup files:\n{rc}"
+        );
+        // §6's two characters and nothing else — a committed row keeps its `❯`, and a
+        // right-hand prompt would share the input's row.
+        assert!(rc.contains("PROMPT='\u{276f} '"), "wrong prompt:\n{rc}");
+        assert!(rc.contains("RPROMPT=''"));
+        assert!(rc.contains("metalterm-integration.zsh"));
+
+        // `~/.metaltermrc` is the escape hatch, and it has to come *after* the
+        // integration so it can override, and *before* the prompt is set so it cannot
+        // accidentally put a theme's back.
+        let integration = rc.find("metalterm-integration.zsh").unwrap();
+        let user_rc = rc.find("metaltermrc").unwrap();
+        let prompt = rc.find("PROMPT='").unwrap();
+        assert!(integration < user_rc && user_rc < prompt, "wrong order:\n{rc}");
+    }
 
     fn size() -> WinSize {
         WinSize {
