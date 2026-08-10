@@ -102,19 +102,25 @@ pub fn panel(kit: &mut Kit, rect: Rect, radius_pt: f64, opacity: f64, scale: f64
     let theme = kit.theme();
     let (bg, fg) = (theme.bg, theme.fg);
     let radius = radius_pt * scale;
-    let spread = 10.0 * scale;
-    kit.panel(
-        Rect {
-            x: rect.x - spread,
-            y: rect.y - spread * 0.4 + 6.0 * scale,
-            w: rect.w + 2.0 * spread,
-            h: rect.h + 2.0 * spread,
-        },
-        radius + spread,
-        with_alpha(0x0000_0000, (0.34 * opacity) as f32),
-        0,
-        0.0,
-    );
+    // Three layers at growing spread and falling alpha, in place of the one hard-edged
+    // rect this used to be. Each layer is still a crisp 1 px-AA edge — there is no blur
+    // in the shader — but stacked, the overlap reads as one soft falloff rather than a
+    // single flat halo with a visible boundary.
+    for (spread_pt, alpha) in [(3.0, 0.16), (8.0, 0.10), (16.0, 0.06)] {
+        let spread = spread_pt * scale;
+        kit.panel(
+            Rect {
+                x: rect.x - spread,
+                y: rect.y - spread * 0.4 + 6.0 * scale,
+                w: rect.w + 2.0 * spread,
+                h: rect.h + 2.0 * spread,
+            },
+            radius + spread,
+            with_alpha(0x0000_0000, (alpha * opacity) as f32),
+            0,
+            0.0,
+        );
+    }
     kit.panel(
         rect,
         radius,
