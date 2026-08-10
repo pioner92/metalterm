@@ -1078,15 +1078,33 @@ impl Term {
         self.state.viewport_line + u64::from(self.state.row)
     }
 
-    /// The visible row an absolute line is on, or `None` when it has scrolled off the
-    /// top or has not been reached yet.
+    /// The absolute line shown on visible row `row`.
     ///
-    /// The inverse of the `viewport_line + row` mapping [`Self::row_semantic`] uses, and
-    /// the only way a caller holding a [`SemanticPoint`](crate::SemanticPoint) — whose
-    /// `line` is absolute — can find the row it should read cells from.
+    /// The scrollback offset belongs in here, not at the call sites. `cell()` reads
+    /// through `Screen`, which applies the offset itself, so a mapping that ignores it
+    /// answers for a different line than the one whose cells are on screen — the
+    /// semantics of a scrolled-back view came out shifted by however far it was scrolled,
+    /// and the pinned input hid rows that were no longer the prompt while the prompt
+    /// itself drew straight through the feed.
+    #[must_use]
+    pub fn line_at_row(&self, row: u16) -> u64 {
+        (self.state.viewport_line + u64::from(row))
+            .saturating_sub(self.state.screen.view_offset() as u64)
+    }
+
+    /// The visible row an absolute line is on, or `None` when it is off either end of
+    /// the view.
+    ///
+    /// The inverse of [`Self::line_at_row`], and the only way a caller holding a
+    /// [`SemanticPoint`](crate::SemanticPoint) — whose `line` is absolute — can find the
+    /// row it should read cells from.
     #[must_use]
     pub fn viewport_row(&self, line: u64) -> Option<u16> {
-        let row = line.checked_sub(self.state.viewport_line)?;
+        let top = self
+            .state
+            .viewport_line
+            .saturating_sub(self.state.screen.view_offset() as u64);
+        let row = line.checked_sub(top)?;
         let row = u16::try_from(row).ok()?;
         (row < self.rows()).then_some(row)
     }
@@ -1146,7 +1164,7 @@ impl GridSource for Term {
         if row >= self.rows() || self.state.screen.mode() == ScreenMode::Alternate {
             return RowSemantic::default();
         }
-        let line = self.state.viewport_line + u64::from(row);
+        let line = self.line_at_row(row);
         // An object's rows are tagged whether or not a command block covers them: the
         // tag is what tells the renderer not to treat them as text.
         let object = row_tag_for(&self.state.objects, line);
@@ -1427,6 +1445,36 @@ mod osc_and_mouse_tests {
 
     /// The report is the pinned input's only source once it arrives, so what lands in
     /// `edit_line` is what the user sees.
+    /// Scrolling back moves what every visible row *shows*. A mapping that ignores it
+    /// answers for the live viewport while `cell()` reads from history, and the two
+    /// disagree by exactly how far the view was scrolled — which is how the shell's own
+    /// prompt came to draw through the feed on a scroll, with the pinned input hiding
+    /// whatever rows happened to sit at its indices instead.
+    #[test]
+    fn the_line_mapping_follows_the_scrollback_view() {
+        let mut t = term(20, 3);
+        t.set_history_limit(64);
+        feed(&mut t, "one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+        let bottom_top = t.line_at_row(0);
+        assert_eq!(t.viewport_row(bottom_top), Some(0));
+
+        t.state.screen.scroll_view(2);
+        assert_eq!(
+            t.line_at_row(0),
+            bottom_top - 2,
+            "row 0 still claims the live viewport's line"
+        );
+        // And the inverse agrees, so a semantic point resolves to the row its cells are
+        // actually on.
+        for row in 0..t.rows() {
+            assert_eq!(t.viewport_row(t.line_at_row(row)), Some(row));
+        }
+
+        t.state.screen.scroll_to_bottom();
+        assert_eq!(t.line_at_row(0), bottom_top);
+    }
+
     #[test]
     fn osc_7784_records_the_line_editor_buffer() {
         let mut t = term(80, 24);
