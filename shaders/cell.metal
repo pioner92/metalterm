@@ -58,6 +58,26 @@ constant ushort CF_MORPH_SHORT = 1 << 1;
 constant ushort CF_FLASH       = 1 << 2;
 constant ushort CF_UNDERLINE   = 1 << 5;
 constant ushort CF_STRIKE      = 1 << 6;
+constant ushort CF_DIM         = 1 << 10;
+constant ushort CF_OVERLINE    = 1 << 14;
+constant ushort CF_ULSTYLE     = 0x7 << 11;
+
+// SGR 4:x. The numbers are the sub-parameter itself.
+constant ushort UL_SINGLE = 1;
+constant ushort UL_DOUBLE = 2;
+constant ushort UL_CURLY  = 3;
+constant ushort UL_DOTTED = 4;
+constant ushort UL_DASHED = 5;
+
+// A curl and a double rule need vertical room the straight one does not. The quad grows
+// instead of the rule moving, so a styled underline still sits on the face's own
+// underline position rather than drifting down the line.
+constant float UL_BAND = 3.0;
+
+// SGR 2. A real intensity, applied to the ink's alpha rather than by mixing towards the
+// background: a faint *coloured* run has to keep its hue, and mixing to bg would wash it
+// grey. 0.55 is the ratio xterm and the VTE family settled on.
+constant float DIM_ALPHA = 0.55;
 
 // Inspector toggles.
 constant uint FX_MORPH = 1u << 0;
@@ -117,6 +137,21 @@ struct BackgroundOut {
     float4 position [[position]];
     float2 uv;
     float4 color;
+};
+
+/// The decoration pass carries two things the background and gutter passes do not need.
+/// Its own struct rather than two more fields on `BackgroundOut`: those would be
+/// interpolated for every background quad on screen and read by nobody.
+struct RuleOut {
+    float4 position [[position]];
+    /// x is the device-pixel column on the line, so dots and dashes keep their phase
+    /// across cell boundaries; y is 0..1 down the quad.
+    float2 uv;
+    float4 color;
+    /// SGR 4:x, flat — a style must not interpolate between two cells.
+    ushort style [[flat]];
+    /// Rule thickness in device pixels, so the fragment can size a curl's stroke.
+    float thickness;
 };
 
 struct CellOut {
@@ -357,20 +392,25 @@ fragment float4 cell_bg_fragment(BackgroundOut in [[stage_in]])
 // The whole pass is skipped on the CPU when no cell in the frame is decorated, which
 // is almost every frame.
 
-vertex BackgroundOut cell_rule_vertex(uint vid                          [[vertex_id]],
-                                      uint iid                          [[instance_id]],
-                                      const device CellInstance* cells  [[buffer(0)]],
-                                      const device RowInfo*      rows   [[buffer(2)]],
-                                      constant Uniforms&         U      [[buffer(3)]])
+vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
+                                uint iid                          [[instance_id]],
+                                const device CellInstance* cells  [[buffer(0)]],
+                                const device RowInfo*      rows   [[buffer(2)]],
+                                constant Uniforms&         U      [[buffer(3)]])
 {
-    const uint cell = iid >> 1;
-    const bool strike = (iid & 1u) != 0u;
+    // Three quads per cell: 0 underline, 1 strike, 2 overline.
+    const uint cell = iid / 3u;
+    const uint which = iid % 3u;
     CellInstance ci = cells[cell];
-    BackgroundOut out;
+    RuleOut out;
     out.uv = 0.0;
     out.color = 0.0;
+    out.style = UL_SINGLE;
+    out.thickness = U.ruleThickness;
 
-    const ushort want = strike ? CF_STRIKE : CF_UNDERLINE;
+    const ushort want = which == 0u ? CF_UNDERLINE
+                      : which == 1u ? CF_STRIKE
+                                    : CF_OVERLINE;
     if ((ci.flags & want) == 0) {
         out.position = offscreen();
         return out;
@@ -385,23 +425,75 @@ vertex BackgroundOut cell_rule_vertex(uint vid                          [[vertex
         return out;
     }
 
+    const ushort style = which == 0u ? ((ci.flags & CF_ULSTYLE) >> 11) : 0;
+    // Only an underline can be styled, and only two of the styles need extra height.
+    const bool tall = which == 0u && (style == UL_DOUBLE || style == UL_CURLY);
+    const float height = U.ruleThickness * (tall ? UL_BAND : 1.0);
+
     // Rules tile with their neighbours, so they use the unsnapped cell edges for the
     // same reason backgrounds do: snapping each independently opens gaps mid-word.
     float x0 = U.padX + float(col) * U.cellW;
-    float y0 = ri.y + (strike ? U.strikeY : U.underlineY);
+    // The overline sits a rule's thickness below the row top, which is where the ascent
+    // ends — not on the row boundary, where it would touch the line above.
+    float y0 = which == 1u ? ri.y + U.strikeY
+             : which == 2u ? ri.y + U.ruleThickness
+                           : ri.y + U.underlineY;
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
-    float2 p = float2(x0, y0) + corner * float2(U.cellW, U.ruleThickness);
+    float2 p = float2(x0, y0) + corner * float2(U.cellW, height);
     out.position = toClip(U, p);
+    // The fragment needs where it is within the quad, and where the quad is on the line:
+    // dots and dashes have to keep their phase across cell boundaries, or a dotted rule
+    // restarts at every character.
+    out.uv = float2(x0 + corner.x * U.cellW, corner.y);
+    out.style = style == 0 ? UL_SINGLE : style;
+    out.thickness = U.ruleThickness;
 
     float4 fg = unpackSrgb(ci.fg);
+    // A faint underline has to be as faint as the glyph it belongs to; leaving this out
+    // would draw a full-strength rule under dimmed text.
+    if (ci.flags & CF_DIM) {
+        fg.a *= DIM_ALPHA;
+    }
     out.color = float4(fg.rgb, fg.a * foldAlpha);
     return out;
 }
 
-fragment float4 cell_rule_fragment(BackgroundOut in [[stage_in]])
+fragment float4 cell_rule_fragment(RuleOut in [[stage_in]])
 {
-    return float4(in.color.rgb * in.color.a, in.color.a);
+    // The quad is one rule thick for a straight, dotted or dashed line and `UL_BAND`
+    // thick for a double or a curl. Coverage is computed in the quad's own space so the
+    // same fragment serves all five.
+    const float band = in.thickness * UL_BAND;
+    float cov = 1.0;
+
+    if (in.style == UL_DOUBLE) {
+        // Two rules with a rule's gap: the band is exactly three thicknesses, so the
+        // outer thirds are ink and the middle third is not.
+        const float third = 1.0 / 3.0;
+        cov = (in.uv.y < third || in.uv.y > 1.0 - third) ? 1.0 : 0.0;
+    } else if (in.style == UL_CURLY) {
+        // A sine whose peak-to-peak travel is the band less one stroke, so the curl stays
+        // inside its quad instead of being clipped flat at the extremes.
+        const float period = max(in.thickness * 6.0, 4.0);
+        const float amplitude = (band - in.thickness) * 0.5;
+        const float centre = band * 0.5;
+        const float wave = centre + sin(in.uv.x / period * 6.2831853) * amplitude;
+        const float dist = abs(in.uv.y * band - wave);
+        // `fwidth` on the distance gives one pixel of analytic AA whatever the scale.
+        cov = 1.0 - smoothstep(in.thickness * 0.5 - fwidth(dist),
+                               in.thickness * 0.5 + fwidth(dist),
+                               dist);
+    } else if (in.style == UL_DOTTED) {
+        const float period = max(in.thickness * 2.0, 2.0);
+        cov = fract(in.uv.x / period) < 0.5 ? 1.0 : 0.0;
+    } else if (in.style == UL_DASHED) {
+        const float period = max(in.thickness * 6.0, 6.0);
+        cov = fract(in.uv.x / period) < 0.6 ? 1.0 : 0.0;
+    }
+
+    const float a = in.color.a * cov;
+    return float4(in.color.rgb * a, a);
 }
 
 // --------------------------------------------------------------------- glyphs
@@ -526,6 +618,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     out.glow = 0.0;
 
     float4 fg = unpackSrgb(ci.fg);
+    if (ci.flags & CF_DIM) {
+        fg.a *= DIM_ALPHA;
+    }
     float depth = semanticDepth(U, ri);
     if (depth > 0.0) {
         alpha *= max(0.58, 1.0 - depth * 0.14);

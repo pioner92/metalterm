@@ -1,0 +1,323 @@
+// The shape pipeline: the geometry every output element is assembled from
+// (OUTPUT_ELEMENTS §3 — pill, track, row, bar, kbd, matchRun — and the synthesised box
+// frames of §3.7).
+//
+// Everything is in device pixels, like cell.metal. One instanced draw, quad corners
+// from `vertex_id`, no vertex buffer.
+
+#include <metal_stdlib>
+using namespace metal;
+
+struct ShapeInstance {
+    float2 origin;     // device px, top-left
+    float2 size;       // device px
+    float  radius;     // corner radius, 0 = square
+    float  strokeW;    // 0 = fill only
+    uint   fill;       // RGBA8 sRGB, straight alpha
+    uint   strokeCol;  // RGBA8 sRGB
+    uint   gradTo;     // RGBA8 sRGB, second stop; alpha 0 = flat
+    uint   birthMs;
+    uint   anim;       // kind:8 | param:24
+};
+
+struct ShapeUniforms {
+    float2 viewport;
+    uint   timeMs;
+};
+
+// Animation kinds, matching `mt-gpu::shape::shape_anim`.
+constant uint ANIM_NONE          = 0u;
+constant uint ANIM_PULSE         = 1u;
+constant uint ANIM_SWEEP         = 2u;
+constant uint ANIM_INDETERMINATE = 3u;
+constant uint ANIM_SPIN          = 4u;
+constant uint ANIM_ORBIT         = 5u;
+constant uint ANIM_BRAILLE       = 6u;
+constant uint ANIM_ARC           = 7u;
+constant uint ANIM_SPAN          = 8u;
+constant uint ANIM_ROTATE        = 9u;
+
+/// A flag, not a kind: the gradient runs top-to-bottom instead of left-to-right. It
+/// takes the top bit of the kind byte, leaving 0…127 for kinds.
+constant uint ANIM_VERTICAL      = 0x80u;
+
+/// §6 `diag`: the span bar breathes at 0.55 ± 0.35 over 420 ms. It never reaches zero —
+/// a span that blinked out would stop pointing at the error.
+constant float SPAN_PERIOD_MS = 420.0;
+
+/// §6 `steps`: the running arc sweeps 1.45π, leaving a 0.55π gap that turns.
+constant float ARC_SWEEP_RAD = 4.5553093477; // 1.45 * pi
+
+/// §6 `activity`, verbatim: the line spinner turns once per 620 ms, the four orbiting
+/// dots circle every 780 ms with a 0.42 rad phase offset, and the eight braille dots
+/// run a 850 ms ring.
+constant float SPIN_PERIOD_MS    = 620.0;
+constant float ORBIT_PERIOD_MS   = 780.0;
+constant float ORBIT_PHASE_RAD   = 0.42;
+constant float BRAILLE_PERIOD_MS = 850.0;
+constant float TAU               = 6.28318530718;
+
+/// Specular sweep width, device px at 2x — 80 pt (§6, `progress`).
+constant float SWEEP_WIDTH = 160.0;
+/// One sweep crossing. §6 writes "w/9 pt per ms", which would cross a 400 pt bar in
+/// nine milliseconds; read as per **second**, it is a nine-second shimmer, which is
+/// what the artwork shows. Recorded as a deviation.
+constant float SWEEP_PERIOD_MS = 9000.0;
+/// The indeterminate traverse (§6).
+constant float INDETERMINATE_PERIOD_MS = 1800.0;
+
+/// The continuous curves of OUTPUT_ELEMENTS §7.1, as functions of the frame clock.
+///
+/// Nothing here is frame-stepped and nothing is re-uploaded: the instance buffer is
+/// written once and read at a new `timeMs` every frame.
+static inline float animAlpha(uint anim, uint timeMs) {
+    const uint kind = anim & 0x7fu;
+    if (kind == ANIM_NONE) {
+        return 1.0;
+    }
+    if (kind == ANIM_PULSE) {
+        // §6 `shell`: alpha 0.3 + 0.65·|sin(t / 620 ms)|.
+        return 0.3 + 0.65 * fabs(sin(float(timeMs) / 620.0));
+    }
+    if (kind == ANIM_SPAN) {
+        return 0.55 + 0.35 * sin(float(timeMs) / SPAN_PERIOD_MS);
+    }
+    if (kind == ANIM_BRAILLE) {
+        // §6: dot k of eight, alpha 0.1 + 0.85·(1 − frac(t/850 − k/8))³. The cube is
+        // what makes the ring read as a travelling head rather than a rotating blur.
+        const float k = float((anim >> 8) & 0xffu);
+        const float phase = fract(float(timeMs) / BRAILLE_PERIOD_MS - k / 8.0);
+        const float f = 1.0 - phase;
+        return 0.1 + 0.85 * f * f * f;
+    }
+    if (kind == ANIM_ORBIT) {
+        // §6: alpha 0.06 + 0.82·(1 − k/4)². Fixed per dot — only the position moves,
+        // which is what gives the ring its comet head.
+        const float k = float((anim >> 8) & 0xfu);
+        const float f = 1.0 - k / 4.0;
+        return 0.06 + 0.82 * f * f;
+    }
+    return 1.0;
+}
+
+/// Where this instance's centre has moved to, device px.
+static inline float2 animOffset(uint anim, uint timeMs) {
+    const uint kind = anim & 0x7fu;
+    if (kind == ANIM_INDETERMINATE) {
+        // A smoothstep over the cycle, so the segment eases in and out of each pass
+        // rather than sliding linearly (§6).
+        const float travel = float(anim >> 8);
+        const float u = fract(float(timeMs) / INDETERMINATE_PERIOD_MS);
+        return float2(smoothstep(0.0, 1.0, u) * travel, 0.0);
+    }
+    if (kind == ANIM_ORBIT) {
+        const float k = float((anim >> 8) & 0xfu);
+        const float radius = float(anim >> 12);
+        const float theta = TAU * fract(float(timeMs) / ORBIT_PERIOD_MS) + k * ORBIT_PHASE_RAD;
+        return float2(cos(theta), sin(theta)) * radius;
+    }
+    return float2(0.0);
+}
+
+/// How far this instance has turned about its own centre, radians.
+///
+/// The arc reuses the spin transform: the quad turns while `local` stays put, so the
+/// shape's own frame is what rotates — which is exactly what an arc needs.
+static inline float animAngle(uint anim, uint timeMs) {
+    const uint kind = anim & 0x7fu;
+    if (kind == ANIM_ROTATE) {
+        // A fixed angle, in milliradians — a polyline's segment holds still.
+        return float(anim >> 8) / 1000.0;
+    }
+    if (kind != ANIM_SPIN && kind != ANIM_ARC) {
+        return 0.0;
+    }
+    return TAU * fract(float(timeMs) / SPIN_PERIOD_MS);
+}
+
+/// Signed distance to a ring segment centred on the origin, opening upward.
+///
+/// `sc` is (sin, cos) of half the sweep, `ra` the ring radius, `rb` half its thickness.
+/// The `abs(p.x)` folds the arc about its axis, so one branch serves both caps — and
+/// the caps come out round for free.
+static inline float sdArc(float2 p, float2 sc, float ra, float rb) {
+    p.x = fabs(p.x);
+    const float d = (sc.y * p.x > sc.x * p.y)
+        ? length(p - sc * ra)
+        : fabs(length(p) - ra);
+    return d - rb;
+}
+
+/// The specular highlight at `x` device px into a fill `w` wide.
+///
+/// Clipped to the fill by construction: it is a term on the fill's own fragment, so
+/// there is nothing to leak outside it.
+static inline float animSweep(uint anim, uint timeMs, float x, float w) {
+    if ((anim & 0x7fu) != ANIM_SWEEP) {
+        return 0.0;
+    }
+    const float travel = w + SWEEP_WIDTH * 2.0;
+    const float centre = fract(float(timeMs) / SWEEP_PERIOD_MS) * travel - SWEEP_WIDTH;
+    const float d = fabs(x - centre) / (SWEEP_WIDTH * 0.5);
+    // Smooth falloff, so the band has no edge of its own.
+    return max(0.0, 1.0 - d * d);
+}
+
+struct ShapeOut {
+    float4 position [[position]];
+    uint   anim;
+    uint   timeMs;
+    float4 fill;
+    float4 grad;
+    float4 stroke;
+    // Device px from the shape's centre, and the box the distance field is measured
+    // against. Interpolated, so the fragment gets its own sub-pixel position for free.
+    float2 local;
+    float2 halfSize;
+    float  radius;
+    float  strokeW;
+};
+
+/// Signed distance to a rounded box centred on the origin. Negative inside.
+static inline float sdRoundBox(float2 p, float2 halfSize, float r) {
+    float2 q = abs(p) - halfSize + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+/// Coverage from a distance, one pixel wide. `fwidth` is the screen-space rate of
+/// change of `d`, which is 1 for an axis-aligned edge and ~1.41 on a diagonal — so the
+/// arc gets the same optical edge weight as the straight run, with no MSAA.
+static inline float coverage(float d) {
+    return clamp(0.5 - d / max(fwidth(d), 1e-5), 0.0, 1.0);
+}
+
+// 2.4 is the sRGB exponent, and it has to be the same one `cell.metal` uses: a wash or a
+// frame drawn from a theme colour must land on exactly the linear value the grid does.
+static inline float3 srgbToLinear(float3 c) {
+    return select(c / 12.92,
+                  pow((c + 0.055) / 1.055, 2.4),
+                  c > 0.04045);
+}
+
+static inline float4 unpackSrgb(uint packed) {
+    float4 c = float4(float((packed >> 24) & 0xFFu),
+                      float((packed >> 16) & 0xFFu),
+                      float((packed >>  8) & 0xFFu),
+                      float( packed        & 0xFFu)) / 255.0;
+    return float4(srgbToLinear(c.rgb), c.a);
+}
+
+// Every field, not only the ones the fragment would read: the quad is clipped, but a
+// partly-written `[[stage_in]]` struct is undefined by the letter of MSL and the API
+// validation layer flags it.
+static inline ShapeOut offscreen() {
+    ShapeOut out;
+    out.position = float4(0.0, 0.0, 2.0, 1.0);
+    out.anim = ANIM_NONE;
+    out.timeMs = 0u;
+    out.fill = float4(0.0);
+    out.grad = float4(0.0);
+    out.stroke = float4(0.0);
+    out.local = float2(0.0);
+    out.halfSize = float2(0.0);
+    out.radius = 0.0;
+    out.strokeW = 0.0;
+    return out;
+}
+
+vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
+                             uint iid                            [[instance_id]],
+                             const device ShapeInstance* shapes  [[buffer(0)]],
+                             constant ShapeUniforms&     U       [[buffer(1)]])
+{
+    ShapeInstance s = shapes[iid];
+
+    if (s.size.x <= 0.0 || s.size.y <= 0.0) {
+        return offscreen();
+    }
+
+    const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
+    const float2 halfSize = s.size * 0.5;
+
+    // Everything moves about the shape's own centre: an orbit displaces it, a spin
+    // turns the quad around it. Both are vertex-stage, so motion rewrites no buffer.
+    // `local` stays *unrotated*, so the distance field still describes an axis-aligned
+    // rounded box in the shape's own frame — and `fwidth` still measures screen space,
+    // so the anti-aliasing follows the rotation for free.
+    const float2 local = (corner - 0.5) * s.size;
+    const float angle = animAngle(s.anim, U.timeMs);
+    const float c = cos(angle);
+    const float sn = sin(angle);
+    const float2 turned = float2(local.x * c - local.y * sn, local.x * sn + local.y * c);
+    const float2 centre = s.origin + halfSize + animOffset(s.anim, U.timeMs);
+    const float2 p = centre + turned;
+
+    ShapeOut out;
+    out.position = float4(p.x / U.viewport.x * 2.0 - 1.0,
+                          1.0 - p.y / U.viewport.y * 2.0,
+                          0.0, 1.0);
+    // The curve scales alpha, so a pulsing caret is the same geometry at a new time.
+    const float pulse = animAlpha(s.anim, U.timeMs);
+    out.fill = unpackSrgb(s.fill);
+    out.fill.a *= pulse;
+    // A **zero word** means "flat" — not merely a zero alpha. Most callers want one
+    // colour and passing 0 says so; but §6's `chart` needs a fill that fades *to
+    // transparent*, which is the same colour at alpha 0 and therefore not zero. Testing
+    // the alpha alone made that unrepresentable. Interpolated in linear space, like the
+    // theme cross-fade (THEMES §5).
+    out.grad = s.gradTo != 0u ? unpackSrgb(s.gradTo) : unpackSrgb(s.fill);
+    out.grad.a *= pulse;
+    out.stroke = unpackSrgb(s.strokeCol);
+    out.stroke.a *= pulse;
+    out.strokeW = max(s.strokeW, 0.0);
+    out.local = local;
+    out.halfSize = halfSize;
+    // A radius past half the short side is a stadium, not an error: `pill` asks for
+    // exactly that (§3.1, radius = height/2).
+    out.radius = clamp(s.radius, 0.0, min(halfSize.x, halfSize.y));
+    out.anim = s.anim;
+    out.timeMs = U.timeMs;
+    return out;
+}
+
+fragment float4 shape_fragment(ShapeOut in [[stage_in]])
+{
+    float d;
+    if ((in.anim & 0x7fu) == ANIM_ARC) {
+        // The ring radius is whatever the box allows once the stroke is taken out, so
+        // an arc is described entirely by fields the struct already carries.
+        const float rb = in.strokeW * 0.5;
+        const float ra = min(in.halfSize.x, in.halfSize.y) - rb;
+        const float aperture = ARC_SWEEP_RAD * 0.5;
+        d = sdArc(in.local, float2(sin(aperture), cos(aperture)), ra, rb);
+    } else {
+        d = sdRoundBox(in.local, in.halfSize, in.radius);
+    }
+
+    // 0 at one edge, 1 at the other. Derived from `local`, so the ramp costs no extra
+    // varying — and the axis is a flag rather than a second gradient field.
+    const float t = (in.anim & ANIM_VERTICAL) != 0u
+        ? clamp(in.local.y / (in.halfSize.y * 2.0) + 0.5, 0.0, 1.0)
+        : clamp(in.local.x / (in.halfSize.x * 2.0) + 0.5, 0.0, 1.0);
+    const float4 base = mix(in.fill, in.grad, t);
+
+    // The sweep is a term on the fill, so it is clipped to it with no extra geometry.
+    const float x = in.local.x + in.halfSize.x;
+    const float sweep = animSweep(in.anim, in.timeMs, x, in.halfSize.x * 2.0);
+    const float3 lit = base.rgb + sweep * 0.55;
+
+    const float fillA = base.a * coverage(d);
+    float4 c = float4(lit * fillA, fillA);
+
+    if (in.strokeW > 0.0 && (in.anim & 0x7fu) != ANIM_ARC) {
+        // Band over d ∈ [−strokeW, 0]: the outer edge on the boundary, the whole width
+        // inside the quad.
+        // Not `half` — that is a type in MSL.
+        const float hw = in.strokeW * 0.5;
+        const float strokeA = in.stroke.a * coverage(abs(d + hw) - hw);
+        // Premultiplied source-over: the stroke paints on top of the fill.
+        c = float4(in.stroke.rgb * strokeA, strokeA) + c * (1.0 - strokeA);
+    }
+
+    return c;
+}

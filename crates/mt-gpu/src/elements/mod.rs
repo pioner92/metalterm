@@ -1,0 +1,39 @@
+
+//!
+//! Output elements: the shared kit and the catalogue built from it.
+//! Plan: `docs/superpowers/plans/2026-08-09-output-elements.md`.
+pub mod activity;
+pub mod alert;
+pub mod altscreen;
+pub mod boxes;
+pub mod catalogue;
+pub mod place;
+pub mod chart;
+pub mod complete;
+pub mod cursor;
+pub mod diag;
+pub mod diff;
+pub mod fuzzy;
+pub mod help;
+pub mod json;
+pub mod keys;
+pub mod kit;
+pub mod links;
+pub mod log;
+pub mod md;
+pub mod panes;
+pub mod progress;
+pub mod prompt;
+pub mod samples;
+pub mod scroll;
+pub mod secret;
+pub mod shell;
+pub mod status;
+pub mod steps;
+pub mod streams;
+pub mod styles;
+pub mod table;
+pub mod tests_run;
+pub mod wrap;
+pub mod transfer;
+pub mod tree;
