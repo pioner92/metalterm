@@ -82,6 +82,8 @@ mod tests {
             prev_y: y,
             block: 0,
             packed: u32::from(tag) << row_flags::OBJECT_SHIFT,
+            dx: 0.0,
+            wipe: 1.0,
         }
     }
 

@@ -25,11 +25,32 @@ const TAU: f64 = 0.055;
 /// sub-pixel differences nobody can see.
 const EPSILON: f64 = 0.001;
 
+/// `MOTION_SETTINGS.md` §2: a line is appended and the feed translates up by the new
+/// line's height, `translateY(h) → 0` over 250 ms, in **every** variant including `Off` —
+/// without it output teleports and the eye loses its place.
+const FEED_DURATION: f64 = 0.250;
+
+/// §2 `Snap`: the line is instant, but the feed overshoots over 400 ms. This is the one
+/// thing in the row that reads as bounce, which is why §9 replaces it under reduce motion.
+const FEED_SNAP_DURATION: f64 = 0.400;
+
+/// §2 requires the entrance to degrade above ~40 lines per frame, leaving only the feed
+/// translate. A feed longer than this is a `cat`, not a line arriving, and animating it
+/// would just smear.
+const FEED_MAX_LINES: f64 = 3.0;
+
 /// Where the viewport is, in lines above the live screen. Fractional.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrollAnimator {
     current: f64,
     target: f64,
+    /// How far the feed still has to travel, in lines. Positive means the grid is pushed
+    /// down and is sliding back up to zero.
+    feed_from: f64,
+    feed_elapsed: f64,
+    feed_span: f64,
+    /// Whether this feed uses §2 `Snap`'s overshooting curve.
+    feed_overshoot: bool,
 }
 
 /// How a viewport position splits into something the model can do and something only
@@ -101,15 +122,67 @@ impl ScrollAnimator {
         self.target = (self.target + lines).min(max);
     }
 
+    /// §2: output has pushed `lines` new rows in, so the feed slides up by their height.
+    ///
+    /// `scale` is §0.1's duration multiplier; `overshoot` selects `Snap`'s curve. §0.4:
+    /// a feed arriving mid-flight retargets from the current offset rather than
+    /// restarting, which is what keeps a fast `tail -f` smooth instead of stuttery.
+    pub fn note_feed(&mut self, lines: f64, scale: f64, overshoot: bool) {
+        if lines <= 0.0 || scale <= 0.0 {
+            self.feed_span = 0.0;
+            self.feed_from = 0.0;
+            return;
+        }
+        self.feed_from = (self.feed_offset() + lines).min(FEED_MAX_LINES);
+        self.feed_elapsed = 0.0;
+        self.feed_overshoot = overshoot;
+        let base = if overshoot { FEED_SNAP_DURATION } else { FEED_DURATION };
+        self.feed_span = base * scale;
+    }
+
+    /// The feed's current offset in lines. Zero once it has arrived.
+    #[must_use]
+    pub fn feed_offset(&self) -> f64 {
+        if self.feed_span <= 0.0 || self.feed_from == 0.0 {
+            return 0.0;
+        }
+        let t = (self.feed_elapsed / self.feed_span).clamp(0.0, 1.0);
+        let curve = if self.feed_overshoot {
+            crate::variants::SNAP_FEED
+        } else {
+            crate::variants::EASE
+        };
+        // `bezier` returns progress toward zero, so the remaining offset is what is left
+        // of the original. `Snap`'s curve exceeds 1, which is the overshoot: the feed
+        // passes its destination and comes back.
+        self.feed_from * (1.0 - crate::variants::bezier(curve, t))
+    }
+
+    pub fn feed_is_animating(&self) -> bool {
+        self.feed_span > 0.0 && self.feed_elapsed < self.feed_span
+    }
+
     /// Advances toward the target. Returns whether anything moved.
     pub fn advance(&mut self, dt: f64) -> bool {
+        let mut moved = false;
+        if self.feed_is_animating() {
+            self.feed_elapsed += dt;
+            if self.feed_elapsed >= self.feed_span {
+                // §0.3: it ends on the lattice, exactly.
+                self.feed_elapsed = self.feed_span;
+                self.feed_from = 0.0;
+                self.feed_span = 0.0;
+            }
+            moved = true;
+        }
+
         let distance = self.target - self.current;
         if distance.abs() <= EPSILON {
             if self.current != self.target {
                 self.current = self.target;
                 return true;
             }
-            return false;
+            return moved;
         }
         // Frame-rate independent: the same gesture takes the same time at 60 and 120 Hz.
         self.current += distance * (1.0 - (-dt / TAU).exp());
@@ -126,18 +199,22 @@ impl ScrollAnimator {
     /// and the shift slides that extra line back up off the top edge. Asking for
     /// `floor` instead would leave a gap at the top for every fractional position.
     pub fn placement(&self, cell_h: f64) -> ScrollPlacement {
+        // §2's feed translate is purely a picture offset: it moves every row's `y` and
+        // never changes which lines the model is asked for, so a line arriving cannot
+        // make the terminal reflow.
+        let feed = self.feed_offset() * cell_h;
         let whole = self.current.floor();
         let fraction = self.current - whole;
         if fraction <= EPSILON {
             return ScrollPlacement {
                 lines: whole as usize,
-                shift: 0.0,
+                shift: feed,
                 overscan: false,
             };
         }
         ScrollPlacement {
             lines: whole as usize + 1,
-            shift: (fraction - 1.0) * cell_h,
+            shift: (fraction - 1.0) * cell_h + feed,
             overscan: true,
         }
     }
@@ -315,5 +392,88 @@ mod tests {
         s.glide(1.0, 100.0);
         while s.advance(1.0 / 60.0) {}
         assert!(!s.advance(1.0 / 60.0), "a settled scroll must not wake the pacer");
+    }
+
+    /// MOTION_SETTINGS §2: the feed slides up by the new line's height and lands on zero.
+    /// §0.3 makes "lands on zero" exact — a feed that stops a fraction of a pixel out
+    /// leaves every row off the lattice for the rest of the session.
+    #[test]
+    fn the_feed_translate_slides_up_and_lands_exactly() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(1.0, 1.0, false);
+        assert!(s.feed_offset() > 0.9, "the feed did not start a full line down");
+
+        let mut previous = s.feed_offset();
+        for _ in 0..60 {
+            s.advance(1.0 / 60.0);
+            let now = s.feed_offset();
+            assert!(now <= previous + 1e-9, "a non-overshooting feed went backwards");
+            previous = now;
+        }
+        assert_eq!(s.feed_offset(), 0.0, "the feed did not land on zero");
+        assert!(!s.feed_is_animating());
+
+        // And it moves the picture only — never which lines the model is asked for.
+        let mut s = ScrollAnimator::new();
+        s.note_feed(1.0, 1.0, false);
+        assert_eq!(s.placement(20.0).lines, 0, "the feed changed the model's view");
+        assert!(s.placement(20.0).shift > 0.0);
+    }
+
+    /// §2 `Snap`: the line is instant but the scroll has weight — its feed is the one
+    /// curve in the row that passes its destination and comes back.
+    #[test]
+    fn only_snap_overshoots_its_feed() {
+        let peak_of = |overshoot| {
+            let mut s = ScrollAnimator::new();
+            s.note_feed(1.0, 1.0, overshoot);
+            let mut below_zero = 0.0_f64;
+            for _ in 0..60 {
+                s.advance(1.0 / 60.0);
+                below_zero = below_zero.min(s.feed_offset());
+            }
+            below_zero
+        };
+        assert!(peak_of(true) < -1e-6, "Snap's feed never overshot");
+        assert_eq!(peak_of(false), 0.0, "a non-Snap feed overshot");
+    }
+
+    /// §9: Duration 0 is every row `off`, and §2's degradation caps a burst — a `cat` of
+    /// 200 k lines must not try to animate a 200 k-line translate.
+    #[test]
+    fn the_feed_respects_duration_zero_and_caps_a_burst() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(1.0, 0.0, false);
+        assert_eq!(s.feed_offset(), 0.0, "Duration 0 still fed");
+        assert!(!s.feed_is_animating());
+
+        let mut s = ScrollAnimator::new();
+        s.note_feed(2_000.0, 1.0, false);
+        assert!(
+            s.feed_offset() <= FEED_MAX_LINES,
+            "a 2000-line burst fed {} lines",
+            s.feed_offset()
+        );
+    }
+
+    /// §0.4: a feed arriving mid-flight retargets from the current offset rather than
+    /// restarting, which is what keeps a fast `tail -f` smooth instead of stuttery.
+    #[test]
+    fn a_feed_mid_flight_retargets_rather_than_restarting() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(1.0, 1.0, false);
+        for _ in 0..6 {
+            s.advance(1.0 / 60.0);
+        }
+        let mid = s.feed_offset();
+        assert!(mid > 0.0 && mid < 1.0, "expected mid-flight, got {mid}");
+
+        s.note_feed(1.0, 1.0, false);
+        let after = s.feed_offset();
+        // The new line is added to what was left, not to a fresh full line.
+        assert!(
+            after > mid && after < mid + 1.0 + 1e-9,
+            "retarget produced {after} from {mid}"
+        );
     }
 }

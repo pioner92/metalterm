@@ -22,6 +22,7 @@ pub mod scroll;
 pub mod shape;
 pub mod text;
 pub mod uitext;
+pub mod variants;
 
 pub use cadence::{Cadence, Pacer};
 pub use context::{AtlasHandle, GpuContext, Pipelines, SharedAtlas};
@@ -36,4 +37,5 @@ pub use overlay::{Key, Kind as OverlayKind, KeyOutcome, Mods, Overlay, ShellActi
 pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use shape::{ShapeInstance, ShapeUniforms};
 pub use uitext::{UiGlyphInstance, UiTextUniforms};
+pub use variants::{AgentLight, BlockFold, Commit, CursorMotion, Keypress, NewLine};
 pub use renderer::{Renderer, RendererError, rgb_bytes, srgb_to_linear, theme_bg_srgb};

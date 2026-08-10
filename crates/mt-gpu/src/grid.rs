@@ -161,10 +161,10 @@ fn pack_row(semantic: &RowSemantic) -> u32 {
         | (u32::from(semantic.object) << row_flags::OBJECT_SHIFT)
 }
 
-/// Per-row vertical state. 16 bytes, one per visible row plus margin.
+/// Per-row vertical state. 24 bytes, one per visible row plus margin.
 ///
 /// This is the buffer that makes fold expressible without touching the instance buffer:
-/// collapsing a block moves every row below it, and that is 16 bytes per row per frame
+/// collapsing a block moves every row below it, and that is 24 bytes per row per frame
 /// rather than 20 bytes per *cell*.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,6 +178,12 @@ pub struct RowInfo {
     pub block: u32,
     /// Bits 0..8 row flags, bits 8..16 fold alpha, rest reserved.
     pub packed: u32,
+    /// Horizontal offset in device pixels, for `MOTION_SETTINGS.md` §1's `Converge` and
+    /// `Drain`. Zero for every other fold variant and for every settled row.
+    pub dx: f32,
+    /// §1 `Wipe`: the left→right reveal, as a fraction of the row's width. 1.0 is the
+    /// settled state and the only value any other variant ever writes.
+    pub wipe: f32,
 }
 
 impl Default for RowInfo {
@@ -187,6 +193,8 @@ impl Default for RowInfo {
             prev_y: 0.0,
             block: 0,
             packed: 0,
+            dx: 0.0,
+            wipe: 1.0,
         }
     }
 }
@@ -236,11 +244,32 @@ pub struct Uniforms {
     pub semantic_phase: u32,
     pub reveal_scale: f32,
 
+    /// The Motion rows the cell shader switches on (`MOTION_SETTINGS.md` §2, §4), and
+    /// §0.1's `s = duration / 260`, which every variant multiplies its own numbers by.
+    pub new_line_variant: u32,
+    pub keypress_variant: u32,
+    pub duration_scale: f32,
+    /// Birth of the most recent write, for §2 `Recede`. Left stale while the view is
+    /// scrolled back — that is how §2's "suppress when scrolled back" is expressed.
+    pub newest_birth_ms: u32,
+
     /// Text-decoration rules, device pixels below the row top. Taken from the primary
     /// face's own metrics so they line up with its glyphs.
     pub underline_y: f32,
     pub strike_y: f32,
     pub rule_thickness: f32,
+
+    /// `MOTION_SETTINGS.md` §3. Appended rather than inserted so every offset above
+    /// stays where the shader's struct already puts it.
+    ///
+    /// `commit_from` is the **measured** displacement from the pinned input card to the
+    /// committed row's settled position — §3 says `dx, dy` are "measured, never assumed",
+    /// and the card's reservation is what makes it non-zero.
+    pub commit_from: [f32; 2],
+    pub commit_variant: u32,
+    /// When the command was committed. The cells' own `birth_ms` is when they were
+    /// *typed*, which is a different and much older clock.
+    pub commit_ms: u32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -281,6 +310,26 @@ pub const TITLEBAR_POINTS: f64 = 40.0;
 pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS;
 pub const CHROME_BOTTOM_POINTS: f64 = 0.0;
 
+/// Rows the pinned input card reserves at the foot of the window.
+///
+/// Fixed at one, deliberately. A PS2 continuation can make the input taller, but a
+/// reservation that grew with it would regrid — and send `SIGWINCH` — on every `\` the
+/// user typed, which is worse than clipping the continuation. The card clips.
+pub const CARD_ROWS: f64 = 1.0;
+
+/// Breathing room above and below the card's text, in points.
+pub const CARD_PAD_POINTS: f64 = 6.0;
+
+/// The band the card occupies, in points, for a given cell height in points.
+///
+/// Taken off the grid rather than floated over it: `MOTION_SETTINGS.md` §3 has the
+/// committed command *leave* the card and become the block's first row, and that only
+/// reads as motion if the card sits somewhere the row does not.
+#[must_use]
+pub fn card_band_points(cell_h_points: f64) -> f64 {
+    cell_h_points * CARD_ROWS + CARD_PAD_POINTS * 2.0
+}
+
 /// Geometry of the grid for one drawable size and font.
 #[derive(Debug, Clone, Copy)]
 pub struct GridLayout {
@@ -312,12 +361,16 @@ impl GridLayout {
     /// Computes columns and rows for a drawable size (RENDERER §9.1), reserving the
     /// window chrome bands.
     pub fn new(atlas: &Atlas, width_px: f64, height_px: f64) -> Self {
+        // The card's band is in *points*, so it is taken from the font's own cell height
+        // rather than a constant: at 32 pt the card has to be taller than at 9 pt, or the
+        // input would not fit inside the reservation made for it.
+        let cell_h_points = atlas.font().cell_height();
         Self::with_chrome(
             atlas,
             width_px,
             height_px,
             CHROME_TOP_POINTS,
-            CHROME_BOTTOM_POINTS,
+            CHROME_BOTTOM_POINTS + card_band_points(cell_h_points),
         )
     }
 
@@ -402,6 +455,25 @@ impl GridLayout {
         (self.pad_y + f64::from(row) * self.cell_h).round()
     }
 
+    /// The pinned input card's band, device pixels, as `(top, height)`.
+    ///
+    /// It is the reservation `new` took off the bottom, so it is below every grid row by
+    /// construction — which is what makes `MOTION_SETTINGS.md` §3's flight from the card
+    /// to the block's first row a real, measurable displacement rather than a no-op.
+    #[must_use]
+    pub fn card_band(&self) -> (f64, f64) {
+        let height = card_band_points(self.cell_h / self.scale) * self.scale;
+        let top = self.viewport[1] - self.chrome_bottom.max(height);
+        (top.round(), height.round())
+    }
+
+    /// Where the card's text sits, device pixels: the band inset by its own padding.
+    #[must_use]
+    pub fn card_row_y(&self) -> f64 {
+        let (top, _) = self.card_band();
+        (top + CARD_PAD_POINTS * self.scale).round()
+    }
+
     pub fn uniforms(&self) -> Uniforms {
         Uniforms {
             viewport: [self.viewport[0] as f32, self.viewport[1] as f32],
@@ -416,6 +488,11 @@ impl GridLayout {
             gutter_x: (GUTTER_X_POINTS * self.scale) as f32,
             gutter_width: (GUTTER_WIDTH_POINTS * self.scale) as f32,
             reveal_scale: 1.0,
+            // The Motion rows' shipped chips, so a caller that never touches settings
+            // still gets `MOTION_SETTINGS.md`'s defaults rather than silent `off`.
+            new_line_variant: crate::variants::NewLine::default().code(),
+            keypress_variant: crate::variants::Keypress::default().code(),
+            duration_scale: 1.0,
             underline_y: self.underline_y as f32,
             strike_y: self.strike_y as f32,
             rule_thickness: self.rule_thickness as f32,
@@ -447,6 +524,8 @@ impl GridLayout {
                 prev_y: y,
                 block: semantic.block,
                 packed: pack_row(&semantic),
+                dx: 0.0,
+                wipe: 1.0,
             }
         }));
     }
@@ -701,7 +780,11 @@ mod tests {
         // read from the wrong offset.
         assert_eq!(size_of::<CellInstance>(), 20);
         assert_eq!(align_of::<CellInstance>(), 4);
-        assert_eq!(size_of::<RowInfo>(), 16);
+        // 16 before the fold variants; `dx` and `wipe` take it to 24. Still per *row*,
+        // so a 60-row window pays 480 bytes rather than the 20-per-cell the instance
+        // buffer would.
+        assert_eq!(size_of::<RowInfo>(), 24);
+        assert_eq!(align_of::<RowInfo>(), 4);
         assert_eq!(size_of::<mt_atlas::GlyphEntry>(), 32);
     }
 
@@ -715,7 +798,10 @@ mod tests {
         use std::mem::offset_of;
         // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
         // and a shorter Rust struct would leave the shader reading past the binding.
-        assert_eq!(size_of::<Uniforms>(), 144);
+        // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields.
+        // Still inside the ≤ 256 byte budget this struct's doc comment claims.
+        assert_eq!(size_of::<Uniforms>(), 176);
+        assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
 
@@ -726,6 +812,7 @@ mod tests {
             ("scramble_cell", offset_of!(Uniforms, scramble_cell)),
             ("scramble_offset", offset_of!(Uniforms, scramble_offset)),
             ("scramble_size", offset_of!(Uniforms, scramble_size)),
+            ("commit_from", offset_of!(Uniforms, commit_from)),
         ] {
             assert_eq!(off % 8, 0, "{name} at offset {off} is not float2-aligned");
         }
@@ -737,10 +824,20 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, flags_mask), 44);
         assert_eq!(offset_of!(Uniforms, scramble_stride), 64);
         assert_eq!(offset_of!(Uniforms, scramble_count), 68);
+        // The Motion rows sit between the semantic block and the decoration rules, in the
+        // same order as `cell.metal`'s struct.
+        assert_eq!(offset_of!(Uniforms, new_line_variant), 132);
+        assert_eq!(offset_of!(Uniforms, keypress_variant), 136);
+        assert_eq!(offset_of!(Uniforms, duration_scale), 140);
+        assert_eq!(offset_of!(Uniforms, newest_birth_ms), 144);
         // The decoration rules were appended, so they sit past everything above.
-        assert_eq!(offset_of!(Uniforms, underline_y), 132);
-        assert_eq!(offset_of!(Uniforms, strike_y), 136);
-        assert_eq!(offset_of!(Uniforms, rule_thickness), 140);
+        assert_eq!(offset_of!(Uniforms, underline_y), 148);
+        assert_eq!(offset_of!(Uniforms, strike_y), 152);
+        assert_eq!(offset_of!(Uniforms, rule_thickness), 156);
+        // §3's commit fields were appended, so nothing above them moved.
+        assert_eq!(offset_of!(Uniforms, commit_from), 160);
+        assert_eq!(offset_of!(Uniforms, commit_variant), 168);
+        assert_eq!(offset_of!(Uniforms, commit_ms), 172);
     }
 
     #[test]
@@ -774,7 +871,6 @@ mod tests {
         let l = GridLayout::new(&a, 2480.0, 1544.0);
         let chrome = CHROME_TOP_POINTS * l.scale;
         assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.scale);
-        assert_eq!(l.chrome_bottom, 0.0);
         assert_eq!(l.pad_x, PAD_X_POINTS * l.scale);
         assert_eq!(l.pad_y, (TITLEBAR_POINTS + PAD_Y_POINTS) * l.scale);
         assert!(
@@ -782,11 +878,42 @@ mod tests {
             "row 0 top {} is inside the chrome band ending at {chrome}",
             l.row_y(0)
         );
+
+        // The bottom band is the pinned input card's reservation, taken off the grid so
+        // the committed row and the card are never the same place (MOTION_SETTINGS §3).
+        let band = card_band_points(l.cell_h / l.scale) * l.scale;
+        assert_eq!(l.chrome_bottom, CHROME_BOTTOM_POINTS * l.scale + band);
         let bottom = l.row_y(l.rows - 1) + l.cell_h;
-        let limit = 1544.0 - CHROME_BOTTOM_POINTS * l.scale;
+        let limit = 1544.0 - l.chrome_bottom;
         assert!(
             bottom <= limit,
             "last row ends at {bottom}, past the bottom inset at {limit}"
+        );
+    }
+
+    /// §3's flight only reads as motion if the card is somewhere no grid row is. The
+    /// reservation is what guarantees that, so it is pinned rather than assumed.
+    #[test]
+    fn the_input_card_sits_below_every_grid_row() {
+        let a = atlas();
+        let l = GridLayout::new(&a, 2480.0, 1544.0);
+        let (top, height) = l.card_band();
+        let last_row_bottom = l.row_y(l.rows - 1) + l.cell_h;
+        assert!(
+            top >= last_row_bottom - 1.0,
+            "the card at {top} overlaps the last row ending at {last_row_bottom}"
+        );
+        assert!(top + height <= 1544.0 + 1.0, "the card hangs off the window");
+        // Its text sits inside its own band, not on the edge of it.
+        assert!(l.card_row_y() > top && l.card_row_y() + l.cell_h <= top + height + 1.0);
+
+        // And the band scales with the font: a 32 pt grid needs a taller card than a 9 pt
+        // one, or the input would not fit inside the reservation made for it.
+        let small = GridLayout::new(&Atlas::new(FontSet::new(9.0, 2.0).unwrap()), 2480.0, 1544.0);
+        let large = GridLayout::new(&Atlas::new(FontSet::new(32.0, 2.0).unwrap()), 2480.0, 1544.0);
+        assert!(
+            large.card_band().1 > small.card_band().1,
+            "the card did not grow with the font"
         );
     }
 

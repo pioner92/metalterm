@@ -37,31 +37,36 @@ const PANEL_MAX_H_PT: f64 = 440.0;
 /// §3: panel radius 11.
 const PANEL_RADIUS_PT: f64 = 11.0;
 
+/// §3's type, one step up throughout — asked for directly, and the palette is read at
+/// arm's length rather than studied. §3's 10 / 11 is the smaller original; query and row
+/// are now 14 pt. Everything that positions text measures the face, so the boxes below
+/// are the only numbers that had to move with it.
+///
 /// §3: query row padding 8 / 11.
 const QUERY_PAD_Y_PT: f64 = 8.0;
 const QUERY_PAD_X_PT: f64 = 11.0;
 /// The padding plus a line of the 11 pt query face — a fixed box rather than a measured
 /// one, so the panel's height and its hit geometry are known without an atlas.
-const QUERY_H_PT: f64 = 2.0 * QUERY_PAD_Y_PT + 18.0;
+const QUERY_H_PT: f64 = 2.0 * QUERY_PAD_Y_PT + 20.0;
 /// §3: query and prompt at 11 pt, counter at 9 pt.
-const QUERY_PT: f64 = 11.0;
-const COUNTER_PT: f64 = 9.0;
+const QUERY_PT: f64 = 14.0;
+const COUNTER_PT: f64 = 10.0;
 /// §3: a 6 × 12 px caret, on the shared caret curve.
 const CARET_W_PT: f64 = 6.0;
-const CARET_H_PT: f64 = 12.0;
+const CARET_H_PT: f64 = 13.5;
 
 /// §3: list padding 5 / 5 / 7.
 const LIST_PAD_TOP_PT: f64 = 5.0;
 const LIST_PAD_X_PT: f64 = 5.0;
 const LIST_PAD_BOTTOM_PT: f64 = 7.0;
 /// §3: group header padding 5 / 8 / 3 at 8.5 pt.
-const HEADER_H_PT: f64 = 17.0;
+const HEADER_H_PT: f64 = 18.0;
 /// §3: row padding 5 / 8, 10 pt / 1.3 — 23 pt of box.
-const ROW_H_PT: f64 = 23.0;
+const ROW_H_PT: f64 = 26.0;
 const ROW_PAD_X_PT: f64 = 8.0;
 /// §3: the dense row corner, against an element row's 7.
 const ROW_RADIUS_PT: f64 = 5.0;
-const ROW_PT: f64 = 10.0;
+const ROW_PT: f64 = 14.0;
 
 /// §4: headers exist to turn 128 commands into three short lists. At five results or
 /// fewer they decorate rather than organise, so they go.
@@ -164,6 +169,13 @@ pub struct Palette {
     ranked_for: String,
     /// Set by the last [`Self::run`]: whether the palette should close behind it.
     close_after_run: bool,
+    /// Where the pointer last was, device pixels. Remembered so a wheel event can
+    /// re-resolve the hover: the pointer has not moved, but the list under it has, and a
+    /// highlight that stayed on the old line index would drift away from the cursor.
+    pointer: Option<[f64; 2]>,
+    /// The line the pointer is over, if it is over one. Purely presentational — the
+    /// keyboard's selection is a separate thing, and hovering never moves it.
+    hovered: Option<usize>,
     /// Whether running a command writes the recency file. False for the in-memory
     /// palette the tests use — a unit test must not reach into the user's config.
     persist: bool,
@@ -207,6 +219,8 @@ impl Palette {
             confirm: None,
             ranked_for: String::from("\u{0}"),
             close_after_run: true,
+            hovered: None,
+            pointer: None,
             persist,
         };
         palette.rank();
@@ -228,6 +242,8 @@ impl Palette {
     pub fn opened(&mut self) {
         self.query.clear();
         self.confirm = None;
+        self.hovered = None;
+        self.pointer = None;
         self.scroll = 0;
         self.ranked_for = String::from("\u{0}");
         self.rank();
@@ -358,7 +374,7 @@ impl Palette {
 
         self.counter.clear();
         let _ = write!(self.counter, "{total} of {}", self.commands.len());
-        self.select(self.first_row(), true);
+        self.select(self.first_row(), true, 0.0);
         self.scroll = 0;
     }
 
@@ -401,7 +417,7 @@ impl Palette {
     }
 
     /// Moves the selection to `line`, easing the band there unless `snap`.
-    fn select(&mut self, line: Option<usize>, snap: bool) {
+    fn select(&mut self, line: Option<usize>, snap: bool, now: f64) {
         let Some(line) = line else {
             self.selected = 0;
             return;
@@ -409,9 +425,11 @@ impl Palette {
         self.selected = line;
         let y = self.line_offset_pt(line);
         if snap {
-            self.ease = RowEase::at(y);
+            self.ease.snap(y);
         } else {
-            self.ease.target(y);
+            // From wherever the curve has reached, so a held arrow key reads as one
+            // continuous slide rather than a series of restarts.
+            self.ease.retarget(y, now);
         }
         self.follow_selection();
     }
@@ -532,12 +550,12 @@ impl Palette {
             return match key {
                 Key::Up => {
                     let target = self.jump_group(-1);
-                    self.select(target, false);
+                    self.select(target, false, now);
                     (KeyOutcome::Consumed, None)
                 }
                 Key::Down => {
                     let target = self.jump_group(1);
-                    self.select(target, false);
+                    self.select(target, false, now);
                     (KeyOutcome::Consumed, None)
                 }
                 // §6.2: run and keep the palette open, for a repeatable action.
@@ -554,12 +572,12 @@ impl Palette {
             Key::Enter => (KeyOutcome::Consumed, self.run(now, true)),
             Key::Up => {
                 let target = self.step(-1);
-                self.select(target, false);
+                self.select(target, false, now);
                 (KeyOutcome::Consumed, None)
             }
             Key::Down => {
                 let target = self.step(1);
-                self.select(target, false);
+                self.select(target, false, now);
                 (KeyOutcome::Consumed, None)
             }
             // §6.2: complete the query to the selected title, do not run.
@@ -589,8 +607,12 @@ impl Palette {
     }
 
     /// Re-ranks after the query changed. §6.1: typing resets the selection to row 0.
+    ///
+    /// The hover goes with it: the list under the pointer is a different list now, and a
+    /// highlight left on line 4 would be pointing at whatever moved into that slot.
     fn retype(&mut self) {
         self.confirm = None;
+        self.hovered = None;
         self.rank();
         self.ease = RowEase::at(self.line_offset_pt(self.selected));
     }
@@ -651,6 +673,51 @@ impl Palette {
     /// `MAX < MAX` — false. Every click re-armed, and a destructive command could not be
     /// run by clicking at all. The armed confirm also never expired, because `advance`
     /// compares a real clock against `f64::MAX`.
+    /// The box line `index` occupies, or `None` when the list clipped it away.
+    ///
+    /// **The one place the list's geometry is computed.** Drawing and hit-testing each
+    /// had their own walk, and the two agreed exactly until the list scrolled: one
+    /// iterated from the first line and the other skipped to the first *visible* one,
+    /// from the same starting `y`, so the highlight sat a whole scroll-distance away
+    /// from the pointer. Anything that needs to know where a line is asks here.
+    fn line_box(&self, index: usize, list_top: f64, list_bottom: f64, scale: f64) -> Option<Rect> {
+        let line = *self.lines.get(index)?;
+        let height = match line {
+            Line::Header(_) => HEADER_H_PT,
+            Line::Row(_) => ROW_H_PT,
+        } * scale;
+        let y = list_top + (self.line_offset_pt(index) - self.line_offset_pt(self.scroll)) * scale;
+        // A line that would straddle either edge is dropped whole: the design language
+        // drops content rather than drawing through it, and a half-drawn row reads as a
+        // rendering bug rather than as "there is more".
+        if y + height <= list_top || y + height > list_bottom {
+            return None;
+        }
+        Some(Rect { x: 0.0, y, w: 0.0, h: height })
+    }
+
+    /// The line under `point`, if the pointer is over one.
+    fn line_at(&self, point: [f64; 2], panel: Rect, scale: f64) -> Option<usize> {
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+        let list_bottom = panel.bottom() - LIST_PAD_BOTTOM_PT * scale;
+        (0..self.lines.len()).find(|index| {
+            self.line_box(*index, list_top, list_bottom, scale)
+                .is_some_and(|box_| point[1] >= box_.y && point[1] < box_.bottom())
+        })
+    }
+
+    /// Moves the hover. Returns whether anything changed, so a pointer sliding inside one
+    /// row does not rebuild the panel's geometry on every event it delivers.
+    pub(super) fn hover(&mut self, point: Option<[f64; 2]>, panel: Rect, scale: f64) -> bool {
+        self.pointer = point;
+        let line = point
+            .and_then(|point| self.line_at(point, panel, scale))
+            .filter(|index| matches!(self.lines.get(*index), Some(Line::Row(_))));
+        let changed = line != self.hovered;
+        self.hovered = line;
+        changed
+    }
+
     pub(super) fn click(
         &mut self,
         point: [f64; 2],
@@ -658,51 +725,53 @@ impl Palette {
         scale: f64,
         now: f64,
     ) -> Option<Action> {
-        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
-        let mut y = list_top - self.line_offset_pt(self.scroll) * scale;
-        for (index, line) in self.lines.iter().enumerate().skip(self.scroll) {
-            let height = match line {
-                Line::Header(_) => HEADER_H_PT,
-                Line::Row(_) => ROW_H_PT,
-            } * scale;
-            if point[1] >= y && point[1] < y + height {
-                if matches!(line, Line::Row(_)) {
-                    self.select(Some(index), false);
-                    // A click is a deliberate pick, so it runs — but a destructive row
-                    // still wants its second press, and `run` enforces that.
-                    return self.run(now, true);
-                }
-                return None;
-            }
-            y += height;
+        let index = self.line_at(point, panel, scale)?;
+        if !matches!(self.lines.get(index), Some(Line::Row(_))) {
+            return None;
         }
-        None
+        self.select(Some(index), false, now);
+        // A click is a deliberate pick, so it runs — but a destructive row still wants
+        // its second press, and `run` enforces that against a real clock.
+        self.run(now, true)
     }
 
-    pub(super) fn scroll(&mut self, lines: f64) {
+    /// A wheel notch, in lines. Re-resolves the hover against the content that moved
+    /// under the stationary pointer.
+    pub(super) fn scroll(&mut self, lines: f64, panel: Rect, scale: f64) {
         let delta = lines.round() as isize;
         let max = self.lines.len().saturating_sub(1);
         self.scroll = (self.scroll as isize - delta).clamp(0, max as isize) as usize;
+        let pointer = self.pointer;
+        self.hover(pointer, panel, scale);
     }
 
-    pub(super) fn advance(&mut self, dt: f64, now: f64) -> bool {
-        // §6.1: the band interpolates toward its target row and never teleports.
-        self.ease.advance(dt);
+    /// Advances what is left on the CPU.
+    ///
+    /// Not the band: §6.1's ease runs in the vertex stage now, so it neither rebuilds
+    /// this panel's geometry nor reports itself here. It still has to keep the display
+    /// awake, and that is [`Self::wake_for`] — told once, at the keypress, rather than
+    /// on every frame of the journey.
+    pub(super) fn advance(&mut self, _dt: f64, now: f64) -> bool {
         if let Some((_, until)) = self.confirm
             && now >= until
         {
             self.confirm = None;
         }
-        self.ease.is_animating() || self.confirm.is_some()
+        self.confirm.is_some()
+    }
+
+    /// How long the display still has to be woken for, seconds.
+    pub(super) fn wake_for(&self, now: f64) -> f64 {
+        self.ease.remaining_seconds(now)
     }
 
     // ---- drawing (§7) -------------------------------------------------------
 
-    pub(super) fn draw(&self, kit: &mut Kit, panel: Rect, opacity: f64, time_ms: u32) {
+    pub(super) fn draw(&self, kit: &mut Kit, panel: Rect, opacity: f64, now: f64, time_ms: u32) {
         let scale = kit.metrics().scale;
         controls::panel(kit, panel, PANEL_RADIUS_PT, opacity, scale);
         self.draw_query(kit, panel, opacity, time_ms, scale);
-        self.draw_list(kit, panel, opacity, scale);
+        self.draw_list(kit, panel, opacity, now, time_ms, scale);
     }
 
     fn draw_query(
@@ -775,7 +844,16 @@ impl Palette {
         );
     }
 
-    fn draw_list(&self, kit: &mut Kit, panel: Rect, opacity: f64, scale: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_list(
+        &self,
+        kit: &mut Kit,
+        panel: Rect,
+        opacity: f64,
+        now: f64,
+        time_ms: u32,
+        scale: f64,
+    ) {
         let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
         let list_bottom = panel.bottom() - LIST_PAD_BOTTOM_PT * scale;
         let left = panel.x + LIST_PAD_X_PT * scale;
@@ -798,8 +876,9 @@ impl Palette {
             return;
         }
 
-        // The band first, at its eased position, so every row's text lands on top of it.
-        let band_y = list_top + self.ease.position() * scale - scrolled;
+        // The band first, so every row's text lands on top of it — and at its *target*,
+        // because §7.2's journey is the vertex stage's now (`shape_anim::SLIDE`).
+        let band_y = list_top + self.ease.target() * scale - scrolled;
         if band_y >= list_top - ROW_H_PT * scale && band_y < list_bottom {
             kit.row_in(
                 Rect {
@@ -809,42 +888,48 @@ impl Palette {
                     h: ROW_H_PT * scale,
                 },
                 ROW_RADIUS_PT * scale,
-                RowStyle::Band,
+                // Re-anchored on every rebuild: the delta is what is left *now* and the
+                // birth is this frame, so the shader never has to be told about a past
+                // it cannot see.
+                RowStyle::Band {
+                    anim: shape_anim::slide(self.ease.remaining(now) * scale),
+                    birth_ms: time_ms,
+                },
             );
         }
 
-        let mut y = list_top - scrolled;
-        for (index, line) in self.lines.iter().enumerate() {
-            let height = match line {
-                Line::Header(_) => HEADER_H_PT,
-                Line::Row(_) => ROW_H_PT,
-            } * scale;
-            // A line that would straddle the bottom edge is dropped whole: the design
-            // language drops content rather than drawing through it, and a half-drawn
-            // row reads as a rendering bug rather than as "there is more".
-            if y + height <= list_top || y + height > list_bottom {
-                y += height;
+        // Under the band, so a hovered *and* selected row reads as selected: the band is
+        // the thing `⏎` acts on, and it must never be the one that gets covered.
+        if let Some(hovered) = self.hovered.filter(|index| *index != self.selected)
+            && let Some(box_) = self.line_box(hovered, list_top, list_bottom, scale)
+        {
+            kit.row_in(
+                Rect { x: left, y: box_.y, w: width, h: box_.h },
+                ROW_RADIUS_PT * scale,
+                RowStyle::Hover,
+            );
+        }
+
+        for index in 0..self.lines.len() {
+            let Some(box_) = self.line_box(index, list_top, list_bottom, scale) else {
                 continue;
-            }
-            match *line {
+            };
+            match self.lines[index] {
                 Line::Header(scope) => {
-                    let (baseline, _) = kit.text_metrics(
-                        controls::EYEBROW_PT,
-                        WEIGHT_MEDIUM,
-                    );
+                    let (baseline, _) =
+                        kit.text_metrics(controls::EYEBROW_PT, WEIGHT_MEDIUM);
                     controls::eyebrow(
                         kit,
                         scope.label(),
                         left + ROW_PAD_X_PT * scale,
-                        y + 5.0 * scale + baseline,
+                        box_.y + 5.0 * scale + baseline,
                         opacity,
                     );
                 }
                 Line::Row(position) => {
-                    self.draw_row(kit, position, index, left, y, width, opacity, scale);
+                    self.draw_row(kit, position, index, left, box_.y, width, opacity, scale);
                 }
             }
-            y += height;
         }
     }
 
@@ -1334,7 +1419,7 @@ mod tests {
 
         for _ in 0..palette.lines.len() {
             let target = palette.step(1);
-            palette.select(target, false);
+            palette.select(target, false, 0.0);
             let top = palette.line_offset_pt(palette.scroll);
             let bottom = palette.line_offset_pt(palette.selected) + ROW_H_PT;
             assert!(
@@ -1550,12 +1635,233 @@ mod tests {
         );
     }
 
+    /// The hover is a **band of its own**, drawn under the selection and in a different
+    /// role: neutral where the selection is accent-tinted. If the two ever became the
+    /// same fill, the row the pointer is on and the row `⏎` would run would be
+    /// indistinguishable.
+    #[test]
+    fn a_hovered_row_draws_its_own_band_under_the_selection() {
+        use crate::elements::kit::{DrawList, Metrics, UiFaces};
+        use mt_atlas::{Atlas, FontSet};
+
+        let scale = 2.0;
+        let Ok(fonts) = FontSet::new(15.0, scale) else {
+            eprintln!("no usable monospace font; skipping");
+            return;
+        };
+        let mut atlas = Atlas::new(fonts);
+        let mut faces = UiFaces::default();
+        let theme = mt_core::default_theme();
+        let m = Metrics::new(scale, 18.0, 48.0);
+
+        let mut palette = Palette::in_memory();
+        let panel = panel_rect([2400.0, 1400.0], scale, palette.content_pt());
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+        // Two rows below the selection, so the two bands cannot be the same rect.
+        let row = palette
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches!(line, Line::Row(_)))
+            .nth(2)
+            .map(|(index, _)| index)
+            .expect("a third row");
+        palette.hover(
+            Some([
+                panel.x + 40.0,
+                list_top + (palette.line_offset_pt(row) + ROW_H_PT / 2.0) * scale,
+            ]),
+            panel,
+            scale,
+        );
+        assert_eq!(palette.hovered, Some(row));
+
+        let mut list = DrawList::default();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            palette.draw(&mut kit, panel, 1.0, 0.0, 0);
+        }
+
+        let fg = Role::Fg.color(&theme);
+        let hover_fill = with_alpha(fg, crate::elements::kit::design_alpha(fg, theme.bg, 0.14));
+        let accent = Role::Accent.color(&theme);
+        let band_fill = with_alpha(
+            accent,
+            crate::elements::kit::design_alpha(accent, theme.bg, 0.15),
+        );
+        assert_ne!(hover_fill, band_fill, "the two bands became the same paint");
+
+        let hover = list.shapes.iter().find(|s| s.fill == hover_fill);
+        let band = list.shapes.iter().find(|s| s.fill == band_fill);
+        let hover = hover.expect("no hover band was drawn");
+        let band = band.expect("no selection band was drawn");
+        assert_ne!(hover.origin[1], band.origin[1], "both bands landed on one row");
+    }
+
+    /// The whole point of moving §7.2's ease into the vertex stage.
+    ///
+    /// A band that reported itself as animating marked the panel stale on every frame of
+    /// the journey, and a stale panel is ~200 shapes and ~900 glyphs rebuilt and
+    /// re-uploaded — for each of the ~10 frames an ease takes, after every arrow press.
+    /// Now the CPU reports nothing and tells the pacer once how long to keep presenting.
+    #[test]
+    fn a_moving_band_neither_rebuilds_the_panel_nor_goes_unseen() {
+        let mut palette = Palette::in_memory();
+        let first = palette.first_row().expect("a row");
+        palette.select(Some(first), true, 0.0);
+
+        let target = palette.step(1);
+        palette.select(target, false, 0.0);
+
+        // Mid-flight: the journey is real…
+        assert!(palette.ease.is_animating(0.01), "the band is not moving at all");
+        assert!(
+            palette.wake_for(0.01) > 0.0,
+            "the pacer was told nothing, so the slide would never be presented"
+        );
+        // …and the CPU has nothing to do about it on any frame of it.
+        for frame in 0..12 {
+            let now = f64::from(frame) / 60.0;
+            assert!(
+                !palette.advance(1.0 / 60.0, now),
+                "frame {frame} reported the band as animating, which rebuilds the panel"
+            );
+        }
+        // And it does finish, rather than easing forever below the settle threshold.
+        assert!(!palette.ease.is_animating(1.0));
+        assert_eq!(palette.wake_for(1.0), 0.0);
+    }
+
+    /// The pointer lights the row it is over, and only a row: a group header is not
+    /// something you can press.
+    #[test]
+    fn hovering_lights_a_row_and_never_a_header() {
+        let mut palette = Palette::in_memory();
+        let scale = 2.0;
+        let panel = panel_rect([2400.0, 1400.0], scale, palette.content_pt());
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+
+        // The first line of the full catalogue is a header, the second is a row.
+        assert!(matches!(palette.lines[0], Line::Header(_)));
+        let on_header = [panel.x + 40.0, list_top + HEADER_H_PT * scale / 2.0];
+        assert!(!palette.hover(Some(on_header), panel, scale));
+        assert_eq!(palette.hovered, None, "a header lit up");
+
+        let on_row = [
+            panel.x + 40.0,
+            list_top + (HEADER_H_PT + ROW_H_PT / 2.0) * scale,
+        ];
+        assert!(palette.hover(Some(on_row), panel, scale));
+        assert_eq!(palette.hovered, Some(1));
+    }
+
+    /// The row the pointer lights has to be the row that is **drawn** there, at every
+    /// scroll position.
+    ///
+    /// Drawing and hit-testing each used to walk the list themselves. They agreed exactly
+    /// until the list scrolled — one started at the first line, the other skipped to the
+    /// first visible one, both from the same `y` — and the highlight then sat a whole
+    /// scroll-distance from the cursor. This walks every scroll offset and asks both
+    /// sides the same question.
+    #[test]
+    fn the_hovered_row_is_the_row_drawn_under_the_pointer_at_any_scroll() {
+        let mut palette = Palette::in_memory();
+        let scale = 2.0;
+        let panel = panel_rect([2400.0, 1400.0], scale, palette.content_pt());
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+        let list_bottom = panel.bottom() - LIST_PAD_BOTTOM_PT * scale;
+
+        for offset in 0..6 {
+            palette.scroll = offset;
+            for index in 0..palette.lines.len() {
+                let Some(box_) = palette.line_box(index, list_top, list_bottom, scale) else {
+                    continue;
+                };
+                // The middle of the box the renderer would draw this line into.
+                let point = [panel.x + 40.0, box_.y + box_.h / 2.0];
+                assert_eq!(
+                    palette.line_at(point, panel, scale),
+                    Some(index),
+                    "at scroll {offset}, the centre of line {index}'s drawn box hit \
+                     something else"
+                );
+            }
+        }
+    }
+
+    /// A wheel notch moves the list under a pointer that has not moved, so the highlight
+    /// has to follow the content rather than stay on a line index.
+    #[test]
+    fn scrolling_re_resolves_the_hover_under_a_still_pointer() {
+        let mut palette = Palette::in_memory();
+        let scale = 2.0;
+        let panel = panel_rect([2400.0, 1400.0], scale, palette.content_pt());
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+        let list_bottom = panel.bottom() - LIST_PAD_BOTTOM_PT * scale;
+
+        // Park the pointer on whatever occupies the fourth visible line.
+        let index = (0..palette.lines.len())
+            .filter(|i| palette.line_box(*i, list_top, list_bottom, scale).is_some())
+            .nth(3)
+            .expect("a fourth visible line");
+        let box_ = palette.line_box(index, list_top, list_bottom, scale).unwrap();
+        let point = [panel.x + 40.0, box_.y + box_.h / 2.0];
+        palette.hover(Some(point), panel, scale);
+        let before = palette.hovered;
+        assert!(before.is_some());
+
+        palette.scroll(-2.0, panel, scale);
+        assert_ne!(palette.hovered, before, "the hover stayed on the old line index");
+        assert_eq!(
+            palette.hovered,
+            palette.line_at(point, panel, scale),
+            "the hover and the pointer disagree after a scroll"
+        );
+    }
+
+    /// A pointer sliding *within* one row must not report a change — every event that
+    /// says nothing new would otherwise rebuild the panel's geometry and wake a frame.
+    #[test]
+    fn hovering_the_same_row_twice_changes_nothing() {
+        let mut palette = Palette::in_memory();
+        let scale = 2.0;
+        let panel = panel_rect([2400.0, 1400.0], scale, palette.content_pt());
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+        let y = list_top + (HEADER_H_PT + ROW_H_PT / 2.0) * scale;
+
+        assert!(palette.hover(Some([panel.x + 40.0, y]), panel, scale));
+        assert!(!palette.hover(Some([panel.x + 200.0, y]), panel, scale));
+        assert!(palette.hover(None, panel, scale), "leaving the panel is a change");
+        assert_eq!(palette.hovered, None);
+    }
+
+    /// The list under the pointer is a different list after a keystroke, so a highlight
+    /// left on line 4 would be pointing at whatever moved into that slot.
+    #[test]
+    fn typing_drops_the_hover() {
+        let mut palette = Palette::in_memory();
+        let scale = 2.0;
+        let panel = panel_rect([2400.0, 1400.0], scale, palette.content_pt());
+        let list_top = panel.y + (QUERY_H_PT + LIST_PAD_TOP_PT) * scale;
+        palette.hover(
+            Some([
+                panel.x + 40.0,
+                list_top + (HEADER_H_PT + ROW_H_PT / 2.0) * scale,
+            ]),
+            panel,
+            scale,
+        );
+        assert!(palette.hovered.is_some());
+        palette.key(Key::Char('u'), Mods::default(), 0.0);
+        assert_eq!(palette.hovered, None);
+    }
+
     /// §6.1: typing resets the selection to row 0.
     #[test]
     fn typing_resets_the_selection() {
         let mut palette = Palette::in_memory();
         let second = palette.step(1);
-        palette.select(second, false);
+        palette.select(second, false, 0.0);
         assert_ne!(palette.selected, palette.first_row().unwrap());
         palette.key(Key::Char('u'), Mods::default(), 0.0);
         assert_eq!(palette.selected, palette.first_row().unwrap());
@@ -1566,7 +1872,7 @@ mod tests {
     fn the_selection_wraps() {
         let mut palette = Palette::in_memory();
         let first = palette.first_row().expect("a row");
-        palette.select(Some(first), true);
+        palette.select(Some(first), true, 0.0);
         let previous = palette.step(-1).expect("wrap");
         assert!(previous > first, "moving up from the first row must wrap");
     }

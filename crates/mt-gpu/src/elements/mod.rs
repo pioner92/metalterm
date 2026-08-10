@@ -3,6 +3,7 @@
 //! Output elements: the shared kit and the catalogue built from it.
 //! Plan: `docs/superpowers/plans/2026-08-09-output-elements.md`.
 pub mod activity;
+pub mod agent;
 pub mod alert;
 pub mod altscreen;
 pub mod boxes;

@@ -322,6 +322,7 @@ use mt_atlas::{Atlas, FontSet};
 use mt_core::{GridSource, StaticGrid, Term};
 use mt_gpu::grid::{GridLayout, RuleRows, build_instances, rgba8};
 use mt_gpu::text::TextResources;
+use mt_gpu::variants::{Commit, Keypress, NewLine};
 
 /// Well past every animation in EFFECTS, so a frame drawn here is the settled state.
 const SETTLED_MS: u32 = 10_000;
@@ -340,6 +341,12 @@ struct TextHarness {
     cleared: bool,
     /// Bumped per draw so the shape ring's generation guard never skips an upload.
     shape_generation: u64,
+    /// The Motion row under test. Defaults to the shipped chip so every other test keeps
+    /// drawing what the product draws.
+    new_line: NewLine,
+    keypress: Keypress,
+    commit: Commit,
+    duration_scale: f32,
 }
 
 fn text_harness() -> Option<TextHarness> {
@@ -366,6 +373,10 @@ fn text_harness_at(size: f64) -> Option<TextHarness> {
         layout,
         cleared: false,
         shape_generation: 0,
+        new_line: NewLine::default(),
+        keypress: Keypress::default(),
+        commit: Commit::default(),
+        duration_scale: 1.0,
     })
 }
 
@@ -382,6 +393,104 @@ impl TextHarness {
         let owned: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
         let source = StaticGrid::new(&owned, self.layout.cols, self.layout.rows, fg);
         self.draw_source(&source, time_ms)
+    }
+
+    /// Draws an instance buffer the test built itself, with the scramble strip bound —
+    /// for the cases that need to set `flags` and `birth_ms` by hand.
+    fn draw_cells(&mut self, cells: &[mt_gpu::CellInstance], time_ms: u32) -> Vec<u8> {
+        self.flush_atlas();
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.text
+            .write_rows(&self.gpu, &self.layout.row_infos())
+            .unwrap();
+        self.text.write_instances(&self.gpu, 0, cells).unwrap();
+
+        let mut u = self.layout.uniforms();
+        u.time_ms = time_ms;
+        u.scramble_time = time_ms as f32 / 1000.0;
+        u.new_line_variant = self.new_line.code();
+        u.keypress_variant = self.keypress.code();
+        u.duration_scale = self.duration_scale;
+        let strip = self.atlas.scramble();
+        u.scramble_origin = strip.origin;
+        u.scramble_cell = strip.cell_uv;
+        u.scramble_stride = strip.stride;
+        u.scramble_count = strip.count.max(1);
+        u.scramble_offset = strip.quad_offset;
+        u.scramble_size = strip.quad_size;
+        let count = cells.len();
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_below_text(enc, 0, count, &u);
+            self.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
+        });
+        self.target.read_bgra8()
+    }
+
+    /// Draws prebuilt cells and rows with §3's commit clock running, flying from a card
+    /// one full band below the row's settled position.
+    fn draw_commit_cells(
+        &mut self,
+        cells: &[mt_gpu::CellInstance],
+        rows: &[mt_gpu::RowInfo],
+        commit_age_ms: u32,
+    ) -> Vec<u8> {
+        let commit_ms = 100_000u32.wrapping_sub(commit_age_ms);
+        self.draw_commit_cells_at(cells, rows, commit_ms, 100_000)
+    }
+
+    /// As above, but with `commit_ms` set literally — so a test can pass the renderer's
+    /// `0` sentinel rather than an age.
+    fn draw_commit_cells_at(
+        &mut self,
+        cells: &[mt_gpu::CellInstance],
+        rows: &[mt_gpu::RowInfo],
+        commit_ms: u32,
+        time_ms: u32,
+    ) -> Vec<u8> {
+        self.flush_atlas();
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.text.write_rows(&self.gpu, rows).unwrap();
+        self.text.write_instances(&self.gpu, 0, cells).unwrap();
+
+        let mut u = self.layout.uniforms();
+        // Cells were born at 0 and the clock is far past every entrance, so only the
+        // commit is still moving.
+        u.time_ms = time_ms;
+        u.commit_ms = commit_ms;
+        u.commit_variant = self.commit.code();
+        u.commit_from = [0.0, self.layout.cell_h as f32 * 3.0];
+        u.semantic_block = 1;
+        u.duration_scale = 1.0;
+        u.new_line_variant = self.new_line.code();
+        let count = cells.len();
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_below_text(enc, 0, count, &u);
+            self.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
+        });
+        self.target.read_bgra8()
+    }
+
+    /// The same draw with one of `MOTION_SETTINGS.md` §2's chips selected.
+    fn draw_new_line(&mut self, lines: &[&str], fg: u32, time_ms: u32, v: NewLine) -> Vec<u8> {
+        self.draw_motion(lines, fg, time_ms, v, 1.0)
+    }
+
+    fn draw_motion(
+        &mut self,
+        lines: &[&str],
+        fg: u32,
+        time_ms: u32,
+        v: NewLine,
+        duration_scale: f32,
+    ) -> Vec<u8> {
+        self.new_line = v;
+        self.duration_scale = duration_scale;
+        let out = self.draw_at(lines, fg, time_ms);
+        self.new_line = NewLine::default();
+        self.duration_scale = 1.0;
+        out
     }
 
     /// Draws whatever a `GridSource` reports, so a real `Term` can be put through the
@@ -401,6 +510,9 @@ impl TextHarness {
 
         let mut uniforms = self.layout.uniforms();
         uniforms.time_ms = time_ms;
+        uniforms.new_line_variant = self.new_line.code();
+        uniforms.keypress_variant = self.keypress.code();
+        uniforms.duration_scale = self.duration_scale;
         let strip = self.atlas.scramble();
         uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
@@ -743,11 +855,15 @@ fn glyph_colour_survives_the_srgb_round_trip() {
 
 // -------------------------------------------------------------------- motion (S3)
 
-/// EFFECTS §4. A row that has just appeared starts at 0.15 alpha and reaches full
-/// opacity over 220 ms. This is the baseline appearance animation for anything that is
-/// not morphing, and it runs entirely from the `time` uniform.
+/// MOTION_SETTINGS §2. A row that has just appeared ramps up over its variant's own
+/// duration and then stops. Every variant runs entirely from the `time` uniform, which
+/// is §0.1's zero-per-frame-upload requirement.
+///
+/// §10 also requires the final frame to be identical to the static render of the same
+/// cells, and `off` to be indistinguishable from a terminal that never had motion —
+/// both are checked here, for every chip in the row.
 #[test]
-fn line_in_ramps_a_new_row_up_over_220ms() {
+fn every_new_line_variant_ramps_up_and_then_settles() {
     let Some(mut h) = text_harness() else {
         eprintln!("no Metal device; skipping");
         return;
@@ -755,27 +871,184 @@ fn line_in_ramps_a_new_row_up_over_220ms() {
     let fg = rgba8(0xff, 0xff, 0xff, 0xff);
 
     // birth is 0 in these instances, so time_ms *is* the age in milliseconds.
-    let ink_at = |h: &mut TextHarness, ms: u32| {
-        let px = h.draw_at(&["MMMM"], fg, ms);
+    let ink_at = |h: &mut TextHarness, variant: NewLine, ms: u32| {
+        let px = h.draw_new_line(&["MMMM"], fg, ms, variant);
         h.total_ink(&px)
     };
-    let at_birth = ink_at(&mut h, 0);
-    let midway = ink_at(&mut h, 110);
-    let settled = ink_at(&mut h, 400);
 
-    assert!(at_birth > 0, "nothing drawn at birth");
+    // §0.6: `off` is a real path — full ink on the very first frame, and the very same
+    // pixels afterwards. This frame is also the static render every other variant has to
+    // land on, so it is kept whole rather than summed.
+    let off_pixels = h.draw_new_line(&["MMMM"], fg, 4_000, NewLine::Off);
+    let off_settled = h.total_ink(&off_pixels);
+    let off_at_birth = ink_at(&mut h, NewLine::Off, 0);
+    assert!(off_at_birth > 0, "`off` drew nothing at birth");
+    assert_eq!(off_at_birth, off_settled, "`off` animated");
+
+    for variant in [
+        NewLine::Slide,
+        NewLine::Stagger,
+        NewLine::Snap,
+        NewLine::Glow,
+        NewLine::Focus,
+        NewLine::Recede,
+    ] {
+        let at_birth = ink_at(&mut h, variant, 0);
+        let midway = ink_at(&mut h, variant, 90);
+        let settled = ink_at(&mut h, variant, 900);
+
+        if variant == NewLine::Glow {
+            // §2: `Glow` is a row *background* wash, so mid-flight it is brighter than the
+            // settled render rather than dimmer — it adds light instead of withholding it.
+            // That is the whole point of the variant, and it is why the ramp below cannot
+            // be stated as "ink only ever increases".
+            assert!(midway > off_settled, "the wash never lit the row: {midway}");
+        } else {
+            assert!(midway > at_birth, "{variant:?} did not brighten: {at_birth} → {midway}");
+            assert!(settled > midway, "{variant:?} did not reach full: {midway} → {settled}");
+        }
+
+        // §10: the final frame is *byte-identical* to the static render of the same
+        // cells — not merely close. Summed ink would let a variant settle half a pixel
+        // off, or leave a row's `dx` at 0.4 px, and still pass.
+        let later = h.draw_new_line(&["MMMM"], fg, 4_000, variant);
+        assert_eq!(
+            h.total_ink(&later),
+            settled,
+            "{variant:?} was still moving after it should have settled"
+        );
+        assert!(
+            later == off_pixels,
+            "{variant:?} settled on a different frame from the static render"
+        );
+    }
+}
+
+/// MOTION_SETTINGS §3, every chip. The committed row flies from the pinned card to its
+/// place at the head of the block, and lands byte-identical to the static render.
+///
+/// §3 calls this "the single most-seen animation in the product. It must be exact", so
+/// every variant is checked rather than a representative one.
+#[test]
+fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    let mut cells = Vec::new();
+    let owned = vec!["cargo test".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    // The command was typed long ago: its own entrance has finished, so anything that
+    // moves during the flight is the commit and nothing else.
+    for cell in &mut cells {
+        cell.flags = 0;
+        cell.birth_ms = 0;
+    }
+
+    // The row the semantic model marks as the block's prompt, which is what the shader
+    // keys the flight to — no per-cell flag involved.
+    let mut rows = h.layout.row_infos();
+    rows[0].block = 1;
+    rows[0].packed |= u32::from(mt_core::row_flags::PROMPT);
+
+    // `off` is the static render every variant has to converge on.
+    h.commit = Commit::Off;
+    let settled_pixels = h.draw_commit_cells(&cells, &rows, 4_000);
+    assert!(h.total_ink(&settled_pixels) > 0, "nothing was drawn at all");
+
+    for variant in [
+        Commit::Carry,
+        Commit::Arc,
+        Commit::Lean,
+        Commit::Ripple,
+        Commit::Streak,
+        Commit::Quantize,
+    ] {
+        h.commit = variant;
+        // Mid-flight the row is somewhere else: the card is a full band below its
+        // settled position, so the pixels cannot match.
+        let flying = h.draw_commit_cells(&cells, &rows, 80);
+        assert!(
+            flying != settled_pixels,
+            "{variant:?} never left the card — the flight was a no-op"
+        );
+
+        // §0.3 / §10: the last frame is the static render, exactly.
+        let landed = h.draw_commit_cells(&cells, &rows, 4_000);
+        assert!(
+            landed == settled_pixels,
+            "{variant:?} did not land on the static render"
+        );
+    }
+    // `commitMs == 0` is "no flight in progress". `Lean` and `Streak` deform on their
+    // curve alone, so without this the very first prompt after launch — when the clock is
+    // still near zero — would shear for 320 ms.
+    //
+    // The clock has to stay *inside* the flight window for this to test the sentinel
+    // rather than the age gate, which means the New line entrance would otherwise be
+    // running too. Turning that row off is what isolates the one thing under test.
+    h.new_line = NewLine::Off;
+    h.commit = Commit::Off;
+    let idle_baseline = h.draw_commit_cells_at(&cells, &rows, 0, 100);
+    for variant in [Commit::Lean, Commit::Streak, Commit::Carry] {
+        h.commit = variant;
+        let idle = h.draw_commit_cells_at(&cells, &rows, 0, 100);
+        assert!(
+            idle == idle_baseline,
+            "{variant:?} animated with no commit in flight"
+        );
+    }
+    h.new_line = NewLine::default();
+    h.commit = Commit::default();
+}
+
+/// §0.6: `off` must be indistinguishable from a terminal that never had motion — and
+/// that has to hold with `Glyph morph` still on, which is the case that regressed once:
+/// the scramble ran on its own clock and ignored the row's chip entirely.
+#[test]
+fn keypress_off_does_not_scramble_even_with_glyph_morph_on() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    h.atlas
+        .build_scramble_strip(h.layout.cell_w, h.layout.cell_h);
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    let mut cells = Vec::new();
+    let owned = vec![".".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    // Typed input, born at t = 0, with the morph pass left enabled.
+    cells[0].flags |= mt_gpu::grid::flags::MORPH_SHORT;
+    cells[0].birth_ms = 0;
+
+    h.keypress = Keypress::Off;
+    let early = h.draw_cells(&cells, 40);
+    let settled = h.draw_cells(&cells, 4_000);
+    h.keypress = Keypress::default();
+
     assert!(
-        midway > at_birth,
-        "line-in did not brighten: {at_birth} → {midway}"
+        early == settled,
+        "`off` still animated: the frame at 40 ms differs from the settled one"
     );
-    assert!(
-        settled > midway,
-        "line-in did not reach full: {midway} → {settled}"
-    );
-    // Past 220 ms it must stop changing.
-    let later = ink_at(&mut h, 4000);
-    let drift = (settled as f64 - later as f64).abs() / later as f64;
-    assert!(drift < 0.01, "line-in still moving after it should have settled");
+}
+
+/// §9: Duration 0 is not a duration, it is every row set to `off` — so it must be
+/// pixel-identical to the `off` chip rather than merely fast.
+#[test]
+fn duration_zero_is_indistinguishable_from_off() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let off = h.draw_new_line(&["MMMM"], fg, 0, NewLine::Off);
+    let zero = h.draw_motion(&["MMMM"], fg, 0, NewLine::Stagger, 0.0);
+    assert_eq!(off, zero, "Duration 0 did not match the `off` chip");
 }
 
 /// EFFECTS §1. A morphing cell shows a scramble glyph below phase 0.55 and the real
@@ -1575,6 +1848,89 @@ fn an_overlay_shape_draws_over_the_glyph() {
     assert_eq!(
         glyph_ink, bare_ink,
         "the glyph showed through the overlay — the top pass is encoded before the text"
+    );
+}
+
+impl TextHarness {
+    /// Encodes shapes alone through the top ring, at a chosen clock, and reads back.
+    fn draw_top_at(&mut self, shapes: &[ShapeInstance], time_ms: u32) -> Vec<u8> {
+        self.text.begin_frame();
+        self.shape_generation += 1;
+        self.text
+            .sync_top_shapes(&self.gpu, 0, shapes, self.shape_generation)
+            .unwrap();
+        let viewport = self.layout.uniforms().viewport;
+        self.target.render(&self.gpu, black(), |enc| {
+            let su = mt_gpu::shape::ShapeUniforms::new(viewport, time_ms);
+            self.text.encode_top_shapes(enc, 0, &su);
+        });
+        self.target.read_bgra8()
+    }
+
+    /// Ink summed over one row of pixels, full width.
+    fn row_ink(&self, pixels: &[u8], y: usize) -> u64 {
+        (0..TEXT_W)
+            .map(|x| {
+                let p = self.target.pixel(pixels, x, y);
+                u64::from(p.0) + u64::from(p.1) + u64::from(p.2)
+            })
+            .sum()
+    }
+}
+
+/// §7.2's selection ease, in the vertex stage.
+///
+/// The band is emitted at its **target** and displaced backwards by `delta · e^(−11 t)`,
+/// so the CPU rewrites the instance once per keypress instead of once per frame. Nothing
+/// on the Rust side can tell whether the shader actually honours that — this is the only
+/// check that the displacement exists, decays, and lands.
+#[test]
+fn a_sliding_shape_starts_displaced_and_settles_on_its_target() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // A band whose target is row 1 of the readback, carrying 20 px still to travel.
+    const TARGET_Y: f64 = 32.0;
+    const TRAVEL_PX: f64 = 20.0;
+    let band = ShapeInstance {
+        origin: [0.0, TARGET_Y as f32],
+        size: [TEXT_W as f32, 8.0],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 1_000,
+        anim: mt_gpu::shape::shape_anim::slide(TRAVEL_PX),
+    };
+
+    // At its birth the whole journey is still ahead, so the band sits `TRAVEL_PX` below.
+    let at_birth = h.draw_top_at(&[band], 1_000);
+    let displaced = h.row_ink(&at_birth, (TARGET_Y + TRAVEL_PX + 2.0) as usize);
+    let vacated = h.row_ink(&at_birth, (TARGET_Y + 2.0) as usize);
+    assert!(displaced > 0, "the band did not draw at its displaced position");
+    assert_eq!(vacated, 0, "the band drew at its target before it had travelled");
+
+    // A second later `e^(−11)` is far under the settle threshold: it is home.
+    let settled = h.draw_top_at(&[band], 2_000);
+    assert!(
+        h.row_ink(&settled, (TARGET_Y + 2.0) as usize) > 0,
+        "the band never arrived at its target"
+    );
+    assert_eq!(
+        h.row_ink(&settled, (TARGET_Y + TRAVEL_PX + 2.0) as usize),
+        0,
+        "the band never left where it set off from"
+    );
+
+    // And it is monotone in between rather than jumping.
+    let midway = h.draw_top_at(&[band], 1_050);
+    let early = h.row_ink(&midway, (TARGET_Y + TRAVEL_PX + 2.0) as usize);
+    assert!(
+        early < displaced,
+        "the band had not moved at all by 50 ms ({early} against {displaced})"
     );
 }
 

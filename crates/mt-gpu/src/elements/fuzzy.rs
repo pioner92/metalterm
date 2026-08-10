@@ -131,26 +131,49 @@ mod tests {
         }
     }
 
-    /// §7.2: "Selection is interpolated, not teleported." The rate is 11, a sibling of
-    /// cursor 26, scroll 13 and fold 9.
+    /// §7.2: "Selection is interpolated, not teleported." The curve now runs in the
+    /// vertex stage, so what is checked here is the curve itself: `delta · e^(−11 t)`,
+    /// the continuous form of `p += (target − p) · dt · 11`.
     #[test]
     fn the_selection_eases_toward_its_target_and_settles() {
         let mut ease = RowEase::at(0.0);
-        ease.target(2.0);
+        ease.retarget(2.0, 0.0);
 
-        let first = ease.advance(1.0 / 60.0);
-        assert!(first > 0.0 && first < 2.0, "one frame must not teleport, got {first}");
+        let first = ease.position(1.0 / 60.0);
+        assert!(
+            first > 0.0 && first < 2.0,
+            "one frame must not teleport, got {first}"
+        );
+        assert!(
+            ease.remaining(2.0 / 60.0).abs() < ease.remaining(1.0 / 60.0).abs(),
+            "the band must keep closing on its target"
+        );
 
-        // A long step saturates the `min(1, …)` and lands exactly.
-        assert_eq!(ease.advance(1.0), 2.0);
+        // The exponential is declared settled under a twentieth of a row.
+        assert_eq!(ease.position(1.0), 2.0);
+        assert!(!ease.is_animating(1.0));
+    }
+
+    /// Re-aiming mid-flight starts from where the curve *is*, not from where it was
+    /// going: a held arrow key has to read as one slide, not a series of restarts.
+    #[test]
+    fn retargeting_mid_flight_keeps_the_position_continuous() {
+        let mut ease = RowEase::at(0.0);
+        ease.retarget(4.0, 0.0);
+        let midway = ease.position(0.03);
+        ease.retarget(8.0, 0.03);
+        assert!(
+            (ease.position(0.03) - midway).abs() < 1e-9,
+            "the band jumped when its target changed"
+        );
     }
 
     #[test]
     fn an_ease_already_at_its_target_does_not_move() {
         let mut ease = RowEase::at(3.0);
-        ease.target(3.0);
-        assert_eq!(ease.advance(1.0 / 60.0), 3.0);
-        assert!(!ease.is_animating());
+        ease.retarget(3.0, 0.0);
+        assert_eq!(ease.position(1.0 / 60.0), 3.0);
+        assert!(!ease.is_animating(1.0 / 60.0));
     }
 
     /// The active row sits at the **eased** fractional position, which is what makes a

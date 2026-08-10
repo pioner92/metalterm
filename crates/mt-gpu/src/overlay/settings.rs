@@ -985,7 +985,6 @@ fn control_of(field: Field) -> Control {
         | Field::BlockDepth
         | Field::MorphFx
         | Field::FlashFx
-        | Field::CursorFx
         | Field::DecayFx
         | Field::BloomFx
         | Field::CursorBlink
@@ -993,9 +992,19 @@ fn control_of(field: Field) -> Control {
         | Field::SubstituteDiff
         | Field::SubstituteSpinner
         | Field::SubstituteTree => Control::Toggle,
-        Field::ReduceMotion | Field::CursorShape | Field::FrameCap => Control::Chips,
-        Field::Intensity | Field::Scrollback => Control::Slider,
-        Field::FontSize => Control::Stepper,
+        Field::BlockFold
+        | Field::NewLine
+        | Field::Commit
+        | Field::Keypress
+        | Field::CursorMotion
+        | Field::AgentLight
+        | Field::ReduceMotion
+        | Field::CursorShape
+        | Field::FrameCap => Control::Chips,
+        Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
+        // `UiZoom` arrived from outside this change; it is a Typography float like the
+        // font size, so it takes the same control. Its *effect* is not wired yet.
+        Field::FontSize | Field::UiZoom => Control::Stepper,
     }
 }
 
@@ -1004,6 +1013,61 @@ fn control_of(field: Field) -> Control {
 fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
     match field {
+        // MOTION_SETTINGS §1–§6. Ship the settings names, not the exploration ids (§0.2).
+        Field::BlockFold => vec![
+            text("off"),
+            text("height"),
+            text("stagger"),
+            text("wipe"),
+            text("converge"),
+            text("seam"),
+            text("drain"),
+        ],
+        Field::NewLine => vec![
+            text("off"),
+            text("slide"),
+            text("stagger"),
+            text("snap"),
+            text("glow"),
+            text("focus"),
+            text("recede"),
+        ],
+        Field::Commit => vec![
+            text("off"),
+            text("carry"),
+            text("arc"),
+            text("lean"),
+            text("ripple"),
+            text("streak"),
+            text("quantize"),
+        ],
+        Field::Keypress => vec![
+            text("off"),
+            text("fade"),
+            text("rise"),
+            text("pop"),
+            text("extrude"),
+            text("heat"),
+        ],
+        // §5: this row does not start with `off` — a caret that does not move is `snap`,
+        // and that is the honest name for it.
+        Field::CursorMotion => vec![
+            text("snap"),
+            text("ease"),
+            text("spring"),
+            text("smear"),
+            text("squash"),
+            text("phosphor"),
+            text("arc"),
+        ],
+        Field::AgentLight => vec![
+            text("off"),
+            text("hairline"),
+            text("chase"),
+            text("meter"),
+            text("rails"),
+            text("ticks"),
+        ],
         Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
         Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
         Field::FrameCap => vec![text("display"), text("60"), text("120")],
@@ -1016,8 +1080,11 @@ fn range(field: Field) -> (f64, f64, f64) {
     match field {
         // EFFECTS' preamble: 0…1.8, step 0.05.
         Field::Intensity => (0.0, 1.8, 0.05),
+        // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
+        Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
         Field::FontSize => (9.0, 32.0, 1.0),
+        Field::UiZoom => (0.8, 2.0, 0.1),
         _ => (0.0, 1.0, 0.1),
     }
 }
@@ -1033,6 +1100,15 @@ fn format_value(field: Field, value: &Value) -> String {
                 format!("{v:.2}\u{00d7}")
             }
         }
+        // §9: at 0 the screen says so rather than pretending 0 is a duration.
+        Field::Duration => {
+            let ms = value.as_int().unwrap_or(260);
+            if ms <= 0 {
+                String::from("off")
+            } else {
+                format!("{ms} ms")
+            }
+        }
         Field::Scrollback => {
             let lines = value.as_int().unwrap_or(0);
             if lines == 0 {
@@ -1042,6 +1118,9 @@ fn format_value(field: Field, value: &Value) -> String {
             }
         }
         Field::FontSize => format!("{} pt", value.as_float().unwrap_or(15.0).round() as i64),
+        // §4: a slider always shows the resolved value with its unit, never a bare
+        // number. A zoom factor's unit is a percentage.
+        Field::UiZoom => format!("{}%", (value.as_float().unwrap_or(1.0) * 100.0).round() as i64),
         _ => value.as_text().unwrap_or_default().to_string(),
     }
 }
@@ -1215,7 +1294,9 @@ mod tests {
                 field,
                 choices.len()
             );
-            if field.section() == Section::Motion {
+            // MOTION_SETTINGS §5 exempts one row by name: a caret that does not move is
+            // `snap`, so spelling it `off` would be the dishonest label, not the honest one.
+            if field.section() == Section::Motion && field != Field::CursorMotion {
                 assert_eq!(
                     choices[0].0,
                     "off",

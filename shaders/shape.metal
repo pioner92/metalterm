@@ -36,10 +36,19 @@ constant uint ANIM_BRAILLE       = 6u;
 constant uint ANIM_ARC           = 7u;
 constant uint ANIM_SPAN          = 8u;
 constant uint ANIM_ROTATE        = 9u;
+constant uint ANIM_SLIDE         = 10u;
+// MOTION_SETTINGS §6: the agent status light. Param is `phase‰ << 12 | centiseconds`.
+constant uint ANIM_AGENT         = 11u;
 
 /// A flag, not a kind: the gradient runs top-to-bottom instead of left-to-right. It
 /// takes the top bit of the kind byte, leaving 0…127 for kinds.
 constant uint ANIM_VERTICAL      = 0x80u;
+
+/// §7.2's selection ease, as the continuous form of `p += (target − p) · dt · 11`.
+/// A sibling of the rates already in the tree — cursor 26, scroll 13, fold 9.
+constant float ROW_EASE_RATE = 11.0;
+/// Under a twentieth of a row is visually settled; past that the exponential is noise.
+constant float SLIDE_SETTLED_PX = 0.05;
 
 /// §6 `diag`: the span bar breathes at 0.55 ± 0.35 over 420 ms. It never reaches zero —
 /// a span that blinked out would stop pointing at the error.
@@ -90,6 +99,20 @@ static inline float animAlpha(uint anim, uint timeMs) {
         const float f = 1.0 - phase;
         return 0.1 + 0.85 * f * f * f;
     }
+    if (kind == ANIM_AGENT) {
+        // MOTION_SETTINGS §6: the agent light. The *state* chooses the period, the
+        // *variant* chooses the geometry — so one curve serves all six variants and each
+        // segment differs only by its phase. Param is `phase‰ << 12 | period in
+        // centiseconds`, which is what lets a 22-tick sweep and a 5.5 s idle breath share
+        // this branch without a second kind.
+        const float centis = float((anim >> 8) & 0xfffu);
+        const float phase = float((anim >> 20) & 0xfffu) / 1000.0;
+        const float period = max(centis, 1.0) * 10.0;
+        // A travelling head, not a symmetric blink: the cube keeps the leading edge sharp
+        // so `NEEDS APPROVAL` still resolves in peripheral vision (§6's hard rule).
+        const float f = 1.0 - fract(float(timeMs) / period - phase);
+        return 0.12 + 0.88 * f * f * f;
+    }
     if (kind == ANIM_ORBIT) {
         // §6: alpha 0.06 + 0.82·(1 − k/4)². Fixed per dot — only the position moves,
         // which is what gives the ring its comet head.
@@ -101,8 +124,22 @@ static inline float animAlpha(uint anim, uint timeMs) {
 }
 
 /// Where this instance's centre has moved to, device px.
-static inline float2 animOffset(uint anim, uint timeMs) {
+static inline float2 animOffset(uint anim, uint birthMs, uint timeMs) {
     const uint kind = anim & 0x7fu;
+    if (kind == ANIM_SLIDE) {
+        // §7.2's eased selection, in the vertex stage. The band is emitted at its
+        // *target* and displaced backwards by what is left of the journey, so the CPU
+        // rewrites the instance once per keypress instead of once per frame — which is
+        // the whole point, because rebuilding this one shape rebuilds the panel around
+        // it.
+        //
+        // `p += (target − p) · dt · 11` integrated is `delta · e^(−11 t)`: the same
+        // curve the discrete form approximates, and now exact at any frame rate.
+        const int packed = int((anim >> 8) & 0xffffu) - 32768;
+        const float age = float(timeMs - birthMs) / 1000.0;
+        const float remaining = float(packed) * exp(-ROW_EASE_RATE * age);
+        return float2(0.0, abs(remaining) < SLIDE_SETTLED_PX ? 0.0 : remaining);
+    }
     if (kind == ANIM_INDETERMINATE) {
         // A smoothstep over the cycle, so the segment eases in and out of each pass
         // rather than sliding linearly (§6).
@@ -249,7 +286,7 @@ vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
     const float c = cos(angle);
     const float sn = sin(angle);
     const float2 turned = float2(local.x * c - local.y * sn, local.x * sn + local.y * c);
-    const float2 centre = s.origin + halfSize + animOffset(s.anim, U.timeMs);
+    const float2 centre = s.origin + halfSize + animOffset(s.anim, s.birthMs, U.timeMs);
     const float2 p = centre + turned;
 
     ShapeOut out;

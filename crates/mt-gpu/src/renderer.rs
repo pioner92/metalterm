@@ -33,11 +33,13 @@ use crate::context::{AtlasHandle, GpuContext};
 use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
+use crate::elements::agent::AgentState;
 use crate::elements::catalogue::{self, Element};
 use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Rect, Role, UiFaces};
 use crate::elements::place::{Placed, visible_objects};
 use crate::elements::samples::draw_sample;
 use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
+use crate::variants;
 use crate::shape::{ShapeInstance, ShapeUniforms};
 use crate::uitext::UiTextUniforms;
 use crate::grid::{
@@ -281,22 +283,83 @@ const MORPH_DURATION: f64 = 0.150;
 const MORPH_STAGGER: f64 = 0.008;
 const MORPH_SHORT_DURATION: f64 = 0.130;
 const FLASH_DURATION: f64 = 0.620;
-const FOLD_DURATION: f64 = 0.180;
+/// `MOTION_SETTINGS.md` §1: the fold container animates height over **260 ms** at
+/// `s = 1`, in every variant. This was 180 ms before the Motion rows landed; the spec's
+/// figure wins, because §0.1 makes 260 ms the base every other number is stated against.
+const FOLD_DURATION: f64 = 0.260;
+
+/// `MOTION_SETTINGS.md` §3: the commit's base duration, and `Ripple`'s capped tail.
+/// Both mirror `cell.metal`'s `CM_DURATION` / `CM_RIPPLE_CAP`.
+const COMMIT_DURATION: f64 = 0.320;
+const COMMIT_RIPPLE_CAP: f64 = 0.180;
 
 struct FoldTransition {
     started: f64,
     from: Vec<RowInfo>,
     to: Vec<RowInfo>,
+    /// Where the block's rows went, in device pixels. `MOTION_SETTINGS.md` §1 `Seam`
+    /// marks this line — it is the only variant that says *where* the content went.
+    seam_y: f32,
+    /// §1: the seam runs 340 ms closing, 220 ms opening (the same keyframes reversed).
+    closing: bool,
 }
 
-fn animation_duration(animations: BatchAnimations, flags_mask: u32, motion_enabled: bool) -> f64 {
+/// §1 `Seam`: a 2 px accent rule, `height 0 → 2 px`, `opacity 0 → 1 → 0`.
+const SEAM_THICKNESS: f32 = 2.0;
+const SEAM_CLOSING: f64 = 0.340;
+const SEAM_OPENING: f64 = 0.220;
+
+/// The Motion section's chosen chips, resolved from the settings file.
+#[derive(Debug, Clone, Copy)]
+struct MotionVariants {
+    block_fold: variants::BlockFold,
+    new_line: variants::NewLine,
+    commit: variants::Commit,
+    keypress: variants::Keypress,
+    cursor: variants::CursorMotion,
+    agent_light: variants::AgentLight,
+    /// §0.1's `s`. 1.0 at the shipped 260 ms; 0.0 means every row is `off`.
+    scale: f32,
+}
+
+impl Default for MotionVariants {
+    fn default() -> Self {
+        Self {
+            block_fold: variants::BlockFold::default(),
+            new_line: variants::NewLine::default(),
+            commit: variants::Commit::default(),
+            keypress: variants::Keypress::default(),
+            cursor: variants::CursorMotion::default(),
+            agent_light: variants::AgentLight::default(),
+            scale: 1.0,
+        }
+    }
+}
+
+fn animation_duration(
+    animations: BatchAnimations,
+    flags_mask: u32,
+    motion_enabled: bool,
+    motion: MotionVariants,
+) -> f64 {
     let mut duration: f64 = 0.0;
+    let s = f64::from(motion.scale);
     if motion_enabled && flags_mask & fx::MORPH != 0 {
         if let Some(col) = animations.max_morph_col {
-            duration = duration.max(MORPH_DURATION + f64::from(col) * MORPH_STAGGER);
+            duration = duration.max((MORPH_DURATION + f64::from(col) * MORPH_STAGGER) * s);
         }
         if animations.short_morph {
-            duration = duration.max(MORPH_SHORT_DURATION);
+            duration = duration.max(MORPH_SHORT_DURATION * s);
+        }
+    }
+    // §0.5 "it stops": the pacer must stay awake for exactly as long as the chosen
+    // variant runs and no longer, or an idle terminal keeps the GPU alive.
+    if motion_enabled && s > 0.0 {
+        if animations.max_morph_col.is_some() {
+            duration = duration.max(motion.new_line.longest_seconds() * s);
+        }
+        if animations.short_morph {
+            duration = duration.max(motion.keypress.longest_seconds() * s);
         }
     }
     if flags_mask & fx::FLASH != 0 && animations.flash {
@@ -358,6 +421,21 @@ pub struct Renderer {
     semantic_event_block: u32,
     semantic_event_phase: SemanticPhase,
     reveal_scale: f32,
+    /// Birth of the most recent write, for `MOTION_SETTINGS.md` §2 `Recede`.
+    newest_birth_ms: u32,
+    /// §1 `Seam`'s rule as `(y, height, alpha)`, recomputed each frame of a fold and
+    /// consumed by `rebuild_overlays`. `None` in every other variant.
+    fold_seam: Option<(f32, f32, f32)>,
+    /// Armed when a Motion row changes: the next grid rebuild re-stamps every cell's
+    /// birth so the newly chosen entrance plays on what is already on screen.
+    motion_replay: Option<u32>,
+    /// §3: when the command was committed, and the **measured** card → row displacement
+    /// it flies from. Zeroed once the flight is over so the row stops being special.
+    commit_ms: u32,
+    commit_from: [f32; 2],
+    /// The Motion section's six variant rows (`MOTION_SETTINGS.md` §1–§6) and §9's
+    /// duration multiplier. Live settings: read every frame, never uploaded per frame.
+    motion: MotionVariants,
     selection_anchor: Option<(u16, u16)>,
     selection_head: Option<(u16, u16)>,
     /// What a drag extends by, set by the click that started it. Kept with the anchor's
@@ -485,6 +563,9 @@ pub struct Renderer {
     /// What the display link should be asked for, in Hz. `None` follows the display,
     /// which is §8's default.
     pub frame_cap: Option<f32>,
+    /// The interface Zoom setting (`Field::UiZoom`) — multiplies palette/settings chrome
+    /// text sizes. Never applied to the grid's own font.
+    pub ui_zoom: f64,
     /// When the settings file was last polled for §7's reload-on-write.
     last_settings_poll: f64,
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
@@ -581,6 +662,12 @@ impl Renderer {
             semantic_event_block: 0,
             semantic_event_phase: SemanticPhase::Unknown,
             reveal_scale: 1.0,
+            newest_birth_ms: 0,
+            fold_seam: None,
+            motion_replay: None,
+            commit_ms: 0,
+            commit_from: [0.0, 0.0],
+            motion: MotionVariants::default(),
             selection_anchor: None,
             selection_head: None,
             selection_grain: SelectionGrain::Cell,
@@ -640,6 +727,7 @@ impl Renderer {
             top: DrawList::default(),
             top_generation: 0,
             frame_cap: None,
+            ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
             theme: default_theme(),
             clear_srgb: clear_color_srgb(),
@@ -690,6 +778,13 @@ impl Renderer {
     ) -> (KeyOutcome, Option<ShellAction>) {
         let (outcome, action) = self.overlay.key(key, mods, now);
         self.pacer.note_activity(now);
+        // §7.2's band now eases in the vertex stage, so it never reports itself as
+        // animating. It still has to be *seen*: the pacer is told the journey's whole
+        // duration here, once, instead of being nudged on every frame of it.
+        let wake = self.overlay.wake_for(now);
+        if wake > 0.0 {
+            self.pacer.note_animation(now, wake);
+        }
         let shell = action.and_then(|action| self.perform(action, now));
         (outcome, shell)
     }
@@ -702,9 +797,22 @@ impl Renderer {
         action.and_then(|action| self.perform(action, now))
     }
 
+    /// The pointer moved, in device pixels. `None` when it left the window.
+    ///
+    /// Only notes activity when the highlight actually moved: a pointer sitting still
+    /// over a row must not hold the pacer awake, and one crossing a row delivers a
+    /// stream of events that all mean the same thing.
+    pub fn overlay_pointer(&mut self, point: Option<[f64; 2]>, now: f64) {
+        let viewport = self.layout.viewport;
+        if self.overlay.pointer(point, viewport, self.layout.scale) {
+            self.pacer.note_activity(now);
+        }
+    }
+
     /// A wheel notch over the panel, in grid lines.
     pub fn overlay_scroll(&mut self, lines: f64, now: f64) {
-        self.overlay.scroll(lines);
+        let viewport = self.layout.viewport;
+        self.overlay.scroll(lines, viewport, self.layout.scale);
         self.pacer.note_activity(now);
     }
 
@@ -750,8 +858,10 @@ impl Renderer {
             }
             Action::Clear => self.clear_screen(now),
             Action::Setting(change) => {
-                self.apply_setting(change.field, &change.value);
-                self.write_setting(change.field, change.value);
+                let field = change.field;
+                self.apply_setting(field, &change.value);
+                self.write_setting(field, change.value);
+                self.arm_motion_replay(field, now);
             }
             Action::ResetSection(section) => {
                 self.overlay.settings.settings.reset_section(section);
@@ -760,6 +870,41 @@ impl Renderer {
         }
         self.pacer.note_activity(now);
         None
+    }
+
+    /// Replays the entrance on what is already on screen, so picking a Motion chip is
+    /// visible at once rather than only on the next byte of output.
+    ///
+    /// Only the two rows whose effect is keyed to a cell's birth. `Block fold` needs a
+    /// fold to watch, `Cursor motion` needs the caret to move, and `Agent status light`
+    /// is chrome — re-stamping birth would show none of them anything.
+    ///
+    /// `Duration` is deliberately *not* here even though it scales these two. It also
+    /// scales the fold, the caret and the feed, which a replay cannot show; and holding
+    /// an arrow on the slider sends one action per key repeat, so replaying it would
+    /// rebuild the whole instance buffer ~17 times across a 260 → 600 ms drag. The
+    /// setting still applies live — it just does not re-run what is already on screen.
+    fn arm_motion_replay(&mut self, field: mt_core::Field, now: f64) {
+        use mt_core::Field;
+        if !matches!(field, Field::NewLine | Field::Keypress) {
+            return;
+        }
+        // `newest_birth_ms` is left alone: it means "birth of the most recent write" for
+        // §2 `Recede`, and after a replay every cell shares one birth — so pointing it at
+        // now would say every row is the newest and suppress the dip entirely.
+        self.motion_replay = Some(self.clock.time_ms());
+        self.grid_dirty = true;
+        // §0.5 still applies: wake for exactly as long as the chosen variant runs.
+        let scale = f64::from(self.motion.scale);
+        let longest = self
+            .motion
+            .new_line
+            .longest_seconds()
+            .max(self.motion.keypress.longest_seconds())
+            * scale;
+        if longest > 0.0 {
+            self.pacer.note_animation(now, longest);
+        }
     }
 
     /// Writes one setting through to the file. There is no Save button (§1.1).
@@ -819,6 +964,9 @@ impl Renderer {
                 *mask_ref &= !mask;
             }
         };
+        fn chip(value: &mt_core::Value) -> &str {
+            value.as_text().unwrap_or_default()
+        }
         match field {
             Field::Theme => self.set_theme(overlay::settings::theme_for(value)),
             Field::CommandGutter => {
@@ -833,14 +981,28 @@ impl Renderer {
             Field::FlashFx => {
                 flag(fx::FLASH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
             }
-            Field::CursorFx => {
-                flag(fx::CURSOR, value.as_bool().unwrap_or(true), &mut self.flags_mask);
-            }
             Field::DecayFx => {
                 flag(fx::DECAY, value.as_bool().unwrap_or(true), &mut self.flags_mask);
             }
             Field::BloomFx => {
                 flag(fx::BLOOM, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            // The six variant rows. `chip` is the row's own default when the file holds
+            // a chip this build does not know (`SETTINGS.md` §7).
+            Field::BlockFold => {
+                self.motion.block_fold = variants::BlockFold::parse(chip(value));
+            }
+            Field::NewLine => self.motion.new_line = variants::NewLine::parse(chip(value)),
+            Field::Commit => self.motion.commit = variants::Commit::parse(chip(value)),
+            Field::Keypress => self.motion.keypress = variants::Keypress::parse(chip(value)),
+            Field::CursorMotion => {
+                self.motion.cursor = variants::CursorMotion::parse(chip(value));
+            }
+            Field::AgentLight => {
+                self.motion.agent_light = variants::AgentLight::parse(chip(value));
+            }
+            Field::Duration => {
+                self.motion.scale = variants::duration_scale(value.as_int().unwrap_or(260));
             }
             Field::Intensity => self.intensity = value.as_float().unwrap_or(1.0) as f32,
             Field::ReduceMotion => {
@@ -856,6 +1018,13 @@ impl Renderer {
                     self.set_font_size(size);
                 }
             }
+            // `Typography → Zoom`, landed from outside this change.
+            // Wired here only so the match stays exhaustive; the row is inert until its
+            // author finishes it.
+            // `Overlay::build` takes the zoom as a parameter, so the renderer only holds
+            // it. Clamped to the row's own range, so a hand-edited `settings.toml` cannot
+            // scale the chrome off the window.
+            Field::UiZoom => self.ui_zoom = value.as_float().unwrap_or(1.0).clamp(0.8, 2.0),
             Field::CursorShape => {
                 if let Some(shape) = value.as_text().and_then(CursorShape::parse) {
                     self.cursor_shape = shape;
@@ -1620,21 +1789,48 @@ impl Renderer {
         }
 
         let from = self.rows.clone();
-        if !self.folded_blocks.remove(&block) {
+        let closing = if self.folded_blocks.remove(&block) {
+            false
+        } else {
             self.folded_blocks.insert(block);
-        }
+            true
+        };
         self.focused_block = Some(block);
         let to = self.build_row_infos();
-        if self.motion_enabled {
+        // The fold line: where the block's first row ends up. §1 `Seam` draws its rule
+        // here, and it is the only variant that marks where the content went.
+        let seam_y = to
+            .iter()
+            .find(|row| row.block == block)
+            .map_or(0.0, |row| row.y);
+        if self.motion_enabled && self.motion.block_fold != variants::BlockFold::Off {
+            // §0.5: stay awake for the whole envelope *and* the staggered tail, which on
+            // `Stagger` or `Drain` outlives the container.
+            let scale = f64::from(self.motion.scale);
+            let rows = to.len();
+            let tail = (0..rows)
+                .map(|rank| {
+                    let spec = self.motion.block_fold.row(rank, rows);
+                    (spec.delay * scale).min(FOLD_DURATION * scale) + spec.span * scale
+                })
+                .fold(FOLD_DURATION * scale, f64::max);
+            let seam = if self.motion.block_fold == variants::BlockFold::Seam {
+                (if closing { SEAM_CLOSING } else { SEAM_OPENING }) * scale
+            } else {
+                0.0
+            };
             self.fold_transition = Some(FoldTransition {
                 started: now,
                 from,
                 to,
+                seam_y,
+                closing,
             });
-            self.pacer.note_animation(now, FOLD_DURATION);
+            self.pacer.note_animation(now, tail.max(seam));
         } else {
             self.rows = to;
             self.fold_transition = None;
+            self.fold_seam = None;
         }
         self.slot_dirty.mark_row_info();
         self.pacer.note_activity(now);
@@ -1686,8 +1882,12 @@ impl Renderer {
                 session.take_dirty_rows_into(&mut changed_rows);
                 self.pacer.note_activity(now);
             }
-            let animation =
-                animation_duration(update.animations, self.flags_mask, self.motion_enabled);
+            let animation = animation_duration(
+                update.animations,
+                self.flags_mask,
+                self.motion_enabled,
+                self.motion,
+            );
             if animation > 0.0 {
                 self.pacer.note_animation(now, animation);
             }
@@ -1722,17 +1922,43 @@ impl Renderer {
         } else if history_now < history_before {
             self.scroll.clamp(history_now);
             self.apply_scroll(now, false);
+        } else if history_now > history_before && self.motion_enabled {
+            // MOTION_SETTINGS §2: at the live bottom, new output slides the feed up by
+            // the new lines' height. This runs in **every** variant, `Off` included —
+            // it is orientation, not decoration, and §9 keeps it under reduce motion too.
+            // Only `Snap` gives it weight, by overshooting.
+            let lines = (history_now - history_before) as f64;
+            self.scroll.note_feed(
+                lines,
+                f64::from(self.motion.scale),
+                self.motion.new_line == variants::NewLine::Snap,
+            );
+            self.pacer.note_animation(now, 0.400 * f64::from(self.motion.scale));
         }
 
         if semantic_changed {
+            let was_input = self.semantic_event_phase == SemanticPhase::Input;
+            let mut commit_now = false;
             if let Some((block, phase)) = semantic_event {
                 self.semantic_event_ms = self.clock.time_ms();
                 self.semantic_event_block = block;
                 self.semantic_event_phase = phase;
                 self.pacer.note_animation(now, 0.48);
+
+                commit_now = was_input
+                    && phase == SemanticPhase::Output
+                    && self.motion_enabled
+                    && self.motion.commit != variants::Commit::Off;
             }
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
+
+            // MOTION_SETTINGS §3: `Input → Output` is the commit. Measured *after* the
+            // rebuild, not before: until it runs, the row is still pinned into the card,
+            // so `settled - card` would be zero and every variant would fly nowhere.
+            if commit_now {
+                self.begin_commit(now);
+            }
         }
 
         if !changed_rows.is_empty() {
@@ -1745,6 +1971,13 @@ impl Renderer {
             } else {
                 (1.0 - pressure * 0.76).clamp(0.24, 1.0)
             };
+            // MOTION_SETTINGS §2 `Recede` dips every row *except* the newest, so the
+            // shader needs to know which that is. Withheld while the view is scrolled
+            // back: §2 requires the dip suppressed there, or text the user is reading
+            // flickers as output streams past it.
+            if self.scroll.is_at_bottom() {
+                self.newest_birth_ms = self.clock.time_ms();
+            }
         }
 
         // Screen mutations alone never authorize this effect. Match at most one
@@ -1898,6 +2131,7 @@ impl Renderer {
 
     fn refresh_row_infos(&mut self) {
         self.fold_transition = None;
+        self.fold_seam = None;
         let mut rows = std::mem::take(&mut self.rows);
         self.build_row_infos_into(&mut rows);
         if self
@@ -1972,41 +2206,196 @@ impl Renderer {
                 hidden_before = hidden_before.saturating_add(1);
             }
         }
+
+        self.pin_input_card(rows);
+    }
+
+    /// Which of §6's four states the light is showing.
+    ///
+    /// Only two of the four are derivable in this build. `Running` and `Idle` come from
+    /// the semantic model — a command is executing, or it is not. **`Thinking` and
+    /// `Approval` have no source**: they need an agent to say so, and no shell emits it
+    /// and no OSC this build understands carries it. They are modelled and drawable so
+    /// the first real signal has somewhere to land, but nothing here will invent one —
+    /// the same call `overlay/palette.rs` makes about its absent `AGENT` group.
+    fn agent_state(&self) -> AgentState {
+        match self.semantic_event_phase {
+            SemanticPhase::Output => AgentState::Running,
+            _ => AgentState::Idle,
+        }
+    }
+
+    /// Starts §3's flight, measuring where the row is coming *from*.
+    ///
+    /// The card's y is the position the row was pinned to one frame ago; the row's own y
+    /// is where it settles now that the block owns it. The difference is `dx, dy` — the
+    /// spec's "measured, never assumed", and it is non-zero only because the card's band
+    /// is reserved off the grid rather than floated over it.
+    fn begin_commit(&mut self, now: f64) {
+        let card_y = self.layout.card_row_y() as f32;
+        let settled = self
+            .rows
+            .iter()
+            .find(|row| {
+                row.block == self.semantic_event_block
+                    && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
+            })
+            .map(|row| row.y);
+        let Some(settled_y) = settled else {
+            return;
+        };
+        self.commit_ms = self.clock.time_ms();
+        // Horizontal displacement is zero today: the card holds the input at the same
+        // column the committed row starts at. It is carried as a vector anyway so a card
+        // that gains its own inset does not need this measurement rewritten.
+        self.commit_from = [0.0, card_y - settled_y];
+        let scale = f64::from(self.motion.scale);
+        self.pacer
+            .note_animation(now, (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * scale);
+    }
+
+    /// Moves the live prompt/input row out of the grid flow and into the pinned card.
+    ///
+    /// This is a *re-hosting*, not an interception: the pty still owns the text and the
+    /// cells stay exactly where they are in the model, so selection, reflow and history
+    /// are untouched. Only `RowInfo.y` changes — the one field that already decides where
+    /// a row is drawn independently of where it lives.
+    ///
+    /// `MOTION_SETTINGS.md` §3 needs the card to be somewhere the committed row is not,
+    /// which is why `GridLayout::new` reserves the band rather than floating over it.
+    fn pin_input_card(&self, rows: &mut [RowInfo]) {
+        let Some(index) = self.input_card_row(rows) else {
+            return;
+        };
+        rows[index].y = self.layout.card_row_y() as f32;
+    }
+
+    /// Which row is the live input, if any is on screen.
+    ///
+    /// The prompt row of the newest block, and only while that block has not started
+    /// producing output — once it has, the row is history and belongs in the flow.
+    fn input_card_row(&self, rows: &[RowInfo]) -> Option<usize> {
+        if self.session.as_ref()?.semantic_phase() == SemanticPhase::Output {
+            return None;
+        }
+        let newest = rows.iter().map(|row| row.block).max().filter(|b| *b != 0)?;
+        rows.iter()
+            .position(|row| {
+                row.block == newest && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
+            })
     }
 
     fn advance_fold(&mut self, now: f64) {
         let Some(transition) = &self.fold_transition else {
             return;
         };
-        let p = ((now - transition.started) / FOLD_DURATION).clamp(0.0, 1.0);
-        let p = p * p * p * (p * (p * 6.0 - 15.0) + 10.0);
+        let variant = self.motion.block_fold;
+        let scale = f64::from(self.motion.scale).max(0.0);
+        let container = FOLD_DURATION * scale;
+
+        // §1 `Off`: the height snaps. The chevron still rotates, because that is state,
+        // not motion — and it is not this function's to animate.
+        if variant == variants::BlockFold::Off || container <= 0.0 {
+            self.rows.clone_from(&transition.to);
+            self.fold_transition = None;
+            self.fold_seam = None;
+            self.slot_dirty.mark_row_info();
+            self.rebuild_overlays();
+            return;
+        }
+
+        let elapsed = now - transition.started;
+
+        // §1 `Seam`: a 2 px accent rule that grows at the fold line and fades —
+        // `height 0 → 2 px`, `opacity 0 → 1 → 0`, 340 ms closing / 220 ms opening.
+        self.fold_seam = (variant == variants::BlockFold::Seam).then(|| {
+            let span = (if transition.closing { SEAM_CLOSING } else { SEAM_OPENING }) * scale;
+            let t = (elapsed / span.max(1e-4)).clamp(0.0, 1.0) as f32;
+            // Opening runs the same keyframes reversed, so the rule collapses as the
+            // content comes back rather than growing over it.
+            let grow = if transition.closing { t } else { 1.0 - t };
+            (
+                transition.seam_y,
+                SEAM_THICKNESS * self.layout.scale as f32 * grow,
+                // 0 → 1 → 0: full at the midpoint, gone at both ends.
+                (t * std::f32::consts::PI).sin(),
+            )
+        });
+        let container_p = (elapsed / container).clamp(0.0, 1.0);
+        // The container's own curve, unchanged: every variant shares this envelope and
+        // differs only in how its rows behave inside it.
+        let container_p =
+            container_p * container_p * container_p * (container_p * (container_p * 6.0 - 15.0) + 10.0);
+
+        // Rows animate in index order opening and reverse index order closing; only the
+        // rows that actually move take part, so a fold at the bottom of a long scrollback
+        // does not stagger against three hundred stationary rows.
+        let moving: Vec<usize> = transition
+            .from
+            .iter()
+            .zip(&transition.to)
+            .enumerate()
+            .filter(|(_, (from, to))| (from.y - to.y).abs() > f32::EPSILON || from.packed != to.packed)
+            .map(|(index, _)| index)
+            .collect();
+        let count = moving.len();
+        let order: std::collections::HashMap<usize, usize> =
+            moving.iter().enumerate().map(|(rank, row)| (*row, rank)).collect();
+
         self.rows.clear();
         self.rows.extend(
             transition
                 .from
                 .iter()
                 .zip(&transition.to)
-                .map(|(from, to)| {
+                .enumerate()
+                .map(|(index, (from, to))| {
+                    let rank = order.get(&index).copied().unwrap_or(0);
+                    let spec = variant.row(rank, count);
+                    // §10: no per-element delay outlives its container's duration.
+                    let delay = (spec.delay * scale).min(container);
+                    let span = (spec.span * scale).max(1e-4);
+                    let row_p = ((elapsed - delay) / span).clamp(0.0, 1.0);
+                    let eased = row_p * row_p * row_p * (row_p * (row_p * 6.0 - 15.0) + 10.0);
+
                     let from_alpha =
                         (from.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
                     let to_alpha =
                         (to.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
-                    let alpha = (f64::from(from_alpha)
-                        + (f64::from(to_alpha) - f64::from(from_alpha)) * p)
-                        .round() as u32;
+                    // The row's own curve fades it; the container's carries it. Mixing the
+                    // two is what keeps a 300-row block reading as one motion.
+                    let lerped = f64::from(from_alpha)
+                        + (f64::from(to_alpha) - f64::from(from_alpha)) * container_p;
+                    let alpha = (lerped * f64::from(spec.from_alpha + (1.0 - spec.from_alpha) * eased as f32))
+                        .round()
+                        .clamp(0.0, 255.0) as u32;
+
                     RowInfo {
-                        y: from.y + (to.y - from.y) * p as f32,
+                        y: from.y + (to.y - from.y) * container_p as f32
+                            + spec.offset[1] * (1.0 - eased as f32),
                         prev_y: from.y,
                         block: to.block,
                         packed: (to.packed & !row_flags::FOLD_ALPHA_MASK)
                             | (alpha << row_flags::FOLD_ALPHA_SHIFT),
+                        dx: spec.offset[0] * (1.0 - eased as f32),
+                        wipe: if spec.wipe { eased as f32 } else { 1.0 },
                     }
                 }),
         );
         self.slot_dirty.mark_row_info();
-        if p >= 1.0 {
+
+        // The container may finish before the last row does, so the transition ends on
+        // whichever runs longer — otherwise a staggered tail is cut off mid-flight.
+        let last_row_end = (0..count)
+            .map(|rank| {
+                let spec = variant.row(rank, count);
+                (spec.delay * scale).min(container) + spec.span * scale
+            })
+            .fold(container, f64::max);
+        if elapsed >= last_row_end {
             self.rows.clone_from(&transition.to);
             self.fold_transition = None;
+            self.fold_seam = None;
         }
         self.rebuild_overlays();
     }
@@ -2025,6 +2414,62 @@ impl Renderer {
         let mut overlays = std::mem::take(&mut self.overlays);
         overlays.clear();
         let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
+
+        // MOTION_SETTINGS §6, the ambient status light. Drawn in window coordinates —
+        // `shape.metal` projects against the full viewport, so the chrome band needs no
+        // second pass — and never over a cell.
+        if self.motion_enabled {
+            crate::elements::agent::draw(
+                &mut overlays,
+                self.motion.agent_light,
+                self.agent_state(),
+                self.layout.viewport,
+                self.layout.scale,
+                &self.theme,
+            );
+        }
+
+        // The pinned input card. First in the list, so everything else reads over it.
+        if self.input_card_row(&self.rows).is_some() {
+            let (top, height) = self.layout.card_band();
+            let x = self.layout.column_x(0) - m.pad;
+            let width = self.layout.cols as f64 * self.layout.cell_w + m.pad * 2.0;
+            overlays.push(ShapeInstance {
+                origin: [x as f32, top as f32],
+                size: [width as f32, height as f32],
+                radius: m.chip_radius as f32,
+                stroke_w: self.layout.scale as f32,
+                // A wash rather than a fill: the card marks the input without becoming a
+                // second background the eye has to parse.
+                fill: Role::Fg.at(&self.theme, 0.04),
+                stroke_col: Role::Dim.at(&self.theme, 0.16),
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+            });
+        }
+
+        // MOTION_SETTINGS §1 `Seam`: the rule at the fold line. Drawn before the
+        // selection so a selected row still reads over it.
+        if let Some((y, height, alpha)) = self.fold_seam
+            && height > 0.0
+            && alpha > 0.01
+        {
+            let width = self.layout.cols as f64 * self.layout.cell_w;
+            overlays.push(ShapeInstance {
+                // Centred on the fold line: the rule grows out of the seam rather than
+                // hanging below it.
+                origin: [self.layout.column_x(0) as f32, y - height * 0.5],
+                size: [width as f32, height],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill: Role::Accent.at(&self.theme, alpha),
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+            });
+        }
 
         // Selection: one rounded quad per row-run, behind the glyphs.
         if let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) {
@@ -2321,6 +2766,21 @@ impl Renderer {
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
         }
+        // Picking a Motion chip replays the entrance on what is already on screen.
+        //
+        // Every variant is a function of the cell's `birth_ms` (§0.1), so without this a
+        // change to `New line` or `Keypress` shows nothing until the next byte of output
+        // — the setting is live, but invisible. Re-stamping birth is what makes the
+        // choice legible on the *shipping* render path rather than on a preview that
+        // would be a second implementation of the same seven curves.
+        if let Some(stamp) = self.motion_replay.take() {
+            for cell in &mut self.cells {
+                cell.birth_ms = stamp;
+                // Birth alone. Setting the morph bits too would scramble the whole
+                // screen, which is a different effect from the one being previewed.
+                cell.flags &= !(crate::grid::flags::MORPH | crate::grid::flags::MORPH_SHORT);
+            }
+        }
         // The return is ignored here on purpose: every row is being rebuilt and every
         // slot is already marked, so there is nothing left for a moved frame to ask for.
         let _ = self.refresh_frames();
@@ -2437,6 +2897,24 @@ impl Renderer {
             SemanticPhase::Complete => 4,
         };
         u.reveal_scale = self.reveal_scale;
+        u.new_line_variant = self.motion.new_line.code();
+        u.keypress_variant = self.motion.keypress.code();
+        // §9: reduce motion collapses translate/scale to the opacity component, which the
+        // shader reads off `durationScale > 0` plus its own per-variant branch. The scale
+        // itself still has to reach zero when the slider does, so `off` is really off.
+        u.duration_scale = self.motion.scale;
+        u.newest_birth_ms = self.newest_birth_ms;
+        // `commit_ms == 0` is the "no flight in progress" sentinel, and it has to suppress
+        // the *variant*, not just the distance. At startup the clock is near zero too, so
+        // a raw age test would read as a fresh commit — and `Lean` and `Streak` shear and
+        // smear on the curve alone, with no translation to be zero.
+        u.commit_variant = if self.commit_ms == 0 {
+            0
+        } else {
+            self.motion.commit.code()
+        };
+        u.commit_from = self.commit_from;
+        u.commit_ms = self.commit_ms;
         u
     }
 
@@ -2515,6 +2993,19 @@ impl Renderer {
         // the entire idle gap and jumping several animation frames ahead.
         let dt = frame_dt.clamp(0.0, 0.048);
         self.reveal_scale += (1.0 - self.reveal_scale) * (1.0 - (-dt * 4.5).exp()) as f32;
+        // §3's flight is over. Cleared rather than left to the shader's age test, because
+        // `commit_ms` is a wrapping `u32` of milliseconds: left set, it comes back around
+        // after ~49 days and flies the newest prompt row in unprompted. The same trap
+        // `birth_ms` is documented against in `motion.rs`.
+        if self.commit_ms != 0 {
+            let elapsed = f64::from(self.clock.time_ms().wrapping_sub(self.commit_ms)) * 0.001;
+            let span = (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * f64::from(self.motion.scale);
+            if elapsed >= span {
+                self.commit_ms = 0;
+                self.commit_from = [0.0, 0.0];
+            }
+        }
+
         // An eased scroll is an animation like any other: advanced on the frame clock so
         // it takes the same time whatever the display is doing.
         if self.scroll.advance(dt) {
@@ -2531,8 +3022,14 @@ impl Renderer {
 
         let (ccol, crow) = self.session.as_ref().map_or((0, 0), Session::cursor);
         self.cursor.move_to(ccol, crow);
-        self.cursor
-            .set_easing(self.motion_enabled && self.flags_mask & fx::CURSOR != 0);
+        // §9: reduce motion collapses every path to its opacity component, and a caret has
+        // none — so it becomes `Snap`, which is the row's own honest name for not moving.
+        let caret = if self.motion_enabled {
+            self.motion.cursor
+        } else {
+            variants::CursorMotion::Snap
+        };
+        self.cursor.set_variant(caret, f64::from(self.motion.scale));
         self.cursor
             .update(now, dt, self.clock.blink_phase(), self.motion_enabled);
         // The blink is the only unbounded animator; wake for its transitions rather than
@@ -2573,7 +3070,7 @@ impl Renderer {
                 self.overlay_generation,
             )
             .ok()?;
-        self.rebuild_overlay_layer();
+        self.rebuild_overlay_layer(now);
         self.text
             .sync_top_shapes(&self.ctx.gpu, slot, &self.top.shapes, self.top_generation)
             .ok()?;
@@ -2636,7 +3133,7 @@ impl Renderer {
     /// The generation is bumped on the rebuild, not on the call: a panel sitting open
     /// with a settled selection leaves every slot holding the generation it already has,
     /// and [`InstanceRing::sync`](crate::text) returns without writing a byte.
-    fn rebuild_overlay_layer(&mut self) {
+    fn rebuild_overlay_layer(&mut self, now: f64) {
         if self.overlay.revision() == self.top_generation {
             return;
         }
@@ -2657,6 +3154,8 @@ impl Renderer {
             &self.theme,
             self.layout.viewport,
             self.layout.scale,
+            self.ui_zoom,
+            now,
             self.clock.time_ms(),
         );
     }
@@ -3134,8 +3633,45 @@ mod tests {
             max_morph_col: Some(119),
             ..Default::default()
         };
-        let duration = animation_duration(animations, fx::ALL, true);
+        // With the New line row `off`, the scramble's own stagger is the only clock, so
+        // this stays the figure the pass was written against.
+        let motion = MotionVariants {
+            new_line: variants::NewLine::Off,
+            keypress: variants::Keypress::Off,
+            ..MotionVariants::default()
+        };
+        let duration = animation_duration(animations, fx::ALL, true, motion);
         assert!((duration - 1.102).abs() < 1e-9, "got {duration}");
+    }
+
+    /// §0.5: the pacer stays awake for exactly as long as the chosen variant runs. A
+    /// longer variant must extend the window, and Duration must scale it.
+    #[test]
+    fn the_pacer_window_follows_the_chosen_variant() {
+        let animations = BatchAnimations {
+            short_morph: true,
+            ..Default::default()
+        };
+        let with = |keypress, scale| {
+            animation_duration(
+                animations,
+                0,
+                true,
+                MotionVariants {
+                    keypress,
+                    scale,
+                    ..MotionVariants::default()
+                },
+            )
+        };
+        // `Heat` runs 460 ms against `Fade`'s 110 — the window has to cover it.
+        assert!((with(variants::Keypress::Heat, 1.0) - 0.460).abs() < 1e-9);
+        assert!((with(variants::Keypress::Fade, 1.0) - 0.110).abs() < 1e-9);
+        // §0.1: `s` scales every number.
+        assert!((with(variants::Keypress::Heat, 2.0) - 0.920).abs() < 1e-9);
+        // §9: Duration 0 is every row off, so there is nothing to stay awake for.
+        assert_eq!(with(variants::Keypress::Heat, 0.0), 0.0);
+        assert_eq!(with(variants::Keypress::Off, 1.0), 0.0);
     }
 
     /// The caret belongs to a cell. Scrolled back, it must travel down with its line
@@ -3174,10 +3710,11 @@ mod tests {
             short_morph: true,
             flash: true,
         };
+        let motion = MotionVariants::default();
         assert_eq!(
-            animation_duration(animations, fx::ALL, false),
+            animation_duration(animations, fx::ALL, false, motion),
             FLASH_DURATION
         );
-        assert_eq!(animation_duration(animations, fx::MORPH, false), 0.0);
+        assert_eq!(animation_duration(animations, fx::MORPH, false, motion), 0.0);
     }
 }

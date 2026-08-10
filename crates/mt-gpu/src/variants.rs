@@ -1,0 +1,392 @@
+//! The Motion section's named variants (`MOTION_SETTINGS.md` §1–§6).
+//!
+//! Each row is a small enum rather than a bit in [`crate::grid::fx`]: the passes are
+//! independent and compose, but a row's chips are mutually exclusive, and a bitmask
+//! cannot say "exactly one of seven". The discriminants are the wire format — the
+//! shader switches on them — so they must match `cell.metal`'s `NL_*`, `KP_*` and
+//! `BF_*` constants.
+
+/// Parses a chip id, falling back to the row's default when the file holds something
+/// this build does not know. §7: an unknown value never becomes a different setting.
+macro_rules! variant {
+    ($name:ident, $default:ident, { $($chip:literal => $var:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $($var),+
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::$default
+            }
+        }
+
+        impl $name {
+            #[must_use]
+            pub fn parse(text: &str) -> Self {
+                match text {
+                    $($chip => Self::$var,)+
+                    _ => Self::$default,
+                }
+            }
+
+            /// The discriminant the shader switches on. Declaration order is the wire
+            /// format, so a chip may be appended but never reordered.
+            #[must_use]
+            pub fn code(self) -> u32 {
+                self as u32
+            }
+        }
+    };
+}
+
+variant!(BlockFold, Height, {
+    "off" => Off,
+    "height" => Height,
+    "stagger" => Stagger,
+    "wipe" => Wipe,
+    "converge" => Converge,
+    "seam" => Seam,
+    "drain" => Drain,
+});
+
+variant!(NewLine, Stagger, {
+    "off" => Off,
+    "slide" => Slide,
+    "stagger" => Stagger,
+    "snap" => Snap,
+    "glow" => Glow,
+    "focus" => Focus,
+    "recede" => Recede,
+});
+
+variant!(Commit, Carry, {
+    "off" => Off,
+    "carry" => Carry,
+    "arc" => Arc,
+    "lean" => Lean,
+    "ripple" => Ripple,
+    "streak" => Streak,
+    "quantize" => Quantize,
+});
+
+variant!(Keypress, Extrude, {
+    "off" => Off,
+    "fade" => Fade,
+    "rise" => Rise,
+    "pop" => Pop,
+    "extrude" => Extrude,
+    "heat" => Heat,
+});
+
+variant!(CursorMotion, Ease, {
+    "snap" => Snap,
+    "ease" => Ease,
+    "spring" => Spring,
+    "smear" => Smear,
+    "squash" => Squash,
+    "phosphor" => Phosphor,
+    "arc" => Arc,
+});
+
+variant!(AgentLight, Rails, {
+    "off" => Off,
+    "hairline" => Hairline,
+    "chase" => Chase,
+    "meter" => Meter,
+    "rails" => Rails,
+    "ticks" => Ticks,
+});
+
+/// How one row behaves inside the fold's container envelope (`MOTION_SETTINGS.md` §1).
+///
+/// The container animates height in every variant; these are the *rows inside it*, which
+/// is the only thing the seven chips actually differ on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoldRow {
+    /// When this row starts, in seconds at `s = 1`. §10 caps it at the container's own
+    /// duration, which the renderer applies — an element delay may not outlive its
+    /// container.
+    pub delay: f64,
+    /// How long the row itself runs, in seconds at `s = 1`.
+    pub span: f64,
+    /// Where the row travels from, in device pixels relative to its settled position.
+    pub offset: [f32; 2],
+    /// The row's alpha at the start of its own span.
+    pub from_alpha: f32,
+    /// §1 `Wipe`: reveal the row left→right instead of scaling the container.
+    pub wipe: bool,
+}
+
+/// §1 `Height` sends each row further than the last. Left unbounded that is −1806 px on a
+/// 300-row block, so the ramp is capped: past this the cascade reads the same and the
+/// lowest rows no longer fly in from outside the window.
+const FOLD_CASCADE_MAX: f32 = 96.0;
+
+impl BlockFold {
+    /// `i` is the row's index within the fold, `n` the number of rows taking part.
+    #[must_use]
+    pub fn row(self, i: usize, n: usize) -> FoldRow {
+        let index = i as f64;
+        // The default row treatment, which `Wipe` and `Seam` also use — they differ from
+        // `Height` in the container and in the seam rule, not in the rows.
+        let height = FoldRow {
+            delay: index * 0.010,
+            span: 0.240,
+            offset: [0.0, -(((i + 1) as f32) * 6.0).min(FOLD_CASCADE_MAX)],
+            from_alpha: 0.2,
+            wipe: false,
+        };
+        match self {
+            Self::Off => FoldRow {
+                delay: 0.0,
+                span: 0.0,
+                offset: [0.0, 0.0],
+                from_alpha: 1.0,
+                wipe: false,
+            },
+            Self::Height | Self::Seam => height,
+            Self::Wipe => FoldRow { wipe: true, ..height },
+            // Reads as a deal of cards.
+            Self::Stagger => FoldRow {
+                delay: index * 0.018,
+                span: 0.170,
+                offset: [0.0, -4.0],
+                from_alpha: 0.0,
+                wipe: false,
+            },
+            // Rows arrive from alternating sides, so the fold resolves middle-outward.
+            Self::Converge => {
+                let middle = n.saturating_sub(1) as f64 / 2.0;
+                FoldRow {
+                    delay: (index - middle).abs() * 0.016,
+                    span: 0.210,
+                    offset: [if i % 2 == 0 { 26.0 } else { -26.0 }, 0.0],
+                    from_alpha: 0.0,
+                    wipe: false,
+                }
+            }
+            // The row order is inverted relative to `Stagger`, so the block empties from
+            // the bottom like a column of liquid.
+            Self::Drain => FoldRow {
+                delay: (n.saturating_sub(1).saturating_sub(i)) as f64 * 0.020,
+                span: 0.190,
+                offset: [-18.0, 0.0],
+                from_alpha: 0.0,
+                wipe: false,
+            },
+        }
+    }
+}
+
+impl NewLine {
+    /// The longest this variant runs at `s = 1`, in seconds.
+    ///
+    /// §0.5 requires the animation to *stop*: the pacer stays awake for exactly this long
+    /// and no longer, so an idle terminal puts the GPU back to sleep. These must match
+    /// `cell.metal`'s `NL_*_DURATION` constants — `Stagger` adds §2's clamped total.
+    #[must_use]
+    pub fn longest_seconds(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Slide => 0.230,
+            Self::Stagger => 0.130 + 0.400,
+            Self::Snap => 0.150,
+            Self::Glow => 0.540,
+            Self::Focus => 0.290,
+            // The dip on every other row outlives the new row's own fade.
+            Self::Recede => 0.460,
+        }
+    }
+}
+
+impl Keypress {
+    /// The longest this variant runs at `s = 1`, in seconds. Matches `cell.metal`'s
+    /// `KP_*_DURATION`.
+    #[must_use]
+    pub fn longest_seconds(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Fade => 0.110,
+            Self::Rise | Self::Pop | Self::Extrude => 0.150,
+            Self::Heat => 0.460,
+        }
+    }
+}
+
+/// §0.1's shared easings, as their literal control points.
+///
+/// Spelled out rather than approximated by a polynomial: `OUT` and `EASE` are close
+/// enough to each other that a stand-in curve blurs the distinction the design draws
+/// between an entrance and an exit, and `SNAP_FEED` overshoots, which no monotone
+/// approximation reproduces at all.
+pub const EASE: [f64; 4] = [0.22, 0.9, 0.24, 1.0];
+pub const OUT: [f64; 4] = [0.4, 0.0, 0.2, 1.0];
+/// §2 `Snap`: the line is instant, the scroll has weight.
+pub const SNAP_FEED: [f64; 4] = [0.18, 1.5, 0.36, 1.0];
+
+/// Evaluates a CSS `cubic-bezier(x1, y1, x2, y2)` at `t`.
+///
+/// The curve is parametric, so `y` is not a direct function of `t` — the parameter `u`
+/// that puts `x(u) = t` has to be solved for first. Newton converges in a handful of
+/// steps here because `x` is monotone for any legal control points, and the bisection
+/// fallback covers the flat spots where the derivative vanishes.
+#[must_use]
+pub fn bezier(c: [f64; 4], t: f64) -> f64 {
+    let (x1, y1, x2, y2) = (c[0], c[1], c[2], c[3]);
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    // B(u) for one axis, with p0 = 0 and p3 = 1 folded in.
+    let axis = |p1: f64, p2: f64, u: f64| {
+        let v = 1.0 - u;
+        3.0 * v * v * u * p1 + 3.0 * v * u * u * p2 + u * u * u
+    };
+    let dx = |u: f64| {
+        let v = 1.0 - u;
+        3.0 * v * v * x1 + 6.0 * v * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    };
+
+    let mut u = t;
+    for _ in 0..8 {
+        let error = axis(x1, x2, u) - t;
+        if error.abs() < 1e-7 {
+            return axis(y1, y2, u);
+        }
+        let slope = dx(u);
+        if slope.abs() < 1e-9 {
+            break;
+        }
+        u -= error / slope;
+    }
+    // Newton stalled — bisect, which cannot.
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    let mut u = t;
+    for _ in 0..24 {
+        let x = axis(x1, x2, u);
+        if (x - t).abs() < 1e-7 {
+            break;
+        }
+        if x > t {
+            hi = u;
+        } else {
+            lo = u;
+        }
+        u = (lo + hi) * 0.5;
+    }
+    axis(y1, y2, u)
+}
+
+/// §0.1: `s = duration / 260`, the multiplier every variant applies to its own numbers.
+pub const BASE_DURATION_MS: f32 = 260.0;
+
+/// §9: 0 ms is not a duration, it is every row set to `off` — so the scale bottoms out
+/// at exactly zero and the shader's `age / (d * s)` saturates on the first frame.
+#[must_use]
+pub fn duration_scale(ms: i64) -> f32 {
+    (ms.clamp(0, 600) as f32) / BASE_DURATION_MS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_chip_falls_back_to_the_rows_default() {
+        assert_eq!(NewLine::parse("stagger"), NewLine::Stagger);
+        assert_eq!(NewLine::parse("nonsense"), NewLine::Stagger);
+        assert_eq!(Keypress::parse("pop"), Keypress::Pop);
+        assert_eq!(Keypress::parse(""), Keypress::Extrude);
+        // §5: this row has no `off`, so an unknown value must not invent one.
+        assert_eq!(CursorMotion::parse("off"), CursorMotion::Ease);
+        assert_eq!(CursorMotion::parse("snap"), CursorMotion::Snap);
+    }
+
+    /// §1: `Converge` resolves from the middle outward and arrives from alternating
+    /// sides; `Drain` inverts `Stagger`'s row order so the block empties from the bottom.
+    #[test]
+    fn the_fold_variants_order_their_rows_as_the_spec_describes() {
+        let n = 9;
+
+        // Converge: the middle row starts first, the ends last, and the sides alternate.
+        let middle = BlockFold::Converge.row(4, n);
+        assert_eq!(middle.delay, 0.0, "the middle row did not start first");
+        assert!(BlockFold::Converge.row(0, n).delay > middle.delay);
+        assert_eq!(BlockFold::Converge.row(8, n).delay, BlockFold::Converge.row(0, n).delay);
+        assert!(BlockFold::Converge.row(0, n).offset[0] > 0.0);
+        assert!(BlockFold::Converge.row(1, n).offset[0] < 0.0);
+
+        // Drain: the last row starts first, the first row last — inverted from Stagger.
+        assert_eq!(BlockFold::Drain.row(n - 1, n).delay, 0.0);
+        assert!(BlockFold::Drain.row(0, n).delay > BlockFold::Drain.row(n - 1, n).delay);
+        assert_eq!(BlockFold::Stagger.row(0, n).delay, 0.0);
+        assert!(BlockFold::Stagger.row(n - 1, n).delay > 0.0);
+
+        // §1: `Off` is a real state — no delay, no travel, no fade.
+        let off = BlockFold::Off.row(3, n);
+        assert_eq!((off.delay, off.span, off.offset, off.from_alpha), (0.0, 0.0, [0.0, 0.0], 1.0));
+
+        // Only `Wipe` clips.
+        for variant in [
+            BlockFold::Off,
+            BlockFold::Height,
+            BlockFold::Stagger,
+            BlockFold::Converge,
+            BlockFold::Seam,
+            BlockFold::Drain,
+        ] {
+            assert!(!variant.row(0, n).wipe, "{variant:?} claimed a wipe");
+        }
+        assert!(BlockFold::Wipe.row(0, n).wipe);
+    }
+
+    /// §1 sends each `Height` row further than the last. Unbounded that is −1806 px on a
+    /// 300-row block, which would fly the lowest rows in from outside the window.
+    #[test]
+    fn the_height_cascade_is_bounded() {
+        for i in [0, 5, 50, 299] {
+            let offset = BlockFold::Height.row(i, 300).offset[1];
+            assert!(
+                offset <= 0.0 && offset >= -FOLD_CASCADE_MAX,
+                "row {i} travels {offset} px"
+            );
+        }
+        // It still ramps where it matters — the top rows are not all clamped together.
+        assert!(BlockFold::Height.row(0, 300).offset[1] > BlockFold::Height.row(5, 300).offset[1]);
+    }
+
+    /// §0.1's easings are real cubic-beziers, so they must pin their endpoints exactly
+    /// (§0.3 "it ends on the lattice") and `SNAP_FEED` must actually overshoot — that
+    /// overshoot is the only thing distinguishing `Snap` from every other New line chip.
+    #[test]
+    fn the_shared_easings_behave_like_their_control_points() {
+        for curve in [EASE, OUT, SNAP_FEED] {
+            assert_eq!(bezier(curve, 0.0), 0.0);
+            assert_eq!(bezier(curve, 1.0), 1.0);
+            // Clamped, not extrapolated: a late frame must not fling anything.
+            assert_eq!(bezier(curve, 2.0), 1.0);
+            assert_eq!(bezier(curve, -1.0), 0.0);
+        }
+
+        // `EASE` is an ease-*out*: most of the distance is gone by the halfway point.
+        assert!(bezier(EASE, 0.5) > 0.75, "EASE was {}", bezier(EASE, 0.5));
+        // `OUT` is gentler at the start than `EASE`, which is what makes it read as an
+        // exit rather than an entrance.
+        assert!(bezier(OUT, 0.2) < bezier(EASE, 0.2));
+        // And `SNAP_FEED` passes 1.0 before settling back onto it.
+        let peak = (1..100)
+            .map(|i| bezier(SNAP_FEED, f64::from(i) / 100.0))
+            .fold(0.0_f64, f64::max);
+        assert!(peak > 1.0, "SNAP_FEED never overshot; peak was {peak}");
+    }
+
+    /// §9: at 0 the scale is exactly 0, which is what makes it equal to all-`off`.
+    #[test]
+    fn duration_zero_is_off_and_the_default_is_unity() {
+        assert_eq!(duration_scale(0), 0.0);
+        assert_eq!(duration_scale(260), 1.0);
+        assert_eq!(duration_scale(600), 600.0 / 260.0);
+        assert_eq!(duration_scale(9_999), 600.0 / 260.0, "the slider's ceiling");
+    }
+}

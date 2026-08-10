@@ -54,6 +54,25 @@ pub mod shape_anim {
     /// Param is `k`.
     pub const BRAILLE: u32 = 6;
 
+    /// `MOTION_SETTINGS.md` §6's agent status light.
+    ///
+    /// One kind for all six variants: the *state* picks the period and the *variant*
+    /// picks the geometry, so every segment differs only by its phase. Param is
+    /// `phase_permille << 12 | period_centiseconds`.
+    pub const AGENT: u32 = 11;
+
+    /// Packs [`AGENT`]'s period and phase. `phase` is a fraction of one cycle.
+    ///
+    /// Centiseconds rather than milliseconds because 12 bits caps at 4095, and §6's
+    /// slowest state is a 5.5 s idle breath — 5500 ms would not fit, 550 cs does.
+    #[inline]
+    #[must_use]
+    pub fn agent(period_ms: f64, phase: f64) -> u32 {
+        let centis = ((period_ms / 10.0).round() as u32).clamp(1, 0xfff);
+        let permille = ((phase.rem_euclid(1.0) * 1000.0).round() as u32).min(0xfff);
+        AGENT | (centis << 8) | (permille << 20)
+    }
+
     /// Static rotation about the shape's own centre, for a polyline's segments (§6,
     /// `chart`). Param is the angle in **milliradians**, 0…6283.
     ///
@@ -73,6 +92,31 @@ pub mod shape_anim {
         let wrapped = radians.rem_euclid(std::f64::consts::TAU);
         let milli = (wrapped * 1000.0).round() as u32 & 0x00ff_ffff;
         ROTATE | (milli << 8)
+    }
+
+    /// §7.2's eased selection band: the shape is emitted at its **target** and displaced
+    /// backwards by what is left of the journey, `delta · e^(−11 t)`.
+    ///
+    /// The point is not the curve — the CPU could compute that. It is that a band which
+    /// interpolates in the vertex stage is rewritten once per keypress instead of once
+    /// per frame, and rewriting this one shape means rebuilding the panel it sits in:
+    /// ~200 shapes and ~900 glyphs, re-uploaded for every frame of the ease.
+    ///
+    /// Param is the remaining travel in device pixels, biased by 32768 so it can be
+    /// negative — a selection moves up as often as down.
+    pub const SLIDE: u32 = 10;
+
+    /// Packs [`SLIDE`] with the travel still to go, device pixels, signed.
+    #[inline]
+    pub fn slide(delta_px: f64) -> u32 {
+        let biased = (delta_px.round() as i64 + 32768).clamp(0, 65535) as u32;
+        SLIDE | (biased << 8)
+    }
+
+    /// The travel a [`SLIDE`] param carries.
+    #[inline]
+    pub fn slide_travel(anim: u32) -> f64 {
+        f64::from((anim >> 8) & 0xffff) - 32768.0
     }
 
     /// Diagnostic span bar: `alpha ×= 0.55 + 0.35·sin(t / 420 ms)` (§6, `diag`).
@@ -174,6 +218,16 @@ pub struct ShapeInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selection moves up as often as down, so the travel has to survive its own sign.
+    #[test]
+    fn a_slide_round_trips_in_both_directions() {
+        for delta in [-2048.0, -26.0, 0.0, 26.0, 2048.0] {
+            let anim = shape_anim::slide(delta);
+            assert_eq!(shape_anim::kind(anim), shape_anim::SLIDE);
+            assert_eq!(shape_anim::slide_travel(anim), delta, "{delta} did not survive");
+        }
+    }
 
     /// The MSL struct must match byte for byte or every field after `origin` is read
     /// from the wrong offset — the same failure mode `CellInstance` is pinned against.

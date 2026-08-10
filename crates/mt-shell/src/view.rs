@@ -168,10 +168,13 @@ define_class!(
                 //
                 // §6.2: an unhandled chord closed the panel and belongs to the session,
                 // so `on_overlay_key` returning false falls through to the normal path.
-                if self.ivars().renderer.borrow().overlay_has_focus()
-                    && self.on_overlay_key(event)
-                {
-                    return;
+                if self.ivars().renderer.borrow().overlay_has_focus() {
+                    let handled = self.on_overlay_key(event);
+                    // A key can have closed the panel — `esc`, `⏎`, an unhandled chord.
+                    self.sync_mouse_moved_events();
+                    if handled {
+                        return;
+                    }
                 }
                 // Text keys go to the input method first, so a Japanese or Chinese
                 // source can compose. Editing keys never do: an input source must not
@@ -334,6 +337,7 @@ define_class!(
                     if let Some(action) = action {
                         self.perform_shell_action(action);
                     }
+                    self.sync_mouse_moved_events();
                     return;
                 }
                 if titlebar_contains_y(self.bounds().size.height, point.y) {
@@ -515,6 +519,18 @@ define_class!(
                 } else {
                     renderer.scroll_glide(lines_delta, now);
                 }
+            });
+        }
+
+        /// Only posted while a panel is open — see `sync_mouse_moved_events`.
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            guard("mouseMoved:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .overlay_pointer(Some(self.device_point(point)), current_time());
             });
         }
 
@@ -938,6 +954,25 @@ impl TerminalView {
         unsafe { search.selectText(None) };
     }
 
+    /// Asks the window for `mouseMoved:` only while a panel is open.
+    ///
+    /// A window posts them to nobody by default, and for good reason: it is one event per
+    /// pointer sample, on the main thread, for the whole life of the window. The palette
+    /// is the only thing here that wants them, so they are switched on when it opens and
+    /// off when it goes — and the hover is dropped on the way out, or it would still be
+    /// lit the next time the panel appears.
+    fn sync_mouse_moved_events(&self) {
+        let Some(window) = self.window() else { return };
+        let wanted = self.ivars().renderer.borrow().overlay_has_focus();
+        window.setAcceptsMouseMovedEvents(wanted);
+        if !wanted {
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .overlay_pointer(None, current_time());
+        }
+    }
+
     fn device_point(&self, point: NSPoint) -> [f64; 2] {
         let scale = self
             .window()
@@ -1047,6 +1082,7 @@ impl TerminalView {
                     .renderer
                     .borrow_mut()
                     .toggle_overlay(kind, current_time());
+                self.sync_mouse_moved_events();
                 return;
             }
         }

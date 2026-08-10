@@ -288,17 +288,56 @@ impl Overlay {
         action
     }
 
+    /// Moves the pointer. `None` is the pointer having left the window.
+    ///
+    /// Returns whether the geometry changed, so the caller only wakes a frame when the
+    /// highlight actually moved — a pointer crossing a row delivers dozens of events and
+    /// all but one of them mean nothing.
+    pub fn pointer(&mut self, point: Option<[f64; 2]>, viewport: [f64; 2], scale: f64) -> bool {
+        if !self.has_focus() {
+            return false;
+        }
+        let rect = self.panel_rect(viewport, scale);
+        let inside = point.filter(|point| contains(rect, *point));
+        let changed = match self.kind {
+            Kind::Palette => self.palette.hover(inside, rect, scale),
+            // The settings screen has its own hit list and no hover state yet; §4's
+            // controls are large enough to aim at without one.
+            Kind::Settings | Kind::None => false,
+        };
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
     /// A wheel notch over the panel, in lines.
-    pub fn scroll(&mut self, lines: f64) {
+    pub fn scroll(&mut self, lines: f64, viewport: [f64; 2], scale: f64) {
         if !self.has_focus() {
             return;
         }
+        let rect = self.panel_rect(viewport, scale);
         match self.kind {
-            Kind::Palette => self.palette.scroll(lines),
+            // The panel rect goes in because scrolling moves the hover: the pointer has
+            // not moved, but what is under it has.
+            Kind::Palette => self.palette.scroll(lines, rect, scale),
             Kind::Settings => self.settings.scroll(lines),
             Kind::None => {}
         }
         self.touch();
+    }
+
+    /// How long the display still has to be woken for, seconds.
+    ///
+    /// The band's ease runs in the vertex stage, so nothing on this side reports it as
+    /// "still moving" — but a shader animation is still only seen on frames that get
+    /// presented. This is that duration, asked for once when the journey starts.
+    #[must_use]
+    pub fn wake_for(&self, now: f64) -> f64 {
+        match self.kind {
+            Kind::Palette => self.palette.wake_for(now),
+            Kind::Settings | Kind::None => 0.0,
+        }
     }
 
     /// Advances the animators that live inside a surface — the eased selection band, the
@@ -335,6 +374,8 @@ impl Overlay {
         theme: &mt_core::Theme,
         viewport: [f64; 2],
         scale: f64,
+        ui_zoom: f64,
+        now: f64,
         time_ms: u32,
     ) {
         list.clear();
@@ -349,11 +390,11 @@ impl Overlay {
             y: rect.y - (1.0 - eased) * FADE_TRAVEL_PT * scale,
             ..rect
         };
-        let m = Metrics::new(scale, 1.0, 1.0);
+        let m = Metrics::new(scale, 1.0, 1.0).with_zoom(ui_zoom);
         let mut kit = Kit::new(atlas, faces, list, theme, m);
         controls::scrim(&mut kit, viewport, eased);
         match self.kind {
-            Kind::Palette => self.palette.draw(&mut kit, rect, eased, time_ms),
+            Kind::Palette => self.palette.draw(&mut kit, rect, eased, now, time_ms),
             Kind::Settings => self.settings.draw(&mut kit, rect, eased),
             Kind::None => {}
         }
