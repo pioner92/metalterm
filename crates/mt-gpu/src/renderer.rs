@@ -307,6 +307,15 @@ fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> 
 /// Free, like `input_text` and `live_input` below it, so the choice between the two
 /// sources can be tested against a plain `Term` rather than a live GPU session.
 fn dock_command(term: &mt_core::Term, phase: SemanticPhase) -> (Cow<'_, str>, usize) {
+    // A running command's output owns the screen, and the dock stands empty under it.
+    // The shell clears its own buffer as the line editor hands the command over, so this
+    // is usually already true — but that clearing rides on a `zle-line-finish` hook, and
+    // this invariant is not one to hold on a hook firing. An interrupt, an `exec`, or an
+    // error in another plugin's widget would otherwise leave the running command sitting
+    // in the input as if it were still being typed.
+    if phase == SemanticPhase::Output {
+        return (Cow::Borrowed(""), 0);
+    }
     if let Some(line) = term.edit_line() {
         return (Cow::Borrowed(line.text()), line.cursor());
     }
@@ -3952,6 +3961,24 @@ mod tests {
         term.advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
         let (command, cursor) = dock_command(&term, term.semantic_phase());
         assert_eq!((command.as_ref(), cursor), ("echo second", 11));
+    }
+
+    /// The dock stands empty under a running command whether or not the shell got round
+    /// to clearing its buffer — that clearing rides on a hook, and an interrupt or an
+    /// `exec` can take the hook away.
+    #[test]
+    fn the_dock_is_empty_while_a_command_runs() {
+        let mut term = Term::new(80, 6);
+        term.advance(b"\x1b]133;A\x07~ \x1b]7784;buf;4;make\x07make", 0);
+        assert_eq!(dock_command(&term, term.semantic_phase()).0, "make");
+
+        // `C` without the `buf;0;` the line editor would normally have sent first.
+        term.advance(b"\r\n\x1b]133;C\x07", 0);
+        assert_eq!(
+            dock_command(&term, term.semantic_phase()).0,
+            "",
+            "the running command stayed in the input"
+        );
     }
 
     /// A shell that never reports keeps the old behaviour, and an empty report is a
