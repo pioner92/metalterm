@@ -292,6 +292,31 @@ fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> 
     input_start_cell(term, block.id)
 }
 
+/// What the dock draws, and where its caret goes — the text and a character offset
+/// into it.
+///
+/// Once the shell has reported its line editor's buffer, that report is the only source,
+/// including when it reports an empty one. Falling back to the screen whenever the report
+/// is empty would put the two paths in a race, and the screen path is the one that lets a
+/// theme's right-hand prompt through.
+///
+/// The fallback is for a shell that has never reported at all — bash and fish, whose line
+/// editors offer no per-keystroke hook to report from. There the text is read back off
+/// the cells, and the caret can only go at its end.
+///
+/// Free, like `input_text` and `live_input` below it, so the choice between the two
+/// sources can be tested against a plain `Term` rather than a live GPU session.
+fn dock_command(term: &mt_core::Term, phase: SemanticPhase) -> (Cow<'_, str>, usize) {
+    if let Some(line) = term.edit_line() {
+        return (Cow::Borrowed(line.text()), line.cursor());
+    }
+    let text = live_input(term, phase)
+        .map(|(row, from)| input_text(term, row, from, term.cols()))
+        .unwrap_or_default();
+    let cursor = text.chars().count();
+    (Cow::Owned(text), cursor)
+}
+
 /// Recolours the matched cells' foreground.
 ///
 /// §3.6: the highlight sits behind the glyph and never out-weighs it — the recoloured
@@ -3440,30 +3465,9 @@ impl Renderer {
 
         // Always drawn once there is a session: §6's dock is chrome, so it stands at an
         // empty prompt too. Only the *text* depends on knowing what was typed.
-        //
-        // Once the shell has reported its line editor's buffer, that report is the only
-        // source — including when it reports an empty buffer. Falling back to the screen
-        // whenever the report is empty would put the two paths in a race, and the screen
-        // path is the one that lets a theme's right-hand prompt through. The fallback is
-        // for a shell that has never reported at all: bash and fish, whose line editors
-        // give no per-keystroke hook to report from.
-        let mut cursor = 0usize;
-        let command = match self.session.as_ref() {
-            Some(session) => match session.term().edit_line() {
-                Some(line) => {
-                    cursor = line.cursor();
-                    Cow::Borrowed(line.text())
-                }
-                None => {
-                    let term = session.term();
-                    let text = live_input(term, session.semantic_phase())
-                        .map(|(row, from)| input_text(term, row, from, term.cols()))
-                        .unwrap_or_default();
-                    cursor = text.chars().count();
-                    Cow::Owned(text)
-                }
-            },
-            None => Cow::Borrowed(""),
+        let (command, cursor) = match self.session.as_ref() {
+            Some(session) => dock_command(session.term(), session.semantic_phase()),
+            None => (Cow::Borrowed(""), 0),
         };
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
@@ -3921,6 +3925,50 @@ mod tests {
     use super::*;
     use mt_core::{StaticGrid, Term};
     use std::collections::VecDeque;
+
+    /// The whole reason the report exists, replayed: two prompts from a theme that
+    /// rebuilds `PROMPT` in its own `precmd`, so the `B` marker rides along on the first
+    /// prompt and is gone by the second. Screen-reading gave an empty dock from the
+    /// second prompt on; the report does not care.
+    #[test]
+    fn the_dock_reads_the_reported_buffer_at_every_prompt() {
+        let mut term = Term::new(80, 6);
+
+        // First prompt: the theme still carries the marker.
+        term.advance(b"\x1b]133;A\x07~ \x1b]133;B\x07", 0);
+        term.advance(b"\x1b]7784;buf;5;echo hello\x07echo hello", 0);
+        let (command, cursor) = dock_command(&term, term.semantic_phase());
+        assert_eq!((command.as_ref(), cursor), ("echo hello", 5));
+
+        // Run it. The buffer is cleared as the line editor hands the command over.
+        term.advance(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07hello\r\n", 0);
+        assert_eq!(dock_command(&term, term.semantic_phase()).0, "");
+
+        // Second prompt: `A` still arrives — it hangs off `precmd`, which no theme takes
+        // away — but `B` does not, because `PROMPT` was rebuilt without it.
+        term.advance(b"\x1b]133;D;0\x07\x1b]133;A\x07~ ", 0);
+        assert_eq!(term.command_blocks().back().unwrap().input_start, None);
+
+        term.advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
+        let (command, cursor) = dock_command(&term, term.semantic_phase());
+        assert_eq!((command.as_ref(), cursor), ("echo second", 11));
+    }
+
+    /// A shell that never reports keeps the old behaviour, and an empty report is a
+    /// report — it must not fall back to the screen and pick the prompt up again.
+    #[test]
+    fn the_dock_falls_back_to_the_screen_only_for_a_shell_that_never_reported() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
+        assert_eq!(dock_command(&term, term.semantic_phase()).0, "echo hi");
+
+        term.advance(b"\x1b]7784;buf;0;\x07", 0);
+        assert_eq!(
+            dock_command(&term, term.semantic_phase()).0,
+            "",
+            "an empty report fell through to the screen"
+        );
+    }
 
     #[test]
     fn input_text_reads_from_the_column_and_trims_trailing_blanks() {
