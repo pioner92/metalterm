@@ -192,9 +192,6 @@ fn word_class(c: char) -> WordClass {
     }
 }
 
-/// Inclusive column span of the run of one class around `col`.
-///
-
 /// Recolours the matched cells' foreground.
 ///
 /// §3.6: the highlight sits behind the glyph and never out-weighs it — the recoloured
@@ -250,6 +247,34 @@ struct FoldTransition {
 const SEAM_THICKNESS: f32 = 2.0;
 const SEAM_CLOSING: f64 = 0.340;
 const SEAM_OPENING: f64 = 0.220;
+
+/// The inclusive column span of the word under `col`.
+///
+/// A free function for the same reason the matcher is one: it is the whole of the
+/// behaviour, and this way it is tested without a GPU.
+fn word_bounds(source: &dyn GridSource, cols: u16, col: u16, row: u16) -> (u16, u16) {
+    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
+    let class = word_class(at(col));
+    let mut first = col;
+    while first > 0 && word_class(at(first - 1)) == class {
+        first -= 1;
+    }
+    let mut last = col;
+    while last + 1 < cols && word_class(at(last + 1)) == class {
+        last += 1;
+    }
+    (first, last)
+}
+
+/// The inclusive column span of a row's content, without its trailing blanks.
+///
+/// `None` for a row that is all blanks: selecting a run of spaces would look like a bug.
+fn line_bounds(source: &dyn GridSource, cols: u16, row: u16) -> Option<(u16, u16)> {
+    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
+    let first = (0..cols).find(|c| at(*c) != ' ')?;
+    let last = (0..cols).rev().find(|c| at(*c) != ' ')?;
+    Some((first, last))
+}
 
 /// The Motion section's chosen chips, resolved from the settings file.
 #[derive(Debug, Clone, Copy)]
@@ -3549,6 +3574,22 @@ mod tests {
         assert!(!should_resize_pty(false, false, false));
     }
 
+    /// The renderer's own view of `search::find`, with the switches at their defaults —
+    /// which is the case-insensitive literal search this build has always done.
+    fn search_for(
+        grid: &StaticGrid,
+        query: &str,
+        cols: u16,
+        rows: u16,
+        cap: usize,
+        out: &mut Vec<(u16, u16, u16)>,
+    ) {
+        let options = crate::search::SearchOptions::default();
+        let pattern = crate::search::Pattern::compile(query, options);
+        let mut line = Vec::new();
+        crate::search::find(grid, &pattern, options, cols, rows, cap, out, &mut line);
+    }
+
     #[test]
     fn a_query_is_found_on_every_row_it_occurs_on() {
         let grid = StaticGrid::new(
@@ -3558,7 +3599,7 @@ mod tests {
             0,
         );
         let mut out = Vec::new();
-        find_matches(&grid, &['e', 'n'], 12, 2, MAX_MATCHES, &mut out);
+        search_for(&grid, "en", 12, 2, MAX_MATCHES, &mut out);
         assert_eq!(out, vec![(0, 1, 2)], "one run, at row 0 column 1, two cells long");
     }
 
@@ -3568,7 +3609,7 @@ mod tests {
     fn matching_ignores_ascii_case() {
         let grid = StaticGrid::new(&["Render".to_string()], 6, 1, 0);
         let mut out = Vec::new();
-        find_matches(&grid, &['r', 'e'], 6, 1, MAX_MATCHES, &mut out);
+        search_for(&grid, "re", 6, 1, MAX_MATCHES, &mut out);
         assert_eq!(out, vec![(0, 0, 2)]);
     }
 
@@ -3577,7 +3618,7 @@ mod tests {
     fn the_match_list_is_capped() {
         let grid = StaticGrid::new(&["aaaaaaaa".to_string()], 8, 1, 0);
         let mut out = Vec::new();
-        find_matches(&grid, &['a'], 8, 1, 3, &mut out);
+        search_for(&grid, "a", 8, 1, 3, &mut out);
         assert_eq!(out.len(), 3, "the cap is a hard stop, not a hint");
     }
 
