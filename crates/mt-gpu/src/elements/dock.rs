@@ -14,10 +14,16 @@ use std::borrow::Cow;
 use mt_core::char_width;
 
 use crate::elements::kit::{Kit, Rect, Role, rule};
-use crate::grid::CARD_TOP_PAD_POINTS;
+use crate::grid::{CARD_ROW_H_POINTS, CARD_TOP_PAD_POINTS};
 use crate::shape::{ShapeInstance, shape_anim};
 
 /// §6: `Prompt ❯ 14 pt / 700 --a; text 13 pt --f`.
+///
+/// Every point size here is a measurement off the design's own rendering, where the grid
+/// is at its default 15 pt / 24 pt cell (`DESIGN_TOKENS.md` §2). The grid's size is a
+/// setting from 12 to 22 pt, and the dock is sized *for* its own glyphs — so all of these
+/// ride [`grid::type_scale`], and shrinking the terminal's font shrinks the chevron, the
+/// text, the caret and the band together.
 const PROMPT_PT: f64 = 14.0;
 const TEXT_PT: f64 = 13.0;
 const PROMPT_WEIGHT: f64 = 0.4;
@@ -25,21 +31,30 @@ const TEXT_WEIGHT: f64 = 0.0;
 /// §6: `caret 7.5 × 16 pt --a`.
 const CARET_W_PT: f64 = 7.5;
 const CARET_H_PT: f64 = 16.0;
-/// Gap between the prompt glyph and the text, in points.
-const PROMPT_GAP_PT: f64 = 8.0;
 
-/// §6: "Padding 14 / 28 / 18" — top / sides / bottom. The top and bottom come from
-/// [`grid`], which sizes the band from the same two numbers — a matching literal here
-/// would be a second definition of where this element's one line sits, and it is exactly
-/// that disagreement (the band reserved 14 pt above the text, the text ignored it) that
-/// left the prompt riding high in the dock with the padding stacked underneath it.
+/// The composer's flex `gap`, which sits between **every** pair of items in the row —
+/// prompt to text, and text to caret. It was 8, and only in the first of those places.
+const GAP_PT: f64 = 10.0;
+
+/// How far this element's type has been scaled from the size §6 was measured at.
 ///
-/// **The sides are the grid's, not §6's 28.** A deliberate deviation, asked for after
-/// seeing both: the shell's prompt is now `❯ ` and nothing else, so a committed command
-/// in the feed starts with the same glyph the dock does. At 28 the two chevrons sat at
-/// different insets and the dock read as a separate panel; on the grid's inset the input
-/// reads as the line the feed is about to gain, which is what §6's commit describes.
-const PAD_X_PT: f64 = crate::grid::PAD_X_POINTS;
+/// Read off the metrics' cell height, which is the grid's — `Renderer::dock_metrics`
+/// hands it the real one for exactly this.
+fn type_scale(m: &crate::elements::kit::Metrics) -> f64 {
+    crate::grid::type_scale(m.cell_h / m.scale)
+}
+
+/// The composer's `padding: 14px 28px 18px`. The top and bottom live in [`grid`], which
+/// sizes the band from the same numbers — a matching literal here would be a second
+/// definition of where this element's row sits, and it is exactly that disagreement
+/// (the band reserved 14 pt above the text, the text ignored it) that left the prompt
+/// riding high in the dock with the padding stacked underneath it.
+///
+/// Note this does **not** line the dock's `❯` up with a committed command's in the feed,
+/// and in the design it is not supposed to: `DESIGN_TOKENS.md` §2 puts the grid's own
+/// left padding at 34 pt, so the composer at 28 sits slightly *left* of the feed. Ours
+/// is at 12 ([`grid::PAD_X_POINTS`]), which is what makes 28 read as indented instead.
+const PAD_X_PT: f64 = 28.0;
 
 pub const PROMPT: &str = "\u{276f}";
 
@@ -107,35 +122,53 @@ fn window(text: &str, cursor: usize, budget: f64) -> (std::ops::Range<usize>, f6
 /// was drawn; `draw` and that measurement read the one definition.
 #[must_use]
 pub fn text_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
-    let [x, y] = prompt_origin(kit, rect);
-    let prompt_w = kit.text_width(PROMPT, PROMPT_PT, PROMPT_WEIGHT);
-    [x + prompt_w + PROMPT_GAP_PT * kit.metrics().scale, y]
+    let m = kit.metrics();
+    let k = type_scale(&m);
+    let prompt_w = kit.text_width(PROMPT, PROMPT_PT * k, PROMPT_WEIGHT);
+    let x = prompt_x(rect, m.scale) + prompt_w + GAP_PT * k * m.scale;
+    [x, centred_baseline(kit, rect, TEXT_PT, TEXT_WEIGHT)]
 }
 
-/// Where the prompt glyph's pen sits — §6's padding applied to the band.
-///
-/// The x half of this is the dock's whole horizontal geometry, and it is arithmetic on
-/// `rect` alone: `Renderer::begin_commit` needs it to measure the commit flight, and it
-/// has no atlas to ask for a glyph width with. Only [`text_origin`] needs the font.
+/// Where the prompt glyph's pen sits.
 #[must_use]
 pub fn prompt_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
-    let m = kit.metrics();
-    [prompt_x(rect, m.scale), rect.y + top_pad(m.scale) + kit.body_baseline()]
+    let x = prompt_x(rect, kit.metrics().scale);
+    [x, centred_baseline(kit, rect, PROMPT_PT, PROMPT_WEIGHT)]
 }
 
 /// The x the dock's prompt glyph starts at, given the band and the backing scale.
+///
+/// Arithmetic on `rect` alone, because `Renderer::begin_commit` needs it to measure the
+/// commit flight and has no atlas to ask for a glyph width with.
 #[must_use]
 pub fn prompt_x(rect: Rect, scale: f64) -> f64 {
     rect.x + PAD_X_PT * scale
 }
 
-fn top_pad(scale: f64) -> f64 {
-    CARD_TOP_PAD_POINTS * scale
+/// The top of the dock's row, device pixels — the band inset by its top padding.
+fn row_top(rect: Rect, m: &crate::elements::kit::Metrics) -> f64 {
+    rect.y + CARD_TOP_PAD_POINTS * type_scale(m) * m.scale
+}
+
+/// The baseline that centres a run of `pt` type on the row.
+///
+/// The composer is `display:flex; align-items:center` over a 16 px row, and the three
+/// items in it are three different heights — a 14 px chevron, 13 px text, a 16 px caret.
+/// Sitting them all on one shared baseline, which is what a single `body_baseline` did,
+/// is not what centring them does, and at these sizes the difference is a visible step
+/// between the chevron and the command beside it.
+fn centred_baseline(kit: &mut Kit, rect: Rect, pt: f64, weight: f64) -> f64 {
+    let m = kit.metrics();
+    let k = type_scale(&m);
+    let (baseline, height) = kit.text_metrics(pt * k, weight);
+    let row_h = CARD_ROW_H_POINTS * k * m.scale;
+    row_top(rect, &m) + ((row_h - height) * 0.5) + baseline
 }
 
 /// Draws the dock. One line, always: an empty command still shows the prompt and caret.
 pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     let m = kit.metrics();
+    let k = type_scale(&m);
     let accent = Role::Accent.color(kit.theme());
     let fg = Role::Fg.color(kit.theme());
 
@@ -162,8 +195,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
         anim: 0,
     });
 
-    let [prompt_x, baseline] = prompt_origin(kit, rect);
-    kit.text(PROMPT, [prompt_x, baseline], PROMPT_PT, PROMPT_WEIGHT, accent);
+    let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);
+    kit.text(PROMPT, [prompt_pen, prompt_baseline], PROMPT_PT * k, PROMPT_WEIGHT, accent);
 
     // A buffer is one string however many lines the editor shows it on — an unclosed
     // quote, a `for` loop. The dock is one line, so the breaks read as the spaces that
@@ -177,19 +210,27 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     };
 
     let [text_x, text_y] = text_origin(kit, rect);
-    let cell = kit.text_width(" ", TEXT_PT, TEXT_WEIGHT);
+    let cell = kit.text_width(" ", TEXT_PT * k, TEXT_WEIGHT);
     let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
-    kit.text(&flat[visible], [text_x, text_y], TEXT_PT, TEXT_WEIGHT, fg);
+    kit.text(&flat[visible], [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
 
     // §6: a hard `steps(1)` blink, so the alpha is a shader curve rather than a colour
     // this element rewrites every frame — the same pulse the grid's own caret rides.
+    //
+    // The caret *is* the row's height, so it needs no centring: it fills the row top to
+    // bottom, and the two runs beside it centre against it. Its x follows the text by the
+    // same flex `gap` that separates the prompt from the text, plus however far into the
+    // command the shell says the cursor is.
+    // The gap only applies when the caret is where the composer puts it — after the whole
+    // run. Moved into the line with an arrow key it marks a character, and a character is
+    // not a flex item.
+    let at_end = model.cursor >= flat.chars().count();
+    let trailing_gap = if at_end { GAP_PT * k * m.scale } else { 0.0 };
+    let caret_x = text_x + caret * cell + trailing_gap;
     kit.push_shape(ShapeInstance {
-        origin: [
-            (text_x + caret * cell) as f32,
-            (baseline - CARET_H_PT * m.scale * 0.8) as f32,
-        ],
-        size: [(CARET_W_PT * m.scale) as f32, (CARET_H_PT * m.scale) as f32],
+        origin: [caret_x as f32, row_top(rect, &m) as f32],
+        size: [(CARET_W_PT * k * m.scale) as f32, (CARET_H_PT * k * m.scale) as f32],
         radius: 0.0,
         stroke_w: 0.0,
         fill: accent,
@@ -214,11 +255,17 @@ mod tests {
     }
 
     fn draw_at(command: &str, cursor: usize) -> (DrawList, mt_core::Theme) {
+        draw_sized(command, cursor, 24.0)
+    }
+
+    /// `cell_h_pt` is the grid's cell height, which is what §6's point sizes scale off.
+    /// 24 pt is the design's own — `DESIGN_TOKENS.md` §2's default 15 pt type.
+    fn draw_sized(command: &str, cursor: usize, cell_h_pt: f64) -> (DrawList, mt_core::Theme) {
         let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
         let mut faces = UiFaces::default();
         let mut list = DrawList::default();
         let theme = default_theme();
-        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let m = Metrics::new(SCALE, 9.0 * SCALE, cell_h_pt * SCALE);
         {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
@@ -230,15 +277,12 @@ mod tests {
         (list, theme)
     }
 
-    /// The dock's `❯` and a committed command's `❯` in the feed have to land on the same
-    /// pen, or the input reads as a separate panel rather than as the row the feed is
-    /// about to gain.
+    /// The composer's `padding: 14px 28px 18px` — the sides are its own 28, not the
+    /// grid's inset.
     #[test]
-    fn the_prompt_lines_up_with_the_feeds_own_inset() {
-        let atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
-        let layout = crate::grid::GridLayout::bare(&atlas, 1200.0, 800.0);
-        let rect = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE };
-        assert_eq!(prompt_x(rect, layout.scale), layout.column_x(0));
+    fn the_prompt_is_inset_by_the_composers_own_padding() {
+        let rect = Rect { x: 40.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE };
+        assert_eq!(prompt_x(rect, SCALE), 40.0 + 28.0 * SCALE);
     }
 
     /// The band reserves 14 pt above the line, and `grid::card_row_y` hands that same
@@ -324,7 +368,10 @@ mod tests {
         let (home, _) = draw_at("ls -la", 0);
         assert!(caret_x(&middle) < caret_x(&end));
         assert!(caret_x(&home) < caret_x(&middle));
-        assert_eq!(caret_x(&home), caret_x(&draw_at("", 0).0));
+        // An empty command puts the caret where the composer does — a flex item after
+        // the run, one `gap` along. A cursor at 0 of a *non-empty* command is marking its
+        // first character instead, so it sits a gap to the left of that.
+        assert!(caret_x(&home) < caret_x(&draw_at("", 0).0));
     }
 
     /// A buffer is one string however many lines the editor shows it on. Line breaks

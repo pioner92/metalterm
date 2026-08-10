@@ -34,14 +34,127 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// §7's `--bg0`: the darker chrome surface the status bar is filled with.
+    /// §5.1: the sunken surface — status bar and footer, sidebar, inspector base.
     #[must_use]
     pub fn bg0(&self) -> u32 {
-        let channel = |shift: u32| {
-            let value = f32::from(((self.bg >> shift) & 0xff) as u8) * BG0_SHADE;
-            (value.round() as u32).min(0xff) << shift
-        };
-        channel(24) | channel(16) | channel(8) | 0xff
+        mix_oklab(BLACK, self.bg, share::BG0)
+    }
+
+    /// §5.1: one step *above* `bg` — titlebar and tab strip, panels and cards.
+    #[must_use]
+    pub fn bg_up(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::BG_UP)
+    }
+
+    /// §5.1: active tab, hovered row, selected palette row.
+    #[must_use]
+    pub fn bg1(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::BG1)
+    }
+
+    /// §5.1: the accent-tinted surface — input frame, approval row, agent card.
+    #[must_use]
+    pub fn accent_surface(&self) -> u32 {
+        mix_oklab(self.accent, self.bg, share::ACCENT_SURFACE)
+    }
+
+    /// §5.2's foreground tiers: body prose, arguments, the footer's path root.
+    #[must_use]
+    pub fn f2(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::F2)
+    }
+    #[must_use]
+    pub fn f3(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::F3)
+    }
+    #[must_use]
+    pub fn f4(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::F4)
+    }
+
+    /// §5.2's dim tiers. `d5` is decoration only — §5.2 measures it at ≈1.5:1 against
+    /// `--bg0`, so it is never legal for a glyph that has to be read on chrome.
+    #[must_use]
+    pub fn d2(&self) -> u32 {
+        mix_oklab(self.dim, self.bg, share::D2)
+    }
+    #[must_use]
+    pub fn d3(&self) -> u32 {
+        mix_oklab(self.dim, self.bg, share::D3)
+    }
+    #[must_use]
+    pub fn d4(&self) -> u32 {
+        mix_oklab(self.dim, self.bg, share::D4)
+    }
+    #[must_use]
+    pub fn d5(&self) -> u32 {
+        mix_oklab(self.dim, self.bg, share::D5)
+    }
+}
+
+const BLACK: u32 = 0x0000_00ff;
+
+/// `share` of `a` mixed into `b`, in **oklab** — the space §5 names for every derived
+/// colour in the app.
+///
+/// Not sRGB and not linear light. A ramp mixed in either of those darkens through a
+/// muddy middle, because neither is perceptually uniform; oklab's `L` is, which is what
+/// lets one percentage mean the same visual step on a warm near-black and on a blue-grey
+/// one. The eight worked examples §5 prints for Metalterm and Palenight all come back
+/// exact from this.
+#[must_use]
+pub fn mix_oklab(a: u32, b: u32, share: f32) -> u32 {
+    let (a, b) = (oklab(a), oklab(b));
+    let t = f64::from(share);
+    let lab = [
+        a[0] * t + b[0] * (1.0 - t),
+        a[1] * t + b[1] * (1.0 - t),
+        a[2] * t + b[2] * (1.0 - t),
+    ];
+    from_oklab(lab)
+}
+
+fn oklab(rgba: u32) -> [f64; 3] {
+    let channel = |shift: u32| srgb_to_linear(f64::from((rgba >> shift) & 0xff) / 255.0);
+    let (r, g, b) = (channel(24), channel(16), channel(8));
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    [
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    ]
+}
+
+fn from_oklab(lab: [f64; 3]) -> u32 {
+    let [big_l, a, b] = lab;
+    let l = (big_l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+    let m = (big_l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+    let s = (big_l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
+    let encode = |value: f64| {
+        let v = linear_to_srgb(value) * 255.0;
+        (v.round().clamp(0.0, 255.0)) as u32
+    };
+    (encode(4.076_741_662_1 * l - 3.307_711_591_3 * m + 0.230_969_929_2 * s) << 24)
+        | (encode(-1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s) << 16)
+        | (encode(-0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701_0 * s) << 8)
+        | 0xff
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f64) -> f64 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -49,13 +162,33 @@ const fn c(rgb: u32) -> u32 {
     (rgb << 8) | 0xff
 }
 
-/// The window chrome's darker surface — `SESSION.md` §7's `--bg0`, the footer's fill —
-/// as a share of the palette's own background.
+/// `THEMES.md` §5's ladders, as the share of the first colour mixed into `bg`.
 ///
-/// One factor for all fourteen, by decision rather than by fit: Metalterm's authored
-/// `#0b0b10 → #040406` is this ratio exactly, and every other palette takes the same
-/// step down from its own base so a new theme needs nothing added here.
-const BG0_SHADE: f32 = 0.37;
+/// Every surface and text tier outside the grid is one of these — §5 is explicit that
+/// nothing outside the grid gets a hand-picked value, so a new palette lights the whole
+/// app with no extra table to fill in.
+mod share {
+    /// §5.1 surfaces. The footer sits one step *below* `bg` and the titlebar one step
+    /// above: the eye enters the window at the top and leaves at the bottom, and a
+    /// footer that reads as a shadow keeps the feed the brightest thing on screen.
+    ///
+    /// 12 % is the whole budget. §5.1 spells out what happens past it — at 26 % the
+    /// footer reaches `#040406` on Metalterm, which is the OLED black §1 rule 1 forbids,
+    /// and the bar visually detaches from the window.
+    pub const BG0: f32 = 0.12;
+    pub const BG_UP: f32 = 0.03;
+    pub const BG1: f32 = 0.06;
+    pub const ACCENT_SURFACE: f32 = 0.07;
+
+    /// §5.2 text.
+    pub const F2: f32 = 0.82;
+    pub const F3: f32 = 0.62;
+    pub const F4: f32 = 0.52;
+    pub const D2: f32 = 0.86;
+    pub const D3: f32 = 0.70;
+    pub const D4: f32 = 0.52;
+    pub const D5: f32 = 0.34;
+}
 
 macro_rules! theme {
     ($key:literal, $name:literal, $note:literal,
@@ -86,7 +219,7 @@ pub const THEMES: [Theme; 14] = [
         "metalterm",
         "Metalterm",
         "soot, orange accent",
-        0x0b0b10,
+        0x0b0b0f,
         0xe2d8c9,
         0x75726b,
         0xffb46e,
@@ -102,7 +235,7 @@ pub const THEMES: [Theme; 14] = [
         "neutral warm grey",
         0x111114,
         0xeae7e1,
-        0x75726b,
+        0x79766f,
         0xf6f3ec,
         0xb4b0a8,
         0xd8c48d,
@@ -115,7 +248,7 @@ pub const THEMES: [Theme; 14] = [
         "amber on soot",
         0x15100c,
         0xf0e2d1,
-        0x836b5a,
+        0x897261,
         0xffb46e,
         0xd9a066,
         0xf0c674,
@@ -128,7 +261,7 @@ pub const THEMES: [Theme; 14] = [
         "cyan on ink",
         0x0a141d,
         0xd8e7f2,
-        0x5a7488,
+        0x617b8e,
         0x7ed7e0,
         0x74a8f0,
         0xe2b96b,
@@ -141,7 +274,7 @@ pub const THEMES: [Theme; 14] = [
         "violet, magenta lift",
         0x120d1b,
         0xebe0f4,
-        0x74678e,
+        0x7c6f95,
         0xd5a6ff,
         0xa7a0ff,
         0xeec384,
@@ -154,7 +287,7 @@ pub const THEMES: [Theme; 14] = [
         "green CRT glass",
         0x08130e,
         0xcbf1db,
-        0x4e7766,
+        0x557e6d,
         0x8bf0b6,
         0x84ccb3,
         0xd6cb8a,
@@ -168,7 +301,7 @@ pub const THEMES: [Theme; 14] = [
         "slate blue, low glare",
         0x161c26,
         0xdce3ee,
-        0x6d7a90,
+        0x717e94,
         0x8fb8e8,
         0x86c7d6,
         0xe2c17a,
@@ -181,7 +314,7 @@ pub const THEMES: [Theme; 14] = [
         "graphite blue",
         0x14181f,
         0xdfe4ec,
-        0x6b7585,
+        0x727b8b,
         0x86b8f0,
         0x8fd3c8,
         0xe6c07b,
@@ -220,7 +353,7 @@ pub const THEMES: [Theme; 14] = [
         "night purple, candy",
         0x1a1626,
         0xeceaf5,
-        0x77719a,
+        0x7b769e,
         0xff9ad0,
         0x9ad4f0,
         0xf2e08a,
@@ -246,7 +379,7 @@ pub const THEMES: [Theme; 14] = [
         "muted indigo pastel",
         0x1b1e2e,
         0xd9dcf0,
-        0x6f7496,
+        0x797e9f,
         0xc79ceb,
         0x8ad4f0,
         0xf0c977,
@@ -259,7 +392,7 @@ pub const THEMES: [Theme; 14] = [
         "mocha, soft pastels",
         0x1e1b29,
         0xe4dff0,
-        0x7a748f,
+        0x807a95,
         0xf0aecb,
         0x90b8f0,
         0xf0d296,
@@ -400,23 +533,58 @@ mod tests {
         assert_eq!(keys.len(), 14, "duplicate theme key");
     }
 
-    /// Metalterm is the palette `--bg0` was authored against, and one shade for all
-    /// fourteen has to reproduce it exactly.
+    /// `THEMES.md` §5 prints its ladders worked through for Metalterm and Palenight.
+    /// Every one of them, to the byte — mixed in the wrong space the surfaces land close
+    /// enough to look plausible and wrong enough to be nobody's value.
     #[test]
-    fn the_reference_palettes_chrome_shade_is_exact() {
-        let theme = by_key("metalterm").expect("no such palette");
-        assert_eq!(theme.bg, c(0x0b0b10));
-        assert_eq!(theme.bg0(), c(0x040406));
+    fn the_derived_ladders_match_the_specs_worked_examples() {
+        let metalterm = by_key("metalterm").expect("no such palette");
+        assert_eq!(metalterm.bg, c(0x0b0b0f));
+        for (got, want, token) in [
+            (metalterm.bg0(), 0x08080b, "--bg0"),
+            (metalterm.bg_up(), 0x101013, "--bgUp"),
+            (metalterm.bg1(), 0x151518, "--bg1"),
+            (metalterm.accent_surface(), 0x181516, "accent surface"),
+            (metalterm.f2(), 0xb6aea3, "--f2"),
+            (metalterm.f3(), 0x87817b, "--f3"),
+            (metalterm.f4(), 0x706c68, "--f4"),
+            (metalterm.d2(), 0x64625d, "--d2"),
+            (metalterm.d3(), 0x52504d, "--d3"),
+            (metalterm.d4(), 0x3e3d3c, "--d4"),
+            (metalterm.d5(), 0x2b2a2c, "--d5"),
+        ] {
+            assert_eq!(got, c(want), "metalterm {token}");
+        }
+
+        let palenight = by_key("palenight").expect("no such palette");
+        assert_eq!(palenight.bg, c(0x1b1e2e));
+        for (got, want, token) in [
+            (palenight.bg0(), 0x151725, "--bg0"),
+            (palenight.bg_up(), 0x202333, "--bgUp"),
+            (palenight.bg1(), 0x242838, "--bg1"),
+            (palenight.accent_surface(), 0x252639, "accent surface"),
+        ] {
+            assert_eq!(got, c(want), "palenight {token}");
+        }
     }
 
-    /// A palette the design has not named a `--bg0` for still gets one, and it is darker
-    /// than the background it came from rather than equal to it.
+    /// §5.1: "Never take a surface below `mix(#000 15 %, bg)`". A footer that reaches
+    /// OLED black detaches from the window — §1 rule 1 — and the 26 % this used to sit
+    /// at did exactly that on the reference palette.
     #[test]
-    fn an_unauthored_palette_still_has_a_chrome_shade() {
-        let theme = by_key("graphite").expect("no such palette");
+    fn no_palettes_footer_falls_to_black() {
         let luma = |c: u32| (c >> 24) + ((c >> 16) & 0xff) + ((c >> 8) & 0xff);
-        assert!(luma(theme.bg0()) < luma(theme.bg));
-        assert_eq!(theme.bg0() & 0xff, 0xff, "the chrome shade must be opaque");
+        for theme in THEMES {
+            let floor = mix_oklab(BLACK, theme.bg, 0.15);
+            assert!(
+                luma(theme.bg0()) >= luma(floor),
+                "{}'s footer {:06x} is below the 15 % floor {:06x}",
+                theme.key,
+                theme.bg0() >> 8,
+                floor >> 8
+            );
+            assert_eq!(theme.bg0() & 0xff, 0xff, "the footer must be opaque");
+        }
     }
 
     #[test]
@@ -480,48 +648,25 @@ mod tests {
         }
     }
 
-    /// `dim` is the one role that misses its own stated floor, and it does so in ten of
-    /// the fourteen palettes.
+    /// THEMES §1 rule 6: `d` on `bg` ≥ 4:1, in every palette.
     ///
-    /// THEMES §1 rule 6 asks for `d` on `bg` ≥ 4:1. Measured, the set runs 3.63–4.23,
-    /// with only Solstice, Dune and Repo clearing 4. The palette values here are the
-    /// handoff's, unmodified — this is a discrepancy in the design, reported rather than
-    /// silently corrected, because changing someone's palette to satisfy their own test
-    /// is the wrong repair.
+    /// This used to track a discrepancy rather than assert the rule — the handoff's `d`
+    /// ran 3.63–4.23 and only three palettes cleared 4, so the test pinned the count of
+    /// failures at ten so the set could not drift further while the design was asked
+    /// about it. The updated `THEMES.md` re-tuned `d` in ten palettes and raised the
+    /// floor's scope besides, and the discrepancy is gone: the assertion is the rule now.
     ///
-    /// It matters more than the small numbers suggest: rule 3 justifies the floor by the
-    /// depth pass, which drops older blocks to 58 % alpha. A `dim` that starts at 3.6:1
-    /// is well under 3:1 once scrolled back, which is exactly the "scrolled history goes
-    /// invisible" failure rule 3 is written to prevent.
-    ///
-    /// The assertion holds the line at the *measured* worst case so the set cannot drift
-    /// further while the discrepancy is open.
+    /// It matters more than the small numbers suggest. Rule 3 justifies the floor by the
+    /// depth pass, which drops older blocks to 58 % alpha — a `dim` that starts at 3.6:1
+    /// is well under 3:1 once scrolled back, which is the "scrolled history goes
+    /// invisible" failure the floor is written to prevent.
     #[test]
-    fn dim_contrast_is_tracked_against_its_measured_floor() {
-        const STATED_FLOOR: f64 = 4.0;
-        const MEASURED_FLOOR: f64 = 3.6;
-
-        let mut below = Vec::new();
+    fn every_palettes_dim_clears_its_stated_floor() {
+        const FLOOR: f64 = 4.0;
         for t in THEMES {
             let dim = Theme::contrast(t.dim, t.bg);
-            assert!(
-                dim >= MEASURED_FLOOR,
-                "{}: dim on bg is {dim:.2}:1, below even the measured floor of \
-                 {MEASURED_FLOOR}:1 — this palette got worse, not just non-conforming",
-                t.key
-            );
-            if dim < STATED_FLOOR {
-                below.push((t.key, dim));
-            }
+            assert!(dim >= FLOOR, "{}: dim on bg is {dim:.2}:1, below {FLOOR}:1", t.key);
         }
-
-        // Pinned so that fixing the palettes shows up as a test failure to update,
-        // rather than passing silently and leaving the note above stale.
-        assert_eq!(
-            below.len(),
-            10,
-            "the set of palettes missing the 4:1 dim floor changed: {below:?}"
-        );
     }
 
     /// A red gutter must never be mistakable for a green one at 2 px wide (THEMES §7).

@@ -329,16 +329,22 @@ pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 /// user typed, which is worse than clipping the continuation. The card clips.
 pub const CARD_ROWS: f64 = 1.0;
 
-/// Breathing room above and below the card's text, in points (`SESSION.md` §6: "Padding
-/// 14 / 28 / 18" — top / sides / bottom).
+/// `SESSION.md` §6, and the composer's own style: `padding: 14px 28px 18px`.
 ///
-/// Only the top and bottom live here, because only they change the band's height. The
-/// 28 pt sides are the dock element's own (`elements::dock::PAD_X_PT`) and are *not*
-/// `PAD_X_POINTS`, which is 12: the input is a surface inset from the feed, not a row of
-/// it. Reading them as the same number is what left the dock's content flush with the
-/// feed's.
+/// Only the top and bottom live here, because only they change the band's height; the
+/// sides are the dock element's own (`elements::dock::PAD_X_PT`).
 pub const CARD_TOP_PAD_POINTS: f64 = 14.0;
 pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
+
+/// The height of the dock's one row, in points.
+///
+/// **Not the grid's cell height.** The composer lays its row out as
+/// `display:flex; align-items:center`, so the row is as tall as its tallest item — the
+/// caret, at 16 px. The `❯` is 14 px and the input text 13 px, both on `line-height: 1`,
+/// and both centre against it. Sizing the row off the grid's cell instead made the band
+/// 56 pt where the design's is 48, and the extra eight went nowhere the design puts
+/// anything.
+pub const CARD_ROW_H_POINTS: f64 = 16.0;
 
 /// The band the card occupies, in points, for a given cell height in points.
 ///
@@ -347,7 +353,26 @@ pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
 /// reads as motion if the card sits somewhere the row does not.
 #[must_use]
 pub fn card_band_points(cell_h_points: f64) -> f64 {
-    cell_h_points * CARD_ROWS + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS
+    (CARD_TOP_PAD_POINTS + CARD_ROW_H_POINTS + CARD_BOTTOM_PAD_POINTS) * type_scale(cell_h_points)
+}
+
+/// The grid cell height the handoff's chrome numbers were authored at.
+///
+/// `DESIGN_TOKENS.md` §2: the grid font is a setting, **12–22 pt, default 15**, and
+/// `cellHeight = round(fontSize · 1.62)` — 24 pt at that default. Every fixed point size
+/// in `SESSION.md` §6 (the `❯` at 14, the input text at 13, the caret at 7.5 × 16) and
+/// every one of its paddings is a measurement taken from that one rendering.
+pub const DESIGN_CELL_H_POINTS: f64 = 24.0;
+
+/// How far the grid's type has been scaled from the size the chrome was drawn at.
+///
+/// The dock is sized *for* its own glyphs, so shrinking the terminal's font has to shrink
+/// the band with it. Only the cell height scaled before, leaving 32 pt of fixed padding
+/// around a 19 pt line at the smallest setting — a dock half air, and taller than it is
+/// at the design size relative to the text it holds.
+#[must_use]
+pub fn type_scale(cell_h_points: f64) -> f64 {
+    cell_h_points / DESIGN_CELL_H_POINTS
 }
 
 /// Geometry of the grid for one drawable size and font.
@@ -519,7 +544,13 @@ impl GridLayout {
     #[must_use]
     pub fn card_row_y(&self) -> f64 {
         let (top, _) = self.card_band();
-        (top + CARD_TOP_PAD_POINTS * self.scale).round()
+        (top + self.card_top_pad()).round()
+    }
+
+    /// §6's top padding, device pixels, scaled with the grid's type.
+    #[must_use]
+    pub fn card_top_pad(&self) -> f64 {
+        CARD_TOP_PAD_POINTS * type_scale(self.cell_h / self.scale) * self.scale
     }
 
     pub fn uniforms(&self) -> Uniforms {
@@ -779,11 +810,39 @@ mod tests {
         );
     }
 
+    /// The dock is sized *for* its glyphs, so the grid's font size setting has to carry
+    /// the whole band with it. Only the cell height scaled before, which left 32 pt of
+    /// fixed padding around a 19 pt line at the smallest setting — a dock that is mostly
+    /// air, and proportionally taller than the design's at every size but one.
+    #[test]
+    fn the_card_band_scales_with_the_grids_type() {
+        let design = card_band_points(DESIGN_CELL_H_POINTS);
+        // The composer's own box: `padding: 14px 28px 18px` around a 16 px row.
+        assert_eq!(design, 48.0, "the design's composer is 48 pt tall");
+
+        // Half the cell height is half the band, padding included.
+        let half = card_band_points(DESIGN_CELL_H_POINTS / 2.0);
+        assert!((half - design / 2.0).abs() < 1e-9, "{half} is not half of {design}");
+
+        // And the whole settable range keeps the same ratio to its own line.
+        for font_pt in [12.0_f64, 15.0, 22.0] {
+            let cell = (font_pt * 1.62).round();
+            let ratio = card_band_points(cell) / cell;
+            assert!(
+                (ratio - design / DESIGN_CELL_H_POINTS).abs() < 1e-9,
+                "{font_pt} pt type gives a band {ratio}× its line, not {}×",
+                design / DESIGN_CELL_H_POINTS
+            );
+        }
+    }
+
     #[test]
     fn the_card_band_uses_session_md_6s_asymmetric_padding() {
         let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
         let cell_h_points = layout.cell_h / layout.scale;
-        let expected = cell_h_points * CARD_ROWS + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS;
+        let k = type_scale(cell_h_points);
+        let expected =
+            (CARD_TOP_PAD_POINTS + CARD_ROW_H_POINTS + CARD_BOTTOM_PAD_POINTS) * k;
         assert_eq!(card_band_points(cell_h_points), expected);
     }
 

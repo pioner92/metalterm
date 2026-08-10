@@ -3,7 +3,7 @@
 //! which is a pill-based editor status *line* reachable only via the `ui status` inline
 //! command; this element is plain coloured text and is window chrome, not buffer content.
 
-use crate::elements::kit::{Kit, Rect, Role, design_alpha, rule, with_alpha};
+use crate::elements::kit::{Kit, Rect, Role, rule};
 use crate::shape::ShapeInstance;
 
 /// §7: "padding 0 / 16", "14 pt gaps", "everything 10 pt mono".
@@ -70,14 +70,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
     let left = rect.x + pad;
     let right = rect.right() - pad;
 
-    // §9's ladder: `--f2 --f3 --f4` = `mix(f 82 / 62 / 52 %, bg)`, `--d2 … --d5` =
-    // `mix(d 86 / 70 / 52 / 34 %, bg)`. A `mix()` is a browser's sRGB-space blend, so the
-    // percentages go through `design_alpha` — passed straight to the hardware they are
-    // linear-light factors and every tier comes out lighter than the mock.
-    let leaf_colour = tier(theme.fg, theme.bg, 0.82); // --f2
-    let path_colour = tier(theme.fg, theme.bg, 0.52); // --f4
-    let sep_colour = tier(theme.dim, theme.bg, 0.34); // --d5
-    let dim2 = tier(theme.dim, theme.bg, 0.86); // --d2
+    // `THEMES.md` §5.2's ladder, mixed in oklab by the palette itself. The separator is
+    // `--d4`, not `--d5`: §5.2 measures `--d5` at ≈1.5:1 against this very surface and
+    // rules it decoration only, never a mark on sunken chrome.
+    let leaf_colour = theme.f2();
+    let path_colour = theme.f4();
+    let sep_colour = theme.d4();
+    let dim2 = theme.d2();
     let ok = Role::Ok.color(&theme);
     let modified_colour = Role::Link.color(&theme); // §7's --l
 
@@ -149,11 +148,6 @@ fn split_leaf(path: &str) -> (&str, &str) {
     }
 }
 
-/// §9's `mix(colour n%, bg)`, as the browser that authored it would have blended.
-fn tier(colour: u32, bg: u32, share: f32) -> u32 {
-    with_alpha(colour, design_alpha(colour, bg, share))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +195,7 @@ mod tests {
     fn a_plain_directory_with_no_branch_draws_no_separator() {
         let plain = SessionStatus { branch: "", ..model() };
         let (list, theme) = draw_model(&plain, 900.0);
-        let sep_colour = tier(theme.dim, theme.bg, 0.34);
+        let sep_colour = theme.d4();
         // The separator only ever appears alongside a branch; an empty branch must not
         // leave a lone "│" with nothing after it.
         assert!(
@@ -225,7 +219,7 @@ mod tests {
     fn the_git_run_follows_the_path_rather_than_the_right_edge() {
         let (list, theme) = draw_model(&model(), 1600.0);
         let ok = Role::Ok.color(&theme);
-        let path_colour = tier(theme.fg, theme.bg, 0.52);
+        let path_colour = theme.f4();
         let rightmost_path = list
             .glyphs
             .iter()
@@ -251,7 +245,7 @@ mod tests {
     #[test]
     fn a_narrow_bar_still_keeps_the_path_inside_its_own_edge() {
         let (list, theme) = draw_model(&model(), 420.0);
-        let path_colour = tier(theme.fg, theme.bg, 0.52);
+        let path_colour = theme.f4();
         let rightmost = list
             .glyphs
             .iter()

@@ -3535,10 +3535,14 @@ impl Renderer {
     /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
     /// measure the flight against exactly the geometry `draw_input_dock` laid out.
     fn dock_metrics(&self) -> crate::elements::kit::Metrics {
+        // The grid's real cell, not a pair of constants. §6's point sizes were measured
+        // at the design's default 15 pt type, and the dock scales them off this cell
+        // height — hand it a fixed 16 and the chevron, the caret and the band all stay
+        // the design's size while the terminal's text shrinks around them.
         crate::elements::kit::Metrics::new(
             self.layout.scale,
-            6.0 * self.layout.scale,
-            16.0 * self.layout.scale,
+            self.layout.cell_w,
+            self.layout.cell_h,
         )
     }
 
