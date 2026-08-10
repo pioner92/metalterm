@@ -1,0 +1,217 @@
+//! Reads git status off the shell's working directory, off the render thread
+//! (`SESSION.md` §7). Never called from `mt-gpu` directly with a blocking `Command` —
+//! `GitStatusWatcher` owns the subprocess on a background thread; the caller only ever
+//! does a non-blocking channel read.
+
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GitStatus {
+    /// Empty when `cwd` is not inside a git worktree, or the branch is detached.
+    pub branch: String,
+    pub added: u32,
+    pub modified: u32,
+    pub untracked: u32,
+    pub ahead: u32,
+}
+
+/// Parses `git status --porcelain=v2 --branch` output.
+///
+/// Deliberately does not parse the `branch.upstream` line or the rename's old-path tail —
+/// SESSION.md §7 shows only the branch name and one ahead count, nothing this build has a
+/// column for.
+fn parse_porcelain_v2(output: &str) -> GitStatus {
+    let mut status = GitStatus::default();
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            if rest != "(detached)" {
+                status.branch = rest.to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            // "+<ahead> -<behind>" — only ahead has a column in §7's bar.
+            if let Some(plus) = rest.split_whitespace().next()
+                && let Some(n) = plus.strip_prefix('+')
+            {
+                status.ahead = n.parse().unwrap_or(0);
+            }
+        } else if line.starts_with("?? ") {
+            status.untracked += 1;
+        } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("2 ")) {
+            // XY is the first two bytes of the field after the type prefix.
+            let mut xy = rest.chars();
+            let x = xy.next().unwrap_or('.');
+            let y = xy.next().unwrap_or('.');
+            if x != '.' {
+                status.added += 1;
+            }
+            if y != '.' {
+                status.modified += 1;
+            }
+        }
+        // Type "u" (unmerged) lines are left uncounted: a merge conflict is rare enough,
+        // and ambiguous enough between "added" and "modified", that inventing a bucket for
+        // it is not worth the extra branch on every status refresh.
+    }
+    status
+}
+
+/// How often the background thread re-runs `git status` for the current directory, when
+/// nothing else has told it to. Matches the renderer's existing settings-file poll cadence
+/// (`SETTINGS_POLL_INTERVAL` in `mt-gpu/src/renderer.rs`) so there is one convention for
+/// "how stale is chrome allowed to be" across the codebase, not two.
+const POLL_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Polls `git status` for the shell's working directory on a background thread.
+///
+/// The render thread must never block on a subprocess spawn — a few milliseconds is
+/// enough to drop a frame at 60 Hz. `set_cwd` only sends a directory down a channel;
+/// `poll` only does a non-blocking receive. All the actual `git` invocations happen off
+/// this struct's caller's thread entirely.
+pub struct GitStatusWatcher {
+    cwd_tx: Sender<String>,
+    status_rx: Receiver<GitStatus>,
+    last_cwd: Option<String>,
+}
+
+impl GitStatusWatcher {
+    pub fn new() -> Self {
+        let (cwd_tx, cwd_rx) = mpsc::channel::<String>();
+        let (status_tx, status_rx) = mpsc::channel::<GitStatus>();
+        std::thread::spawn(move || {
+            let mut cwd: Option<String> = None;
+            loop {
+                match cwd_rx.recv_timeout(POLL_INTERVAL) {
+                    Ok(new_cwd) => cwd = Some(new_cwd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // The watcher (and its Sender) was dropped — nothing left to serve.
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                let Some(dir) = &cwd else { continue };
+                let status = run_git_status(dir);
+                // The receiver may have been dropped between the timeout firing and here
+                // (renderer teardown); a dropped-receiver `send` error just means "no one
+                // is listening any more," not a bug worth propagating.
+                let _ = status_tx.send(status);
+            }
+        });
+        Self { cwd_tx, status_rx, last_cwd: None }
+    }
+
+    /// Tells the background thread which directory to watch. A no-op when the directory
+    /// has not changed, so a session sitting still does not re-wake the thread every frame
+    /// just because the caller re-reads `cwd` from OSC 7 state each poll.
+    pub fn set_cwd(&mut self, cwd: &str) {
+        if self.last_cwd.as_deref() == Some(cwd) {
+            return;
+        }
+        self.last_cwd = Some(cwd.to_string());
+        // The background thread is still running even if this send fails (it only ever
+        // fails if the thread panicked), and the caller has no better recovery than "try
+        // again next time the cwd changes" — so the error is dropped, not propagated.
+        let _ = self.cwd_tx.send(cwd.to_string());
+    }
+
+    /// Non-blocking. `None` most calls — a new status only arrives once a second at most.
+    pub fn poll(&self) -> Option<GitStatus> {
+        self.status_rx.try_recv().ok()
+    }
+}
+
+impl Default for GitStatusWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn run_git_status(dir: &str) -> GitStatus {
+    let output = Command::new("git")
+        .args(["status", "--porcelain=v2", "--branch"])
+        .current_dir(dir)
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout))
+        }
+        // Not a git worktree, `git` missing, or any other failure: the empty status is
+        // exactly "no branch pill, no counts," which is the correct bar for a plain
+        // directory.
+        _ => GitStatus::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_branch_with_no_upstream_reports_only_its_name() {
+        let out = "# branch.oid abc123\n# branch.head main\n";
+        let status = parse_porcelain_v2(out);
+        assert_eq!(status.branch, "main");
+        assert_eq!(status.added, 0);
+        assert_eq!(status.modified, 0);
+        assert_eq!(status.untracked, 0);
+        assert_eq!(status.ahead, 0);
+    }
+
+    #[test]
+    fn ahead_count_comes_from_the_branch_ab_line() {
+        let out = "# branch.head main\n# branch.ab +2 -0\n";
+        assert_eq!(parse_porcelain_v2(out).ahead, 2);
+    }
+
+    #[test]
+    fn staged_and_unstaged_changes_are_counted_separately() {
+        // porcelain v2 ordinary entry: "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"
+        // X = staged status, Y = unstaged status; '.' means unchanged in that half.
+        let out = "# branch.head main\n\
+                    1 M. N... 100644 100644 100644 aaa bbb src/lib.rs\n\
+                    1 .M N... 100644 100644 100644 ccc ddd src/main.rs\n\
+                    1 MM N... 100644 100644 100644 eee fff src/mod.rs\n";
+        let status = parse_porcelain_v2(out);
+        assert_eq!(status.added, 2, "src/lib.rs and src/mod.rs have a staged half");
+        assert_eq!(status.modified, 2, "src/main.rs and src/mod.rs have an unstaged half");
+    }
+
+    #[test]
+    fn untracked_files_are_counted_from_the_question_mark_lines() {
+        let out = "# branch.head main\n?? scratch.log\n?? notes.txt\n";
+        assert_eq!(parse_porcelain_v2(out).untracked, 2);
+    }
+
+    #[test]
+    fn a_detached_head_reports_an_empty_branch_rather_than_a_hash() {
+        let out = "# branch.head (detached)\n";
+        assert_eq!(parse_porcelain_v2(out).branch, "");
+    }
+
+    #[test]
+    fn renamed_entries_use_the_type_2_prefix_and_still_count_as_staged() {
+        // "2 <XY> <sub> ... <path>\t<origPath>" — renames are always a staged change.
+        let out = "# branch.head main\n2 R. N... 100644 100644 100644 aaa bbb R100 new.rs\told.rs\n";
+        assert_eq!(parse_porcelain_v2(out).added, 1);
+    }
+
+    #[test]
+    fn set_cwd_on_a_non_repo_directory_eventually_reports_an_empty_branch() {
+        let dir = std::env::temp_dir();
+        let mut watcher = GitStatusWatcher::new();
+        watcher.set_cwd(dir.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut last = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = watcher.poll() {
+                last = Some(status);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            last.map(|s| s.branch),
+            Some(String::new()),
+            "a plain temp directory is not a git worktree"
+        );
+    }
+}
