@@ -1018,13 +1018,9 @@ impl Renderer {
                     self.set_font_size(size);
                 }
             }
-            // `Typography → Zoom`, landed from outside this change.
-            // Wired here only so the match stays exhaustive; the row is inert until its
-            // author finishes it.
-            // `Overlay::build` takes the zoom as a parameter, so the renderer only holds
-            // it. Clamped to the row's own range, so a hand-edited `settings.toml` cannot
-            // scale the chrome off the window.
-            Field::UiZoom => self.ui_zoom = value.as_float().unwrap_or(1.0).clamp(0.8, 2.0),
+            Field::UiZoom => {
+                self.ui_zoom = value.as_float().unwrap_or(1.0);
+            }
             Field::CursorShape => {
                 if let Some(shape) = value.as_text().and_then(CursorShape::parse) {
                     self.cursor_shape = shape;
