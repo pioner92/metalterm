@@ -52,6 +52,46 @@ pub struct RowSemantic {
     /// Non-zero OSC 133 command-block id.
     pub block: u32,
     pub flags: u8,
+    /// Inline-object tag, packed by [`row_object`]. Zero means an ordinary text row.
+    ///
+    /// Free: `u32 + u8` already padded to 8 bytes, so the `u16` costs nothing.
+    pub object: u16,
+}
+
+/// The inline-object tag carried by [`RowSemantic::object`] and, once shifted, by
+/// `RowInfo.packed` bits 16..31.
+///
+/// Bit 0 marks a row as an object's; bits 1..12 are the object's index in the
+/// [`ObjectTable`](crate::ObjectTable); bits 12..16 are which of its rows this is.
+pub mod row_object {
+    /// Set on every row an object owns, so the shader tests one bit.
+    pub const PRESENT: u16 = 1;
+    const INDEX_SHIFT: u16 = 1;
+    const INDEX_MASK: u16 = 0x7ff;
+    const SUB_SHIFT: u16 = 12;
+    const SUB_MASK: u16 = 0xf;
+
+    #[inline]
+    pub const fn pack(index: u16, sub_line: u8) -> u16 {
+        PRESENT
+            | ((index & INDEX_MASK) << INDEX_SHIFT)
+            | (((sub_line as u16) & SUB_MASK) << SUB_SHIFT)
+    }
+
+    #[inline]
+    pub const fn is_object(tag: u16) -> bool {
+        tag & PRESENT != 0
+    }
+
+    #[inline]
+    pub const fn index(tag: u16) -> u16 {
+        (tag >> INDEX_SHIFT) & INDEX_MASK
+    }
+
+    #[inline]
+    pub const fn sub_line(tag: u16) -> u8 {
+        ((tag >> SUB_SHIFT) & SUB_MASK) as u8
+    }
 }
 
 pub mod row_flags {
@@ -61,6 +101,19 @@ pub mod row_flags {
     pub const RUNNING: u8 = 1 << 3;
     pub const FAILED: u8 = 1 << 4;
     pub const COMPLETE: u8 = 1 << 5;
+}
+
+#[cfg(test)]
+mod semantic_layout_tests {
+    use super::*;
+
+    /// The object tag is free: `u32 + u8` already padded to 8, so the `u16` lands in
+    /// padding that was being paid for either way.
+    #[test]
+    fn the_object_tag_costs_no_bytes_in_row_semantic() {
+        assert_eq!(size_of::<RowSemantic>(), 8);
+        assert_eq!(align_of::<RowSemantic>(), 4);
+    }
 }
 
 pub trait GridSource {

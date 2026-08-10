@@ -9,8 +9,9 @@ use std::collections::VecDeque;
 
 use vte::{Params, Perform};
 
-use crate::screen::{Screen, ScreenMode, flags};
+use crate::screen::{Screen, ScreenMode, UnderlineStyle, flags};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
+use crate::inline::{InlineObject, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
 use crate::mouse::Tracking;
@@ -68,8 +69,21 @@ impl Pen {
         Self {
             fg: theme.fg,
             bg: DEFAULT_BG,
-            attrs: 0,
+            attrs: flags::DEFAULT_FG,
             inverse: false,
+        }
+    }
+
+    /// The attributes a cell written with this pen carries.
+    ///
+    /// [`flags::DEFAULT_FG`] is dropped under SGR 7, because an inverse cell's *fill* is
+    /// the default foreground and its ink is the background: the bit means "the `fg`
+    /// field follows the palette", and after the swap it does not.
+    fn write_attrs(self) -> u16 {
+        if self.inverse {
+            self.attrs & !flags::DEFAULT_FG
+        } else {
+            self.attrs
         }
     }
 
@@ -85,8 +99,53 @@ impl Pen {
 }
 
 /// Mutable terminal state, separate from the parser so `vte` can borrow it.
+/// Decodes `%XX` escapes in an OSC 7 path.
+///
+/// Shells percent-encode anything outside the unreserved set, so a directory with a
+/// space arrives as `%20` and would otherwise be shown, and used, verbatim. Invalid
+/// escapes are left as written rather than dropped — a path is more useful slightly
+/// wrong than silently shortened.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Caret shape an application asked for with DECSCUSR.
+///
+/// Duplicated rather than shared with `mt_gpu::motion::CursorShape`: `mt-core` is the
+/// model and owns no Apple dependency, and the renderer's enum carries presentation
+/// concerns this one has no business knowing. The renderer maps between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Underline,
+    Bar,
+}
+
 pub struct TermState {
     pub screen: Screen,
+    /// Inline objects placed in this session's output (OUTPUT_ELEMENTS §5).
+    pub objects: ObjectTable,
+    /// The oldest line the object table has already been trimmed to, so a boundary that
+    /// has not moved costs one comparison rather than a walk.
+    objects_trimmed_to: u64,
     pub theme: Theme,
     ansi: [u32; 16],
     /// Saved primary-screen contents while the alternate screen is active.
@@ -115,6 +174,24 @@ pub struct TermState {
     pub mouse: Tracking,
     /// The most recent OSC 52 clipboard request, for the shell to act on.
     pub clipboard_request: Option<String>,
+    /// Bytes owed to the child in answer to a query — DA, DSR.
+    ///
+    /// Buffered here rather than written straight out, for the reason the whole crate is
+    /// split this way: `TermState` is the model and has no pty, which is what lets every
+    /// one of these be tested without spawning a shell. The session drains it once per
+    /// batch, the same shape [`Self::clipboard_request`] already uses.
+    ///
+    /// Answering matters more than it looks. We advertise `TERM=xterm-256color`, which
+    /// promises a reply; `readline` asks for the cursor position to work out where a
+    /// prompt wrapped, and a program that gets no answer either mis-wraps or waits out
+    /// its timeout.
+    pub reply: Vec<u8>,
+    /// DECSCUSR. `None` until an application asks, so the user's own setting stands.
+    pub cursor_shape: Option<CursorShape>,
+    /// DECSCUSR's blink bit. `None` for the same reason.
+    pub cursor_blink: Option<bool>,
+    /// Working directory last reported by OSC 7.
+    pub cwd: Option<String>,
     /// The hyperlink OSC 8 last opened, or `None` between links.
     ///
     /// Tracked but not yet stored per cell: that needs an id in `Cell` or a side table
@@ -142,6 +219,8 @@ impl TermState {
     pub fn with_theme(cols: u16, rows: u16, theme: Theme) -> Self {
         Self {
             screen: Screen::new(cols.max(1), rows.max(1), theme.fg),
+            objects: ObjectTable::default(),
+            objects_trimmed_to: 0,
             theme,
             ansi: theme.ansi(),
             saved_primary: None,
@@ -159,6 +238,10 @@ impl TermState {
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
+            reply: Vec::new(),
+            cursor_shape: None,
+            cursor_blink: None,
+            cwd: None,
             link: None,
             bracketed_paste: false,
             application_cursor: false,
@@ -332,22 +415,53 @@ impl TermState {
             match p.first().copied().unwrap_or(0) {
                 0 => self.pen = Pen::new(&self.theme),
                 1 => self.pen.attrs |= flags::BOLD,
+                2 => self.pen.attrs |= flags::DIM,
                 3 => self.pen.attrs |= flags::ITALIC,
-                4 => self.pen.attrs |= flags::UNDERLINE,
+                // `4` alone is a single underline; `4:n` selects a style, and `4:0`
+                // turns it off — which is why this cannot just OR the flag in.
+                4 => {
+                    self.pen.attrs &= !flags::UNDERLINE_STYLE_MASK;
+                    match p.get(1).copied() {
+                        Some(0) => self.pen.attrs &= !flags::UNDERLINE,
+                        Some(n) => match UnderlineStyle::from_param(n) {
+                            Some(style) => {
+                                self.pen.attrs |= flags::UNDERLINE | style.bits();
+                            }
+                            // An unknown style is still an underline: dropping it would
+                            // lose the fact that the text is marked at all.
+                            None => self.pen.attrs |= flags::UNDERLINE,
+                        },
+                        None => self.pen.attrs |= flags::UNDERLINE,
+                    }
+                }
+                53 => self.pen.attrs |= flags::OVERLINE,
+                55 => self.pen.attrs &= !flags::OVERLINE,
                 7 => self.pen.inverse = true,
                 9 => self.pen.attrs |= flags::STRIKE,
-                22 => self.pen.attrs &= !flags::BOLD,
+                // ECMA-48 calls 22 "normal intensity": it clears faint as well as bold,
+                // and a terminal that only clears bold leaves text dim for the rest of
+                // the line.
+                22 => self.pen.attrs &= !(flags::BOLD | flags::DIM),
                 23 => self.pen.attrs &= !flags::ITALIC,
-                24 => self.pen.attrs &= !flags::UNDERLINE,
+                24 => self.pen.attrs &= !(flags::UNDERLINE | flags::UNDERLINE_STYLE_MASK),
                 27 => self.pen.inverse = false,
                 29 => self.pen.attrs &= !flags::STRIKE,
-                n @ 30..=37 => self.pen.fg = self.ansi[(n - 30) as usize],
+                // An explicit foreground stops following the palette; SGR 39 puts it
+                // back. That pair is the whole lifetime of `DEFAULT_FG`.
+                n @ 30..=37 => {
+                    self.pen.fg = self.ansi[(n - 30) as usize];
+                    self.pen.attrs &= !flags::DEFAULT_FG;
+                }
                 38 => {
                     if let Some(c) = extended_colour(p, &mut iter, &self.theme) {
                         self.pen.fg = c;
+                        self.pen.attrs &= !flags::DEFAULT_FG;
                     }
                 }
-                39 => self.pen.fg = self.theme.fg,
+                39 => {
+                    self.pen.fg = self.theme.fg;
+                    self.pen.attrs |= flags::DEFAULT_FG;
+                }
                 n @ 40..=47 => self.pen.bg = self.ansi[(n - 40) as usize],
                 48 => {
                     if let Some(c) = extended_colour(p, &mut iter, &self.theme) {
@@ -355,7 +469,10 @@ impl TermState {
                     }
                 }
                 49 => self.pen.bg = DEFAULT_BG,
-                n @ 90..=97 => self.pen.fg = self.ansi[(n - 90 + 8) as usize],
+                n @ 90..=97 => {
+                    self.pen.fg = self.ansi[(n - 90 + 8) as usize];
+                    self.pen.attrs &= !flags::DEFAULT_FG;
+                }
                 n @ 100..=107 => self.pen.bg = self.ansi[(n - 100 + 8) as usize],
                 _ => {}
             }
@@ -429,7 +546,7 @@ impl Perform for Performer<'_> {
         }
 
         let (fg, bg) = t.pen.resolved(&t.theme);
-        let (col, row, attrs, now) = (t.col, t.row, t.pen.attrs, t.now_ms);
+        let (col, row, attrs, now) = (t.col, t.row, t.pen.write_attrs(), t.now_ms);
         if wide {
             t.screen.put_wide(col, row, c, fg, bg, attrs, now);
         } else {
@@ -490,6 +607,58 @@ impl Perform for Performer<'_> {
         let bg = t.pen.resolved(&t.theme).1;
 
         match action {
+            // Primary DA. We answer as a VT220 that does ANSI colour and nothing we
+            // cannot back up: no `4` (sixel) and no `9`, because claiming a capability we
+            // have not implemented is worse than staying quiet — the program then sends
+            // sequences we drop on the floor.
+            'c' if intermediates.is_empty() => t.reply.extend_from_slice(b"\x1b[?62;22c"),
+            // Secondary DA: terminal id 0, firmware = our own version, no cartridge.
+            'c' if intermediates == b">" => {
+                let version = env!("CARGO_PKG_VERSION")
+                    .split('.')
+                    .next()
+                    .and_then(|major| major.parse::<u16>().ok())
+                    .unwrap_or(0);
+                t.reply
+                    .extend_from_slice(format!("\x1b[>0;{version};1c").as_bytes());
+            }
+            'n' if intermediates.is_empty() => match arg(0, 0) {
+                // DSR: the terminal is fine.
+                5 => t.reply.extend_from_slice(b"\x1b[0n"),
+                // CPR. One-based, and the *deferred* wrap column is reported as the
+                // column the cursor is still on — which is what `readline` needs to work
+                // out whether the prompt wrapped.
+                6 => t
+                    .reply
+                    .extend_from_slice(format!("\x1b[{};{}R", t.row + 1, t.col + 1).as_bytes()),
+                _ => {}
+            },
+            // DECXCPR — the private form, which also reports the page.
+            'n' if intermediates == b"?" && arg(0, 0) == 6 => t
+                .reply
+                .extend_from_slice(format!("\x1b[?{};{};1R", t.row + 1, t.col + 1).as_bytes()),
+            // DECSCUSR. `0` means "back to the terminal's own default", which is the
+            // user's setting — hence `None` rather than a hard-coded block.
+            'q' if intermediates == b" " => {
+                // Read raw, not through `arg`: that helper treats 0 as "absent" and
+                // substitutes the default, and 0 is a meaningful DECSCUSR value.
+                let param = params
+                    .iter()
+                    .next()
+                    .and_then(|p| p.first().copied())
+                    .unwrap_or(1);
+                let (shape, blink) = match param {
+                    1 => (Some(CursorShape::Block), Some(true)),
+                    2 => (Some(CursorShape::Block), Some(false)),
+                    3 => (Some(CursorShape::Underline), Some(true)),
+                    4 => (Some(CursorShape::Underline), Some(false)),
+                    5 => (Some(CursorShape::Bar), Some(true)),
+                    6 => (Some(CursorShape::Bar), Some(false)),
+                    _ => (None, None),
+                };
+                t.cursor_shape = shape;
+                t.cursor_blink = blink;
+            }
             'A' => {
                 t.row = t.row.saturating_sub(arg(0, 1));
                 t.wrap_pending = false;
@@ -681,6 +850,20 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
+            // OSC 7: the shell reports its working directory as a file URL. Only the
+            // path is kept — the host is the shell's own idea of where it is, and over
+            // ssh it names a machine whose paths mean nothing here.
+            b"7" => {
+                let Some(raw) = params.get(1) else { return };
+                let Ok(text) = std::str::from_utf8(raw) else {
+                    return;
+                };
+                if let Some(rest) = text.strip_prefix("file://")
+                    && let Some(slash) = rest.find('/')
+                {
+                    t.cwd = Some(percent_decode(&rest[slash..]));
+                }
+            }
             b"8" => {
                 // `OSC 8 ; params ; uri ST`. The uri is remembered as the pen's link
                 // and cleared by an empty one, exactly like an SGR attribute — which is
@@ -745,6 +928,8 @@ impl Term {
         self.state.now_ms = now_ms;
         let mut performer = Performer(&mut self.state);
         self.parser.advance(&mut performer, bytes);
+        // Once per batch, not once per scrolled line — see `trim_objects`.
+        self.trim_objects();
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -765,6 +950,113 @@ impl Term {
 
     pub fn semantic_phase(&self) -> SemanticPhase {
         self.state.semantic.phase()
+    }
+
+    /// Bounds the scrollback, for tests that need history to actually fall off — and for
+    /// the Shell section's one row.
+    pub fn set_history_limit(&mut self, lines: usize) {
+        self.state.screen.set_scrollback_limit(lines);
+    }
+
+    /// Drops the history and leaves the live screen alone.
+    pub fn clear_history(&mut self) {
+        self.state.screen.clear_history();
+    }
+
+    /// `⌘K`: clears the screen *and* the history, keeping the row the caret is on.
+    ///
+    /// The row is kept because it is the prompt the shell has already drawn — erasing it
+    /// too would leave an empty window with a live shell behind it and no way to know
+    /// that. This is what every terminal's "clear buffer" does, and it is deliberately
+    /// not `clear(1)`: that scrolls the screen into history rather than dropping it, so
+    /// the text is still one `⇧⌘↑` away.
+    ///
+    /// A no-op on the alternate screen. There is no history there to drop, and wiping an
+    /// application's own canvas would leave `vim` drawing into a hole it has no reason to
+    /// repaint.
+    pub fn clear_screen_and_history(&mut self) {
+        if self.state.screen.mode() == ScreenMode::Alternate {
+            return;
+        }
+        let bg = self.state.pen.resolved(&self.state.theme).1;
+        let (cols, rows) = (self.state.cols(), self.state.rows());
+        let row = self.state.row;
+        if row > 0 {
+            // Through the state's own wrapper, so the absolute-line counter inline
+            // objects are keyed by moves with it.
+            self.state.scroll_up(0, rows.saturating_sub(1), row, bg);
+        }
+        for below in 1..rows {
+            self.state.screen.erase_cells(below, 0, cols, bg);
+        }
+        self.state.screen.clear_history();
+        self.state.row = 0;
+    }
+
+    /// Switches the palette live (`SETTINGS.md` §6, Live).
+    ///
+    /// Three things move: the ANSI table future output resolves against, the pen, and
+    /// every cell already on screen whose foreground is the default. Everything a
+    /// program chose by name keeps the colour it asked for — see
+    /// [`Screen::retint_default_fg`](crate::Screen::retint_default_fg).
+    ///
+    /// The change is a cut, not a cross-fade. §6 asks for an interpolation; interpolating
+    /// would mean walking every cell in the scrollback once per frame for the length of
+    /// the curve, and that is not a trade this renderer makes for a colour change the
+    /// user just asked for explicitly.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.state.theme = theme;
+        self.state.ansi = theme.ansi();
+        // The same test the cells get, not a colour comparison: `DEFAULT_FG` is the bit
+        // that means "this follows the palette". Comparing `pen.fg` against the old
+        // theme's would also move a `38;2` colour a program had asked for by number that
+        // happened to collide with it — which is exactly what THEMES §6 forbids.
+        if self.state.pen.attrs & flags::DEFAULT_FG != 0 {
+            self.state.pen.fg = theme.fg;
+        }
+        self.state.screen.retint_default_fg(theme.fg);
+    }
+
+    #[must_use]
+    pub fn theme(&self) -> &Theme {
+        &self.state.theme
+    }
+
+    /// Anchors an inline object at the absolute line the cursor is on, and returns its
+    /// index.
+    ///
+    /// The caller reserves the rows first, by writing `object.rows` newlines: they are
+    /// real grid rows, so scrollback, folding and block navigation need no special case
+    /// and the object scrolls with the output that produced it (§5).
+    pub fn place_object(&mut self, line: u64, object: InlineObject) -> u16 {
+        self.state.objects.insert(line, object)
+    }
+
+    /// The absolute line the cursor is on — where the next object would be anchored.
+    pub fn cursor_line(&self) -> u64 {
+        self.state.viewport_line + u64::from(self.state.row)
+    }
+
+    pub fn objects(&self) -> &ObjectTable {
+        &self.state.objects
+    }
+
+    /// Drops objects whose last row has fallen out of history.
+    ///
+    /// Called once per `advance`, not once per scrolled line: the boundary is an `O(1)`
+    /// comparison, and the table is only walked when it has actually moved. An empty
+    /// table — every session that never places an element — costs one `is_empty`.
+    fn trim_objects(&mut self) {
+        if self.state.objects.is_empty() {
+            return;
+        }
+        let reach = self.state.screen.scrollback_len() as u64 + u64::from(self.state.screen.rows());
+        let oldest = self.state.viewport_line.saturating_sub(reach);
+        if oldest <= self.state.objects_trimmed_to {
+            return;
+        }
+        self.state.objects.trim_before(oldest);
+        self.state.objects_trimmed_to = oldest;
     }
 
     pub fn command_blocks(&self) -> &VecDeque<CommandBlock> {
@@ -790,25 +1082,32 @@ impl GridSource for Term {
             return RowSemantic::default();
         }
         let line = self.state.viewport_line + u64::from(row);
+        // An object's rows are tagged whether or not a command block covers them: the
+        // tag is what tells the renderer not to treat them as text.
+        let object = row_tag_for(&self.state.objects, line);
+        let idle = RowSemantic {
+            object,
+            ..RowSemantic::default()
+        };
         let Some(block) = self
             .command_blocks()
             .iter()
             .rev()
             .find(|block| block.prompt_start.line <= line)
         else {
-            return RowSemantic::default();
+            return idle;
         };
         let cursor = self.state.semantic_point();
         let end = block.finished_at.unwrap_or(cursor);
         if line > end.line {
-            return RowSemantic::default();
+            return idle;
         }
         // `B` is emitted immediately after the prompt, before the user has entered
         // anything. Treat that zero-length input range as idle so an empty terminal
         // does not show a command gutter beside the prompt.
         if !block.is_complete() && block.output_start.is_none() && block.input_start == Some(cursor)
         {
-            return RowSemantic::default();
+            return idle;
         }
 
         let mut flags = 0;
@@ -832,6 +1131,7 @@ impl GridSource for Term {
         RowSemantic {
             block: block.id,
             flags,
+            object,
         }
     }
 }
@@ -840,8 +1140,96 @@ impl GridSource for Term {
 mod osc_and_mouse_tests {
     use super::*;
 
+    /// The rows an element reserves are **real grid rows**: they carry the object's tag,
+    /// they scroll with the output around them, and the cursor ends below them so the
+    /// next thing written does not land inside the element.
+    ///
+    /// Exercised through `Term` directly — `Session::place_element` is the same three
+    /// calls with a pty attached.
+    #[test]
+    fn placing_an_element_reserves_whole_rows_and_leaves_the_cursor_below() {
+        let mut term = Term::new(30, 10);
+        feed(&mut term, "$ ui table");
+
+        let before = term.cursor_line();
+        term.advance(b"\r\n", 0);
+        let anchor = term.cursor_line();
+        for _ in 0..3 {
+            term.advance(b"\r\n", 0);
+        }
+        term.place_object(anchor, InlineObject { kind: 11, rows: 3 });
+
+        assert!(anchor > before, "the element did not start on a fresh line");
+        assert_eq!(term.cursor_line(), anchor + 3, "the cursor is not below the element");
+
+        // Exactly the reserved lines carry the tag.
+        assert!(term.objects().at(anchor).is_some());
+        assert!(term.objects().at(anchor + 2).is_some());
+        assert!(
+            term.objects().at(anchor + 3).is_none(),
+            "the tag ran past the rows the element reserved"
+        );
+        assert!(term.objects().at(before).is_none(), "the prompt line was claimed");
+    }
+
+    /// §5: an inline object lives at an absolute line, so it must die when that line
+    /// falls out of history — and **not before**. `ObjectTable::trim_before` has existed
+    /// since P1.4 with nothing calling it; this is the caller.
+    #[test]
+    fn an_object_is_dropped_once_its_last_row_leaves_history() {
+        let mut term = Term::new(20, 3);
+        term.set_history_limit(4);
+
+        let anchor = term.cursor_line();
+        term.place_object(anchor, InlineObject { kind: 1, rows: 2 });
+        assert_eq!(term.objects().len(), 1);
+
+        // Reach is 3 visible rows plus 4 of history — seven lines. The object sits on
+        // lines 0..=1, so the viewport has to pass line 8 before its *last* row falls
+        // out; thirty is comfortably past.
+        for _ in 0..30 {
+            feed(&mut term, "x\r\n");
+        }
+        assert_eq!(
+            term.objects().len(),
+            0,
+            "the object outlived the lines it was anchored to"
+        );
+    }
+
+    /// The other half of the rule: an object still partly reachable must survive, or a
+    /// half-scrolled element would vanish while still on screen.
+    #[test]
+    fn an_object_still_within_reach_survives_trimming() {
+        let mut term = Term::new(20, 3);
+        term.set_history_limit(8);
+
+        let anchor = term.cursor_line();
+        term.place_object(anchor, InlineObject { kind: 1, rows: 4 });
+        for _ in 0..3 {
+            feed(&mut term, "x\r\n");
+        }
+        assert_eq!(term.objects().len(), 1, "an object in reach was trimmed");
+    }
+
+    /// The hot path: trimming must cost nothing when there is nothing to trim, which is
+    /// every session that never places an object.
+    #[test]
+    fn trimming_an_empty_table_touches_nothing() {
+        let mut term = Term::new(20, 3);
+        term.set_history_limit(4);
+        for _ in 0..200 {
+            feed(&mut term, "x\r\n");
+        }
+        assert!(term.objects().is_empty());
+    }
+
     fn feed(t: &mut Term, text: &str) {
         t.advance(text.as_bytes(), 1000);
+    }
+
+    fn term(cols: u16, rows: u16) -> Term {
+        Term::new(cols, rows)
     }
 
     #[test]
@@ -869,6 +1257,227 @@ mod osc_and_mouse_tests {
         let mut t = Term::new(20, 5);
         feed(&mut t, "\x1b[?1000;1002;1006h");
         assert!(t.state.mouse.buttons && t.state.mouse.drag && t.state.mouse.sgr);
+    }
+
+    /// We advertise `TERM=xterm-256color`, which promises an answer. A terminal that
+    /// stays silent makes `readline` mis-wrap prompts and makes some TUIs wait out a
+    /// timeout on startup — so the reply existing at all is the property under test.
+    #[test]
+    fn primary_da_answers_as_a_vt220_with_ansi_colour() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[c");
+        assert_eq!(t.state.reply, b"\x1b[?62;22c");
+    }
+
+    /// Sixel is parameter 4 and we have not implemented it. Claiming it would make
+    /// programs send image data we drop, which is worse than not claiming it.
+    #[test]
+    fn primary_da_claims_nothing_we_cannot_do() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[c");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        let params: Vec<&str> = reply
+            .trim_start_matches("\x1b[?")
+            .trim_end_matches('c')
+            .split(';')
+            .collect();
+        assert!(!params.contains(&"4"), "sixel claimed but not implemented: {reply}");
+    }
+
+    #[test]
+    fn secondary_da_reports_a_terminal_id_and_a_version() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[>c");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert!(reply.starts_with("\x1b[>0;"), "got {reply:?}");
+        assert!(reply.ends_with("c"), "got {reply:?}");
+    }
+
+    #[test]
+    fn device_status_reports_ok() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[5n");
+        assert_eq!(t.state.reply, b"\x1b[0n");
+    }
+
+    /// One-based, row first. `readline` divides by the width to find where a prompt
+    /// wrapped, so an off-by-one here misplaces every wrapped prompt on the machine.
+    #[test]
+    fn cursor_position_is_reported_one_based() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[5;9H\x1b[6n");
+        assert_eq!(t.state.reply, b"\x1b[5;9R");
+    }
+
+    #[test]
+    fn the_private_cursor_report_carries_a_page() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[2;3H\x1b[?6n");
+        assert_eq!(t.state.reply, b"\x1b[?2;3;1R");
+    }
+
+    #[test]
+    fn replies_accumulate_in_order() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[5n\x1b[c");
+        assert_eq!(t.state.reply, b"\x1b[0n\x1b[?62;22c");
+    }
+
+    /// `vim` sets a bar in insert mode and a block in normal mode. Without DECSCUSR the
+    /// caret never changes, which is the visible half of this feature.
+    #[test]
+    fn decscusr_sets_the_shape_and_the_blink() {
+        for (param, shape, blink) in [
+            (1, CursorShape::Block, true),
+            (2, CursorShape::Block, false),
+            (3, CursorShape::Underline, true),
+            (4, CursorShape::Underline, false),
+            (5, CursorShape::Bar, true),
+            (6, CursorShape::Bar, false),
+        ] {
+            let mut t = term(80, 24);
+            feed(&mut t, &format!("\x1b[{param} q"));
+            assert_eq!(t.state.cursor_shape, Some(shape), "param {param}");
+            assert_eq!(t.state.cursor_blink, Some(blink), "param {param}");
+        }
+    }
+
+    /// `0` means "the terminal's own default", which is the *user's* setting — so it
+    /// clears the override rather than picking a shape of its own.
+    #[test]
+    fn decscusr_zero_returns_the_caret_to_the_user_setting() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[5 q");
+        assert_eq!(t.state.cursor_shape, Some(CursorShape::Bar));
+        feed(&mut t, "\x1b[0 q");
+        assert_eq!(t.state.cursor_shape, None, "0 must not pick a shape itself");
+    }
+
+    #[test]
+    fn a_bare_q_without_the_space_is_not_decscusr() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[2q");
+        assert_eq!(t.state.cursor_shape, None, "DECSCUSR needs the SP intermediate");
+    }
+
+    #[test]
+    fn osc_7_records_the_working_directory() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7;file://host/Users/alex/src\x07");
+        assert_eq!(t.state.cwd.as_deref(), Some("/Users/alex/src"));
+    }
+
+    /// Shells percent-encode anything outside the unreserved set, so a directory with a
+    /// space arrives as `%20`.
+    #[test]
+    fn osc_7_decodes_percent_escapes() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7;file://host/Users/alex/my%20code\x07");
+        assert_eq!(t.state.cwd.as_deref(), Some("/Users/alex/my code"));
+    }
+
+    #[test]
+    fn osc_7_ignores_something_that_is_not_a_file_url() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7;https://example.com/x\x07");
+        assert_eq!(t.state.cwd, None);
+    }
+
+    #[test]
+    fn sgr_2_is_a_real_faint_attribute() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[2mx");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert!(cell.flags & flags::DIM != 0, "SGR 2 set no faint flag");
+    }
+
+    /// ECMA-48 calls 22 "normal intensity" — it clears faint as well as bold. Clearing
+    /// only bold leaves the rest of the line dim.
+    #[test]
+    fn sgr_22_clears_faint_as_well_as_bold() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[1;2m\x1b[22mx");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert_eq!(cell.flags & (flags::BOLD | flags::DIM), 0);
+    }
+
+    #[test]
+    fn every_underline_style_is_parsed() {
+        for (param, want) in [
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (3, UnderlineStyle::Curly),
+            (4, UnderlineStyle::Dotted),
+            (5, UnderlineStyle::Dashed),
+        ] {
+            let mut t = term(80, 24);
+            feed(&mut t, &format!("\x1b[4:{param}mx"));
+            let cell = t.state.screen.cell(0, 0).unwrap();
+            assert!(cell.flags & flags::UNDERLINE != 0, "4:{param} set no underline");
+            assert_eq!(UnderlineStyle::from_flags(cell.flags), want, "4:{param}");
+        }
+    }
+
+    /// A bare SGR 4 carries no sub-parameter. Reading it back as `Single` is what keeps
+    /// every consumer free of a special case.
+    #[test]
+    fn a_bare_underline_reads_back_as_single() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4mx");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert!(cell.flags & flags::UNDERLINE != 0);
+        assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
+    }
+
+    /// `4:0` is off, not a style — so it cannot simply OR the flag in.
+    #[test]
+    fn underline_zero_turns_it_off() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4:3m\x1b[4:0mx");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert_eq!(cell.flags & flags::UNDERLINE, 0, "4:0 must clear the underline");
+    }
+
+    /// An unknown style still means "this text is marked". Dropping it would lose that.
+    #[test]
+    fn an_unknown_underline_style_still_underlines() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4:9mx");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert!(cell.flags & flags::UNDERLINE != 0);
+        assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
+    }
+
+    /// SGR 24 has to take the style with it, or the next bare `4` inherits a curl.
+    #[test]
+    fn sgr_24_clears_the_style_as_well_as_the_flag() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4:3m\x1b[24m\x1b[4mx");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert_eq!(
+            UnderlineStyle::from_flags(cell.flags),
+            UnderlineStyle::Single,
+            "a curl leaked through 24 into the next plain underline"
+        );
+    }
+
+    #[test]
+    fn overline_is_set_and_cleared() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[53mx\x1b[55my");
+        assert!(t.state.screen.cell(0, 0).unwrap().flags & flags::OVERLINE != 0);
+        assert_eq!(t.state.screen.cell(1, 0).unwrap().flags & flags::OVERLINE, 0);
+    }
+
+    /// The style lives in bits the mask has to carry, or it is stripped on write — the
+    /// mistake `DIM` already made once in this file.
+    #[test]
+    fn the_style_bits_survive_the_attribute_mask() {
+        assert_eq!(
+            crate::screen::ATTR_MASK & flags::UNDERLINE_STYLE_MASK,
+            flags::UNDERLINE_STYLE_MASK
+        );
+        assert_eq!(crate::screen::ATTR_MASK & flags::OVERLINE, flags::OVERLINE);
     }
 
     #[test]
@@ -1211,6 +1820,139 @@ mod tests {
         feed(&mut t, "\x1b[31mR\x1b[0mN");
         assert_eq!(t.cell(0, 0).unwrap().fg, default_theme().ansi()[1]);
         assert_eq!(t.cell(1, 0).unwrap().fg, default_theme().fg);
+    }
+
+    /// `⌘K` keeps the prompt row and takes everything else — screen and history both.
+    #[test]
+    fn clearing_keeps_the_caret_row_and_drops_the_rest() {
+        let mut t = term(20, 6);
+        feed(&mut t, "one\r\ntwo\r\nthree\r\nprompt$ ");
+        t.clear_screen_and_history();
+
+        assert_eq!(line(&t, 0), "prompt$", "the caret's row did not survive");
+        for row in 1..6 {
+            assert_eq!(line(&t, row), "", "row {row} was not cleared");
+        }
+        assert_eq!(t.cursor().1, 0, "the caret did not move to the top");
+    }
+
+    /// And it takes the scrollback with it — that is the whole difference from `clear(1)`,
+    /// which only scrolls the screen out of sight.
+    #[test]
+    fn clearing_drops_the_scrollback_too() {
+        let mut t = term(20, 3);
+        feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        assert!(t.state.screen.scrollback_len() > 0, "nothing scrolled off");
+        t.clear_screen_and_history();
+        assert_eq!(t.state.screen.scrollback_len(), 0);
+    }
+
+    /// An application owns the alternate screen. Wiping it would leave `vim` drawing into
+    /// a hole it has no reason to repaint.
+    #[test]
+    fn clearing_leaves_the_alternate_screen_alone() {
+        let mut t = term(20, 3);
+        feed(&mut t, "\x1b[?1049h");
+        feed(&mut t, "editor");
+        t.clear_screen_and_history();
+        assert_eq!(line(&t, 0), "editor");
+    }
+
+    /// `SETTINGS.md` §6, Live: a theme change repaints the text that was following the
+    /// palette and leaves alone the text that was not.
+    #[test]
+    fn a_theme_change_moves_default_text_and_only_default_text() {
+        let ember = crate::THEMES
+            .iter()
+            .find(|t| t.key == "ember")
+            .copied()
+            .unwrap();
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[31mR\x1b[0mN\x1b[38;2;10;20;30mE");
+        t.set_theme(ember);
+
+        assert_eq!(
+            t.cell(1, 0).unwrap().fg,
+            ember.fg,
+            "default-foreground text did not follow the palette"
+        );
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            default_theme().ansi()[1],
+            "an ANSI-coloured run was repainted"
+        );
+        assert_eq!(
+            t.cell(2, 0).unwrap().fg,
+            pack(10, 20, 30),
+            "a 38;2 colour was repainted — THEMES §6 says an exact colour is exact"
+        );
+    }
+
+    /// The pen follows the palette by its **bit**, not by a colour comparison. A `38;2`
+    /// that happens to equal the old theme's foreground is still a colour the program
+    /// asked for by number, and THEMES §6 says an exact colour is exact.
+    #[test]
+    fn a_pen_holding_an_exact_colour_equal_to_the_old_default_is_not_moved() {
+        let ember = crate::THEMES
+            .iter()
+            .find(|t| t.key == "ember")
+            .copied()
+            .unwrap();
+        let before = default_theme().fg;
+        // `0xRRGGBBAA` — the alpha is the *low* byte, so the channels sit at 24/16/8.
+        // Reading them from 16/8/0 builds a colour one byte out of phase, and the test
+        // then asserts against a value nothing ever wrote.
+        let (r, g, b) = (
+            (before >> 24) & 0xff,
+            (before >> 16) & 0xff,
+            (before >> 8) & 0xff,
+        );
+
+        let mut t = term(10, 2);
+        feed(&mut t, &format!("\x1b[38;2;{r};{g};{b}m"));
+        t.set_theme(ember);
+        feed(&mut t, "x");
+
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            before,
+            "an exact colour was repainted because it matched the old default"
+        );
+    }
+
+    /// And the other half: a pen that really is on the default has to move with it, or
+    /// everything typed after a theme change comes out in the old palette.
+    #[test]
+    fn a_default_pen_follows_the_palette() {
+        let ember = crate::THEMES
+            .iter()
+            .find(|t| t.key == "ember")
+            .copied()
+            .unwrap();
+        let mut t = term(10, 2);
+        t.set_theme(ember);
+        feed(&mut t, "x");
+        assert_eq!(t.cell(0, 0).unwrap().fg, ember.fg);
+    }
+
+    /// The bit has to survive the trip into history, or a theme change would leave the
+    /// scrollback on the old palette while the live screen moved.
+    #[test]
+    fn scrolled_off_default_text_follows_the_palette_too() {
+        let ember = crate::THEMES
+            .iter()
+            .find(|t| t.key == "ember")
+            .copied()
+            .unwrap();
+        let mut t = term(10, 2);
+        feed(&mut t, "old\r\n\r\n\r\n\r\n");
+        assert!(t.state.screen.scrollback_len() > 0, "nothing scrolled off");
+        t.set_theme(ember);
+        t.state
+            .screen
+            .scroll_view(t.state.screen.scrollback_len() as isize);
+        let cell = crate::GridSource::cell(&t.state.screen, 0, 0).expect("the stored line");
+        assert_eq!(cell.fg, ember.fg);
     }
 
     #[test]

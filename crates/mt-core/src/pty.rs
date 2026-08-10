@@ -35,7 +35,24 @@ impl Pty {
         // another parent thread may own libc/Rust allocator locks; only async-signal-
         // safe calls are legal in the child until exec.
         let exec = ShellExec::from_environment()?;
-        let argv = [exec.argv0.as_ptr(), std::ptr::null()];
+        // Built before the fork with everything else — after it, allocating is not legal.
+        // `--rcfile` replaces the file an interactive non-login bash would read
+        // (`~/.bashrc`); the wrapper sources the user's own back. Built before the fork
+        // with everything else — after it, allocating is not legal.
+        let rcflag = CString::new("--rcfile").expect("static flag has no NUL");
+        let rcpath = exec
+            .rcfile
+            .as_ref()
+            .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
+        let argv: Vec<*const libc::c_char> = match &rcpath {
+            Some(path) => vec![
+                exec.argv0.as_ptr(),
+                rcflag.as_ptr(),
+                path.as_ptr(),
+                std::ptr::null(),
+            ],
+            None => vec![exec.argv0.as_ptr(), std::ptr::null()],
+        };
         let mut envp: Vec<*const libc::c_char> = exec.env.iter().map(|v| v.as_ptr()).collect();
         envp.push(std::ptr::null());
 
@@ -321,6 +338,9 @@ struct ShellExec {
     path: CString,
     argv0: CString,
     env: Vec<CString>,
+    /// bash only: the file `ENV` will point at. Kept separate because it also decides
+    /// whether `--posix` goes on the command line.
+    rcfile: Option<PathBuf>,
 }
 
 impl ShellExec {
@@ -333,22 +353,42 @@ impl ShellExec {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHELL contains NUL"))?;
 
         let name = shell_bytes.rsplit(|&b| b == b'/').next().unwrap_or(b"sh");
+        // bash is the exception to the leading `-`. In POSIX mode a *login* bash follows
+        // POSIX's login rules and reads `.profile` instead of expanding `$ENV`, so the
+        // integration never loads — verified against macOS's bash 3.2, which came up with
+        // its stock prompt and no OSC 133. Our `ENV` wrapper sources `/etc/profile` and
+        // `~/.bash_profile` itself, so the shell ends up configured as a login shell
+        // without being marked as one.
         let mut login_name = Vec::with_capacity(name.len() + 1);
-        login_name.push(b'-');
+        if name != b"bash" {
+            login_name.push(b'-');
+        }
         login_name.extend_from_slice(name);
         let argv0 = CString::new(login_name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell name contains NUL"))?;
 
         let zsh_integration = (name == b"zsh").then(prepare_zsh_integration).transpose()?;
+        // bash and fish each get their integration by a route the shell already offers,
+        // rather than by editing anything of the user's: bash through an rcfile that
+        // sources theirs first, fish through the vendor `conf.d` it reads from
+        // `XDG_DATA_DIRS`. Removing the terminal removes the integration with it.
+        let bash_rcfile = (name == b"bash")
+            .then(prepare_bash_integration)
+            .transpose()?;
+        let fish_data_dir = (name == b"fish")
+            .then(prepare_fish_integration)
+            .transpose()?;
         let overridden = |key: &[u8]| {
             matches!(
                 key,
                 b"TERM" | b"COLORTERM" | b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"
-            ) || zsh_integration.is_some()
+            ) || bash_rcfile.is_some() && key == b"ENV"
+                || zsh_integration.is_some()
                 && matches!(
                     key,
                     b"ZDOTDIR" | b"METALTERM_USER_ZDOTDIR" | b"METALTERM_ZDOTDIR"
                 )
+                || fish_data_dir.is_some() && key == b"XDG_DATA_DIRS"
         };
 
         let mut env = Vec::new();
@@ -365,7 +405,7 @@ impl ShellExec {
             }
         }
         for (key, value) in [
-            ("TERM", "xterm-256color"),
+            ("TERM", prepare_terminfo()),
             ("COLORTERM", "truecolor"),
             ("TERM_PROGRAM", "metalterm"),
             ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
@@ -394,13 +434,166 @@ impl ShellExec {
             }
         }
 
-        Ok(Self { path, argv0, env })
+        if let Some(env_file) = &bash_rcfile {
+            push_env(&mut env, "ENV", env_file.as_os_str().as_bytes())?;
+        }
+        if let Some(dir) = &fish_data_dir {
+            // Prepended to the user's own value, not replacing it: dropping their
+            // XDG_DATA_DIRS would take every other vendor's fish completions with it.
+            let mut value = dir.as_os_str().as_bytes().to_vec();
+            if let Some(existing) = std::env::var_os("XDG_DATA_DIRS")
+                && !existing.is_empty()
+            {
+                value.push(b':');
+                value.extend_from_slice(existing.as_bytes());
+            } else {
+                value.extend_from_slice(b":/usr/local/share:/usr/share");
+            }
+            push_env(&mut env, "XDG_DATA_DIRS", &value)?;
+        }
+
+        Ok(Self {
+            path,
+            argv0,
+            env,
+            rcfile: bash_rcfile,
+        })
     }
+}
+/// Writes the bash startup wrapper and returns the file `ENV` will point at.
+///
+/// Loaded through `--rcfile`, with bash spawned **non-login**. The two go together.
+///
+/// bash's startup rules decide this and nothing else does: an interactive *login* shell
+/// reads `~/.bash_profile` and ignores `--rcfile`; an interactive *non-login* shell reads
+/// `~/.bashrc`, which is exactly what `--rcfile` replaces. Spawning with the leading `-`
+/// and passing `--rcfile` — the obvious combination — therefore does nothing at all.
+///
+/// A probe of the spawned child settled it after two wrong turns. `ENV` was set and
+/// visible in the child, the shell was interactive (`$-` = `himBH`), and the file still
+/// was not read — because `$ENV` is a *posix mode* rule, not an interactive one. An
+/// earlier hand-run that appeared to show otherwise had `BASH_ENV` set as well, which is
+/// the non-interactive hook; it was reading that.
+///
+/// Being non-login means we have to do the login shell's own work, so the wrapper sources
+/// `/etc/profile` and the first of `~/.bash_profile`, `~/.bash_login`, `~/.profile`
+/// before the user's `.bashrc`. Their shell has to come out configured exactly as it
+/// would have been.
+fn prepare_bash_integration() -> io::Result<PathBuf> {
+    let dir = integration_dir("bash")?;
+    write_integration_file(
+        &dir.join("metalterm-integration.bash"),
+        include_bytes!("shell_integration.bash"),
+    )?;
+    let env_file = dir.join("metalterm.bash_env");
+    let wrapper = format!(
+        "set +o posix\n\
+unset ENV\n\
+[ -r /etc/profile ] && . /etc/profile\n\
+for f in \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\"; do\n\
+  [ -r \"$f\" ] && . \"$f\" && break\n\
+done\n\
+[ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n\
+. \"{}/metalterm-integration.bash\"\n",
+        dir.display()
+    );
+    write_integration_file(&env_file, wrapper.as_bytes())?;
+    Ok(env_file)
+}
+
+/// Writes the fish vendor snippet and returns the data directory to advertise.
+fn prepare_fish_integration() -> io::Result<PathBuf> {
+    let dir = integration_dir("fish")?;
+    let conf = dir.join("fish").join("vendor_conf.d");
+    fs::create_dir_all(&conf)?;
+    write_integration_file(
+        &conf.join("metalterm.fish"),
+        include_bytes!("shell_integration.fish"),
+    )?;
+    Ok(dir)
+}
+
+/// A private per-user, per-version directory for one shell's integration files.
+///
+/// Version-stamped for the reason the zsh wrapper is: an upgrade must not have the shell
+/// sourcing last release's snippet.
+fn integration_dir(shell: &str) -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "metalterm-{shell}-{}-{}",
+        // SAFETY: getuid has no preconditions and does not allocate.
+        unsafe { libc::getuid() },
+        env!("CARGO_PKG_VERSION")
+    ));
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
 }
 
 struct ZshIntegration {
     wrapper: PathBuf,
     user_zdotdir: Option<PathBuf>,
+}
+
+/// Compiles our terminfo entry into the user's own `~/.terminfo`, and reports the `TERM`
+/// to use.
+///
+/// SUBSTITUTION.md §7: programs only emit what the terminal claims. `xterm-256color`
+/// carries neither `Smulx` nor `Setulc`, so `nvim` never sends a `4:3` undercurl however
+/// well we draw one — declaring the capability *is* the feature's other half.
+///
+/// Falls back to `xterm-256color` on any failure, and that direction matters: a `TERM`
+/// the child cannot look up is worse than one that understates us, because every curses
+/// program then drops to `dumb` and the session is barely usable. Over `ssh` the remote
+/// host has its own database and this entry is not there, which is the same reason every
+/// terminal that ships one keeps the fallback.
+fn prepare_terminfo() -> &'static str {
+    static TERM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    TERM.get_or_init(|| {
+        if install_terminfo().is_ok() {
+            "metalterm"
+        } else {
+            "xterm-256color"
+        }
+    })
+}
+
+fn install_terminfo() -> io::Result<()> {
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no HOME to install terminfo into")
+    })?;
+    let db = PathBuf::from(&home).join(".terminfo");
+    // `tic` files an entry under the first letter of its name — but ncurses 6 on macOS
+    // uses the letter's hex code instead (`6d`, not `m`). Checking only one of the two
+    // means recompiling on every single session, which is how this was found.
+    let compiled = ["m", "6d"]
+        .iter()
+        .map(|dir| db.join(dir).join("metalterm"))
+        .find(|path| path.exists());
+    let source = std::env::temp_dir().join(format!(
+        "metalterm-terminfo-{}-{}.ti",
+        // SAFETY: getuid has no preconditions and does not allocate.
+        unsafe { libc::getuid() },
+        env!("CARGO_PKG_VERSION")
+    ));
+    // Version-stamped source path, so an upgrade recompiles rather than trusting a stale
+    // entry that predates a capability we have since added.
+    if compiled.is_some() && source.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(&db)?;
+    write_integration_file(&source, include_bytes!("metalterm.terminfo"))?;
+    let status = std::process::Command::new("tic")
+        .arg("-x")
+        .arg("-o")
+        .arg(&db)
+        .arg(&source)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("tic could not compile the metalterm entry"));
+    }
+    Ok(())
 }
 
 fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
@@ -440,8 +633,18 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
 }
 
 fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-    fs::write(path, contents)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    // Through a temporary and a rename, so nothing can ever source a half-written file.
+    // Two terminals opened in the same second write the same bytes to the same path, and
+    // `fs::write` truncates before it fills: the second shell reads whatever the first
+    // had got to. Seen for real — two tests racing on this path, one of them reading an
+    // empty wrapper.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: getpid has no preconditions.
+    let temp = path.with_extension(format!("tmp{}.{unique}", unsafe { libc::getpid() }));
+    fs::write(&temp, contents)?;
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&temp, path)
 }
 
 fn zsh_startup_wrapper(name: &str) -> String {
@@ -541,6 +744,43 @@ mod tests {
         );
     }
 
+    /// §7: programs only emit what the terminal claims. If the entry compiled, `TERM`
+    /// has to name it; if it did not, `TERM` has to understate us rather than name
+    /// something the child cannot look up — that drops curses programs to `dumb`.
+    #[test]
+    fn term_names_an_entry_that_actually_resolves() {
+        let term = prepare_terminfo();
+        assert!(
+            matches!(term, "metalterm" | "xterm-256color"),
+            "unexpected TERM {term:?}"
+        );
+        let found = std::process::Command::new("infocmp")
+            .arg(term)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Ok(status) = found {
+            assert!(status.success(), "TERM={term} does not resolve in the database");
+        }
+    }
+
+    /// The whole point of the entry. A `metalterm` that lacks these is the same as
+    /// `xterm-256color` and the underline styles stay dead.
+    #[test]
+    fn the_entry_declares_the_capabilities_the_styles_need() {
+        if prepare_terminfo() != "metalterm" {
+            return; // no database to install into on this machine
+        }
+        let out = std::process::Command::new("infocmp")
+            .args(["-x", "metalterm"])
+            .output()
+            .expect("infocmp");
+        let text = String::from_utf8_lossy(&out.stdout);
+        for capability in ["Smulx", "Setulc", "Su", "Tc"] {
+            assert!(text.contains(capability), "{capability} missing from the entry");
+        }
+    }
+
     #[test]
     fn the_child_sees_our_terminal_environment() {
         let pty = Pty::spawn(size()).expect("could not spawn a pty");
@@ -559,6 +799,107 @@ mod tests {
             .unwrap();
         let out = read_until(&pty, "SZ=80x24", Duration::from_secs(10));
         assert!(out.contains("SZ=80x24"), "wrong winsize; got:\n{out}");
+    }
+
+    /// The same contract as zsh's, driven through whichever shell is on the machine.
+    ///
+    /// `SHELL` is what `Pty::spawn` reads, so the only way to exercise bash or fish here
+    /// is to set it — and to put it back, because the other tests in this file spawn real
+    /// shells too. Skipped when the shell is not installed rather than failed: this is a
+    /// statement about our snippet, not about the developer's machine.
+    fn integration_speaks_osc_133(shell: &str) {
+        if !std::path::Path::new(shell).exists() {
+            eprintln!("no {shell}; skipping");
+            return;
+        }
+        // SAFETY: single-threaded test, and the value is restored before returning.
+        let previous = std::env::var_os("SHELL");
+        unsafe { std::env::set_var("SHELL", shell) };
+        let result = std::panic::catch_unwind(|| {
+            let pty = Pty::spawn(size()).expect("could not spawn a pty");
+            let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+            assert!(
+                prompt.contains("\x1b]133;A\x07") && prompt.contains("\x1b]133;B\x07"),
+                "{shell}: initial prompt omitted OSC 133 A/B; got:\n{prompt}"
+            );
+            pty.write(b"false\r").unwrap();
+            let command = read_until(&pty, "\x1b]133;D;1\x07", Duration::from_secs(10));
+            assert!(
+                command.contains("\x1b]133;C\x07"),
+                "{shell}: command start omitted OSC 133 C; got:\n{command}"
+            );
+            assert!(
+                command.contains("\x1b]133;D;1\x07"),
+                "{shell}: command completion omitted its status; got:\n{command}"
+            );
+        });
+        match previous {
+            // SAFETY: as above.
+            Some(value) => unsafe { std::env::set_var("SHELL", value) },
+            None => unsafe { std::env::remove_var("SHELL") },
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Passes against the machine's real `/bin/bash`, which on macOS is 3.2.57.
+    ///
+    /// Three routes were measured before the one that works, and the record is worth
+    /// keeping because each fails for a different reason:
+    ///
+    /// * `--rcfile` on a **login** shell — ignored. An interactive login bash reads
+    ///   `~/.bash_profile`; `--rcfile` replaces `~/.bashrc`, which a login shell never
+    ///   looks at. That is why the spawn drops the leading `-` for bash alone.
+    /// * `--posix` + `ENV` — the manual's route, and wrong here: a probe of the spawned
+    ///   child showed bash 3.2 expanding `$ENV` *without* the flag and ignoring it *with*
+    ///   it.
+    /// * `ENV` on a non-login shell — read, but `$ENV` is a posix-mode rule, so it only
+    ///   fired because an earlier hand-run had `BASH_ENV` set as well.
+    ///
+    /// What ships is non-login plus `--rcfile`, with the wrapper doing the login shell's
+    /// own work. The `C` marker is a DEBUG trap rather than `PS0`, which is 4.4+.
+    #[test]
+    fn bash_integration_emits_osc_133_command_boundaries() {
+        integration_speaks_osc_133("/bin/bash");
+    }
+
+    #[test]
+    fn fish_integration_emits_osc_133_command_boundaries() {
+        for candidate in ["/opt/homebrew/bin/fish", "/usr/local/bin/fish"] {
+            if std::path::Path::new(candidate).exists() {
+                integration_speaks_osc_133(candidate);
+                return;
+            }
+        }
+        eprintln!("no fish; skipping");
+    }
+
+    /// `--rcfile` replaces the user's `.bashrc`, so the wrapper has to source it back or
+    /// starting a bash session through us silently drops the user's whole configuration.
+    #[test]
+    fn the_bash_wrapper_sources_the_users_own_rc() {
+        let rcfile = prepare_bash_integration().expect("wrapper");
+        let text = fs::read_to_string(&rcfile).expect("readable");
+        assert!(text.contains(".bashrc"), "the user's rc is not sourced:\n{text}");
+        assert!(text.contains(".bash_profile"), "a login shell's rc is not sourced:\n{text}");
+        assert!(text.contains("set +o posix"), "posix mode is never turned back off:\n{text}");
+        assert!(
+            text.contains("metalterm-integration.bash"),
+            "the integration itself is not sourced:\n{text}"
+        );
+    }
+
+    /// fish reads `vendor_conf.d` out of `XDG_DATA_DIRS` on its own — that is the whole
+    /// mechanism, and the path shape is the contract.
+    #[test]
+    fn the_fish_snippet_lands_where_fish_looks_for_it() {
+        let dir = prepare_fish_integration().expect("data dir");
+        assert!(
+            dir.join("fish").join("vendor_conf.d").join("metalterm.fish").exists(),
+            "nothing at {}/fish/vendor_conf.d/metalterm.fish",
+            dir.display()
+        );
     }
 
     #[test]

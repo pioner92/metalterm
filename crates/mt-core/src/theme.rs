@@ -57,9 +57,25 @@ macro_rules! theme {
     };
 }
 
-/// The thirteen palettes, in the order THEMES.md lists them. Graphite ships selected.
-pub const THEMES: [Theme; 13] = [
-    // §2 Core five — one per hue family.
+/// The fourteen palettes, in the order THEMES.md lists them.
+pub const THEMES: [Theme; 14] = [
+    // §2 The product's own palette, and the reference for anything drawn after the first
+    // handoff — the settings screen, the app icon, the agent status light. Near-neutral
+    // background with the hue in the ink: colder walls, warmer text.
+    theme!(
+        "metalterm",
+        "Metalterm",
+        "soot, orange accent",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896
+    ),
+    // §3 Core five — one per hue family.
     theme!(
         "graphite",
         "Graphite",
@@ -125,7 +141,7 @@ pub const THEMES: [Theme; 13] = [
         0xe08c8c,
         0x6bbf92
     ),
-    // §3 Editor-familiar eight.
+    // §4 Editor-familiar eight.
     theme!(
         "nocturne",
         "Nocturne",
@@ -234,10 +250,12 @@ pub const THEMES: [Theme; 13] = [
 
 /// The palette that ships selected.
 ///
-/// THEMES §2 says "Graphite is the default and ships selected"; this build ships
-/// **Palenight** instead, by explicit request. Recorded as a deviation rather than
-/// treated as the handoff's position (spec §9e).
-pub const DEFAULT_THEME_KEY: &str = "palenight";
+/// **Metalterm**, which is what THEMES §2 and `SETTINGS.md` §8 both ask for: the
+/// product's own palette, and the one everything designed after the first handoff — the
+/// settings screen, the app icon, the agent status light — is drawn in. The build
+/// carried Palenight for a while by explicit request; that request was withdrawn, so
+/// this is no longer a deviation from anything.
+pub const DEFAULT_THEME_KEY: &str = "metalterm";
 
 /// The active palette: `MT_THEME` if it names a real one, otherwise the default.
 pub fn default_theme() -> Theme {
@@ -356,16 +374,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_are_thirteen_themes_with_unique_keys() {
-        assert_eq!(THEMES.len(), 13);
+    fn there_are_fourteen_themes_with_unique_keys() {
+        assert_eq!(THEMES.len(), 14);
         let keys: std::collections::HashSet<_> = keys().collect();
-        assert_eq!(keys.len(), 13, "duplicate theme key");
+        assert_eq!(keys.len(), 14, "duplicate theme key");
     }
 
     #[test]
     fn the_shipped_default_is_a_real_palette() {
-        // Deviation from THEMES §2, which names Graphite: this build ships Palenight.
-        assert_eq!(DEFAULT_THEME_KEY, "palenight");
+        // THEMES §2 and `SETTINGS.md` §8 both name Metalterm.
+        assert_eq!(DEFAULT_THEME_KEY, "metalterm");
         assert!(
             by_key(DEFAULT_THEME_KEY).is_some(),
             "the default key names no palette"
@@ -424,7 +442,7 @@ mod tests {
     }
 
     /// `dim` is the one role that misses its own stated floor, and it does so in ten of
-    /// the thirteen palettes.
+    /// the fourteen palettes.
     ///
     /// THEMES §1 rule 6 asks for `d` on `bg` ≥ 4:1. Measured, the set runs 3.63–4.23,
     /// with only Solstice, Dune and Repo clearing 4. The palette values here are the

@@ -4,22 +4,26 @@
 //! anywhere and run fast. The real `Term` lands at S4; what exists now is the seam it
 //! will plug into.
 
+pub mod inline;
 pub mod mouse;
 pub mod pty;
 pub mod screen;
 pub mod semantic;
 pub mod session;
+pub mod settings;
 pub mod source;
 pub mod term;
 pub mod theme;
 pub mod width;
 
+pub use inline::{ElementId, InlineObject, MAX_OBJECT_ROWS, MAX_OBJECTS, ObjectTable};
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, WinSize};
 pub use screen::{BatchAnimations, Deletion, Screen, ScreenMode, flags};
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::Session;
-pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags};
-pub use term::Term;
+pub use settings::{Apply, Field, Section, Settings, Value};
+pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};
+pub use term::{CursorShape, Term};
 pub use theme::{THEMES, Theme, default_theme};
 pub use width::{char_width, is_combining};

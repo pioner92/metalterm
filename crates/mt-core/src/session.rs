@@ -11,6 +11,7 @@ use crate::pty::{Pty, WinSize};
 use crate::screen::{BatchAnimations, Deletion};
 use crate::semantic::{CommandBlock, SemanticPhase};
 use crate::source::{GridSource, RowSemantic, SourceCell};
+use crate::inline::{ElementId, InlineObject};
 use crate::term::Term;
 
 /// Main-thread budget for one parser pump. A byte cap does not bound work: UTF-8 and
@@ -221,6 +222,19 @@ impl Session {
                 break;
             }
         }
+        // Answer anything the child asked for, once per batch rather than per sequence:
+        // a program that queries the cursor position in a loop would otherwise turn one
+        // read into one write each time round. Failure is dropped on purpose — the child
+        // going away is not this function's error to report, and the next read reports
+        // it properly.
+        if !self.term.state.reply.is_empty() {
+            let reply = std::mem::take(&mut self.term.state.reply);
+            self.write(&reply);
+            // Hand the buffer back so a steady stream of queries allocates once.
+            self.term.state.reply = reply;
+            self.term.state.reply.clear();
+        }
+
         if !parsed {
             return Update::default();
         }
@@ -317,6 +331,34 @@ impl Session {
     pub fn resize(&mut self, size: WinSize) {
         self.term.resize(size.cols, size.rows);
         let _ = self.pty.resize(size);
+    }
+
+    /// Places an inline output element in the buffer and returns its index.
+    ///
+    /// The rows are reserved by writing newlines **into the terminal model**, not out to
+    /// the pty: they are the element's, and the program on the other end never wrote
+    /// them. That is the whole of D4's internal transport — a private escape sequence
+    /// and the shell integration that would emit it are Phase 2.
+    ///
+    /// The consequence, stated rather than hidden: the shell does not know these rows
+    /// exist, so the next prompt redraw will not account for them. Acceptable for a
+    /// demonstration surface; not acceptable for the shipped `ui` command, which is why
+    /// that one goes through the escape sequence.
+    pub fn place_element(&mut self, kind: ElementId, rows: u8, now_ms: u32) -> u16 {
+        // Start on a fresh line whatever column the cursor was in, so the element owns
+        // whole rows rather than the tail of someone else's.
+        self.term.advance(b"\r\n", now_ms);
+        let anchor = self.term.cursor_line();
+        for _ in 0..rows {
+            self.term.advance(b"\r\n", now_ms);
+        }
+        self.term.place_object(anchor, InlineObject { kind, rows })
+    }
+
+    /// The terminal, mutably — for the settings that reach into the model: the palette,
+    /// the scrollback bound, and clearing history.
+    pub fn term_mut(&mut self) -> &mut Term {
+        &mut self.term
     }
 
     pub fn term(&self) -> &Term {

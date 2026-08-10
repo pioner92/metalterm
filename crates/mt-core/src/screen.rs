@@ -16,12 +16,16 @@ use crate::source::{GridSource, SourceCell};
 /// Bits that describe appearance rather than animation. Preserved across a write and
 /// compared when deciding whether a cell changed.
 pub const ATTR_MASK: u16 = flags::BOLD
+    | flags::DIM
+    | flags::OVERLINE
+    | flags::UNDERLINE_STYLE_MASK
     | flags::ITALIC
     | flags::UNDERLINE
     | flags::STRIKE
     | flags::WIDE
     | flags::WIDE_TRAIL
-    | flags::CURSOR_CELL;
+    | flags::CURSOR_CELL
+    | flags::DEFAULT_FG;
 
 /// How many combining marks one cell keeps.
 ///
@@ -53,6 +57,73 @@ pub mod flags {
     /// Second column of a double-width character. Carries the pair's background but no
     /// glyph, and is never a cursor stop.
     pub const WIDE_TRAIL: u16 = 1 << 9;
+    /// SGR 2, faint. A real intensity, not a colour: it scales the cell's own ink so a
+    /// program that dims a coloured run keeps the hue.
+    pub const DIM: u16 = 1 << 10;
+    /// SGR 4:x underline style, in bits 11..14. [`UNDERLINE`] stays the "has one at all"
+    /// flag so the decoration pass and `RuleRows` keep the shape they had; this only says
+    /// *which*.
+    pub const UNDERLINE_STYLE_SHIFT: u32 = 11;
+    pub const UNDERLINE_STYLE_MASK: u16 = 0b111 << UNDERLINE_STYLE_SHIFT;
+    /// SGR 53.
+    pub const OVERLINE: u16 = 1 << 14;
+    /// This cell's foreground is the **theme's default**, not a colour a program chose.
+    ///
+    /// The last free bit, spent on the one question a live theme change has to answer.
+    /// Cells store resolved colours, so without it "which cells follow the palette?"
+    /// could only be answered by comparing against the old theme — and that would also
+    /// rewrite a program's exact `38;2` colour that happened to collide, which
+    /// `THEMES.md` §6 forbids outright. Not mirrored into `mt_gpu::grid::flags`: the
+    /// shader has no use for it and the write path masks it off.
+    pub const DEFAULT_FG: u16 = 1 << 15;
+}
+
+/// SGR 4:x underline styles. The numbers are the sub-parameter itself, which is what
+/// lets the pen store the parsed value without a lookup either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u16)]
+pub enum UnderlineStyle {
+    #[default]
+    Single = 1,
+    Double = 2,
+    Curly = 3,
+    Dotted = 4,
+    Dashed = 5,
+}
+
+impl UnderlineStyle {
+    /// The style a `4:n` sub-parameter selects. `4:0` is "no underline" and is handled by
+    /// the caller, which has to clear the flag as well.
+    #[must_use]
+    pub const fn from_param(n: u16) -> Option<Self> {
+        match n {
+            1 => Some(Self::Single),
+            2 => Some(Self::Double),
+            3 => Some(Self::Curly),
+            4 => Some(Self::Dotted),
+            5 => Some(Self::Dashed),
+            _ => None,
+        }
+    }
+
+    /// Packed into `flags`, ready to be `|`-ed in.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        (self as u16) << flags::UNDERLINE_STYLE_SHIFT
+    }
+
+    /// Reads the style back out. `Single` for anything unset, so a bare SGR 4 — which
+    /// carries no sub-parameter — needs no special case anywhere downstream.
+    #[must_use]
+    pub const fn from_flags(f: u16) -> Self {
+        match (f & flags::UNDERLINE_STYLE_MASK) >> flags::UNDERLINE_STYLE_SHIFT {
+            2 => Self::Double,
+            3 => Self::Curly,
+            4 => Self::Dotted,
+            5 => Self::Dashed,
+            _ => Self::Single,
+        }
+    }
 }
 
 /// Animation kinds produced by one terminal update. Durations belong to the renderer,
@@ -454,6 +525,41 @@ impl Screen {
     /// `scrollback_len() * cols`.
     pub fn scrollback_cells(&self) -> usize {
         self.history.iter().map(|line| line.cells.len()).sum()
+    }
+
+    /// Drops the history, leaving the live screen alone. The palette's one destructive
+    /// command.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.view_offset = 0;
+        self.mark_all_dirty();
+    }
+
+    /// Repoints every cell whose foreground is the *default* at a new one — the live
+    /// screen and the history both.
+    ///
+    /// Only [`flags::DEFAULT_FG`] cells move. A run written with `SGR 31` keeps the old
+    /// theme's red until it scrolls away, which is a smaller lie than repainting a
+    /// colour a program asked for by name.
+    ///
+    /// One pass over the grid and the scrollback, on a theme change only. At 10 000
+    /// lines of trimmed history that is a few million `u32` compares — milliseconds, and
+    /// nowhere near a frame path.
+    pub fn retint_default_fg(&mut self, fg: u32) {
+        self.default_fg = fg;
+        for cell in &mut self.cells {
+            if cell.flags & flags::DEFAULT_FG != 0 {
+                cell.fg = fg;
+            }
+        }
+        for line in &mut self.history {
+            for cell in line.cells.iter_mut() {
+                if cell.flags & flags::DEFAULT_FG != 0 {
+                    cell.fg = fg;
+                }
+            }
+        }
+        self.mark_all_dirty();
     }
 
     pub fn set_scrollback_limit(&mut self, lines: usize) {

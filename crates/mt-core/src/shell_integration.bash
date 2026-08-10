@@ -1,0 +1,51 @@
+# MetalTerm semantic shell integration. Sourced from a wrapper rcfile after the user's own.
+if [ -z "${METALTERM_SHELL_INTEGRATION_ACTIVE-}" ]; then
+  METALTERM_SHELL_INTEGRATION_ACTIVE=1
+  # D (exit status) and A (prompt start) both belong to the moment before the prompt is
+  # drawn, and PROMPT_COMMAND is the only hook bash gives for that. The status has to be
+  # read on the very first line or anything else in the function clobbers it.
+  #
+  # D is emitted unconditionally rather than only after a command. The obvious guard — a
+  # flag set by the PS0 hook — cannot work: PS0's command substitution runs in a
+  # **subshell**, so the assignment is thrown away with it, and D then never fires at
+  # all. That was the first version, and it failed against a real bash. An extra D on an
+  # empty Enter is the price, and the tracker treats a D with nothing between it and the
+  # previous A as the empty block it is.
+  _metalterm_precmd() {
+    local command_status=$?
+    printf '\033]133;D;%d\a' "$command_status"
+    printf '\033]133;A\a'
+    _metalterm_at_prompt=1
+    # OSC 7 keeps the terminal's idea of the working directory current.
+    printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-localhost}" "$PWD"
+  }
+
+  # C (command start). PS0 would be the natural hook and cannot be used: it arrived in
+  # bash 4.4 and macOS ships 3.2.57, where it is an ordinary unused variable. Its command
+  # substitution also runs in a subshell, so it could never have carried the state below.
+  #
+  # The DEBUG trap runs in the *current* shell, so `_metalterm_at_prompt` sticks. It fires
+  # once per command rather than once per line, hence the latch: only the first command
+  # after a prompt is the start of a command.
+  _metalterm_debug() {
+    [ -n "$COMP_LINE" ] && return                  # completion, not a command
+    [ "$BASH_COMMAND" = "$PROMPT_COMMAND" ] && return
+    if [ "$_metalterm_at_prompt" = 1 ]; then
+      _metalterm_at_prompt=0
+      printf '\033]133;C\a'
+    fi
+  }
+
+  case "$PROMPT_COMMAND" in
+    *_metalterm_precmd*) ;;
+    '') PROMPT_COMMAND=_metalterm_precmd ;;
+    *) PROMPT_COMMAND="_metalterm_precmd;$PROMPT_COMMAND" ;;
+  esac
+
+  # B marks the end of the prompt, so the terminal knows where typed input begins.
+  case "$PS1" in
+    *'133;B'*) ;;
+    *) PS1="$PS1\[\033]133;B\a\]" ;;
+  esac
+  trap '_metalterm_debug' DEBUG
+fi
