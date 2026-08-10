@@ -2485,15 +2485,6 @@ impl Renderer {
         }
     }
 
-    /// Which row is the live input, if any is on screen.
-    ///
-    /// The prompt row of the newest block, and only while that block has not started
-    /// producing output — once it has, the row is history and belongs in the flow.
-    fn input_card_row(&self, _rows: &[RowInfo]) -> Option<usize> {
-        let session = self.session.as_ref()?;
-        let (row, _) = live_input(session.term(), session.semantic_phase())?;
-        Some(usize::from(row))
-    }
 
     fn advance_fold(&mut self, now: f64) {
         let Some(transition) = &self.fold_transition else {
@@ -2639,25 +2630,10 @@ impl Renderer {
             );
         }
 
-        // The pinned input card. First in the list, so everything else reads over it.
-        if self.input_card_row(&self.rows).is_some() {
-            let (top, height) = self.layout.card_band();
-            let x = self.layout.column_x(0) - m.pad;
-            let width = self.layout.cols as f64 * self.layout.cell_w + m.pad * 2.0;
-            overlays.push(ShapeInstance {
-                origin: [x as f32, top as f32],
-                size: [width as f32, height as f32],
-                radius: m.chip_radius as f32,
-                stroke_w: self.layout.scale as f32,
-                // A wash rather than a fill: the card marks the input without becoming a
-                // second background the eye has to parse.
-                fill: Role::Fg.at(&self.theme, 0.04),
-                stroke_col: Role::Dim.at(&self.theme, 0.16),
-                grad_to: 0,
-                birth_ms: 0,
-                anim: 0,
-            });
-        }
+        // The dock draws its own band (`elements::dock`), so there is no card wash here.
+        // There used to be, gated on `input_card_row`, while the dock's text was drawn
+        // unconditionally — one element with two conditions, so the wash came and went
+        // underneath text that stayed.
 
         // MOTION_SETTINGS §1 `Seam`: the rule at the fold line. Drawn before the
         // selection so a selected row still reads over it.
@@ -3287,6 +3263,22 @@ impl Renderer {
             )
             .ok()?;
         self.rebuild_overlay_layer(now);
+        // Again, because the rebuild above is what rasterised this layer's glyphs. The
+        // earlier sync ran before them and left the slot's table short, so the chrome drew
+        // its shapes and none of its text — the caret sat where the command should start.
+        //
+        // A panel survived that: its text is fixed, so the next frame's table caught up
+        // within 16 ms and nobody saw the gap. The dock's text changes on every keystroke,
+        // so every frame was the frame with new glyphs and it never caught up at all.
+        //
+        // Incremental (`sync_glyph_table_for_slot` uploads only what this slot has yet to
+        // see), so on the frames that rasterised nothing this costs one comparison.
+        {
+            let atlas = Rc::clone(&self.atlas_handle.atlas);
+            self.text
+                .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())
+                .ok()?;
+        }
         self.text
             .sync_top_shapes(&self.ctx.gpu, slot, &self.top.shapes, self.top_generation)
             .ok()?;
@@ -4049,14 +4041,16 @@ mod tests {
         renderer.session = Some(session);
         renderer.refresh_row_infos();
 
-        let row = renderer
-            .input_card_row(&renderer.rows)
-            .expect("no live input row found");
-        assert_eq!(
-            renderer.rows[row].packed & row_flags::FOLD_ALPHA_MASK,
-            0,
-            "the live input row's grid glyphs are not hidden"
-        );
+        let session = renderer.session.as_ref().expect("no session");
+        let (first, last) = live_prompt_rows(session.term(), session.semantic_phase())
+            .expect("no live prompt found");
+        for row in first..=last {
+            assert_eq!(
+                renderer.rows[usize::from(row)].packed & row_flags::FOLD_ALPHA_MASK,
+                0,
+                "row {row} of the live prompt still draws its grid glyphs"
+            );
+        }
     }
 
     #[test]

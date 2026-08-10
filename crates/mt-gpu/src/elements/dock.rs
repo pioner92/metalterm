@@ -54,6 +54,20 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     let accent = Role::Accent.color(kit.theme());
     let fg = Role::Fg.color(kit.theme());
 
+    // §6: `top border 0.5 pt rgba(255,255,255,.05)`, and no fill — the dock sits on the
+    // window's own background, so the rule is all that separates it from the feed.
+    kit.push_shape(ShapeInstance {
+        origin: [rect.x as f32, rect.y as f32],
+        size: [rect.w as f32, (0.5 * m.scale).max(1.0) as f32],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: Role::Fg.at(kit.theme(), 0.05),
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: 0,
+    });
+
     kit.text(
         PROMPT,
         [rect.x + m.pad, rect.y + baseline],
@@ -120,17 +134,27 @@ mod tests {
         );
     }
 
-    /// The caret is the one shape, and it rides the shared blink curve so the blink
-    /// uploads nothing per frame.
+    /// Finds the caret by its animation rather than by position in the list: the dock
+    /// also draws §6's top rule, and which shape lands first is not the point.
+    fn caret_x(list: &DrawList) -> f32 {
+        list.shapes
+            .iter()
+            .find(|s| shape_anim::kind(s.anim) == shape_anim::PULSE)
+            .expect("no caret was drawn")
+            .origin[0]
+    }
+
+    /// The caret rides the shared blink curve, so the blink uploads nothing per frame,
+    /// and it is the only thing in the dock that animates at all.
     #[test]
-    fn the_caret_is_the_only_shape_and_it_blinks_in_the_shader() {
+    fn the_caret_is_the_only_animated_shape_and_it_blinks_in_the_shader() {
         let (list, _) = draw_model("ls");
-        assert_eq!(list.shapes.len(), 1, "expected exactly the caret");
-        assert_eq!(
-            shape_anim::kind(list.shapes[0].anim),
-            shape_anim::PULSE,
-            "the caret is not on the blink curve"
-        );
+        let animated: Vec<_> = list
+            .shapes
+            .iter()
+            .filter(|s| shape_anim::kind(s.anim) == shape_anim::PULSE)
+            .collect();
+        assert_eq!(animated.len(), 1, "expected exactly the caret to animate");
     }
 
     /// Typing moves the caret right by exactly the text it added, and an empty prompt
@@ -139,7 +163,6 @@ mod tests {
     fn the_caret_follows_the_typed_text() {
         let (empty, _) = draw_model("");
         let (typed, _) = draw_model("ls -la");
-        let caret_x = |l: &DrawList| l.shapes[0].origin[0];
         assert!(
             caret_x(&typed) > caret_x(&empty),
             "the caret did not move with the text"
