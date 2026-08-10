@@ -330,8 +330,13 @@ pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 pub const CARD_ROWS: f64 = 1.0;
 
 /// Breathing room above and below the card's text, in points (`SESSION.md` §6: "Padding
-/// 14 / 28 / 18" — top / sides / bottom; the sides are already `PAD_X_POINTS`/
-/// `PAD_RIGHT_POINTS`, so only top and bottom need their own constant here).
+/// 14 / 28 / 18" — top / sides / bottom).
+///
+/// Only the top and bottom live here, because only they change the band's height. The
+/// 28 pt sides are the dock element's own (`elements::dock::PAD_X_PT`) and are *not*
+/// `PAD_X_POINTS`, which is 12: the input is a surface inset from the feed, not a row of
+/// it. Reading them as the same number is what left the dock's content flush with the
+/// feed's.
 pub const CARD_TOP_PAD_POINTS: f64 = 14.0;
 pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
 

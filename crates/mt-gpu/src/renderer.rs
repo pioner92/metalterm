@@ -2499,10 +2499,26 @@ impl Renderer {
             return;
         };
         self.commit_ms = self.clock.time_ms();
-        // Horizontal displacement is zero today: the card holds the input at the same
-        // column the committed row starts at. It is carried as a vector anyway so a card
-        // that gains its own inset does not need this measurement rewritten.
-        self.commit_from = [0.0, card_y - settled_y];
+        // §6: "absolute translate computed from the two rects". The two rects are the
+        // dock's content box and the row's, and they no longer share an origin on either
+        // axis — the dock is inset 28 pt where the grid is inset 12, and its one line
+        // sits 14 pt down its band. Measuring from the band's corner instead, which is
+        // what this did, started the flight up and to the left of the text it is
+        // supposed to be carrying.
+        //
+        // The dock's *prompt* is the left edge of what flies, not its text: the row this
+        // lands on begins with the shell's own prompt, so the two runs line up at their
+        // starts. That also keeps this arithmetic on `layout` alone — the text x would
+        // need the atlas to measure a glyph, and there is none here.
+        let (band_top, band_height) = self.layout.card_band();
+        let band = crate::elements::kit::Rect {
+            x: 0.0,
+            y: band_top,
+            w: self.layout.viewport[0],
+            h: band_height,
+        };
+        let dock_x = crate::elements::dock::prompt_x(band, self.layout.scale);
+        self.commit_from = [(dock_x - self.layout.pad_x) as f32, card_y - settled_y];
         let scale = f64::from(self.motion.scale);
         self.pacer
             .note_animation(now, (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * scale);

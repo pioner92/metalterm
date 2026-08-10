@@ -13,7 +13,8 @@ use std::borrow::Cow;
 
 use mt_core::char_width;
 
-use crate::elements::kit::{Kit, Rect, Role};
+use crate::elements::kit::{Kit, Rect, Role, design_alpha, with_alpha};
+use crate::grid::CARD_TOP_PAD_POINTS;
 use crate::shape::{ShapeInstance, shape_anim};
 
 /// §6: `Prompt ❯ 14 pt / 700 --a; text 13 pt --f`.
@@ -26,6 +27,15 @@ const CARET_W_PT: f64 = 7.5;
 const CARET_H_PT: f64 = 16.0;
 /// Gap between the prompt glyph and the text, in points.
 const PROMPT_GAP_PT: f64 = 8.0;
+
+/// §6: "Padding 14 / 28 / 18" — top / sides / bottom. The sides are the dock's own,
+/// wider than the grid's `PAD_X_POINTS`: the input is a surface inset from the feed, not
+/// a row of it. The top and bottom come from [`grid`], which sizes the band from the
+/// same two numbers — a matching literal here would be a second definition of where this
+/// element's one line sits, and it is exactly that disagreement (the band reserved 14 pt
+/// above the text, the text ignored it) that left the prompt riding high in the dock
+/// with the padding stacked underneath it.
+const PAD_X_PT: f64 = 28.0;
 
 pub const PROMPT: &str = "\u{276f}";
 
@@ -93,43 +103,63 @@ fn window(text: &str, cursor: usize, budget: f64) -> (std::ops::Range<usize>, f6
 /// was drawn; `draw` and that measurement read the one definition.
 #[must_use]
 pub fn text_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
-    let m = kit.metrics();
-    let baseline = kit.body_baseline();
+    let [x, y] = prompt_origin(kit, rect);
     let prompt_w = kit.text_width(PROMPT, PROMPT_PT, PROMPT_WEIGHT);
-    [
-        rect.x + m.pad + prompt_w + PROMPT_GAP_PT * m.scale,
-        rect.y + baseline,
-    ]
+    [x + prompt_w + PROMPT_GAP_PT * kit.metrics().scale, y]
+}
+
+/// Where the prompt glyph's pen sits — §6's padding applied to the band.
+///
+/// The x half of this is the dock's whole horizontal geometry, and it is arithmetic on
+/// `rect` alone: `Renderer::begin_commit` needs it to measure the commit flight, and it
+/// has no atlas to ask for a glyph width with. Only [`text_origin`] needs the font.
+#[must_use]
+pub fn prompt_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
+    let m = kit.metrics();
+    [prompt_x(rect, m.scale), rect.y + top_pad(m.scale) + kit.body_baseline()]
+}
+
+/// The x the dock's prompt glyph starts at, given the band and the backing scale.
+#[must_use]
+pub fn prompt_x(rect: Rect, scale: f64) -> f64 {
+    rect.x + PAD_X_PT * scale
+}
+
+fn top_pad(scale: f64) -> f64 {
+    CARD_TOP_PAD_POINTS * scale
 }
 
 /// Draws the dock. One line, always: an empty command still shows the prompt and caret.
 pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     let m = kit.metrics();
-    let baseline = kit.body_baseline();
     let accent = Role::Accent.color(kit.theme());
     let fg = Role::Fg.color(kit.theme());
 
     // §6: `top border 0.5 pt rgba(255,255,255,.05)`, and no fill — the dock sits on the
     // window's own background, so the rule is all that separates it from the feed.
+    //
+    // White, and through `design_alpha`. Both halves were wrong and both showed: the
+    // rule was drawn in the theme's `fg`, which is warm rather than neutral, and `.05`
+    // went to the hardware as a blend factor. The drawable is an `_srgb` format, so the
+    // blend happens in linear light while the handoff's `rgba()` was authored in a
+    // browser, which composites in sRGB — the rule measured `#393734` against the
+    // `#17171b` the design asks for, four times the luminance and the most visible
+    // seam in the window.
+    let rule = with_alpha(0xffff_ff00, design_alpha(0xffff_ff00, kit.theme().bg, 0.05));
     kit.push_shape(ShapeInstance {
         origin: [rect.x as f32, rect.y as f32],
         size: [rect.w as f32, (0.5 * m.scale).max(1.0) as f32],
         radius: 0.0,
         stroke_w: 0.0,
-        fill: Role::Fg.at(kit.theme(), 0.05),
+        fill: rule,
         stroke_col: 0,
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
     });
 
-    kit.text(
-        PROMPT,
-        [rect.x + m.pad, rect.y + baseline],
-        PROMPT_PT,
-        PROMPT_WEIGHT,
-        accent,
-    );
+    let [prompt_x, baseline] = prompt_origin(kit, rect);
+    kit.text(PROMPT, [prompt_x, baseline], PROMPT_PT, PROMPT_WEIGHT, accent);
 
     // A buffer is one string however many lines the editor shows it on — an unclosed
     // quote, a `for` loop. The dock is one line, so the breaks read as the spaces that
@@ -144,7 +174,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
 
     let [text_x, text_y] = text_origin(kit, rect);
     let cell = kit.text_width(" ", TEXT_PT, TEXT_WEIGHT);
-    let budget = ((rect.right() - m.pad - text_x) / cell).max(0.0);
+    let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
     kit.text(&flat[visible], [text_x, text_y], TEXT_PT, TEXT_WEIGHT, fg);
 
@@ -153,7 +183,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     kit.push_shape(ShapeInstance {
         origin: [
             (text_x + caret * cell) as f32,
-            (rect.y + baseline - CARET_H_PT * m.scale * 0.8) as f32,
+            (baseline - CARET_H_PT * m.scale * 0.8) as f32,
         ],
         size: [(CARET_W_PT * m.scale) as f32, (CARET_H_PT * m.scale) as f32],
         radius: 0.0,
@@ -194,6 +224,38 @@ mod tests {
             );
         }
         (list, theme)
+    }
+
+    /// §6: "Padding 14 / 28 / 18". The sides are the dock's own and are deliberately not
+    /// the grid's 12 pt — the input is a surface inset from the feed, not a row of it.
+    #[test]
+    fn the_prompt_is_inset_by_the_docks_own_padding() {
+        let rect = Rect { x: 40.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE };
+        assert_eq!(prompt_x(rect, SCALE), 40.0 + 28.0 * SCALE);
+    }
+
+    /// The band reserves 14 pt above the line, and `grid::card_row_y` hands that same
+    /// offset to the commit flight as the row's top. The text has to actually sit there.
+    /// When it did not, the prompt rode at the top of the band with all 32 pt of padding
+    /// stacked underneath it, and the flight started 14 pt above the glyphs it carries.
+    #[test]
+    fn the_line_sits_where_the_band_reserved_room_for_it() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+
+        let rect = Rect { x: 0.0, y: 300.0, w: 1200.0, h: 56.0 * SCALE };
+        let top_pad = crate::grid::CARD_TOP_PAD_POINTS * SCALE;
+        let baseline = prompt_origin(&mut kit, rect)[1];
+        assert!(
+            baseline >= rect.y + top_pad,
+            "the line's baseline {baseline} is above the {top_pad} px the band reserved"
+        );
+        // And the whole line is still inside the band, not pushed out of the bottom.
+        assert!(baseline <= rect.bottom());
     }
 
     /// §6's dock is one line of chrome, not `Shell`'s two: no pill, no branch, no
