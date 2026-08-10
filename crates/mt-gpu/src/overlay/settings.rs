@@ -1048,6 +1048,8 @@ fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("pop"),
             text("extrude"),
             text("heat"),
+            // Not in §4's six; `Keypress.dc.html`'s unshipped `echo`, added by request.
+            text("echo"),
         ],
         // §5: this row does not start with `off` — a caret that does not move is `snap`,
         // and that is the honest name for it.
@@ -1084,7 +1086,7 @@ fn range(field: Field) -> (f64, f64, f64) {
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
         Field::FontSize => (9.0, 32.0, 1.0),
-        Field::UiZoom => (0.8, 2.0, 0.1),
+        Field::UiZoom => (1.0, 1.5, 0.1),
         _ => (0.0, 1.0, 0.1),
     }
 }
