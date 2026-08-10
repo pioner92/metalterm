@@ -5,6 +5,7 @@
 //! the fast path from RENDERER §7, which is the state the terminal is in ~95% of the
 //! time. The offscreen target and composite arrive at S6.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -641,11 +642,20 @@ pub struct Renderer {
     /// sides — still repaints the path text; `git_status`'s own equality check alone
     /// cannot see that.
     status_bar_cwd: String,
-    /// Set whenever something the status bar draws has changed — a new git status, a new
-    /// `cwd`, a resize, or a theme change — and cleared once `rebuild_overlay_layer` has
-    /// redrawn it. Kept separate from `top_generation` because the status bar must repaint
-    /// even while the settings overlay is closed and its own revision never changes.
-    status_bar_dirty: bool,
+    /// Set whenever something the always-on chrome draws has changed — a new git status,
+    /// a new `cwd`, a new line-editor buffer, a resize, or a theme change — and cleared
+    /// once `rebuild_overlay_layer` has redrawn it. Kept separate from `top_generation`
+    /// because that chrome must repaint even while the settings overlay is closed and its
+    /// own revision never changes.
+    ///
+    /// One flag for the status bar *and* the dock, deliberately. It was the status bar's
+    /// alone, and the dock repainted only because a coincidental `|= content_changed`
+    /// happened to arm it; naming the flag for one of its two owners is how that gating
+    /// went wrong twice.
+    chrome_dirty: bool,
+    /// The `Term::edit_line_revision` the dock last drew, so a keystroke repaints it for
+    /// a reason rather than as a side effect of bytes having arrived.
+    dock_revision: u64,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -821,7 +831,8 @@ impl Renderer {
             git_watcher: mt_core::GitStatusWatcher::new(),
             git_status: mt_core::GitStatus::default(),
             status_bar_cwd: String::new(),
-            status_bar_dirty: true,
+            chrome_dirty: true,
+            dock_revision: 0,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1252,7 +1263,7 @@ impl Renderer {
         self.grid_dirty = true;
         self.mark_dirty();
         self.overlay.touch();
-        self.status_bar_dirty = true;
+        self.chrome_dirty = true;
     }
 
     /// Regrid (§6): a new grid font size rebuilds the atlas, re-lays out the grid and
@@ -1351,7 +1362,7 @@ impl Renderer {
             write_column_buckets(&layout, &mut self.column_buckets);
             self.layout = layout;
             self.mark_dirty();
-            self.status_bar_dirty = true;
+            self.chrome_dirty = true;
         }
         let size = self.win_size();
         // Hold the child at its old geometry until the drag ends.
@@ -2071,23 +2082,28 @@ impl Renderer {
             let cwd = session.term().state.cwd.as_deref().unwrap_or("");
             if cwd != self.status_bar_cwd {
                 self.status_bar_cwd = cwd.to_string();
-                self.status_bar_dirty = true;
+                self.chrome_dirty = true;
             }
             if !cwd.is_empty() {
                 self.git_watcher.set_cwd(cwd);
+            }
+            let dock_revision = session.term().edit_line_revision();
+            if dock_revision != self.dock_revision {
+                self.dock_revision = dock_revision;
+                self.chrome_dirty = true;
             }
         }
         if let Some(status) = self.git_watcher.poll() {
             if status != self.git_status {
                 self.git_status = status;
-                self.status_bar_dirty = true;
+                self.chrome_dirty = true;
             }
         }
-        // The dock draws the typed command, which lives in the cells this batch just
-        // rewrote — and ordinary typing changes no semantic phase, so `refresh_row_infos`
-        // (the other place that arms this) never runs for it. Without this, the dock shows
-        // the command as it was at the Prompt → Input transition and never updates again.
-        self.status_bar_dirty |= content_changed;
+        // A shell that reports nothing has its input read back off the cells this batch
+        // just rewrote, and ordinary typing changes no semantic phase — so nothing else
+        // here would arm the flag for it. The revision check above covers a shell that
+        // does report; this covers the rest.
+        self.chrome_dirty |= content_changed;
 
         // Output that pushed lines into history moved the content the viewport is
         // anchored to. The model shifts its own offset to hold that content still; the
@@ -2329,7 +2345,7 @@ impl Renderer {
         // `draw_input_dock` should show, so it has to repaint. Reuses the status bar's
         // dirty flag rather than adding a second one: both live in the same
         // `rebuild_overlay_layer` gate and both are cheap flat redraws.
-        self.status_bar_dirty = true;
+        self.chrome_dirty = true;
     }
 
     fn build_row_infos(&self) -> Vec<RowInfo> {
@@ -3343,7 +3359,7 @@ impl Renderer {
     /// and [`InstanceRing::sync`](crate::text) returns without writing a byte.
     fn rebuild_overlay_layer(&mut self, now: f64) {
         let overlay_revision = self.overlay.revision();
-        if overlay_revision == self.cached_overlay_revision && !self.status_bar_dirty {
+        if overlay_revision == self.cached_overlay_revision && !self.chrome_dirty {
             return;
         }
         self.cached_overlay_revision = overlay_revision;
@@ -3362,7 +3378,7 @@ impl Renderer {
         // gate everything on.
         self.draw_status_bar(&mut atlas);
         self.draw_input_dock(&mut atlas);
-        self.status_bar_dirty = false;
+        self.chrome_dirty = false;
 
         if self.overlay.is_visible() {
             // Four disjoint fields, borrowed at once — no `mem::take` dance, which here
@@ -3412,18 +3428,7 @@ impl Renderer {
     /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
     /// overlay — the arbitrary-x chrome layer needs no second GPU sync path per element.
     fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas) {
-        // Always drawn once there is a session: §6's dock is chrome, so it stands at an
-        // empty prompt too. Only the *text* depends on the shell having marked its input.
-        let command = self
-            .session
-            .as_ref()
-            .and_then(|session| {
-                let term = session.term();
-                let (row, from) = live_input(term, session.semantic_phase())?;
-                Some(input_text(term, row, from, term.cols()))
-            })
-            .unwrap_or_default();
-
+        // Computed before the borrows below, which take `self`'s fields apart.
         let (top, height) = self.layout.card_band();
         let rect = crate::elements::kit::Rect {
             x: 0.0,
@@ -3432,9 +3437,39 @@ impl Renderer {
             h: height,
         };
         let m = self.dock_metrics();
+
+        // Always drawn once there is a session: §6's dock is chrome, so it stands at an
+        // empty prompt too. Only the *text* depends on knowing what was typed.
+        //
+        // Once the shell has reported its line editor's buffer, that report is the only
+        // source — including when it reports an empty buffer. Falling back to the screen
+        // whenever the report is empty would put the two paths in a race, and the screen
+        // path is the one that lets a theme's right-hand prompt through. The fallback is
+        // for a shell that has never reported at all: bash and fish, whose line editors
+        // give no per-keystroke hook to report from.
+        let mut cursor = 0usize;
+        let command = match self.session.as_ref() {
+            Some(session) => match session.term().edit_line() {
+                Some(line) => {
+                    cursor = line.cursor();
+                    Cow::Borrowed(line.text())
+                }
+                None => {
+                    let term = session.term();
+                    let text = live_input(term, session.semantic_phase())
+                        .map(|(row, from)| input_text(term, row, from, term.cols()))
+                        .unwrap_or_default();
+                    cursor = text.chars().count();
+                    Cow::Owned(text)
+                }
+            },
+            None => Cow::Borrowed(""),
+        };
+
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command: &command,
+            cursor,
         });
     }
 

@@ -9,6 +9,10 @@
 //! rows and draws this instead, so a powerline theme's segments cannot leak into the dock
 //! and the input looks the same whatever the user's `PROMPT` happens to be.
 
+use std::borrow::Cow;
+
+use mt_core::char_width;
+
 use crate::elements::kit::{Kit, Rect, Role};
 use crate::shape::{ShapeInstance, shape_anim};
 
@@ -29,6 +33,57 @@ pub const PROMPT: &str = "\u{276f}";
 pub struct Dock<'a> {
     /// What the user has typed and not yet run. Empty at a fresh prompt.
     pub command: &'a str,
+    /// The caret, as a character offset into `command`. Drawing it at the end of the
+    /// text instead would put it in the wrong place the moment the user presses Left.
+    pub cursor: usize,
+}
+
+/// The slice of `command` to draw and where the caret sits inside it, both in
+/// characters, given a budget in **cells**.
+///
+/// A reported buffer is not bounded by the screen the way the old screen-scraped one
+/// was — it is whatever the line editor holds, and it can be longer than the dock is
+/// wide. So the dock windows it, and the window is chosen to keep the caret visible:
+/// characters come off the front, because typing happens at the end far more often than
+/// in the middle.
+///
+/// Free-standing and in cells rather than pixels so it can be tested without a font.
+fn window(text: &str, cursor: usize, budget: f64) -> (std::ops::Range<usize>, f64) {
+    let mut caret_byte = text.len();
+    let mut caret = 0.0f64;
+    for (nth, (byte, ch)) in text.char_indices().enumerate() {
+        if nth == cursor {
+            caret_byte = byte;
+            break;
+        }
+        caret += f64::from(char_width(ch));
+    }
+
+    let mut start = 0usize;
+    if caret > budget {
+        for (byte, ch) in text.char_indices() {
+            if caret <= budget {
+                break;
+            }
+            caret -= f64::from(char_width(ch));
+            start = byte + ch.len_utf8();
+        }
+        start = start.min(caret_byte);
+    }
+
+    // Clip the tail too: the design language drops content rather than drawing through
+    // the edge of the surface it is on.
+    let mut end = start;
+    let mut used = 0.0f64;
+    for (byte, ch) in text[start..].char_indices() {
+        let width = f64::from(char_width(ch));
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        end = start + byte + ch.len_utf8();
+    }
+    (start..end, caret)
 }
 
 /// Where the command text starts, relative to `rect` — the pen the caret and the
@@ -76,14 +131,28 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
         accent,
     );
 
+    // A buffer is one string however many lines the editor shows it on — an unclosed
+    // quote, a `for` loop. The dock is one line, so the breaks read as the spaces that
+    // separate the words either side of them, which is how the same command would be
+    // typed inline. Joining this way also leaves the character count alone, and the
+    // caret is an offset into it.
+    let flat = if model.command.contains('\n') {
+        Cow::Owned(model.command.replace('\n', " "))
+    } else {
+        Cow::Borrowed(model.command)
+    };
+
     let [text_x, text_y] = text_origin(kit, rect);
-    let advance = kit.text(model.command, [text_x, text_y], TEXT_PT, TEXT_WEIGHT, fg);
+    let cell = kit.text_width(" ", TEXT_PT, TEXT_WEIGHT);
+    let budget = ((rect.right() - m.pad - text_x) / cell).max(0.0);
+    let (visible, caret) = window(&flat, model.cursor, budget);
+    kit.text(&flat[visible], [text_x, text_y], TEXT_PT, TEXT_WEIGHT, fg);
 
     // §6: a hard `steps(1)` blink, so the alpha is a shader curve rather than a colour
     // this element rewrites every frame — the same pulse the grid's own caret rides.
     kit.push_shape(ShapeInstance {
         origin: [
-            (text_x + advance) as f32,
+            (text_x + caret * cell) as f32,
             (rect.y + baseline - CARET_H_PT * m.scale * 0.8) as f32,
         ],
         size: [(CARET_W_PT * m.scale) as f32, (CARET_H_PT * m.scale) as f32],
@@ -107,6 +176,10 @@ mod tests {
     const SCALE: f64 = 2.0;
 
     fn draw_model(command: &str) -> (DrawList, mt_core::Theme) {
+        draw_at(command, command.chars().count())
+    }
+
+    fn draw_at(command: &str, cursor: usize) -> (DrawList, mt_core::Theme) {
         let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
         let mut faces = UiFaces::default();
         let mut list = DrawList::default();
@@ -117,7 +190,7 @@ mod tests {
             draw(
                 &mut kit,
                 Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
-                &Dock { command },
+                &Dock { command, cursor },
             );
         }
         (list, theme)
@@ -171,6 +244,66 @@ mod tests {
             !empty.glyphs.is_empty(),
             "an empty command must still draw the prompt glyph"
         );
+    }
+
+    /// The caret sits where the shell says it is, not at the end of the text — pressing
+    /// Left has to move it back.
+    #[test]
+    fn the_caret_sits_at_the_reported_offset() {
+        let (end, _) = draw_at("ls -la", 6);
+        let (middle, _) = draw_at("ls -la", 2);
+        let (home, _) = draw_at("ls -la", 0);
+        assert!(caret_x(&middle) < caret_x(&end));
+        assert!(caret_x(&home) < caret_x(&middle));
+        assert_eq!(caret_x(&home), caret_x(&draw_at("", 0).0));
+    }
+
+    /// A buffer is one string however many lines the editor shows it on. Line breaks
+    /// must not reach the atlas as glyphs.
+    #[test]
+    fn a_multi_line_buffer_is_drawn_as_one_line() {
+        let (list, _) = draw_model("for i in 1 2\ndo echo $i\ndone");
+        assert_eq!(list.glyphs.len(), draw_model("for i in 1 2 do echo $i done").0.glyphs.len());
+    }
+
+    /// The window keeps the caret on screen. A buffer far wider than the dock scrolls
+    /// off the front rather than running past the right edge.
+    #[test]
+    fn a_long_buffer_windows_onto_the_caret() {
+        let text: String = std::iter::repeat_n('x', 4000).collect();
+        let (list, _) = draw_model(&text);
+        let right = 1200.0;
+        assert!(
+            list.glyphs.iter().all(|g| f64::from(g.origin[0]) < right),
+            "the run overprinted the dock's right edge"
+        );
+        assert!(f64::from(caret_x(&list)) < right, "the caret scrolled off the edge");
+        assert!(
+            list.glyphs.len() < 4000,
+            "the whole buffer was drawn instead of a window onto it"
+        );
+    }
+
+    /// The window is arithmetic on character widths, so it can be checked exactly.
+    #[test]
+    fn the_window_drops_characters_from_the_front() {
+        // Everything fits: no window, caret where the cursor is.
+        assert_eq!(window("abcdef", 3, 10.0), (0..6, 3.0));
+        // Caret at the end of a run twice the budget: the front goes.
+        let (visible, caret) = window("abcdef", 6, 3.0);
+        assert_eq!((&"abcdef"[visible], caret), ("def", 3.0));
+        // Caret in the middle: only enough comes off the front to bring it inside the
+        // budget, and what is left of the budget goes to the text before it — so `ef`
+        // stays off the window and the caret sits at its right edge.
+        let (visible, caret) = window("abcdef", 4, 3.0);
+        assert_eq!((&"abcdef"[visible], caret), ("bcd", 3.0));
+    }
+
+    /// A double-width character counts as the two cells the pen actually advances, or
+    /// the caret drifts left of the text as a CJK command line grows.
+    #[test]
+    fn the_window_counts_cells_not_characters() {
+        assert_eq!(window("日本", 2, 10.0), (0..6, 4.0));
     }
 
     /// The prompt is accent, the command is foreground — §6's two roles, and the only

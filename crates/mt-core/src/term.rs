@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 
 use vte::{Params, Perform};
 
+use crate::editline::{self, EditLine};
 use crate::screen::{Screen, ScreenMode, UnderlineStyle, flags};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::inline::{InlineObject, ObjectTable, row_tag_for};
@@ -192,6 +193,15 @@ pub struct TermState {
     pub cursor_blink: Option<bool>,
     /// Working directory last reported by OSC 7.
     pub cwd: Option<String>,
+    /// The shell's line-editor buffer, as it last reported it (see [`crate::editline`]).
+    ///
+    /// `None` means *no shell has ever reported one* — an uninstrumented shell, or bash
+    /// and fish, whose line editors have no per-keystroke hook to report from. That is a
+    /// different thing from `Some` holding an empty string, which is a shell saying the
+    /// user has typed nothing, and the pinned input distinguishes the two: it falls back
+    /// to reading the screen only in the first case.
+    pub edit_line: Option<EditLine>,
+    edit_line_revision: u64,
     /// The hyperlink OSC 8 last opened, or `None` between links.
     ///
     /// Tracked but not yet stored per cell: that needs an id in `Cell` or a side table
@@ -242,6 +252,8 @@ impl TermState {
             cursor_shape: None,
             cursor_blink: None,
             cwd: None,
+            edit_line: None,
+            edit_line_revision: 0,
             link: None,
             bracketed_paste: false,
             application_cursor: false,
@@ -256,6 +268,14 @@ impl TermState {
 
     pub fn cursor(&self) -> (u16, u16) {
         (self.col, self.row)
+    }
+
+    /// Drops the reported line buffer, so the pinned input goes back to reading the
+    /// screen until a shell reports again.
+    fn forget_edit_line(&mut self) {
+        if self.edit_line.take().is_some() {
+            self.edit_line_revision = self.edit_line_revision.wrapping_add(1);
+        }
     }
 
     fn semantic_point(&self) -> SemanticPoint {
@@ -896,6 +916,27 @@ impl Perform for Performer<'_> {
                     .and_then(|value| value.parse::<i32>().ok());
                 let point = t.semantic_point();
                 t.semantic.marker(marker, point, t.now_ms, status);
+                // A new prompt forgets the reported buffer rather than emptying it. The
+                // shell that draws this prompt may not be the one that drew the last —
+                // `exec bash` keeps the `A` marker and loses the buffer reports — and
+                // holding an empty `Some` would pin the dock to a report that will never
+                // come again. A shell that does report re-establishes it immediately,
+                // from the same batch of bytes.
+                if marker == b'A' {
+                    t.forget_edit_line();
+                }
+            }
+            // The shell's line-editor buffer. See `crate::editline` for why the pinned
+            // input is drawn from this rather than from the cells on screen.
+            b"7784" => {
+                if params.get(1).copied() != Some(editline::SUB_BUFFER) {
+                    return;
+                }
+                let cursor = params.get(2).copied().unwrap_or(b"0");
+                let text = params.get(3).copied().unwrap_or(b"");
+                if t.edit_line.get_or_insert_default().update(cursor, text) {
+                    t.edit_line_revision = t.edit_line_revision.wrapping_add(1);
+                }
             }
             _ => {}
         }
@@ -1074,6 +1115,17 @@ impl Term {
 
     pub fn command_blocks(&self) -> &VecDeque<CommandBlock> {
         self.state.semantic.blocks()
+    }
+
+    /// The shell's line-editor buffer, or `None` when no shell has reported one.
+    pub fn edit_line(&self) -> Option<&EditLine> {
+        self.state.edit_line.as_ref()
+    }
+
+    /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it
+    /// instead of on "some bytes arrived".
+    pub fn edit_line_revision(&self) -> u64 {
+        self.state.edit_line_revision
     }
 }
 
@@ -1371,6 +1423,67 @@ mod osc_and_mouse_tests {
         let mut t = term(80, 24);
         feed(&mut t, "\x1b[2q");
         assert_eq!(t.state.cursor_shape, None, "DECSCUSR needs the SP intermediate");
+    }
+
+    /// The report is the pinned input's only source once it arrives, so what lands in
+    /// `edit_line` is what the user sees.
+    #[test]
+    fn osc_7784_records_the_line_editor_buffer() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;buf;5;cargo build\x07");
+        let line = t.edit_line().expect("no buffer was recorded");
+        assert_eq!(line.text(), "cargo build");
+        assert_eq!(line.cursor(), 5);
+        assert_eq!(t.edit_line_revision(), 1);
+    }
+
+    /// A semicolon inside the command would split the OSC parameter, and a newline would
+    /// end the string outright — both arrive escaped, and both have to come back whole.
+    #[test]
+    fn osc_7784_unescapes_the_separators_it_had_to_encode() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;buf;0;for i in 1 2\\x3bdo echo $i\\ndone\x07");
+        assert_eq!(
+            t.edit_line().unwrap().text(),
+            "for i in 1 2;do echo $i\ndone"
+        );
+    }
+
+    /// The revision is what a redraw hangs off. A repeated report — a redraw that was not
+    /// a keystroke — must not move it, or the chrome layer rebuilds for nothing.
+    #[test]
+    fn osc_7784_only_moves_its_revision_when_the_buffer_changes() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;buf;2;ls\x07");
+        let revision = t.edit_line_revision();
+        feed(&mut t, "\x1b]7784;buf;2;ls\x07");
+        assert_eq!(t.edit_line_revision(), revision, "an identical report is not news");
+        feed(&mut t, "\x1b]7784;buf;3;ls \x07");
+        assert_eq!(t.edit_line_revision(), revision + 1);
+    }
+
+    /// A shell that reports nothing — bash, fish, an uninstrumented zsh — must leave the
+    /// pinned input on its screen-reading fallback rather than pinned to a stale report
+    /// from whatever ran before it. A new prompt is where that is decided.
+    #[test]
+    fn a_new_prompt_forgets_the_reported_buffer() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;buf;2;ls\x07");
+        assert!(t.edit_line().is_some());
+        feed(&mut t, "\x1b]133;A\x07");
+        assert!(t.edit_line().is_none(), "the report outlived its shell's prompt");
+
+        // A shell that does report re-establishes it at once, and an empty buffer is a
+        // report like any other — not a reason to fall back.
+        feed(&mut t, "\x1b]7784;buf;0;\x07");
+        assert_eq!(t.edit_line().map(EditLine::text), Some(""));
+    }
+
+    #[test]
+    fn osc_7784_ignores_a_subcommand_it_does_not_know() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;something;0;ls\x07");
+        assert!(t.edit_line().is_none());
     }
 
     #[test]

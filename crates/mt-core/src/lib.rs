@@ -4,6 +4,7 @@
 //! anywhere and run fast. The real `Term` lands at S4; what exists now is the seam it
 //! will plug into.
 
+pub mod editline;
 pub mod gitstatus;
 pub mod inline;
 pub mod mouse;
@@ -17,6 +18,7 @@ pub mod term;
 pub mod theme;
 pub mod width;
 
+pub use editline::EditLine;
 pub use gitstatus::{GitStatus, GitStatusWatcher};
 pub use inline::{ElementId, InlineObject, MAX_OBJECT_ROWS, MAX_OBJECTS, ObjectTable};
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
