@@ -3663,6 +3663,18 @@ impl Renderer {
     }
 
     /// Turns the terminal's deletions into decay bursts.
+    /// Whether a row draws nothing at all: a folded block's hidden rows, and the live
+    /// prompt the dock has taken over (§6).
+    ///
+    /// Anything that paints *at* a row's coordinates rather than through the row's own
+    /// vertex path has to ask — the fold alpha lives in `RowInfo` and reaches the shader
+    /// with the row, so an effect that computes its own position never sees it.
+    fn row_is_hidden(&self, row: u16) -> bool {
+        self.rows
+            .get(usize::from(row))
+            .is_some_and(|info| info.packed & row_flags::FOLD_ALPHA_MASK == 0)
+    }
+
     fn spawn_decay(&mut self, now: f64, deletions: &[Deletion]) {
         let l = self.layout;
         let time_ms = self.clock.time_ms();
@@ -3672,6 +3684,13 @@ impl Renderer {
         for deletion in deletions {
             let (col, row, ch) = (deletion.col, deletion.row, deletion.ch);
             if col >= l.cols || row >= l.rows {
+                continue;
+            }
+            // A hidden row draws no glyph, so it has none to scatter. Backspacing in the
+            // input hit this every time: the row is the live prompt, which the dock has
+            // taken over (§6), and the fragments appeared above the dock at the grid's
+            // own columns — a glyph coming apart where no glyph had been.
+            if self.row_is_hidden(row) {
                 continue;
             }
             let (pen_x, bucket) = Atlas::split_pen(l.column_x(col));
@@ -3751,11 +3770,7 @@ impl Renderer {
         // for the same reason.
         // `row` is fractional while a sub-line scroll is in flight; the caret belongs to
         // the row it sits in, which for a non-negative value is the truncation.
-        if self
-            .rows
-            .get(row as usize)
-            .is_some_and(|info| info.packed & row_flags::FOLD_ALPHA_MASK == 0)
-        {
+        if self.row_is_hidden(row as u16) {
             return None;
         }
         let l = &self.layout;
