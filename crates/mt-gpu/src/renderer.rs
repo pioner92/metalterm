@@ -1974,11 +1974,13 @@ impl Renderer {
         let mut semantic_changed = false;
         let mut semantic_event = None;
         let mut batch_rewrites = 0usize;
+        let mut content_changed = false;
         if let Some(session) = &mut self.session {
             let update = session.pump(self.clock.time_ms());
             if update.changed {
                 session.take_dirty_rows_into(&mut changed_rows);
                 self.pacer.note_activity(now);
+                content_changed = true;
             }
             let animation = animation_duration(
                 update.animations,
@@ -2024,6 +2026,11 @@ impl Renderer {
                 self.status_bar_dirty = true;
             }
         }
+        // The dock draws the typed command, which lives in the cells this batch just
+        // rewrote — and ordinary typing changes no semantic phase, so `refresh_row_infos`
+        // (the other place that arms this) never runs for it. Without this, the dock shows
+        // the command as it was at the Prompt → Input transition and never updates again.
+        self.status_bar_dirty |= content_changed;
 
         // Output that pushed lines into history moved the content the viewport is
         // anchored to. The model shifts its own offset to hold that content still; the
@@ -3628,6 +3635,19 @@ impl Renderer {
         // The caret belongs to a cell, not to a place on the glass: scrolled back, it
         // travels down with its line and leaves the screen with it.
         let row = cursor_view_row(row, self.applied_scroll_lines, self.layout.rows)?;
+        // A row drawn at zero fold alpha has no glyphs on screen, so it must not host a
+        // caret either. Today that is the live input row, whose caret `Shell` draws in the
+        // dock instead (`SESSION.md` §6); a folded block's hidden rows get the same answer
+        // for the same reason.
+        // `row` is fractional while a sub-line scroll is in flight; the caret belongs to
+        // the row it sits in, which for a non-negative value is the truncation.
+        if self
+            .rows
+            .get(row as usize)
+            .is_some_and(|info| info.packed & row_flags::FOLD_ALPHA_MASK == 0)
+        {
+            return None;
+        }
         let l = &self.layout;
         let thickness = (CURSOR_THICKNESS_POINTS * l.scale).round().max(1.0);
         let metrics = CellMetrics {
