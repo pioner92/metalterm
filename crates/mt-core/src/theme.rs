@@ -33,9 +33,29 @@ pub struct Theme {
     pub ok: u32,
 }
 
+impl Theme {
+    /// §7's `--bg0`: the darker chrome surface the status bar is filled with.
+    #[must_use]
+    pub fn bg0(&self) -> u32 {
+        let channel = |shift: u32| {
+            let value = f32::from(((self.bg >> shift) & 0xff) as u8) * BG0_SHADE;
+            (value.round() as u32).min(0xff) << shift
+        };
+        channel(24) | channel(16) | channel(8) | 0xff
+    }
+}
+
 const fn c(rgb: u32) -> u32 {
     (rgb << 8) | 0xff
 }
+
+/// The window chrome's darker surface — `SESSION.md` §7's `--bg0`, the footer's fill —
+/// as a share of the palette's own background.
+///
+/// One factor for all fourteen, by decision rather than by fit: Metalterm's authored
+/// `#0b0b10 → #040406` is this ratio exactly, and every other palette takes the same
+/// step down from its own base so a new theme needs nothing added here.
+const BG0_SHADE: f32 = 0.37;
 
 macro_rules! theme {
     ($key:literal, $name:literal, $note:literal,
@@ -378,6 +398,25 @@ mod tests {
         assert_eq!(THEMES.len(), 14);
         let keys: std::collections::HashSet<_> = keys().collect();
         assert_eq!(keys.len(), 14, "duplicate theme key");
+    }
+
+    /// Metalterm is the palette `--bg0` was authored against, and one shade for all
+    /// fourteen has to reproduce it exactly.
+    #[test]
+    fn the_reference_palettes_chrome_shade_is_exact() {
+        let theme = by_key("metalterm").expect("no such palette");
+        assert_eq!(theme.bg, c(0x0b0b10));
+        assert_eq!(theme.bg0(), c(0x040406));
+    }
+
+    /// A palette the design has not named a `--bg0` for still gets one, and it is darker
+    /// than the background it came from rather than equal to it.
+    #[test]
+    fn an_unauthored_palette_still_has_a_chrome_shade() {
+        let theme = by_key("graphite").expect("no such palette");
+        let luma = |c: u32| (c >> 24) + ((c >> 16) & 0xff) + ((c >> 8) & 0xff);
+        assert!(luma(theme.bg0()) < luma(theme.bg));
+        assert_eq!(theme.bg0() & 0xff, 0xff, "the chrome shade must be opaque");
     }
 
     #[test]

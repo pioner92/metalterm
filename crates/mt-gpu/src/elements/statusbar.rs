@@ -12,20 +12,6 @@ const GAP_PT: f64 = 14.0;
 const TEXT_PT: f64 = 10.0;
 const TEXT_WEIGHT: f64 = 0.0;
 
-/// How far `--bg0` sits below the theme's background. `#0b0b10 → #040406`, the two
-/// values Metalterm authors for the window and its footer.
-const BG0_SHADE: f32 = 0.36;
-
-/// §7's `--bg0`: the background, one step darker, opaque.
-#[must_use]
-pub fn bg0(bg: u32) -> u32 {
-    let channel = |shift: u32| {
-        let value = f32::from(((bg >> shift) & 0xff) as u8) * BG0_SHADE;
-        (value.round() as u32).min(0xff) << shift
-    };
-    channel(24) | channel(16) | channel(8) | 0xff
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionStatus<'a> {
     pub path: &'a str,
@@ -47,18 +33,17 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
     let gap = GAP_PT * scale;
     let theme = *kit.theme();
 
-    // §7: "fill `--bg0`". Opaque, and derived rather than washed: a translucent black
-    // rect lands wherever the hardware's linear blend puts it, which is not where a
-    // browser's `rgba()` would have put it and not a number anyone can name. The
-    // authored value for Metalterm is `#040406` on a `#0b0b10` background, and
-    // `BG0_SHADE` is exactly that ratio, so the bar is that colour and every other
-    // palette gets the same step down from its own base.
+    // §7: "fill `--bg0`". Opaque, and taken from the palette rather than washed on: a
+    // translucent black rect lands wherever the hardware's linear blend puts it, which is
+    // not where the browser that authored the value put it and not a number anyone can
+    // name. `--bg0` belongs to the theme (`Theme::bg0`), because the values the design
+    // names for it do not share a ratio with their backgrounds.
     kit.push_shape(ShapeInstance {
         origin: [rect.x as f32, rect.y as f32],
         size: [rect.w as f32, rect.h as f32],
         radius: 0.0,
         stroke_w: 0.0,
-        fill: bg0(kit.theme().bg),
+        fill: theme.bg0(),
         stroke_col: 0,
         grad_to: 0,
         birth_ms: 0,
