@@ -6,6 +6,7 @@
 //! time. The offscreen target and composite arrive at S6.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -26,11 +27,19 @@ use mt_core::{
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
 use crate::decay::{DecayOrigins, DecayPool, DecayUniforms, InputDecayGate};
+use crate::detect;
 use crate::dirty::{SlotDirty, SlotWork};
 use crate::context::{AtlasHandle, GpuContext};
 use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
+use crate::elements::catalogue::{self, Element};
+use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Rect, Role, UiFaces};
+use crate::elements::place::{Placed, visible_objects};
+use crate::elements::samples::draw_sample;
+use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
+use crate::shape::{ShapeInstance, ShapeUniforms};
+use crate::uitext::UiTextUniforms;
 use crate::grid::{
     CellInstance, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
     build_instances_with_buckets, fx, rgba8, row_flags, write_column_buckets,
@@ -126,7 +135,10 @@ fn shell_name() -> String {
 }
 
 /// How long the GPU↔CPU clock correlation stays good enough.
-const RESYNC_INTERVAL: f64 = 1.0;
+/// How often the settings file is checked for an outside edit (`SETTINGS.md` §7).
+const SETTINGS_POLL_INTERVAL: f64 = 1.0;
+
+const RESYNC_INTERVAL: f64= 1.0;
 
 /// Minimum spacing between atlas resets.
 ///
@@ -136,6 +148,135 @@ const RESYNC_INTERVAL: f64 = 1.0;
 /// frame would be a strobe. This bounds the damage to one repack every two seconds,
 /// with the HUD's pack-failure counter saying why.
 const ATLAS_RESET_COOLDOWN: f64 = 2.0;
+/// Selection wash. Unchanged from what shipped — the move onto the shape pipeline is
+/// about draw order and about sharing `matchRun`, not about restyling selection.
+const SELECTION_ALPHA: f32 = 0.20;
+/// A buffer search hit. `w` is the search-hit role by definition (THEMES §1); the
+/// matched glyph itself goes to `accent`, per §3.6.
+const SEARCH_ROLE: Role = Role::Warn;
+/// Highlights are bounded so a one-character query in a full scrollback cannot make the
+/// rebuild unbounded. Was 2048 quads before; it is the same ceiling, counted in runs.
+const MAX_MATCHES: usize = 2048;
+/// Every occurrence of `query` in the viewport, as `(row, first_col, len)` runs.
+///
+/// One pass per row over a caller-owned character buffer, so a rebuild allocates only
+/// What a drag extends the selection by. Set by the click that opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionGrain {
+    Cell,
+    Word,
+    Line,
+}
+
+/// What a character counts as when a double click picks out a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Word,
+    Space,
+    Other,
+}
+
+/// `-./~+:@` join the alphanumerics deliberately, so a double click takes
+/// `src/main.rs:42` or `alex@host` whole. In a terminal those are the things you click on
+/// to paste somewhere else; splitting them at the punctuation would make the gesture
+/// useless for exactly its commonest use.
+fn word_class(c: char) -> WordClass {
+    if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~' | '+' | ':' | '@') {
+        WordClass::Word
+    } else if c == ' ' {
+        WordClass::Space
+    } else {
+        WordClass::Other
+    }
+}
+
+/// Inclusive column span of the run of one class around `col`.
+///
+/// A free function for the reason `find_matches` is one: it is the whole of the
+/// behaviour, and this way it is tested without a GPU.
+fn word_bounds(source: &dyn GridSource, cols: u16, col: u16, row: u16) -> (u16, u16) {
+    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
+    let class = word_class(at(col));
+    let mut first = col;
+    while first > 0 && word_class(at(first - 1)) == class {
+        first -= 1;
+    }
+    let mut last = col;
+    while last + 1 < cols && word_class(at(last + 1)) == class {
+        last += 1;
+    }
+    (first, last)
+}
+
+/// Inclusive column span of a row's content, trailing blanks dropped.
+///
+/// The *visible* row, not a logical line: the screen keeps no soft-wrap flag, so a
+/// wrapped line is several rows here and a triple click takes one of them. Worth knowing
+/// before someone reports it as a bug — it is a missing model field, not a selection one.
+fn line_bounds(source: &dyn GridSource, cols: u16, row: u16) -> Option<(u16, u16)> {
+    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
+    let last = (0..cols).rev().find(|&c| at(c) != ' ')?;
+    Some((0, last))
+}
+
+/// when the match count passes the high-water mark `out` has already reached.
+fn find_matches(
+    source: &dyn GridSource,
+    query: &[char],
+    cols: u16,
+    rows: u16,
+    cap: usize,
+    out: &mut Vec<(u16, u16, u16)>,
+) {
+    out.clear();
+    if query.is_empty() || query.len() > usize::from(cols) {
+        return;
+    }
+    let last = usize::from(cols) - query.len();
+    for row in 0..rows {
+        for col in 0..=last {
+            let hit = query.iter().enumerate().all(|(i, want)| {
+                source
+                    .cell((col + i) as u16, row)
+                    .map_or(' ', |cell| cell.ch)
+                    .eq_ignore_ascii_case(want)
+            });
+            if hit {
+                out.push((row, col as u16, query.len() as u16));
+                if out.len() >= cap {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Recolours the matched cells' foreground.
+///
+/// §3.6: the highlight sits behind the glyph and never out-weighs it — the recoloured
+/// glyph is the primary signal. One write per matched cell, after the instances are
+/// built, so the hot per-cell build path gains no branch.
+fn recolour_matches(
+    cells: &mut [CellInstance],
+    cols: u16,
+    matches: &[(u16, u16, u16)],
+    color: u32,
+) {
+    let cols = usize::from(cols);
+    if cols == 0 {
+        return;
+    }
+    for &(row, col, len) in matches {
+        let col = usize::from(col);
+        let base = usize::from(row) * cols + col;
+        let span = usize::from(len).min(cols - col.min(cols));
+        let end = (base + span).min(cells.len());
+        for cell in &mut cells[base.min(end)..end] {
+            cell.fg = color;
+        }
+    }
+}
+
 const MORPH_DURATION: f64 = 0.150;
 const MORPH_STAGGER: f64 = 0.008;
 const MORPH_SHORT_DURATION: f64 = 0.130;
@@ -219,9 +360,57 @@ pub struct Renderer {
     reveal_scale: f32,
     selection_anchor: Option<(u16, u16)>,
     selection_head: Option<(u16, u16)>,
+    /// What a drag extends by, set by the click that started it. Kept with the anchor's
+    /// own span so dragging *backwards* past the first word still keeps that word whole —
+    /// without it the initial word loses its tail the moment the drag reverses.
+    selection_grain: SelectionGrain,
+    selection_anchor_span: (u16, u16),
     search_query: String,
-    overlays: Vec<CursorQuad>,
+    /// Selection wash and search highlights, as element geometry. They ride the shape
+    /// pipeline so a search hit is drawn by the *same* `matchRun` that fuzzy find and
+    /// completion use (§8), rather than by a second, flat implementation.
+    overlays: Vec<ShapeInstance>,
     overlay_generation: u64,
+    /// UI face sets the kit has opened. Empty until an element draws text.
+    ui_faces: UiFaces,
+    /// The geometry and glyphs of the inline objects on screen. Reused between frames —
+    /// `clear` keeps capacity, so a rebuild allocates nothing.
+    elements: DrawList,
+    /// Where each visible object draws. Scratch, reused.
+    placed: Vec<Placed>,
+    /// Which element each placed object is, resolved out of the model before the atlas is
+    /// borrowed. Scratch, reused.
+    element_kinds: Vec<(Element, Rect)>,
+    /// Matched cells as `(row, first_col, len)`, reused across rebuilds. Consumed twice:
+    /// once for the highlight geometry, once to recolour the matched glyphs.
+    matches: Vec<(u16, u16, u16)>,
+    /// Which match `next_match`/`prev_match` has walked to, as an index into
+    /// [`Self::matches`]. `None` until the user asks for one — arming a query should
+    /// light every hit equally, not pick one on the user's behalf.
+    current_match: Option<usize>,
+    /// Box-drawing frames recognised in the session's output, which the terminal draws
+    /// as elements instead of as characters. Reused across rebuilds.
+    frames: Vec<detect::Frame>,
+    /// What [`Self::refresh_frames`] found last time, so it can say whether the set
+    /// moved. Swapped with `frames`, never copied.
+    frames_previous: Vec<detect::Frame>,
+    /// Determinate progress bars recognised in the output, drawn as §3.2's track.
+    bars: Vec<detect::Bar>,
+    /// Unified-diff rows recognised in the output, drawn with §6's tint and gutter rule.
+    diff_rows: Vec<detect::DiffRow>,
+    /// Braille spinner cells, drawn as the element's own ring so they turn in the shader.
+    spinners: Vec<detect::Spinner>,
+    /// Tree connector prefixes, recoloured to §6's receding branch ink.
+    branches: Vec<detect::Branch>,
+    /// §3.5 run-merge: runs of identical meter cells drawn as one bar. Tag `glyph`, so
+    /// ungated like the frames.
+    meters: Vec<detect::Meter>,
+    /// URLs and file paths recognised in the output, underlined and clickable.
+    links: Vec<detect::Link>,
+    /// Which `parse`-tagged substitutions are switched on. Empty by default —
+    /// SUBSTITUTION.md §4.4, and §10's "no `data` primitive can be triggered by
+    /// third-party stdout in a default config".
+    allowed: detect::Allowed,
     /// Set when the grid content changed and the instance data must be rebuilt.
     grid_dirty: bool,
     /// Which rows carry an underline or strike. Empty for almost every frame of almost
@@ -236,7 +425,6 @@ pub struct Renderer {
     deletions_scratch: Vec<Deletion>,
     query_scratch: Vec<char>,
     mouse_scratch: Vec<u8>,
-    row_chars_scratch: Vec<char>,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
     /// because the reachable subpixel buckets depend on the cell width and warming all
     /// three at an integral cell width rasterizes 3x what can ever be indexed.
@@ -282,6 +470,23 @@ pub struct Renderer {
     /// holding stale indices — every other tab drawing from it is too, and nothing else
     /// would tell them.
     seen_atlas_generation: u32,
+    /// `⌘⇧P` and `⌘,`: the panel over the session, and the models behind it.
+    overlay: Overlay,
+    /// The overlay's geometry, drawn **over** everything the session drew.
+    ///
+    /// Its own list, not `elements`: that one is cleared on every row change, so an open
+    /// panel drawn into it would be erased by the next line of output.
+    top: DrawList,
+    top_generation: u64,
+    /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
+    /// `Cursor::set_blinks`, which answers a different question — whether the caret is
+    /// on screen at all.
+    cursor_blink: bool,
+    /// What the display link should be asked for, in Hz. `None` follows the display,
+    /// which is §8's default.
+    pub frame_cap: Option<f32>,
+    /// When the settings file was last polled for §7's reload-on-write.
+    last_settings_poll: f64,
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
     pub theme: Theme,
     clear_srgb: [u8; 3],
@@ -296,6 +501,21 @@ pub struct Renderer {
     last_dirty_rows: u32,
     queue_high_water: u32,
     parse_ms: f64,
+}
+
+/// Whether a bring-up flag already owns this setting, in which case the file does not.
+///
+/// The flags are set by a script that is measuring something specific; a `settings.toml`
+/// silently undoing `MT_FONT_SIZE=13` two lines after the atlas was built for it would
+/// make the whole bring-up table a lie. The env wins, and it is the only thing that does
+/// — every other route to these values goes through the file.
+fn env_override(field: mt_core::Field) -> bool {
+    let variable = match field {
+        mt_core::Field::FontSize => "MT_FONT_SIZE",
+        mt_core::Field::CursorShape => "MT_CURSOR",
+        _ => return false,
+    };
+    std::env::var_os(variable).is_some()
 }
 
 /// Grid font size in points, from `MT_FONT_SIZE` or the design default.
@@ -344,7 +564,7 @@ impl Renderer {
         let mut column_buckets = Vec::new();
         write_column_buckets(&layout, &mut column_buckets);
 
-        Ok(Self {
+        let mut renderer = Self {
             ctx,
             atlas_handle: handle,
             pacer: Pacer::new(),
@@ -363,9 +583,26 @@ impl Renderer {
             reveal_scale: 1.0,
             selection_anchor: None,
             selection_head: None,
+            selection_grain: SelectionGrain::Cell,
+            selection_anchor_span: (0, 0),
             search_query: String::new(),
             overlays: Vec::new(),
             overlay_generation: 0,
+            ui_faces: UiFaces::default(),
+            elements: DrawList::default(),
+            placed: Vec::new(),
+            element_kinds: Vec::new(),
+            matches: Vec::new(),
+            current_match: None,
+            frames: Vec::new(),
+            frames_previous: Vec::new(),
+            bars: Vec::new(),
+            diff_rows: Vec::new(),
+            spinners: Vec::new(),
+            branches: Vec::new(),
+            meters: Vec::new(),
+            links: Vec::new(),
+            allowed: detect::Allowed::none(),
             grid_dirty: true,
             rule_rows: RuleRows::default(),
             slot_dirty: SlotDirty::new(),
@@ -373,7 +610,6 @@ impl Renderer {
             deletions_scratch: Vec::new(),
             query_scratch: Vec::new(),
             mouse_scratch: Vec::new(),
-            row_chars_scratch: Vec::new(),
             needs_warm: true,
             session: None,
             startup_error: None,
@@ -399,6 +635,12 @@ impl Renderer {
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
             seen_atlas_generation: 0,
+            overlay: Overlay::new(),
+            cursor_blink: true,
+            top: DrawList::default(),
+            top_generation: 0,
+            frame_cap: None,
+            last_settings_poll: f64::NEG_INFINITY,
             theme: default_theme(),
             clear_srgb: clear_color_srgb(),
             timers,
@@ -409,7 +651,325 @@ impl Renderer {
             last_dirty_rows: 0,
             queue_high_water: 0,
             parse_ms: 0.0,
-        })
+        };
+        // The file is the source of truth (`SETTINGS.md` §7), so it is read before the
+        // first frame rather than layered on top of one.
+        renderer.apply_all_settings();
+        Ok(renderer)
+    }
+
+    // ---- the overlay layer: ⌘⇧P and ⌘, ---------------------------------------
+
+    /// Whether a panel is on screen — including one still fading out.
+    pub fn overlay_visible(&self) -> bool {
+        self.overlay.is_visible()
+    }
+
+    /// Whether a panel owns the keyboard. While this is true the session sees no input,
+    /// which is what makes `esc` a no-op on the shell's readline position.
+    pub fn overlay_has_focus(&self) -> bool {
+        self.overlay.has_focus()
+    }
+
+    /// `⌘⇧P` and `⌘,`. Both are toggles, and opening one while the other is up is a swap.
+    pub fn toggle_overlay(&mut self, kind: overlay::Kind, now: f64) {
+        self.overlay.toggle(kind);
+        self.pacer.note_activity(now);
+    }
+
+    /// Delivers a key to the open panel.
+    ///
+    /// [`KeyOutcome::PassThrough`] means the panel did not handle it and has closed:
+    /// §6.2's "the palette never swallows a key it does not handle", so the caller then
+    /// sends the key to the session as it normally would.
+    pub fn overlay_key(
+        &mut self,
+        key: Key,
+        mods: Mods,
+        now: f64,
+    ) -> (KeyOutcome, Option<ShellAction>) {
+        let (outcome, action) = self.overlay.key(key, mods, now);
+        self.pacer.note_activity(now);
+        let shell = action.and_then(|action| self.perform(action, now));
+        (outcome, shell)
+    }
+
+    /// A click in the overlay, in device pixels. Outside the panel it dismisses.
+    pub fn overlay_click(&mut self, point: [f64; 2], now: f64) -> Option<ShellAction> {
+        let viewport = self.layout.viewport;
+        let action = self.overlay.click(point, viewport, self.layout.scale, now);
+        self.pacer.note_activity(now);
+        action.and_then(|action| self.perform(action, now))
+    }
+
+    /// A wheel notch over the panel, in grid lines.
+    pub fn overlay_scroll(&mut self, lines: f64, now: f64) {
+        self.overlay.scroll(lines);
+        self.pacer.note_activity(now);
+    }
+
+    /// Runs one palette or settings action. Returns the part only the window can do.
+    fn perform(&mut self, action: Action, now: f64) -> Option<ShellAction> {
+        match action {
+            Action::Shell(shell) => return Some(shell),
+            Action::Effect(effect) => self.toggle_effect(effect, now),
+            Action::Theme(index) => {
+                let theme = mt_core::THEMES[index];
+                self.set_theme(theme);
+                self.write_setting(
+                    mt_core::Field::Theme,
+                    mt_core::Value::Text(theme.key.to_string()),
+                );
+            }
+            Action::Element(id) => {
+                if let Some(element) = Element::from_id(id) {
+                    self.show_element(element.name(), now);
+                }
+            }
+            Action::OpenSettings => self.overlay.toggle(overlay::Kind::Settings),
+            Action::ClosePalette => self.overlay.close(),
+            Action::ScrollToTop => {
+                let lines = self.scrollback_lines();
+                self.scroll.glide_to(lines, lines);
+                self.apply_scroll(now, true);
+            }
+            Action::ScrollToBottom => {
+                self.scroll_to_bottom(now);
+            }
+            Action::FocusPreviousBlock => {
+                self.focus_command(-1, now);
+            }
+            Action::FocusNextBlock => {
+                self.focus_command(1, now);
+            }
+            Action::ToggleFold => {
+                self.toggle_focused_fold(now);
+            }
+            Action::ClearSelection => {
+                self.clear_selection(now);
+            }
+            Action::Clear => self.clear_screen(now),
+            Action::Setting(change) => {
+                self.apply_setting(change.field, &change.value);
+                self.write_setting(change.field, change.value);
+            }
+            Action::ResetSection(section) => {
+                self.overlay.settings.settings.reset_section(section);
+                self.apply_all_settings();
+            }
+        }
+        self.pacer.note_activity(now);
+        None
+    }
+
+    /// Writes one setting through to the file. There is no Save button (§1.1).
+    fn write_setting(&mut self, field: mt_core::Field, value: mt_core::Value) {
+        self.overlay.settings.settings.set(field, &value);
+        self.overlay.touch();
+    }
+
+    /// Reads every row out of the file and applies it. Startup, `⌘⇧R`, and a reload.
+    fn apply_all_settings(&mut self) {
+        for field in mt_core::Field::ALL {
+            if env_override(field) {
+                continue;
+            }
+            let value = self.overlay.settings.settings.get(field);
+            self.apply_setting(field, &value);
+        }
+        self.overlay.touch();
+    }
+
+    /// Hands the settings that live in the **model** to a session that did not exist when
+    /// the file was read.
+    ///
+    /// Re-running [`Self::apply_all_settings`] would not do it: `set_theme` and
+    /// `set_font_size` both return early when the value has not changed, and by this point
+    /// it has not — the renderer already took it in `new`. Only the child is behind.
+    /// Without this the scrollback bound from the file was never applied at all, and a
+    /// configured theme applied by halves: elements and washes came out in the new palette
+    /// while ANSI colours and the default foreground stayed on the built-in one.
+    fn adopt_session_settings(&mut self) {
+        let theme = self.theme;
+        let scrollback = self
+            .overlay
+            .settings
+            .settings
+            .get(mt_core::Field::Scrollback)
+            .as_int();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.term_mut().set_theme(theme);
+        if let Some(lines) = scrollback {
+            session.term_mut().set_history_limit(lines.max(0) as usize);
+        }
+    }
+
+    /// Applies one row to the renderer's live state.
+    ///
+    /// Every arm here is genuinely live (`SETTINGS.md` §6) except the font size, which is
+    /// a Regrid: it rebuilds the atlas, re-lays out the grid and tells the child.
+    fn apply_setting(&mut self, field: mt_core::Field, value: &mt_core::Value) {
+        use mt_core::Field;
+        let flag = |mask: u32, on: bool, mask_ref: &mut u32| {
+            if on {
+                *mask_ref |= mask;
+            } else {
+                *mask_ref &= !mask;
+            }
+        };
+        match field {
+            Field::Theme => self.set_theme(overlay::settings::theme_for(value)),
+            Field::CommandGutter => {
+                flag(fx::BLOCKS, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::BlockDepth => {
+                flag(fx::DEPTH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::MorphFx => {
+                flag(fx::MORPH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::FlashFx => {
+                flag(fx::FLASH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::CursorFx => {
+                flag(fx::CURSOR, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::DecayFx => {
+                flag(fx::DECAY, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::BloomFx => {
+                flag(fx::BLOOM, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+            }
+            Field::Intensity => self.intensity = value.as_float().unwrap_or(1.0) as f32,
+            Field::ReduceMotion => {
+                // `system` leaves whatever the shell told us; the other two override it.
+                match value.as_text() {
+                    Some("on") => self.motion_enabled = false,
+                    Some("off") => self.motion_enabled = true,
+                    _ => {}
+                }
+            }
+            Field::FontSize => {
+                if let Some(size) = value.as_float() {
+                    self.set_font_size(size);
+                }
+            }
+            Field::CursorShape => {
+                if let Some(shape) = value.as_text().and_then(CursorShape::parse) {
+                    self.cursor_shape = shape;
+                }
+            }
+            Field::CursorBlink => self.cursor_blink = value.as_bool().unwrap_or(true),
+            Field::Scrollback => {
+                if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
+                    session.term_mut().set_history_limit(lines.max(0) as usize);
+                }
+            }
+            Field::FrameCap => {
+                self.frame_cap = value.as_text().and_then(|text| text.parse::<f32>().ok());
+            }
+            Field::SubstituteProgress => {
+                self.allow_substitution(detect::Allowed::PROGRESS, value.as_bool());
+            }
+            Field::SubstituteDiff => {
+                self.allow_substitution(detect::Allowed::DIFF, value.as_bool());
+            }
+            Field::SubstituteSpinner => {
+                self.allow_substitution(detect::Allowed::SPINNER, value.as_bool());
+            }
+            Field::SubstituteTree => {
+                self.allow_substitution(detect::Allowed::TREE, value.as_bool());
+            }
+        }
+    }
+
+    fn allow_substitution(&mut self, which: detect::Allowed, on: Option<bool>) {
+        let before = self.allowed;
+        self.allowed = if on.unwrap_or(false) {
+            self.allowed.with(which)
+        } else {
+            self.allowed.without(which)
+        };
+        if self.allowed != before {
+            self.grid_dirty = true;
+            self.mark_dirty();
+        }
+    }
+
+    /// `⌘K`: clears the screen and the scrollback, keeping the prompt row.
+    ///
+    /// The binding runs it outright. §6.3's second-`⏎` rule guards the *palette row*,
+    /// where the command can be landed on by accident; a chord the user pressed on
+    /// purpose is not an accident, and every terminal this one is competing with clears
+    /// on the first press.
+    pub fn clear_screen(&mut self, now: f64) {
+        if let Some(session) = &mut self.session {
+            session.term_mut().clear_screen_and_history();
+        }
+        self.selection_anchor = None;
+        self.selection_head = None;
+        self.scroll.jump_to_bottom();
+        self.apply_scroll(now, true);
+        self.mark_dirty();
+        self.pacer.note_activity(now);
+    }
+
+    /// Switches the palette live (THEMES §1, `SETTINGS.md` §6).
+    pub fn set_theme(&mut self, theme: Theme) {
+        if theme == self.theme {
+            return;
+        }
+        self.theme = theme;
+        self.clear_srgb = rgb_bytes(theme.bg);
+        if let Some(session) = &mut self.session {
+            session.term_mut().set_theme(theme);
+        }
+        // Every element, every overlay and every wash resolves through `Role`, so they
+        // follow from here; the cells need the rebuild.
+        self.grid_dirty = true;
+        self.mark_dirty();
+        self.overlay.touch();
+    }
+
+    /// Regrid (§6): a new grid font size rebuilds the atlas, re-lays out the grid and
+    /// tells the child about its new window.
+    pub fn set_font_size(&mut self, size: f64) {
+        let size = size.clamp(8.0, 48.0);
+        let scale = self.atlas().font().scale();
+        if (self.atlas().font().size() - size).abs() < f64::EPSILON {
+            return;
+        }
+        match self.ctx.atlas(size, scale) {
+            Ok(handle) => {
+                self.text.set_atlas_texture(handle.texture.clone());
+                self.atlas_handle = handle;
+                self.text.reset_glyph_tables();
+                self.needs_warm = true;
+                self.scramble_built_for = None;
+                self.decay.clear();
+                self.input_decay.clear();
+                // Nothing to reset here any more: the size-class table belongs to the
+                // `Atlas`, and a new font size is a different atlas with its own. Clearing
+                // a per-renderer table was what made two font sizes accumulate classes in
+                // the *same* cached atlas, each with its own copies of the same glyphs.
+                let viewport = self.layout.viewport;
+                // The atlas borrow ends before the assignment: `atlas()` hands back a
+                // `Ref` into the shared cell, and holding it across the write would
+                // borrow `self` twice.
+                let layout = GridLayout::new(&self.atlas(), viewport[0], viewport[1]);
+                self.layout = layout;
+                write_column_buckets(&self.layout, &mut self.column_buckets);
+                self.mark_dirty();
+                let win = self.win_size();
+                if let Some(session) = &mut self.session {
+                    session.resize(win);
+                }
+                self.overlay.touch();
+            }
+            Err(error) => eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}"),
+        }
     }
 
     /// The Metal device and queue this terminal draws with.
@@ -506,6 +1066,41 @@ impl Renderer {
                     session.write(script.replace("\\n", "\r").as_bytes());
                 }
                 self.session = Some(session);
+                // The file was read in `new`, before there was a child to give half of it
+                // to. Everything that lives in the model has to be handed over now.
+                self.adopt_session_settings();
+                // `MT_ELEMENT` places one output element at startup, so the whole
+                // transport can be exercised headlessly — the same reason `MT_INPUT`
+                // exists. Unknown names are reported rather than ignored.
+                // `MT_SEARCH` arms the find bar at startup, the same bring-up path as
+                // `MT_INPUT`: the highlight is geometry under the glyphs and a recolour
+                // of the matched cells, and neither is reachable from a headless run
+                // otherwise. Matches are re-found as output arrives, so the query can be
+                // set before the text it will match exists.
+                if let Ok(query) = std::env::var("MT_SEARCH") {
+                    self.set_search_query(&query, 0.0);
+                }
+                if let Ok(name) = std::env::var("MT_ELEMENT")
+                    && !self.show_element(&name, 0.0)
+                {
+                    eprintln!("metalterm: no output element named `{name}`");
+                }
+                // SUBSTITUTION.md §4.4's allow-list, until there is a config surface for
+                // it. Gating by program name is the spec's other route and is not open to
+                // us: our OSC 133 emits bare `A`/`B`/`C`/`D;status`, so the command record
+                // carries timings and an exit code but no command line.
+                if let Ok(list) = std::env::var("MT_SUBSTITUTE") {
+                    self.allowed = detect::Allowed::from_list(&list);
+                }
+                // `MT_OVERLAY=palette|settings` opens a panel at startup, the same
+                // bring-up path as `MT_INPUT`: the overlay is keyboard-driven, and there
+                // is otherwise no way to see one from a headless run.
+                match std::env::var("MT_OVERLAY").as_deref() {
+                    Ok("palette") => self.overlay.toggle(overlay::Kind::Palette),
+                    Ok("settings") => self.overlay.toggle(overlay::Kind::Settings),
+                    Ok(other) => eprintln!("metalterm: no overlay named `{other}`"),
+                    Err(_) => {}
+                }
             }
             Err(e) => {
                 let msg = format!("could not start {}: {e}", shell_name());
@@ -526,6 +1121,33 @@ impl Renderer {
 
     /// Sends bytes to the child. Called straight from the key handler, never coalesced
     /// into the frame loop (RENDERER §10).
+    /// Places an output element in the buffer by name, as `ui <name>` will.
+    ///
+    /// Returns false for a name the catalogue does not have, so a caller can say so
+    /// rather than silently doing nothing.
+    ///
+    /// D4's internal transport: the rows are written into the terminal model, not out to
+    /// the pty. `Session::place_element` states the consequence.
+    pub fn show_element(&mut self, name: &str, now: f64) -> bool {
+        let Some(element) = Element::from_name(name) else {
+            return false;
+        };
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        session.place_element(element.id(), catalogue::ROWS, self.clock.time_ms());
+        self.grid_dirty = true;
+        self.mark_dirty();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Every element name, in the catalogue's order — what `ui` with no argument lists
+    /// and what the palette builds its actions from.
+    pub fn element_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+        Element::ALL.iter().map(|e| (e.name(), e.group()))
+    }
+
     pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
         if self.focused_block.take().is_some() {
             self.refresh_row_infos();
@@ -620,7 +1242,9 @@ impl Renderer {
         true
     }
 
-    fn scrollback_lines(&self) -> f64 {
+    /// Lines of history above the live screen. Public for the Regrid acceptance test,
+    /// which has to see that a font change did not throw any of them away.
+    pub fn scrollback_lines(&self) -> f64 {
         self.session
             .as_ref()
             .map_or(0.0, |s| s.scrollback_len() as f64)
@@ -676,6 +1300,43 @@ impl Renderer {
             }
         }
         self.pacer.note_activity(now);
+    }
+
+    /// The URL or path under a cell, resolved to something openable.
+    ///
+    /// A path is checked against the filesystem **here**, not during detection: the scan
+    /// runs on every rebuild and a rebuild happens whenever output arrives, so touching
+    /// the disk there would put I/O on the output path. A path that does not exist simply
+    /// is not a link, and the click falls through.
+    #[must_use]
+    pub fn link_target(&self, cell: (u16, u16)) -> Option<String> {
+        let link = detect::link_at(&self.links, cell.0, cell.1)?;
+        let session = self.session.as_ref()?;
+        let text: String = (link.first_col..=link.last_col)
+            .filter_map(|col| session.cell(col, link.row).map(|c| c.ch))
+            .collect();
+        match link.kind {
+            detect::LinkKind::Url => Some(text),
+            detect::LinkKind::Path => {
+                // `src/render.rs:42:18` names a file at a line. The suffix is not part of
+                // the path, and leaving it on makes every compiler location unopenable.
+                let bare = text.split(':').next().unwrap_or(&text);
+                let expanded = match bare.strip_prefix("~/") {
+                    Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+                    // A relative path is relative to the **shell's** directory, which OSC
+                    // 7 reports, not to whatever the app was launched from. Resolving it
+                    // against the process cwd made `./src/main.rs` a link that never
+                    // opened, or — worse — opened a same-named file somewhere else.
+                    None if !bare.starts_with('/') => {
+                        PathBuf::from(session.term().state.cwd.as_deref()?).join(bare)
+                    }
+                    None => PathBuf::from(bare),
+                };
+                expanded
+                    .exists()
+                    .then(|| expanded.to_string_lossy().into_owned())
+            }
+        }
     }
 
     pub fn scroll_to_bottom(&mut self, now: f64) {
@@ -786,10 +1447,50 @@ impl Renderer {
     }
 
     pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
+        self.selection_grain = SelectionGrain::Cell;
+        self.selection_anchor_span = (cell.0, cell.0);
         self.selection_anchor = Some(cell);
         self.selection_head = Some(cell);
         self.rebuild_overlays();
         self.pacer.note_activity(now);
+    }
+
+    /// Double click: the word under the pointer, and every later drag extends by word.
+    ///
+    /// Returns whether anything was selected, so the caller can tell a click on empty
+    /// space from one that took something.
+    pub fn select_word(&mut self, cell: (u16, u16), now: f64) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
+        self.selection_grain = SelectionGrain::Word;
+        self.selection_anchor_span = (first, last);
+        self.selection_anchor = Some((first, cell.1));
+        self.selection_head = Some((last, cell.1));
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Triple click: the row's content, trailing blanks dropped.
+    pub fn select_line(&mut self, cell: (u16, u16), now: f64) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let Some((first, last)) = line_bounds(session, self.layout.cols, cell.1) else {
+            // An empty row has nothing to take. Clearing rather than selecting a blank
+            // run is what keeps a triple click on whitespace from looking like a bug.
+            self.clear_selection(now);
+            return false;
+        };
+        self.selection_grain = SelectionGrain::Line;
+        self.selection_anchor_span = (first, last);
+        self.selection_anchor = Some((first, cell.1));
+        self.selection_head = Some((last, cell.1));
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+        true
     }
 
     pub fn clear_selection(&mut self, now: f64) {
@@ -803,12 +1504,45 @@ impl Renderer {
     }
 
     pub fn update_selection(&mut self, cell: (u16, u16), now: f64) {
-        if self.selection_anchor.is_none() || self.selection_head == Some(cell) {
+        let Some(anchor) = self.selection_anchor else {
+            return;
+        };
+        let (anchor, head) = self.extend(anchor, cell);
+        if self.selection_head == Some(head) && self.selection_anchor == Some(anchor) {
             return;
         }
-        self.selection_head = Some(cell);
+        self.selection_anchor = Some(anchor);
+        self.selection_head = Some(head);
         self.rebuild_overlays();
         self.pacer.note_activity(now);
+    }
+
+    /// Snaps a drag to the granularity the opening click set.
+    ///
+    /// The anchor moves as well as the head: dragging left past the first word has to put
+    /// the anchor on that word's *right* edge, or the word that started the selection
+    /// loses its tail as soon as the drag reverses.
+    fn extend(&self, anchor: (u16, u16), cell: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+        let (start, end) = self.selection_anchor_span;
+        let backwards = (cell.1, cell.0) < (anchor.1, start);
+        let anchor = (if backwards { end } else { start }, anchor.1);
+        let Some(session) = &self.session else {
+            return (anchor, cell);
+        };
+        let head = match self.selection_grain {
+            SelectionGrain::Cell => return (anchor, cell),
+            SelectionGrain::Word => {
+                let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
+                if backwards { first } else { last }
+            }
+            SelectionGrain::Line => {
+                let Some((first, last)) = line_bounds(session, self.layout.cols, cell.1) else {
+                    return (anchor, cell);
+                };
+                if backwards { first } else { last }
+            }
+        };
+        (anchor, (head, cell.1))
     }
 
     pub fn set_search_query(&mut self, query: &str, now: f64) {
@@ -817,7 +1551,14 @@ impl Renderer {
         }
         self.search_query.clear();
         self.search_query.push_str(query);
+        // A new query starts the walk over. Keeping the old index would put the strong
+        // wash on an arbitrary hit of a set the user has not looked at yet.
+        self.current_match = None;
         self.rebuild_overlays();
+        // The matched glyphs are recoloured in the instance buffer, so the query
+        // changing is a grid change — §3.6 makes the recoloured glyph the primary
+        // signal, not the wash behind it.
+        self.grid_dirty = true;
         self.pacer.note_activity(now);
     }
 
@@ -928,6 +1669,7 @@ impl Renderer {
     /// backpressure instead of accumulating an 8 MiB queue.
     pub fn poll_session(&mut self, now: f64) {
         self.clock.tick(now);
+        self.poll_settings_file(now);
         let history_before = self.scrollback_lines();
 
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
@@ -1037,8 +1779,50 @@ impl Renderer {
                     }
                 }
                 self.mark_rows_dirty(&changed_rows);
-                if !self.search_query.is_empty() {
+                let had_elements = !self.frames.is_empty()
+                    || !self.bars.is_empty()
+                    || !self.diff_rows.is_empty()
+                    || !self.spinners.is_empty()
+                    || !self.meters.is_empty();
+                // A frame is finished by the row that closes it, so output that adds or
+                // completes one only ever reaches this path — and rebuilding those rows
+                // has just written their box-drawing glyphs back over the blanks.
+                if self.refresh_frames() {
+                    // The one detection whose footprint is taller than the rows that
+                    // changed. Its blanks — and the glyphs it has to hand back when a box
+                    // stops being recognised — land on rows nobody marked dirty, so they
+                    // would sit un-uploaded until something else touched them. A full
+                    // rebuild instead: the set only moves when a box appears, closes or
+                    // scrolls, and a scroll was rebuilding every row regardless.
+                    self.mark_dirty();
+                } else if had_elements
+                    || !self.frames.is_empty()
+                    || !self.bars.is_empty()
+                    || !self.diff_rows.is_empty()
+                    || !self.spinners.is_empty()
+                    || !self.meters.is_empty()
+                    || !self.search_query.is_empty()
+                {
+                    // Detecting an element is only half of it: the geometry lives in the
+                    // element draw list, which this path does not otherwise touch.
+                    // `had_elements` covers the closing case — a bar scrolling off has to
+                    // take its track with it.
+                    self.rebuild_elements();
+                    // Once, not twice. `rebuild_overlays` refreshes the match set, so the
+                    // recolour has to follow it — and it has to happen on *this* path at
+                    // all, because rebuilding a row's instances overwrites the `fg` a
+                    // previous recolour wrote and output arriving under a live query never
+                    // reaches `rebuild_grid`. Running it a second time for the query was a
+                    // whole extra screen scan for a set that had not changed since.
                     self.rebuild_overlays();
+                    if !self.matches.is_empty() {
+                        recolour_matches(
+                            &mut self.cells,
+                            self.layout.cols,
+                            &self.matches,
+                            Role::Accent.color(&self.theme),
+                        );
+                    }
                 }
             }
         }
@@ -1057,6 +1841,61 @@ impl Renderer {
         self.slot_dirty.mark_rows(rows, self.layout.rows);
     }
 
+    /// Rebuilds the inline objects' geometry for the rows as they now stand.
+    ///
+    /// Only called when the rows have actually moved — an idle frame does not touch
+    /// this, and a session that never places an element pays one `is_empty`.
+    fn rebuild_elements(&mut self) {
+        self.elements.clear();
+        self.draw_frames();
+        let Some(session) = &self.session else {
+            return;
+        };
+        if session.term().objects().is_empty() {
+            return;
+        }
+
+        let objects = session.term().objects();
+        visible_objects(
+            &self.rows,
+            self.layout.cell_h,
+            self.layout.viewport[0],
+            |index| objects.get(index).map_or(0, |object| object.rows),
+            &mut self.placed,
+        );
+        if self.placed.is_empty() {
+            return;
+        }
+
+        // The table is read before the atlas is borrowed: `Kit` wants `&mut Atlas`, and
+        // the session's borrow would still be live otherwise. Into a kept buffer, not a
+        // fresh `Vec` — this runs on every rebuild, and the comment above promises a
+        // rebuild allocates nothing.
+        let mut wanted = std::mem::take(&mut self.placed);
+        let mut kinds = std::mem::take(&mut self.element_kinds);
+        kinds.clear();
+        kinds.extend(wanted.iter().filter_map(|placed| {
+            let object = session.term().objects().get(placed.index)?;
+            Element::from_id(object.kind).map(|element| (element, placed.rect))
+        }));
+
+        let atlas = Rc::clone(&self.atlas_handle.atlas);
+        let mut atlas = atlas.borrow_mut();
+        let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
+        let mut list = std::mem::take(&mut self.elements);
+        {
+            let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
+            for &(element, rect) in &kinds {
+                draw_sample(&mut kit, rect, element, 0.0);
+            }
+        }
+        self.elements = list;
+        kinds.clear();
+        self.element_kinds = kinds;
+        wanted.clear();
+        self.placed = wanted;
+    }
+
     fn refresh_row_infos(&mut self) {
         self.fold_transition = None;
         let mut rows = std::mem::take(&mut self.rows);
@@ -1069,6 +1908,8 @@ impl Renderer {
             self.build_row_infos_into(&mut rows);
         }
         self.rows = rows;
+        // The objects' boxes are anchored to row positions, so they follow the rows.
+        self.rebuild_elements();
         self.rebuild_overlays();
     }
 
@@ -1170,21 +2011,28 @@ impl Renderer {
         self.rebuild_overlays();
     }
 
+    /// Rebuilds the selection wash and the search highlights as element geometry.
+    ///
+    /// Both go through the kit: a search hit is a `matchRun`, merged the way §3.6
+    /// requires, so buffer search, completion and fuzzy find share one implementation
+    /// rather than three that drift.
+    ///
+    /// Every buffer here is reused — a rebuild allocates only when the match count
+    /// exceeds the high-water mark it has already reached.
     fn rebuild_overlays(&mut self) {
+        self.refresh_matches();
+
         let mut overlays = std::mem::take(&mut self.overlays);
         overlays.clear();
-        let cols = self.layout.cols;
+        let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
 
+        // Selection: one rounded quad per row-run, behind the glyphs.
         if let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) {
+            let cols = self.layout.cols;
             let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
             let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
-            let (start, end) = if a <= b {
-                (anchor, head)
-            } else {
-                (head, anchor)
-            };
-            let mut color = linear_rgba(self.theme.accent);
-            color[3] = 0.20;
+            let (start, end) = if a <= b { (anchor, head) } else { (head, anchor) };
+            let color = Role::Accent.at(&self.theme, SELECTION_ALPHA);
             for row in start.1..=end.1.min(self.layout.rows.saturating_sub(1)) {
                 let first = if row == start.1 { start.0 } else { 0 };
                 let last = if row == end.1 {
@@ -1192,60 +2040,227 @@ impl Renderer {
                 } else {
                     cols
                 };
-                self.push_overlay(&mut overlays, row, first, last, color);
+                self.push_selection(&mut overlays, row, first, last, color, m);
             }
         }
 
-        let mut query = std::mem::take(&mut self.query_scratch);
-        query.clear();
-        query.extend(self.search_query.chars());
-        if !query.is_empty()
-            && query.len() <= usize::from(cols)
-            && let Some(session) = &self.session
-        {
-            let mut color = linear_rgba(self.theme.warn);
-            color[3] = 0.16;
-            let mut chars = std::mem::take(&mut self.row_chars_scratch);
-            'rows: for row in 0..self.layout.rows {
-                chars.clear();
-                chars.extend(
-                    (0..cols).map(|col| session.cell(col, row).map_or(' ', |cell| cell.ch)),
-                );
-                for col in 0..=chars.len() - query.len() {
-                    let matches = chars[col..col + query.len()]
-                        .iter()
-                        .zip(&query)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b));
-                    if matches {
-                        self.push_overlay(
-                            &mut overlays,
-                            row,
-                            col as u16,
-                            (col + query.len()) as u16,
-                            color,
-                        );
-                        if overlays.len() >= 2048 {
-                            break 'rows;
-                        }
+        if !self.matches.is_empty() {
+            let atlas = Rc::clone(&self.atlas_handle.atlas);
+            let mut atlas = atlas.borrow_mut();
+            let mut list = DrawList {
+                shapes: overlays,
+                glyphs: Vec::new(),
+            };
+            {
+                let mut kit =
+                    Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
+                for (index, &(row, col, len)) in self.matches.iter().enumerate() {
+                    let Some(info) = self.rows.get(usize::from(row)) else {
+                        continue;
+                    };
+                    if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
+                        continue;
                     }
+                    kit.match_run(
+                        self.layout.column_x(col),
+                        f64::from(info.y),
+                        f64::from(len) * self.layout.cell_w,
+                        self.layout.cell_h,
+                        SEARCH_ROLE,
+                        MatchMode::Fill,
+                        // The walked-to match is the strong wash. Without a distinct
+                        // current hit, `next` moves something the user cannot see, which
+                        // reads as the key doing nothing.
+                        self.current_match == Some(index),
+                    );
                 }
             }
-            self.row_chars_scratch = chars;
+            overlays = list.shapes;
         }
-        query.clear();
-        self.query_scratch = query;
+
+        // The elements' geometry rides the same buffer as the selection wash: one draw
+        // for everything under the text. Copied here rather than per frame — this runs
+        // when a selection or the rows change, not on an idle frame.
+        overlays.extend_from_slice(&self.elements.shapes);
 
         self.overlays = overlays;
         self.overlay_generation = self.overlay_generation.wrapping_add(1);
     }
 
-    fn push_overlay(
+    /// Draws each recognised frame into the element list. Geometry lives in
+    /// [`detect::draw`] so the golden dump exercises the same code, not a copy of it.
+    fn draw_frames(&mut self) {
+        if self.frames.is_empty()
+            && self.bars.is_empty()
+            && self.diff_rows.is_empty()
+            && self.spinners.is_empty()
+            && self.meters.is_empty()
+        {
+            return;
+        }
+        let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
+        let atlas = Rc::clone(&self.atlas_handle.atlas);
+        let mut atlas = atlas.borrow_mut();
+        let mut list = std::mem::take(&mut self.elements);
+        {
+            let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
+            detect::draw(&mut kit, &self.frames, &self.layout);
+            detect::draw_bars(&mut kit, &self.bars, &self.layout);
+            detect::draw_diff(&mut kit, &self.diff_rows, &self.layout);
+            detect::draw_spinners(&mut kit, &self.spinners, &self.layout);
+            detect::draw_meters(&mut kit, &self.meters, &self.layout);
+        }
+        self.elements = list;
+    }
+
+    /// Re-recognises the frames on screen and blanks the characters they replace.
+    ///
+    /// Runs on a rebuild, never per frame: an idle terminal must still upload nothing,
+    /// and the scan is O(cells). It has to run on the *incremental* path too, for the
+    /// same reason the match recolour does — rebuilding a row's instances writes a fresh
+    /// glyph index over the blank this left.
+    ///
+    /// Returns whether the frame set moved. A frame is the one detection whose footprint
+    /// is **taller than the rows that changed**: a box is closed by its last line, so the
+    /// other three sides get blanked on rows nobody marked dirty, and a box that stops
+    /// being recognised leaves those rows blanked with no outline over them. The caller
+    /// rebuilds on a move rather than reasoning about which rows were gained or lost —
+    /// the set only moves when a box appears, closes or scrolls, and when it scrolls
+    /// every row was being rebuilt anyway.
+    fn refresh_frames(&mut self) -> bool {
+        // Swapped rather than copied: `Frame` is `Copy`, but the swap keeps both
+        // allocations and costs nothing at all.
+        std::mem::swap(&mut self.frames, &mut self.frames_previous);
+        self.frames.clear();
+        self.bars.clear();
+        self.diff_rows.clear();
+        self.spinners.clear();
+        self.meters.clear();
+        self.links.clear();
+        self.branches.clear();
+        let Some(session) = &self.session else {
+            return !self.frames_previous.is_empty();
+        };
+        // `box` is tag `glyph` (§3.1): merging a frame's outline reads no value, so it
+        // needs no permission and stays on. Everything below is tag `parse` or `data`.
+        detect::frames(session, &mut self.frames);
+        detect::meters(session, &mut self.meters);
+        if !self.meters.is_empty() {
+            detect::suppress_meters(&mut self.cells, self.layout.cols, &self.meters);
+        }
+        detect::links(session, &mut self.links);
+        if !self.links.is_empty() {
+            detect::mark_links(&mut self.cells, self.layout.cols, &self.links);
+            // The underline is drawn by the decoration pass, which is skipped entirely
+            // unless a row is known to carry one.
+            self.rule_rows
+                .update_all(&self.cells, self.layout.cols, self.layout.render_rows());
+        }
+        if self.allowed.contains(detect::Allowed::PROGRESS) {
+            detect::bars(session, &mut self.bars);
+        }
+        if self.allowed.contains(detect::Allowed::DIFF) {
+            // A diff keeps its own text and colours — only the tint and rule are added —
+            // so there is nothing to suppress for it.
+            detect::diff_rows(session, &mut self.diff_rows);
+        }
+        if self.allowed.contains(detect::Allowed::SPINNER) {
+            detect::spinners(session, &mut self.spinners);
+        }
+        if !self.frames.is_empty() {
+            detect::suppress_frames(&mut self.cells, self.layout.cols, &self.frames, session);
+        }
+        if !self.bars.is_empty() {
+            detect::suppress_bars(&mut self.cells, self.layout.cols, &self.bars);
+        }
+        if !self.spinners.is_empty() {
+            detect::suppress_spinners(&mut self.cells, self.layout.cols, &self.spinners);
+        }
+        // After `frames`, which it needs as a guard, and after the suppressions, which
+        // rewrite glyph indices but never `fg`.
+        if self.allowed.contains(detect::Allowed::TREE) {
+            detect::branches(session, &self.frames, &mut self.branches);
+        }
+        if !self.branches.is_empty() {
+            detect::recolour_branches(
+                &mut self.cells,
+                self.layout.cols,
+                &self.branches,
+                &self.theme,
+            );
+        }
+        self.frames != self.frames_previous
+    }
+
+    /// Walks to the next match, wrapping. Returns the 1-based position and the total, so
+    /// a caller can show `3 / 17`.
+    pub fn next_match(&mut self, now: f64) -> Option<(usize, usize)> {
+        self.step_match(1, now)
+    }
+
+    pub fn prev_match(&mut self, now: f64) -> Option<(usize, usize)> {
+        self.step_match(-1, now)
+    }
+
+    fn step_match(&mut self, delta: isize, now: f64) -> Option<(usize, usize)> {
+        let total = self.matches.len();
+        if total == 0 {
+            self.current_match = None;
+            return None;
+        }
+        // The first `next` lands on the first match rather than the second — stepping
+        // from "nothing selected" has to mean "take the first one", or the opening press
+        // silently skips a hit.
+        let index = match self.current_match {
+            None if delta > 0 => 0,
+            None => total - 1,
+            Some(current) => {
+                let step = current as isize + delta;
+                step.rem_euclid(total as isize) as usize
+            }
+        };
+        self.current_match = Some(index);
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+        Some((index + 1, total))
+    }
+
+    fn refresh_matches(&mut self) {
+        self.matches.clear();
+        let Some(session) = &self.session else {
+            return;
+        };
+        let mut query = std::mem::take(&mut self.query_scratch);
+        query.clear();
+        query.extend(self.search_query.chars());
+        find_matches(
+            session,
+            &query,
+            self.layout.cols,
+            self.layout.rows,
+            MAX_MATCHES,
+            &mut self.matches,
+        );
+        query.clear();
+        self.query_scratch = query;
+        // Output arriving under a live query moves every match, so an index kept from
+        // before it would now point at a different hit. Clamping rather than clearing
+        // keeps the user roughly where they were walking.
+        self.current_match = match self.current_match {
+            Some(_) if self.matches.is_empty() => None,
+            Some(index) => Some(index.min(self.matches.len() - 1)),
+            None => None,
+        };
+    }
+
+    fn push_selection(
         &self,
-        overlays: &mut Vec<CursorQuad>,
+        overlays: &mut Vec<ShapeInstance>,
         row: u16,
         first_col: u16,
         end_col: u16,
-        color: [f32; 4],
+        color: u32,
+        m: Metrics,
     ) {
         if first_col >= end_col {
             return;
@@ -1253,20 +2268,22 @@ impl Renderer {
         let Some(info) = self.rows.get(usize::from(row)) else {
             return;
         };
-        let alpha = (info.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
-        if alpha == 0 {
+        if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
             return;
         }
-        overlays.push(CursorQuad {
-            origin: [
-                (self.layout.pad_x + f64::from(first_col) * self.layout.cell_w) as f32,
-                info.y,
-            ],
+        overlays.push(ShapeInstance {
+            origin: [self.layout.column_x(first_col) as f32, info.y],
             size: [
                 (f64::from(end_col - first_col) * self.layout.cell_w) as f32,
                 self.layout.cell_h as f32,
             ],
-            color,
+            radius: m.chip_radius as f32,
+            stroke_w: 0.0,
+            fill: color,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
         });
     }
 
@@ -1303,6 +2320,23 @@ impl Renderer {
             self.cells.clear();
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
+        }
+        // The return is ignored here on purpose: every row is being rebuilt and every
+        // slot is already marked, so there is nothing left for a moved frame to ask for.
+        let _ = self.refresh_frames();
+        // Before recolouring, not after: `refresh_row_infos` below is what normally
+        // updates the match set, and it runs at the *end* of this function. Recolouring
+        // first used whatever the previous frame knew — so a query set against content
+        // that arrived later washed its matches but never recoloured their glyphs, which
+        // §3.6 makes the primary signal. Found on screen, not by a test.
+        self.refresh_matches();
+        if !self.matches.is_empty() {
+            recolour_matches(
+                &mut self.cells,
+                self.layout.cols,
+                &self.matches,
+                Role::Accent.color(&self.theme),
+            );
         }
         self.rule_rows
             .update_all(&self.cells, self.layout.cols, self.layout.render_rows());
@@ -1411,12 +2445,22 @@ impl Renderer {
     /// This is what makes the HUD's byte counter meaningful: a still terminal must
     /// upload nothing but uniforms (RENDERER §3).
     fn upload_grid(&mut self, slot: usize) -> Result<(), GpuError> {
+        // Unconditionally, and before the match: the glyph table is shared by the cell
+        // pass *and* the UI-text pass, and the overlay rasterizes its own faces into the
+        // atlas without touching a single grid row. Syncing it only when the grid was
+        // dirty is what made `⌘⇧P` draw its panel, its band and its caret — all shapes,
+        // none of which read the table — and no text at all on a quiet terminal.
+        //
+        // Free when nothing is new: the table only grows, and the sync is one comparison
+        // against what this slot has already been given.
+        {
+            let atlas = Rc::clone(&self.atlas_handle.atlas);
+            self.text
+                .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())?;
+        }
         match self.slot_dirty.work(slot) {
             SlotWork::None => {}
             SlotWork::Everything => {
-                let atlas = Rc::clone(&self.atlas_handle.atlas);
-                self.text
-                    .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())?;
                 self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
                 self.text.write_instances(&self.ctx.gpu, slot, &self.cells)?;
                 self.slot_dirty.clear(slot);
@@ -1430,9 +2474,6 @@ impl Renderer {
                     self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
                     self.slot_dirty.clear_row_info(slot);
                 }
-                let atlas = Rc::clone(&self.atlas_handle.atlas);
-                self.text
-                    .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())?;
                 // Lent out rather than borrowed: the upload needs `&mut self.text` while
                 // the queue lives in `self`.
                 let mut rows = self.slot_dirty.take_rows(slot);
@@ -1501,10 +2542,16 @@ impl Renderer {
             cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows)
                 .is_some();
         self.cursor.set_blinks(
-            caret_on_screen && self.session.as_ref().is_none_or(Session::cursor_visible),
+            self.cursor_blink
+                && caret_on_screen
+                && self.session.as_ref().is_none_or(Session::cursor_visible),
         );
         self.pacer
             .set_next_blink(self.cursor.next_blink_transition(now, self.motion_enabled));
+
+        if self.advance_overlay(dt, now) {
+            self.pacer.note_animation(now, 0.016);
+        }
 
         self.text.begin_frame();
         if self.decay_live(now) {
@@ -1516,10 +2563,102 @@ impl Renderer {
         }
         self.advance_fold(now);
         self.text
-            .sync_overlays(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
+            .sync_shapes(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
+            .ok()?;
+        self.text
+            .sync_ui_glyphs(
+                &self.ctx.gpu,
+                slot,
+                &self.elements.glyphs,
+                self.overlay_generation,
+            )
+            .ok()?;
+        self.rebuild_overlay_layer();
+        self.text
+            .sync_top_shapes(&self.ctx.gpu, slot, &self.top.shapes, self.top_generation)
+            .ok()?;
+        self.text
+            .sync_top_glyphs(&self.ctx.gpu, slot, &self.top.glyphs, self.top_generation)
             .ok()?;
         self.upload_grid(slot).ok()?;
         Some(cpu_start)
+    }
+
+    /// The overlay's invariant, as two numbers: the highest glyph-table index its text
+    /// refers to (+1), and how much of the table `slot` has been given.
+    ///
+    /// The first must never exceed the second. When it did, `⌘⇧P` drew its panel, its
+    /// band and its caret — every one of them a shape, none of which reads the table —
+    /// and not one glyph.
+    #[must_use]
+    pub fn overlay_glyph_coverage(&self, slot: usize) -> (usize, usize) {
+        let needed = self
+            .top
+            .glyphs
+            .iter()
+            .map(|g| (g.glyph & 0x00ff_ffff) as usize + 1)
+            .max()
+            .unwrap_or(0);
+        (needed, self.text.glyph_table_uploaded(slot))
+    }
+
+    /// Advances the overlay's own curves — the 140 ms open, the eased selection band,
+    /// the `press again` countdown — and reports whether any of them is still moving.
+    ///
+    /// All three settle, and a settled panel rebuilds nothing and uploads nothing. Public
+    /// so a test can run a swap's close curve out without a display link.
+    pub fn advance_overlay(&mut self, dt: f64, now: f64) -> bool {
+        let moving = self.overlay.advance(dt) | self.overlay.advance_content(dt, now);
+        if moving {
+            self.overlay.touch();
+        }
+        moving
+    }
+
+    /// §7's reload on write: an edit made in `$EDITOR` reaches the running terminal, and
+    /// the open Settings window, without a restart.
+    ///
+    /// One `stat` a second on the session-pump timer. An FSEvents stream would be exact
+    /// rather than eventual, and would cost a run-loop source and a callback per terminal
+    /// to shave a second off a change the user just made in another window.
+    fn poll_settings_file(&mut self, now: f64) {
+        if now - self.last_settings_poll < SETTINGS_POLL_INTERVAL {
+            return;
+        }
+        self.last_settings_poll = now;
+        if self.overlay.settings.settings.reload_if_changed() {
+            self.apply_all_settings();
+        }
+    }
+
+    /// Rebuilds the overlay's geometry, but only when it has actually changed.
+    ///
+    /// The generation is bumped on the rebuild, not on the call: a panel sitting open
+    /// with a settled selection leaves every slot holding the generation it already has,
+    /// and [`InstanceRing::sync`](crate::text) returns without writing a byte.
+    fn rebuild_overlay_layer(&mut self) {
+        if self.overlay.revision() == self.top_generation {
+            return;
+        }
+        self.top_generation = self.overlay.revision();
+        if !self.overlay.is_visible() {
+            self.top.clear();
+            return;
+        }
+        // Four disjoint fields, borrowed at once — no `mem::take` dance, which here would
+        // have meant building a whole second `Overlay` (and re-reading the settings file)
+        // on every rebuild.
+        let atlas = Rc::clone(&self.atlas_handle.atlas);
+        let mut atlas = atlas.borrow_mut();
+        self.overlay.build(
+            &mut atlas,
+            &mut self.ui_faces,
+            &mut self.top,
+            &self.theme,
+            self.layout.viewport,
+            self.layout.scale,
+            self.clock.time_ms(),
+        );
     }
 
     /// Encodes and presents one already-prepared frame. `now` is the display link's
@@ -1586,10 +2725,26 @@ impl Renderer {
             return;
         };
         let uniforms = self.uniforms();
-        let mut draw_calls =
-            self.text
-                .encode(&enc, slot, self.cells.len(), &uniforms, self.rule_rows.any());
-        draw_calls += self.text.encode_overlays(&enc, slot, uniforms.viewport);
+        // Order is the only z-order this renderer has — there is no depth attachment.
+        // Selection and search wash go *between* the backgrounds and the glyphs, so a
+        // highlight sits behind the text it marks rather than over it (§3.6).
+        let cells = self.cells.len();
+        let mut draw_calls = self.text.encode_below_text(&enc, slot, cells, &uniforms);
+        // The shape pass reads the same wrapping millisecond clock the cell pass does, so
+        // every animator on screen is phase-coherent (§7.3).
+        let shape_uniforms = ShapeUniforms::new(uniforms.viewport, uniforms.time_ms);
+        draw_calls += self.text.encode_shapes(&enc, slot, &shape_uniforms);
+        draw_calls += self
+            .text
+            .encode_text(&enc, slot, cells, &uniforms, self.rule_rows.span());
+        // Element labels and captions sit over their own geometry, and over the blank
+        // grid rows the object reserved — there is no cell text under them to fight.
+        if !self.elements.glyphs.is_empty() {
+            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost);
+            draw_calls +=
+                self.text
+                    .encode_ui_text(&enc, slot, self.elements.glyphs.len(), &ui);
+        }
 
         if self.decay_live(now) {
             let du = DecayUniforms::new(
@@ -1604,6 +2759,17 @@ impl Renderer {
 
         if let Some(quad) = self.cursor_quad() {
             draw_calls += self.text.encode_cursor(&enc, quad, uniforms.viewport);
+        }
+
+        // Last, and only while a panel is up: `⌘⇧P` and `⌘,` cover the session rather than
+        // sitting inside it, and encode order is the only z-order this renderer has.
+        // Two draw calls while open, none while closed.
+        if !self.top.is_empty() {
+            draw_calls += self.text.encode_top_shapes(&enc, slot, &shape_uniforms);
+            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost);
+            draw_calls += self
+                .text
+                .encode_top_ui_text(&enc, slot, self.top.glyphs.len(), &ui);
         }
         enc.endEncoding();
 
@@ -1700,7 +2866,21 @@ impl Renderer {
             ascent: l.ascent,
             descent: l.descent,
         };
-        let (offset, size) = self.cursor_shape.rect(metrics, thickness);
+        // DECSCUSR wins over the user's setting while an application is asking, and
+        // hands the caret straight back when it stops (`CSI 0 SP q`, or the program
+        // exiting and the shell resetting). That is why the model stores an `Option`
+        // rather than a shape: there is no way to spell "no opinion" otherwise, and vim
+        // leaving would otherwise strand the caret in whatever it last set.
+        let shape = self
+            .session
+            .as_ref()
+            .and_then(|s| s.term().state.cursor_shape)
+            .map_or(self.cursor_shape, |asked| match asked {
+                mt_core::CursorShape::Block => CursorShape::Block,
+                mt_core::CursorShape::Underline => CursorShape::Underline,
+                mt_core::CursorShape::Bar => CursorShape::Bar,
+            });
+        let (offset, size) = shape.rect(metrics, thickness);
 
         let x = l.pad_x + col * l.cell_w + offset[0];
         let row_index = row.floor().max(0.0) as usize;
@@ -1757,8 +2937,99 @@ impl Renderer {
 }
 
 #[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use mt_core::StaticGrid;
+
+    fn grid(line: &str) -> StaticGrid {
+        StaticGrid::new(&[line.to_string()], line.chars().count() as u16, 1, 0xFFFFFFFF)
+    }
+
+    fn word(line: &str, col: u16) -> String {
+        let source = grid(line);
+        let (a, b) = word_bounds(&source, source.cols(), col, 0);
+        (a..=b)
+            .map(|c| source.cell(c, 0).map_or(' ', |cell| cell.ch))
+            .collect()
+    }
+
+    /// Stepping from "nothing walked to yet" has to take the *first* match, or the
+    /// opening ⌘G silently skips a hit.
+    #[test]
+    fn the_first_step_lands_on_the_first_match() {
+        assert_eq!(step_from(None, 1, 5), 0);
+        assert_eq!(step_from(None, -1, 5), 4);
+    }
+
+    #[test]
+    fn stepping_wraps_at_both_ends() {
+        assert_eq!(step_from(Some(4), 1, 5), 0);
+        assert_eq!(step_from(Some(0), -1, 5), 4);
+        assert_eq!(step_from(Some(2), 1, 5), 3);
+        assert_eq!(step_from(Some(2), -1, 5), 1);
+    }
+
+    /// Mirrors `Renderer::step_match`'s index arithmetic without a GPU. `rem_euclid` is
+    /// the load-bearing part: a plain `%` on a negative step gives a negative index.
+    fn step_from(current: Option<usize>, delta: isize, total: usize) -> usize {
+        match current {
+            None if delta > 0 => 0,
+            None => total - 1,
+            Some(current) => (current as isize + delta).rem_euclid(total as isize) as usize,
+        }
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_under_it() {
+        assert_eq!(word("let value = 3;", 5), "value");
+        assert_eq!(word("let value = 3;", 0), "let");
+    }
+
+    /// The reason `-./~+:@` count as word characters. These are the things you double
+    /// click *in order to* paste them somewhere else; splitting them at the punctuation
+    /// makes the gesture useless for its commonest use.
+    #[test]
+    fn a_path_and_a_host_stay_whole() {
+        assert_eq!(word("see src/main.rs:42 for it", 8), "src/main.rs:42");
+        assert_eq!(word("ssh alex@host.example -p 22", 6), "alex@host.example");
+        assert_eq!(word("cd ~/Documents/metal-terminal", 5), "~/Documents/metal-terminal");
+    }
+
+    #[test]
+    fn a_run_of_spaces_is_its_own_word() {
+        assert_eq!(word("a    b", 2), "    ");
+    }
+
+    #[test]
+    fn punctuation_groups_with_punctuation() {
+        assert_eq!(word("a === b", 3), "===");
+    }
+
+    #[test]
+    fn a_word_at_either_end_of_the_row_does_not_run_off_it() {
+        assert_eq!(word("edge", 0), "edge");
+        assert_eq!(word("edge", 3), "edge");
+    }
+
+    #[test]
+    fn a_triple_click_takes_the_row_without_its_trailing_blanks() {
+        let source = grid("hello world      ");
+        assert_eq!(line_bounds(&source, source.cols(), 0), Some((0, 10)));
+    }
+
+    /// An empty row has nothing to take. Selecting a run of blanks would look like a bug.
+    #[test]
+    fn an_empty_row_selects_nothing() {
+        let source = grid("      ");
+        assert_eq!(line_bounds(&source, source.cols(), 0), None);
+    }
+}
+
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use mt_core::StaticGrid;
 
     #[test]
     fn the_child_is_not_told_about_the_window_mid_drag() {
@@ -1775,6 +3046,65 @@ mod tests {
 
         // Nothing to do.
         assert!(!should_resize_pty(false, false, false));
+    }
+
+    #[test]
+    fn a_query_is_found_on_every_row_it_occurs_on() {
+        let grid = StaticGrid::new(
+            &["render.metal".to_string(), "no hits here".to_string()],
+            12,
+            2,
+            0,
+        );
+        let mut out = Vec::new();
+        find_matches(&grid, &['e', 'n'], 12, 2, MAX_MATCHES, &mut out);
+        assert_eq!(out, vec![(0, 1, 2)], "one run, at row 0 column 1, two cells long");
+    }
+
+    /// Buffer search has always been case-insensitive; moving onto `matchRun` must not
+    /// quietly change that.
+    #[test]
+    fn matching_ignores_ascii_case() {
+        let grid = StaticGrid::new(&["Render".to_string()], 6, 1, 0);
+        let mut out = Vec::new();
+        find_matches(&grid, &['r', 'e'], 6, 1, MAX_MATCHES, &mut out);
+        assert_eq!(out, vec![(0, 0, 2)]);
+    }
+
+    /// A one-character query over a full screen must not make the rebuild unbounded.
+    #[test]
+    fn the_match_list_is_capped() {
+        let grid = StaticGrid::new(&["aaaaaaaa".to_string()], 8, 1, 0);
+        let mut out = Vec::new();
+        find_matches(&grid, &['a'], 8, 1, 3, &mut out);
+        assert_eq!(out.len(), 3, "the cap is a hard stop, not a hint");
+    }
+
+    /// §3.6: the recoloured glyph is the primary signal, so it is a per-cell `fg`
+    /// change — and it must touch the matched cells and nothing else.
+    #[test]
+    fn recolouring_touches_exactly_the_matched_cells() {
+        let mut cells = vec![CellInstance::blank(); 8];
+        for cell in &mut cells {
+            cell.fg = 0x1111_11ff;
+        }
+        recolour_matches(&mut cells, 4, &[(1, 1, 2)], 0xaabb_ccff);
+
+        // Row 1 starts at index 4; the run covers 5 and 6.
+        assert_eq!(cells[4].fg, 0x1111_11ff, "before the run");
+        assert_eq!(cells[5].fg, 0xaabb_ccff);
+        assert_eq!(cells[6].fg, 0xaabb_ccff);
+        assert_eq!(cells[7].fg, 0x1111_11ff, "after the run");
+        assert_eq!(cells[0].fg, 0x1111_11ff, "another row entirely");
+    }
+
+    /// A run reported at the very end of a row must not bleed into the next one.
+    #[test]
+    fn recolouring_stops_at_the_row_edge() {
+        let mut cells = vec![CellInstance::blank(); 8];
+        recolour_matches(&mut cells, 4, &[(0, 3, 3)], 0xaabb_ccff);
+        assert_eq!(cells[3].fg, 0xaabb_ccff);
+        assert_eq!(cells[4].fg, 0, "the run was clamped to its own row");
     }
 
     #[test]

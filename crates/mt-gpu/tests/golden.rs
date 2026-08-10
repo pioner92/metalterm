@@ -11,6 +11,9 @@ use objc2_metal::{
 use mt_gpu::gpu::{DRAWABLE_FORMAT, Gpu};
 use mt_gpu::offscreen::{Offscreen, Rgba};
 use mt_gpu::renderer::{srgb_to_linear, theme_bg_srgb};
+use mt_gpu::elements::fuzzy::{Fuzzy, FuzzyRow, draw as fuzzy_draw};
+use mt_gpu::elements::kit::{DrawList, Kit, Metrics, Rect, UiFaces};
+use mt_gpu::shape::{ShapeInstance, shape_anim};
 
 const W: usize = 64;
 const H: usize = 64;
@@ -317,7 +320,7 @@ fn full_screen_quad(
 
 use mt_atlas::{Atlas, FontSet};
 use mt_core::{GridSource, StaticGrid, Term};
-use mt_gpu::grid::{GridLayout, build_instances, rgba8};
+use mt_gpu::grid::{GridLayout, RuleRows, build_instances, rgba8};
 use mt_gpu::text::TextResources;
 
 /// Well past every animation in EFFECTS, so a frame drawn here is the settled state.
@@ -335,12 +338,21 @@ struct TextHarness {
     /// The atlas is cleared once, like the renderer does. Clearing on every draw would
     /// wipe glyphs uploaded by an earlier one, because `take_uploads` drains.
     cleared: bool,
+    /// Bumped per draw so the shape ring's generation guard never skips an upload.
+    shape_generation: u64,
 }
 
 fn text_harness() -> Option<TextHarness> {
+    text_harness_at(15.0)
+}
+
+/// A harness at a chosen grid size. 15 pt in a 320×96 target is a **one-row** grid, which
+/// is fine for everything that only cares about columns — but a test about which *row*
+/// something lands on needs more than one to choose from.
+fn text_harness_at(size: f64) -> Option<TextHarness> {
     let gpu = Gpu::new().ok()?;
     let target = Offscreen::new(&gpu, TEXT_W, TEXT_H, DRAWABLE_FORMAT)?;
-    let atlas = Atlas::new(FontSet::new(15.0, 2.0).ok()?);
+    let atlas = Atlas::new(FontSet::new(size, 2.0).ok()?);
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).ok()?;
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).ok()?;
     let text = TextResources::new(&gpu, &pipelines, texture).ok()?;
@@ -353,6 +365,7 @@ fn text_harness() -> Option<TextHarness> {
         text,
         layout,
         cleared: false,
+        shape_generation: 0,
     })
 }
 
@@ -391,8 +404,15 @@ impl TextHarness {
         let strip = self.atlas.scramble();
         uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
+        // The renderer's own span, not "the whole grid": the decoration pass is dispatched
+        // with a `baseInstance`, and only a real span exercises that. Every golden test
+        // that draws an underline or a strike goes through here, so they all check it.
+        let mut rule_rows = RuleRows::default();
+        rule_rows.update_all(&cells, self.layout.cols, self.layout.render_rows());
+        let rules = rule_rows.span();
         self.target.render(&self.gpu, black(), |enc| {
-            self.text.encode(enc, 0, count, &uniforms, true);
+            self.text.encode_below_text(enc, 0, count, &uniforms);
+            self.text.encode_text(enc, 0, count, &uniforms, rules);
         });
         self.target.read_bgra8()
     }
@@ -594,6 +614,41 @@ fn underline_draws_a_rule_under_the_glyph() {
     );
 }
 
+/// The decoration pass is dispatched over only the rows that carry a rule, with a
+/// `baseInstance` offsetting `instance_id`. If that offset did not reach the shader, the
+/// rule would be drawn `first` rows too high — and **every other underline test would
+/// still pass**, because they all decorate row 0, where the base is zero.
+///
+/// Spaces, so the only ink anywhere can be the rule itself.
+#[test]
+fn a_rule_on_a_late_row_is_drawn_on_that_row() {
+    let Some(mut h) = text_harness_at(7.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    assert!(h.layout.rows >= 2, "the grid is too short to offset anything");
+    let row = h.layout.rows - 1;
+
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    for _ in 0..row {
+        term.advance(b"\r\n", 0);
+    }
+    term.advance(b"\x1b[4m    \x1b[0m", 0);
+    let pixels = h.draw_source(&term, SETTLED_MS);
+
+    // Stopping short of the cell's own bottom edge, so a target that is not a whole
+    // number of cells tall cannot turn this into a measurement of the clipping.
+    let on_the_row = h.band_ink(&pixels, row, 4, 0.70, 0.95);
+    let on_row_zero = h.band_ink(&pixels, 0, 4, 0.70, 0.95);
+
+    assert!(on_the_row > 0, "the underline was not drawn on its own row");
+    assert_eq!(
+        on_row_zero, 0,
+        "the underline landed {row} rows too high — `instance_id` is not carrying \
+         `baseInstance`"
+    );
+}
+
 /// Strike-through must cross the glyph, not sit under it.
 #[test]
 fn strikethrough_draws_a_rule_across_the_glyph() {
@@ -645,7 +700,8 @@ fn cell_backgrounds_tile_without_seams() {
     uniforms.time_ms = SETTLED_MS;
     let count = cells.len();
     h.target.render(&h.gpu, black(), |enc| {
-        h.text.encode(enc, 0, count, &uniforms, true);
+        h.text.encode_below_text(enc, 0, count, &uniforms);
+        h.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
     });
     let pixels = h.target.read_bgra8();
 
@@ -764,7 +820,8 @@ fn morph_shows_a_scramble_glyph_before_it_resolves() {
         u.scramble_size = strip.quad_size;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &u, true);
+            h.text.encode_below_text(enc, 0, count, &u);
+            h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
         });
         let px = h.target.read_bgra8();
         h.total_ink(&px)
@@ -805,7 +862,8 @@ fn diff_flash_pulses_and_decays() {
         u.time_ms = ms;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &u, true);
+            h.text.encode_below_text(enc, 0, count, &u);
+            h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
         });
         let px = h.target.read_bgra8();
         h.total_ink(&px)
@@ -855,7 +913,8 @@ fn the_flash_peak_matches_the_designed_wash() {
         alpha: 1.0,
     };
     h.target.render(&h.gpu, clear, |enc| {
-        h.text.encode(enc, 0, count, &u, true);
+        h.text.encode_below_text(enc, 0, count, &u);
+        h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
     });
     let pixels = h.target.read_bgra8();
 
@@ -895,7 +954,8 @@ fn clearing_the_flash_bit_disables_the_pass() {
         u.flags_mask = mask;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &u, true);
+            h.text.encode_below_text(enc, 0, count, &u);
+            h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
         });
         let px = h.target.read_bgra8();
         h.total_ink(&px)
@@ -937,7 +997,8 @@ fn block_depth_dims_only_the_text() {
         uniforms.semantic_block = 2;
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode(enc, 0, count, &uniforms, true);
+            h.text.encode_below_text(enc, 0, count, &uniforms);
+            h.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
         });
         let pixels = h.target.read_bgra8();
         let ink = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).sum::<u64>();
@@ -958,4 +1019,2551 @@ fn block_depth_dims_only_the_text() {
         enabled.1, disabled.1,
         "depth changed a blank background pixel"
     );
+}
+
+// ---------------------------------------------------------------------------------
+// Shape pipeline (plan §P1.1). Rounded rects, strokes and gradients — the geometry the
+// output-element kit is assembled from. Tier 1: pure geometry, no atlas, exact pixels.
+// ---------------------------------------------------------------------------------
+
+/// Encodes `shapes` over the shape pipeline into a fresh 64×64 target and reads it back.
+fn draw_shapes(gpu: &Gpu, target: &Offscreen, shapes: &[ShapeInstance]) -> Vec<u8> {
+    let pipeline = gpu
+        .pipeline(
+            "test.shape",
+            "shape_vertex",
+            "shape_fragment",
+            DRAWABLE_FORMAT,
+            true,
+        )
+        .expect("shape pipeline");
+
+    let buf = gpu
+        .device
+        .newBufferWithLength_options(
+            size_of_val(shapes).max(size_of::<ShapeInstance>()),
+            MTLResourceOptions::StorageModeShared,
+        )
+        .expect("shape buffer");
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            shapes.as_ptr(),
+            buf.contents().as_ptr().cast::<ShapeInstance>(),
+            shapes.len(),
+        );
+    }
+    let viewport: [f32; 2] = [W as f32, H as f32];
+
+    target.render(
+        gpu,
+        MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 },
+        |enc| {
+            enc.setRenderPipelineState(&pipeline);
+            unsafe {
+                enc.setVertexBuffer_offset_atIndex(Some(&buf), 0, 0);
+                enc.setVertexBytes_length_atIndex(
+                    std::ptr::NonNull::from(&viewport).cast(),
+                    size_of_val(&viewport),
+                    1,
+                );
+                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    shapes.len(),
+                );
+            }
+        },
+    );
+    target.read_bgra8()
+}
+
+/// A shape with square corners and no stroke is exactly the old solid quad. If this
+/// fails, nothing else in the kit can be trusted — every primitive is this rect plus a
+/// distance term.
+#[test]
+fn a_square_cornered_shape_fills_like_a_plain_quad() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[
+            ShapeInstance {
+                origin: [16.0, 16.0],
+                size: [32.0, 32.0],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill: 0xffff_ffff,
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+            },
+            // Degenerate: must not rasterize, exactly as the quad pipeline collapses it.
+            ShapeInstance {
+                origin: [0.0, 0.0],
+                size: [0.0, 0.0],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill: 0xff00_00ff,
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+            },
+        ],
+    );
+
+    assert_eq!(
+        target.pixel(&pixels, 32, 32),
+        Rgba(255, 255, 255, 255),
+        "the middle of the rect"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 18, 18),
+        Rgba(255, 255, 255, 255),
+        "a square corner is filled to the corner"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 2, 2),
+        Rgba(0, 0, 0, 255),
+        "outside — the degenerate instance must not have drawn"
+    );
+}
+
+/// A radius cuts the corner and leaves the edges alone. `pill`, `row`, `bar` and `kbd`
+/// are all this shape at different radii (OUTPUT_ELEMENTS §4), so the corner is the one
+/// piece of geometry the whole kit shares.
+#[test]
+fn a_radius_cuts_the_corner_and_leaves_the_edges_full() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // 32×32 at (16,16), radius 8. The corner arc is centred at (24,24), so the pixel
+    // sampled at (16.5,16.5) sits 10.6 px out — well clear of the arc, no AA slack
+    // needed.
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[ShapeInstance {
+            origin: [16.0, 16.0],
+            size: [32.0, 32.0],
+            radius: 8.0,
+            stroke_w: 0.0,
+            fill: 0xffff_ffff,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+        }],
+    );
+
+    assert_eq!(
+        target.pixel(&pixels, 16, 16),
+        Rgba(0, 0, 0, 255),
+        "the corner is cut away"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 32, 17),
+        Rgba(255, 255, 255, 255),
+        "the middle of the top edge is untouched by the radius"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 17, 32),
+        Rgba(255, 255, 255, 255),
+        "the middle of the left edge is untouched by the radius"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 32, 32),
+        Rgba(255, 255, 255, 255),
+        "the middle is filled"
+    );
+}
+
+/// The stroke lies **inside** the declared rect, outer edge on the boundary. Anything
+/// centred on the boundary would be clipped by the instance quad on its outer half, so
+/// a 1 pt frame would rasterize as 0.5 pt — and §3.7's claim that a box frame shows no
+/// seam at any weight would be false at every weight.
+#[test]
+fn a_stroke_sits_inside_the_rect_and_leaves_the_interior_empty() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // 32×32 at (16,16), square corners, no fill, 2 px stroke. The band spans d ∈ [-2,0],
+    // so it covers exactly columns 16 and 17 and no others.
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[ShapeInstance {
+            origin: [16.0, 16.0],
+            size: [32.0, 32.0],
+            radius: 0.0,
+            stroke_w: 2.0,
+            fill: 0x0000_0000,
+            stroke_col: 0xffff_ffff,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+        }],
+    );
+
+    let white = Rgba(255, 255, 255, 255);
+    let black = Rgba(0, 0, 0, 255);
+
+    assert_eq!(target.pixel(&pixels, 16, 32), white, "outer column of the stroke");
+    assert_eq!(target.pixel(&pixels, 17, 32), white, "inner column of the stroke");
+    assert_eq!(target.pixel(&pixels, 18, 32), black, "one past the stroke");
+    assert_eq!(target.pixel(&pixels, 15, 32), black, "the stroke does not bleed outside");
+    assert_eq!(target.pixel(&pixels, 32, 32), black, "the interior stays empty");
+    assert_eq!(target.pixel(&pixels, 32, 16), white, "top edge, outer row");
+    assert_eq!(target.pixel(&pixels, 32, 47), white, "bottom edge, inner row");
+}
+
+/// `track()` fills and the `progress` bar want a left→right gradient (§3.2, §6). The
+/// interpolation happens in linear space, like the theme cross-fade, so the assertion is
+/// on monotonicity and endpoints rather than an exact midpoint — the sRGB encode on the
+/// way out is not linear in the parameter.
+#[test]
+fn a_gradient_runs_left_to_right_across_the_shape() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[ShapeInstance {
+            origin: [8.0, 24.0],
+            size: [48.0, 16.0],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: 0x0000_00ff,
+            stroke_col: 0,
+            grad_to: 0xffff_ffff,
+            birth_ms: 0,
+            anim: 0,
+        }],
+    );
+
+    // Decoded back to linear, the ramp must be the interpolation parameter itself. This
+    // is the actual claim: a black→white ramp read straight off the sRGB target looks
+    // badly skewed (t = 0.03 encodes to byte 50), and asserting on the encoded bytes
+    // would either be vacuous or would pass only if the shader interpolated in the
+    // wrong space.
+    let mut previous = -1.0_f64;
+    for x in [9_usize, 20, 32, 44, 54] {
+        let t = (x as f64 + 0.5 - 8.0) / 48.0;
+        let got = srgb_to_linear(target.pixel(&pixels, x, 32).0);
+        assert!(
+            (got - t).abs() < 0.02,
+            "x={x}: ramp is not linear in the parameter, want {t:.3}, got {got:.3}"
+        );
+        assert!(got > previous, "x={x}: the ramp must be monotonic");
+        previous = got;
+    }
+}
+
+/// A zero-alpha `grad_to` means "flat", not "fade to transparent". Without this the
+/// whole kit would need a second colour on every call that does not want a ramp.
+#[test]
+fn a_transparent_gradient_stop_leaves_the_fill_flat() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[ShapeInstance {
+            origin: [8.0, 24.0],
+            size: [48.0, 16.0],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: 0xffff_ffff,
+            stroke_col: 0,
+            grad_to: 0x0000_0000,
+            birth_ms: 0,
+            anim: 0,
+        }],
+    );
+
+    assert_eq!(target.pixel(&pixels, 9, 32), Rgba(255, 255, 255, 255), "left end");
+    assert_eq!(target.pixel(&pixels, 54, 32), Rgba(255, 255, 255, 255), "right end");
+}
+
+// ---------------------------------------------------------------------------------
+// UI-size text (plan §P1.2). Pill labels at 10 pt, captions at 9.5 — a second size in
+// the same atlas texture, positioned by an explicit pen rather than a column index.
+// ---------------------------------------------------------------------------------
+
+impl TextHarness {
+    /// Draws one run of UI text at an explicit pen and reads the target back.
+    fn draw_ui_run(&mut self, set: u8, text: &str, pen: [f32; 2], color: u32) -> Vec<u8> {
+        let mut run = Vec::new();
+        mt_gpu::uitext::push_run(&mut self.atlas, set, text, pen, color, &mut run);
+        self.flush_atlas();
+
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        // A fresh generation each draw, so the guard never skips a test's upload.
+        self.shape_generation += 1;
+        self.text
+            .sync_ui_glyphs(&self.gpu, 0, &run, self.shape_generation)
+            .unwrap();
+
+        let uniforms = mt_gpu::uitext::UiTextUniforms::new(
+            self.layout.viewport,
+            self.layout.uniforms().gamma_boost,
+        );
+        let count = run.len();
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_ui_text(enc, 0, count, &uniforms);
+        });
+        self.target.read_bgra8()
+    }
+
+    /// Ink inside an arbitrary device-pixel rect.
+    fn rect_ink(&self, pixels: &[u8], x0: f64, y0: f64, x1: f64, y1: f64) -> u64 {
+        let x0 = x0.max(0.0) as usize;
+        let y0 = y0.max(0.0) as usize;
+        let x1 = (x1.ceil() as usize).min(TEXT_W);
+        let y1 = (y1.ceil() as usize).min(TEXT_H);
+        let mut sum = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = self.target.pixel(pixels, x, y);
+                sum += u64::from(p.0) + u64::from(p.1) + u64::from(p.2);
+            }
+        }
+        sum
+    }
+}
+
+/// The contract every pill and keycap width rests on: what `text_width` measures is
+/// what actually gets drawn. A label wider than its measurement would overflow the
+/// pill; narrower, and the pill would be padded wrong on the right.
+///
+/// The pen is deliberately fractional and off the cell lattice — element text is
+/// positioned relative to its shape, never to a column.
+#[test]
+fn a_ui_run_draws_at_its_pen_and_fits_the_width_it_measured() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let ui = h.atlas.add_face_set(FontSet::new(10.0, 2.0).unwrap());
+    let label = "queued";
+    let pen = [37.5_f32, 60.0_f32];
+
+    let scale = h.atlas.face_set(ui).primary().scale();
+    let width = h.atlas.face_set(ui).primary().text_width(label) * scale;
+    let pixels = h.draw_ui_run(ui, label, pen, 0xffff_ffff);
+
+    let pen_x = f64::from(pen[0]);
+    let pen_y = f64::from(pen[1]);
+    // The run's own band: above the baseline by an ascent, below by a descent. Generous
+    // vertically, exact horizontally — the width is what is under test.
+    let (top, bottom) = (pen_y - 20.0, pen_y + 8.0);
+
+    let inside = h.rect_ink(&pixels, pen_x, top, pen_x + width, bottom);
+    assert!(inside > 0, "the run drew nothing at its pen");
+
+    let past_the_end = h.rect_ink(&pixels, pen_x + width, top, f64::from(TEXT_W as u32), bottom);
+    assert_eq!(
+        past_the_end, 0,
+        "ink past the measured width — a pill sized from `text_width` would overflow"
+    );
+    let before_the_pen = h.rect_ink(&pixels, 0.0, top, pen_x, bottom);
+    assert_eq!(before_the_pen, 0, "ink left of the pen");
+}
+
+/// The same character in two size classes must draw at two sizes out of one texture.
+/// If `set` were missing from `GlyphKey`, the 10 pt label would silently render the
+/// grid's 15 pt picture.
+#[test]
+fn a_ui_run_is_smaller_than_the_same_text_on_the_grid() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let small = h.atlas.add_face_set(FontSet::new(9.5, 2.0).unwrap());
+    let large = h.atlas.add_face_set(FontSet::new(15.0, 2.0).unwrap());
+    let pen = [20.0_f32, 60.0_f32];
+
+    let small_ink = {
+        let p = h.draw_ui_run(small, "MMM", pen, 0xffff_ffff);
+        h.total_ink(&p)
+    };
+    let large_ink = {
+        let p = h.draw_ui_run(large, "MMM", pen, 0xffff_ffff);
+        h.total_ink(&p)
+    };
+
+    assert!(
+        small_ink > 0 && small_ink < large_ink,
+        "9.5 pt inked {small_ink}, 15 pt inked {large_ink} — the size class did not take"
+    );
+}
+
+// ---------------------------------------------------------------------------------
+// Element shapes under the text (plan §P1.3). §3.6: the highlight sits behind the
+// glyph and never out-weighs it. Today's overlay pass draws *over* the text, which is
+// what this ordering test exists to hold down once fixed.
+// ---------------------------------------------------------------------------------
+
+impl TextHarness {
+    /// Draws a grid with element shapes encoded between the backgrounds and the glyphs.
+    fn draw_with_shapes(
+        &mut self,
+        lines: &[&str],
+        fg: u32,
+        shapes: &[ShapeInstance],
+    ) -> Vec<u8> {
+        let owned: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+        let source = StaticGrid::new(&owned, self.layout.cols, self.layout.rows, fg);
+        let mut cells = Vec::new();
+        build_instances(&mut self.atlas, &self.layout, &source, &mut cells);
+        let rows = self.layout.row_infos();
+        self.flush_atlas();
+
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.text.write_rows(&self.gpu, &rows).unwrap();
+        self.text.write_instances(&self.gpu, 0, &cells).unwrap();
+        // A fresh generation each draw, so the guard never skips a test's upload.
+        self.shape_generation += 1;
+        self.text
+            .sync_shapes(&self.gpu, 0, shapes, self.shape_generation)
+            .unwrap();
+
+        let mut uniforms = self.layout.uniforms();
+        uniforms.time_ms = SETTLED_MS;
+        uniforms.scramble_count = self.atlas.scramble().count.max(1);
+        let count = cells.len();
+        let viewport = uniforms.viewport;
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_below_text(enc, 0, count, &uniforms);
+            let su = mt_gpu::shape::ShapeUniforms::new(viewport, uniforms.time_ms);
+            self.text.encode_shapes(enc, 0, &su);
+            self.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+        });
+        self.target.read_bgra8()
+    }
+}
+
+/// A match highlight must sit **behind** the glyph, not over it (§3.6). Drawn as an
+/// opaque white shape under black text: if the shape drew last the cell would be a
+/// solid block, and the glyph would be gone.
+#[test]
+fn an_element_shape_draws_behind_the_glyph() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // A shape covering cell (0,0) exactly.
+    let patch = ShapeInstance {
+        origin: [h.layout.column_x(0) as f32, h.layout.row_y(0) as f32],
+        size: [h.layout.cell_w as f32, h.layout.cell_h as f32],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: 0,
+    };
+    let black_text = 0x0000_00ff;
+
+    let bare = h.draw_with_shapes(&[" "], black_text, &[patch]);
+    let bare_ink = h.cell_ink(&bare, 0, 0);
+
+    let with_glyph = h.draw_with_shapes(&["M"], black_text, &[patch]);
+    let glyph_ink = h.cell_ink(&with_glyph, 0, 0);
+
+    assert!(bare_ink > 0, "the shape itself did not draw");
+    assert!(
+        glyph_ink < bare_ink,
+        "the glyph did not knock ink out of the shape — it is drawing underneath \
+         ({glyph_ink} vs {bare_ink})"
+    );
+}
+
+impl TextHarness {
+    /// The same grid, with the shapes encoded through the **top** ring instead — the
+    /// overlay layer, after the glyph pass.
+    fn draw_with_top_shapes(
+        &mut self,
+        lines: &[&str],
+        fg: u32,
+        shapes: &[ShapeInstance],
+    ) -> Vec<u8> {
+        let owned: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+        let source = StaticGrid::new(&owned, self.layout.cols, self.layout.rows, fg);
+        let mut cells = Vec::new();
+        build_instances(&mut self.atlas, &self.layout, &source, &mut cells);
+        let rows = self.layout.row_infos();
+        self.flush_atlas();
+
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.text.write_rows(&self.gpu, &rows).unwrap();
+        self.text.write_instances(&self.gpu, 0, &cells).unwrap();
+        self.shape_generation += 1;
+        self.text
+            .sync_top_shapes(&self.gpu, 0, shapes, self.shape_generation)
+            .unwrap();
+
+        let mut uniforms = self.layout.uniforms();
+        uniforms.time_ms = SETTLED_MS;
+        uniforms.scramble_count = self.atlas.scramble().count.max(1);
+        let count = cells.len();
+        let viewport = uniforms.viewport;
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_below_text(enc, 0, count, &uniforms);
+            self.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+            let su = mt_gpu::shape::ShapeUniforms::new(viewport, uniforms.time_ms);
+            self.text.encode_top_shapes(enc, 0, &su);
+        });
+        self.target.read_bgra8()
+    }
+}
+
+/// The inverse of `an_element_shape_draws_behind_the_glyph`, and the reason the overlay
+/// needs a ring of its own.
+///
+/// `⌘⇧P` is a sheet **over** the session (`COMMAND_PALETTE.md` §2), so the same opaque
+/// white shape over the same black text must now swallow the glyph completely. If this
+/// and its sibling ever agree, one of the two passes is encoded in the wrong place.
+#[test]
+fn an_overlay_shape_draws_over_the_glyph() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let patch = ShapeInstance {
+        origin: [h.layout.column_x(0) as f32, h.layout.row_y(0) as f32],
+        size: [h.layout.cell_w as f32, h.layout.cell_h as f32],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: 0,
+    };
+    let black_text = 0x0000_00ff;
+
+    let bare = h.draw_with_top_shapes(&[" "], black_text, &[patch]);
+    let with_glyph = h.draw_with_top_shapes(&["M"], black_text, &[patch]);
+
+    let bare_ink = h.cell_ink(&bare, 0, 0);
+    let glyph_ink = h.cell_ink(&with_glyph, 0, 0);
+
+    assert!(bare_ink > 0, "the overlay shape did not draw");
+    assert_eq!(
+        glyph_ink, bare_ink,
+        "the glyph showed through the overlay — the top pass is encoded before the text"
+    );
+}
+
+/// A closed overlay costs nothing: no instances in the ring, and the encode returns no
+/// draw calls at all.
+#[test]
+fn a_closed_overlay_adds_no_draw_calls() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    h.text.begin_frame();
+    h.text.sync_top_shapes(&h.gpu, 0, &[], 1).unwrap();
+    let viewport = h.layout.uniforms().viewport;
+    let mut calls = 0;
+    h.target.render(&h.gpu, black(), |enc| {
+        let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
+        calls = h.text.encode_top_shapes(enc, 0, &su);
+    });
+    assert_eq!(calls, 0);
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        0,
+        "an empty overlay ring still uploaded"
+    );
+}
+
+// ---------------------------------------------------------------------------------
+// The Phase 1 proof (plan §P1.5): `fuzzy` through the real passes — shapes under the
+// text, UI glyphs over it, one atlas, one frame.
+// ---------------------------------------------------------------------------------
+
+impl TextHarness {
+    /// Encodes a kit `DrawList` through the shape and UI-text passes and reads back.
+    fn draw_element(&mut self, list: &DrawList) -> Vec<u8> {
+        self.flush_atlas();
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.shape_generation += 1;
+        self.text
+            .sync_shapes(&self.gpu, 0, &list.shapes, self.shape_generation)
+            .unwrap();
+        self.text
+            .sync_ui_glyphs(&self.gpu, 0, &list.glyphs, self.shape_generation)
+            .unwrap();
+
+        let uniforms = self.layout.uniforms();
+        let ui = mt_gpu::uitext::UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost);
+        let viewport = uniforms.viewport;
+        let glyphs = list.glyphs.len();
+        self.target.render(&self.gpu, black(), |enc| {
+            let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
+            self.text.encode_shapes(enc, 0, &su);
+            self.text.encode_ui_text(enc, 0, glyphs, &ui);
+        });
+        self.target.read_bgra8()
+    }
+}
+
+/// `fuzzy` renders end to end: the row background is geometry, the candidates are UI
+/// glyphs at an explicit pen, and the match wash sits under them. This is the check
+/// that says Phase 1's foundation holds — the remaining elements are catalogue entries
+/// against the same kit.
+#[test]
+fn the_fuzzy_element_renders_through_the_real_passes() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(h.layout.scale, h.layout.cell_w, h.layout.cell_h);
+    let model = Fuzzy {
+        query: "rndr",
+        rows: &[
+            FuzzyRow { text: "src/render.metal", matched: &[4, 6, 7, 9] },
+            FuzzyRow { text: "src/renderer.rs", matched: &[4, 6, 7, 9] },
+        ],
+        selected: 0,
+        counter: "18/842",
+        caption: "matched cells get a quad",
+    };
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: TEXT_W as f64,
+        h: TEXT_H as f64,
+    };
+
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut h.atlas, &mut faces, &mut list, &theme, m);
+        fuzzy_draw(&mut kit, rect, &model, 0.0);
+    }
+    assert!(!list.shapes.is_empty() && !list.glyphs.is_empty());
+
+    let pixels = h.draw_element(&list);
+    assert!(h.total_ink(&pixels) > 0, "the element drew nothing at all");
+
+    // The active row's background is geometry, so it must put ink across the full
+    // gutter-inset width — well beyond where the candidate text ends.
+    let row_top = rect.y + m.row_pitch;
+    let far_right = rect.w - m.pad - 4.0;
+    let band = h.rect_ink(
+        &pixels,
+        far_right - 8.0,
+        row_top + 4.0,
+        far_right,
+        row_top + m.row_pitch - 4.0,
+    );
+    assert!(
+        band > 0,
+        "the active row background did not reach the right edge — it is not geometry"
+    );
+}
+
+/// Renders `shell` at card size and dumps raw RGBA to `MT_DUMP_SHELL`.
+#[test]
+#[ignore]
+fn dump_shell_element() {
+    let Some(path) = std::env::var_os("MT_DUMP_SHELL") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 760;
+    const DH: usize = 200;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let model = mt_gpu::elements::shell::Shell {
+        cwd: "~/Documents/metal-terminal",
+        branch: Some("master"),
+        previous_duration: Some("0.42s"),
+        previous_exit: Some(mt_gpu::elements::shell::Exit { label: "0", ok: true }),
+        command: "cargo test --workspace",
+        suggestion: "--release",
+        continuation: Some("--all-features"),
+        caption: "duration and exit code describe the previous command",
+    };
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::shell::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &model,
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `complete` at card size and dumps raw RGBA to `MT_DUMP_COMPLETE`.
+#[test]
+#[ignore]
+fn dump_complete_element() {
+    use mt_gpu::elements::complete::{CAPTION, Candidate, Complete, Kind};
+
+    let Some(path) = std::env::var_os("MT_DUMP_COMPLETE") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 760;
+    const DH: usize = 300;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let model = Complete {
+        input: "car",
+        rows: &[
+            Candidate { text: "cargo", matched: &[0, 1, 2], kind: Kind::Cmd },
+            Candidate { text: "cargo-nextest", matched: &[0, 1, 2], kind: Kind::Cmd },
+            Candidate { text: "Cargo.toml", matched: &[0, 1, 2], kind: Kind::File },
+            Candidate { text: "crates/", matched: &[0], kind: Kind::Dir },
+        ],
+        selected: 1,
+        caption: CAPTION,
+    };
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::complete::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &model,
+            1.0,
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `cursor` at card size and dumps raw RGBA to `MT_DUMP_CURSOR`.
+#[test]
+#[ignore]
+fn dump_cursor_element() {
+    use mt_gpu::elements::cursor::{Cursor, SelectionRun};
+
+    let Some(path) = std::env::var_os("MT_DUMP_CURSOR") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 760;
+    const DH: usize = 300;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let model = Cursor {
+        sample: "select a run of cells",
+        selection: &[SelectionRun { first: 7, len: 5 }],
+        caption: "hollow is the unfocused window, not a fifth mode",
+    };
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::cursor::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &model,
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `prompt` at card size and dumps raw RGBA to `MT_DUMP_PROMPT`.
+#[test]
+#[ignore]
+fn dump_prompt_element() {
+    use mt_gpu::elements::prompt::{CAPTION, Prompt};
+
+    let Some(path) = std::env::var_os("MT_DUMP_PROMPT") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 760;
+    const DH: usize = 300;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let model = Prompt {
+        question: "Overwrite dist/Metalterm.app?",
+        options: &["Yes, replace it", "No, keep the existing bundle", "Show a diff"],
+        selected: 1,
+        caption: CAPTION,
+    };
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::prompt::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &model,
+            1.0,
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `secret` at card size and dumps raw RGBA to `MT_DUMP_SECRET`.
+#[test]
+#[ignore]
+fn dump_secret_element() {
+    use mt_gpu::elements::secret::{Confirm, Secret};
+
+    let Some(path) = std::env::var_os("MT_DUMP_SECRET") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 800;
+    const DH: usize = 260;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let model = Secret {
+        prompt: "[sudo] password for alex:",
+        caps_lock: true,
+        confirm: Some(Confirm {
+            question: "Install the shell integration?",
+            note: "capital is the default",
+        }),
+        caption: "nothing is echoed, not even a dot",
+    };
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::secret::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &model,
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `progress` — both states — and dumps raw RGBA to `MT_DUMP_PROGRESS`.
+#[test]
+#[ignore]
+fn dump_progress_element() {
+    use mt_gpu::elements::progress::{Amount, Progress};
+
+    let Some(path) = std::env::var_os("MT_DUMP_PROGRESS") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 800;
+    const DH: usize = 340;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::progress::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &Progress {
+                label: "Downloading rust-analyzer",
+                amount: Amount::Determinate(0.64),
+                percent: "64%",
+                detail: "12.4 MB/s \u{b7} 41s left",
+                caption: "",
+            },
+        );
+        // The indeterminate variant, three rows down, sharing the card.
+        mt_gpu::elements::progress::draw(
+            &mut kit,
+            Rect {
+                x: 0.0,
+                y: 3.0 * m.row_pitch,
+                w: DW as f64,
+                h: DH as f64 - 3.0 * m.row_pitch,
+            },
+            &Progress {
+                label: "Resolving dependencies",
+                amount: Amount::Indeterminate,
+                percent: "",
+                detail: "no total known yet",
+                caption: "the fill width is a vertex attribute",
+            },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `steps` at card size and dumps raw RGBA to `MT_DUMP_STEPS`.
+#[test]
+#[ignore]
+fn dump_steps_element() {
+    use mt_gpu::elements::steps::{State, Step, Steps};
+
+    let Some(path) = std::env::var_os("MT_DUMP_STEPS") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 800;
+    const DH: usize = 300;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::steps::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &Steps {
+                steps: &[
+                    Step { label: "Resolve dependencies", state: State::Done, time: "0.42s" },
+                    Step { label: "Compile mt-core", state: State::Done, time: "3.10s" },
+                    Step { label: "Compile mt-gpu", state: State::Running, time: "0:04.2" },
+                    Step { label: "Link and sign", state: State::Pending, time: "" },
+                ],
+                caption: "a running step turns; a pending one waits",
+            },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `transfer` and dumps raw RGBA to `MT_DUMP_TRANSFER`.
+#[test]
+#[ignore]
+fn dump_transfer_element() {
+    use mt_gpu::elements::transfer::{Stream, Transfer};
+
+    let Some(path) = std::env::var_os("MT_DUMP_TRANSFER") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 800;
+    const DH: usize = 300;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::transfer::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &Transfer {
+                streams: &[
+                    Stream { name: "rust-analyzer.gz", size: "48.2 MB", progress: 0.72 },
+                    Stream { name: "metalterm.dmg", size: "12.9 MB", progress: 0.41 },
+                    Stream { name: "sources.tar.zst", size: "104 MB", progress: 0.08 },
+                ],
+                caption: "3 files \u{b7} 47% \u{b7} 8.1 MB/s",
+            },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `tests` and dumps raw RGBA to `MT_DUMP_TESTRUN`.
+#[test]
+#[ignore]
+fn dump_tests_element() {
+    use mt_gpu::elements::tests_run::TestRun;
+
+    let Some(path) = std::env::var_os("MT_DUMP_TESTRUN") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 800;
+    const DH: usize = 340;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::tests_run::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &TestRun {
+                command: "cargo test --workspace",
+                wall_time: "4.21s",
+                counts: [482, 2, 6],
+                failures: &[
+                    "golden::a_rotating_arc_has_a_gap_that_travels",
+                    "kit::a_caption_follows_its_element_down_the_buffer",
+                ],
+                caption: "widths are the counts, not a guess",
+            },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders `help` and dumps raw RGBA to `MT_DUMP_HELP`.
+#[test]
+#[ignore]
+fn dump_help_element() {
+    use mt_gpu::elements::help::{Flag, Help};
+
+    let Some(path) = std::env::var_os("MT_DUMP_HELP") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 800;
+    const DH: usize = 300;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::help::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &Help {
+                synopsis: "cargo xtask run [options]",
+                flags: &[
+                    Flag { flag: "--release", description: "build with optimizations" },
+                    Flag { flag: "-v, --verbose", description: "print every command" },
+                    Flag { flag: "-h", description: "show this" },
+                ],
+                caption: "the description column is measured, never a constant",
+            },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders the collected DATA elements and dumps raw RGBA to `MT_DUMP_DATA_<NAME>`.
+///
+/// One test per element so a failure names the element, and so each can be looked at on
+/// its own — the step that has found a layout bug in five of the first eleven.
+#[test]
+#[ignore]
+fn dump_data_elements() {
+    use mt_gpu::elements::diff::{Diff, Hunk, Line as DiffLine, LineKind};
+    use mt_gpu::elements::kit::Align;
+    use mt_gpu::elements::log::{Level, Line as LogLine, Log};
+    use mt_gpu::elements::streams::{Line as StreamLine, Streams};
+    use mt_gpu::elements::table::{Column, Row, Table};
+    use mt_gpu::elements::tree::{Node, Tree};
+
+    const DW: usize = 820;
+    const DH: usize = 320;
+
+    let Ok(gpu) = Gpu::new() else { return };
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let theme = mt_core::default_theme();
+    let rect = Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 };
+
+    let render = |name: &str, build: &dyn Fn(&mut Kit)| {
+        let Some(path) = std::env::var_os(format!("MT_DUMP_DATA_{name}")) else {
+            return;
+        };
+        let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+        let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+        let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+        let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+        let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+        let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            build(&mut kit);
+        }
+        dump_list(
+            &gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH,
+        );
+    };
+
+    render("TABLE", &|kit| {
+        mt_gpu::elements::table::draw(
+            kit,
+            rect,
+            &Table {
+                columns: &[
+                    // A column's width includes its own gutter: "columns are
+                    // positioned by cell index" means separation is the caller's, not
+                    // something the element pads in.
+                    Column { header_upper: "PID", cells: 7, align: Align::Trailing },
+                    Column { header_upper: "COMMAND", cells: 20, align: Align::Leading },
+                    Column { header_upper: "MEM", cells: 10, align: Align::Trailing },
+                ],
+                rows: &[
+                    Row { values: &["400", "metalterm", "862 MB"], status: "running", status_role: mt_gpu::elements::kit::Role::Ok },
+                    Row { values: &["537", "WindowServer", "149 MB"], status: "sleeping", status_role: mt_gpu::elements::kit::Role::Dim },
+                    Row { values: &["674", "rust-analyzer", "331 MB"], status: "running", status_role: mt_gpu::elements::kit::Role::Ok },
+                ],
+                caption: "columns are cell indices, never padded spaces",
+            },
+            1.0,
+        );
+    });
+
+    render("TREE", &|kit| {
+        mt_gpu::elements::tree::draw(
+            kit,
+            rect,
+            &Tree {
+                nodes: &[
+                    Node { name: "crates", depth: 0, last: false, size: "" },
+                    Node { name: "mt-core", depth: 1, last: false, size: "184 KB" },
+                    Node { name: "mt-gpu", depth: 1, last: false, size: "312 KB" },
+                    Node { name: "elements", depth: 2, last: true, size: "148 KB" },
+                    Node { name: "shaders", depth: 1, last: true, size: "22 KB" },
+                ],
+                caption: "branch strokes are geometry, never box-drawing glyphs",
+            },
+        );
+    });
+
+    render("DIFF", &|kit| {
+        mt_gpu::elements::diff::draw(
+            kit,
+            rect,
+            &Diff {
+                hunk: Hunk { old_start: 118, old_count: 6, new_start: 118, new_count: 8 },
+                path: "crates/mt-gpu/src/elements/kit.rs",
+                lines: &[
+                    DiffLine { kind: LineKind::Context, text: "    pub fn caption(", words: &[] },
+                    DiffLine { kind: LineKind::Removed, text: "        width: f64, height: f64,", words: &[8, 9, 10, 11, 12] },
+                    DiffLine { kind: LineKind::Added, text: "        rect: Rect,", words: &[8, 9, 10, 11] },
+                    DiffLine { kind: LineKind::Context, text: "    ) -> f64 {", words: &[] },
+                ],
+                caption: "the header is @@ -a,b +c,d @@, not a filename",
+            },
+        );
+    });
+
+    render("LOG", &|kit| {
+        mt_gpu::elements::log::draw(
+            kit,
+            rect,
+            &Log {
+                rows: &[
+                    LogLine { time: "12:04:11", level: Level::Info, message: "display link asking for up to 60 Hz" },
+                    LogLine { time: "12:04:11", level: Level::Warn, message: "glyph atlas at 87% occupancy" },
+                    LogLine { time: "12:04:12", level: Level::Error, message: "pty read failed: broken pipe" },
+                    LogLine { time: "12:04:12", level: Level::Info, message: "repacking the atlas" },
+                ],
+                caption: "pill widths are measured across every row",
+            },
+        );
+    });
+
+    render("STREAMS", &|kit| {
+        mt_gpu::elements::streams::draw(
+            kit,
+            rect,
+            &Streams {
+                channels: &["stdout", "stderr", "build"],
+                lines: &[
+                    StreamLine { channel: 0, time: "0.412", text: "Compiling mt-core v0.1.0" },
+                    StreamLine { channel: 2, time: "0.418", text: "linking default.metallib" },
+                    StreamLine { channel: 1, time: "0.902", text: "warning: unused import" },
+                    StreamLine { channel: 0, time: "1.114", text: "Finished dev profile" },
+                ],
+                caption: mt_gpu::elements::streams::CAPTION,
+            },
+        );
+    });
+}
+
+/// Renders the TEXT group and dumps raw RGBA to `MT_DUMP_TEXT_<NAME>`.
+#[test]
+#[ignore]
+fn dump_text_elements() {
+    use mt_gpu::elements::diag::{Diag, Span};
+    use mt_gpu::elements::links::{Link, Links, Target};
+    use mt_gpu::elements::md::{Block, Md};
+    use mt_gpu::elements::wrap::Wrap;
+
+    const DW: usize = 820;
+    const DH: usize = 320;
+
+    let Ok(gpu) = Gpu::new() else { return };
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let theme = mt_core::default_theme();
+    let rect = Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 };
+
+    let render = |name: &str, build: &dyn Fn(&mut Kit)| {
+        let Some(path) = std::env::var_os(format!("MT_DUMP_TEXT_{name}")) else {
+            return;
+        };
+        let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+        let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+        let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+        let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+        let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+        let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            build(&mut kit);
+        }
+        dump_list(
+            &gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH,
+        );
+    };
+
+    render("DIAG", &|kit| {
+        mt_gpu::elements::diag::draw(
+            kit,
+            rect,
+            &Diag {
+                code: "error[E0432]:",
+                message: "unresolved import `crate::elements::probe`",
+                location: "crates/mt-gpu/src/elements/tree.rs:524:16",
+                line_number: "524",
+                source: "    use super::tests_probe::*;",
+                span: Span { first: 14, len: 11 },
+                help: "a similar name exists in the module: `tests`",
+                caption: "the span is cell indices, never counted spaces",
+            },
+        );
+    });
+
+    render("MD", &|kit| {
+        mt_gpu::elements::md::draw(
+            kit,
+            rect,
+            &Md {
+                blocks: &[
+                    Block::Heading("Output elements"),
+                    Block::Prose { text: "The kit lives in kit.rs and is shared.", code: Some((17, 6)) },
+                    Block::Bullet("one implementation per primitive"),
+                    Block::Quote("motion is information, not decoration"),
+                    Block::Fence("cargo test --workspace"),
+                ],
+                caption: "typography, never ANSI recolouring",
+            },
+        );
+    });
+
+    render("WRAP", &|kit| {
+        let mut rows = Vec::new();
+        mt_gpu::elements::wrap::draw(
+            kit,
+            rect,
+            &Wrap {
+                line: "A terminal renders whatever bytes the program writes, and Metalterm does not get to redesign cargo's output.",
+                pager_left: "12%",
+                pager_right: "1,204 lines",
+                caption: "a wrapped line is one line, not two",
+            },
+            &mut rows,
+        );
+    });
+
+    render("LINKS", &|kit| {
+        mt_gpu::elements::links::draw(
+            kit,
+            rect,
+            &Links {
+                links: &[
+                    Link { text: "https://github.com/metalterm", target: Target::Url, hovered: false },
+                    Link { text: "https://docs.rs/mt-gpu", target: Target::Url, hovered: true },
+                    Link { text: "crates/mt-gpu/src/elements/kit.rs:412:9", target: Target::File, hovered: false },
+                ],
+                action: "\u{2318} click to open in your editor",
+                caption: "a dotted rule opens an editor; a solid one opens a browser",
+            },
+        );
+    });
+}
+
+/// Renders `box` and dumps raw RGBA to `MT_DUMP_BOX`.
+#[test]
+#[ignore]
+fn dump_box_element() {
+    use mt_gpu::elements::boxes::Boxes;
+
+    let Some(path) = std::env::var_os("MT_DUMP_BOX") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 820;
+    const DH: usize = 340;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::boxes::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &Boxes { caption: "synthesised on the cell lattice \u{2014} no seams, at any weight" },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Renders the CHROME callout and key-hint cards.
+#[test]
+#[ignore]
+fn dump_chrome_elements() {
+    use mt_gpu::elements::alert::{Alert, Callout, Kind};
+    use mt_gpu::elements::keys::{Hint, Keys};
+
+    const DW: usize = 820;
+    const DH: usize = 320;
+
+    let Ok(gpu) = Gpu::new() else { return };
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let theme = mt_core::default_theme();
+    let rect = Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 };
+
+    let render = |name: &str, build: &dyn Fn(&mut Kit)| {
+        let Some(path) = std::env::var_os(format!("MT_DUMP_CHROME_{name}")) else {
+            return;
+        };
+        let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+        let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+        let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+        let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+        let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+        let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            build(&mut kit);
+        }
+        dump_list(
+            &gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH,
+        );
+    };
+
+    render("ALERT", &|kit| {
+        mt_gpu::elements::alert::draw(
+            kit,
+            rect,
+            &Alert {
+                callouts: &[
+                    Callout { kind: Kind::Note, body: "the kit exists exactly once" },
+                    Callout { kind: Kind::Warn, body: "ten palettes miss the dim contrast floor" },
+                    Callout { kind: Kind::Error, body: "the atlas ran out of room and repacked" },
+                ],
+                caption: "role colour never touches the body text",
+            },
+        );
+    });
+
+    render("STATUS", &|kit| {
+        use mt_gpu::elements::status::Status;
+        mt_gpu::elements::status::draw(
+            kit,
+            rect,
+            &Status {
+                mode: "NORMAL",
+                branch: "master",
+                path: "crates/mt-gpu/src/elements/status.rs",
+                position: "18:4",
+                language: "rust",
+                focused: true,
+                caption: "the unfocused variant keeps the identical geometry",
+            },
+        );
+    });
+
+    render("SCROLL", &|kit| {
+        use mt_gpu::elements::scroll::{At, Mark, Scroll};
+        mt_gpu::elements::scroll::draw(
+            kit,
+            rect,
+            &Scroll {
+                total_lines: 10_000,
+                // Deliberately away from the match marks: the card's job is to show the
+                // thumb and the marks as separate things.
+                view_first: 900,
+                view_lines: 900,
+                marks: &[
+                    At { line: 120, mark: Mark::BlockStart },
+                    At { line: 1_800, mark: Mark::BlockStart },
+                    At { line: 3_900, mark: Mark::Match },
+                    At { line: 4_200, mark: Mark::Match },
+                    At { line: 6_400, mark: Mark::Warning },
+                    At { line: 9_800, mark: Mark::Error },
+                ],
+                caption: "marks are absolute buffer positions, not viewport ones",
+            },
+        );
+    });
+
+    render("PANES", &|kit| {
+        use mt_gpu::elements::panes::{Pane, Panes};
+        mt_gpu::elements::panes::draw(
+            kit,
+            rect,
+            &Panes {
+                panes: &[
+                    Pane { title: "zsh", frame: [0.0, 0.0, 0.58, 1.0], focused: true },
+                    Pane { title: "cargo watch", frame: [0.60, 0.0, 0.40, 0.48], focused: false },
+                    Pane { title: "logs", frame: [0.60, 0.52, 0.40, 0.48], focused: false },
+                ],
+                caption: "focus is border weight and colour, never a title bar",
+            },
+        );
+    });
+
+    render("CHART", &|kit| {
+        use mt_gpu::elements::chart::{Chart, Meter};
+        mt_gpu::elements::chart::draw(
+            kit,
+            rect,
+            &Chart {
+                line: &[0.20, 0.35, 0.28, 0.52, 0.61, 0.48, 0.72, 0.90, 0.66],
+                bars: &[0.4, 0.55, 0.3, 0.8, 1.0, 0.62, 0.25],
+                meters: &[
+                    Meter { label: "cpu", value: 0.62 },
+                    Meter { label: "mem", value: 0.41 },
+                    Meter { label: "gpu", value: 0.18 },
+                ],
+                caption: "one vertex buffer, no glyph work",
+            },
+        );
+    });
+
+    render("KEYS", &|kit| {
+        mt_gpu::elements::keys::draw(
+            kit,
+            rect,
+            &Keys {
+                hints: &[
+                    Hint { caps: &["\u{2318}", "K"], label: "command palette" },
+                    Hint { caps: &["\u{2318}", "F"], label: "find" },
+                    Hint { caps: &["\u{2318}", "\u{21a9}"], label: "fold block" },
+                    Hint { caps: &["\u{2318}", "\u{2191}"], label: "previous block" },
+                    Hint { caps: &["esc"], label: "cancel" },
+                ],
+                footer: "\u{2318}K palette \u{b7} \u{2318}F find \u{b7} esc cancel",
+                caption: "keys are always chips, never bare glyphs",
+            },
+        );
+    });
+}
+
+/// Renders `alt-screen` at a card tall enough for its content.
+///
+/// It carries far more than any other element — meters, a header, a process table and a
+/// footer strip — so it gets its own size rather than being squeezed into the shared
+/// 320 px card, where it correctly but uselessly sheds everything but one row.
+#[test]
+#[ignore]
+fn dump_altscreen_element() {
+    use mt_gpu::elements::altscreen::{AltScreen, Meter, Process};
+
+    let Some(path) = std::env::var_os("MT_DUMP_ALTSCREEN") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 820;
+    const DH: usize = 520;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::elements::altscreen::draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &AltScreen {
+                title: "htop",
+                cores: &[
+                    Meter { label: "1", load: 0.45, percent: "45.0%" },
+                    Meter { label: "2", load: 0.88, percent: "88.2%" },
+                ],
+                memory: &[Meter { label: "Mem", load: 0.62, percent: "9.8G" }],
+                processes: &[
+                    Process { pid: "400", user: "alex", command: "metalterm", cpu: "24.8", mem: "8.1" },
+                    Process { pid: "537", user: "root", command: "WindowServer", cpu: "19.0", mem: "1.4" },
+                    Process { pid: "674", user: "alex", command: "rust-analyzer --stdio", cpu: "24.0", mem: "3.1" },
+                    Process { pid: "948", user: "alex", command: "cargo test --workspace", cpu: "24.2", mem: "6.9" },
+                ],
+                context: "ssh edge-01",
+                caption: "the program owns the text; we own the frame",
+            },
+        );
+    }
+    dump_list(&gpu, &target, &mut atlas, &mut text, &layout, &theme, &list, &path, DW, DH);
+}
+
+/// Shared tail of the dump tests: upload, encode both element passes, write RGBA.
+#[allow(clippy::too_many_arguments)]
+fn dump_list(
+    gpu: &Gpu,
+    target: &Offscreen,
+    atlas: &mut Atlas,
+    text: &mut TextResources,
+    layout: &GridLayout,
+    theme: &mt_core::Theme,
+    list: &DrawList,
+    path: &std::ffi::OsStr,
+    w: usize,
+    h: usize,
+) {
+    {
+        let cb = gpu.queue.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        mt_gpu::text::clear_atlas(&blit, gpu, &text.atlas_texture);
+        text.upload_atlas(gpu, &blit, &atlas.take_uploads());
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    text.begin_frame();
+    text.sync_glyph_table(gpu, atlas).unwrap();
+    text.sync_shapes(gpu, 0, &list.shapes, 1).unwrap();
+    text.sync_ui_glyphs(gpu, 0, &list.glyphs, 1).unwrap();
+
+    let uniforms = layout.uniforms();
+    let ui = mt_gpu::uitext::UiTextUniforms::new(layout.viewport, uniforms.gamma_boost);
+    let glyphs = list.glyphs.len();
+    let bg = mt_gpu::renderer::rgb_bytes(theme.bg);
+    target.render(
+        gpu,
+        MTLClearColor {
+            red: srgb_to_linear(bg[0]),
+            green: srgb_to_linear(bg[1]),
+            blue: srgb_to_linear(bg[2]),
+            alpha: 1.0,
+        },
+        |enc| {
+            // 974 ms: the caret is at its peak, the specular sweep is a tenth of the
+            // way across, and the indeterminate segment is mid-traverse.
+            let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, 974);
+            text.encode_shapes(enc, 0, &su);
+            text.encode_ui_text(enc, 0, glyphs, &ui);
+        },
+    );
+    let pixels = target.read_bgra8();
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let p = target.pixel(&pixels, x, y);
+            rgba.extend_from_slice(&[p.0, p.1, p.2, 255]);
+        }
+    }
+    std::fs::write(path, &rgba).unwrap();
+    eprintln!("dumped {w}x{h}");
+}
+
+/// Renders `fuzzy` at card size and dumps raw RGBA to `MT_DUMP`, for looking at.
+/// Ignored by default — it is an eye, not an assertion.
+#[test]
+#[ignore]
+fn dump_fuzzy_element() {
+    let Some(path) = std::env::var_os("MT_DUMP") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 720;
+    const DH: usize = 260;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+    let model = Fuzzy {
+        query: "rndr",
+        rows: &[
+            FuzzyRow { text: "src/render.metal", matched: &[4, 6, 7, 9] },
+            FuzzyRow { text: "src/renderer/atlas.rs", matched: &[4, 6, 7, 9] },
+            FuzzyRow { text: "docs/rendering.md", matched: &[5, 7, 8, 10] },
+            FuzzyRow { text: "tests/render_smoke.rs", matched: &[6, 8, 9, 11] },
+        ],
+        selected: 0,
+        counter: "18/842",
+        caption: "matched cells get a quad — the string is never re-rasterised",
+    };
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        fuzzy_draw(
+            &mut kit,
+            Rect { x: 0.0, y: 0.0, w: DW as f64, h: DH as f64 },
+            &model,
+            0.0,
+        );
+    }
+
+    {
+        let cb = gpu.queue.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        mt_gpu::text::clear_atlas(&blit, &gpu, &text.atlas_texture);
+        text.upload_atlas(&gpu, &blit, &atlas.take_uploads());
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    text.begin_frame();
+    text.sync_glyph_table(&gpu, &atlas).unwrap();
+    text.sync_shapes(&gpu, 0, &list.shapes, 1).unwrap();
+    text.sync_ui_glyphs(&gpu, 0, &list.glyphs, 1).unwrap();
+
+    let uniforms = layout.uniforms();
+    let ui = mt_gpu::uitext::UiTextUniforms::new(layout.viewport, uniforms.gamma_boost);
+    let glyphs = list.glyphs.len();
+    let bg = theme_bg_srgb();
+    target.render(
+        &gpu,
+        MTLClearColor {
+            red: srgb_to_linear(bg[0]),
+            green: srgb_to_linear(bg[1]),
+            blue: srgb_to_linear(bg[2]),
+            alpha: 1.0,
+        },
+        |enc| {
+            let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, 0);
+            text.encode_shapes(enc, 0, &su);
+            text.encode_ui_text(enc, 0, glyphs, &ui);
+        },
+    );
+    let pixels = target.read_bgra8();
+    let mut rgba = Vec::with_capacity(DW * DH * 4);
+    for y in 0..DH {
+        for x in 0..DW {
+            let p = target.pixel(&pixels, x, y);
+            rgba.extend_from_slice(&[p.0, p.1, p.2, 255]);
+        }
+    }
+    std::fs::write(path, &rgba).unwrap();
+    eprintln!("dumped {DW}x{DH}");
+}
+
+/// §7.1: "No frame-stepped glyph swapping anywhere. Spinners, carets and pulses are
+/// continuous functions of the frame clock." The point of putting the curve in the
+/// shader is that motion costs **nothing** — the same buffer, read at a new time.
+///
+/// So this asserts both halves: the pixels change, and not one byte is uploaded to make
+/// them change.
+#[test]
+fn a_pulsing_shape_animates_without_uploading_anything() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let caret = ShapeInstance {
+        origin: [40.0, 20.0],
+        size: [16.0, 40.0],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::pulse(),
+    };
+
+    // One upload, then two frames at different points on the caret curve.
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[caret], 1).unwrap();
+    let uploaded = h.text.bytes_uploaded();
+    assert!(uploaded > 0, "the first frame must upload the shape");
+
+    // The curve is `0.3 + 0.65·|sin(t / 620 ms)|`, so the trough is at t = 0 and the
+    // peak at t = 620·π/2 ≈ 974 ms. Asserted on **decoded linear** values: white over
+    // black premultiplies to the alpha itself, whereas the encoded byte compresses a
+    // 3.2× alpha ratio down to 1.7× and would make a working pulse look broken.
+    let inside = (48, 40);
+    let at_trough = h.draw_shapes_at(0);
+    let trough = srgb_to_linear(h.target.pixel(&at_trough, inside.0, inside.1).0);
+    let at_peak = h.draw_shapes_at(974);
+    let peak = srgb_to_linear(h.target.pixel(&at_peak, inside.0, inside.1).0);
+
+    assert!(
+        (trough - 0.30).abs() < 0.02,
+        "the trough of the caret curve should be 0.30, got {trough:.3}"
+    );
+    assert!(
+        (peak - 0.95).abs() < 0.02,
+        "the peak of the caret curve should be 0.95, got {peak:.3}"
+    );
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        uploaded,
+        "animating re-uploaded the shape — the curve is not in the shader"
+    );
+}
+
+impl TextHarness {
+    /// Renders whatever is already in the shape ring, at `time_ms`. Uploads nothing.
+    fn draw_shapes_at(&mut self, time_ms: u32) -> Vec<u8> {
+        let mut uniforms = self.layout.uniforms();
+        uniforms.time_ms = time_ms;
+        let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, time_ms);
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_shapes(enc, 0, &su);
+        });
+        self.target.read_bgra8()
+    }
+}
+
+/// §6 `progress`: the indeterminate bar is a `0.32·w` segment traversing on a
+/// smoothstep over 1800 ms. It moves in the **vertex** stage — §3.2's "the fill width is
+/// a vertex attribute. Never re-rasterise text to advance a bar" — so, like the caret,
+/// motion costs no upload.
+#[test]
+fn an_indeterminate_segment_traverses_without_uploading() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let travel = 200.0_f64;
+    let segment = ShapeInstance {
+        origin: [20.0, 30.0],
+        size: [64.0, 12.0],
+        radius: 6.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::indeterminate(travel),
+    };
+
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[segment], 1).unwrap();
+    let uploaded = h.text.bytes_uploaded();
+
+    // Leftmost at the start of a cycle, rightmost at its end.
+    let start = h.draw_shapes_at(0);
+    let end = h.draw_shapes_at(1799);
+    let leftmost = |pixels: &[u8], h: &TextHarness| {
+        (0..TEXT_W)
+            .find(|&x| h.target.pixel(pixels, x, 36).0 > 8)
+            .unwrap_or(usize::MAX)
+    };
+
+    let a = leftmost(&start, &h);
+    let b = leftmost(&end, &h);
+    assert!(a < TEXT_W && b < TEXT_W, "the segment did not draw ({a}, {b})");
+    assert!(
+        b > a + 100,
+        "the segment did not traverse: started at {a}, ended at {b}"
+    );
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        uploaded,
+        "traversing re-uploaded the segment"
+    );
+}
+
+/// §6 `progress`: a specular sweep crosses the fill and is **clipped to it**. It is a
+/// fragment-stage highlight, so it costs neither an upload nor an extra instance.
+#[test]
+fn a_specular_sweep_brightens_part_of_a_fill_and_stays_inside_it() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // A mid-grey bar, so the sweep has room to brighten without clipping at white.
+    let bar = ShapeInstance {
+        origin: [20.0, 30.0],
+        size: [240.0, 12.0],
+        radius: 6.0,
+        stroke_w: 0.0,
+        fill: 0x8080_80ff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::SWEEP,
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[bar], 1).unwrap();
+
+    // One full cycle is 9 s; sample a quarter and three quarters of the way across.
+    let early = h.draw_shapes_at(2250);
+    let late = h.draw_shapes_at(6750);
+
+    let brightest = |pixels: &[u8], h: &TextHarness| {
+        (20..260)
+            .map(|x| (h.target.pixel(pixels, x, 36).0, x))
+            .max()
+            .unwrap()
+    };
+    let (early_v, early_x) = brightest(&early, &h);
+    let (late_v, late_x) = brightest(&late, &h);
+
+    assert!(early_v > 0x80, "the sweep did not brighten the fill");
+    assert!(
+        late_x > early_x + 40,
+        "the sweep did not move: {early_x} → {late_x}"
+    );
+    assert!(
+        (early_v as i32 - late_v as i32).abs() < 24,
+        "the sweep changed weight as it travelled"
+    );
+    // Clipped to the fill: nothing outside the bar.
+    assert_eq!(
+        h.target.pixel(&early, 10, 36),
+        Rgba(0, 0, 0, 255),
+        "the sweep leaked outside the bar"
+    );
+}
+
+/// §6 `activity`: the line spinner is "a 15 pt round-capped stroke, 2.2 pt wide,
+/// rotating once per 620 ms", and §7.1 forbids anything frame-stepped. A rotation is a
+/// vertex transform, so it costs no upload — and the capsule keeps its shape while it
+/// turns.
+#[test]
+fn a_spinning_capsule_turns_without_uploading() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // A wide, thin capsule centred in the target: horizontal at t = 0, vertical a
+    // quarter turn later.
+    let capsule = ShapeInstance {
+        origin: [110.0, 40.0],
+        size: [60.0, 8.0],
+        radius: 4.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::SPIN,
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[capsule], 1).unwrap();
+    let uploaded = h.text.bytes_uploaded();
+
+    let flat = h.draw_shapes_at(0);
+    let upright = h.draw_shapes_at(155); // a quarter of 620 ms
+
+    // Horizontal: ink far to the left and right of centre, none far above or below.
+    assert!(h.target.pixel(&flat, 115, 44).0 > 8, "no ink at the left end");
+    assert!(h.target.pixel(&flat, 165, 44).0 > 8, "no ink at the right end");
+    assert_eq!(h.target.pixel(&flat, 140, 18).0, 0, "ink above a flat capsule");
+
+    // Upright: the opposite.
+    assert!(h.target.pixel(&upright, 140, 18).0 > 8, "the capsule did not turn");
+    assert_eq!(
+        h.target.pixel(&upright, 115, 44).0,
+        0,
+        "the capsule kept its horizontal ink after a quarter turn"
+    );
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        uploaded,
+        "rotating re-uploaded the capsule"
+    );
+}
+
+/// §6 `activity`: "4 dots on a 7.5 pt orbit, period 780 ms". The orbit is a vertex
+/// offset, so the dots travel without a buffer write.
+#[test]
+fn an_orbiting_dot_travels_a_circle_without_uploading() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let radius = 30.0;
+    let dot = ShapeInstance {
+        origin: [150.0, 40.0],
+        size: [10.0, 10.0],
+        radius: 5.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::orbit(0, radius),
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[dot], 1).unwrap();
+    let uploaded = h.text.bytes_uploaded();
+
+    let centre_of_ink = |pixels: &[u8], h: &TextHarness| {
+        let (mut sx, mut sy, mut n) = (0usize, 0usize, 0usize);
+        for y in 0..TEXT_H {
+            for x in 0..TEXT_W {
+                if h.target.pixel(pixels, x, y).0 > 40 {
+                    sx += x;
+                    sy += y;
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 0, "the dot did not draw");
+        (sx as f64 / n as f64, sy as f64 / n as f64)
+    };
+
+    let start = centre_of_ink(&h.draw_shapes_at(0), &h);
+    let half = centre_of_ink(&h.draw_shapes_at(390), &h); // half of 780 ms
+    let quarter = centre_of_ink(&h.draw_shapes_at(195), &h);
+
+    // Half a period puts the dot diametrically opposite.
+    let dx = half.0 - start.0;
+    assert!(
+        dx.abs() > radius * 1.5,
+        "half a period did not cross the orbit: {start:?} → {half:?}"
+    );
+    // A quarter turn moves it off the horizontal.
+    assert!(
+        (quarter.1 - start.1).abs() > radius * 0.5,
+        "a quarter turn did not move the dot vertically: {start:?} → {quarter:?}"
+    );
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        uploaded,
+        "orbiting re-uploaded the dot"
+    );
+}
+
+/// §6 `steps`: a running step is "a rotating arc (radius 5, 1.8 pt, 1.45π sweep,
+/// 620 ms)". An arc is not a capsule — it has a **gap**, and the gap is what turns.
+///
+/// The rotation reuses the spin transform, so the arc costs no upload either.
+#[test]
+fn a_rotating_arc_has_a_gap_that_travels() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // A big arc so the ring and its gap are several pixels wide.
+    let arc = ShapeInstance {
+        origin: [120.0, 8.0],
+        size: [80.0, 80.0],
+        radius: 0.0,
+        stroke_w: 8.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::ARC,
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[arc], 1).unwrap();
+    let uploaded = h.text.bytes_uploaded();
+
+    // Sample the ring itself, at the four compass points around its centre (160, 48).
+    let ring = 32.0_f64;
+    let compass = |pixels: &[u8], h: &TextHarness| {
+        [0.0_f64, 0.25, 0.5, 0.75].map(|turn| {
+            let a = turn * std::f64::consts::TAU;
+            let x = (160.0 + ring * a.cos()).round() as usize;
+            let y = (48.0 + ring * a.sin()).round() as usize;
+            h.target.pixel(pixels, x, y).0 > 40
+        })
+    };
+
+    let at_zero = compass(&h.draw_shapes_at(0), &h);
+    let at_third = compass(&h.draw_shapes_at(207), &h); // a third of 620 ms
+
+    let lit_zero = at_zero.iter().filter(|&&on| on).count();
+    assert!(
+        (1..4).contains(&lit_zero),
+        "a 1.45π arc should light some compass points and not all: {at_zero:?}"
+    );
+    assert_ne!(
+        at_zero, at_third,
+        "the gap did not move — the arc is not rotating"
+    );
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        uploaded,
+        "rotating the arc re-uploaded it"
+    );
+}
+
+/// §6 `diag`: the span bar breathes at `0.55 + 0.35·sin(t / 420 ms)` — and unlike the
+/// caret it **never reaches zero**, because a span that blinked out would stop pointing
+/// at the error it marks.
+#[test]
+fn the_diagnostic_span_breathes_without_ever_going_dark() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let bar = ShapeInstance {
+        origin: [40.0, 30.0],
+        size: [120.0, 10.0],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::SPAN,
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[bar], 1).unwrap();
+    let uploaded = h.text.bytes_uploaded();
+
+    // sin peaks a quarter period in and troughs three quarters in: 420·π/2 ≈ 660 ms.
+    let sample = |h: &mut TextHarness, t: u32| {
+        let pixels = h.draw_shapes_at(t);
+        srgb_to_linear(h.target.pixel(&pixels, 100, 35).0)
+    };
+    let peak = sample(&mut h, 660);
+    let trough = sample(&mut h, 1979); // 3π/2 · 420
+
+    assert!((peak - 0.90).abs() < 0.03, "the peak should be 0.90, got {peak:.3}");
+    assert!(
+        (trough - 0.20).abs() < 0.03,
+        "the trough should be 0.20, got {trough:.3}"
+    );
+    assert!(trough > 0.0, "the span went dark");
+    assert_eq!(h.text.bytes_uploaded(), uploaded, "breathing re-uploaded the bar");
+}
+
+/// §6 `chart` needs a fill that fades **downward** from its line, and a polyline needs
+/// segments at arbitrary angles. Both come from the same 48-byte instance: a flag in the
+/// top bit of the kind byte, and a fixed-angle rotate kind.
+#[test]
+fn a_vertical_gradient_fades_down_and_a_rotate_holds_its_angle() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let column = ShapeInstance {
+        origin: [40.0, 16.0],
+        size: [40.0, 64.0],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0x2020_20ff,
+        birth_ms: 0,
+        anim: shape_anim::VERTICAL,
+    };
+    // A capsule turned a quarter turn: horizontal by construction, upright on screen.
+    let bar = ShapeInstance {
+        origin: [150.0, 40.0],
+        size: [60.0, 8.0],
+        radius: 4.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::rotate(std::f64::consts::FRAC_PI_2),
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[column, bar], 1).unwrap();
+
+    // The gradient runs top to bottom, and does so at every time — it is not animated.
+    for time in [0_u32, 1234] {
+        let pixels = h.draw_shapes_at(time);
+        let top = srgb_to_linear(h.target.pixel(&pixels, 60, 20).0);
+        let bottom = srgb_to_linear(h.target.pixel(&pixels, 60, 76).0);
+        assert!(
+            top > bottom + 0.4,
+            "at t={time} the column does not fade downward: {top:.2} → {bottom:.2}"
+        );
+    }
+
+    // The rotated capsule stands upright, and stays there.
+    let a = h.draw_shapes_at(0);
+    let b = h.draw_shapes_at(310);
+    assert!(h.target.pixel(&a, 180, 18).0 > 8, "the capsule did not turn upright");
+    assert_eq!(
+        h.target.pixel(&a, 180, 18),
+        h.target.pixel(&b, 180, 18),
+        "a fixed rotation moved with the clock"
+    );
+}
+
+/// A zero `grad_to` means flat; the same colour at **alpha 0** means fade to
+/// transparent. Testing the alpha alone made the second case unrepresentable, which is
+/// what §6 `chart`'s `accent 0.22 → 0` needs.
+#[test]
+fn a_transparent_second_stop_fades_out_rather_than_reading_as_flat() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let fading = ShapeInstance {
+        origin: [20.0, 20.0],
+        size: [60.0, 56.0],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        // White, fully transparent — not the zero word.
+        grad_to: 0xffff_ff00,
+        birth_ms: 0,
+        anim: shape_anim::VERTICAL,
+    };
+    let flat = ShapeInstance {
+        origin: [120.0, 20.0],
+        size: [60.0, 56.0],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: 0xffff_ffff,
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: shape_anim::VERTICAL,
+    };
+    h.text.begin_frame();
+    h.text.sync_shapes(&h.gpu, 0, &[fading, flat], 1).unwrap();
+    let pixels = h.draw_shapes_at(0);
+
+    let top = h.target.pixel(&pixels, 50, 24).0;
+    let bottom = h.target.pixel(&pixels, 50, 72).0;
+    assert!(
+        i32::from(top) - i32::from(bottom) > 120,
+        "the transparent stop read as flat: {top} → {bottom}"
+    );
+
+    let flat_top = h.target.pixel(&pixels, 150, 24).0;
+    let flat_bottom = h.target.pixel(&pixels, 150, 72).0;
+    assert_eq!(
+        flat_top, flat_bottom,
+        "a zero second stop should stay flat, got {flat_top} → {flat_bottom}"
+    );
+}
+
+/// Renders synthesised box drawing through the **cell** pass and dumps raw RGBA to
+/// `MT_DUMP_BOXDRAW`, for looking at. Ignored by default — it is an eye, not an
+/// assertion, and the seams this replaced were only ever visible to one.
+#[test]
+#[ignore]
+fn dump_boxdraw() {
+    let Some(path) = std::env::var_os("MT_DUMP_BOXDRAW") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 760;
+    const DH: usize = 470;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let lines: Vec<String> = [
+        "╭────────────────────────────╮",
+        "│ rounded, as Claude Code draws it",
+        "╰────────────────────────────╯",
+        "┌──┬──┐  ┏━━┳━━┓  ╔══╦══╗  ┌╌╌┬┄┄┐",
+        "├──┼──┤  ┣━━╋━━┫  ╠══╬══╣  ╎  ┆  ╎",
+        "└──┴──┘  ┗━━┻━━┛  ╚══╩══╝  └╌╌┴┄┄┘",
+        "████████████████░░░  88.8%   ╱╲╳",
+        "▁▂▃▄▅▆▇█ ▏▎▍▌▋▊▉█ ░▒▓█ ▘▝▖▗▚▞▛▜▙▟",
+        "┞┭┽╀╂╃╄╅╆╇╈╉╊╋ ╴╵╶╷╸╹╺╻╼╽╾╿ ╞╟╡╢",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
+    let source = StaticGrid::new(&lines, layout.cols, layout.rows, 0xC8D0E0FF);
+    let mut cells = Vec::new();
+    build_instances(&mut atlas, &layout, &source, &mut cells);
+    let rows = layout.row_infos();
+
+    {
+        let cb = gpu.queue.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        mt_gpu::text::clear_atlas(&blit, &gpu, &text.atlas_texture);
+        text.upload_atlas(&gpu, &blit, &atlas.take_uploads());
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    text.begin_frame();
+    text.sync_glyph_table(&gpu, &atlas).unwrap();
+    text.write_rows(&gpu, &rows).unwrap();
+    text.write_instances(&gpu, 0, &cells).unwrap();
+
+    let mut uniforms = layout.uniforms();
+    uniforms.time_ms = SETTLED_MS;
+    uniforms.scramble_count = atlas.scramble().count.max(1);
+    let count = cells.len();
+    target.render(&gpu, black(), |enc| {
+        text.encode_below_text(enc, 0, count, &uniforms);
+        text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+    });
+
+    let pixels = target.read_bgra8();
+    let mut rgba = Vec::with_capacity(DW * DH * 4);
+    for y in 0..DH {
+        for x in 0..DW {
+            let p = target.pixel(&pixels, x, y);
+            rgba.extend_from_slice(&[p.0, p.1, p.2, 255]);
+        }
+    }
+    std::fs::write(&path, &rgba).unwrap();
+    eprintln!("dumped {DW}x{DH}");
+}
+
+/// Renders frame substitution end to end — cell pass plus the drawn outlines — and dumps
+/// raw RGBA to `MT_DUMP_FRAMES`. Ignored by default; it is an eye.
+#[test]
+#[ignore]
+fn dump_frames() {
+    let Some(path) = std::env::var_os("MT_DUMP_FRAMES") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 1000;
+    const DH: usize = 1400;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+    let theme = mt_core::default_theme();
+
+    let lines: Vec<String> = [
+        "╭──────────────────────────╮",
+        "│ rounded, as a program drew │",
+        "╰──────────────────────────╯",
+        "",
+        "┌──────┬──────┐  ╔══════╦══════╗  ┏━━━━━━┳━━━━━━┓",
+        "│ light│ cell │  ║double║ cell ║  ┃ heavy┃ cell ┃",
+        "├──────┼──────┤  ╠══════╬══════╣  ┣━━━━━━╋━━━━━━┫",
+        "└──────┴──────┘  ╚══════╩══════╝  ┗━━━━━━┻━━━━━━┛",
+        "",
+        "Efficiency meter: ████████████████████░░░  88.8%",
+        "cpu ████████░░░░░░░░░░  40%   mem ██████████████░░  70%",
+        "",
+        "@@ -14,7 +14,8 @@ fn encode_frame()",
+        " let pass = encoder.begin();",
+        "-    text.encode(&pass, count, &uniforms);",
+        "+    text.encode_below_text(&pass, slot, count, &uniforms);",
+        "+    text.encode_shapes(&pass, slot, &shape_uniforms);",
+        " pass.end();",
+        "",
+        "⠋ installing dependencies    ⠹ resolving    ⠼ linking",
+        "",
+        "crates",
+        "├── mt-atlas",
+        "│   ├── atlas.rs",
+        "│   └── boxdraw.rs",
+        "└── mt-gpu",
+        "    └── detect.rs",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
+    let source = StaticGrid::new(&lines, layout.cols, layout.rows, 0xC8D0E0FF);
+    let mut cells = Vec::new();
+    build_instances(&mut atlas, &layout, &source, &mut cells);
+
+    let mut frames = Vec::new();
+    mt_gpu::detect::frames(&source, &mut frames);
+    eprintln!("frames found: {frames:?}");
+    mt_gpu::detect::suppress_frames(&mut cells, layout.cols, &frames, &source);
+    let mut meters = Vec::new();
+    mt_gpu::detect::bars(&source, &mut meters);
+    eprintln!("bars found: {meters:?}");
+    mt_gpu::detect::suppress_bars(&mut cells, layout.cols, &meters);
+    let mut hunks = Vec::new();
+    mt_gpu::detect::diff_rows(&source, &mut hunks);
+    eprintln!("diff rows: {hunks:?}");
+    let mut spins = Vec::new();
+    mt_gpu::detect::spinners(&source, &mut spins);
+    eprintln!("spinners: {spins:?}");
+    mt_gpu::detect::suppress_spinners(&mut cells, layout.cols, &spins);
+    let mut twigs = Vec::new();
+    mt_gpu::detect::branches(&source, &frames, &mut twigs);
+    eprintln!("branches: {twigs:?}");
+    mt_gpu::detect::recolour_branches(&mut cells, layout.cols, &twigs, &theme);
+
+    let mut list = DrawList::default();
+    let mut faces = UiFaces::default();
+    {
+        let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::detect::draw(&mut kit, &frames, &layout);
+        mt_gpu::detect::draw_bars(&mut kit, &meters, &layout);
+        mt_gpu::detect::draw_diff(&mut kit, &hunks, &layout);
+        mt_gpu::detect::draw_spinners(&mut kit, &spins, &layout);
+    }
+
+    {
+        let cb = gpu.queue.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        mt_gpu::text::clear_atlas(&blit, &gpu, &text.atlas_texture);
+        text.upload_atlas(&gpu, &blit, &atlas.take_uploads());
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    text.begin_frame();
+    text.sync_glyph_table(&gpu, &atlas).unwrap();
+    text.write_rows(&gpu, &layout.row_infos()).unwrap();
+    text.write_instances(&gpu, 0, &cells).unwrap();
+    text.sync_shapes(&gpu, 0, &list.shapes, 1).unwrap();
+
+    let mut uniforms = layout.uniforms();
+    uniforms.time_ms = SETTLED_MS;
+    uniforms.scramble_count = atlas.scramble().count.max(1);
+    let count = cells.len();
+    target.render(&gpu, black(), |enc| {
+        let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, SETTLED_MS);
+        text.encode_below_text(enc, 0, count, &uniforms);
+        text.encode_shapes(enc, 0, &su);
+        text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+    });
+
+    let pixels = target.read_bgra8();
+    let mut rgba = Vec::with_capacity(DW * DH * 4);
+    for y in 0..DH {
+        for x in 0..DW {
+            let p = target.pixel(&pixels, x, y);
+            rgba.extend_from_slice(&[p.0, p.1, p.2, 255]);
+        }
+    }
+    std::fs::write(&path, &rgba).unwrap();
+    eprintln!("dumped {DW}x{DH}");
+}
+
+/// Renders every SGR 4:x underline style, overline, strike and faint through a real
+/// `Term`, and dumps raw RGBA to `MT_DUMP_RULES`. Ignored by default — it is an eye.
+#[test]
+#[ignore]
+fn dump_rules() {
+    let Some(path) = std::env::var_os("MT_DUMP_RULES") else {
+        return;
+    };
+    let Ok(gpu) = Gpu::new() else { return };
+    const DW: usize = 560;
+    const DH: usize = 720;
+    let Some(target) = Offscreen::new(&gpu, DW, DH, DRAWABLE_FORMAT) else {
+        return;
+    };
+    let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).unwrap());
+    let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
+    let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
+    let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
+
+    let mut term = Term::new(layout.cols, layout.rows);
+    term.advance(
+        concat!(
+            "\x1b[4:1msingle 4:1\x1b[0m\r\n",
+            "\x1b[4:2mdouble 4:2\x1b[0m\r\n",
+            "\x1b[4:3mcurly 4:3\x1b[0m\r\n",
+            "\x1b[4:4mdotted 4:4\x1b[0m\r\n",
+            "\x1b[4:5mdashed 4:5\x1b[0m\r\n",
+            "\x1b[53moverline 53\x1b[55m\r\n",
+            "\x1b[9mstrike 9\x1b[29m \x1b[2mfaint 2\x1b[22m plain\r\n",
+            "\r\n",
+            "\u{e0b0}\u{e0b1}\u{e0b2}\u{e0b3} \u{e0b4}\u{e0b5}\u{e0b6}\u{e0b7}\r\n",
+            "\u{e0b8}\u{e0b9}\u{e0ba}\u{e0bb} \u{e0bc}\u{e0bd}\u{e0be}\u{e0bf}\r\n",
+            "\r\n",
+            "\x1b[44m main \x1b[0m\x1b[34;43m\u{e0b0}\x1b[0m\x1b[33m \u{2714} 3 \x1b[0m\u{e0b0}\r\n",
+            "\r\n",
+            "  CPU[\x1b[32m||||||||\x1b[33m||||\x1b[0m          45.0%]\r\n",
+            "  Mem[\x1b[34m||||||||||||||||\x1b[0m      2.31G/16.0G]\r\n",
+        )
+        .as_bytes(),
+        0,
+    );
+
+    let mut cells = Vec::new();
+    build_instances(&mut atlas, &layout, &term, &mut cells);
+    let mut meters = Vec::new();
+    mt_gpu::detect::meters(&term, &mut meters);
+    eprintln!("meters: {meters:?}");
+    mt_gpu::detect::suppress_meters(&mut cells, layout.cols, &meters);
+    let theme = mt_core::default_theme();
+    let mut list = DrawList::default();
+    let mut faces = UiFaces::default();
+    {
+        let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::detect::draw_meters(&mut kit, &meters, &layout);
+    }
+    {
+        let cb = gpu.queue.commandBuffer().unwrap();
+        let blit = cb.blitCommandEncoder().unwrap();
+        mt_gpu::text::clear_atlas(&blit, &gpu, &text.atlas_texture);
+        text.upload_atlas(&gpu, &blit, &atlas.take_uploads());
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    text.begin_frame();
+    text.sync_glyph_table(&gpu, &atlas).unwrap();
+    text.write_rows(&gpu, &layout.row_infos()).unwrap();
+    text.write_instances(&gpu, 0, &cells).unwrap();
+    text.sync_shapes(&gpu, 0, &list.shapes, 1).unwrap();
+
+    let mut uniforms = layout.uniforms();
+    uniforms.time_ms = SETTLED_MS;
+    uniforms.scramble_count = atlas.scramble().count.max(1);
+    let count = cells.len();
+    target.render(&gpu, black(), |enc| {
+        let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, SETTLED_MS);
+        text.encode_below_text(enc, 0, count, &uniforms);
+        text.encode_shapes(enc, 0, &su);
+        text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+    });
+
+    let pixels = target.read_bgra8();
+    let mut rgba = Vec::with_capacity(DW * DH * 4);
+    for y in 0..DH {
+        for x in 0..DW {
+            let p = target.pixel(&pixels, x, y);
+            rgba.extend_from_slice(&[p.0, p.1, p.2, 255]);
+        }
+    }
+    std::fs::write(&path, &rgba).unwrap();
+    eprintln!("dumped {DW}x{DH}");
 }

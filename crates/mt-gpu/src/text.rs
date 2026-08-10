@@ -15,7 +15,9 @@ use mt_atlas::{ATLAS_SIZE, Atlas, GlyphEntry, Upload};
 use crate::context::Pipelines;
 
 use crate::gpu::{Gpu, GpuError};
-use crate::grid::{CellInstance, RowInfo, Uniforms};
+use crate::grid::{CellInstance, RULE_INSTANCES_PER_CELL, RowInfo, Uniforms};
+use crate::shape::{ShapeInstance, ShapeUniforms};
+use crate::uitext::{UiGlyphInstance, UiTextUniforms};
 
 /// Frames in flight. The CPU must not overwrite a buffer the GPU is still reading.
 pub const FRAMES_IN_FLIGHT: usize = 3;
@@ -23,6 +25,91 @@ pub const FRAMES_IN_FLIGHT: usize = 3;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+
+/// One triple-buffered instance ring, guarded by a generation.
+///
+/// Four of these existed as four copies of the same twenty lines. The guard is the part
+/// that matters: a slot already holding a generation is already correct, so a terminal
+/// sitting idle with a selection — or an open palette — uploads **nothing**.
+struct InstanceRing {
+    buffers: Vec<Buffer>,
+    /// Instances, not bytes: the stride is the caller's element type.
+    capacity: usize,
+    counts: [usize; FRAMES_IN_FLIGHT],
+    generations: [u64; FRAMES_IN_FLIGHT],
+    /// Buffer label prefix, kept so a regrown buffer keeps its name in a frame capture.
+    label: &'static str,
+    stride: usize,
+}
+
+impl InstanceRing {
+    fn new<T>(gpu: &Gpu, capacity: usize, label: &'static str) -> Result<Self, GpuError> {
+        let stride = size_of::<T>();
+        let buffers = (0..FRAMES_IN_FLIGHT)
+            .map(|slot| make_buffer(gpu, capacity * stride, &format!("{label}.{slot}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            buffers,
+            capacity,
+            counts: [0; FRAMES_IN_FLIGHT],
+            generations: [u64::MAX; FRAMES_IN_FLIGHT],
+            label,
+            stride,
+        })
+    }
+
+    /// Writes `data` into `slot` unless the slot already holds `generation`. Returns the
+    /// bytes actually written, which is what the upload counter reports.
+    fn sync<T: Copy>(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        data: &[T],
+        generation: u64,
+    ) -> Result<u32, GpuError> {
+        debug_assert_eq!(self.stride, size_of::<T>(), "{} ring got a foreign type", self.label);
+        let slot = slot % FRAMES_IN_FLIGHT;
+        if self.generations[slot] == generation {
+            return Ok(0);
+        }
+        if data.len() > self.capacity {
+            // Powers of two, and every slot at once: a ring where one buffer is longer
+            // than its siblings is a ring whose capacity check no longer means anything.
+            let capacity = data.len().next_power_of_two();
+            for (index, buffer) in self.buffers.iter_mut().enumerate() {
+                *buffer = make_buffer(
+                    gpu,
+                    capacity * self.stride,
+                    &format!("{}.{index}", self.label),
+                )?;
+            }
+            self.capacity = capacity;
+            self.generations.fill(u64::MAX);
+        }
+        // SAFETY: the buffer holds `capacity * stride` bytes and `data.len() <= capacity`
+        // by the branch above; `T: Copy` has no drop glue for the overwritten region.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.buffers[slot].contents().as_ptr().cast::<T>(),
+                data.len(),
+            );
+        }
+        self.counts[slot] = data.len();
+        self.generations[slot] = generation;
+        Ok(std::mem::size_of_val(data) as u32)
+    }
+
+    #[inline]
+    fn count(&self, slot: usize) -> usize {
+        self.counts[slot % FRAMES_IN_FLIGHT]
+    }
+
+    #[inline]
+    fn buffer(&self, slot: usize) -> &Buffer {
+        &self.buffers[slot % FRAMES_IN_FLIGHT]
+    }
+}
 
 pub struct TextResources {
     pub atlas_texture: Texture,
@@ -38,10 +125,20 @@ pub struct TextResources {
     gutter_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
     cursor_pipeline: Pipeline,
-    overlay_buffers: Vec<Buffer>,
-    overlay_capacity: usize,
-    overlay_generations: [u64; FRAMES_IN_FLIGHT],
-    overlay_counts: [usize; FRAMES_IN_FLIGHT],
+    ui_text_pipeline: Pipeline,
+    shape_pipeline: Pipeline,
+    /// Element geometry and match washes, drawn **under** the glyphs.
+    shapes: InstanceRing,
+    /// Element labels and captions, drawn over the grid they sit beside.
+    ui_glyphs: InstanceRing,
+    /// The overlay layer: everything drawn **over** the session — the palette's dim,
+    /// panel and band, and the settings screen's whole surface.
+    ///
+    /// A separate ring rather than a second half of `shapes`, because the two lists are
+    /// rebuilt by different events: session output rewrites the element geometry on
+    /// every pump, and an open palette must survive that untouched.
+    top_shapes: InstanceRing,
+    top_glyphs: InstanceRing,
     decay_pipeline: Pipeline,
     decay_buffers: Vec<Buffer>,
     decay_generations: [u64; FRAMES_IN_FLIGHT],
@@ -67,16 +164,16 @@ impl TextResources {
         let glyph_pipeline = pipelines.glyph.clone();
         let cursor_pipeline = pipelines.cursor.clone();
         let decay_pipeline = pipelines.decay.clone();
-        let overlay_capacity = 256;
-        let overlay_buffers = (0..FRAMES_IN_FLIGHT)
-            .map(|slot| {
-                make_buffer(
-                    gpu,
-                    overlay_capacity * size_of::<CursorQuad>(),
-                    &format!("mt.overlays.{slot}"),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let ui_text_pipeline = pipelines.ui_text.clone();
+        let shape_pipeline = pipelines.shape.clone();
+        // 256 shapes is a full element — a table's rows plus their pills — and 256 glyphs
+        // is a few captions and a row of pills. Both grow by powers of two.
+        let shapes = InstanceRing::new::<ShapeInstance>(gpu, 256, "mt.shapes")?;
+        let ui_glyphs = InstanceRing::new::<UiGlyphInstance>(gpu, 256, "mt.uitext")?;
+        // The overlay layer starts empty and stays that way until something opens: a
+        // terminal that never sees `⌘⇧P` pays three small buffers and no upload.
+        let top_shapes = InstanceRing::new::<ShapeInstance>(gpu, 64, "mt.top.shapes")?;
+        let top_glyphs = InstanceRing::new::<UiGlyphInstance>(gpu, 512, "mt.top.uitext")?;
         let mut decay_buffers = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for slot in 0..FRAMES_IN_FLIGHT {
             decay_buffers.push(make_buffer(
@@ -142,10 +239,12 @@ impl TextResources {
             gutter_pipeline,
             glyph_pipeline,
             cursor_pipeline,
-            overlay_buffers,
-            overlay_capacity,
-            overlay_generations: [u64::MAX; FRAMES_IN_FLIGHT],
-            overlay_counts: [0; FRAMES_IN_FLIGHT],
+            ui_text_pipeline,
+            shape_pipeline,
+            shapes,
+            ui_glyphs,
+            top_shapes,
+            top_glyphs,
             decay_pipeline,
             decay_buffers,
             decay_generations: [u64::MAX; FRAMES_IN_FLIGHT],
@@ -276,6 +375,15 @@ impl TextResources {
         self.glyph_uploaded[slot] = entries.len();
         self.bytes_uploaded = self.bytes_uploaded.saturating_add(bytes as u32);
         Ok(())
+    }
+
+    /// How many glyph-table entries `slot` has actually been given.
+    ///
+    /// Exposed so the overlay's invariant can be asserted: the UI-text pass indexes this
+    /// table, so every glyph the panel refers to has to be inside it.
+    #[must_use]
+    pub fn glyph_table_uploaded(&self, slot: usize) -> usize {
+        self.glyph_uploaded[slot % FRAMES_IN_FLIGHT]
     }
 
     /// Points at a different atlas texture — a window moved to a display with another
@@ -416,14 +524,19 @@ impl TextResources {
         Ok(())
     }
 
-    /// Encodes the background and glyph draws. Returns the number of draw calls.
-    pub fn encode(
+    /// Everything that belongs **under** the text: the semantic gutter and the cell
+    /// backgrounds.
+    ///
+    /// Split from [`Self::encode_text`] so element geometry and match highlights can be
+    /// encoded between the two. §3.6 requires a highlight to sit behind the glyph and
+    /// never out-weigh it, and encode order is the only z-order this renderer has —
+    /// there is no depth attachment.
+    pub fn encode_below_text(
         &self,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         slot: usize,
         instance_count: usize,
         uniforms: &Uniforms,
-        rules: bool,
     ) -> u32 {
         if instance_count == 0 {
             return 0;
@@ -432,6 +545,279 @@ impl TextResources {
         let cells = &self.instances[slot];
         let row_count = instance_count.div_ceil(uniforms.cols.max(1) as usize);
 
+        self.bind_cell_buffers(encoder, slot, cells, uniforms);
+
+        // The semantic gutter sits outside the grid, then the backgrounds.
+        encoder.setRenderPipelineState(&self.gutter_pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                row_count,
+            );
+        }
+        encoder.setRenderPipelineState(&self.bg_pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                instance_count,
+            );
+        }
+        2
+    }
+
+    /// The glyphs, and the underline/strike/overline rules over them.
+    ///
+    /// `rules` is the inclusive span of rows that carry a decoration, or `None` when none
+    /// do. `Some((0, u16::MAX))` means "the whole grid" and is what a caller that has not
+    /// tracked the span passes.
+    pub fn encode_text(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        instance_count: usize,
+        uniforms: &Uniforms,
+        rules: Option<(u16, u16)>,
+    ) -> u32 {
+        if instance_count == 0 {
+            return 0;
+        }
+        let slot = slot % FRAMES_IN_FLIGHT;
+        let cells = &self.instances[slot];
+        // Rebound because an element pass may have sat between this and the backgrounds.
+        self.bind_cell_buffers(encoder, slot, cells, uniforms);
+
+        encoder.setRenderPipelineState(&self.glyph_pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                instance_count,
+            );
+        }
+
+        let Some((first, last)) = rules else {
+            return 1;
+        };
+        let cols = uniforms.cols.max(1) as usize;
+        let last_row = instance_count.div_ceil(cols).saturating_sub(1);
+        let (first, last) = (
+            usize::from(first).min(last_row),
+            usize::from(last).min(last_row),
+        );
+        if last < first {
+            return 1;
+        }
+
+        // Three instances per cell — underline, strike, overline — after the glyphs, so
+        // a strike crosses the text instead of hiding under it. Undecorated cells collapse
+        // their quad off-screen in the vertex shader, and `RuleRows` skips the pass
+        // entirely on the frames — almost all of them — where nothing is decorated.
+        //
+        // Bounded to the decorated rows rather than the whole grid, because "nothing is
+        // decorated" stopped being the common case the moment path detection began
+        // underlining links: one `cargo` warning on screen used to dispatch three quads
+        // for every cell of it. `baseInstance` offsets `instance_id`, so the shader's
+        // `iid / 3` still names the right cell and nothing in it changes.
+        encoder.setRenderPipelineState(&self.rule_pipeline);
+        unsafe {
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                (last - first + 1) * cols * RULE_INSTANCES_PER_CELL,
+                first * cols * RULE_INSTANCES_PER_CELL,
+            );
+        }
+        2
+    }
+
+    /// Element geometry — rounded rects, strokes, gradients — for the shapes uploaded
+    /// into `slot`.
+    pub fn encode_shapes(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        uniforms: &ShapeUniforms,
+    ) -> u32 {
+        self.encode_shape_ring(&self.shapes, encoder, slot, uniforms)
+    }
+
+    /// The overlay's geometry — dim, panel, band, every control on the settings screen.
+    ///
+    /// Same pipeline and same uniforms as [`Self::encode_shapes`]; only the encode
+    /// position differs, and that position is the whole point (§7).
+    pub fn encode_top_shapes(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        uniforms: &ShapeUniforms,
+    ) -> u32 {
+        self.encode_shape_ring(&self.top_shapes, encoder, slot, uniforms)
+    }
+
+    fn encode_shape_ring(
+        &self,
+        ring: &InstanceRing,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        uniforms: &ShapeUniforms,
+    ) -> u32 {
+        let count = ring.count(slot);
+        if count == 0 {
+            return 0;
+        }
+        encoder.setRenderPipelineState(&self.shape_pipeline);
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(ring.buffer(slot)), 0, 0);
+            encoder.setVertexBytes_length_atIndex(
+                std::ptr::NonNull::from(uniforms).cast(),
+                size_of::<ShapeUniforms>(),
+                1,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                count,
+            );
+        }
+        1
+    }
+
+    /// Uploads one frame's element shapes into `slot`.
+    pub fn sync_shapes(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        shapes: &[ShapeInstance],
+        generation: u64,
+    ) -> Result<(), GpuError> {
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(self.shapes.sync(gpu, slot, shapes, generation)?);
+        Ok(())
+    }
+
+    /// Uploads the overlay's shapes into `slot`.
+    pub fn sync_top_shapes(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        shapes: &[ShapeInstance],
+        generation: u64,
+    ) -> Result<(), GpuError> {
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(self.top_shapes.sync(gpu, slot, shapes, generation)?);
+        Ok(())
+    }
+
+    /// Uploads one frame's UI glyphs into `slot`.
+    ///
+    /// Generation-guarded like the shapes: element text changes only when an element's
+    /// payload does, and without the guard a card sitting on screen re-uploads its every
+    /// glyph on every frame. The frame report caught exactly that — `0/45 frames
+    /// uploaded nothing` — which is the number the whole architecture is built around.
+    pub fn sync_ui_glyphs(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        run: &[UiGlyphInstance],
+        generation: u64,
+    ) -> Result<(), GpuError> {
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(self.ui_glyphs.sync(gpu, slot, run, generation)?);
+        Ok(())
+    }
+
+    /// Uploads the overlay's glyphs into `slot`.
+    pub fn sync_top_glyphs(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        run: &[UiGlyphInstance],
+        generation: u64,
+    ) -> Result<(), GpuError> {
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(self.top_glyphs.sync(gpu, slot, run, generation)?);
+        Ok(())
+    }
+
+    /// Draws the UI text uploaded into `slot`. Reads the shared glyph table and the
+    /// shared atlas texture — no second binding, no second texture.
+    pub fn encode_ui_text(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        count: usize,
+        uniforms: &UiTextUniforms,
+    ) -> u32 {
+        self.encode_glyph_ring(&self.ui_glyphs, encoder, slot, count, uniforms)
+    }
+
+    /// The overlay's text, over everything the session drew.
+    pub fn encode_top_ui_text(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        count: usize,
+        uniforms: &UiTextUniforms,
+    ) -> u32 {
+        self.encode_glyph_ring(&self.top_glyphs, encoder, slot, count, uniforms)
+    }
+
+    fn encode_glyph_ring(
+        &self,
+        ring: &InstanceRing,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        count: usize,
+        uniforms: &UiTextUniforms,
+    ) -> u32 {
+        let count = count.min(ring.count(slot));
+        if count == 0 {
+            return 0;
+        }
+        let slot = slot % FRAMES_IN_FLIGHT;
+        encoder.setRenderPipelineState(&self.ui_text_pipeline);
+        unsafe {
+            encoder.setVertexBuffer_offset_atIndex(Some(ring.buffer(slot)), 0, 0);
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.glyph_buffers[slot]), 0, 1);
+            encoder.setVertexBytes_length_atIndex(
+                std::ptr::NonNull::from(uniforms).cast(),
+                size_of::<UiTextUniforms>(),
+                2,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                std::ptr::NonNull::from(uniforms).cast(),
+                size_of::<UiTextUniforms>(),
+                2,
+            );
+            encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                count,
+            );
+        }
+        1
+    }
+
+    fn bind_cell_buffers(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        slot: usize,
+        cells: &Buffer,
+        uniforms: &Uniforms,
+    ) {
         unsafe {
             encoder.setVertexBuffer_offset_atIndex(Some(cells), 0, 0);
             encoder.setVertexBuffer_offset_atIndex(Some(&self.glyph_buffers[slot]), 0, 1);
@@ -448,55 +834,6 @@ impl TextResources {
             );
             encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
         }
-
-        // The semantic gutter sits outside the grid, then backgrounds and glyphs share
-        // the cell buffer in their normal z-order.
-        encoder.setRenderPipelineState(&self.gutter_pipeline);
-        unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                row_count,
-            );
-        }
-
-        encoder.setRenderPipelineState(&self.bg_pipeline);
-        unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                instance_count,
-            );
-        }
-
-        encoder.setRenderPipelineState(&self.glyph_pipeline);
-        unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                instance_count,
-            );
-        }
-
-        if !rules {
-            return 3;
-        }
-
-        // Two instances per cell — underline and strike — after the glyphs, so a strike
-        // crosses the text instead of hiding under it.
-        encoder.setRenderPipelineState(&self.rule_pipeline);
-        unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                instance_count * 2,
-            );
-        }
-        4
     }
 }
 
@@ -546,75 +883,6 @@ impl TextResources {
         1
     }
 
-    pub fn sync_overlays(
-        &mut self,
-        gpu: &Gpu,
-        slot: usize,
-        quads: &[CursorQuad],
-        generation: u64,
-    ) -> Result<(), GpuError> {
-        let slot = slot % FRAMES_IN_FLIGHT;
-        if self.overlay_generations[slot] == generation {
-            return Ok(());
-        }
-        if quads.len() > self.overlay_capacity {
-            let capacity = quads.len().next_power_of_two();
-            for (index, buffer) in self.overlay_buffers.iter_mut().enumerate() {
-                *buffer = make_buffer(
-                    gpu,
-                    capacity * size_of::<CursorQuad>(),
-                    &format!("mt.overlays.{index}"),
-                )?;
-            }
-            self.overlay_capacity = capacity;
-            self.overlay_generations.fill(u64::MAX);
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                quads.as_ptr(),
-                self.overlay_buffers[slot]
-                    .contents()
-                    .as_ptr()
-                    .cast::<CursorQuad>(),
-                quads.len(),
-            );
-        }
-        self.overlay_counts[slot] = quads.len();
-        self.overlay_generations[slot] = generation;
-        self.bytes_uploaded = self
-            .bytes_uploaded
-            .saturating_add(std::mem::size_of_val(quads) as u32);
-        Ok(())
-    }
-
-    pub fn encode_overlays(
-        &self,
-        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        slot: usize,
-        viewport: [f32; 2],
-    ) -> u32 {
-        let slot = slot % FRAMES_IN_FLIGHT;
-        let count = self.overlay_counts[slot];
-        if count == 0 {
-            return 0;
-        }
-        encoder.setRenderPipelineState(&self.cursor_pipeline);
-        unsafe {
-            encoder.setVertexBuffer_offset_atIndex(Some(&self.overlay_buffers[slot]), 0, 0);
-            encoder.setVertexBytes_length_atIndex(
-                std::ptr::NonNull::from(&viewport).cast(),
-                size_of_val(&viewport),
-                1,
-            );
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                count,
-            );
-        }
-        1
-    }
 }
 
 impl TextResources {

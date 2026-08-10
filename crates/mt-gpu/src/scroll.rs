@@ -75,6 +75,12 @@ impl ScrollAnimator {
         self.target = (self.target + delta_lines).clamp(0.0, max);
     }
 
+    /// Glides to an absolute position — `⌘⇧P`'s "jump to the top", which is a
+    /// destination rather than a delta.
+    pub fn glide_to(&mut self, lines: f64, max: f64) {
+        self.target = lines.clamp(0.0, max);
+    }
+
     pub fn jump_to_bottom(&mut self) {
         self.current = 0.0;
         self.target = 0.0;

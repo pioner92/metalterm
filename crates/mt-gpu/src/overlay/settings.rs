@@ -1,0 +1,1311 @@
+//! `⌘,` — the settings screen (`SETTINGS.md`).
+//!
+//! Three properties the design commits to, and this file with it:
+//!
+//! 1. **No Save button.** Every change is applied and written on the spot; the titlebar
+//!    says so and nothing else in the screen may imply a commit step (§1.1).
+//! 2. **Every setting is reversible from the keyboard.** `⌘⇧R` resets the visible
+//!    section. There is no per-row reset — it would double the row count (§1.2).
+//! 3. **The screen shows what the renderer can actually do.** Every row here is a real
+//!    setting this build applies; there is no greyed-out row, because §1.3 says an
+//!    absent row is better than a dead one.
+//!
+//! It is an overlay rather than the window §1 asks for. That deviation, and why, is in
+//! the plan's §2.1.
+
+use mt_core::settings::{Apply, Field, Section, Settings, Value};
+use mt_core::{THEMES, Theme};
+
+use crate::elements::kit::{Kit, Rect, Role, with_alpha};
+
+use super::controls;
+use super::palette::swatches;
+use super::{Action, Key, KeyOutcome, Mods};
+
+/// §2's window, as a panel. Capped so it never grows past the design's own frame.
+/// §2: the window is capped at 1180 × 800.
+const PANEL_MAX_W_PT: f64 = 1180.0;
+const PANEL_MAX_H_PT: f64 = 800.0;
+const PANEL_INSET_PT: f64 = 32.0;
+const PANEL_RADIUS_PT: f64 = 15.0;
+
+/// §2's metrics, as the reference sets them.
+const TITLEBAR_H_PT: f64 = 46.0;
+const TITLEBAR_PAD_X_PT: f64 = 15.0;
+const TITLEBAR_GAP_PT: f64 = 14.0;
+const FOOTER_H_PT: f64 = 28.0;
+const FOOTER_PAD_X_PT: f64 = 16.0;
+const SIDEBAR_W_PT: f64 = 196.0;
+const SIDEBAR_PAD_Y_PT: f64 = 14.0;
+const SIDEBAR_PAD_X_PT: f64 = 8.0;
+const SIDEBAR_ROW_H_PT: f64 = 30.0;
+const SIDEBAR_ROW_GAP_PT: f64 = 1.0;
+const SIDEBAR_ROW_RADIUS_PT: f64 = 7.0;
+const SIDEBAR_ROW_PAD_X_PT: f64 = 9.0;
+const CONTENT_PAD_X_PT: f64 = 26.0;
+const CONTENT_PAD_TOP_PT: f64 = 22.0;
+const CONTENT_PAD_BOTTOM_PT: f64 = 30.0;
+const SECTION_GAP_PT: f64 = 26.0;
+/// The eyebrow line, plus the 14 pt that separates it from the first row.
+const SECTION_HEAD_H_PT: f64 = 30.0;
+/// §2: the label column is fixed width **in Motion**, so the chip rows align down the
+/// section. Everywhere else the label and its control sit at opposite ends of a cell.
+const LABEL_COL_W_PT: f64 = 196.0;
+const LABEL_GAP_PT: f64 = 16.0;
+/// The gap between a label and its sub-label.
+const LABEL_STACK_GAP_PT: f64 = 3.0;
+/// Rows inside a section.
+const ROW_GAP_PT: f64 = 14.0;
+/// §2's terminal grid: `repeat(auto-fit, minmax(300px, 1fr))`, gap 14 / 26.
+const CELL_MIN_W_PT: f64 = 300.0;
+const CELL_GAP_X_PT: f64 = 26.0;
+/// §2's theme grid.
+const CARD_W_PT: f64 = 168.0;
+const CARD_GAP_PT: f64 = 10.0;
+const SLIDER_W_PT: f64 = 190.0;
+/// §9: 24 × 24 minimum hit target, even where the drawn control is 18 pt tall.
+const MIN_TARGET_PT: f64 = 24.0;
+
+/// One setting changed. The renderer applies it and writes the file — this type is the
+/// whole contract between the two.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub field: Field,
+    pub value: Value,
+}
+
+/// Which control a row draws with (§4's vocabulary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Cards,
+    Toggle,
+    Chips,
+    Slider,
+    Stepper,
+}
+
+/// What a click landed on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Target {
+    Section(Section),
+    Choice(Field, usize),
+    Toggle(Field),
+    Slide(Field),
+    Step(Field, i32),
+    Card(usize),
+}
+
+struct Hit {
+    rect: Rect,
+    target: Target,
+}
+
+pub struct SettingsUi {
+    pub settings: Settings,
+    /// Index into [`rows`](Self::rows) — §9's `⇥` walks rows, not chip runs.
+    focus: usize,
+    rows: Vec<Field>,
+    scroll: f64,
+    hits: Vec<Hit>,
+    /// Where each row sits in the scrolling document — `(top, height)` in points, with the
+    /// scroll taken back out. Written by `draw`, because rows flow into a column count
+    /// that depends on the panel width and heights that come from the face metrics: there
+    /// is no way to know where row N is without having laid it out.
+    row_extent: Vec<(f64, f64)>,
+    /// The content column's visible height in points, and the whole document's — the two
+    /// numbers scrolling has to be clamped against. Also from the last `draw`.
+    window_pt: f64,
+    content_pt: f64,
+}
+
+impl Default for SettingsUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SettingsUi {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            settings: Settings::load(),
+            focus: 0,
+            // §3: the sidebar is a filter over one scrolling document, so the rows are
+            // one list in section order rather than five pages.
+            rows: Section::ALL
+                .iter()
+                .flat_map(|section| {
+                    Field::ALL
+                        .iter()
+                        .copied()
+                        .filter(move |field| field.section() == *section)
+                })
+                .collect(),
+            scroll: 0.0,
+            hits: Vec::new(),
+            row_extent: Vec::new(),
+            window_pt: 0.0,
+            content_pt: 0.0,
+        }
+    }
+
+    pub fn opened(&mut self) {
+        // §7: a change made in `$EDITOR` must be on screen without a restart. Opening is
+        // the cheapest place to be sure of it.
+        self.settings.reload_if_changed();
+        self.focus = 0;
+        self.scroll = 0.0;
+    }
+
+    /// The section the content column is showing, which is what `⌘⇧R` resets.
+    #[must_use]
+    pub fn visible_section(&self) -> Section {
+        self.rows
+            .get(self.focus)
+            .map_or(Section::Appearance, |field| field.section())
+    }
+
+    fn field(&self, index: usize) -> Option<Field> {
+        self.rows.get(index).copied()
+    }
+
+    // ---- input (§9) ---------------------------------------------------------
+
+    pub(super) fn key(&mut self, key: Key, mods: Mods) -> (KeyOutcome, Option<Action>) {
+        // §9: `⌘⇧R` resets the visible section.
+        if mods.command && mods.shift && key == Key::Char('r') {
+            return (
+                KeyOutcome::Consumed,
+                Some(Action::ResetSection(self.visible_section())),
+            );
+        }
+        if !mods.plain() {
+            return (KeyOutcome::PassThrough, None);
+        }
+        match key {
+            Key::Escape => (KeyOutcome::Consumed, Some(Action::ClosePalette)),
+            // §9: `⇥` moves between rows, not into chip runs.
+            Key::Tab | Key::Down => {
+                self.move_focus(1);
+                (KeyOutcome::Consumed, None)
+            }
+            Key::Up => {
+                self.move_focus(-1);
+                (KeyOutcome::Consumed, None)
+            }
+            Key::Home => {
+                self.focus = 0;
+                self.scroll = 0.0;
+                (KeyOutcome::Consumed, None)
+            }
+            Key::End => {
+                self.focus = self.rows.len().saturating_sub(1);
+                self.follow_focus();
+                (KeyOutcome::Consumed, None)
+            }
+            // §9: `←/→` moves within a chip row.
+            Key::Left => (KeyOutcome::Consumed, self.nudge(-1)),
+            Key::Right => (KeyOutcome::Consumed, self.nudge(1)),
+            // §9: `space` toggles.
+            Key::Char(' ') | Key::Enter => (KeyOutcome::Consumed, self.activate()),
+            _ => (KeyOutcome::PassThrough, None),
+        }
+    }
+
+    fn move_focus(&mut self, direction: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let len = self.rows.len() as isize;
+        self.focus = (self.focus as isize + direction).rem_euclid(len) as usize;
+        self.follow_focus();
+    }
+
+    /// Keeps the focused row inside the scrolled window.
+    ///
+    /// Nothing did this: `⇥`, `↑`/`↓` and `End` all moved the focus and left the document
+    /// where it was, so on any panel shorter than the settings list — which is every
+    /// panel — the focus walked off the bottom. `draw_content` drops a row that falls
+    /// outside the column, so the focused row simply stopped being drawn while `space`
+    /// went on toggling it.
+    ///
+    /// The geometry comes from the last `draw`: rows flow into a column count that depends
+    /// on the panel width, with heights from the face metrics, so there is no way to know
+    /// where row N is without having laid it out. A no-op before the first frame, which is
+    /// right — nothing is on screen to scroll.
+    fn follow_focus(&mut self) {
+        let Some(&(top, height)) = self.row_extent.get(self.focus) else {
+            return;
+        };
+        if self.window_pt <= 0.0 {
+            return;
+        }
+        if top < self.scroll {
+            self.scroll = top;
+        } else if top + height > self.scroll + self.window_pt {
+            // The theme grid is taller than the content column on any panel that fits a
+            // laptop screen, so "fit the whole row" is not always satisfiable. Showing its
+            // top beats showing its bottom: the label is what says which row has the
+            // focus.
+            self.scroll = if height >= self.window_pt {
+                top
+            } else {
+                top + height - self.window_pt
+            };
+        }
+    }
+
+    /// `←/→` on the focused row: the previous or next chip, a slider step, a stepper
+    /// press, or the previous or next theme card.
+    fn nudge(&mut self, direction: i32) -> Option<Action> {
+        let field = self.field(self.focus)?;
+        let value = self.settings.get(field);
+        let next = match control_of(field) {
+            Control::Toggle => Value::Bool(direction > 0),
+            Control::Cards => {
+                let here = theme_index(&value);
+                let next = (here as i32 + direction).rem_euclid(THEMES.len() as i32) as usize;
+                Value::Text(THEMES[next].key.to_string())
+            }
+            Control::Chips => {
+                let choices = choices(field);
+                let here = choices
+                    .iter()
+                    .position(|c| c.1 == value)
+                    .unwrap_or(0);
+                let next = (here as i32 + direction).rem_euclid(choices.len() as i32) as usize;
+                choices[next].1.clone()
+            }
+            Control::Slider | Control::Stepper => {
+                let (min, max, step) = range(field);
+                let now = value.as_float().unwrap_or(min);
+                let next = (now + f64::from(direction) * step).clamp(min, max);
+                match field.default_value() {
+                    Value::Int(_) => Value::Int(next.round() as i64),
+                    _ => Value::Float((next * 100.0).round() / 100.0),
+                }
+            }
+        };
+        (next != value).then_some(Action::Setting(Change { field, value: next }))
+    }
+
+    /// `space` on the focused row. A toggle flips; everything else advances, because a
+    /// chip row with one key is a cycle.
+    fn activate(&mut self) -> Option<Action> {
+        let field = self.field(self.focus)?;
+        if matches!(control_of(field), Control::Toggle) {
+            let now = self.settings.get(field).as_bool().unwrap_or(false);
+            return Some(Action::Setting(Change {
+                field,
+                value: Value::Bool(!now),
+            }));
+        }
+        self.nudge(1)
+    }
+
+    pub(super) fn click(&mut self, point: [f64; 2], _panel: Rect, _scale: f64) -> Option<Action> {
+        // Copied out: the arms below take `&mut self`, and a slider needs the rect it
+        // was hit in to turn an x into a value.
+        let (target, rect) = self
+            .hits
+            .iter()
+            .find(|hit| super::contains(hit.rect, point))
+            .map(|hit| (hit.target, hit.rect))?;
+        match target {
+            Target::Section(section) => {
+                // The sidebar is a filter over one document (§3): picking a section
+                // scrolls to it rather than swapping a page.
+                self.focus = self
+                    .rows
+                    .iter()
+                    .position(|field| field.section() == section)
+                    .unwrap_or(self.focus);
+                self.scroll = 0.0;
+                None
+            }
+            Target::Choice(field, index) => {
+                self.focus_field(field);
+                let value = choices(field).get(index)?.1.clone();
+                Some(Action::Setting(Change { field, value }))
+            }
+            Target::Toggle(field) => {
+                self.focus_field(field);
+                let now = self.settings.get(field).as_bool().unwrap_or(false);
+                Some(Action::Setting(Change {
+                    field,
+                    value: Value::Bool(!now),
+                }))
+            }
+            Target::Slide(field) => {
+                self.focus_field(field);
+                let (min, max, step) = range(field);
+                let t = ((point[0] - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+                let raw = min + t * (max - min);
+                let snapped = (raw / step).round() * step;
+                Some(Action::Setting(Change {
+                    field,
+                    value: match field.default_value() {
+                        Value::Int(_) => Value::Int(snapped.round() as i64),
+                        _ => Value::Float((snapped * 100.0).round() / 100.0),
+                    },
+                }))
+            }
+            Target::Step(field, direction) => {
+                self.focus_field(field);
+                self.nudge(direction)
+            }
+            Target::Card(index) => {
+                self.focus_field(Field::Theme);
+                // `get`, not `[]`: the index comes out of a hit table built by the last
+                // draw, and a stale one must not take the window down mid-click.
+                Some(Action::Setting(Change {
+                    field: Field::Theme,
+                    value: Value::Text(THEMES.get(index)?.key.to_string()),
+                }))
+            }
+        }
+    }
+
+    fn focus_field(&mut self, field: Field) {
+        if let Some(index) = self.rows.iter().position(|f| *f == field) {
+            self.focus = index;
+        }
+    }
+
+    /// A wheel notch over the content column.
+    ///
+    /// Clamped at both ends. There was no upper bound, so the wheel could carry the whole
+    /// document off the top of the panel and leave an empty column with no way back but
+    /// `Home`. Before the first draw the bound is zero, which is also right: there is
+    /// nothing laid out to scroll.
+    pub(super) fn scroll(&mut self, lines: f64) {
+        let max = (self.content_pt - self.window_pt).max(0.0);
+        self.scroll = (self.scroll - lines * MIN_TARGET_PT).clamp(0.0, max);
+    }
+
+    pub(super) fn advance(&mut self, _dt: f64) -> bool {
+        false
+    }
+
+    // ---- drawing ------------------------------------------------------------
+
+    pub(super) fn draw(&mut self, kit: &mut Kit, panel: Rect, opacity: f64) {
+        let scale = kit.metrics().scale;
+        self.hits.clear();
+        controls::panel(kit, panel, PANEL_RADIUS_PT, opacity, scale);
+        self.draw_titlebar(kit, panel, opacity, scale);
+        self.draw_sidebar(kit, panel, opacity, scale);
+        self.draw_content(kit, panel, opacity, scale);
+        self.draw_footer(kit, panel, opacity, scale);
+    }
+
+    fn draw_titlebar(&mut self, kit: &mut Kit, panel: Rect, opacity: f64, scale: f64) {
+        let height = TITLEBAR_H_PT * scale;
+        // A band, not just a rule: §2 gives the titlebar its own surface, one step up
+        // from the window body.
+        kit.panel(
+            Rect { x: panel.x, y: panel.y, w: panel.w, h: height },
+            0.0,
+            controls::wash(kit, Role::Fg, 0.02, opacity),
+            0,
+            0.0,
+        );
+        controls::rule(kit, panel.x, panel.y + height, panel.w, (0.06 * opacity) as f32);
+
+        let mut x = panel.x + TITLEBAR_PAD_X_PT * scale;
+        let (baseline, line) = kit.text_metrics(controls::LABEL_PT, controls::WEIGHT_MEDIUM);
+        let y = panel.y + (height - line) / 2.0 + baseline;
+        x += kit.text(
+            "settings",
+            [x, y],
+            controls::LABEL_PT,
+            controls::WEIGHT_MEDIUM,
+            controls::text_tier(kit, Role::Fg, controls::tier::STRONG, opacity),
+        ) + TITLEBAR_GAP_PT * scale;
+
+        // §7: the file is the source of truth, so the titlebar says which file.
+        let (nb, nl) = kit.text_metrics(controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        let note_y = panel.y + (height - nl) / 2.0 + nb;
+        let faint = controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity);
+        if let Some(path) = self.settings.path().map(|p| p.display().to_string()) {
+            kit.text(&path, [x, note_y], controls::NOTE_PT, controls::WEIGHT_REGULAR, faint);
+        }
+
+        // §1.1: nothing in the screen may imply a commit step, so the titlebar states
+        // that there is not one.
+        let note = "\u{2318}, to open \u{00b7} saved on change";
+        let w = kit.text_width(note, controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        kit.text(
+            note,
+            [panel.right() - TITLEBAR_PAD_X_PT * scale - w, note_y],
+            controls::NOTE_PT,
+            controls::WEIGHT_REGULAR,
+            faint,
+        );
+    }
+
+    fn draw_sidebar(&mut self, kit: &mut Kit, panel: Rect, opacity: f64, scale: f64) {
+        let top = panel.y + TITLEBAR_H_PT * scale;
+        let bottom = panel.bottom() - FOOTER_H_PT * scale;
+        let width = SIDEBAR_W_PT * scale;
+        // §2's sidebar surface: a step *below* the window body, the way the footer is.
+        kit.panel(
+            Rect { x: panel.x, y: top, w: width, h: bottom - top },
+            0.0,
+            with_alpha(0x0000_0000, (0.35 * opacity) as f32),
+            0,
+            0.0,
+        );
+        controls::rule(kit, panel.x + width, top, 1.0, (0.06 * opacity) as f32);
+
+        let pad_x = SIDEBAR_PAD_X_PT * scale;
+        let (eb, el) = kit.text_metrics(controls::EYEBROW_PT, controls::WEIGHT_MEDIUM);
+        let faint = controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity);
+        kit.text_tracked(
+            "SETTINGS",
+            [
+                panel.x + pad_x + SIDEBAR_ROW_PAD_X_PT * scale,
+                top + SIDEBAR_PAD_Y_PT * scale + eb,
+            ],
+            controls::EYEBROW_PT,
+            controls::WEIGHT_MEDIUM,
+            faint,
+            controls::EYEBROW_TRACKING_EM,
+        );
+
+        let visible = self.visible_section();
+        let mut y = top + SIDEBAR_PAD_Y_PT * scale + el + 9.0 * scale;
+        let row_h = SIDEBAR_ROW_H_PT * scale;
+        for section in Section::ALL {
+            let rect = Rect {
+                x: panel.x + pad_x,
+                y,
+                w: width - 2.0 * pad_x,
+                h: row_h,
+            };
+            let active = section == visible;
+            if active {
+                kit.panel(
+                    rect,
+                    SIDEBAR_ROW_RADIUS_PT * scale,
+                    controls::wash(kit, Role::Accent, 0.14, opacity),
+                    0,
+                    0.0,
+                );
+                // §2's 4 px dot: the selected row is a shape and a colour, never a
+                // colour alone.
+                kit.panel(
+                    Rect {
+                        x: rect.x + 5.0 * scale,
+                        y: y + row_h / 2.0 - 2.0 * scale,
+                        w: 4.0 * scale,
+                        h: 4.0 * scale,
+                    },
+                    2.0 * scale,
+                    controls::ink(kit, Role::Accent, 1.0, opacity),
+                    0,
+                    0.0,
+                );
+            }
+            let (lb, ll) = kit.text_metrics(controls::LABEL_PT, controls::WEIGHT_REGULAR);
+            kit.text(
+                section.title(),
+                [
+                    rect.x + SIDEBAR_ROW_PAD_X_PT * scale + 9.0 * scale,
+                    y + (row_h - ll) / 2.0 + lb,
+                ],
+                controls::LABEL_PT,
+                controls::WEIGHT_REGULAR,
+                if active {
+                    controls::ink(kit, Role::Link, 1.0, opacity)
+                } else {
+                    controls::text_tier(kit, Role::Fg, controls::tier::SECONDARY, opacity)
+                },
+            );
+            self.hits.push(Hit { rect, target: Target::Section(section) });
+            y += row_h + SIDEBAR_ROW_GAP_PT * scale;
+        }
+    }
+
+    fn draw_content(&mut self, kit: &mut Kit, panel: Rect, opacity: f64, scale: f64) {
+        let left = panel.x + SIDEBAR_W_PT * scale + CONTENT_PAD_X_PT * scale;
+        let right = panel.right() - CONTENT_PAD_X_PT * scale;
+        let top = panel.y + (TITLEBAR_H_PT + CONTENT_PAD_TOP_PT) * scale;
+        let bottom = panel.bottom() - (FOOTER_H_PT + CONTENT_PAD_BOTTOM_PT) * scale;
+        let width = right - left;
+
+        // What the keyboard needs to keep the focus on screen, and what the wheel needs to
+        // stop at the end of the document. Both are a property of this layout, so this is
+        // the only place either can be known.
+        self.window_pt = ((bottom - top) / scale).max(0.0);
+        self.row_extent.clear();
+        self.row_extent.resize(self.rows.len(), (0.0, 0.0));
+
+        let mut y = top - self.scroll * scale;
+        let mut index = 0;
+        for (ordinal, section) in Section::ALL.into_iter().enumerate() {
+            if ordinal > 0 {
+                controls::rule(kit, left, y + SECTION_GAP_PT * scale / 2.0, width, (0.06 * opacity) as f32);
+                y += SECTION_GAP_PT * scale;
+            }
+            if y > top - SECTION_HEAD_H_PT * scale && y < bottom {
+                self.draw_section_head(kit, section, left, y, opacity, scale);
+            }
+            y += SECTION_HEAD_H_PT * scale;
+
+            // A contiguous run of `self.rows`, so a range rather than a `Vec` collected
+            // and thrown away on every draw.
+            let end = index
+                + (index..self.rows.len())
+                    .take_while(|i| self.rows[*i].section() == section)
+                    .count();
+            y = self.draw_section_rows(kit, index..end, section, left, y, width, top, bottom, opacity, scale);
+            index = end;
+        }
+        self.content_pt = (y - top) / scale + self.scroll;
+    }
+
+    /// One section's rows, in the shape §2 gives that section.
+    ///
+    /// Motion is a single column with a fixed 196 pt label gutter, because its chip runs
+    /// have to line up down the whole section — that is §2's one named exception. Every
+    /// other section flows into `repeat(auto-fit, minmax(300px, 1fr))` and puts the
+    /// label and its control at opposite ends of the cell. The theme grid owns its row
+    /// outright.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_section_rows(
+        &mut self,
+        kit: &mut Kit,
+        rows: std::ops::Range<usize>,
+        section: Section,
+        left: f64,
+        mut y: f64,
+        width: f64,
+        top: f64,
+        bottom: f64,
+        opacity: f64,
+        scale: f64,
+    ) -> f64 {
+        let gap = ROW_GAP_PT * scale;
+        let columns = if section == Section::Motion {
+            1
+        } else {
+            (((width + CELL_GAP_X_PT * scale) / ((CELL_MIN_W_PT + CELL_GAP_X_PT) * scale))
+                .floor() as usize)
+                .max(1)
+        };
+        let cell_w = (width - (columns - 1) as f64 * CELL_GAP_X_PT * scale) / columns as f64;
+
+        let mut column = 0;
+        let mut tallest: f64 = 0.0;
+        for row in rows {
+            let field = self.rows[row];
+            if matches!(control_of(field), Control::Cards) {
+                // A full-width row of its own: flush whatever is part-way through first.
+                if column > 0 {
+                    y += tallest + gap;
+                    column = 0;
+                    tallest = 0.0;
+                }
+                let height = self.card_grid_height(kit, width, scale);
+                self.note_extent(row, y, height, top, scale);
+                if y + height > top - height && y < bottom {
+                    let value = self.settings.get(field);
+                    self.draw_cards(kit, &value, left, y, width, opacity, scale, row == self.focus);
+                }
+                y += height + gap;
+                continue;
+            }
+
+            let x = left + column as f64 * (cell_w + CELL_GAP_X_PT * scale);
+            let height = self.row_height(kit, scale);
+            self.note_extent(row, y, height, top, scale);
+            if y + height > top - height && y < bottom {
+                self.draw_row(kit, row, field, section, x, y, cell_w, opacity, scale);
+            }
+            tallest = tallest.max(height);
+            column += 1;
+            if column == columns {
+                y += tallest + gap;
+                column = 0;
+                tallest = 0.0;
+            }
+        }
+        if column > 0 {
+            y += tallest + gap;
+        }
+        y
+    }
+
+    /// Records where a row landed, in points and with the scroll taken back out, so
+    /// [`Self::follow_focus`] can put it on screen later.
+    fn note_extent(&mut self, row: usize, y: f64, height: f64, top: f64, scale: f64) {
+        let scroll = self.scroll;
+        if let Some(slot) = self.row_extent.get_mut(row) {
+            *slot = ((y - top) / scale + scroll, height / scale);
+        }
+    }
+
+    fn draw_section_head(
+        &mut self,
+        kit: &mut Kit,
+        section: Section,
+        left: f64,
+        y: f64,
+        opacity: f64,
+        scale: f64,
+    ) {
+        let (baseline, _) = kit.text_metrics(controls::EYEBROW_PT, controls::WEIGHT_MEDIUM);
+        let advance = controls::eyebrow(
+            kit,
+            &section.title().to_uppercase(),
+            left,
+            y + baseline,
+            opacity,
+        );
+        // §5: one factual note per section, on the eyebrow's own baseline.
+        let (nb, _) = kit.text_metrics(controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        let _ = nb;
+        kit.text(
+            section.note(),
+            [left + advance + 10.0 * scale, y + baseline],
+            controls::NOTE_PT,
+            controls::WEIGHT_REGULAR,
+            controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity),
+        );
+    }
+
+    /// A row is its label stack or its control, whichever is taller, and at least a hit
+    /// target.
+    fn row_height(&self, kit: &mut Kit, scale: f64) -> f64 {
+        let (_, label) = kit.text_metrics(controls::LABEL_PT, controls::WEIGHT_REGULAR);
+        let (_, sub) = kit.text_metrics(controls::SUBLABEL_PT, controls::WEIGHT_REGULAR);
+        (label + LABEL_STACK_GAP_PT * scale + sub).max(MIN_TARGET_PT * scale)
+    }
+
+    fn card_grid_height(&self, kit: &mut Kit, width: f64, scale: f64) -> f64 {
+        let columns = theme_columns(width, scale);
+        let rows = THEMES.len().div_ceil(columns);
+        let card = controls::theme_card_height(kit, scale);
+        rows as f64 * card + (rows.saturating_sub(1)) as f64 * CARD_GAP_PT * scale
+    }
+
+    /// One row: its label stack, and its control.
+    ///
+    /// Motion holds the control at a fixed 196 pt gutter so the chip runs line up down
+    /// the section (§2). Every other section puts the control at the **right edge** of
+    /// its cell, which is what makes a two-column grid read as two columns rather than
+    /// as four ragged ones.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(
+        &mut self,
+        kit: &mut Kit,
+        index: usize,
+        field: Field,
+        section: Section,
+        left: f64,
+        y: f64,
+        width: f64,
+        opacity: f64,
+        scale: f64,
+    ) {
+        let focused = index == self.focus;
+        let value = self.settings.get(field);
+        let invalid = self.settings.is_invalid(field);
+        let height = self.row_height(kit, scale);
+        let centre = y + height / 2.0;
+
+        let (lb, ll) = kit.text_metrics(controls::LABEL_PT, controls::WEIGHT_REGULAR);
+        let (sb, sl) = kit.text_metrics(controls::SUBLABEL_PT, controls::WEIGHT_REGULAR);
+        let stack = ll + LABEL_STACK_GAP_PT * scale + sl;
+        let label_y = centre - stack / 2.0;
+        kit.text(
+            field.label(),
+            [left, label_y + lb],
+            controls::LABEL_PT,
+            controls::WEIGHT_REGULAR,
+            controls::ink(kit, Role::Fg, 1.0, opacity),
+        );
+        kit.text(
+            field.sublabel(),
+            [left, label_y + ll + LABEL_STACK_GAP_PT * scale + sb],
+            controls::SUBLABEL_PT,
+            controls::WEIGHT_REGULAR,
+            controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity),
+        );
+
+        let dense = section != Section::Motion;
+        let control_w = self.control_width(kit, field, dense, scale);
+        // Motion aligns at the gutter; everywhere else the control is flush right.
+        let control_x = if section == Section::Motion {
+            left + LABEL_COL_W_PT * scale + LABEL_GAP_PT * scale
+        } else {
+            left + width - control_w
+        };
+
+        if invalid {
+            // §7: never silently rewrite the user's value — say the row fell back.
+            let note = "invalid in file";
+            let w = kit.text_width(note, controls::EYEBROW_PT, controls::WEIGHT_REGULAR);
+            let (nb, _) = kit.text_metrics(controls::EYEBROW_PT, controls::WEIGHT_REGULAR);
+            kit.text(
+                note,
+                [control_x - w - 12.0 * scale, label_y + nb],
+                controls::EYEBROW_PT,
+                controls::WEIGHT_REGULAR,
+                controls::ink(kit, Role::Warn, 1.0, opacity),
+            );
+        }
+
+        match control_of(field) {
+            // Drawn by `draw_section_rows`: it owns its whole row.
+            Control::Cards => {}
+            Control::Toggle => {
+                let on = value.as_bool().unwrap_or(false);
+                let rect = controls::toggle(kit, control_x, centre, on, scale, opacity);
+                if focused {
+                    controls::focus_ring(kit, rect, rect.h / 2.0, scale, opacity);
+                }
+                self.hits.push(Hit {
+                    rect: grow_to_target(rect, scale),
+                    target: Target::Toggle(field),
+                });
+            }
+            Control::Chips => {
+                let mut x = control_x;
+                for (choice, (label, choice_value)) in choices(field).into_iter().enumerate() {
+                    let active = choice_value == value;
+                    let rect =
+                        controls::chip(kit, label, x, centre, active, dense, scale, opacity);
+                    if focused && active {
+                        controls::focus_ring(
+                            kit,
+                            rect,
+                            controls::CHIP_RADIUS_DENSE_PT * scale,
+                            scale,
+                            opacity,
+                        );
+                    }
+                    self.hits.push(Hit {
+                        rect: grow_to_target(rect, scale),
+                        target: Target::Choice(field, choice),
+                    });
+                    x += rect.w + controls::CHIP_GAP_PT * scale;
+                }
+            }
+            Control::Slider => {
+                let (min, max, _) = range(field);
+                let now = value.as_float().unwrap_or(min);
+                let text = format_value(field, &value);
+                let track = controls::slider(
+                    kit,
+                    control_x,
+                    centre,
+                    control_w,
+                    (now - min) / (max - min),
+                    &text,
+                    scale,
+                    opacity,
+                );
+                if focused {
+                    controls::focus_ring(kit, track, track.h / 2.0, scale, opacity);
+                }
+                self.hits.push(Hit {
+                    rect: grow_to_target(track, scale),
+                    target: Target::Slide(field),
+                });
+            }
+            Control::Stepper => {
+                let text = format_value(field, &value);
+                let boxes = controls::stepper(kit, control_x, centre, &text, scale, opacity);
+                if focused {
+                    controls::focus_ring(
+                        kit,
+                        Rect {
+                            x: boxes[0].x,
+                            y: boxes[0].y,
+                            w: boxes[1].right() - boxes[0].x,
+                            h: boxes[0].h,
+                        },
+                        controls::CHIP_RADIUS_DENSE_PT * scale,
+                        scale,
+                        opacity,
+                    );
+                }
+                self.hits.push(Hit { rect: boxes[0], target: Target::Step(field, -1) });
+                self.hits.push(Hit { rect: boxes[1], target: Target::Step(field, 1) });
+            }
+        }
+
+        // §6: a Respawn row is marked `new tabs`. Nothing in this build is one yet, and
+        // the marker is here rather than in a comment so the first one that arrives
+        // cannot ship unmarked.
+        if field.apply() == Apply::Respawn {
+            let note = "new tabs";
+            let w = kit.text_width(note, controls::EYEBROW_PT, controls::WEIGHT_REGULAR);
+            let (nb, _) = kit.text_metrics(controls::EYEBROW_PT, controls::WEIGHT_REGULAR);
+            kit.text(
+                note,
+                [left + width - w, label_y + nb],
+                controls::EYEBROW_PT,
+                controls::WEIGHT_REGULAR,
+                controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity),
+            );
+        }
+    }
+
+    /// How wide a row's control is, so a right-aligned one knows where to start.
+    fn control_width(&self, kit: &mut Kit, field: Field, dense: bool, scale: f64) -> f64 {
+        match control_of(field) {
+            Control::Cards => 0.0,
+            Control::Toggle => controls::TOGGLE_W_PT * scale,
+            Control::Stepper => controls::stepper_width(scale),
+            Control::Slider => SLIDER_W_PT * scale,
+            Control::Chips => {
+                let gap = controls::CHIP_GAP_PT * scale;
+                let value = self.settings.get(field);
+                let mut total = 0.0;
+                for (label, choice) in choices(field) {
+                    total += controls::chip_width(kit, label, choice == value, dense, scale) + gap;
+                }
+                (total - gap).max(0.0)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cards(
+        &mut self,
+        kit: &mut Kit,
+        value: &Value,
+        left: f64,
+        y: f64,
+        width: f64,
+        opacity: f64,
+        scale: f64,
+        focused: bool,
+    ) {
+        let columns = theme_columns(width, scale);
+        let card_w = (width - (columns - 1) as f64 * CARD_GAP_PT * scale) / columns as f64;
+        let card_h = controls::theme_card_height(kit, scale);
+        let active = theme_index(value);
+        for (index, theme) in THEMES.iter().enumerate() {
+            let rect = Rect {
+                x: left + (index % columns) as f64 * (card_w + CARD_GAP_PT * scale),
+                y: y + (index / columns) as f64 * (card_h + CARD_GAP_PT * scale),
+                w: card_w,
+                h: card_h,
+            };
+            controls::theme_card(
+                kit,
+                rect,
+                theme.name,
+                theme.note,
+                swatches(theme),
+                index == active,
+                scale,
+                opacity,
+            );
+            if focused && index == active {
+                controls::focus_ring(kit, rect, 10.0 * scale, scale, opacity);
+            }
+            self.hits.push(Hit { rect, target: Target::Card(index) });
+        }
+    }
+
+    fn draw_footer(&mut self, kit: &mut Kit, panel: Rect, opacity: f64, scale: f64) {
+        let top = panel.bottom() - FOOTER_H_PT * scale;
+        kit.panel(
+            Rect { x: panel.x, y: top, w: panel.w, h: FOOTER_H_PT * scale },
+            0.0,
+            with_alpha(0x0000_0000, (0.35 * opacity) as f32),
+            0,
+            0.0,
+        );
+        controls::rule(kit, panel.x, top, panel.w, (0.06 * opacity) as f32);
+
+        let (baseline, line) = kit.text_metrics(controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        let y = top + (FOOTER_H_PT * scale - line) / 2.0 + baseline;
+        let faint = controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity);
+        // §7's promise, in the place the reference makes it.
+        let name = self
+            .settings
+            .path()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| String::from("settings.toml"));
+        let text = format!("{name}  \u{2502}  reload on write");
+        kit.text(
+            &text,
+            [panel.x + FOOTER_PAD_X_PT * scale, y],
+            controls::NOTE_PT,
+            controls::WEIGHT_REGULAR,
+            faint,
+        );
+        let keys = "\u{2318}\u{21e7}R reset section \u{00b7} \u{2318}, close";
+        let w = kit.text_width(keys, controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        kit.text(
+            keys,
+            [panel.right() - FOOTER_PAD_X_PT * scale - w, y],
+            controls::NOTE_PT,
+            controls::WEIGHT_REGULAR,
+            faint,
+        );
+    }
+}
+
+/// Where the screen sits, device pixels.
+#[must_use]
+pub fn panel_rect(viewport: [f64; 2], scale: f64) -> Rect {
+    let width = (PANEL_MAX_W_PT * scale).min(viewport[0] - 2.0 * PANEL_INSET_PT * scale);
+    let height = (PANEL_MAX_H_PT * scale).min(viewport[1] - 2.0 * PANEL_INSET_PT * scale);
+    Rect {
+        x: ((viewport[0] - width) / 2.0).round(),
+        y: ((viewport[1] - height) / 2.0).round(),
+        w: width.max(320.0 * scale),
+        h: height.max(240.0 * scale),
+    }
+}
+
+/// §9's minimum hit target, applied to a control drawn smaller than one.
+fn grow_to_target(rect: Rect, scale: f64) -> Rect {
+    let min = MIN_TARGET_PT * scale;
+    let pad_y = ((min - rect.h) / 2.0).max(0.0);
+    Rect {
+        x: rect.x,
+        y: rect.y - pad_y,
+        w: rect.w.max(min),
+        h: rect.h + 2.0 * pad_y,
+    }
+}
+
+fn control_of(field: Field) -> Control {
+    match field {
+        Field::Theme => Control::Cards,
+        Field::CommandGutter
+        | Field::BlockDepth
+        | Field::MorphFx
+        | Field::FlashFx
+        | Field::CursorFx
+        | Field::DecayFx
+        | Field::BloomFx
+        | Field::CursorBlink
+        | Field::SubstituteProgress
+        | Field::SubstituteDiff
+        | Field::SubstituteSpinner
+        | Field::SubstituteTree => Control::Toggle,
+        Field::ReduceMotion | Field::CursorShape | Field::FrameCap => Control::Chips,
+        Field::Intensity | Field::Scrollback => Control::Slider,
+        Field::FontSize => Control::Stepper,
+    }
+}
+
+/// The named modes of a chip row. §4: never more than seven, and a mode row's first chip
+/// is always a real, tested `off`.
+fn choices(field: Field) -> Vec<(&'static str, Value)> {
+    let text = |t: &'static str| (t, Value::Text(t.to_string()));
+    match field {
+        Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
+        Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
+        Field::FrameCap => vec![text("display"), text("60"), text("120")],
+        _ => Vec::new(),
+    }
+}
+
+/// `(min, max, step)` for the numeric controls.
+fn range(field: Field) -> (f64, f64, f64) {
+    match field {
+        // EFFECTS' preamble: 0…1.8, step 0.05.
+        Field::Intensity => (0.0, 1.8, 0.05),
+        Field::Scrollback => (0.0, 50_000.0, 1_000.0),
+        Field::FontSize => (9.0, 32.0, 1.0),
+        _ => (0.0, 1.0, 0.1),
+    }
+}
+
+/// §4: the resolved value with its unit.
+fn format_value(field: Field, value: &Value) -> String {
+    match field {
+        Field::Intensity => {
+            let v = value.as_float().unwrap_or(1.0);
+            if v <= 0.0 {
+                String::from("off")
+            } else {
+                format!("{v:.2}\u{00d7}")
+            }
+        }
+        Field::Scrollback => {
+            let lines = value.as_int().unwrap_or(0);
+            if lines == 0 {
+                String::from("none")
+            } else {
+                format!("{} lines", thousands(lines))
+            }
+        }
+        Field::FontSize => format!("{} pt", value.as_float().unwrap_or(15.0).round() as i64),
+        _ => value.as_text().unwrap_or_default().to_string(),
+    }
+}
+
+/// `10 000`, with the thin space the design uses rather than a comma.
+fn thousands(value: i64) -> String {
+    let digits = value.abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, c) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    if value < 0 { format!("-{out}") } else { out }
+}
+
+fn theme_index(value: &Value) -> usize {
+    let key = value.as_text().unwrap_or("graphite");
+    THEMES.iter().position(|t| t.key == key).unwrap_or(0)
+}
+
+fn theme_columns(width: f64, scale: f64) -> usize {
+    // §2: `repeat(auto-fill, minmax(168px, 1fr))`.
+    (((width + CARD_GAP_PT * scale) / ((CARD_W_PT + CARD_GAP_PT) * scale)).floor() as usize).max(1)
+}
+
+/// The active palette, from a settings value.
+#[must_use]
+pub fn theme_for(value: &Value) -> Theme {
+    THEMES[theme_index(value)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ui() -> SettingsUi {
+        SettingsUi {
+            settings: Settings::default(),
+            focus: 0,
+            rows: Section::ALL
+                .iter()
+                .flat_map(|section| {
+                    Field::ALL
+                        .iter()
+                        .copied()
+                        .filter(move |field| field.section() == *section)
+                })
+                .collect(),
+            scroll: 0.0,
+            hits: Vec::new(),
+            row_extent: Vec::new(),
+            window_pt: 0.0,
+            content_pt: 0.0,
+        }
+    }
+
+    /// Lays the screen out into a panel of `height` points and returns the model, so a
+    /// test can ask where the rows went.
+    fn laid_out(height: f64) -> SettingsUi {
+        use crate::elements::kit::Metrics;
+        use mt_atlas::{Atlas, FontSet};
+
+        const SCALE: f64 = 2.0;
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = crate::elements::kit::UiFaces::default();
+        let mut list = crate::elements::kit::DrawList::default();
+        let theme = mt_core::default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let mut ui = ui();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            ui.draw(
+                &mut kit,
+                Rect { x: 0.0, y: 0.0, w: 900.0 * SCALE, h: height * SCALE },
+                1.0,
+            );
+        }
+        ui
+    }
+
+    /// `⇥` and `↓` have to bring the document with them. `draw_content` drops a row that
+    /// falls outside the content column, so a focus that walks past the bottom stops being
+    /// drawn at all while `space` goes on toggling it — and the settings list is taller
+    /// than the panel on every panel there is.
+    #[test]
+    fn the_document_follows_the_focus_downwards() {
+        let mut ui = laid_out(520.0);
+        assert!(
+            ui.content_pt > ui.window_pt,
+            "the list fits the panel; this test has nothing to check"
+        );
+
+        for _ in 0..ui.rows.len() {
+            ui.key(Key::Down, Mods::default());
+            let (top, height) = ui.row_extent[ui.focus];
+            // A row taller than the column — the theme grid is — can only have its top
+            // brought into view; everything else has to fit whole.
+            let fits = height < ui.window_pt;
+            assert!(
+                top >= ui.scroll - 0.001
+                    && (!fits || top + height <= ui.scroll + ui.window_pt + 0.001),
+                "row {} sits outside the window: {top}…{} against {}…{}",
+                ui.focus,
+                top + height,
+                ui.scroll,
+                ui.scroll + ui.window_pt
+            );
+        }
+    }
+
+    /// The wheel must stop at the end of the document rather than carrying it off the top.
+    #[test]
+    fn the_wheel_stops_at_the_end_of_the_document() {
+        let mut ui = laid_out(520.0);
+        for _ in 0..500 {
+            ui.scroll(-10.0);
+        }
+        assert!(
+            ui.scroll <= (ui.content_pt - ui.window_pt).max(0.0) + 0.001,
+            "scrolled {} past a document of {} in a window of {}",
+            ui.scroll,
+            ui.content_pt,
+            ui.window_pt
+        );
+    }
+
+    /// §10: every row is Live, Regrid or Respawn, and every one of them is a setting the
+    /// build applies. The second half is enforced by there being no other list — the
+    /// rows *are* `Field::ALL`.
+    #[test]
+    fn every_row_declares_an_apply_class() {
+        let ui = ui();
+        assert_eq!(ui.rows.len(), Field::ALL.len());
+        for field in &ui.rows {
+            assert!(matches!(
+                field.apply(),
+                Apply::Live | Apply::Regrid | Apply::Respawn
+            ));
+        }
+    }
+
+    /// §3: the sidebar is a filter over one document, so the rows run in section order.
+    #[test]
+    fn rows_are_grouped_in_section_order() {
+        let ui = ui();
+        let sections: Vec<Section> = ui.rows.iter().map(|field| field.section()).collect();
+        let mut seen = Vec::new();
+        for section in sections {
+            if seen.last() != Some(&section) {
+                assert!(!seen.contains(&section), "{section:?} appears twice");
+                seen.push(section);
+            }
+        }
+        assert_eq!(seen, Section::ALL.to_vec());
+    }
+
+    /// §10: no chip row exceeds seven chips, and every Motion mode row starts with a
+    /// working `off`.
+    #[test]
+    fn chip_rows_obey_the_control_rules() {
+        for field in Field::ALL {
+            if !matches!(control_of(field), Control::Chips) {
+                continue;
+            }
+            let choices = choices(field);
+            assert!(
+                (2..=7).contains(&choices.len()),
+                "{:?} has {} chips",
+                field,
+                choices.len()
+            );
+            if field.section() == Section::Motion {
+                assert_eq!(
+                    choices[0].0,
+                    "off",
+                    "{field:?} is a motion mode row that cannot be turned off"
+                );
+            }
+        }
+    }
+
+    /// §10: every slider displays a resolved value with a unit.
+    #[test]
+    fn every_slider_shows_a_unit() {
+        for field in Field::ALL {
+            if !matches!(control_of(field), Control::Slider | Control::Stepper) {
+                continue;
+            }
+            let text = format_value(field, &field.default_value());
+            assert!(
+                text.chars().any(|c| !c.is_ascii_digit() && c != ' '),
+                "{field:?} renders `{text}` — a bare number"
+            );
+        }
+    }
+
+    /// §9: `←/→` moves within a chip row and wraps.
+    #[test]
+    fn arrows_walk_a_chip_row() {
+        let mut ui = ui();
+        ui.focus_field(Field::CursorShape);
+        let action = ui.nudge(1).expect("a change");
+        assert_eq!(
+            action,
+            Action::Setting(Change {
+                field: Field::CursorShape,
+                value: Value::Text(String::from("block"))
+            })
+        );
+    }
+
+    /// §9: `space` toggles, and a toggle is the only control it flips outright.
+    #[test]
+    fn space_flips_a_toggle() {
+        let mut ui = ui();
+        ui.focus_field(Field::CursorBlink);
+        // The default is on, so the first press turns it off.
+        assert_eq!(
+            ui.activate(),
+            Some(Action::Setting(Change {
+                field: Field::CursorBlink,
+                value: Value::Bool(false)
+            }))
+        );
+    }
+
+    /// A slider stops at its ends rather than wrapping — wrapping a number is how you
+    /// get a font size of 9 pt from one press too many.
+    #[test]
+    fn a_slider_clamps_at_its_range() {
+        let mut ui = ui();
+        ui.focus_field(Field::Intensity);
+        for _ in 0..100 {
+            if let Some(Action::Setting(change)) = ui.nudge(1) {
+                ui.settings.set(change.field, &change.value);
+            }
+        }
+        assert_eq!(ui.settings.get(Field::Intensity).as_float(), Some(1.8));
+    }
+
+    #[test]
+    fn thousands_are_spaced_the_way_the_design_writes_them() {
+        assert_eq!(thousands(10_000), "10 000");
+        assert_eq!(thousands(500), "500");
+        assert_eq!(thousands(1_250_000), "1 250 000");
+    }
+
+    /// §1.2: `⌘⇧R` resets the *visible* section, which follows the focused row.
+    #[test]
+    fn the_visible_section_follows_the_focus() {
+        let mut ui = ui();
+        ui.focus_field(Field::Scrollback);
+        assert_eq!(ui.visible_section(), Section::Shell);
+        let (outcome, action) = ui.key(
+            Key::Char('r'),
+            Mods {
+                command: true,
+                shift: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(outcome, KeyOutcome::Consumed);
+        assert_eq!(action, Some(Action::ResetSection(Section::Shell)));
+    }
+}

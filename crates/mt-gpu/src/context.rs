@@ -48,6 +48,10 @@ pub struct Pipelines {
     pub glyph: Pipeline,
     pub cursor: Pipeline,
     pub decay: Pipeline,
+    /// Element labels, keycaps and captions. Same atlas, explicit pen.
+    pub ui_text: Pipeline,
+    /// Rounded rects, strokes and gradients: the output-element kit's geometry.
+    pub shape: Pipeline,
 }
 
 impl Pipelines {
@@ -79,6 +83,14 @@ impl Pipelines {
                 format,
                 true,
             )?,
+            ui_text: gpu.pipeline(
+                "uitext",
+                "ui_text_vertex",
+                "ui_text_fragment",
+                format,
+                true,
+            )?,
+            shape: gpu.pipeline("shape", "shape_vertex", "shape_fragment", format, true)?,
         })
     }
 }

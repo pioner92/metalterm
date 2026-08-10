@@ -5,7 +5,7 @@
 //! so a row can scroll or fold by rewriting 16 bytes instead of a megabyte.
 
 use mt_atlas::{Atlas, BLANK_INDEX, Style};
-use mt_core::GridSource;
+use mt_core::{GridSource, RowSemantic};
 
 /// One cell. **20 bytes** — see the note in `tests::layout_is_what_the_shader_expects`.
 #[repr(C)]
@@ -57,10 +57,19 @@ pub mod flags {
     pub const CURSOR_CELL: u16 = 1 << 8;
     /// Second column of a double-width character. Emits no glyph of its own.
     pub const WIDE_TRAIL: u16 = 1 << 9;
+    /// SGR 2, faint. Mirrors `mt_core::screen::flags::DIM`.
+    pub const DIM: u16 = 1 << 10;
+    /// SGR 4:x underline style, bits 11..14. Mirrors `mt_core::screen::flags`.
+    pub const UNDERLINE_STYLE_MASK: u16 = 0b111 << 11;
+    /// SGR 53. Mirrors `mt_core::screen::flags::OVERLINE`.
+    pub const OVERLINE: u16 = 1 << 14;
 }
 
 /// Attributes drawn as a rule rather than as part of a glyph.
-pub const RULE_FLAGS: u16 = flags::UNDERLINE | flags::STRIKE;
+pub const RULE_FLAGS: u16 = flags::UNDERLINE | flags::STRIKE | flags::OVERLINE;
+
+/// Quads the decoration pass dispatches per cell: underline, strike, overline.
+pub const RULE_INSTANCES_PER_CELL: usize = 3;
 
 /// Which rows carry an underline or strike, so the decoration pass can be skipped
 /// entirely on the frames — almost all of them — where nothing is decorated.
@@ -112,6 +121,22 @@ impl RuleRows {
     pub fn any(&self) -> bool {
         self.count > 0
     }
+
+    /// The inclusive span of decorated rows, or `None` when nothing is decorated.
+    ///
+    /// The decoration pass dispatches [`RULE_INSTANCES_PER_CELL`] quads per cell, and one
+    /// recognised path or URL anywhere on screen turns it on for the whole grid — 30 000
+    /// quads on a 200×50 screen, almost all of them collapsing offscreen in the vertex
+    /// shader. Bounding the dispatch to the rows that actually carry a rule takes a single
+    /// underlined row down to 600.
+    ///
+    /// Scanned rather than tracked: it is at most a few hundred bools, once per frame,
+    /// against two counters that would have to stay right through every partial update.
+    pub fn span(&self) -> Option<(u16, u16)> {
+        let first = self.decorated.iter().position(|d| *d)?;
+        let last = self.decorated.iter().rposition(|d| *d)?;
+        Some((first as u16, last as u16))
+    }
 }
 
 /// Renderer-owned row presentation flags. Core semantic flags occupy bits 0..=5.
@@ -120,6 +145,20 @@ pub mod row_flags {
     pub const DIMMED: u32 = 1 << 7;
     pub const FOLD_ALPHA_SHIFT: u32 = 8;
     pub const FOLD_ALPHA_MASK: u32 = 0xff << FOLD_ALPHA_SHIFT;
+    /// The inline-object tag (`mt_core::row_object`), in bits 16..31 — the half of
+    /// `packed` that no writer and no shader read has ever used.
+    pub const OBJECT_SHIFT: u32 = 16;
+    pub const OBJECT_MASK: u32 = 0xffff << OBJECT_SHIFT;
+}
+
+/// Packs one row's semantic state into `RowInfo.packed`.
+///
+/// Fold alpha starts fully opaque; the renderer writes it down as a block collapses.
+#[inline]
+fn pack_row(semantic: &RowSemantic) -> u32 {
+    u32::from(semantic.flags)
+        | (0xff << row_flags::FOLD_ALPHA_SHIFT)
+        | (u32::from(semantic.object) << row_flags::OBJECT_SHIFT)
 }
 
 /// Per-row vertical state. 16 bytes, one per visible row plus margin.
@@ -407,7 +446,7 @@ impl GridLayout {
                 y,
                 prev_y: y,
                 block: semantic.block,
-                packed: u32::from(semantic.flags) | (0xff << 8),
+                packed: pack_row(&semantic),
             }
         }));
     }
@@ -552,8 +591,107 @@ mod tests {
         StaticGrid::new(&owned, cols, rows, fg)
     }
 
+    /// `boxdraw` stores the three shades pre-compensated for the correction this uniform
+    /// applies, so the two constants have to stay inverses. They live in different crates
+    /// — the atlas cannot see the uniform — and this is the only place that can see both.
+    /// Drift would leave `░` at the wrong density with nothing failing in either crate.
+    #[test]
+    fn shades_are_stored_for_the_shader_correction() {
+        let inverse = (1.0 / mt_atlas::boxdraw::COVERAGE_GAMMA) as f32;
+        assert!(
+            (GAMMA_BOOST - inverse).abs() < f32::EPSILON,
+            "GAMMA_BOOST {GAMMA_BOOST} is no longer the inverse of \
+             boxdraw::COVERAGE_GAMMA {}",
+            mt_atlas::boxdraw::COVERAGE_GAMMA
+        );
+    }
+
     fn atlas() -> Atlas {
         Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    /// §5: an inline object occupies whole grid rows, and the row has to say so. The
+    /// tag rides in `RowInfo.packed` bits 16..31, which no writer and no shader read has
+    /// ever used — so `RowInfo` stays 16 bytes and `Uniforms` stays 144.
+    use mt_core::row_flags as row_flags_core;
+    use mt_core::row_object;
+
+    /// End to end: an object anchored in a real `Term` reaches `RowInfo.packed`,
+    /// on exactly the rows it reserved and no others.
+    #[test]
+    fn an_object_placed_in_a_term_reaches_the_row_buffer() {
+        use mt_core::{InlineObject, Term};
+
+        let mut term = Term::new(20, 6);
+        // Reserve three rows the way a caller would, then anchor the object on them.
+        let anchor = term.cursor_line();
+        term.advance(b"\r\n\r\n\r\n", 0);
+        term.place_object(anchor, InlineObject { kind: 3, rows: 3 });
+
+        let atlas = atlas();
+        let layout = GridLayout::bare(&atlas, 400.0, 400.0);
+        let mut rows = Vec::new();
+        layout.write_row_infos_from(&term, &mut rows);
+
+        let tagged: Vec<bool> = rows
+            .iter()
+            .take(5)
+            .map(|r| (r.packed >> row_flags::OBJECT_SHIFT) as u16)
+            .map(row_object::is_object)
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![true, true, true, false, false],
+            "exactly the three reserved rows carry the tag"
+        );
+
+        let tag = (rows[1].packed >> row_flags::OBJECT_SHIFT) as u16;
+        assert_eq!(row_object::sub_line(tag), 1, "the second row is the object's line 1");
+        assert_eq!(
+            term.objects().get(row_object::index(tag)).unwrap().kind,
+            3
+        );
+    }
+
+    #[test]
+    fn the_object_tag_rides_in_the_free_bits_of_packed() {
+        let tagged = row_object::pack(1234, 5);
+        let semantic = RowSemantic {
+            block: 9,
+            flags: row_flags_core::OUTPUT,
+            object: tagged,
+        };
+        let packed = pack_row(&semantic);
+
+        assert_eq!(packed & 0xff, u32::from(row_flags_core::OUTPUT), "flags survive");
+        assert_eq!(
+            (packed >> row_flags::FOLD_ALPHA_SHIFT) & 0xff,
+            0xff,
+            "fold alpha survives"
+        );
+        assert_eq!(
+            (packed >> row_flags::OBJECT_SHIFT) & 0xffff,
+            u32::from(tagged)
+        );
+    }
+
+    /// A row with no object must leave the field zero, so `IS_OBJECT` is a single bit
+    /// test in the shader rather than a range check.
+    #[test]
+    fn an_ordinary_row_carries_no_object_tag() {
+        let packed = pack_row(&RowSemantic::default());
+        assert_eq!(packed >> row_flags::OBJECT_SHIFT, 0);
+    }
+
+    #[test]
+    fn the_tag_round_trips_its_index_and_sub_line() {
+        for (index, sub) in [(0_u16, 0_u8), (1, 1), (2047, 15), (1000, 7)] {
+            let tagged = row_object::pack(index, sub);
+            assert!(row_object::is_object(tagged));
+            assert_eq!(row_object::index(tagged), index);
+            assert_eq!(row_object::sub_line(tagged), sub);
+        }
+        assert!(!row_object::is_object(0));
     }
 
     #[test]
