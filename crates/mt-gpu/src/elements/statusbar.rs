@@ -49,46 +49,47 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
     let modified_colour = Role::Link.color(kit.theme()); // §7's --l
     let dim2 = Role::Dim.at(kit.theme(), 0.86); // §9 --d2
 
-    // Right-to-left, mirroring `shell.rs`'s rule: the fixed-width run is laid out first
-    // so the variable-width path knows how much room it has left.
-    let mut edge = right;
-    if model.ahead > 0 {
-        let text = format!("\u{2191}{}", model.ahead);
-        let w = kit.body_width(&text);
-        kit.body(&text, [edge - w, y], dim2);
-        edge -= w + m.cell_w * 2.0;
-    }
-    if !model.branch.is_empty() {
-        if model.untracked > 0 {
-            let text = format!("?{}", model.untracked);
-            let w = kit.body_width(&text);
-            kit.body(&text, [edge - w, y], dim2);
-            edge -= w + m.cell_w;
+    // §7 reads left to right as one run — `path │ branch +3 ~1 ?9 ↑2` — so it is laid out
+    // that way. The path is the only variable-width part, and it is measured first so the
+    // run behind it starts at a known pen rather than being right-aligned away from it.
+    let git_width = if model.branch.is_empty() {
+        0.0
+    } else {
+        let mut w = kit.body_width("\u{2502}") + kit.body_width(model.branch) + m.cell_w * 4.0;
+        for (count, prefix) in [
+            (model.added, '+'),
+            (model.modified, '~'),
+            (model.untracked, '?'),
+            (model.ahead, '\u{2191}'),
+        ] {
+            if count > 0 {
+                w += kit.body_width(&format!("{prefix}{count}")) + m.cell_w;
+            }
         }
-        if model.modified > 0 {
-            let text = format!("~{}", model.modified);
-            let w = kit.body_width(&text);
-            kit.body(&text, [edge - w, y], modified_colour);
-            edge -= w + m.cell_w;
-        }
-        if model.added > 0 {
-            let text = format!("+{}", model.added);
-            let w = kit.body_width(&text);
-            kit.body(&text, [edge - w, y], ok);
-            edge -= w + m.cell_w;
-        }
-        let w = kit.body_width(model.branch);
-        kit.body(model.branch, [edge - w, y], ok);
-        edge -= w + m.cell_w * 2.0;
-        let sep = "\u{2502}";
-        let sw = kit.body_width(sep);
-        kit.body(sep, [edge - sw, y], sep_colour);
-        edge -= sw + m.cell_w * 2.0;
-    }
+        w
+    };
 
-    // The path takes whatever is left and loses its head first — same rule as `shell.rs`:
-    // the leaf identifies the location, the head does not.
-    kit.body_truncated(model.path, [left, y], path_colour, edge - left, Truncate::Head);
+    // The path loses its head first — same rule as `shell.rs`: the leaf identifies the
+    // location, the head does not.
+    let budget = (right - left - git_width).max(m.cell_w);
+    let mut x = left + kit.body_truncated(model.path, [left, y], path_colour, budget, Truncate::Head);
+
+    if !model.branch.is_empty() {
+        x += m.cell_w * 2.0;
+        let sep = "\u{2502}";
+        x += kit.body(sep, [x, y], sep_colour) + m.cell_w * 2.0;
+        x += kit.body(model.branch, [x, y], ok) + m.cell_w;
+        for (count, prefix, colour) in [
+            (model.added, '+', ok),
+            (model.modified, '~', modified_colour),
+            (model.untracked, '?', dim2),
+            (model.ahead, '\u{2191}', dim2),
+        ] {
+            if count > 0 {
+                x += kit.body(&format!("{prefix}{count}"), [x, y], colour) + m.cell_w;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +154,35 @@ mod tests {
         assert!(
             !list.shapes.iter().any(|s| s.radius > 0.0),
             "SESSION.md §7 is plain text runs, never a pill — found a rounded shape"
+        );
+    }
+
+    /// §7 is one run reading left to right — `path │ branch +3 ~1 ?9 ↑2` — not a path
+    /// pinned left with the branch pushed to the far edge.
+    #[test]
+    fn the_git_run_follows_the_path_rather_than_the_right_edge() {
+        let (list, theme) = draw_model(&model(), 1600.0);
+        let ok = Role::Ok.color(&theme);
+        let path_colour = Role::Fg.at(&theme, 0.52);
+        let rightmost_path = list
+            .glyphs
+            .iter()
+            .filter(|g| g.color == path_colour)
+            .map(|g| g.origin[0])
+            .fold(f32::MIN, f32::max);
+        let leftmost_branch = list
+            .glyphs
+            .iter()
+            .filter(|g| g.color == ok)
+            .map(|g| g.origin[0])
+            .fold(f32::MAX, f32::min);
+        assert!(
+            leftmost_branch > rightmost_path,
+            "the branch must follow the path, not precede it"
+        );
+        assert!(
+            leftmost_branch - rightmost_path < 1600.0 / 2.0,
+            "the branch drifted toward the right edge instead of following the path"
         );
     }
 

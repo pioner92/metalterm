@@ -192,21 +192,41 @@ fn word_class(c: char) -> WordClass {
     }
 }
 
-/// A grid row's text over `start_col..end_col`, trailing blanks dropped.
+/// A run of blanks this wide or wider ends the input: nothing typed contains it, and a
+/// right-hand prompt is always pushed out by one.
+const INPUT_GAP: usize = 3;
+
+/// The typed input on `row`, starting at `start_col`.
 ///
-/// The end is exclusive and matters as much as the start: a right-hand prompt (zsh's
-/// `RPROMPT`) lives on the same row as the input, far to the right, so reading to the end
-/// of the row drags the theme's own status segment into the dock as if it had been typed.
-/// Stopping at the caret is what keeps the dock showing only what the user wrote.
+/// Ends at the first run of [`INPUT_GAP`] blanks rather than at the caret. The caret is
+/// the tempting choice and it is wrong: it moves for reasons that are not typing — an
+/// arrow key into the middle of the line, zsh's autosuggestion, the shell repainting —
+/// and every one of those would truncate the command mid-word. The gap is a property of
+/// the text itself, so it holds wherever the caret happens to be.
+///
+/// What the gap is really for is zsh's `RPROMPT`, which shares the row with the input but
+/// sits hard against the right edge; without the cut its segments arrive in the dock as
+/// if the user had typed them.
 ///
 /// Free, like `word_bounds`/`line_bounds` above it: the behaviour is small enough to test
 /// without a GPU, and a `Renderer` method would force every caller through a live session.
-fn row_text_between(source: &dyn GridSource, row: u16, start_col: u16, end_col: u16) -> String {
-    (start_col..end_col)
-        .map(|c| source.cell(c, row).map_or(' ', |cell| cell.ch))
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+fn input_text(source: &dyn GridSource, row: u16, start_col: u16, cols: u16) -> String {
+    let mut out = String::new();
+    let mut blanks = 0usize;
+    for col in start_col..cols {
+        let ch = source.cell(col, row).map_or(' ', |cell| cell.ch);
+        if ch == ' ' {
+            blanks += 1;
+            if blanks >= INPUT_GAP {
+                break;
+            }
+        } else {
+            blanks = 0;
+        }
+        out.push(ch);
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// Where a block's typed input begins on screen, as `(row, col)`, per its OSC 133 `B`
@@ -249,7 +269,7 @@ fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, 
     Some((first, last.max(first)))
 }
 
-/// Where the live input sits on screen: `(row, start_col, end_col)`.
+/// Where the live input starts on screen: `(row, col)`.
 ///
 /// Read straight off the model rather than off `RowInfo`'s semantic flags. Those flags
 /// deliberately report an untouched prompt as *idle* — `Term::row_semantic` suppresses the
@@ -260,7 +280,7 @@ fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, 
 /// `None` while a command is running (its output owns the screen), once the block has
 /// finished, or when the shell reported no `B` marker — without it there is no honest way
 /// to say where the prompt ends and the input begins.
-fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16, u16)> {
+fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> {
     if phase == SemanticPhase::Output {
         return None;
     }
@@ -268,13 +288,7 @@ fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16, u
     if block.is_complete() || block.output_start.is_some() {
         return None;
     }
-    let (row, start_col) = input_start_cell(term, block.id)?;
-    // The caret is the end of what has been typed. On any other row — a wrapped or
-    // continued line — take the whole row rather than clipping against a caret that is
-    // somewhere else entirely.
-    let (cursor_col, cursor_row) = term.cursor();
-    let end_col = if cursor_row == row { cursor_col } else { term.cols() };
-    Some((row, start_col, end_col.max(start_col)))
+    input_start_cell(term, block.id)
 }
 
 /// Recolours the matched cells' foreground.
@@ -2477,7 +2491,7 @@ impl Renderer {
     /// producing output — once it has, the row is history and belongs in the flow.
     fn input_card_row(&self, _rows: &[RowInfo]) -> Option<usize> {
         let session = self.session.as_ref()?;
-        let (row, _, _) = live_input(session.term(), session.semantic_phase())?;
+        let (row, _) = live_input(session.term(), session.semantic_phase())?;
         Some(usize::from(row))
     }
 
@@ -3413,8 +3427,8 @@ impl Renderer {
             .as_ref()
             .and_then(|session| {
                 let term = session.term();
-                let (row, from, to) = live_input(term, session.semantic_phase())?;
-                Some(row_text_between(term, row, from, to))
+                let (row, from) = live_input(term, session.semantic_phase())?;
+                Some(input_text(term, row, from, term.cols()))
             })
             .unwrap_or_default();
 
@@ -3882,29 +3896,50 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn row_text_between_reads_the_span_and_trims_trailing_blanks() {
+    fn input_text_reads_from_the_column_and_trims_trailing_blanks() {
         let mut term = Term::new(40, 5);
         term.advance(b"$ echo hi", 0);
         let row = term.cursor().1;
-        assert_eq!(row_text_between(&term, row, 2, term.cols()), "echo hi");
-        assert_eq!(row_text_between(&term, row, 0, term.cols()), "$ echo hi");
+        assert_eq!(input_text(&term, row, 2, term.cols()), "echo hi");
+        assert_eq!(input_text(&term, row, 0, term.cols()), "$ echo hi");
     }
 
-    /// A right-hand prompt shares the row with the input, far to the right. Reading to
-    /// the end of the row drags it into the dock; stopping at the caret does not.
+    /// Single blanks are part of the command and must survive.
     #[test]
-    fn row_text_between_stops_before_a_right_hand_prompt() {
+    fn input_text_keeps_the_spaces_inside_a_command() {
+        let mut term = Term::new(60, 5);
+        term.advance(b"$ git commit -m hi", 0);
+        assert_eq!(
+            input_text(&term, term.cursor().1, 2, term.cols()),
+            "git commit -m hi"
+        );
+    }
+
+    /// A right-hand prompt shares the row with the input but sits hard against the right
+    /// edge, so a run of blanks always separates them.
+    #[test]
+    fn input_text_stops_before_a_right_hand_prompt() {
         let mut term = Term::new(40, 5);
         term.advance(b"$ echo hi", 0);
         let row = term.cursor().1;
-        let caret = term.cursor().0;
         // The theme paints its right-hand segment at the far edge of the same row.
         term.advance(b"\x1b[1;36H[ok]", 0);
         assert_eq!(
-            row_text_between(&term, row, 2, caret),
+            input_text(&term, row, 2, term.cols()),
             "echo hi",
             "the right-hand prompt leaked into the input"
         );
+    }
+
+    /// The caret is not the end of the input. Moving it back into the middle of the line
+    /// — an arrow key, or zsh repainting — must not truncate what the dock shows.
+    #[test]
+    fn input_text_survives_the_caret_moving_into_the_middle() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"$ echo hi", 0);
+        let row = term.cursor().1;
+        term.advance(b"\x1b[1;5H", 0); // caret back to column 4
+        assert_eq!(input_text(&term, row, 2, term.cols()), "echo hi");
     }
 
     #[test]
@@ -3950,16 +3985,18 @@ mod tests {
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07", 100);
         assert_eq!(
             live_input(&term, SemanticPhase::Input),
-            Some((0, 2, 2)),
+            Some((0, 2)),
             "nothing typed yet, but the dock still has somewhere to draw"
         );
     }
 
     #[test]
-    fn live_input_ends_at_the_caret_not_the_row_end() {
+    fn live_input_points_at_the_marker() {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 100);
-        assert_eq!(live_input(&term, SemanticPhase::Input), Some((0, 2, 9)));
+        let (row, col) = live_input(&term, SemanticPhase::Input).expect("no live input");
+        assert_eq!((row, col), (0, 2));
+        assert_eq!(input_text(&term, row, col, term.cols()), "echo hi");
     }
 
     /// While a command runs its output owns the screen, and a finished block is history.
