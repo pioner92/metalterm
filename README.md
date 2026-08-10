@@ -13,8 +13,16 @@ Look and motion are specified by the handoff in
 parser, keyboard input, and live resize. `vim` runs without corruption. On top of S3's
 shader-side motion, S2's CoreText atlas, and S1's display-link frame loop.
 
-All thirteen palettes from `THEMES.md` are in, with the ANSI table derived per theme and
-the 256-colour cube left untinted.
+All fourteen palettes from `THEMES.md` are in — Metalterm's own included — with the ANSI
+table derived per theme and the 256-colour cube left untinted. Metalterm ships selected,
+as THEMES §2 asks.
+
+`⌘⇧P` opens the command palette, `⌘,` the settings screen, and `⌘K` clears the screen
+and the scrollback while keeping the prompt row. Both are drawn by the same
+renderer over the running session — same atlas, same pipelines, two extra draw calls —
+and settings are a view onto `~/.config/metalterm/settings.toml`, which is the source of
+truth and is re-read when an editor writes it. Plan:
+[`docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`](docs/superpowers/plans/2026-08-10-command-palette-and-settings.md).
 
 Not yet built: scrollback, reflow on resize, selection and clipboard, mouse reporting,
 IME/CJK input, tabs, and the chrome that goes in the reserved titlebar / tab strip /
@@ -61,6 +69,7 @@ All three are read from the environment and unreachable from the UI.
 | `MT_CLEAR=rrggbb` | Override the clear colour, for probing the on-screen colour path |
 | `MT_FONT_SIZE=n` | Grid font size in points. Use 13 to exercise subpixel buckets 1 and 2, which the default 15 pt never reaches |
 | `MT_INPUT=cmd\n` | Type a command into the shell at startup, for verifying the input → shell → grid → pixels loop headlessly |
+| `MT_OVERLAY=palette\|settings` | Open `⌘⇧P` or `⌘,` at startup. The overlay is keyboard-driven, so this is the only way to see one from a headless run |
 
 ```bash
 MT_RUN_SECONDS=4 caffeinate -d -u ./dist/Metalterm.app/Contents/MacOS/Metalterm

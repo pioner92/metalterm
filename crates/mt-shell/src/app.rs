@@ -92,12 +92,12 @@ pub fn run() {
     }
 
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
-    let window = make_window(mtm, frame);
+    let (window, restored) = make_window(mtm, frame, true);
     let view = TerminalView::new(mtm, frame, renderer);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
 
-    if !center_on_requested_screen_for_bring_up(&window, mtm) {
+    if !restored && !center_on_requested_screen_for_bring_up(&window, mtm) {
         window.center();
     }
     window.makeKeyAndOrderFront(None);
@@ -164,7 +164,44 @@ fn center_on_requested_screen_for_bring_up(window: &NSWindow, mtm: MainThreadMar
     true
 }
 
-fn make_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {
+/// The lowest saved-frame slot no window on screen is currently using.
+///
+/// Recycled rather than counted up. A monotonic counter writes a fresh
+/// `NSWindow Frame metalterm-window-N` key into the user's defaults for every window they
+/// ever open in a session, and never reads most of them again — and it makes "the second
+/// window" name a different window in every session, because the number depends on how
+/// many windows happened to be opened and closed before it.
+///
+/// Read off the live window list rather than tracked in a counter, so closing a window
+/// frees its slot without needing a delegate to notice.
+fn next_frame_slot(mtm: MainThreadMarker) -> u32 {
+    let windows = NSApplication::sharedApplication(mtm).windows();
+    (0u32..).find(|slot| {
+        let wanted = NSString::from_str(&frame_slot_name(*slot));
+        !windows
+            .iter()
+            .any(|window| window.frameAutosaveName() == wanted)
+    })
+    // `0..` is infinite and every window holds at most one slot, so a free one always
+    // exists long before the range does not.
+    .unwrap_or(0)
+}
+
+fn frame_slot_name(slot: u32) -> String {
+    format!("metalterm-window-{slot}")
+}
+
+/// Builds a window, and reports whether it took its geometry from a saved frame.
+///
+/// `remember` is false for a tab: it takes its parent's geometry, so a saved frame of its
+/// own is never applied — but setting the name anyway made every tab claim a slot, write
+/// its own defaults key on every drag of the group, and shift the numbering of every
+/// window opened after it.
+///
+/// The caller needs the return: centring an unplaced window is right, and centring one
+/// that has just been restored throws the restore away. Measured — the size came back and
+/// the origin did not, because `center()` ran unconditionally afterwards.
+fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retained<NSWindow>, bool) {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -186,7 +223,25 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSWindow> {
     window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
     window.setMinSize(NSSize::new(400.0, 240.0));
     unsafe { window.setReleasedWhenClosed(false) };
-    window
+
+    // Remember where the window was. `setFrameAutosaveName` is the whole of it: AppKit
+    // writes the frame to the user's defaults on every move and resize, and applies it on
+    // the next `initWithContentRect:`. The rect passed above is therefore only ever the
+    // *first* run's geometry.
+    //
+    // Named per window rather than once for the app, because two windows sharing an
+    // autosave name overwrite each other's frame and both end up wherever the last one
+    // was dragged.
+    let saved = if remember {
+        let name = NSString::from_str(&frame_slot_name(next_frame_slot(mtm)));
+        window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name)
+    } else {
+        false
+    };
+    // Lets macOS reopen the session's windows after a restart, when the user has not
+    // asked for windows to be closed on quit.
+    window.setRestorable(true);
+    (window, saved)
 }
 
 pub(crate) fn open_tab(parent: &NSWindow) {
@@ -202,7 +257,8 @@ pub(crate) fn open_tab(parent: &NSWindow) {
         }
     };
     let frame = parent.frame();
-    let window = make_window(mtm, frame);
+    // A tab takes its parent's geometry, so it claims no saved-frame slot at all.
+    let (window, _restored) = make_window(mtm, frame, false);
     let view = TerminalView::new(mtm, window.contentLayoutRect(), renderer);
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));

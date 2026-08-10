@@ -10,9 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSMenu,
-    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSSearchField, NSSplitView,
-    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
+    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSearchField,
+    NSSplitView, NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -161,6 +160,19 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             guard("keyDown:", || {
+                // An open panel owns the keyboard, and it owns it *before* the input
+                // method does. Routing through the IME first would hand a plain letter
+                // to `insertText:`, which writes to the pty — and that would break the
+                // one thing `esc` promises: that leaving the palette is a no-op on the
+                // session (`COMMAND_PALETTE.md` §1.2).
+                //
+                // §6.2: an unhandled chord closed the panel and belongs to the session,
+                // so `on_overlay_key` returning false falls through to the normal path.
+                if self.ivars().renderer.borrow().overlay_has_focus()
+                    && self.on_overlay_key(event)
+                {
+                    return;
+                }
                 // Text keys go to the input method first, so a Japanese or Chinese
                 // source can compose. Editing keys never do: an input source must not
                 // get the chance to swallow Return or an arrow, and this module already
@@ -312,6 +324,18 @@ define_class!(
             guard("mouseDown:", || {
                 let (point, cell) = self.event_grid_location(event);
                 let iv = self.ivars();
+                // An open panel takes the pointer as well as the keyboard. Outside it,
+                // the click dismisses — `DESIGN_TOKENS.md` §8's click-through.
+                if iv.renderer.borrow().overlay_has_focus() {
+                    let action = iv
+                        .renderer
+                        .borrow_mut()
+                        .overlay_click(self.device_point(point), current_time());
+                    if let Some(action) = action {
+                        self.perform_shell_action(action);
+                    }
+                    return;
+                }
                 if titlebar_contains_y(self.bounds().size.height, point.y) {
                     iv.selection_origin.set(None);
                     iv.selection_dragging.set(false);
@@ -335,12 +359,44 @@ define_class!(
                     iv.selection_origin.set(None);
                     return;
                 }
+                // ⌘-click opens a recognised URL or path. Behind ⌘ deliberately: a
+                // plain click in a terminal starts a selection, and a link that stole it
+                // would make ordinary dragging unpredictable wherever output happens to
+                // contain a path.
+                if event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command)
+                    && let Some(cell) = cell
+                    && let Some(target) = iv.renderer.borrow().link_target(cell)
+                {
+                    open_target(&target);
+                    return;
+                }
                 iv.selection_origin.set(cell.map(|cell| SelectionOrigin {
                     point: [point.x, point.y],
                     cell,
                 }));
+                // A second or third click on the same spot takes a word or the line, and
+                // sets the granularity every later drag extends by. `clickCount` keeps
+                // counting past three, so the modulo makes a fourth click start over —
+                // which is what every other terminal does and what the hand expects.
+                let clicks = event.clickCount();
+                let mut renderer = iv.renderer.borrow_mut();
+                match (cell, clicks % 3) {
+                    (Some(cell), 2) => {
+                        renderer.select_word(cell, now);
+                        iv.selection_dragging.set(true);
+                        return;
+                    }
+                    (Some(cell), 0) if clicks >= 3 => {
+                        renderer.select_line(cell, now);
+                        iv.selection_dragging.set(true);
+                        return;
+                    }
+                    _ => {}
+                }
                 iv.selection_dragging.set(false);
-                iv.renderer.borrow_mut().clear_selection(now);
+                renderer.clear_selection(now);
             });
         }
 
@@ -387,6 +443,20 @@ define_class!(
                 let iv = self.ivars();
                 let raw = event.scrollingDeltaY();
                 if raw == 0.0 {
+                    return;
+                }
+
+                // A panel scrolls its own list. The session behind it keeps its position,
+                // which is the same promise `esc` makes about the caret.
+                if iv.renderer.borrow().overlay_has_focus() {
+                    let lines = if event.hasPreciseScrollingDeltas() {
+                        raw / 16.0
+                    } else {
+                        raw * SCROLL_LINES_PER_NOTCH
+                    };
+                    iv.renderer
+                        .borrow_mut()
+                        .overlay_scroll(lines, current_time());
                     return;
                 }
 
@@ -505,29 +575,6 @@ define_class!(
             });
         }
 
-        #[unsafe(method(commandPaletteAction:))]
-        fn command_palette_action(&self, sender: &NSMenuItem) {
-            guard("commandPaletteAction:", || {
-                let effect = match sender.tag() {
-                    1 => mt_gpu::fx::MORPH,
-                    2 => mt_gpu::fx::DECAY,
-                    3 => mt_gpu::fx::BLOCKS,
-                    4 => mt_gpu::fx::DEPTH,
-                    5 => mt_gpu::fx::BLOOM,
-                    _ => return,
-                };
-                self.ivars()
-                    .renderer
-                    .borrow_mut()
-                    .toggle_effect(effect, current_time());
-                sender.setState(if self.ivars().renderer.borrow().effect_enabled(effect) {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                });
-            });
-        }
-
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             let flags = event.modifierFlags();
@@ -556,6 +603,17 @@ define_class!(
                             || chars.eq_ignore_ascii_case("c")
                             || chars.eq_ignore_ascii_case("v")
                             || chars.eq_ignore_ascii_case("t")
+                            // `⌘,` and `⌘K` are key equivalents like the rest: without
+                            // claiming them here AppKit hands them to the menu bar and
+                            // `keyDown:` never sees them. `⌘⇧P` is claimed by the
+                            // shifted clause below.
+                            || chars == ","
+                            || chars.eq_ignore_ascii_case("k")
+                            // `⌘⇧R` resets the visible settings section, and only means
+                            // anything while that screen is up.
+                            || mods.shift
+                                && chars.eq_ignore_ascii_case("r")
+                                && self.ivars().renderer.borrow().overlay_has_focus()
                             || mods.shift
                                 && (chars.eq_ignore_ascii_case("p")
                                     || chars.eq_ignore_ascii_case("d")
@@ -764,59 +822,13 @@ impl TerminalView {
         ));
     }
 
-    fn show_search(&self) {
-        let search = &self.ivars().search;
-        search.setHidden(false);
-        if let Some(window) = self.window() {
-            window.makeFirstResponder(Some(search));
-        }
-        unsafe { search.selectText(None) };
-    }
-
-    fn show_command_palette(&self) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Commands"));
-        for (title, tag, effect) in [
-            ("Morph", 1, mt_gpu::fx::MORPH),
-            ("Decay", 2, mt_gpu::fx::DECAY),
-            ("Command gutter", 3, mt_gpu::fx::BLOCKS),
-            ("Block depth", 4, mt_gpu::fx::DEPTH),
-            ("Selective bloom", 5, mt_gpu::fx::BLOOM),
-        ] {
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str(title),
-                    Some(sel!(commandPaletteAction:)),
-                    &NSString::new(),
-                )
-            };
-            item.setTag(tag);
-            item.setState(if self.ivars().renderer.borrow().effect_enabled(effect) {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-            unsafe { item.setTarget(Some(self)) };
-            menu.addItem(&item);
-        }
-        let bounds = self.bounds();
-        menu.popUpMenuPositioningItem_atLocation_inView(
-            None,
-            NSPoint::new(bounds.size.width * 0.5, bounds.size.height - 90.0),
-            Some(self),
-        );
-    }
-
-    pub(crate) fn split_terminal(&self) {
+    /// Splits the window: a second terminal beside this one, drawing through the same
+    /// context — same device, same pipelines, same 16 MB glyph atlas.
+    fn split_terminal(&self) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
         let Some(window) = self.window() else { return };
-        // The split draws through the same context as its parent: same device, same
-        // pipelines, same 16 MB glyph atlas.
         let ctx = Rc::clone(self.ivars().renderer.borrow().context());
         let renderer = match Renderer::new(ctx, window.backingScaleFactor()) {
             Ok(renderer) => renderer,
@@ -841,6 +853,99 @@ impl TerminalView {
         window.makeFirstResponder(Some(&second));
         second.start_clock();
         second.start_display_link();
+    }
+
+    /// Delivers one key to the open panel. Returns whether it was consumed; `false` means
+    /// §6.2's unhandled chord, which closed the panel and now belongs to the session.
+    fn on_overlay_key(&self, event: &NSEvent) -> bool {
+        let Some(key) = overlay_key_of(event) else {
+            return false;
+        };
+        let flags = event.modifierFlags();
+        let mods = mt_gpu::Mods {
+            command: flags.contains(NSEventModifierFlags::Command),
+            shift: flags.contains(NSEventModifierFlags::Shift),
+            control: flags.contains(NSEventModifierFlags::Control),
+            option: flags.contains(NSEventModifierFlags::Option),
+        };
+        let (outcome, action) =
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .overlay_key(key, mods, current_time());
+        if let Some(action) = action {
+            self.perform_shell_action(action);
+        }
+        matches!(outcome, mt_gpu::KeyOutcome::Consumed)
+    }
+
+    /// The part of a palette command only the window can do.
+    fn perform_shell_action(&self, action: mt_gpu::ShellAction) {
+        use mt_gpu::ShellAction;
+        match action {
+            ShellAction::NewTab => {
+                if let Some(window) = self.window() {
+                    crate::app::open_tab(&window);
+                }
+            }
+            ShellAction::NextTab => {
+                if let Some(window) = self.window() {
+                    window.selectNextTab(None);
+                }
+            }
+            ShellAction::PreviousTab => {
+                if let Some(window) = self.window() {
+                    window.selectPreviousTab(None);
+                }
+            }
+            ShellAction::SplitPane => self.split_terminal(),
+            ShellAction::ShowFind => self.show_search(),
+            ShellAction::Copy => self.copy_selection(),
+            ShellAction::Paste => self.paste_clipboard(),
+        }
+    }
+
+    fn copy_selection(&self) {
+        let Some(text) = self.ivars().renderer.borrow().selected_text() else {
+            return;
+        };
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        // SAFETY: AppKit initializes this process-wide constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        pasteboard.setString_forType(&NSString::from_str(&text), string_type);
+    }
+
+    fn paste_clipboard(&self) {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // SAFETY: AppKit initializes this process-wide constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        let Some(text) = pasteboard.stringForType(string_type) else {
+            return;
+        };
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
+        renderer.send_input(&bytes, now, false);
+    }
+
+    fn show_search(&self) {
+        let search = &self.ivars().search;
+        search.setHidden(false);
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(search));
+        }
+        unsafe { search.selectText(None) };
+    }
+
+    fn device_point(&self, point: NSPoint) -> [f64; 2] {
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        [
+            point.x * scale,
+            (self.bounds().size.height - point.y) * scale,
+        ]
     }
 
     fn event_grid_location(&self, event: &NSEvent) -> (NSPoint, Option<(u16, u16)>) {
@@ -914,13 +1019,62 @@ impl TerminalView {
             .unwrap_or_default();
         let key_code = event.keyCode();
 
-        if mods.command
-            && mods.shift
-            && !mods.control
-            && !mods.option
-            && chars.eq_ignore_ascii_case("p")
+        // `⌘K` clears the screen and the scrollback, the way every terminal binds it.
+        // Straight through rather than via the palette: §6.3's second-`⏎` guards a row
+        // that can be landed on by accident, and a chord is not an accident.
+        if mods.command && !mods.control && !mods.option && !mods.shift
+            && chars.eq_ignore_ascii_case("k")
         {
-            self.show_command_palette();
+            self.ivars().renderer.borrow_mut().clear_screen(current_time());
+            return;
+        }
+
+        // `⌘⇧P` and `⌘,` before anything else, including before the open panel: they are
+        // how it closes as well as how it opens.
+        //
+        // `COMMAND_PALETTE.md` §6.2 gives `⌘K` to the palette. Here it clears, because
+        // that is the binding people arrive with, and the palette takes `⌘⇧P`.
+        if mods.command && !mods.control && !mods.option {
+            let kind = if mods.shift && chars.eq_ignore_ascii_case("p") {
+                Some(mt_gpu::OverlayKind::Palette)
+            } else if !mods.shift && chars == "," {
+                Some(mt_gpu::OverlayKind::Settings)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_overlay(kind, current_time());
+                return;
+            }
+        }
+
+        // Everything else reaches the panel first while it has the keyboard — that is
+        // what makes `⌘⏎` and `⌘↑↓` mean what §6.2 says they mean rather than being
+        // eaten by the session's own bindings below. `perform_key_equivalent:` claims
+        // those chords, so this arm is the only place they can be intercepted.
+        if self.ivars().renderer.borrow().overlay_has_focus() && self.on_overlay_key(event) {
+            return;
+        }
+
+        // ⌘G / ⇧⌘G walk the matches. Handled before the palette check below so the
+        // shifted form is not read as a plain ⌘G with a stray modifier.
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("g") {
+            let now = current_time();
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            let stepped = if mods.shift {
+                renderer.prev_match(now)
+            } else {
+                renderer.next_match(now)
+            };
+            drop(renderer);
+            if stepped.is_none() {
+                // Nothing to walk to. The system beep is what tells the hand that,
+                // rather than the key silently doing nothing.
+                objc2_app_kit::NSBeep();
+            }
             return;
         }
 
@@ -960,28 +1114,15 @@ impl TerminalView {
             return;
         }
 
+        // The binding and the palette's `copy selection` are the same call — the palette
+        // is a second way to reach an action, never a second implementation of it.
         if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("c") {
-            if let Some(text) = self.ivars().renderer.borrow().selected_text() {
-                let pasteboard = NSPasteboard::generalPasteboard();
-                pasteboard.clearContents();
-                // SAFETY: AppKit initializes this process-wide constant.
-                let string_type = unsafe { NSPasteboardTypeString };
-                pasteboard.setString_forType(&NSString::from_str(&text), string_type);
-            }
+            self.copy_selection();
             return;
         }
 
         if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("v") {
-            let pasteboard = NSPasteboard::generalPasteboard();
-            // SAFETY: AppKit initializes this process-wide constant.
-            let string_type = unsafe { NSPasteboardTypeString };
-            if let Some(text) = pasteboard.stringForType(string_type) {
-                let now = current_time();
-                let iv = self.ivars();
-                let mut renderer = iv.renderer.borrow_mut();
-                let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
-                renderer.send_input(&bytes, now, false);
-            }
+            self.paste_clipboard();
             return;
         }
 
@@ -1129,13 +1270,21 @@ impl TerminalView {
         let Some(link) = self.ivars().link.borrow().clone() else {
             return;
         };
-        let refresh = self
+        let panel = self
             .window()
             .and_then(|window| window.screen())
             .map_or(0, |screen| screen.maximumFramesPerSecond()) as f32;
-        if refresh <= 0.0 {
+        if panel <= 0.0 {
             return;
         }
+        // §8's Frame cap: `display` follows the panel, which is the default; a number
+        // asks for that rate and never for more than the panel can give.
+        let refresh = self
+            .ivars()
+            .renderer
+            .borrow()
+            .frame_cap
+            .map_or(panel, |cap| cap.min(panel));
         link.setPreferredFrameRateRange(CAFrameRateRange {
             minimum: 30.0_f32.min(refresh),
             maximum: refresh,
@@ -1371,6 +1520,43 @@ fn reduce_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+/// An `NSEvent` as the overlay understands it (`mt-gpu` imports no AppKit).
+///
+/// Editing keys come from the key code, because that is the only thing that is the same
+/// on every layout; a character comes from `characters`, not
+/// `charactersIgnoringModifiers`, so a shifted letter arrives shifted.
+fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
+    use mt_gpu::Key;
+    let key = match event.keyCode() {
+        keys::vk::UP => Key::Up,
+        keys::vk::DOWN => Key::Down,
+        keys::vk::LEFT => Key::Left,
+        keys::vk::RIGHT => Key::Right,
+        keys::vk::RETURN | keys::vk::KEYPAD_ENTER => Key::Enter,
+        keys::vk::ESCAPE => Key::Escape,
+        keys::vk::TAB => Key::Tab,
+        keys::vk::DELETE => Key::Backspace,
+        keys::vk::HOME => Key::Home,
+        keys::vk::END => Key::End,
+        _ => {
+            let flags = event.modifierFlags();
+            // A chord's *letter* still has to reach the panel — `⌘⇧R` is a settings
+            // binding — so the character is read from the unmodified string when a
+            // modifier is down and from the typed one otherwise.
+            let text = if flags
+                .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+            {
+                event.charactersIgnoringModifiers()
+            } else {
+                event.characters()
+            };
+            let c = text?.to_string().chars().next()?;
+            Key::Char(c.to_ascii_lowercase())
+        }
+    };
+    Some(key)
+}
+
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.
 pub fn current_time() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
@@ -1421,6 +1607,32 @@ fn text_of(object: &AnyObject) -> String {
     // An attributed string answers `string` with its plain text.
     let plain: Option<Retained<NSString>> = unsafe { msg_send![object, string] };
     plain.map(|s| s.to_string()).unwrap_or_default()
+}
+
+/// Hands a URL or a path to the system.
+///
+/// A path goes through `fileURLWithPath:`, never through a `file://` string.
+/// `URLWithString:` parses an already-percent-encoded URL, so a directory with a space in
+/// it — or any non-ASCII, which is most of the world — came back nil and the click did
+/// nothing at all. `fileURLWithPath:` takes a path as a path and does the encoding.
+///
+/// `NSWorkspace` then opens it with the user's own default for that type, the same as a
+/// double click in Finder would.
+fn open_target(target: &str) {
+    // A scheme, not a path: `link_target` only ever hands back one of the two, and the
+    // schemes it recognises are `https`, `http`, `file`, `ftp` and `mailto`.
+    let has_scheme = target.starts_with("mailto:")
+        || target
+            .split_once("://")
+            .is_some_and(|(scheme, rest)| !scheme.is_empty() && !scheme.contains('/') && !rest.is_empty());
+    let string = NSString::from_str(target);
+    let url = if has_scheme {
+        objc2_foundation::NSURL::URLWithString(&string)
+    } else {
+        Some(objc2_foundation::NSURL::fileURLWithPath(&string))
+    };
+    let Some(url) = url else { return };
+    objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
 fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> bool {
