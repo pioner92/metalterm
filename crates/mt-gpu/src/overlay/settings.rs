@@ -65,6 +65,8 @@ const CARD_GAP_PT: f64 = 10.0;
 const SLIDER_W_PT: f64 = 190.0;
 /// §9: 24 × 24 minimum hit target, even where the drawn control is 18 pt tall.
 const MIN_TARGET_PT: f64 = 24.0;
+/// Vertical gap between the lines of a wrapped chip run.
+const CHIP_ROW_GAP_PT: f64 = 6.0;
 
 /// One setting changed. The renderer applies it and writes the file — this type is the
 /// whole contract between the two.
@@ -325,7 +327,7 @@ impl SettingsUi {
             }
             Target::Choice(field, index) => {
                 self.focus_field(field);
-                let value = choices(field).get(index)?.1.clone();
+                        let value = choices(field).get(index)?.1.clone();
                 Some(Action::Setting(Change { field, value }))
             }
             Target::Toggle(field) => {
@@ -618,7 +620,7 @@ impl SettingsUi {
             }
 
             let x = left + column as f64 * (cell_w + CELL_GAP_X_PT * scale);
-            let height = self.row_height(kit, scale);
+            let height = self.row_height_wrapped(kit, field, section, cell_w, scale);
             self.note_extent(row, y, height, top, scale);
             if y + height > top - height && y < bottom {
                 self.draw_row(kit, row, field, section, x, y, cell_w, opacity, scale);
@@ -683,6 +685,82 @@ impl SettingsUi {
         (label + LABEL_STACK_GAP_PT * scale + sub).max(MIN_TARGET_PT * scale)
     }
 
+    /// The row's height once a wrapped chip run is accounted for.
+    ///
+    /// §4 caps a chip row at seven, but the Keypress row carries ten once
+    /// `Keypress.dc.html`'s unshipped explorations are added. Rather than hide three of
+    /// them behind a dropdown, the run **wraps**: the row grows by a line and every mode
+    /// stays visible and clickable, which is the property §1.3 actually cares about.
+    fn row_height_wrapped(
+        &self,
+        kit: &mut Kit,
+        field: Field,
+        section: Section,
+        width: f64,
+        scale: f64,
+    ) -> f64 {
+        let base = self.row_height(kit, scale);
+        if control_of(field) != Control::Chips {
+            return base;
+        }
+        let dense = section != Section::Motion;
+        let lines = self.chip_lines(kit, field, section, width, dense, scale);
+        if lines <= 1 {
+            return base;
+        }
+        let (_, chip_line) = kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_MEDIUM);
+        let pad_y = if dense { controls::CHIP_PAD_Y_DENSE_PT } else { controls::CHIP_PAD_Y_PT };
+        let chip_h = chip_line + 2.0 * pad_y * scale;
+        base + (lines - 1) as f64 * (chip_h + CHIP_ROW_GAP_PT * scale)
+    }
+
+    /// How many lines the chip run needs, and where it may wrap.
+    ///
+    /// Shared by the height calculation and the draw so the two cannot disagree — a row
+    /// measured at one height and drawn at another would overlap its neighbour.
+    fn chip_layout(
+        &self,
+        kit: &mut Kit,
+        field: Field,
+        section: Section,
+        width: f64,
+        dense: bool,
+        scale: f64,
+    ) -> (f64, Vec<usize>) {
+        let value = self.settings.get(field);
+        let gap = controls::CHIP_GAP_PT * scale;
+        // Motion holds its control at a fixed gutter; elsewhere the run is flush right and
+        // already sized to fit, so only the gutter case can overflow.
+        let avail = if section == Section::Motion {
+            (width - (LABEL_COL_W_PT + LABEL_GAP_PT) * scale).max(1.0)
+        } else {
+            f64::MAX
+        };
+        let mut breaks = Vec::new();
+        let mut x = 0.0;
+        for (index, (label, choice)) in choices(field).into_iter().enumerate() {
+            let w = controls::chip_width(kit, label, choice == value, dense, scale);
+            if index > 0 && x + w > avail {
+                breaks.push(index);
+                x = 0.0;
+            }
+            x += w + gap;
+        }
+        (avail, breaks)
+    }
+
+    fn chip_lines(
+        &self,
+        kit: &mut Kit,
+        field: Field,
+        section: Section,
+        width: f64,
+        dense: bool,
+        scale: f64,
+    ) -> usize {
+        self.chip_layout(kit, field, section, width, dense, scale).1.len() + 1
+    }
+
     fn card_grid_height(&self, kit: &mut Kit, width: f64, scale: f64) -> f64 {
         let columns = theme_columns(width, scale);
         let rows = THEMES.len().div_ceil(columns);
@@ -712,6 +790,9 @@ impl SettingsUi {
         let focused = index == self.focus;
         let value = self.settings.get(field);
         let invalid = self.settings.is_invalid(field);
+        // The label stack centres on the *first* chip line, not on a run that wrapped —
+        // a two-line run would otherwise push its own label out of line with its
+        // neighbours'.
         let height = self.row_height(kit, scale);
         let centre = y + height / 2.0;
 
@@ -772,11 +853,28 @@ impl SettingsUi {
                 });
             }
             Control::Chips => {
+                let (_, breaks) = self.chip_layout(kit, field, section, width, dense, scale);
+                let (_, chip_line) = kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_MEDIUM);
+                let pad_y = if dense { controls::CHIP_PAD_Y_DENSE_PT } else { controls::CHIP_PAD_Y_PT };
+                let line_pitch = chip_line + 2.0 * pad_y * scale + CHIP_ROW_GAP_PT * scale;
                 let mut x = control_x;
+                let mut line = 0usize;
                 for (choice, (label, choice_value)) in choices(field).into_iter().enumerate() {
+                    if breaks.contains(&choice) {
+                        line += 1;
+                        x = control_x;
+                    }
                     let active = choice_value == value;
-                    let rect =
-                        controls::chip(kit, label, x, centre, active, dense, scale, opacity);
+                    let rect = controls::chip(
+                        kit,
+                        label,
+                        x,
+                        centre + line as f64 * line_pitch,
+                        active,
+                        dense,
+                        scale,
+                        opacity,
+                    );
                     if focused && active {
                         controls::focus_ring(
                             kit,
@@ -1002,8 +1100,7 @@ fn control_of(field: Field) -> Control {
         | Field::CursorShape
         | Field::FrameCap => Control::Chips,
         Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
-        // `UiZoom` arrived from outside this change; it is a Typography float like the
-        // font size, so it takes the same control. Its *effect* is not wired yet.
+        // Interface zoom is a Typography float the user nudges, like the font size.
         Field::FontSize | Field::UiZoom => Control::Stepper,
     }
 }
@@ -1048,8 +1145,13 @@ fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("pop"),
             text("extrude"),
             text("heat"),
-            // Not in §4's six; `Keypress.dc.html`'s unshipped `echo`, added by request.
+            // Not in §4's six. These four are `Keypress.dc.html`'s unshipped
+            // explorations, added by request — and they are what took this row past §4's
+            // seven-chip cap and into a dropdown.
             text("echo"),
+            text("drop"),
+            text("ink"),
+            text("squeeze"),
         ],
         // §5: this row does not start with `off` — a caret that does not move is `snap`,
         // and that is the honest name for it.
@@ -1120,8 +1222,8 @@ fn format_value(field: Field, value: &Value) -> String {
             }
         }
         Field::FontSize => format!("{} pt", value.as_float().unwrap_or(15.0).round() as i64),
-        // §4: a slider always shows the resolved value with its unit, never a bare
-        // number. A zoom factor's unit is a percentage.
+        // §4: a stepper shows the resolved value with its unit, never a bare number.
+        // A zoom factor's unit is a percentage.
         Field::UiZoom => format!("{}%", (value.as_float().unwrap_or(1.0) * 100.0).round() as i64),
         _ => value.as_text().unwrap_or_default().to_string(),
     }
@@ -1281,32 +1383,77 @@ mod tests {
         assert_eq!(seen, Section::ALL.to_vec());
     }
 
-    /// §10: no chip row exceeds seven chips, and every Motion mode row starts with a
-    /// working `off`.
+    /// A run too long for its gutter wraps, and the row grows by exactly the lines it
+    /// took — a row measured at one height and drawn at another overlaps its neighbour.
+    ///
+    /// Every chip stays hittable either way: that is the whole reason this wraps instead
+    /// of scrolling or hiding the tail behind a dropdown.
+    #[test]
+    fn a_long_chip_run_wraps_and_the_row_grows_to_match() {
+        use crate::elements::kit::Metrics;
+        use mt_atlas::{Atlas, FontSet};
+
+        const SCALE: f64 = 2.0;
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = crate::elements::kit::UiFaces::default();
+        let mut list = crate::elements::kit::DrawList::default();
+        let theme = mt_core::default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let ui = ui();
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+
+        // Keypress carries ten modes; a narrow cell cannot hold them on one line.
+        let narrow = 620.0 * SCALE;
+        let lines = ui.chip_lines(&mut kit, Field::Keypress, Section::Motion, narrow, false, SCALE);
+        assert!(lines >= 2, "ten chips fitted one {narrow} px line — check the measurement");
+
+        let base = ui.row_height(&mut kit, SCALE);
+        let wrapped =
+            ui.row_height_wrapped(&mut kit, Field::Keypress, Section::Motion, narrow, SCALE);
+        assert!(wrapped > base, "the row did not grow for its wrapped run");
+
+        // A short run never wraps and never grows.
+        let three =
+            ui.row_height_wrapped(&mut kit, Field::ReduceMotion, Section::Motion, narrow, SCALE);
+        assert_eq!(three, base, "a three-chip row grew anyway");
+
+        // Wide enough, and even Keypress stays on one line.
+        let wide = 4_000.0 * SCALE;
+        assert_eq!(
+            ui.chip_lines(&mut kit, Field::Keypress, Section::Motion, wide, false, SCALE),
+            1
+        );
+    }
+
+    /// §10: every Motion mode row starts with a working `off`, and every chip run can
+    /// actually be laid out.
+    ///
+    /// §4 caps a chip row at seven "all short" modes — a *layout* constraint, so the run
+    /// fits its line. The Keypress row carries ten once `Keypress.dc.html`'s unshipped
+    /// explorations are added, and it wraps rather than hiding three behind a dropdown.
+    /// So the assertion is that the run wraps to a sane number of lines, not that it is
+    /// short enough to avoid wrapping.
     #[test]
     fn chip_rows_obey_the_control_rules() {
         for field in Field::ALL {
-            if !matches!(control_of(field), Control::Chips) {
+            if control_of(field) != Control::Chips {
                 continue;
             }
-            let choices = choices(field);
-            assert!(
-                (2..=7).contains(&choices.len()),
-                "{:?} has {} chips",
-                field,
-                choices.len()
-            );
+            let entries = choices(field);
+            assert!(entries.len() >= 2, "{field:?} has {} chips", entries.len());
+
             // MOTION_SETTINGS §5 exempts one row by name: a caret that does not move is
             // `snap`, so spelling it `off` would be the dishonest label, not the honest one.
             if field.section() == Section::Motion && field != Field::CursorMotion {
                 assert_eq!(
-                    choices[0].0,
+                    entries[0].0,
                     "off",
                     "{field:?} is a motion mode row that cannot be turned off"
                 );
             }
         }
     }
+
 
     /// §10: every slider displays a resolved value with a unit.
     #[test]

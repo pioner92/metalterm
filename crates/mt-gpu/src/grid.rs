@@ -267,6 +267,9 @@ pub struct Uniforms {
     /// and the card's reservation is what makes it non-zero.
     pub commit_from: [f32; 2],
     pub commit_variant: u32,
+    /// Instances the glyph pass would draw without an echo — the divider that splits a
+    /// doubled draw into ghosts and real glyphs (`Keypress → Echo`).
+    pub cell_count: u32,
     /// When the command was committed. The cells' own `birth_ms` is when they were
     /// *typed*, which is a different and much older clock.
     pub commit_ms: u32,
@@ -798,9 +801,9 @@ mod tests {
         use std::mem::offset_of;
         // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
         // and a shorter Rust struct would leave the shader reading past the binding.
-        // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields.
-        // Still inside the ≤ 256 byte budget this struct's doc comment claims.
-        assert_eq!(size_of::<Uniforms>(), 176);
+        // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields,
+        // 184 with the echo divider. Still inside the ≤ 256 byte budget the doc claims.
+        assert_eq!(size_of::<Uniforms>(), 184);
         assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
@@ -837,7 +840,8 @@ mod tests {
         // §3's commit fields were appended, so nothing above them moved.
         assert_eq!(offset_of!(Uniforms, commit_from), 160);
         assert_eq!(offset_of!(Uniforms, commit_variant), 168);
-        assert_eq!(offset_of!(Uniforms, commit_ms), 172);
+        assert_eq!(offset_of!(Uniforms, cell_count), 172);
+        assert_eq!(offset_of!(Uniforms, commit_ms), 176);
     }
 
     #[test]

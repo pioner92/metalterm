@@ -77,6 +77,14 @@ variant!(Keypress, Extrude, {
     "pop" => Pop,
     "extrude" => Extrude,
     "heat" => Heat,
+    // Not in `MOTION_SETTINGS.md` §4's six, and not in the settings mockup's chip row —
+    // `echo` is one of four `Keypress.dc.html` explorations the handoff left unshipped
+    // (`drop`, `ink`, `squeeze`, `echo`), added here by explicit request. Appended, never
+    // inserted: declaration order is the wire format the shader switches on.
+    "echo" => Echo,
+    "drop" => Drop,
+    "ink" => Ink,
+    "squeeze" => Squeeze,
 });
 
 variant!(CursorMotion, Ease, {
@@ -87,6 +95,13 @@ variant!(CursorMotion, Ease, {
     "squash" => Squash,
     "phosphor" => Phosphor,
     "arc" => Arc,
+    // `Cursor Motion.dc.html`'s two unshipped explorations, added by request. §5 files
+    // them as "closer to cursor *shape* than to motion", and suggests Typography beside
+    // the DECSCUSR shapes — but that row is what a *program* sets with `CSI SP q`, and
+    // both of these need a caret in flight to mean anything. They belong to the motion
+    // that produces them, so they live here.
+    "warp" => Warp,
+    "beam" => Beam,
 });
 
 variant!(AgentLight, Rails, {
@@ -210,6 +225,11 @@ impl Keypress {
             Self::Fade => 0.110,
             Self::Rise | Self::Pop | Self::Extrude => 0.150,
             Self::Heat => 0.460,
+            // The ghost outlives the glyph's own arrival, so the pacer has to cover it.
+            Self::Echo => 0.220,
+            Self::Drop => 0.190,
+            Self::Ink => 0.180,
+            Self::Squeeze => 0.160,
         }
     }
 }

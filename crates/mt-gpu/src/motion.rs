@@ -151,6 +151,25 @@ pub struct Cursor {
     origin: [f64; 2],
     /// `Phosphor`'s decaying trail: position and alpha, newest last.
     trail: Vec<([f64; 2], f32)>,
+    /// Seconds since the current move began. `Warp` and `Beam` are keyframed rather than
+    /// chased, so they need a clock the exponential variants do not.
+    elapsed: f64,
+}
+
+/// The exploration's own curves for `Warp`, in closed form.
+fn ease_out_quart(t: f64) -> f64 {
+    let v = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - v * v * v * v
+}
+
+fn ease_in_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let v = -2.0 * t + 2.0;
+        1.0 - v * v * v / 2.0
+    }
 }
 
 /// §5's spring constants: `k = 520`, `c = 30`.
@@ -201,6 +220,7 @@ impl Cursor {
             spring_vel: [0.0, 0.0],
             origin: [0.0, 0.0],
             trail: Vec::new(),
+            elapsed: 0.0,
         }
     }
 
@@ -213,6 +233,79 @@ impl Cursor {
         }
         self.variant = variant;
         self.scale = scale;
+    }
+
+    /// §5's two keyframed variants run on their own windows rather than on the chase.
+    const WARP_LEAD: f64 = 0.170;
+    const WARP_TRAIL: f64 = 0.210;
+    const WARP_TRAIL_DELAY: f64 = 0.050;
+    const BEAM_WINDOW: f64 = 0.200;
+    /// Where `Beam`'s caret cuts from the old cell to the new.
+    const BEAM_CUT: f64 = 0.35;
+
+    /// §5 `Warp`: the two vertical edges travel independently, so the caret is briefly a
+    /// parallelogram spanning where it was and where it is going.
+    ///
+    /// Returns `(left_column, width_in_cells)`, or `None` when this is not `Warp` or the
+    /// warp has finished — in which case the caret is its own plain shape again.
+    #[must_use]
+    pub fn warp_span(&self) -> Option<(f64, f64)> {
+        if self.variant != CursorMotion::Warp || self.scale <= 0.0 {
+            return None;
+        }
+        let from = self.origin[0];
+        let distance = f64::from(self.target[0]) - from;
+        let local = self.elapsed / self.scale;
+        // The leading edge runs out-quart over 170 ms; the trailing edge starts 50 ms
+        // later on an in-out cubic over 210 ms. The gap between them *is* the shape.
+        let lead = from + distance * ease_out_quart((local / Self::WARP_LEAD).clamp(0.0, 1.0));
+        let trail = from
+            + distance
+                * ease_in_out_cubic(
+                    ((local - Self::WARP_TRAIL_DELAY) / Self::WARP_TRAIL).clamp(0.0, 1.0),
+                );
+        let width = (lead - trail).abs();
+        (width > 1e-4).then(|| (lead.min(trail), width))
+    }
+
+    /// §5 `Beam`: one extra instance as a leading edge, spanning the whole travel and
+    /// peaking mid-flight.
+    ///
+    /// Returns `(left_column, width_in_cells, alpha)`.
+    #[must_use]
+    pub fn beam(&self) -> Option<(f64, f64, f32)> {
+        if self.variant != CursorMotion::Beam || self.scale <= 0.0 {
+            return None;
+        }
+        let p = (self.elapsed / (Self::BEAM_WINDOW * self.scale)).clamp(0.0, 1.0);
+        if p >= 1.0 {
+            return None;
+        }
+        let from = self.origin[0];
+        let to = f64::from(self.target[0]);
+        let width = (to - from).abs();
+        (width > 1e-4).then(|| {
+            (
+                from.min(to),
+                width,
+                (std::f64::consts::PI * p).sin() as f32 * 0.75,
+            )
+        })
+    }
+
+    /// The caret's own alpha. `Beam` fades it out at the old cell and back in at the new;
+    /// every other variant leaves it solid and lets the blink decide.
+    #[must_use]
+    pub fn caret_alpha(&self) -> f32 {
+        if self.variant != CursorMotion::Beam || self.scale <= 0.0 {
+            return 1.0;
+        }
+        let p = (self.elapsed / (Self::BEAM_WINDOW * self.scale)).clamp(0.0, 1.0);
+        if p < Self::BEAM_CUT {
+            (1.0 - p / Self::BEAM_CUT) as f32
+        } else {
+            ((p - Self::BEAM_CUT) / (1.0 - Self::BEAM_CUT)) as f32
+        }
     }
 
     /// The trail quads `Smear` and `Phosphor` draw behind the caret, oldest first.
@@ -252,6 +345,7 @@ impl Cursor {
             // from the caret's live position — mid-flight the two disagree, and using the
             // live one would make `Arc` drop to `Ease` partway through its own arc.
             self.origin = self.pos;
+            self.elapsed = 0.0;
         }
         self.target = [col, row];
     }
@@ -268,6 +362,7 @@ impl Cursor {
     /// Advances the caret path and the blink. `dt` is clamped by the caller.
     pub fn update(&mut self, now: f64, dt: f64, blink_phase: f32, blink_enabled: bool) {
         let before = self.pos;
+        self.elapsed += dt;
         self.advance(dt);
         if dt > 0.0 {
             for axis in 0..2 {
@@ -302,6 +397,30 @@ impl Cursor {
 
         if self.variant == CursorMotion::Spring && self.jump_cols() >= SPRING_MIN_COLS {
             self.advance_spring(dt);
+            return;
+        }
+
+        // §5 `Beam`: the caret does not travel at all — it cuts from the old cell to the
+        // new at 35 % of the window, and the beam covers the distance instead.
+        if self.variant == CursorMotion::Beam {
+            let p = (self.elapsed / (Self::BEAM_WINDOW * self.scale)).clamp(0.0, 1.0);
+            let at = if p < Self::BEAM_CUT { self.origin } else {
+                [f64::from(self.target[0]), f64::from(self.target[1])]
+            };
+            self.pos = at;
+            return;
+        }
+
+        // §5 `Warp`: the body is the span between the two edges, and the leading edge is
+        // what the caret's origin follows.
+        if self.variant == CursorMotion::Warp {
+            let local = self.elapsed / self.scale;
+            for axis in 0..2 {
+                let from = self.origin[axis];
+                let distance = f64::from(self.target[axis]) - from;
+                self.pos[axis] =
+                    from + distance * ease_out_quart((local / Self::WARP_LEAD).clamp(0.0, 1.0));
+            }
             return;
         }
 
@@ -523,6 +642,43 @@ mod tests {
         assert_eq!(c.position(), [10.0, 5.0]);
     }
 
+    /// MOTION_SETTINGS §4: "Caret still animates" — stated under the Keypress row's
+    /// `Off` chip, so it holds for *every* Keypress variant. "The caret catching up to
+    /// the glyph is not decoration, it is the input latency made visible."
+    ///
+    /// The caret cannot see the Keypress chip at all (this module names it nowhere), so
+    /// what is actually at risk is the **one-column** move a keystroke makes: `Spring`
+    /// already suppresses moves below three columns, and the same rule applied to `Ease`
+    /// would silently delete §4. That is what this pins.
+    #[test]
+    fn a_single_column_keystroke_move_still_animates() {
+        for variant in [
+            CursorMotion::Ease,
+            CursorMotion::Smear,
+            CursorMotion::Squash,
+            CursorMotion::Phosphor,
+            CursorMotion::Arc,
+        ] {
+            let mut c = Cursor::new();
+            c.set_variant(variant, 1.0);
+            c.move_to(1, 0);
+            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            let x = c.position()[0];
+            assert!(
+                x > 0.0 && x < 1.0,
+                "{variant:?} teleported a one-column move to {x}; §4's caret catch-up is gone"
+            );
+        }
+
+        // §5's `Snap` is the one honest exception: "a caret that does not move is Snap,
+        // and that is the honest name for it."
+        let mut snap = Cursor::new();
+        snap.set_variant(CursorMotion::Snap, 1.0);
+        snap.move_to(1, 0);
+        snap.update(0.0, 1.0 / 60.0, 0.0, false);
+        assert_eq!(snap.position()[0], 1.0);
+    }
+
     /// §9: at Duration 0 every row is `off`, so even an easing variant must land at once.
     #[test]
     fn duration_zero_snaps_every_variant() {
@@ -644,6 +800,72 @@ mod tests {
         ease.move_to(200, 0);
         ease.update(0.0, 1.0 / 60.0, 0.0, false);
         assert_eq!(ease.squash(false), (1.0, 1.0));
+    }
+
+    /// §5 `Warp`: the two vertical edges travel independently, so mid-flight the caret
+    /// spans the gap between them and ends as its plain self again (§0.3).
+    #[test]
+    fn warp_stretches_between_its_two_edges_and_closes_up() {
+        let mut c = Cursor::new();
+        c.set_variant(CursorMotion::Warp, 1.0);
+        c.move_to(20, 0);
+
+        let mut widest = 0.0_f64;
+        for _ in 0..60 {
+            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            if let Some((left, width)) = c.warp_span() {
+                widest = widest.max(width);
+                assert!(left >= -1e-9 && left <= 20.0 + 1e-9, "span left at {left}");
+            }
+        }
+        assert!(widest > 1.0, "the edges never separated; widest span was {widest}");
+        assert_eq!(c.warp_span(), None, "the warp never closed up");
+        assert_eq!(c.position(), [20.0, 0.0], "Warp did not land on the lattice");
+
+        // Every other variant leaves the caret its own width.
+        let mut ease = Cursor::new();
+        ease.set_variant(CursorMotion::Ease, 1.0);
+        ease.move_to(20, 0);
+        ease.update(0.0, 1.0 / 60.0, 0.0, false);
+        assert_eq!(ease.warp_span(), None);
+    }
+
+    /// §5 `Beam`: the caret cuts rather than travels, and one wide instance covers the
+    /// distance instead — peaking mid-flight and gone by the end.
+    #[test]
+    fn beam_cuts_the_caret_and_spans_the_travel() {
+        let mut c = Cursor::new();
+        c.set_variant(CursorMotion::Beam, 1.0);
+        c.move_to(30, 0);
+
+        let mut peak = 0.0_f32;
+        let mut seen_old = false;
+        let mut seen_new = false;
+        for _ in 0..30 {
+            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            if let Some((left, width, alpha)) = c.beam() {
+                peak = peak.max(alpha);
+                assert!((left - 0.0).abs() < 1e-9, "the beam did not start at the origin");
+                assert!((width - 30.0).abs() < 1e-9, "the beam spanned {width}, not the travel");
+            }
+            // The caret is only ever at one end or the other — it never interpolates.
+            let x = c.position()[0];
+            seen_old |= x == 0.0;
+            seen_new |= x == 30.0;
+            assert!(x == 0.0 || x == 30.0, "Beam's caret interpolated to {x}");
+        }
+        assert!(seen_old && seen_new, "the caret never cut across");
+        assert!(peak > 0.5, "the beam never lit up; peak alpha was {peak}");
+        assert_eq!(c.beam(), None, "the beam outlived its window");
+        // And it hands the caret back solid.
+        assert!((c.caret_alpha() - 1.0).abs() < 1e-6);
+
+        let mut ease = Cursor::new();
+        ease.set_variant(CursorMotion::Ease, 1.0);
+        ease.move_to(30, 0);
+        ease.update(0.0, 1.0 / 60.0, 0.0, false);
+        assert_eq!(ease.beam(), None);
+        assert_eq!(ease.caret_alpha(), 1.0);
     }
 
     /// §0.4: swapping variants mid-flight retargets from the current value rather than

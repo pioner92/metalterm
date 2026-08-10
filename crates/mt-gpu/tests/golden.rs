@@ -412,6 +412,8 @@ impl TextHarness {
         u.new_line_variant = self.new_line.code();
         u.keypress_variant = self.keypress.code();
         u.duration_scale = self.duration_scale;
+        // The divider `Echo`'s doubled dispatch splits on.
+        u.cell_count = cells.len() as u32;
         let strip = self.atlas.scramble();
         u.scramble_origin = strip.origin;
         u.scramble_cell = strip.cell_uv;
@@ -513,6 +515,7 @@ impl TextHarness {
         uniforms.new_line_variant = self.new_line.code();
         uniforms.keypress_variant = self.keypress.code();
         uniforms.duration_scale = self.duration_scale;
+        uniforms.cell_count = cells.len() as u32;
         let strip = self.atlas.scramble();
         uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
@@ -1003,6 +1006,111 @@ fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
     }
     h.new_line = NewLine::default();
     h.commit = Commit::default();
+}
+
+/// `Keypress → Echo`: the glyph appears instantly and a warm copy of itself expands and
+/// fades off it.
+///
+/// Not one of `MOTION_SETTINGS.md` §4's six — it is `Keypress.dc.html`'s unshipped
+/// `echo`, added by request. It is the only Keypress variant that draws a **second quad
+/// per cell**, so the things worth pinning are that the ghost exists, that it is larger
+/// than the glyph, and that it leaves nothing behind.
+#[test]
+fn the_echo_ghost_expands_and_then_leaves_no_trace() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    let mut cells = Vec::new();
+    let owned = vec!["M".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    // Typed input, born at t = 0 — the ghost rides the cell's own birth clock.
+    cells[0].flags |= mt_gpu::grid::flags::MORPH_SHORT;
+    cells[0].birth_ms = 0;
+
+    // The settled render, with the ghost long gone.
+    h.keypress = Keypress::Echo;
+    let settled = h.draw_cells(&cells, 4_000);
+
+    // Mid-flight the ghost is on screen, so there is strictly more ink than settled.
+    let flying = h.draw_cells(&cells, 60);
+    assert!(
+        h.total_ink(&flying) > h.total_ink(&settled),
+        "no ghost was drawn: {} ink mid-flight against {} settled",
+        h.total_ink(&flying),
+        h.total_ink(&settled)
+    );
+
+    // §0.3: it ends on the lattice. Past its 220 ms the frame is the plain glyph, and
+    // `Echo` settles on exactly what `Off` draws — the doubled dispatch leaves no
+    // residue once the ghost's alpha reaches zero.
+    h.keypress = Keypress::Off;
+    let plain = h.draw_cells(&cells, 4_000);
+    assert!(
+        settled == plain,
+        "Echo left something behind after the ghost expired"
+    );
+    h.keypress = Keypress::default();
+}
+
+/// Every Keypress chip animates a typed glyph in and settles on the plain render.
+///
+/// Ten now: `MOTION_SETTINGS.md` §4's six plus `Keypress.dc.html`'s four unshipped
+/// explorations. §10's two standing rules apply to all of them — the last frame is the
+/// static render, and `off` is indistinguishable from no motion at all.
+#[test]
+fn every_keypress_variant_arrives_and_settles_on_the_static_render() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    let mut cells = Vec::new();
+    let owned = vec!["M".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    cells[0].flags |= mt_gpu::grid::flags::MORPH_SHORT;
+    cells[0].birth_ms = 0;
+
+    h.keypress = Keypress::Off;
+    let plain = h.draw_cells(&cells, 4_000);
+    let plain_ink = h.total_ink(&plain);
+    assert!(plain_ink > 0, "nothing was drawn at all");
+    assert!(
+        h.draw_cells(&cells, 0) == plain,
+        "`off` animated — §0.6 makes it a real state, not a disabled branch"
+    );
+
+    for variant in [
+        Keypress::Fade,
+        Keypress::Rise,
+        Keypress::Pop,
+        Keypress::Extrude,
+        Keypress::Heat,
+        Keypress::Echo,
+        Keypress::Drop,
+        Keypress::Ink,
+        Keypress::Squeeze,
+    ] {
+        h.keypress = variant;
+        // Early in its own window the glyph is not yet its settled self.
+        let early = h.draw_cells(&cells, 20);
+        assert!(
+            early != plain,
+            "{variant:?} drew the settled glyph on its first frame"
+        );
+        // §10: and the last frame is the static render, exactly.
+        let settled = h.draw_cells(&cells, 4_000);
+        assert!(
+            settled == plain,
+            "{variant:?} did not settle on the static render"
+        );
+    }
+    h.keypress = Keypress::default();
 }
 
 /// §0.6: `off` must be indistinguishable from a terminal that never had motion — and

@@ -62,6 +62,7 @@ struct Uniforms {
     // MOTION_SETTINGS §3. Appended, so every offset above keeps its place.
     float2 commitFrom;      // measured card → committed row displacement, device px
     uint   commitVariant;
+    uint   cellCount;       // splits a doubled draw into ghosts and real glyphs
     uint   commitMs;        // when the command was committed, not when it was typed
 };
 
@@ -136,6 +137,13 @@ constant uint KP_RISE    = 2u;
 constant uint KP_POP     = 3u;
 constant uint KP_EXTRUDE = 4u;
 constant uint KP_HEAT    = 5u;
+// Not one of §4's six. `Keypress.dc.html`'s `echo`, added by request: the glyph appears
+// instantly and a warm copy of itself expands and fades off it.
+constant uint KP_ECHO    = 6u;
+// The remaining three unshipped `Keypress.dc.html` explorations, added by request.
+constant uint KP_DROP    = 7u;
+constant uint KP_INK     = 8u;
+constant uint KP_SQUEEZE = 9u;
 
 // §2's per-variant numbers, at s = 1.
 constant float NL_SLIDE_DURATION   = 0.230;
@@ -161,6 +169,27 @@ constant float KP_HEAT_DURATION    = 0.460;
 constant float KP_HEAT_HOLD        = 0.20;   // §4: hold the warm colour for 20 %
 // §4: `#ffd0a2`, the link/approval warm. Linearised at use.
 constant float3 KP_HEAT_COLOR = float3(1.0, 0.8157, 0.6353);
+
+// `echo`, verbatim from the exploration: opacity .85 -> 0, scale 1 -> 2.3, over 220 ms,
+// in `#ffb46e`.
+constant float KP_ECHO_DURATION = 0.220;
+constant float KP_ECHO_SCALE    = 2.3;
+constant float KP_ECHO_ALPHA    = 0.85;
+constant float3 KP_ECHO_COLOR   = float3(1.0, 0.7059, 0.4314);
+
+// `drop`, `ink`, `squeeze` — the exploration's remaining three, verbatim.
+constant float KP_DROP_DURATION    = 0.190;
+constant float KP_DROP_RISE        = 7.0;    // starts 7 px above
+constant float KP_DROP_SETTLE      = 1.0;    // dips 1 px past at 72 %, then settles
+constant float KP_INK_DURATION     = 0.180;
+constant float KP_INK_ALPHA        = 0.1;
+constant float KP_SQUEEZE_DURATION = 0.160;
+constant float KP_SQUEEZE_START    = 0.12;   // scaleX, pivoting on the left edge
+constant float KP_SQUEEZE_ALPHA    = 0.5;
+// The exploration's own `E`, which is a hair off §0.1's `EASE` — kept distinct rather
+// than rounded to it, because these three were authored against this curve.
+constant float4 CURVE_EXPLORATION  = float4(0.2, 0.85, 0.25, 1.0);
+constant float4 CURVE_DROP         = float4(0.3, 1.2, 0.5, 1.0);
 
 // MOTION_SETTINGS §3, Commit. Matches `variants::Commit`.
 constant uint CM_OFF      = 0u;
@@ -356,7 +385,11 @@ static inline float smoother(float t) {
 struct Entrance {
     float  alpha;
     float2 offset;   // device px, added to the glyph quad
-    float  scale;    // about the quad's own centre
+    float2 scale;    // per-axis, about `anchor`
+    // Where the scale pivots, as a fraction of the quad. (.5,.5) is the centre, which is
+    // what `Pop` grows from; `Squeeze` pivots on the left edge, so the glyph unfurls from
+    // the caret rather than swelling symmetrically.
+    float2 anchor;
     float  soften;   // §2 `Focus`
     float  warm;     // §4 `Heat`
     float  glow;     // §2 `Glow`, the glyph's share of the row wash
@@ -367,6 +400,7 @@ static inline Entrance entranceIdentity() {
     e.alpha = 1.0;
     e.offset = 0.0;
     e.scale = 1.0;
+    e.anchor = 0.5;
     e.soften = 0.0;
     e.warm = 0.0;
     e.glow = 0.0;
@@ -403,7 +437,7 @@ static inline Entrance keypressEntrance(constant Uniforms& U, float age, float s
             // the cell rect — nothing here clips, the quad simply grows about its centre.
             float p = saturate(age / (KP_POP_DURATION * s));
             e.alpha = mix(0.35, 1.0, saturate(p * 2.0));
-            e.scale = mix(KP_POP_SCALE, 1.0, easeOutBack(p));
+            e.scale = float2(mix(KP_POP_SCALE, 1.0, easeOutBack(p)));
             break;
         }
         case KP_EXTRUDE: {
@@ -419,6 +453,35 @@ static inline Entrance keypressEntrance(constant Uniforms& U, float age, float s
             // decays along the line, so the line carries its own recency gradient.
             float p = saturate(age / (KP_HEAT_DURATION * s));
             e.warm = 1.0 - smoothstep(KP_HEAT_HOLD, 1.0, p);
+            break;
+        }
+        case KP_DROP: {
+            // Falls in from above and dips 1 px past its line at 72 % before settling —
+            // the overshoot is in the curve, so the keyframe is implicit.
+            float t = saturate(age / (KP_DROP_DURATION * s));
+            float p = bezier(CURVE_DROP, t);
+            e.alpha = saturate(t * 3.0);
+            e.offset.y = mix(-KP_DROP_RISE, 0.0, p)
+                       + KP_DROP_SETTLE * sin(saturate(t / 0.72) * M_PI_F) * (1.0 - t);
+            break;
+        }
+        case KP_INK: {
+            // Bleeds into focus, like ink meeting paper. Reuses `Focus`'s tap widening —
+            // §10's "no second render target" applies to every blur in this file.
+            float t = saturate(age / (KP_INK_DURATION * s));
+            float p = bezier(CURVE_EXPLORATION, t);
+            e.alpha = mix(KP_INK_ALPHA, 1.0, p);
+            e.soften = 1.0 - p;
+            break;
+        }
+        case KP_SQUEEZE: {
+            // Unfurls horizontally from the left edge, so the glyph grows out of the
+            // caret's own column rather than swelling into its neighbours.
+            float t = saturate(age / (KP_SQUEEZE_DURATION * s));
+            float p = bezier(CURVE_EXPLORATION, t);
+            e.alpha = mix(KP_SQUEEZE_ALPHA, 1.0, p);
+            e.scale = float2(mix(KP_SQUEEZE_START, 1.0, p), 1.0);
+            e.anchor = float2(0.0, 0.5);
             break;
         }
         default: break;   // KP_OFF: the glyph appears.
@@ -548,7 +611,7 @@ static inline Entrance commitEntrance(constant Uniforms& U, float age, uint col,
             float p = bezier(CURVE_STREAK, t);
             e.offset = from * (1.0 - p);
             float smear = sin(saturate(t / 0.45) * M_PI_F) * (1.0 - t);
-            e.scale = mix(1.0, CM_STREAK_SQUASH, smear);
+            e.scale = float2(1.0, mix(1.0, CM_STREAK_SQUASH, smear));
             e.soften = smear;
             break;
         }
@@ -888,7 +951,18 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
                            const device RowInfo*      rows   [[buffer(2)]],
                            constant Uniforms&         U      [[buffer(3)]])
 {
-    CellInstance ci = cells[iid];
+    // `Keypress → Echo` doubles this draw: the first `cellCount` instances are the warm
+    // ghosts, the rest are the real glyphs. Ghosts come first so the text composites over
+    // them and stays readable, which is the whole claim the variant makes.
+    //
+    // Doubling the *draw* rather than the buffer is what keeps this free: the instance
+    // data is read at `cellIndex`, which is always in range, so no extra bytes are
+    // uploaded and every other variant dispatches exactly what it always did.
+    const bool doubled = (U.keypressVariant == KP_ECHO);
+    const bool isEcho = doubled && iid < U.cellCount;
+    const uint cellIndex = (doubled && !isEcho) ? iid - U.cellCount : iid;
+
+    CellInstance ci = cells[cellIndex];
     GlyphEntry g = glyphs[ci.glyph & 0x00FFFFFFu];
     CellOut out;
 
@@ -907,8 +981,8 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         return out;
     }
 
-    uint col = iid % U.cols;
-    uint row = iid / U.cols;
+    uint col = cellIndex % U.cols;
+    uint row = cellIndex / U.cols;
     RowInfo ri = rows[row];
     float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
 
@@ -945,7 +1019,29 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     float shear = 0.0;
     Entrance e = entranceIdentity();
-    if (committing) {
+    bool ghost = false;
+
+    if (isEcho) {
+        // The expanding ghost. It is a copy of a glyph that has *already arrived*, so it
+        // rides the cell's own birth clock and takes none of the entrance geometry —
+        // scaling one is not the same as scaling the other.
+        float p = saturate(age / (KP_ECHO_DURATION * max(s, 1e-4)));
+        if (!typed || s <= 0.0 || p >= 1.0) {
+            out.position = offscreen();
+            out.uv = 0.0;
+            out.scrambleUvA = 0.0;
+            out.scrambleUvB = 0.0;
+            out.scrambleFrameMix = 0.0;
+            out.scrambleMix = 0.0;
+            out.glow = 0.0;
+            out.soften = 0.0;
+            out.color = 0.0;
+            return out;
+        }
+        e.scale = float2(mix(1.0, KP_ECHO_SCALE, p));
+        e.alpha = KP_ECHO_ALPHA * (1.0 - p);
+        ghost = true;
+    } else if (committing) {
         // Commit owns this row for the length of the flight: its cells were typed long
         // ago, so their own entrance has already finished and would contribute nothing.
         e = commitEntrance(U, commitAge, col, s, shear);
@@ -972,6 +1068,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         && (U.flagsMask & FX_MORPH)
         && rowAnimates
         && !committing   // a row in flight is being carried, not re-resolved
+        && !ghost        // the ghost copies the resolved glyph, never the scramble
         && s > 0.0
         && age < morphEnd * s;
 
@@ -1031,8 +1128,8 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float2 pen = float2(penX(U, col) + ri.dx, ri.y + U.baseline);
     // §4 `Pop` scales about the quad's own centre, so the glyph grows out of where it
     // sits rather than out of the pen.
-    float2 centre = quadOffset + quadSize * 0.5;
-    float2 scaled = centre + (quadOffset - centre) * e.scale;
+    float2 pivot = quadOffset + quadSize * e.anchor;
+    float2 scaled = pivot + (quadOffset - pivot) * e.scale;
     float2 p = pen + scaled + corner * quadSize * e.scale;
     p += e.offset;
     p.y += dy;
@@ -1059,6 +1156,17 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (e.warm > 0.0) {
         // §4 `Heat`: `#ffd0a2 → theme.fg`. Mixed in linear, because `fg` already is.
         fg.rgb = mix(fg.rgb, srgbToLinear(KP_HEAT_COLOR), e.warm);
+    }
+    if (ghost) {
+        // The ghost is its own colour, not a tint of the cell's — a warm copy expanding
+        // off the glyph, per the exploration.
+        //
+        // Deviation, recorded: the exploration calls it an *additive* quad. This pass
+        // blends premultiplied over, and a per-draw blend state would mean a second
+        // pipeline for one variant. On the dark backgrounds this terminal ships, a bright
+        // warm quad at falling alpha reads the same; on a light theme it will read softer
+        // than the reference.
+        fg = float4(srgbToLinear(KP_ECHO_COLOR), 1.0);
     }
     float depth = semanticDepth(U, ri);
     if (depth > 0.0) {

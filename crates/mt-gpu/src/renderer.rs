@@ -194,64 +194,6 @@ fn word_class(c: char) -> WordClass {
 
 /// Inclusive column span of the run of one class around `col`.
 ///
-/// A free function for the reason `find_matches` is one: it is the whole of the
-/// behaviour, and this way it is tested without a GPU.
-fn word_bounds(source: &dyn GridSource, cols: u16, col: u16, row: u16) -> (u16, u16) {
-    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
-    let class = word_class(at(col));
-    let mut first = col;
-    while first > 0 && word_class(at(first - 1)) == class {
-        first -= 1;
-    }
-    let mut last = col;
-    while last + 1 < cols && word_class(at(last + 1)) == class {
-        last += 1;
-    }
-    (first, last)
-}
-
-/// Inclusive column span of a row's content, trailing blanks dropped.
-///
-/// The *visible* row, not a logical line: the screen keeps no soft-wrap flag, so a
-/// wrapped line is several rows here and a triple click takes one of them. Worth knowing
-/// before someone reports it as a bug — it is a missing model field, not a selection one.
-fn line_bounds(source: &dyn GridSource, cols: u16, row: u16) -> Option<(u16, u16)> {
-    let at = |c: u16| source.cell(c, row).map_or(' ', |cell| cell.ch);
-    let last = (0..cols).rev().find(|&c| at(c) != ' ')?;
-    Some((0, last))
-}
-
-/// when the match count passes the high-water mark `out` has already reached.
-fn find_matches(
-    source: &dyn GridSource,
-    query: &[char],
-    cols: u16,
-    rows: u16,
-    cap: usize,
-    out: &mut Vec<(u16, u16, u16)>,
-) {
-    out.clear();
-    if query.is_empty() || query.len() > usize::from(cols) {
-        return;
-    }
-    let last = usize::from(cols) - query.len();
-    for row in 0..rows {
-        for col in 0..=last {
-            let hit = query.iter().enumerate().all(|(i, want)| {
-                source
-                    .cell((col + i) as u16, row)
-                    .map_or(' ', |cell| cell.ch)
-                    .eq_ignore_ascii_case(want)
-            });
-            if hit {
-                out.push((row, col as u16, query.len() as u16));
-                if out.len() >= cap {
-                    return;
-                }
-            }
-        }
-    }
-}
 
 /// Recolours the matched cells' foreground.
 ///
@@ -502,6 +444,8 @@ pub struct Renderer {
     /// that a fresh allocation each time showed up as steady churn.
     deletions_scratch: Vec<Deletion>,
     query_scratch: Vec<char>,
+    /// `Search Panel.dc.html`'s `Options`: the three switches that change results.
+    search_options: crate::search::SearchOptions,
     mouse_scratch: Vec<u8>,
     /// Set until ASCII has been pre-rasterized. Deferred to the first real layout,
     /// because the reachable subpixel buckets depend on the cell width and warming all
@@ -696,6 +640,7 @@ impl Renderer {
             changed_rows_scratch: Vec::new(),
             deletions_scratch: Vec::new(),
             query_scratch: Vec::new(),
+            search_options: crate::search::SearchOptions::default(),
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
@@ -2671,19 +2616,23 @@ impl Renderer {
         let Some(session) = &self.session else {
             return;
         };
-        let mut query = std::mem::take(&mut self.query_scratch);
-        query.clear();
-        query.extend(self.search_query.chars());
-        find_matches(
+        // The pattern is recompiled per refresh rather than cached: it is at most a few
+        // dozen nodes, and caching it would need invalidating on every switch as well as
+        // every keystroke — two states to keep in step for no measurable gain.
+        let pattern = crate::search::Pattern::compile(&self.search_query, self.search_options);
+        let mut line = std::mem::take(&mut self.query_scratch);
+        crate::search::find(
             session,
-            &query,
+            &pattern,
+            self.search_options,
             self.layout.cols,
             self.layout.rows,
             MAX_MATCHES,
             &mut self.matches,
+            &mut line,
         );
-        query.clear();
-        self.query_scratch = query;
+        line.clear();
+        self.query_scratch = line;
         // Output arriving under a live query moves every match, so an index kept from
         // before it would now point at a different hit. Clamping rather than clearing
         // keeps the user roughly where they were walking.
@@ -2895,6 +2844,8 @@ impl Renderer {
         u.reveal_scale = self.reveal_scale;
         u.new_line_variant = self.motion.new_line.code();
         u.keypress_variant = self.motion.keypress.code();
+        // The divider a doubled (`Echo`) glyph draw splits on.
+        u.cell_count = self.cells.len().min(u32::MAX as usize) as u32;
         // §9: reduce motion collapses translate/scale to the opacity component, which the
         // shader reads off `durationScale > 0` plus its own per-variant branch. The scale
         // itself still has to reach zero when the slider does, so `off` is really off.
@@ -3252,7 +3203,14 @@ impl Renderer {
             draw_calls += self.text.encode_decay(&enc, slot, &du);
         }
 
+        // §5's `Smear`, `Phosphor` and `Beam` put extra instances behind the caret. They
+        // are drawn first so the caret itself reads over its own trail, and each is the
+        // same 32-byte inline quad — at most eight of them, which is why this stayed a
+        // loop rather than becoming a buffer.
         if let Some(quad) = self.cursor_quad() {
+            for ghost in self.cursor_ghosts(quad) {
+                draw_calls += self.text.encode_cursor(&enc, ghost, uniforms.viewport);
+            }
             draw_calls += self.text.encode_cursor(&enc, quad, uniforms.viewport);
         }
 
@@ -3341,6 +3299,36 @@ impl Renderer {
     /// EFFECTS §8: a filled block, `cellWidth × cellHeight · 0.86`, sitting
     /// `cellHeight · 0.22` below the row top. Those two add to 1.08, so the block
     /// overhangs the cell bottom by 8 % — the handoff's numbers, kept as given.
+    /// The instances `MOTION_SETTINGS.md` §5 puts *behind* the caret.
+    ///
+    /// `Smear` and `Phosphor` supply a decaying trail of past positions; `Beam` supplies
+    /// one wide leading edge spanning the whole travel. All three are derived from the
+    /// caret quad so they inherit its row, height and colour — a trail that had to
+    /// recompute the row placement could drift off the line the caret is on.
+    fn cursor_ghosts(&self, caret: CursorQuad) -> Vec<CursorQuad> {
+        let l = &self.layout;
+        let mut out = Vec::new();
+
+        if let Some((left, width, alpha)) = self.cursor.beam() {
+            let mut beam = caret;
+            beam.origin[0] = (l.pad_x + left * l.cell_w) as f32;
+            beam.size[0] = (width * l.cell_w) as f32 + caret.size[0];
+            beam.color[3] = alpha.clamp(0.0, 1.0);
+            out.push(beam);
+        }
+
+        for (pos, alpha) in self.cursor.trail() {
+            let mut ghost = caret;
+            ghost.origin[0] = (l.pad_x + pos[0] * l.cell_w) as f32;
+            // The trail follows the caret's own row rather than the stored one: a caret
+            // that has scrolled has already had its row resolved against the row buffer,
+            // and re-deriving it here would need that whole lookup again.
+            ghost.color[3] = alpha.clamp(0.0, 1.0);
+            out.push(ghost);
+        }
+        out
+    }
+
     fn cursor_quad(&self) -> Option<CursorQuad> {
         if !self.cursor.visible() {
             return None;
@@ -3397,6 +3385,24 @@ impl Renderer {
             return None;
         }
 
+        // MOTION_SETTINGS §5's variants that change the caret's *body* rather than only
+        // its path. Each is a departure from the plain rect above, applied here so the
+        // shape logic stays in one place.
+        //
+        // `Squash` stretches along the direction of travel with area preserved, clamped
+        // lower for a bar or underline — a 1.9x stretched 2.5 pt bar is a line across the
+        // row. `Warp` replaces the width outright with the span between its two
+        // independently-travelling edges, which is what makes the caret briefly a
+        // parallelogram.
+        let thin = !matches!(shape, CursorShape::Block);
+        let (along, across) = self.cursor.squash(thin);
+        let mut x = x;
+        let mut size = [size[0] * along, size[1] * across];
+        if let Some((left, width)) = self.cursor.warp_span() {
+            x = l.pad_x + left * l.cell_w + offset[0];
+            size[0] = width * l.cell_w + size[0];
+        }
+
         let fg = self.theme.fg;
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
@@ -3406,7 +3412,7 @@ impl Renderer {
                 lin((fg >> 24) as u8),
                 lin((fg >> 16) as u8),
                 lin((fg >> 8) as u8),
-                1.0,
+                self.cursor.caret_alpha().clamp(0.0, 1.0),
             ],
         })
     }

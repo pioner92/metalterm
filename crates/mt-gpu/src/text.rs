@@ -591,12 +591,22 @@ impl TextResources {
         self.bind_cell_buffers(encoder, slot, cells, uniforms);
 
         encoder.setRenderPipelineState(&self.glyph_pipeline);
+        // `Keypress → Echo` needs a second quad per cell for the expanding ghost. The
+        // instance *data* is untouched — the shader reads at `iid % cellCount` — so this
+        // is a wider dispatch over the same buffer rather than a second upload or a
+        // second pipeline. Every other variant dispatches exactly what it always did.
+        let glyph_instances = if uniforms.keypress_variant == crate::variants::Keypress::Echo.code()
+        {
+            instance_count * 2
+        } else {
+            instance_count
+        };
         unsafe {
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                instance_count,
+                glyph_instances,
             );
         }
 
