@@ -123,7 +123,19 @@ pub struct FontSet {
 
 impl FontSet {
     pub fn new(size: f64, scale: f64) -> Result<Self, FontError> {
-        let regular = Font::new(size, scale)?;
+        Self::from_regular(Font::new(size, scale)?, size, scale)
+    }
+
+    /// A set whose regular face is a specific CoreText weight — 0.3 is semibold, the
+    /// "weight 600" OUTPUT_ELEMENTS §3.1 asks for on pill labels and keycaps.
+    ///
+    /// Bold and italic are still derived by symbolic traits from that face, so a
+    /// semibold set's bold is the family's bold, not a double-weighted cut.
+    pub fn new_weighted(size: f64, scale: f64, weight: f64) -> Result<Self, FontError> {
+        Self::from_regular(Font::new_weighted(size, scale, weight)?, size, scale)
+    }
+
+    fn from_regular(regular: Font, size: f64, scale: f64) -> Result<Self, FontError> {
         let faces: Vec<Font> = Style::ALL
             .iter()
             .map(|style| styled_face(&regular, *style, size, scale))
@@ -296,6 +308,57 @@ fn styled_face(regular: &Font, style: Style, size: f64, scale: f64) -> Font {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::raster::Rasterizer;
+
+    fn ink(font: &Font, c: char) -> u32 {
+        let glyph = font.glyph(c).expect("the face must map the character");
+        let raster = Rasterizer::new()
+            .rasterize(font, glyph, 0)
+            .expect("the glyph must rasterize");
+        raster.coverage.iter().map(|&v| u32::from(v)).sum()
+    }
+
+    /// OUTPUT_ELEMENTS §3.1 and §3.4 want weight 600 for every pill label and keycap.
+    /// `Style` has no weight axis and `STYLES = 4` is baked into fallback `FontId`
+    /// arithmetic, so the UI face asks CoreText for the cut directly instead of becoming
+    /// a fifth style.
+    ///
+    /// Asserted on ink rather than on a name: a descriptor whose family does not match
+    /// resolves to Helvetica *silently*, and a name assertion would not catch a face
+    /// that resolved but came back at the wrong weight.
+    #[test]
+    fn a_weighted_set_gets_a_genuinely_heavier_face() {
+        let regular = FontSet::new(15.0, 2.0).unwrap();
+        let semibold = FontSet::new_weighted(15.0, 2.0, 0.3).unwrap();
+
+        assert_eq!(
+            semibold.primary().family(),
+            regular.primary().family(),
+            "the weighted face must stay in the family — a mismatch resolves to \
+             Helvetica without erroring"
+        );
+        let light = ink(regular.primary(), 'M');
+        let heavy = ink(semibold.primary(), 'M');
+        assert!(
+            heavy > light,
+            "weight 600 must ink more than regular: {heavy} vs {light}"
+        );
+    }
+
+    /// The probe that settled the design: the family is monospaced across cuts, which is
+    /// what makes `textWidth = n × advance` exact for a semibold pill label.
+    #[test]
+    fn weight_does_not_change_the_advance() {
+        let regular = FontSet::new(10.0, 2.0).unwrap();
+        let semibold = FontSet::new_weighted(10.0, 2.0, 0.3).unwrap();
+        let a = regular.primary().text_width("queued");
+        let b = semibold.primary().text_width("queued");
+        assert!(
+            (a - b).abs() < 1e-9,
+            "a semibold label must measure the same as regular: {a} vs {b}"
+        );
+    }
 
     fn set() -> FontSet {
         FontSet::new(15.0, 2.0).expect("no usable monospace font on this system")

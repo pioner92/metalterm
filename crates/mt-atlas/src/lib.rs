@@ -2,6 +2,7 @@
 //! table. CoreText only — no Metal, no AppKit.
 
 pub mod atlas;
+pub mod boxdraw;
 pub mod font;
 pub mod fontset;
 pub mod packer;

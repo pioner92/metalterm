@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::boxdraw;
 use crate::font::Font;
 use crate::fontset::{FontId, FontSet, Style};
 use crate::packer::ShelfPacker;
@@ -26,8 +27,13 @@ pub const BLANK_INDEX: u32 = 0;
 /// two fonts in one atlas without it would silently hand back one font's picture for
 /// the other's character. Adding fallback without adding this field is exactly that
 /// bug.
+/// `set` is load-bearing for the same reason: a `FontId` is an index into one
+/// [`FontSet`], so the 10 pt UI set's font 0 and the grid set's font 0 are different
+/// faces. Without it, a pill label would hand back the grid's picture of the same
+/// character at the wrong size. It costs nothing — the struct already padded to 6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
+    pub set: u8,
     pub font: FontId,
     pub glyph: u16,
     pub bucket: u8,
@@ -41,6 +47,7 @@ pub const MAX_CLUSTER_PARTS: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ClusterKey {
     parts: [(FontId, u16); MAX_CLUSTER_PARTS],
+    set: u8,
     bucket: u8,
 }
 
@@ -105,7 +112,14 @@ pub struct Upload {
 }
 
 pub struct Atlas {
-    fonts: FontSet,
+    /// Set 0 is the grid and is the only metrics authority. Further sets are the UI
+    /// sizes the output-element kit draws pill labels, keycaps and captions at — in the
+    /// *same* texture, because one draw binds one fragment texture.
+    face_sets: Vec<FontSet>,
+    /// `(size bits, weight bits) -> set`, for the classes opened through
+    /// [`Atlas::face_set_for`]. Kept here rather than in each caller: see that method.
+    /// A linear scan over a handful of entries beats hashing two `f64`s.
+    face_keys: Vec<(u64, u64, u8)>,
     rasterizer: Rasterizer,
     /// Texture edge, texels. Square. Injectable so exhaustion is testable without
     /// rasterizing the tens of thousands of glyphs it takes to fill 4096².
@@ -134,7 +148,8 @@ impl Atlas {
 
     pub fn with_size(fonts: FontSet, size: u32) -> Self {
         Self {
-            fonts,
+            face_sets: vec![fonts],
+            face_keys: Vec::new(),
             rasterizer: Rasterizer::new(),
             size,
             packer: ShelfPacker::new(size, size),
@@ -202,7 +217,7 @@ impl Atlas {
         let chars: Vec<char> = SCRAMBLE_ALPHABET.chars().collect();
         let cw = cell_w_px.ceil().max(1.0) as u32;
         let ch = cell_h_px.ceil().max(1.0) as u32;
-        let baseline = (self.fonts.primary().baseline() * self.fonts.primary().scale()).round();
+        let baseline = (self.grid_set().primary().baseline() * self.grid_set().primary().scale()).round();
 
         // A wide glyph like '%' fills its whole advance, so cells cannot simply abut:
         // linear sampling at the shared edge would pull in the neighbour. The gutter is
@@ -217,10 +232,10 @@ impl Atlas {
         // One buffer for the whole strip, so it goes up as a single blit.
         let mut coverage = vec![0u8; (total_w * ch) as usize];
         for (i, &c) in chars.iter().enumerate() {
-            let Some(glyph) = self.fonts.primary().glyph(c) else {
+            let Some(glyph) = self.grid_set().primary().glyph(c) else {
                 continue;
             };
-            let Some(raster) = self.rasterizer.rasterize(self.fonts.primary(), glyph, 0) else {
+            let Some(raster) = self.rasterizer.rasterize(self.grid_set().primary(), glyph, 0) else {
                 continue;
             };
             // Place the glyph where it would sit in a real cell: pen at x = 0, baseline
@@ -273,17 +288,65 @@ impl Atlas {
     /// whose column width depended on which script was on screen would reflow itself
     /// every time a CJK character appeared.
     pub fn font(&self) -> &Font {
-        self.fonts.primary()
+        self.grid_set().primary()
     }
 
     pub fn fonts(&self) -> &FontSet {
-        &self.fonts
+        self.grid_set()
+    }
+
+    /// The face set behind a size class. Callers measure element labels through this —
+    /// `textWidth` must come from the face the label will actually be drawn in.
+    ///
+    /// An id this atlas does not have falls back to the grid's own set, matching what
+    /// [`Self::face_set_for`] does when a face cannot be built: element text at the wrong
+    /// size, rather than a panic in the middle of a frame.
+    pub fn face_set(&self, set: u8) -> &FontSet {
+        self.face_sets
+            .get(usize::from(set))
+            .unwrap_or_else(|| self.grid_set())
+    }
+
+    /// The size class for `(size, weight)`, opening it on first use.
+    ///
+    /// Keyed **on the atlas**, which is the thing that owns the pictures. One `Atlas` is
+    /// shared by every terminal at the same font size and backing scale, so a table kept
+    /// per caller meant each tab opened its own `FontSet` for the same 10 pt label and
+    /// rasterized its own duplicate copies of the same glyphs into the one 4096² sheet —
+    /// exactly what sharing the atlas exists to avoid. It also grew without bound: a
+    /// caller that dropped its table on a font change came back to the *same cached*
+    /// atlas and opened everything again, until the 256 the id has room for ran out.
+    pub fn face_set_for(&mut self, size: f64, weight: f64) -> Result<u8, crate::FontError> {
+        // Exact bits: two sizes that differ below f64 rounding are the same face.
+        let (s, w) = (size.to_bits(), weight.to_bits());
+        if let Some(&(.., set)) = self.face_keys.iter().find(|&&(a, b, _)| a == s && b == w) {
+            return Ok(set);
+        }
+        let scale = self.grid_set().primary().scale();
+        let set = self.add_face_set(FontSet::new_weighted(size, scale, weight)?);
+        self.face_keys.push((s, w, set));
+        Ok(set)
+    }
+
+    /// Opens another size class in this atlas and returns its id.
+    ///
+    /// Costs one `FontSet` (~23 ms, a few KB) and **no texture** — the pictures land in
+    /// the same 4096² sheet the grid uses, which is what lets one draw sample both.
+    ///
+    /// Prefer [`Self::face_set_for`], which will not open the same class twice.
+    pub fn add_face_set(&mut self, fonts: FontSet) -> u8 {
+        self.face_sets.push(fonts);
+        u8::try_from(self.face_sets.len() - 1).expect("at most 256 size classes")
+    }
+
+    fn grid_set(&self) -> &FontSet {
+        &self.face_sets[0]
     }
 
     /// Resolution memoizes, so it needs `&mut`. Exposed for callers that must know
     /// *which* font a character landed in rather than just its atlas index.
     pub fn fonts_mut(&mut self) -> &mut FontSet {
-        &mut self.fonts
+        &mut self.face_sets[0]
     }
 
     /// Splits a device-pixel x into the whole-pixel pen position and the subpixel
@@ -305,10 +368,82 @@ impl Atlas {
     ///
     /// Characters with no glyph, and glyphs with no ink, resolve to `BLANK_INDEX`.
     pub fn index_for(&mut self, c: char, style: Style, bucket: u8) -> u32 {
-        let Some(resolved) = self.fonts.resolve(c, style) else {
+        self.index_for_in(0, c, style, bucket)
+    }
+
+    /// As [`Self::index_for`], but in a size class opened by [`Self::add_face_set`].
+    pub fn index_for_in(&mut self, set: u8, c: char, style: Style, bucket: u8) -> u32 {
+        if boxdraw::is_synthesised(c) {
+            return self.index_for_synthesised(set, c);
+        }
+        let Some(resolved) = self.face_sets[usize::from(set)].resolve(c, style) else {
             return BLANK_INDEX;
         };
-        self.index_for_glyph(resolved.font, resolved.glyph, bucket)
+        self.index_for_glyph_in(set, resolved.font, resolved.glyph, bucket)
+    }
+
+    /// The index for a box-drawing or block character, drawn from the cell rectangle
+    /// rather than taken from the font — see [`crate::boxdraw`] for why the font's own
+    /// outlines cannot be used.
+    ///
+    /// Keyed under the real `set`, so a size class or backing scale that opened its own
+    /// face set gets its own bitmaps and a stale one is impossible. `font` is 0 and
+    /// meaningless; the discriminator is `bucket`, which is [`SUBPIXEL_BUCKETS`] — a
+    /// value no rasterized entry can hold, because those are all taken modulo it.
+    /// Subpixel variants would be pointless here anyway: the picture is cell-sized and
+    /// lands on a whole-pixel pen.
+    fn index_for_synthesised(&mut self, set: u8, c: char) -> u32 {
+        let key = GlyphKey {
+            set,
+            font: 0,
+            glyph: c as u16,
+            bucket: SUBPIXEL_BUCKETS,
+        };
+        if let Some(&index) = self.map.get(&key) {
+            return index;
+        }
+        let index = self
+            .synthesise(set, c)
+            .map_or(BLANK_INDEX, |raster| self.pack_raster(raster));
+        self.map.insert(key, index);
+        index
+    }
+
+    /// Draws one synthesised cell into a padded coverage bitmap.
+    ///
+    /// The one-pixel transparent border mirrors what [`crate::raster`] gives every other
+    /// glyph. The packer packs tight, and these bitmaps carry ink right up to their own
+    /// edge, so without the border a neighbour in the atlas could bleed across the seam
+    /// under linear filtering — the exact artefact this whole path exists to remove.
+    fn synthesise(&self, set: u8, c: char) -> Option<RasterGlyph> {
+        let font = self.face_sets[usize::from(set)].primary();
+        let scale = font.scale();
+        let (w, h) = boxdraw::cell_size(c, font.cell_width() * scale, font.cell_height() * scale);
+        let cell = boxdraw::render(c, w, h)?;
+
+        let (padded_w, padded_h) = (w + 2, h + 2);
+        let mut coverage = vec![0u8; (padded_w as usize) * (padded_h as usize)];
+        for row in 0..h {
+            let src = (row * w) as usize;
+            let dst = ((row + 1) * padded_w + 1) as usize;
+            coverage[dst..dst + w as usize].copy_from_slice(&cell[src..src + w as usize]);
+        }
+
+        // The pen sits on the baseline; the cell starts a baseline above it. `baseline`
+        // is snapped to the device grid at construction, so this is a whole pixel and
+        // the bitmap lands texel-aligned — which is what keeps a hard edge hard.
+        let top = font.baseline() * scale;
+        debug_assert!(
+            (top - top.round()).abs() < 1e-9,
+            "baseline {top} is not on the device grid; box drawing would resample"
+        );
+        Some(RasterGlyph {
+            coverage,
+            width: padded_w,
+            height: padded_h,
+            left: -1,
+            top: -(top.round() as i32) - 1,
+        })
     }
 
     /// The index for a base character carrying combining marks, rasterized as one
@@ -324,13 +459,19 @@ impl Atlas {
         style: Style,
         bucket: u8,
     ) -> u32 {
-        let Some(resolved) = self.fonts.resolve(base, style) else {
+        // A box-drawing base is synthesised whatever it is carrying. Nothing in the range
+        // takes combining marks, so dropping them costs no picture anyone would notice.
+        if boxdraw::is_synthesised(base) {
+            return self.index_for_synthesised(0, base);
+        }
+        let Some(resolved) = self.face_sets[0].resolve(base, style) else {
             return BLANK_INDEX;
         };
         let bucket = bucket % SUBPIXEL_BUCKETS;
 
         let mut key = ClusterKey {
             parts: [(0, 0); MAX_CLUSTER_PARTS],
+            set: 0,
             bucket,
         };
         key.parts[0] = (resolved.font, resolved.glyph);
@@ -340,7 +481,7 @@ impl Atlas {
                 break;
             }
             // A mark the primary family lacks cascades like any other character.
-            if let Some(part) = self.fonts.resolve(mark, style) {
+            if let Some(part) = self.face_sets[0].resolve(mark, style) {
                 key.parts[count] = (part.font, part.glyph);
                 count += 1;
             }
@@ -360,7 +501,7 @@ impl Atlas {
     fn pack_cluster(&mut self, parts: &[(FontId, u16)], bucket: u8) -> u32 {
         let fonts: Vec<(&Font, u16)> = parts
             .iter()
-            .map(|&(font, glyph)| (self.fonts.font(font), glyph))
+            .map(|&(font, glyph)| (self.face_sets[0].font(font), glyph))
             .collect();
         let Some(raster) = self.rasterizer.rasterize_cluster(&fonts, bucket) else {
             return BLANK_INDEX;
@@ -372,7 +513,12 @@ impl Atlas {
     }
 
     pub fn index_for_glyph(&mut self, font: FontId, glyph: u16, bucket: u8) -> u32 {
+        self.index_for_glyph_in(0, font, glyph, bucket)
+    }
+
+    pub fn index_for_glyph_in(&mut self, set: u8, font: FontId, glyph: u16, bucket: u8) -> u32 {
         let key = GlyphKey {
+            set,
             font,
             glyph,
             bucket: bucket % SUBPIXEL_BUCKETS,
@@ -383,7 +529,7 @@ impl Atlas {
 
         let Some(raster) = self
             .rasterizer
-            .rasterize(self.fonts.font(font), glyph, key.bucket)
+            .rasterize(self.face_sets[usize::from(set)].font(font), glyph, key.bucket)
         else {
             self.map.insert(key, BLANK_INDEX);
             return BLANK_INDEX;
@@ -502,6 +648,181 @@ mod tests {
 
     fn atlas() -> Atlas {
         Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    /// Box drawing must not reach the font cascade at all. The check is on the entry's
+    /// size: the font's `│` is 22.8 pt of ink in a 24 pt cell, so a picture that is
+    /// exactly the cell plus its border can only have come from the synthesiser.
+    #[test]
+    fn a_box_character_is_synthesised_at_the_cell_size() {
+        let mut atlas = atlas();
+        let index = atlas.index_for('│', Style::Regular, 0);
+        assert_ne!(index, BLANK_INDEX, "`│` drew nothing");
+        let entry = atlas.entries()[index as usize];
+        let font = atlas.font();
+        let cell = [
+            (font.cell_width() * font.scale()).ceil() as f32 + 2.0,
+            (font.cell_height() * font.scale()).ceil() as f32 + 2.0,
+        ];
+        assert_eq!(
+            entry.size, cell,
+            "`│` is {:?}, not the cell {cell:?} — it came from the font",
+            entry.size
+        );
+    }
+
+    /// The quad has to start at the cell's top edge, not at the ink's. Getting this
+    /// wrong shifts every box glyph by a few pixels and no coverage test would see it.
+    #[test]
+    fn a_synthesised_quad_starts_at_the_cell_top() {
+        let mut atlas = atlas();
+        let index = atlas.index_for('─', Style::Regular, 0);
+        let entry = atlas.entries()[index as usize];
+        let baseline_px = atlas.font().baseline() * atlas.font().scale();
+        assert_eq!(
+            entry.offset,
+            [-1.0, -(baseline_px as f32) - 1.0],
+            "the cell top is a baseline above the pen, less the one-pixel border"
+        );
+    }
+
+    /// Subpixel variants would be waste: the picture is cell-sized and the pen is always
+    /// a whole pixel, so all three buckets have to be one entry.
+    #[test]
+    fn a_box_character_has_no_subpixel_variants() {
+        let mut atlas = atlas();
+        let first = atlas.index_for('┼', Style::Regular, 0);
+        for bucket in 1..SUBPIXEL_BUCKETS {
+            assert_eq!(atlas.index_for('┼', Style::Regular, bucket), first);
+        }
+        assert_eq!(
+            atlas.index_for('┼', Style::Bold, 0),
+            first,
+            "weight cannot change a shape the font never supplied — programs ask for a \
+             heavy rule with `┃`, not with SGR 1"
+        );
+    }
+
+    #[test]
+    fn box_characters_are_rasterized_once_and_kept_apart() {
+        let mut atlas = atlas();
+        let before = atlas.rasterized();
+        let vertical = atlas.index_for('│', Style::Regular, 0);
+        let horizontal = atlas.index_for('─', Style::Regular, 0);
+        assert_ne!(vertical, horizontal);
+        assert_eq!(atlas.rasterized(), before + 2);
+        assert_eq!(atlas.index_for('│', Style::Regular, 0), vertical);
+        assert_eq!(atlas.rasterized(), before + 2, "the second ask re-rasterized");
+    }
+
+    /// A second size class draws its own bitmaps. Without `set` in the key the 10 pt UI
+    /// text would be handed the grid's pictures, which is the same bug the field was
+    /// added for.
+    #[test]
+    fn each_size_class_gets_its_own_box_bitmaps() {
+        let mut atlas = atlas();
+        let ui = atlas.add_face_set(FontSet::new(10.0, 2.0).expect("no usable monospace font"));
+        let grid = atlas.index_for('│', Style::Regular, 0);
+        let small = atlas.index_for_in(ui, '│', Style::Regular, 0);
+        assert_ne!(grid, small);
+        assert!(
+            atlas.entries()[small as usize].size[1] < atlas.entries()[grid as usize].size[1],
+            "the 10 pt cell is shorter than the 15 pt one"
+        );
+    }
+
+    /// The UI text of OUTPUT_ELEMENTS — pill labels at 10 pt, captions at 9.5 — is a
+    /// second size in the *same* texture. A second `Atlas` would mean a second 16 MB
+    /// allocation and a second fragment-texture binding, which one draw cannot have.
+    #[test]
+    fn a_second_face_set_rasterizes_the_same_character_at_its_own_size() {
+        let mut atlas = atlas();
+        let ui = atlas.add_face_set(FontSet::new(10.0, 2.0).unwrap());
+        assert_ne!(ui, 0, "the grid keeps set 0");
+
+        let grid_index = atlas.index_for('M', Style::Regular, 0);
+        let ui_index = atlas.index_for_in(ui, 'M', Style::Regular, 0);
+
+        assert_ne!(
+            grid_index, ui_index,
+            "one entry per (set, font, glyph, bucket) — without `set` in the key the \
+             10 pt 'M' would hand back the 15 pt picture"
+        );
+        let entries = atlas.entries();
+        assert!(
+            entries[ui_index as usize].size[1] < entries[grid_index as usize].size[1],
+            "the 10 pt 'M' must rasterize shorter than the 15 pt one: {:?} vs {:?}",
+            entries[ui_index as usize].size,
+            entries[grid_index as usize].size
+        );
+    }
+
+    /// The size-class table belongs to the atlas, so two callers asking for the same
+    /// 10 pt label face get the **same** class.
+    ///
+    /// This is the whole of the shared-atlas invariant for element text: one `Atlas` is
+    /// shared by every terminal at a font size, and a table kept per caller had each tab
+    /// opening its own `FontSet` and rasterizing its own copies of the same glyphs into
+    /// the one sheet. Repeated asks also had nowhere to stop, and the id is a `u8`.
+    #[test]
+    fn a_size_class_is_opened_once_however_many_callers_ask() {
+        let mut atlas = atlas();
+        let first = atlas.face_set_for(10.0, 0.3).expect("no usable face");
+        let sets = atlas.face_sets.len();
+
+        for _ in 0..300 {
+            assert_eq!(atlas.face_set_for(10.0, 0.3).unwrap(), first);
+        }
+        assert_eq!(
+            atlas.face_sets.len(),
+            sets,
+            "asking again opened another class; 300 asks would have overflowed the id"
+        );
+
+        assert_ne!(
+            atlas.face_set_for(9.5, 0.3).unwrap(),
+            first,
+            "a different size has to be a different class"
+        );
+        assert_ne!(
+            atlas.face_set_for(10.0, 0.0).unwrap(),
+            first,
+            "a different weight has to be a different class"
+        );
+    }
+
+    /// A set id this atlas does not have must not panic mid-frame.
+    #[test]
+    fn an_unknown_size_class_falls_back_to_the_grid() {
+        let atlas = atlas();
+        assert_eq!(
+            atlas.face_set(200).primary().size(),
+            atlas.font().size(),
+            "an out-of-range class did not fall back to the grid's own"
+        );
+    }
+
+    /// Asking twice must not rasterize twice — the second set is memoized like the
+    /// first, or every element redraw would repack the atlas.
+    #[test]
+    fn a_second_face_set_memoizes_like_the_first() {
+        let mut atlas = atlas();
+        let ui = atlas.add_face_set(FontSet::new(10.0, 2.0).unwrap());
+
+        let first = atlas.index_for_in(ui, 'M', Style::Regular, 0);
+        let before = atlas.rasterized();
+        let second = atlas.index_for_in(ui, 'M', Style::Regular, 0);
+
+        assert_eq!(first, second);
+        assert_eq!(before, atlas.rasterized(), "the second ask rasterized again");
+    }
+
+    /// The size class is free: `font` + `glyph` + `bucket` is 5 bytes in a struct that
+    /// aligns to 2, so `set` lands in padding that was already being paid for.
+    #[test]
+    fn the_size_class_costs_no_bytes_in_the_key() {
+        assert_eq!(size_of::<GlyphKey>(), 6);
+        assert_eq!(align_of::<GlyphKey>(), 2);
     }
 
     #[test]

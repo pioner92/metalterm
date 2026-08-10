@@ -62,6 +62,64 @@ impl Font {
         Err(FontError::NoneAvailable)
     }
 
+    /// Loads the first face in the fallback chain at a **CoreText weight** — 0.0 is
+    /// regular, 0.3 is semibold, 0.4 is bold.
+    ///
+    /// This is how OUTPUT_ELEMENTS §3.1's "weight 600" is served without adding a fifth
+    /// [`Style`](crate::Style): `STYLES` is baked into fallback `FontId` arithmetic, and
+    /// a fifth face would renumber every id already baked into a `GlyphKey`.
+    pub fn new_weighted(size: f64, scale: f64, weight: f64) -> Result<Self, FontError> {
+        for name in FALLBACK_CHAIN {
+            if let Ok(font) = Self::with_family_weighted(name, size, scale, weight) {
+                return Ok(font);
+            }
+        }
+        Err(FontError::NoneAvailable)
+    }
+
+    fn with_family_weighted(
+        name: &str,
+        size: f64,
+        scale: f64,
+        weight: f64,
+    ) -> Result<Self, FontError> {
+        use core_foundation::base::TCFType;
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+        use core_text::font::new_from_descriptor;
+        use core_text::font_descriptor::{
+            kCTFontFamilyNameAttribute, kCTFontTraitsAttribute, kCTFontWeightTrait,
+            new_from_attributes,
+        };
+
+        let traits = CFDictionary::from_CFType_pairs(&[(
+            unsafe { CFString::wrap_under_get_rule(kCTFontWeightTrait) },
+            CFNumber::from(weight).as_CFType(),
+        )]);
+        let attributes = CFDictionary::from_CFType_pairs(&[
+            (
+                unsafe { CFString::wrap_under_get_rule(kCTFontFamilyNameAttribute) },
+                CFString::new(name).as_CFType(),
+            ),
+            (
+                unsafe { CFString::wrap_under_get_rule(kCTFontTraitsAttribute) },
+                traits.as_CFType(),
+            ),
+        ]);
+        let ct = new_from_descriptor(&new_from_attributes(&attributes), size);
+
+        // Descriptor matching never fails — an unknown family comes back as Helvetica,
+        // measured on this machine. So the family is verified, exactly as
+        // `with_family` verifies the name-based path.
+        let family = ct.family_name();
+        if !family_matches(name, &family) {
+            return Err(FontError::NoneAvailable);
+        }
+
+        Ok(Self::from_ct(ct, family, size, scale))
+    }
+
     pub fn with_family(name: &str, size: f64, scale: f64) -> Result<Self, FontError> {
         let ct = core_text::font::new_from_name(name, size).map_err(|_| FontError::NoneAvailable)?;
 
@@ -192,6 +250,36 @@ impl Font {
         (ok && glyphs[0] != 0).then_some(glyphs[0])
     }
 
+    /// Width of `text` in points on this face — `textWidth(label, size, weight)` from
+    /// OUTPUT_ELEMENTS §3, which every pill, keycap and caption width derives from.
+    ///
+    /// This is a real measurement, not `len() * cell_width`: the UI face is a different
+    /// size from the grid's, and a wide CJK glyph genuinely advances two cells. Chars
+    /// the face cannot measure — anything outside the BMP, or unmapped — fall back to
+    /// one cell, which is what the grid would give them anyway.
+    ///
+    /// Cost is two CoreText calls per char. Callers measure when an element's payload is
+    /// built, never per frame.
+    pub fn text_width(&self, text: &str) -> f64 {
+        text.chars().map(|c| self.advance(c)).sum()
+    }
+
+    /// Advance of one character in points. Chars the face cannot measure fall back to
+    /// one cell — the pen must keep moving whatever it is asked to draw.
+    ///
+    /// ASCII short-circuits to `cell_width` without touching CoreText. Every face in
+    /// `FALLBACK_CHAIN` is monospaced, so for ASCII the two answers are identical —
+    /// `tests::the_font_is_monospace` is what pins that. It matters because the element
+    /// kit lays text out on the frame clock, and `advance_of` is two FFI calls a
+    /// character: for a 20-character label that is 40 calls a frame against zero.
+    #[inline]
+    pub fn advance(&self, c: char) -> f64 {
+        if c.is_ascii() {
+            return self.cell_width;
+        }
+        advance_of(&self.ct, c).unwrap_or(self.cell_width)
+    }
+
     pub fn bounding_rect(&self, glyph: u16) -> CGRect {
         self.ct
             .get_bounding_rects_for_glyphs(kCTFontDefaultOrientation, &[glyph])
@@ -264,6 +352,43 @@ mod tests {
                 "{c:?} advances {a}, but 'M' advances {m} — the font is not monospace"
             );
         }
+    }
+
+    /// `textWidth(label, size, weight)` is what every pill, keycap and caption width in
+    /// OUTPUT_ELEMENTS §3 is derived from. The grid has never needed it — everything is
+    /// `pad_x + col * cell_w` — so it is measured here rather than assumed.
+    #[test]
+    fn text_width_measures_the_face_it_is_asked_about() {
+        let font = Font::new(15.0, 2.0).unwrap();
+        assert_eq!(font.text_width(""), 0.0, "an empty label has no width");
+        // The design font is monospaced, so this is exact, not approximate.
+        assert!(
+            (font.text_width("MMM") - font.cell_width() * 3.0).abs() < 1e-9,
+            "three cells wide: got {}, cell_width {}",
+            font.text_width("MMM"),
+            font.cell_width()
+        );
+    }
+
+    /// The point of the API: a 10 pt UI face must not report the 15 pt grid's width.
+    /// Reusing `cell_width` for element labels would make every pill the wrong size.
+    #[test]
+    fn text_width_scales_with_the_font_size() {
+        let grid = Font::new(15.0, 2.0).unwrap();
+        let ui = Font::new(10.0, 2.0).unwrap();
+        let label = "queued";
+        assert!(
+            ui.text_width(label) < grid.text_width(label),
+            "10 pt measured {} but 15 pt measured {}",
+            ui.text_width(label),
+            grid.text_width(label)
+        );
+        // Monospace: the ratio is the size ratio, within the font's own rounding.
+        let ratio = ui.text_width(label) / grid.text_width(label);
+        assert!(
+            (ratio - 10.0 / 15.0).abs() < 0.01,
+            "width should scale with size, ratio was {ratio}"
+        );
     }
 
     #[test]
