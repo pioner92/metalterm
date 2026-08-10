@@ -556,6 +556,13 @@ pub struct Renderer {
     /// panel drawn into it would be erased by the next line of output.
     top: DrawList,
     top_generation: u64,
+    git_watcher: mt_core::GitStatusWatcher,
+    git_status: mt_core::GitStatus,
+    /// Set whenever something the status bar draws has changed — a new git status, a new
+    /// `cwd`, a resize, or a theme change — and cleared once `rebuild_overlay_layer` has
+    /// redrawn it. Kept separate from `top_generation` because the status bar must repaint
+    /// even while the settings overlay is closed and its own revision never changes.
+    status_bar_dirty: bool,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -726,6 +733,9 @@ impl Renderer {
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
+            git_watcher: mt_core::GitStatusWatcher::new(),
+            git_status: mt_core::GitStatus::default(),
+            status_bar_dirty: true,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1096,6 +1106,7 @@ impl Renderer {
         self.grid_dirty = true;
         self.mark_dirty();
         self.overlay.touch();
+        self.status_bar_dirty = true;
     }
 
     /// Regrid (§6): a new grid font size rebuilds the atlas, re-lays out the grid and
@@ -1194,6 +1205,7 @@ impl Renderer {
             write_column_buckets(&layout, &mut self.column_buckets);
             self.layout = layout;
             self.mark_dirty();
+            self.status_bar_dirty = true;
         }
         let size = self.win_size();
         // Hold the child at its old geometry until the drag ends.
@@ -1904,6 +1916,18 @@ impl Renderer {
             self.batches = session.batches;
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
+        }
+
+        if let Some(session) = &self.session {
+            if let Some(cwd) = session.term().state.cwd.as_deref() {
+                self.git_watcher.set_cwd(cwd);
+            }
+        }
+        if let Some(status) = self.git_watcher.poll() {
+            if status != self.git_status {
+                self.git_status = status;
+                self.status_bar_dirty = true;
+            }
         }
 
         // Output that pushed lines into history moved the content the viewport is
@@ -3151,30 +3175,70 @@ impl Renderer {
     /// with a settled selection leaves every slot holding the generation it already has,
     /// and [`InstanceRing::sync`](crate::text) returns without writing a byte.
     fn rebuild_overlay_layer(&mut self, now: f64) {
-        if self.overlay.revision() == self.top_generation {
+        let overlay_revision = self.overlay.revision();
+        if overlay_revision == self.top_generation && !self.status_bar_dirty {
             return;
         }
-        self.top_generation = self.overlay.revision();
-        if !self.overlay.is_visible() {
-            self.top.clear();
-            return;
-        }
-        // Four disjoint fields, borrowed at once — no `mem::take` dance, which here would
-        // have meant building a whole second `Overlay` (and re-reading the settings file)
-        // on every rebuild.
+        self.top_generation = overlay_revision;
+        self.top.clear();
+
         let atlas = Rc::clone(&self.atlas_handle.atlas);
         let mut atlas = atlas.borrow_mut();
-        self.overlay.build(
-            &mut atlas,
-            &mut self.ui_faces,
-            &mut self.top,
-            &self.theme,
-            self.layout.viewport,
+
+        // The status bar is chrome, not overlay content — it draws whether or not the
+        // settings panel is open, so it comes before the early return the panel used to
+        // gate everything on.
+        self.draw_status_bar(&mut atlas);
+        self.status_bar_dirty = false;
+
+        if self.overlay.is_visible() {
+            // Four disjoint fields, borrowed at once — no `mem::take` dance, which here
+            // would have meant building a whole second `Overlay` (and re-reading the
+            // settings file) on every rebuild.
+            self.overlay.build(
+                &mut atlas,
+                &mut self.ui_faces,
+                &mut self.top,
+                &self.theme,
+                self.layout.viewport,
+                self.layout.scale,
+                self.ui_zoom,
+                now,
+                self.clock.time_ms(),
+            );
+        }
+    }
+
+    /// `SESSION.md` §7. Draws into `self.top`, the same arbitrary-x chrome layer the
+    /// settings overlay uses, so it needs no second GPU sync path.
+    fn draw_status_bar(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let (top, height) = self.layout.status_bar_band();
+        let rect = crate::elements::kit::Rect {
+            x: 0.0,
+            y: top,
+            w: self.layout.viewport[0],
+            h: height,
+        };
+        let path = self
+            .session
+            .as_ref()
+            .and_then(|s| s.term().state.cwd.as_deref())
+            .unwrap_or("");
+        let model = crate::elements::statusbar::SessionStatus {
+            path,
+            branch: &self.git_status.branch,
+            added: self.git_status.added,
+            modified: self.git_status.modified,
+            untracked: self.git_status.untracked,
+            ahead: self.git_status.ahead,
+        };
+        let m = crate::elements::kit::Metrics::new(
             self.layout.scale,
-            self.ui_zoom,
-            now,
-            self.clock.time_ms(),
+            6.0 * self.layout.scale,
+            16.0 * self.layout.scale,
         );
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        crate::elements::statusbar::draw(&mut kit, rect, &model);
     }
 
     /// Encodes and presents one already-prepared frame. `now` is the display link's

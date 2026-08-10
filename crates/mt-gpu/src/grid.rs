@@ -311,7 +311,16 @@ pub const TITLEBAR_POINTS: f64 = 40.0;
 // AppKit lays out its native tab strip itself. Reserving space here too leaves an
 // empty 36 pt band whenever the strip is hidden (the common single-tab case).
 pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS;
-pub const CHROME_BOTTOM_POINTS: f64 = 0.0;
+
+/// Height of the git status bar reserved at the foot of the window, in points
+/// (`SESSION.md` §7: "28 pt, fill `--bg0`...").
+pub const STATUS_BAR_POINTS: f64 = 28.0;
+
+// SESSION.md §7's status bar sits below the input card. `GridLayout::new` adds the
+// card's own band on top of this, and `card_band()`'s `chrome_bottom.max(height)` is
+// exactly what stacks the card directly above this band rather than overlapping it —
+// no further geometry change needed for the stacking to be correct.
+pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 
 /// Rows the pinned input card reserves at the foot of the window.
 ///
@@ -488,6 +497,14 @@ impl GridLayout {
         let height = card_band_points(self.cell_h / self.scale) * self.scale;
         let top = self.viewport[1] - self.chrome_bottom.max(height);
         (top.round(), height.round())
+    }
+
+    /// The status bar's band, device pixels, as `(top, height)` — `SESSION.md` §7.
+    #[must_use]
+    pub fn status_bar_band(&self) -> (f64, f64) {
+        let height = (STATUS_BAR_POINTS * self.scale).round();
+        let top = (self.viewport[1] - height).round();
+        (top, height)
     }
 
     /// Where the card's text sits, device pixels: the band inset by its own padding.
@@ -739,6 +756,19 @@ mod tests {
     fn anchoring_disabled_never_moves_the_feed() {
         let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
         assert_eq!(layout.feed_anchor_shift(1, false), 0.0);
+    }
+
+    #[test]
+    fn the_status_bar_sits_below_the_input_card_with_no_overlap() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        let (card_top, card_height) = layout.card_band();
+        let (bar_top, _bar_height) = layout.status_bar_band();
+        assert!(
+            (card_top + card_height - bar_top).abs() < 1.0,
+            "the card's bottom edge ({}) should meet the status bar's top ({})",
+            card_top + card_height,
+            bar_top
+        );
     }
 
     /// §5: an inline object occupies whole grid rows, and the row has to say so. The
