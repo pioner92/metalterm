@@ -311,7 +311,16 @@ pub const TITLEBAR_POINTS: f64 = 40.0;
 // AppKit lays out its native tab strip itself. Reserving space here too leaves an
 // empty 36 pt band whenever the strip is hidden (the common single-tab case).
 pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS;
-pub const CHROME_BOTTOM_POINTS: f64 = 0.0;
+
+/// Height of the git status bar reserved at the foot of the window, in points
+/// (`SESSION.md` §7: "28 pt, fill `--bg0`...").
+pub const STATUS_BAR_POINTS: f64 = 28.0;
+
+// SESSION.md §7's status bar sits below the input card. `GridLayout::new` adds the
+// card's own band on top of this, and `card_band()`'s `chrome_bottom.max(height)` is
+// exactly what stacks the card directly above this band rather than overlapping it —
+// no further geometry change needed for the stacking to be correct.
+pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 
 /// Rows the pinned input card reserves at the foot of the window.
 ///
@@ -320,8 +329,11 @@ pub const CHROME_BOTTOM_POINTS: f64 = 0.0;
 /// user typed, which is worse than clipping the continuation. The card clips.
 pub const CARD_ROWS: f64 = 1.0;
 
-/// Breathing room above and below the card's text, in points.
-pub const CARD_PAD_POINTS: f64 = 6.0;
+/// Breathing room above and below the card's text, in points (`SESSION.md` §6: "Padding
+/// 14 / 28 / 18" — top / sides / bottom; the sides are already `PAD_X_POINTS`/
+/// `PAD_RIGHT_POINTS`, so only top and bottom need their own constant here).
+pub const CARD_TOP_PAD_POINTS: f64 = 14.0;
+pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
 
 /// The band the card occupies, in points, for a given cell height in points.
 ///
@@ -330,7 +342,7 @@ pub const CARD_PAD_POINTS: f64 = 6.0;
 /// reads as motion if the card sits somewhere the row does not.
 #[must_use]
 pub fn card_band_points(cell_h_points: f64) -> f64 {
-    cell_h_points * CARD_ROWS + CARD_PAD_POINTS * 2.0
+    cell_h_points * CARD_ROWS + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS
 }
 
 /// Geometry of the grid for one drawable size and font.
@@ -458,6 +470,26 @@ impl GridLayout {
         (self.pad_y + f64::from(row) * self.cell_h).round()
     }
 
+    /// Vertical offset added to every feed row so a short buffer sits on the input dock
+    /// instead of floating under the titlebar (`SESSION.md` §5, §1.3).
+    ///
+    /// `used_rows` is how many of `self.rows` the live screen has actually written — the
+    /// caller passes the cursor's row plus one. The rows below it, still blank, become the
+    /// offset: as each new row arrives `used_rows` grows by one and the offset shrinks by
+    /// exactly one cell height, which is §1.3's "every arriving row lifts the feed by
+    /// exactly its own height" with no extra bookkeeping.
+    ///
+    /// `anchor_enabled` is the caller's job, not this function's — it must be false once the
+    /// view has ever scrolled, is scrolled back, or the alternate screen owns the grid, none
+    /// of which this pure geometry function can see.
+    #[must_use]
+    pub fn feed_anchor_shift(&self, used_rows: u16, anchor_enabled: bool) -> f32 {
+        if !anchor_enabled {
+            return 0.0;
+        }
+        f32::from(self.rows.saturating_sub(used_rows)) * self.cell_h as f32
+    }
+
     /// The pinned input card's band, device pixels, as `(top, height)`.
     ///
     /// It is the reservation `new` took off the bottom, so it is below every grid row by
@@ -470,11 +502,19 @@ impl GridLayout {
         (top.round(), height.round())
     }
 
+    /// The status bar's band, device pixels, as `(top, height)` — `SESSION.md` §7.
+    #[must_use]
+    pub fn status_bar_band(&self) -> (f64, f64) {
+        let height = (STATUS_BAR_POINTS * self.scale).round();
+        let top = (self.viewport[1] - height).round();
+        (top, height)
+    }
+
     /// Where the card's text sits, device pixels: the band inset by its own padding.
     #[must_use]
     pub fn card_row_y(&self) -> f64 {
         let (top, _) = self.card_band();
-        (top + CARD_PAD_POINTS * self.scale).round()
+        (top + CARD_TOP_PAD_POINTS * self.scale).round()
     }
 
     pub fn uniforms(&self) -> Uniforms {
@@ -690,6 +730,56 @@ mod tests {
 
     fn atlas() -> Atlas {
         Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    #[test]
+    fn a_short_buffer_anchors_to_the_card_not_the_titlebar() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        let used_rows = 3;
+        let shift = layout.feed_anchor_shift(used_rows, true);
+        let expected = f32::from(layout.rows - used_rows) * layout.cell_h as f32;
+        assert_eq!(shift, expected, "unused rows below the buffer must become the offset");
+        assert!(shift > 0.0, "a 3-line buffer in a full window has rows to spare");
+    }
+
+    #[test]
+    fn a_full_buffer_anchors_to_nothing() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        assert_eq!(layout.feed_anchor_shift(layout.rows, true), 0.0);
+    }
+
+    #[test]
+    fn a_buffer_taller_than_the_viewport_never_anchors_negative() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        // saturating_sub: more used rows than exist must clamp to zero, not wrap.
+        assert_eq!(layout.feed_anchor_shift(layout.rows + 50, true), 0.0);
+    }
+
+    #[test]
+    fn anchoring_disabled_never_moves_the_feed() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        assert_eq!(layout.feed_anchor_shift(1, false), 0.0);
+    }
+
+    #[test]
+    fn the_status_bar_sits_below_the_input_card_with_no_overlap() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        let (card_top, card_height) = layout.card_band();
+        let (bar_top, _bar_height) = layout.status_bar_band();
+        assert!(
+            (card_top + card_height - bar_top).abs() < 1.0,
+            "the card's bottom edge ({}) should meet the status bar's top ({})",
+            card_top + card_height,
+            bar_top
+        );
+    }
+
+    #[test]
+    fn the_card_band_uses_session_md_6s_asymmetric_padding() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        let cell_h_points = layout.cell_h / layout.scale;
+        let expected = cell_h_points * CARD_ROWS + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS;
+        assert_eq!(card_band_points(cell_h_points), expected);
     }
 
     /// §5: an inline object occupies whole grid rows, and the row has to say so. The

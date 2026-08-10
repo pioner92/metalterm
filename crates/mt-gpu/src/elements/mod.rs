@@ -30,6 +30,7 @@ pub mod scroll;
 pub mod secret;
 pub mod shell;
 pub mod status;
+pub mod statusbar;
 pub mod steps;
 pub mod streams;
 pub mod styles;
