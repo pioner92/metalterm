@@ -566,7 +566,17 @@ pub struct Renderer {
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
     /// panel drawn into it would be erased by the next line of output.
     top: DrawList,
+    /// The GPU generation `self.top`'s content was last rebuilt at — bumped every time
+    /// `rebuild_overlay_layer` actually redraws, so `InstanceRing::sync` (keyed on this
+    /// value per frame slot) knows to re-upload. Distinct from `cached_overlay_revision`:
+    /// that one only tracks the settings overlay's own model, but the status bar and input
+    /// dock now also write into `self.top` on triggers the overlay knows nothing about — a
+    /// generation borrowed from `overlay.revision()` alone stayed flat across those
+    /// redraws and the GPU silently kept stale (often empty) glyph data.
     top_generation: u64,
+    /// The `overlay.revision()` last seen, purely for `rebuild_overlay_layer`'s own
+    /// early-return gate — never passed to a GPU sync call.
+    cached_overlay_revision: u64,
     git_watcher: mt_core::GitStatusWatcher,
     git_status: mt_core::GitStatus,
     /// The `cwd` the status bar last drew. Compared every poll so a `cwd` change into
@@ -750,6 +760,7 @@ impl Renderer {
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
+            cached_overlay_revision: 0,
             git_watcher: mt_core::GitStatusWatcher::new(),
             git_status: mt_core::GitStatus::default(),
             status_bar_cwd: String::new(),
@@ -2249,6 +2260,12 @@ impl Renderer {
         // The objects' boxes are anchored to row positions, so they follow the rows.
         self.rebuild_elements();
         self.rebuild_overlays();
+        // The input dock's content (the typed command, which row is even live) is
+        // derived from `self.rows` — any structural row rebuild can change what
+        // `draw_input_dock` should show, so it has to repaint. Reuses the status bar's
+        // dirty flag rather than adding a second one: both live in the same
+        // `rebuild_overlay_layer` gate and both are cheap flat redraws.
+        self.status_bar_dirty = true;
     }
 
     fn build_row_infos(&self) -> Vec<RowInfo> {
@@ -2377,20 +2394,18 @@ impl Renderer {
             .note_animation(now, (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * scale);
     }
 
-    /// Moves the live prompt/input row out of the grid flow and into the pinned card.
+    /// Hides the live prompt/input row's grid glyphs — `draw_input_dock` draws the chrome
+    /// copy in the card band instead, so the row must draw nothing where it actually lives
+    /// or the same text would appear twice in one frame.
     ///
-    /// This is a *re-hosting*, not an interception: the pty still owns the text and the
-    /// cells stay exactly where they are in the model, so selection, reflow and history
-    /// are untouched. Only `RowInfo.y` changes — the one field that already decides where
-    /// a row is drawn independently of where it lives.
-    ///
-    /// `MOTION_SETTINGS.md` §3 needs the card to be somewhere the committed row is not,
-    /// which is why `GridLayout::new` reserves the band rather than floating over it.
+    /// Reuses the fold-alpha bits a folded block's hidden rows already use: this row's
+    /// alpha is recomputed from scratch every rebuild in `build_row_infos_into`, so there
+    /// is no prior state here to clobber or restore.
     fn pin_input_card(&self, rows: &mut [RowInfo]) {
         let Some(index) = self.input_card_row(rows) else {
             return;
         };
-        rows[index].y = self.layout.card_row_y() as f32;
+        rows[index].packed &= !row_flags::FOLD_ALPHA_MASK;
     }
 
     /// Which row is the live input, if any is on screen.
@@ -2402,10 +2417,9 @@ impl Renderer {
             return None;
         }
         let newest = rows.iter().map(|row| row.block).max().filter(|b| *b != 0)?;
-        rows.iter()
-            .position(|row| {
-                row.block == newest && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
-            })
+        rows.iter().position(|row| {
+            row.block == newest && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
+        })
     }
 
     fn advance_fold(&mut self, now: f64) {
@@ -3264,10 +3278,15 @@ impl Renderer {
     /// and [`InstanceRing::sync`](crate::text) returns without writing a byte.
     fn rebuild_overlay_layer(&mut self, now: f64) {
         let overlay_revision = self.overlay.revision();
-        if overlay_revision == self.top_generation && !self.status_bar_dirty {
+        if overlay_revision == self.cached_overlay_revision && !self.status_bar_dirty {
             return;
         }
-        self.top_generation = overlay_revision;
+        self.cached_overlay_revision = overlay_revision;
+        // Bumped, not assigned from `overlay_revision`: the status bar and input dock
+        // rebuild `self.top` on their own triggers the overlay's revision knows nothing
+        // about, and `InstanceRing::sync`'s per-slot generation check needs a value that
+        // actually changes on every real rebuild to know a re-upload is due.
+        self.top_generation = self.top_generation.wrapping_add(1);
         self.top.clear();
 
         let atlas = Rc::clone(&self.atlas_handle.atlas);
@@ -3277,6 +3296,7 @@ impl Renderer {
         // settings panel is open, so it comes before the early return the panel used to
         // gate everything on.
         self.draw_status_bar(&mut atlas);
+        self.draw_input_dock(&mut atlas);
         self.status_bar_dirty = false;
 
         if self.overlay.is_visible() {
@@ -3322,6 +3342,57 @@ impl Renderer {
         );
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::statusbar::draw(&mut kit, rect, &model);
+    }
+
+    /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
+    /// overlay — the arbitrary-x chrome layer needs no second GPU sync path per element.
+    fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let Some(row) = self.input_card_row(&self.rows) else {
+            return;
+        };
+        let block_id = self.rows[row].block;
+        let session_cols = self.session.as_ref().map_or(self.layout.cols, |s| s.cols());
+        let (command, previous) = match self.session.as_ref() {
+            Some(session) => {
+                let blocks = session.term().command_blocks();
+                let start_col = input_start_col(blocks, block_id);
+                let text = row_text_from(session.term(), session_cols, row as u16, start_col);
+                (text, format_previous_command(blocks))
+            }
+            None => (String::new(), None),
+        };
+        let (duration, exit) = previous.map_or((None, None), |(d, e)| (Some(d), e));
+        let (command, continuation) = crate::elements::shell::split_continuation(&command);
+
+        let (top, height) = self.layout.card_band();
+        let rect = crate::elements::kit::Rect {
+            x: 0.0,
+            y: top,
+            w: self.layout.viewport[0],
+            h: height,
+        };
+        let branch =
+            (!self.git_status.branch.is_empty()).then_some(self.git_status.branch.as_str());
+        let previous_exit = exit
+            .as_ref()
+            .map(|(label, ok)| crate::elements::shell::Exit { label, ok: *ok });
+        let model = crate::elements::shell::Shell {
+            cwd: &self.status_bar_cwd,
+            branch,
+            previous_duration: duration.as_deref(),
+            previous_exit,
+            command,
+            suggestion: "",
+            continuation,
+            caption: "",
+        };
+        let m = crate::elements::kit::Metrics::new(
+            self.layout.scale,
+            6.0 * self.layout.scale,
+            16.0 * self.layout.scale,
+        );
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        crate::elements::shell::draw(&mut kit, rect, &model);
     }
 
     /// Encodes and presents one already-prepared frame. `now` is the display link's
@@ -3815,6 +3886,43 @@ mod tests {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo", 100);
         assert_eq!(format_previous_command(term.command_blocks()), None);
+    }
+
+    /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —
+    /// `draw_input_dock` is what draws the chrome copy now. Drives a real `Renderer` +
+    /// `Session` (the crate's own convention: `Session` has no mock mode), but advances the
+    /// `Term` directly rather than through the real pty — deterministic, and consistent
+    /// with how `mt-core`'s own OSC 133 tests work, instead of depending on the test
+    /// environment's default shell emitting semantic markers.
+    #[test]
+    fn pin_input_card_hides_the_live_row_instead_of_moving_it() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+
+        let row = renderer
+            .input_card_row(&renderer.rows)
+            .expect("no live input row found");
+        assert_eq!(
+            renderer.rows[row].packed & row_flags::FOLD_ALPHA_MASK,
+            0,
+            "the live input row's grid glyphs are not hidden"
+        );
     }
 
     #[test]
