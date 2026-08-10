@@ -527,6 +527,11 @@ pub struct Renderer {
     top_generation: u64,
     git_watcher: mt_core::GitStatusWatcher,
     git_status: mt_core::GitStatus,
+    /// The `cwd` the status bar last drew. Compared every poll so a `cwd` change into
+    /// another repo-less directory — where `GitStatus` stays the empty default on both
+    /// sides — still repaints the path text; `git_status`'s own equality check alone
+    /// cannot see that.
+    status_bar_cwd: String,
     /// Set whenever something the status bar draws has changed — a new git status, a new
     /// `cwd`, a resize, or a theme change — and cleared once `rebuild_overlay_layer` has
     /// redrawn it. Kept separate from `top_generation` because the status bar must repaint
@@ -705,6 +710,7 @@ impl Renderer {
             top_generation: 0,
             git_watcher: mt_core::GitStatusWatcher::new(),
             git_status: mt_core::GitStatus::default(),
+            status_bar_cwd: String::new(),
             status_bar_dirty: true,
             frame_cap: None,
             ui_zoom: 1.0,
@@ -1950,7 +1956,12 @@ impl Renderer {
         }
 
         if let Some(session) = &self.session {
-            if let Some(cwd) = session.term().state.cwd.as_deref() {
+            let cwd = session.term().state.cwd.as_deref().unwrap_or("");
+            if cwd != self.status_bar_cwd {
+                self.status_bar_cwd = cwd.to_string();
+                self.status_bar_dirty = true;
+            }
+            if !cwd.is_empty() {
                 self.git_watcher.set_cwd(cwd);
             }
         }
@@ -3254,13 +3265,8 @@ impl Renderer {
             w: self.layout.viewport[0],
             h: height,
         };
-        let path = self
-            .session
-            .as_ref()
-            .and_then(|s| s.term().state.cwd.as_deref())
-            .unwrap_or("");
         let model = crate::elements::statusbar::SessionStatus {
-            path,
+            path: &self.status_bar_cwd,
             branch: &self.git_status.branch,
             added: self.git_status.added,
             modified: self.git_status.modified,

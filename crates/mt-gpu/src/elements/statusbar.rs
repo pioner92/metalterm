@@ -3,7 +3,8 @@
 //! which is a pill-based editor status *line* reachable only via the `ui status` inline
 //! command; this element is plain coloured text and is window chrome, not buffer content.
 
-use crate::elements::kit::{Kit, Rect, Role, Truncate};
+use crate::elements::kit::{Kit, Rect, Role, Truncate, with_alpha};
+use crate::shape::ShapeInstance;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionStatus<'a> {
@@ -20,6 +21,22 @@ pub struct SessionStatus<'a> {
 /// ?n --d2 · ↑n --d2`. No pills — the anatomy diagram shows plain text runs separated by
 /// two spaces, unlike `Status`/`Shell`'s pill segments.
 pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
+    // §7: "fill `--bg0`" — `mix(#000 26%, bg)`. Approximated the way the input card's
+    // own wash is (`renderer.rs`'s `rebuild_overlays`): a flat black rect blended by
+    // alpha over whatever is already drawn, rather than a real oklab mix this codebase
+    // has no derivation path for outside the seven authored theme tokens.
+    kit.push_shape(ShapeInstance {
+        origin: [rect.x as f32, rect.y as f32],
+        size: [rect.w as f32, rect.h as f32],
+        radius: 0.0,
+        stroke_w: 0.0,
+        fill: with_alpha(0x0000_00ff, 0.26),
+        stroke_col: 0,
+        grad_to: 0,
+        birth_ms: 0,
+        anim: 0,
+    });
+
     let m = kit.metrics();
     let baseline = kit.body_baseline();
     let y = rect.y + baseline;
