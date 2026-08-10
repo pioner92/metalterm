@@ -13,10 +13,12 @@
 //! change, so an open panel drawn into it would be erased by the next line of output.
 
 pub mod controls;
+pub mod find;
 pub mod palette;
 pub mod settings;
 
 use crate::elements::kit::{DrawList, Kit, Metrics, Rect};
+use find::{FindAction, FindUi};
 
 pub use palette::{Palette, Scope};
 pub use settings::SettingsUi;
@@ -92,6 +94,9 @@ pub enum Kind {
     None,
     Palette,
     Settings,
+    /// `⌘F`. Unlike the other two this never scrims: §7's whole point is that you are
+    /// looking at the matches behind it.
+    Find,
 }
 
 /// The overlay layer's whole state: which surface is up, where it is on the open curve,
@@ -107,6 +112,7 @@ pub struct Overlay {
     pending: Kind,
     pub palette: Palette,
     pub settings: SettingsUi,
+    pub find: FindUi,
     /// Bumped whenever the geometry the renderer holds is stale.
     revision: u64,
 }
@@ -127,6 +133,7 @@ impl Overlay {
             pending: Kind::None,
             palette: Palette::new(),
             settings: SettingsUi::new(),
+            find: FindUi::new(),
             revision: 1,
         }
     }
@@ -185,6 +192,7 @@ impl Overlay {
         match kind {
             Kind::Palette => self.palette.opened(),
             Kind::Settings => self.settings.opened(),
+            Kind::Find => self.find.opened(),
             Kind::None => {}
         }
         self.touch();
@@ -235,6 +243,10 @@ impl Overlay {
         let (outcome, action) = match self.kind {
             Kind::Palette => self.palette.key(key, mods, now),
             Kind::Settings => self.settings.key(key, mods),
+            Kind::Find => {
+                let (outcome, action) = self.find.key(key, mods);
+                (outcome, action.map(Action::Find))
+            }
             Kind::None => (KeyOutcome::PassThrough, None),
         };
         if matches!(outcome, KeyOutcome::PassThrough) {
@@ -282,6 +294,7 @@ impl Overlay {
         let action = match self.kind {
             Kind::Palette => self.palette.click(point, rect, scale, now),
             Kind::Settings => self.settings.click(point, rect, scale),
+            Kind::Find => self.find.click(point).map(Action::Find),
             Kind::None => None,
         };
         self.settle(&action);
@@ -302,8 +315,9 @@ impl Overlay {
         let changed = match self.kind {
             Kind::Palette => self.palette.hover(inside, rect, scale),
             // The settings screen has its own hit list and no hover state yet; §4's
-            // controls are large enough to aim at without one.
-            Kind::Settings | Kind::None => false,
+            // controls are large enough to aim at without one. The find panel's three
+            // chips are the same.
+            Kind::Settings | Kind::Find | Kind::None => false,
         };
         if changed {
             self.touch();
@@ -322,7 +336,8 @@ impl Overlay {
             // not moved, but what is under it has.
             Kind::Palette => self.palette.scroll(lines, rect, scale),
             Kind::Settings => self.settings.scroll(lines),
-            Kind::None => {}
+            // Nothing to scroll: the find panel is two rows and never overflows.
+            Kind::Find | Kind::None => {}
         }
         self.touch();
     }
@@ -336,7 +351,7 @@ impl Overlay {
     pub fn wake_for(&self, now: f64) -> f64 {
         match self.kind {
             Kind::Palette => self.palette.wake_for(now),
-            Kind::Settings | Kind::None => 0.0,
+            Kind::Settings | Kind::Find | Kind::None => 0.0,
         }
     }
 
@@ -346,7 +361,8 @@ impl Overlay {
         match self.kind {
             Kind::Palette => self.palette.advance(dt, now),
             Kind::Settings => self.settings.advance(dt),
-            Kind::None => false,
+            // Two static rows; the only thing that moves is the open fade.
+            Kind::Find | Kind::None => false,
         }
     }
 
@@ -392,10 +408,20 @@ impl Overlay {
         };
         let m = Metrics::new(scale, 1.0, 1.0).with_zoom(ui_zoom);
         let mut kit = Kit::new(atlas, faces, list, theme, m);
-        controls::scrim(&mut kit, viewport, eased);
+        // The find panel is the one surface that does not dim the session: §7 has the
+        // user reading the matches behind it, and a scrim would grey out the thing they
+        // are searching.
+        if !matches!(self.kind, Kind::Find) {
+            controls::scrim(&mut kit, viewport, eased);
+        }
         match self.kind {
             Kind::Palette => self.palette.draw(&mut kit, rect, eased, now, time_ms),
             Kind::Settings => self.settings.draw(&mut kit, rect, eased),
+            Kind::Find => {
+                let mut card = self.find.panel_rect(&mut kit, viewport, scale);
+                card.y -= (1.0 - eased) * FADE_TRAVEL_PT * scale;
+                self.find.draw(&mut kit, card, eased, scale);
+            }
             Kind::None => {}
         }
     }
@@ -405,6 +431,8 @@ impl Overlay {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Shell(ShellAction),
+    /// Something the find panel asked for.
+    Find(FindAction),
     /// Toggle one `fx` bit.
     Effect(u32),
     /// Select a palette by its index in [`mt_core::THEMES`].

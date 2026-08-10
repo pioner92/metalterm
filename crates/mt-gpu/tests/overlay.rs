@@ -337,3 +337,50 @@ fn resetting_a_section_removes_its_keys() {
         "the row did not fall back"
     );
 }
+
+/// `⌘F` — the whole find loop through the real renderer: open, type, walk, dismiss.
+///
+/// `MOTION_SETTINGS.md` §7 requires every panel shape to restore **the caret column
+/// exactly** on `esc`. `Options` is a floating card and satisfies that by never touching
+/// the caret at all — which is a claim worth a test, because it stays true only while
+/// nothing starts moving it.
+#[test]
+fn the_find_panel_searches_and_esc_puts_the_caret_back() {
+    let Some(mut h) = harness("find") else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let r = &mut h.renderer;
+    r.toggle_overlay(overlay::Kind::Find, 0.0);
+    assert_eq!(r.overlay_kind(), overlay::Kind::Find);
+
+    // §7: the caret must be exactly where it was, before and after.
+    let before = r.cursor_cell();
+
+    type_query(r, "the");
+    assert_eq!(r.find_panel().query(), "the", "the panel dropped a character");
+
+    // ⏎ walks; the panel is told where it landed so the counter can say `n/N`.
+    let (outcome, _) = r.overlay_key(Key::Enter, Mods::default(), 0.0);
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    assert_eq!(r.cursor_cell(), before, "walking a match moved the caret");
+
+    // The three switches are reachable from the keyboard and each re-runs the search.
+    let mut chord = Mods::default();
+    chord.command = true;
+    chord.shift = true;
+    assert!(!r.find_panel().options().word);
+    r.overlay_key(Key::Char('w'), chord, 0.0);
+    assert!(r.find_panel().options().word, "⌘⇧W did not toggle `word`");
+
+    // §7: `esc` closes and puts the caret back on the column it started on.
+    let (outcome, _) = r.overlay_key(Key::Escape, Mods::default(), 0.0);
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    // `close` starts the fade — the panel is drawn out rather than cut, so `kind` is
+    // still `Find` until it lands. What matters here is that it gave the keyboard back.
+    assert!(!r.overlay_has_focus(), "esc left the panel holding the keyboard");
+    assert_eq!(r.cursor_cell(), before, "the find panel moved the caret");
+    // The panel keeps its text — every find bar returns you to what you last looked
+    // for — while the renderer drops its own copy so the matches stop being marked.
+    assert_eq!(r.find_panel().query(), "the", "esc threw the query away");
+}

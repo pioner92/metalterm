@@ -1074,6 +1074,10 @@ impl TerminalView {
                 Some(mt_gpu::OverlayKind::Palette)
             } else if !mods.shift && chars == "," {
                 Some(mt_gpu::OverlayKind::Settings)
+            } else if !mods.shift && chars.eq_ignore_ascii_case("f") {
+                // `⌘F` — the find panel. Same toggle path as the other two, so a second
+                // press closes it.
+                Some(mt_gpu::OverlayKind::Find)
             } else {
                 None
             };

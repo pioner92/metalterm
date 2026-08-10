@@ -719,6 +719,19 @@ impl Renderer {
     // ---- the overlay layer: ⌘⇧P and ⌘, ---------------------------------------
 
     /// Whether a panel is on screen — including one still fading out.
+    /// Which surface is up. Public for the overlay integration tests, which drive the
+    /// real renderer rather than a model.
+    #[must_use]
+    pub fn overlay_kind(&self) -> overlay::Kind {
+        self.overlay.kind()
+    }
+
+    /// The find panel's model, for the same reason.
+    #[must_use]
+    pub fn find_panel(&self) -> &overlay::find::FindUi {
+        &self.overlay.find
+    }
+
     pub fn overlay_visible(&self) -> bool {
         self.overlay.is_visible()
     }
@@ -732,6 +745,16 @@ impl Renderer {
     /// `⌘⇧P` and `⌘,`. Both are toggles, and opening one while the other is up is a swap.
     pub fn toggle_overlay(&mut self, kind: overlay::Kind, now: f64) {
         self.overlay.toggle(kind);
+        // Reopening the find panel restores the highlight for the query it still holds.
+        // `esc` drops the *renderer's* query so the matches stop being marked, but the
+        // panel keeps its text — every find bar returns you to what you last looked for —
+        // and without this the two would disagree until the next keystroke.
+        if kind == overlay::Kind::Find
+            && self.overlay.kind() == overlay::Kind::Find
+            && !self.overlay.find.query().is_empty()
+        {
+            self.apply_find(overlay::find::FindAction::Requery, now);
+        }
         self.pacer.note_activity(now);
     }
 
@@ -805,6 +828,7 @@ impl Renderer {
                 }
             }
             Action::OpenSettings => self.overlay.toggle(overlay::Kind::Settings),
+            Action::Find(what) => self.apply_find(what, now),
             Action::ClosePalette => self.overlay.close(),
             Action::ScrollToTop => {
                 let lines = self.scrollback_lines();
@@ -874,6 +898,42 @@ impl Renderer {
             * scale;
         if longest > 0.0 {
             self.pacer.note_animation(now, longest);
+        }
+    }
+
+    /// Runs what the find panel asked for.
+    ///
+    /// The panel owns the query and the three switches; the renderer owns the buffer and
+    /// the caret. This is the whole of the boundary between them.
+    fn apply_find(&mut self, what: overlay::find::FindAction, now: f64) {
+        use overlay::find::FindAction;
+        match what {
+            FindAction::Requery => {
+                self.search_options = self.overlay.find.options();
+                let query = self.overlay.find.query().to_string();
+                self.set_search_query(&query, now);
+                // Step onto the first hit as the query is typed, so the view follows
+                // what is being searched for rather than waiting for a ⏎.
+                self.step_match(0, now);
+                let (total, current) = (self.matches.len(), self.current_match);
+                self.overlay.find.report(total, current);
+            }
+            FindAction::Step(delta) => {
+                self.step_match(delta as isize, now);
+                let (total, current) = (self.matches.len(), self.current_match);
+                self.overlay.find.report(total, current);
+            }
+            FindAction::Dismiss => {
+                // §7 wants the caret column restored exactly. `Options` is a floating
+                // card and never moved it — `step_match` only re-marks which hit is
+                // current — so there is nothing to put back, and writing the column here
+                // would be theatre: `encode_frame` re-syncs the caret from the session
+                // every frame anyway.
+                self.set_search_query("", now);
+                self.current_match = None;
+                self.overlay.find.report(0, None);
+                self.overlay.close();
+            }
         }
     }
 
@@ -1233,6 +1293,7 @@ impl Renderer {
                 match std::env::var("MT_OVERLAY").as_deref() {
                     Ok("palette") => self.overlay.toggle(overlay::Kind::Palette),
                     Ok("settings") => self.overlay.toggle(overlay::Kind::Settings),
+                    Ok("find") => self.overlay.toggle(overlay::Kind::Find),
                     Ok(other) => eprintln!("metalterm: no overlay named `{other}`"),
                     Err(_) => {}
                 }
