@@ -34,10 +34,15 @@ if [[ $(xcrun swift "$out/lock.swift") == 1 ]]; then
     exit 1
 fi
 
-# The window's bounds, in points. `screencapture -l<windowid>` is the obvious way to do
-# this and no longer works on macOS 26: it fails outright with "could not create image
-# from window" whatever the window is. A full-screen shot still works, so the crop
-# happens here.
+# Which display the window is on, and where it sits on that display, in backing-store
+# pixels. `screencapture -l<windowid>` is the obvious way to do all this and no longer
+# works on macOS 26: it fails outright with "could not create image from window", whatever
+# the window is. A per-display shot still works, so the crop happens here.
+#
+# The display matters. macOS cascades each launch's window to a new position, and on a
+# multi-display desktop it lands on a second screen soon enough — where its global origin
+# is negative and a crop out of the main display's shot is either the wrong window or
+# white padding.
 cat > "$out/bounds.swift" <<'SWIFT'
 import AppKit
 import CoreGraphics
@@ -47,20 +52,38 @@ let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as! [[String:
 for info in list where (info[kCGWindowOwnerPID as String] as? pid_t) == pid {
     guard let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
           let name = info[kCGWindowName as String] as? String, !name.isEmpty else { continue }
-    // The bounds are in points; a full-screen capture is in backing-store pixels, and
-    // the crop below happens in those.
-    let scale = Int(NSScreen.main?.backingScaleFactor ?? 2)
-    print(Int(bounds["X"]!) * scale, Int(bounds["Y"]!) * scale,
-          Int(bounds["Width"]!) * scale, Int(bounds["Height"]!) * scale)
+    let frame = CGRect(x: bounds["X"]!, y: bounds["Y"]!,
+                       width: bounds["Width"]!, height: bounds["Height"]!)
+
+    // `screencapture -D` numbers displays from 1, in CGGetActiveDisplayList order.
+    var displays = [CGDirectDisplayID](repeating: 0, count: 8)
+    var count: UInt32 = 0
+    CGGetActiveDisplayList(8, &displays, &count)
+    var index = 1
+    var origin = CGPoint.zero
+    var scale: CGFloat = 2
+    for (nth, display) in displays.prefix(Int(count)).enumerated()
+    where CGDisplayBounds(display).intersects(frame) {
+        index = nth + 1
+        origin = CGDisplayBounds(display).origin
+        scale = NSScreen.screens
+            .first { ($0.deviceDescription[.init("NSScreenNumber")] as? UInt32) == display }?
+            .backingScaleFactor ?? 2
+        break
+    }
+
+    let pixels = { (value: CGFloat) in Int((value * scale).rounded()) }
+    print(index, pixels(frame.minX - origin.x), pixels(frame.minY - origin.y),
+          pixels(frame.width), pixels(frame.height))
     break
 }
 SWIFT
 
 shot() { # shot <pid> <name>
-    local x y w h
-    read -r x y w h < <(xcrun swift "$out/bounds.swift" "$1")
+    local display x y w h
+    read -r display x y w h < <(xcrun swift "$out/bounds.swift" "$1")
     [[ -z ${h:-} ]] && { echo "  no window for pid $1" >&2; return 1; }
-    screencapture -x "$out/full.png" || return 1
+    screencapture -x -D"$display" "$out/full.png" || return 1
     sips -c "$h" "$w" --cropOffset "$y" "$x" "$out/full.png" --out "$out/$2.png" >/dev/null \
         || return 1
     rm -f "$out/full.png"
