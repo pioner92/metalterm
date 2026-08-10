@@ -13,7 +13,7 @@ use std::borrow::Cow;
 
 use mt_core::char_width;
 
-use crate::elements::kit::{Kit, Rect, Role, design_alpha, with_alpha};
+use crate::elements::kit::{Kit, Rect, Role, rule};
 use crate::grid::CARD_TOP_PAD_POINTS;
 use crate::shape::{ShapeInstance, shape_anim};
 
@@ -149,13 +149,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     // browser, which composites in sRGB — the rule measured `#393734` against the
     // `#17171b` the design asks for, four times the luminance and the most visible
     // seam in the window.
-    let rule = with_alpha(0xffff_ff00, design_alpha(0xffff_ff00, kit.theme().bg, 0.05));
+    let top_rule = rule(kit.theme(), 0.05);
     kit.push_shape(ShapeInstance {
         origin: [rect.x as f32, rect.y as f32],
         size: [rect.w as f32, (0.5 * m.scale).max(1.0) as f32],
         radius: 0.0,
         stroke_w: 0.0,
-        fill: rule,
+        fill: top_rule,
         stroke_col: 0,
         grad_to: 0,
         birth_ms: 0,

@@ -3426,6 +3426,7 @@ impl Renderer {
         // The status bar is chrome, not overlay content — it draws whether or not the
         // settings panel is open, so it comes before the early return the panel used to
         // gate everything on.
+        self.draw_header_rule(&mut atlas);
         self.draw_status_bar(&mut atlas);
         self.draw_input_dock(&mut atlas);
         self.chrome_dirty = false;
@@ -3450,6 +3451,35 @@ impl Renderer {
 
     /// `SESSION.md` §7. Draws into `self.top`, the same arbitrary-x chrome layer the
     /// settings overlay uses, so it needs no second GPU sync path.
+    /// The divider under the header band.
+    ///
+    /// The header itself is painted by nothing — it is the window's clear colour, which
+    /// is why it is exactly `theme.bg` and needs no fill. The rule is the only mark on
+    /// it, and without it the titlebar and the feed are one undivided field.
+    ///
+    /// `THEMES.md`'s chrome table gives every rule in this window as
+    /// `rgba(255,255,255,.06)`, so this is the same `Kit::rule` the status bar's top
+    /// border and the dock's use.
+    fn draw_header_rule(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let scale = self.layout.scale;
+        let y = self.layout.chrome_top.round();
+        let width = self.layout.viewport[0];
+        let m = self.dock_metrics();
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        let fill = crate::elements::kit::rule(kit.theme(), 0.06);
+        kit.push_shape(crate::shape::ShapeInstance {
+            origin: [0.0, y as f32],
+            size: [width as f32, (0.5 * scale).max(1.0) as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+        });
+    }
+
     fn draw_status_bar(&mut self, atlas: &mut mt_atlas::Atlas) {
         let (top, height) = self.layout.status_bar_band();
         let rect = crate::elements::kit::Rect {

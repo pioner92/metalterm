@@ -66,7 +66,7 @@ pub const THEMES: [Theme; 14] = [
         "metalterm",
         "Metalterm",
         "soot, orange accent",
-        0x0b0b0f,
+        0x0b0b10,
         0xe2d8c9,
         0x75726b,
         0xffb46e,

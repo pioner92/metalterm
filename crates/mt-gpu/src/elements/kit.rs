@@ -1270,6 +1270,19 @@ fn to_linear(c: f64) -> f64 {
     }
 }
 
+/// A chrome hairline: white at a design alpha over the theme's background.
+///
+/// `THEMES.md`'s chrome table gives every rule in this window as `rgba(255,255,255,.0x)`
+/// — white, not the theme's foreground, which is warm in most palettes and reads as a
+/// tinted seam. Through [`design_alpha`] for the reason that function exists: the figure
+/// is a browser's sRGB-space value and the hardware blends in linear light, so passing it
+/// straight through draws the rule several times brighter than the mock.
+#[must_use]
+pub fn rule(theme: &Theme, alpha: f32) -> u32 {
+    const WHITE: u32 = 0xffff_ff00;
+    with_alpha(WHITE, design_alpha(WHITE, theme.bg, alpha))
+}
+
 /// Replaces the alpha byte of an RGBA8 colour, leaving the rgb untouched.
 #[inline]
 pub fn with_alpha(rgba: u32, alpha: f32) -> u32 {
