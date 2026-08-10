@@ -204,15 +204,26 @@ fn row_text_from(source: &dyn GridSource, cols: u16, row: u16, start_col: u16) -
         .to_string()
 }
 
-/// Where a block's typed input starts, per its OSC 133 `B` marker — `0` if the block is
-/// unknown or the shell never reported one (`SESSION.md` §6's honest fallback: show
-/// everything rather than guess where an un-instrumented prompt ends).
-fn input_start_col(blocks: &std::collections::VecDeque<mt_core::CommandBlock>, block_id: u32) -> u16 {
-    blocks
+/// Where a block's typed input begins on screen, as `(row, col)`, per its OSC 133 `B`
+/// marker.
+///
+/// Both halves have to come from the marker together. A multi-line prompt — a powerline
+/// theme is two rows — flags its *first* row as the prompt, while `B` lands on the last;
+/// taking the column from the marker and the row from the flag reads the right column of
+/// the wrong row, which is how the dock came to show the prompt's own right-hand segment
+/// as if the user had typed it.
+///
+/// `None` when the shell reported no `B`, or when that line has scrolled out of view —
+/// the caller then falls back to the whole flagged row, which is `SESSION.md` §6's honest
+/// answer for an un-instrumented shell: show everything rather than guess where a prompt
+/// ends.
+fn input_start_cell(term: &mt_core::Term, block_id: u32) -> Option<(u16, u16)> {
+    let point = term
+        .command_blocks()
         .iter()
         .find(|b| b.id == block_id)
-        .and_then(|b| b.input_start)
-        .map_or(0, |p| p.col)
+        .and_then(|b| b.input_start)?;
+    Some((term.viewport_row(point.line)?, point.col))
 }
 
 /// `SESSION.md` §6: the duration/exit pill describes the **previous** command, never the
@@ -2412,7 +2423,16 @@ impl Renderer {
         let Some(index) = self.input_card_row(rows) else {
             return;
         };
-        rows[index].packed &= !row_flags::FOLD_ALPHA_MASK;
+        // The row the *text* is on, which for a multi-line prompt is not the row carrying
+        // the prompt flag. Hiding the wrong one leaves the typed command on screen twice.
+        let hidden = self
+            .session
+            .as_ref()
+            .and_then(|s| input_start_cell(s.term(), rows[index].block))
+            .map_or(index, |(text_row, _)| usize::from(text_row));
+        if let Some(row) = rows.get_mut(hidden) {
+            row.packed &= !row_flags::FOLD_ALPHA_MASK;
+        }
     }
 
     /// Which row is the live input, if any is on screen.
@@ -3361,10 +3381,13 @@ impl Renderer {
         let session_cols = self.session.as_ref().map_or(self.layout.cols, |s| s.cols());
         let (command, previous) = match self.session.as_ref() {
             Some(session) => {
-                let blocks = session.term().command_blocks();
-                let start_col = input_start_col(blocks, block_id);
-                let text = row_text_from(session.term(), session_cols, row as u16, start_col);
-                (text, format_previous_command(blocks))
+                let term = session.term();
+                // The marker's own row and column, so a multi-line prompt is read where
+                // the input really starts rather than at the flagged first row.
+                let (text_row, start_col) =
+                    input_start_cell(term, block_id).unwrap_or((row as u16, 0));
+                let text = row_text_from(term, session_cols, text_row, start_col);
+                (text, format_previous_command(term.command_blocks()))
             }
             None => (String::new(), None),
         };
@@ -3858,18 +3881,37 @@ mod tests {
     }
 
     #[test]
-    fn input_start_col_reads_the_osc_133_b_marker() {
+    fn input_start_cell_reads_the_osc_133_b_marker() {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 100);
         let block_id = term.command_blocks().back().expect("a block was started").id;
-        let col = input_start_col(term.command_blocks(), block_id);
-        assert_eq!(col, 2, "the marker landed right after \"$ \"");
+        assert_eq!(
+            input_start_cell(&term, block_id),
+            Some((0, 2)),
+            "the marker landed on row 0, right after \"$ \""
+        );
+    }
+
+    /// A powerline prompt is two rows: the flag lands on the first, `B` on the second.
+    /// Reading the marker's column against the flagged row is what put the prompt's own
+    /// right-hand segment in the dock as if it had been typed.
+    #[test]
+    fn input_start_cell_follows_a_multi_line_prompt_to_its_last_row() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07", 100);
+        term.advance(b"user@host ~/src\r\n> \x1b]133;B\x07echo hi", 110);
+        let block_id = term.command_blocks().back().expect("a block was started").id;
+        assert_eq!(
+            input_start_cell(&term, block_id),
+            Some((1, 2)),
+            "input starts on the prompt's second row, not the flagged first one"
+        );
     }
 
     #[test]
-    fn input_start_col_is_zero_for_an_unknown_block() {
-        let blocks: VecDeque<mt_core::CommandBlock> = VecDeque::new();
-        assert_eq!(input_start_col(&blocks, 999), 0);
+    fn input_start_cell_is_none_for_an_unknown_block() {
+        let term = Term::new(40, 5);
+        assert_eq!(input_start_cell(&term, 999), None);
     }
 
     #[test]

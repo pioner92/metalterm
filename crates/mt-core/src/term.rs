@@ -1037,6 +1037,19 @@ impl Term {
         self.state.viewport_line + u64::from(self.state.row)
     }
 
+    /// The visible row an absolute line is on, or `None` when it has scrolled off the
+    /// top or has not been reached yet.
+    ///
+    /// The inverse of the `viewport_line + row` mapping [`Self::row_semantic`] uses, and
+    /// the only way a caller holding a [`SemanticPoint`](crate::SemanticPoint) — whose
+    /// `line` is absolute — can find the row it should read cells from.
+    #[must_use]
+    pub fn viewport_row(&self, line: u64) -> Option<u16> {
+        let row = line.checked_sub(self.state.viewport_line)?;
+        let row = u16::try_from(row).ok()?;
+        (row < self.rows()).then_some(row)
+    }
+
     pub fn objects(&self) -> &ObjectTable {
         &self.state.objects
     }
@@ -2053,6 +2066,24 @@ mod tests {
         let mut t = term(20, 3);
         feed(&mut t, "\x1b]0;my title\x07");
         assert_eq!(t.state.title, "my title");
+    }
+
+    #[test]
+    /// The inverse of `row_semantic`'s `viewport_line + row`: a caller holding a
+    /// `SemanticPoint` needs the row its absolute line is showing on.
+    #[test]
+    fn viewport_row_inverts_the_absolute_line_mapping() {
+        let mut t = term(20, 3);
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo", 100);
+        let block = t.command_blocks().back().expect("a block was started");
+        let input = block.input_start.expect("B was not recorded");
+        assert_eq!(t.viewport_row(input.line), Some(0));
+
+        // Scrolling the prompt off the top makes its line unreachable rather than
+        // wrapping round to some other row.
+        t.advance(b"\r\na\r\nb\r\nc\r\nd", 200);
+        assert_eq!(t.viewport_row(input.line), None);
+        assert_eq!(t.viewport_row(t.cursor_line()), Some(t.cursor().1));
     }
 
     #[test]
