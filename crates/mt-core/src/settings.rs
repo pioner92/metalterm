@@ -76,14 +76,21 @@ pub enum Field {
     Theme,
     CommandGutter,
     BlockDepth,
+    BlockFold,
+    NewLine,
+    Commit,
+    Keypress,
+    CursorMotion,
+    AgentLight,
+    Duration,
     ReduceMotion,
     Intensity,
     MorphFx,
     FlashFx,
-    CursorFx,
     DecayFx,
     BloomFx,
     FontSize,
+    UiZoom,
     CursorShape,
     CursorBlink,
     Scrollback,
@@ -158,18 +165,27 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 26] = [
         Self::Theme,
         Self::CommandGutter,
         Self::BlockDepth,
+        // §3.1: within a section, most likely to be changed first. The six variant rows
+        // are what the Motion screen is for; the pass toggles below them are tuning.
+        Self::BlockFold,
+        Self::NewLine,
+        Self::Commit,
+        Self::Keypress,
+        Self::CursorMotion,
+        Self::AgentLight,
+        Self::Duration,
         Self::ReduceMotion,
         Self::Intensity,
         Self::MorphFx,
         Self::FlashFx,
-        Self::CursorFx,
         Self::DecayFx,
         Self::BloomFx,
         Self::FontSize,
+        Self::UiZoom,
         Self::CursorShape,
         Self::CursorBlink,
         Self::Scrollback,
@@ -187,14 +203,21 @@ impl Field {
             Self::Theme => ("appearance", "theme"),
             Self::CommandGutter => ("appearance", "command_gutter"),
             Self::BlockDepth => ("appearance", "block_depth"),
+            Self::BlockFold => ("motion", "block_fold"),
+            Self::NewLine => ("motion", "new_line"),
+            Self::Commit => ("motion", "commit"),
+            Self::Keypress => ("motion", "keypress"),
+            Self::CursorMotion => ("motion", "cursor_motion"),
+            Self::AgentLight => ("motion", "agent_light"),
+            Self::Duration => ("motion", "duration"),
             Self::ReduceMotion => ("motion", "reduce_motion"),
             Self::Intensity => ("motion", "intensity"),
             Self::MorphFx => ("motion", "glyph_morph"),
             Self::FlashFx => ("motion", "diff_flash"),
-            Self::CursorFx => ("motion", "cursor_easing"),
             Self::DecayFx => ("motion", "decay"),
             Self::BloomFx => ("motion", "selective_bloom"),
             Self::FontSize => ("typography", "font_size"),
+            Self::UiZoom => ("typography", "ui_zoom"),
             Self::CursorShape => ("typography", "cursor"),
             Self::CursorBlink => ("typography", "cursor_blink"),
             Self::Scrollback => ("shell", "scrollback"),
@@ -210,16 +233,24 @@ impl Field {
     pub const fn section(self) -> Section {
         match self {
             Self::Theme | Self::CommandGutter | Self::BlockDepth => Section::Appearance,
-            Self::ReduceMotion
+            Self::BlockFold
+            | Self::NewLine
+            | Self::Commit
+            | Self::Keypress
+            | Self::CursorMotion
+            | Self::AgentLight
+            | Self::Duration
+            | Self::ReduceMotion
             | Self::Intensity
             | Self::MorphFx
             | Self::FlashFx
-            | Self::CursorFx
             | Self::DecayFx
             | Self::BloomFx => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
-            Self::FontSize | Self::CursorShape | Self::CursorBlink => Section::Typography,
+            Self::FontSize | Self::UiZoom | Self::CursorShape | Self::CursorBlink => {
+                Section::Typography
+            }
             Self::Scrollback => Section::Shell,
             _ => Section::Renderer,
         }
@@ -248,10 +279,20 @@ impl Field {
             // §8: "never a Metalterm-only opinion" — the shipped value follows the
             // system, and the screen offers on/off as an override.
             Self::ReduceMotion => Value::Text(String::from("system")),
+            // MOTION_SETTINGS §1–§6 each name one default, and each says why.
+            Self::BlockFold => Value::Text(String::from("height")),
+            Self::NewLine => Value::Text(String::from("stagger")),
+            Self::Commit => Value::Text(String::from("carry")),
+            Self::Keypress => Value::Text(String::from("extrude")),
+            Self::CursorMotion => Value::Text(String::from("ease")),
+            Self::AgentLight => Value::Text(String::from("rails")),
+            // §9: 260 ms, because above ~320 ms the terminal feels slow at 120 Hz.
+            Self::Duration => Value::Int(260),
             Self::Intensity => Value::Float(1.0),
-            Self::MorphFx | Self::FlashFx | Self::CursorFx | Self::DecayFx => Value::Bool(true),
+            Self::MorphFx | Self::FlashFx | Self::DecayFx => Value::Bool(true),
             Self::BloomFx => Value::Bool(true),
             Self::FontSize => Value::Float(15.0),
+            Self::UiZoom => Value::Float(1.0),
             // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
             // EFFECTS wins: it is the document the caret is actually implemented from,
             // and `Cursor::rect` is written against it.
@@ -272,14 +313,21 @@ impl Field {
             Self::Theme => "Theme",
             Self::CommandGutter => "Command gutter",
             Self::BlockDepth => "Block depth",
+            Self::BlockFold => "Block fold",
+            Self::NewLine => "New line",
+            Self::Commit => "Commit",
+            Self::Keypress => "Keypress",
+            Self::CursorMotion => "Cursor motion",
+            Self::AgentLight => "Agent status light",
+            Self::Duration => "Duration",
             Self::ReduceMotion => "Reduce motion",
             Self::Intensity => "Intensity",
             Self::MorphFx => "Glyph morph",
             Self::FlashFx => "Diff flash",
-            Self::CursorFx => "Cursor motion",
             Self::DecayFx => "Decay",
             Self::BloomFx => "Selective bloom",
             Self::FontSize => "Size",
+            Self::UiZoom => "Zoom",
             Self::CursorShape => "Cursor",
             Self::CursorBlink => "Cursor blink",
             Self::Scrollback => "Scrollback",
@@ -299,14 +347,22 @@ impl Field {
             Self::Theme => "every colour on screen",
             Self::CommandGutter => "regions from OSC 133",
             Self::BlockDepth => "history recedes on scroll",
+            Self::BlockFold => "collapsing a command's output",
+            Self::NewLine => "how output arrives",
+            Self::Commit => "input \u{2192} committed row",
+            Self::Keypress => "per-glyph arrival",
+            Self::CursorMotion => "caret between cells",
+            Self::AgentLight => "thinking \u{b7} approval \u{b7} running",
+            // §9 wants the cost said once: past ~320 ms it reads as slow at 120 Hz.
+            Self::Duration => "scales every row above",
             Self::ReduceMotion => "follow system setting",
             Self::Intensity => "global effect multiplier",
             Self::MorphFx => "scramble resolve on write",
             Self::FlashFx => "changed cells pulse",
-            Self::CursorFx => "sub-cell interpolation",
             Self::DecayFx => "glyph breakup on delete",
             Self::BloomFx => "accent cells lift",
             Self::FontSize => "grid size, resizes the pty",
+            Self::UiZoom => "scales palette and settings text",
             Self::CursorShape => "caret at the prompt",
             Self::CursorBlink => "suppressed after a keystroke",
             Self::Scrollback => "lines kept above the screen",
