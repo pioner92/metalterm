@@ -329,8 +329,11 @@ pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 /// user typed, which is worse than clipping the continuation. The card clips.
 pub const CARD_ROWS: f64 = 1.0;
 
-/// Breathing room above and below the card's text, in points.
-pub const CARD_PAD_POINTS: f64 = 6.0;
+/// Breathing room above and below the card's text, in points (`SESSION.md` §6: "Padding
+/// 14 / 28 / 18" — top / sides / bottom; the sides are already `PAD_X_POINTS`/
+/// `PAD_RIGHT_POINTS`, so only top and bottom need their own constant here).
+pub const CARD_TOP_PAD_POINTS: f64 = 14.0;
+pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
 
 /// The band the card occupies, in points, for a given cell height in points.
 ///
@@ -339,7 +342,7 @@ pub const CARD_PAD_POINTS: f64 = 6.0;
 /// reads as motion if the card sits somewhere the row does not.
 #[must_use]
 pub fn card_band_points(cell_h_points: f64) -> f64 {
-    cell_h_points * CARD_ROWS + CARD_PAD_POINTS * 2.0
+    cell_h_points * CARD_ROWS + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS
 }
 
 /// Geometry of the grid for one drawable size and font.
@@ -511,7 +514,7 @@ impl GridLayout {
     #[must_use]
     pub fn card_row_y(&self) -> f64 {
         let (top, _) = self.card_band();
-        (top + CARD_PAD_POINTS * self.scale).round()
+        (top + CARD_TOP_PAD_POINTS * self.scale).round()
     }
 
     pub fn uniforms(&self) -> Uniforms {
@@ -769,6 +772,14 @@ mod tests {
             card_top + card_height,
             bar_top
         );
+    }
+
+    #[test]
+    fn the_card_band_uses_session_md_6s_asymmetric_padding() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        let cell_h_points = layout.cell_h / layout.scale;
+        let expected = cell_h_points * CARD_ROWS + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS;
+        assert_eq!(card_band_points(cell_h_points), expected);
     }
 
     /// §5: an inline object occupies whole grid rows, and the row has to say so. The
