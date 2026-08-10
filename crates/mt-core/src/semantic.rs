@@ -77,7 +77,13 @@ impl SemanticTracker {
             b'A' => self.prompt(point),
             b'B' => {
                 let block = self.current_or_insert(point);
-                block.input_start = Some(point);
+                // First `B` of a block wins. A prompt gets redrawn — zsh's syntax
+                // highlighting and autosuggestions repaint the line on every keystroke,
+                // and a redraw re-expands `PROMPT` and re-emits whatever it carries. Let
+                // a later `B` overwrite this and the input's start walks forward with the
+                // caret, so the span from it to the end of the text shrinks to nothing
+                // and the dock shows an empty command.
+                block.input_start.get_or_insert(point);
                 self.phase = SemanticPhase::Input;
             }
             b'C' => {
@@ -145,6 +151,24 @@ mod tests {
 
     fn point(line: u64, col: u16) -> SemanticPoint {
         SemanticPoint { line, col }
+    }
+
+    /// A redrawn prompt re-emits whatever `PROMPT` carries, so `B` arrives again — with
+    /// the caret now past what has been typed. The first one is where input really began.
+    #[test]
+    fn a_repeated_b_marker_does_not_move_the_input_start() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(4, 0), 100, None);
+        tracker.marker(b'B', point(4, 3), 110, None);
+        tracker.marker(b'B', point(4, 9), 120, None);
+        assert_eq!(tracker.blocks().back().unwrap().input_start, Some(point(4, 3)));
+
+        // A new prompt is a new block, and it records its own start normally.
+        tracker.marker(b'C', point(5, 0), 200, None);
+        tracker.marker(b'D', point(6, 0), 275, Some(0));
+        tracker.marker(b'A', point(7, 0), 300, None);
+        tracker.marker(b'B', point(7, 2), 310, None);
+        assert_eq!(tracker.blocks().back().unwrap().input_start, Some(point(7, 2)));
     }
 
     #[test]

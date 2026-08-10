@@ -29,6 +29,23 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     _metalterm_command_running=1
   }
 
+  # `B` again, from the line editor this time. The suffix above rides on PROMPT, and a
+  # theme that rebuilds PROMPT in its own precmd — powerlevel10k does, every prompt —
+  # drops it, so the terminal never learns where input begins and the pinned input shows
+  # an empty command. zle-line-init fires once the editor is ready, with the caret exactly
+  # at the input's first column, which is the thing being reported. Emitting it twice is
+  # harmless: the tracker keeps a block's first B.
+  if [[ ${widgets[zle-line-init]-} == user:* ]]; then
+    typeset -g _metalterm_prev_line_init=${widgets[zle-line-init]#user:}
+  fi
+  _metalterm_zle_line_init() {
+    printf '\e]133;B\a'
+    if [[ -n ${_metalterm_prev_line_init-} ]]; then
+      "$_metalterm_prev_line_init" "$@"
+    fi
+  }
+  zle -N zle-line-init _metalterm_zle_line_init
+
   # Status capture must run before user hooks; the prompt suffix must run after them.
   precmd_functions=(
     _metalterm_precmd_start
