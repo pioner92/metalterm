@@ -192,6 +192,48 @@ fn word_class(c: char) -> WordClass {
     }
 }
 
+/// A grid row's text from `start_col` onward, trailing blanks dropped.
+///
+/// Free, like `word_bounds`/`line_bounds` above it: the behaviour is small enough to test
+/// without a GPU, and a `Renderer` method would force every caller through a live session.
+fn row_text_from(source: &dyn GridSource, cols: u16, row: u16, start_col: u16) -> String {
+    (start_col..cols)
+        .map(|c| source.cell(c, row).map_or(' ', |cell| cell.ch))
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Where a block's typed input starts, per its OSC 133 `B` marker — `0` if the block is
+/// unknown or the shell never reported one (`SESSION.md` §6's honest fallback: show
+/// everything rather than guess where an un-instrumented prompt ends).
+fn input_start_col(blocks: &std::collections::VecDeque<mt_core::CommandBlock>, block_id: u32) -> u16 {
+    blocks
+        .iter()
+        .find(|b| b.id == block_id)
+        .and_then(|b| b.input_start)
+        .map_or(0, |p| p.col)
+}
+
+/// `SESSION.md` §6: the duration/exit pill describes the **previous** command, never the
+/// one being typed. Searches newest-first for the most recently *completed* block.
+fn format_previous_command(
+    blocks: &std::collections::VecDeque<mt_core::CommandBlock>,
+) -> Option<(String, Option<(String, bool)>)> {
+    let block = blocks.iter().rev().find(|b| b.is_complete())?;
+    let duration = block
+        .duration_ms()
+        .map(|ms| format!("{:.2}s", f64::from(ms) / 1000.0))?;
+    let exit = block.exit_code.map(|code| {
+        if code == 0 {
+            ("0".to_string(), true)
+        } else {
+            (format!("exit {code}"), false)
+        }
+    });
+    Some((duration, exit))
+}
+
 /// Recolours the matched cells' foreground.
 ///
 /// §3.6: the highlight sits behind the glyph and never out-weighs it — the recoloured
@@ -3705,7 +3747,75 @@ mod selection_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mt_core::StaticGrid;
+    use mt_core::{StaticGrid, Term};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn row_text_from_reads_from_the_given_column_and_trims_trailing_blanks() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"$ echo hi", 0);
+        let text = row_text_from(&term, term.cols(), term.cursor().1, 2);
+        assert_eq!(text, "echo hi");
+    }
+
+    #[test]
+    fn row_text_from_column_zero_includes_everything_on_the_row() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"$ echo hi", 0);
+        let text = row_text_from(&term, term.cols(), term.cursor().1, 0);
+        assert_eq!(text, "$ echo hi");
+    }
+
+    #[test]
+    fn input_start_col_reads_the_osc_133_b_marker() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 100);
+        let block_id = term.command_blocks().back().expect("a block was started").id;
+        let col = input_start_col(term.command_blocks(), block_id);
+        assert_eq!(col, 2, "the marker landed right after \"$ \"");
+    }
+
+    #[test]
+    fn input_start_col_is_zero_for_an_unknown_block() {
+        let blocks: VecDeque<mt_core::CommandBlock> = VecDeque::new();
+        assert_eq!(input_start_col(&blocks, 999), 0);
+    }
+
+    #[test]
+    fn format_previous_command_reports_a_zero_exit_as_ok() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07", 100);
+        term.advance(b"$ \x1b]133;B\x1b\\echo hi\r\n", 110);
+        term.advance(b"\x1b]133;C\x07hi\r\n", 200);
+        term.advance(b"\x1b]133;D;0\x07", 275);
+        let (duration, exit) =
+            format_previous_command(term.command_blocks()).expect("no completed block found");
+        assert!(duration.ends_with('s'), "duration {duration} has no unit");
+        let (label, ok) = exit.expect("no exit reported");
+        assert_eq!(label, "0");
+        assert!(ok);
+    }
+
+    #[test]
+    fn format_previous_command_reports_a_nonzero_exit_as_not_ok() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07", 100);
+        term.advance(b"$ \x1b]133;B\x1b\\false\r\n", 110);
+        term.advance(b"\x1b]133;C\x07\r\n", 140);
+        term.advance(b"\x1b]133;D;3\x07", 150);
+        let (_, exit) =
+            format_previous_command(term.command_blocks()).expect("no completed block found");
+        let (label, ok) = exit.expect("no exit reported");
+        assert_eq!(label, "exit 3");
+        assert!(!ok);
+    }
+
+    #[test]
+    fn format_previous_command_is_none_before_any_block_completes() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo", 100);
+        assert_eq!(format_previous_command(term.command_blocks()), None);
+    }
 
     #[test]
     fn the_child_is_not_told_about_the_window_mid_drag() {
