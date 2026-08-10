@@ -33,44 +33,101 @@ const PITCH_OVER_CELL_PT: f64 = 2.0;
 /// applies everywhere a `row()` moves: completion, fuzzy find, pickers and tables.
 pub const ROW_EASE_RATE: f64 = 11.0;
 
-/// One eased fractional row index.
+/// One eased row position, as the **shader** runs it.
+///
+/// §7.2's `p += (target − p) · min(1, dt · 11)` used to be advanced here, once per frame,
+/// and every advance marked the surface it belonged to stale. For a band inside a panel
+/// that meant rebuilding and re-uploading the whole panel for each of the ~10 frames an
+/// ease takes. So the curve moved into the vertex stage
+/// ([`shape_anim::SLIDE`](crate::shape::shape_anim::SLIDE)) and this became a record of
+/// where the band is going and when it set off — the two numbers the shader needs, and
+/// the two the CPU needs to answer "where is it now?" when the next keypress arrives.
+///
+/// The continuous form is exact where the discrete one was frame-rate dependent:
+/// `delta · e^(−11 t)` is what `p += (target − p) · dt · 11` was approximating.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RowEase {
-    current: f64,
     target: f64,
+    /// Where it was when it set off, relative to `target`. Zero once settled.
+    delta: f64,
+    /// Seconds on the frame clock at the moment it set off.
+    birth: f64,
 }
 
 impl RowEase {
+    #[must_use]
     pub fn at(row: f64) -> Self {
         Self {
-            current: row,
             target: row,
+            delta: 0.0,
+            birth: 0.0,
         }
     }
 
-    pub fn target(&mut self, row: f64) {
-        self.target = row;
-    }
-
-    /// Advances by `dt` **seconds** and returns the new position.
+    /// Aims at `row` from wherever the curve has reached by `now`.
     ///
-    /// OUTPUT_ELEMENTS states the rate per millisecond (`dt/1000 · 11`); the whole
-    /// renderer works in seconds, so the conversion happens here, once.
-    pub fn advance(&mut self, dt: f64) -> f64 {
-        self.current += (self.target - self.current) * (dt * ROW_EASE_RATE).min(1.0);
-        self.current
+    /// Re-anchoring rather than restarting is what makes a held arrow key read as one
+    /// continuous slide: the new journey begins at the position the old one had got to.
+    pub fn retarget(&mut self, row: f64, now: f64) {
+        let from = self.position(now);
+        self.target = row;
+        self.delta = from - row;
+        self.birth = now;
     }
 
-    pub fn position(&self) -> f64 {
-        self.current
+    /// Snaps, with no journey to run.
+    pub fn snap(&mut self, row: f64) {
+        self.target = row;
+        self.delta = 0.0;
     }
 
-    /// Whether the row is still moving. Under a twentieth of a row is visually settled,
+    /// Where the band is at `now`.
+    #[must_use]
+    pub fn position(&self, now: f64) -> f64 {
+        self.target + self.remaining(now)
+    }
+
+    /// What is left of the journey at `now`, which is what the shader is given.
+    #[must_use]
+    pub fn remaining(&self, now: f64) -> f64 {
+        if self.delta == 0.0 {
+            return 0.0;
+        }
+        let age = (now - self.birth).max(0.0);
+        let left = self.delta * (-ROW_EASE_RATE * age).exp();
+        if left.abs() < SETTLED {
+            0.0
+        } else {
+            left
+        }
+    }
+
+    #[must_use]
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+
+    /// Whether the band is still moving at `now`. Under a twentieth of a row is settled,
     /// and stopping there is what lets the pacer reach `Idle`.
-    pub fn is_animating(&self) -> bool {
-        (self.target - self.current).abs() > 0.05
+    #[must_use]
+    pub fn is_animating(&self, now: f64) -> bool {
+        self.remaining(now) != 0.0
+    }
+
+    /// How long the journey still has to run, seconds — what the pacer is told once,
+    /// instead of being told "still moving" on every frame.
+    #[must_use]
+    pub fn remaining_seconds(&self, now: f64) -> f64 {
+        let left = self.remaining(now).abs();
+        if left == 0.0 {
+            return 0.0;
+        }
+        (left / SETTLED).ln() / ROW_EASE_RATE
     }
 }
+
+/// Under a twentieth of a row, in the units the ease is measured in.
+const SETTLED: f64 = 0.05;
 
 /// How a match highlight is drawn (§3.6). The default is the plain fill; the others
 /// exist for accessibility tuning.
@@ -147,8 +204,13 @@ pub enum RowStyle {
     Passive,
     /// `OUTPUT_ELEMENTS.md` §3.3's selected element row.
     Active,
-    /// `COMMAND_PALETTE.md` §3's selection band.
-    Band,
+    /// `COMMAND_PALETTE.md` §3's selection band, with §7.2's journey attached: `anim` is
+    /// a packed [`shape_anim::slide`](crate::shape::shape_anim::slide) and `birth_ms` is
+    /// the clock this rebuild happened on. The band is emitted at its *target* and the
+    /// vertex stage puts it back where it still is.
+    Band { anim: u32, birth_ms: u32 },
+    /// `DESIGN_TOKENS.md` §3's `hover` surface, under the pointer.
+    Hover,
 }
 
 /// Which side of `x` a primitive lays itself out on.
@@ -173,6 +235,9 @@ pub struct Metrics {
     pub row_radius: f64,
     pub chip_radius: f64,
     pub hairline: f64,
+    /// The interface Zoom setting. `1.0` everywhere except the palette/settings panel —
+    /// grid decorations (selection wash, search highlight, block elements) never zoom.
+    pub zoom: f64,
 }
 
 impl Metrics {
@@ -190,7 +255,16 @@ impl Metrics {
             row_radius: ROW_RADIUS_PT * scale,
             chip_radius: CHIP_RADIUS_PT * scale,
             hairline: HAIRLINE_PT * scale,
+            zoom: 1.0,
         }
+    }
+
+    /// Scales every chrome text size a `Kit` built from these metrics draws. Only the
+    /// palette/settings panel calls this; the three call sites that build `Metrics` for
+    /// on-grid decorations leave `zoom` at its default `1.0`.
+    pub fn with_zoom(mut self, zoom: f64) -> Self {
+        self.zoom = zoom;
+        self
     }
 }
 
@@ -425,10 +499,17 @@ impl<'a> Kit<'a> {
             ),
             // §3's `accent @ .15` is what the mock *looks like*, not a blend factor —
             // see `design_alpha`.
-            RowStyle::Band => {
+            RowStyle::Band { .. } => {
                 let accent = Role::Accent.color(self.theme);
                 let alpha = design_alpha(accent, self.theme.bg, 0.15);
                 (with_alpha(accent, alpha), 0, 0.0)
+            }
+            // `DESIGN_TOKENS.md` §3's `hover` surface. Neutral where the band is
+            // accent-tinted, so the row the pointer is on and the row `⏎` would run are
+            // different in *kind* and not merely in strength.
+            RowStyle::Hover => {
+                let fg = Role::Fg.color(self.theme);
+                (with_alpha(fg, design_alpha(fg, self.theme.bg, 0.14)), 0, 0.0)
             }
             RowStyle::Passive => (Role::Fg.at(self.theme, 0.06), 0, 0.0),
         };
@@ -440,8 +521,14 @@ impl<'a> Kit<'a> {
             fill,
             stroke_col,
             grad_to: 0,
-            birth_ms: 0,
-            anim: 0,
+            birth_ms: match style {
+                RowStyle::Band { birth_ms, .. } => birth_ms,
+                _ => 0,
+            },
+            anim: match style {
+                RowStyle::Band { anim, .. } => anim,
+                _ => 0,
+            },
         });
     }
 
@@ -893,6 +980,7 @@ impl<'a> Kit<'a> {
         weight: f64,
         color: u32,
     ) -> f64 {
+        let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         f64::from(push_run(
             self.atlas,
@@ -920,6 +1008,7 @@ impl<'a> Kit<'a> {
         color: u32,
         tracking_em: f64,
     ) -> f64 {
+        let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         let extra = tracking_em * size * self.m.scale;
         let mut x = pen[0];
@@ -941,6 +1030,7 @@ impl<'a> Kit<'a> {
     /// Width of `text` at a chrome size, device px — measured the way [`Self::text`]
     /// places it.
     pub fn text_width(&mut self, text: &str, size: f64, weight: f64) -> f64 {
+        let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         run_width(self.atlas, set, text)
     }
@@ -951,6 +1041,7 @@ impl<'a> Kit<'a> {
     /// Returned together because every caller that centres a label in a row needs both,
     /// and asking twice would open the face twice in the miss case.
     pub fn text_metrics(&mut self, size: f64, weight: f64) -> (f64, f64) {
+        let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         let face = self.atlas.face_set(set).primary();
         (face.baseline() * face.scale(), face.cell_height() * face.scale())
@@ -1287,6 +1378,43 @@ mod tests {
             big.row_pitch > 36.0 * SCALE,
             "a row must be taller than the cell it holds, got {}",
             big.row_pitch
+        );
+    }
+
+    /// The Zoom setting scales interface text by multiplying the pt size `Kit`'s text
+    /// methods hand to the atlas — proved once here rather than only at each of the
+    /// ~100 call sites in `palette.rs`/`settings.rs`, since they all go through these
+    /// four methods.
+    #[test]
+    fn zoom_scales_text_width_and_line_height() {
+        let (mut atlas, mut faces, mut list) = fixture();
+        let theme = default_theme();
+        let base = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let zoomed = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE).with_zoom(1.5);
+
+        let (base_width, base_line) = {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, base);
+            let width = kit.text_width("chrome", 11.5, WEIGHT_REGULAR);
+            let (_, line) = kit.text_metrics(11.5, WEIGHT_REGULAR);
+            (width, line)
+        };
+        let (zoomed_width, zoomed_line) = {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, zoomed);
+            let width = kit.text_width("chrome", 11.5, WEIGHT_REGULAR);
+            let (_, line) = kit.text_metrics(11.5, WEIGHT_REGULAR);
+            (width, line)
+        };
+
+        assert!(
+            (zoomed_width / base_width - 1.5).abs() < 0.02,
+            "width should grow 1.5x, got {base_width} -> {zoomed_width}"
+        );
+        // Line height comes from whole-device-px font metrics (`face.cell_height()`),
+        // so a 1.5x request lands within a rounded pixel of 1.5x rather than exactly —
+        // 0.05 covers that rounding without hiding a real scaling bug.
+        assert!(
+            (zoomed_line / base_line - 1.5).abs() < 0.05,
+            "line height should grow 1.5x, got {base_line} -> {zoomed_line}"
         );
     }
 
