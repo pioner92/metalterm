@@ -927,6 +927,23 @@ mod tests {
         );
     }
 
+    /// The status bar's path — and the branch it polls git for — come from OSC 7, which
+    /// bash and fish have always reported and zsh did not, leaving the bar blank however
+    /// well the 133 markers landed.
+    #[test]
+    fn zsh_integration_reports_the_working_directory() {
+        let shell = std::env::var_os("SHELL").unwrap_or_default();
+        if !shell.as_bytes().ends_with(b"/zsh") {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+        assert!(
+            prompt.contains("\x1b]7;file://"),
+            "the prompt reported no working directory; got:\n{prompt}"
+        );
+    }
+
     #[test]
     fn resize_reaches_the_child() {
         let pty = Pty::spawn(size()).expect("could not spawn a pty");

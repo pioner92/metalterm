@@ -192,12 +192,17 @@ fn word_class(c: char) -> WordClass {
     }
 }
 
-/// A grid row's text from `start_col` onward, trailing blanks dropped.
+/// A grid row's text over `start_col..end_col`, trailing blanks dropped.
+///
+/// The end is exclusive and matters as much as the start: a right-hand prompt (zsh's
+/// `RPROMPT`) lives on the same row as the input, far to the right, so reading to the end
+/// of the row drags the theme's own status segment into the dock as if it had been typed.
+/// Stopping at the caret is what keeps the dock showing only what the user wrote.
 ///
 /// Free, like `word_bounds`/`line_bounds` above it: the behaviour is small enough to test
 /// without a GPU, and a `Renderer` method would force every caller through a live session.
-fn row_text_from(source: &dyn GridSource, cols: u16, row: u16, start_col: u16) -> String {
-    (start_col..cols)
+fn row_text_between(source: &dyn GridSource, row: u16, start_col: u16, end_col: u16) -> String {
+    (start_col..end_col)
         .map(|c| source.cell(c, row).map_or(' ', |cell| cell.ch))
         .collect::<String>()
         .trim_end()
@@ -226,23 +231,50 @@ fn input_start_cell(term: &mt_core::Term, block_id: u32) -> Option<(u16, u16)> {
     Some((term.viewport_row(point.line)?, point.col))
 }
 
-/// `SESSION.md` §6: the duration/exit pill describes the **previous** command, never the
-/// one being typed. Searches newest-first for the most recently *completed* block.
-fn format_previous_command(
-    blocks: &std::collections::VecDeque<mt_core::CommandBlock>,
-) -> Option<(String, Option<(String, bool)>)> {
-    let block = blocks.iter().rev().find(|b| b.is_complete())?;
-    let duration = block
-        .duration_ms()
-        .map(|ms| format!("{:.2}s", f64::from(ms) / 1000.0))?;
-    let exit = block.exit_code.map(|code| {
-        if code == 0 {
-            ("0".to_string(), true)
-        } else {
-            (format!("exit {code}"), false)
-        }
-    });
-    Some((duration, exit))
+/// The inclusive row span the live prompt occupies on screen, or `None` when there is no
+/// live prompt to hide (a command is running, the block finished, or it has scrolled off).
+///
+/// A prompt is as tall as the theme makes it, so this runs from the block's `A` marker to
+/// the caret rather than assuming one row.
+fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> {
+    if phase == SemanticPhase::Output {
+        return None;
+    }
+    let block = term.command_blocks().back()?;
+    if block.is_complete() || block.output_start.is_some() {
+        return None;
+    }
+    let first = term.viewport_row(block.prompt_start.line)?;
+    let last = term.viewport_row(term.cursor_line()).unwrap_or(first);
+    Some((first, last.max(first)))
+}
+
+/// Where the live input sits on screen: `(row, start_col, end_col)`.
+///
+/// Read straight off the model rather than off `RowInfo`'s semantic flags. Those flags
+/// deliberately report an untouched prompt as *idle* — `Term::row_semantic` suppresses the
+/// command gutter until something is typed — so a dock keyed on them vanished the moment
+/// the user stopped typing and came back when they resumed. The dock is chrome: it has to
+/// be there for an empty prompt too.
+///
+/// `None` while a command is running (its output owns the screen), once the block has
+/// finished, or when the shell reported no `B` marker — without it there is no honest way
+/// to say where the prompt ends and the input begins.
+fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16, u16)> {
+    if phase == SemanticPhase::Output {
+        return None;
+    }
+    let block = term.command_blocks().back()?;
+    if block.is_complete() || block.output_start.is_some() {
+        return None;
+    }
+    let (row, start_col) = input_start_cell(term, block.id)?;
+    // The caret is the end of what has been typed. On any other row — a wrapped or
+    // continued line — take the whole row rather than clipping against a caret that is
+    // somewhere else entirely.
+    let (cursor_col, cursor_row) = term.cursor();
+    let end_col = if cursor_row == row { cursor_col } else { term.cols() };
+    Some((row, start_col, end_col.max(start_col)))
 }
 
 /// Recolours the matched cells' foreground.
@@ -2420,18 +2452,22 @@ impl Renderer {
     /// alpha is recomputed from scratch every rebuild in `build_row_infos_into`, so there
     /// is no prior state here to clobber or restore.
     fn pin_input_card(&self, rows: &mut [RowInfo]) {
-        let Some(index) = self.input_card_row(rows) else {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        // The row the *text* is on, which for a multi-line prompt is not the row carrying
-        // the prompt flag. Hiding the wrong one leaves the typed command on screen twice.
-        let hidden = self
-            .session
-            .as_ref()
-            .and_then(|s| input_start_cell(s.term(), rows[index].block))
-            .map_or(index, |(text_row, _)| usize::from(text_row));
-        if let Some(row) = rows.get_mut(hidden) {
-            row.packed &= !row_flags::FOLD_ALPHA_MASK;
+        let Some((first, last)) = live_prompt_rows(session.term(), session.semantic_phase())
+        else {
+            return;
+        };
+        // Every row of the live prompt, not just the one holding the text: the shell's own
+        // `PROMPT` is what those rows carry — a powerline theme paints a path, a branch and
+        // an exit segment across them — and `SESSION.md` §6's dock is the input surface, so
+        // none of it belongs on screen. The dock redraws the parts that are still wanted
+        // (`❯` and what was typed), and §7's status bar carries the path and branch.
+        for row in first..=last {
+            if let Some(info) = rows.get_mut(usize::from(row)) {
+                info.packed &= !row_flags::FOLD_ALPHA_MASK;
+            }
         }
     }
 
@@ -2439,14 +2475,10 @@ impl Renderer {
     ///
     /// The prompt row of the newest block, and only while that block has not started
     /// producing output — once it has, the row is history and belongs in the flow.
-    fn input_card_row(&self, rows: &[RowInfo]) -> Option<usize> {
-        if self.session.as_ref()?.semantic_phase() == SemanticPhase::Output {
-            return None;
-        }
-        let newest = rows.iter().map(|row| row.block).max().filter(|b| *b != 0)?;
-        rows.iter().position(|row| {
-            row.block == newest && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
-        })
+    fn input_card_row(&self, _rows: &[RowInfo]) -> Option<usize> {
+        let session = self.session.as_ref()?;
+        let (row, _, _) = live_input(session.term(), session.semantic_phase())?;
+        Some(usize::from(row))
     }
 
     fn advance_fold(&mut self, now: f64) {
@@ -3374,25 +3406,17 @@ impl Renderer {
     /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
     /// overlay — the arbitrary-x chrome layer needs no second GPU sync path per element.
     fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas) {
-        let Some(row) = self.input_card_row(&self.rows) else {
-            return;
-        };
-        let block_id = self.rows[row].block;
-        let session_cols = self.session.as_ref().map_or(self.layout.cols, |s| s.cols());
-        let (command, previous) = match self.session.as_ref() {
-            Some(session) => {
+        // Always drawn once there is a session: §6's dock is chrome, so it stands at an
+        // empty prompt too. Only the *text* depends on the shell having marked its input.
+        let command = self
+            .session
+            .as_ref()
+            .and_then(|session| {
                 let term = session.term();
-                // The marker's own row and column, so a multi-line prompt is read where
-                // the input really starts rather than at the flagged first row.
-                let (text_row, start_col) =
-                    input_start_cell(term, block_id).unwrap_or((row as u16, 0));
-                let text = row_text_from(term, session_cols, text_row, start_col);
-                (text, format_previous_command(term.command_blocks()))
-            }
-            None => (String::new(), None),
-        };
-        let (duration, exit) = previous.map_or((None, None), |(d, e)| (Some(d), e));
-        let (command, continuation) = crate::elements::shell::split_continuation(&command);
+                let (row, from, to) = live_input(term, session.semantic_phase())?;
+                Some(row_text_between(term, row, from, to))
+            })
+            .unwrap_or_default();
 
         let (top, height) = self.layout.card_band();
         let rect = crate::elements::kit::Rect {
@@ -3401,28 +3425,21 @@ impl Renderer {
             w: self.layout.viewport[0],
             h: height,
         };
-        let branch =
-            (!self.git_status.branch.is_empty()).then_some(self.git_status.branch.as_str());
-        let previous_exit = exit
-            .as_ref()
-            .map(|(label, ok)| crate::elements::shell::Exit { label, ok: *ok });
-        let model = crate::elements::shell::Shell {
-            cwd: &self.status_bar_cwd,
-            branch,
-            previous_duration: duration.as_deref(),
-            previous_exit,
-            command,
-            suggestion: "",
-            continuation,
-            caption: "",
-        };
-        let m = crate::elements::kit::Metrics::new(
+        let m = self.dock_metrics();
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
+            command: &command,
+        });
+    }
+
+    /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
+    /// measure the flight against exactly the geometry `draw_input_dock` laid out.
+    fn dock_metrics(&self) -> crate::elements::kit::Metrics {
+        crate::elements::kit::Metrics::new(
             self.layout.scale,
             6.0 * self.layout.scale,
             16.0 * self.layout.scale,
-        );
-        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        crate::elements::shell::draw(&mut kit, rect, &model);
+        )
     }
 
     /// Encodes and presents one already-prepared frame. `now` is the display link's
@@ -3865,19 +3882,29 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn row_text_from_reads_from_the_given_column_and_trims_trailing_blanks() {
+    fn row_text_between_reads_the_span_and_trims_trailing_blanks() {
         let mut term = Term::new(40, 5);
         term.advance(b"$ echo hi", 0);
-        let text = row_text_from(&term, term.cols(), term.cursor().1, 2);
-        assert_eq!(text, "echo hi");
+        let row = term.cursor().1;
+        assert_eq!(row_text_between(&term, row, 2, term.cols()), "echo hi");
+        assert_eq!(row_text_between(&term, row, 0, term.cols()), "$ echo hi");
     }
 
+    /// A right-hand prompt shares the row with the input, far to the right. Reading to
+    /// the end of the row drags it into the dock; stopping at the caret does not.
     #[test]
-    fn row_text_from_column_zero_includes_everything_on_the_row() {
+    fn row_text_between_stops_before_a_right_hand_prompt() {
         let mut term = Term::new(40, 5);
         term.advance(b"$ echo hi", 0);
-        let text = row_text_from(&term, term.cols(), term.cursor().1, 0);
-        assert_eq!(text, "$ echo hi");
+        let row = term.cursor().1;
+        let caret = term.cursor().0;
+        // The theme paints its right-hand segment at the far edge of the same row.
+        term.advance(b"\x1b[1;36H[ok]", 0);
+        assert_eq!(
+            row_text_between(&term, row, 2, caret),
+            "echo hi",
+            "the right-hand prompt leaked into the input"
+        );
     }
 
     #[test]
@@ -3914,40 +3941,48 @@ mod tests {
         assert_eq!(input_start_cell(&term, 999), None);
     }
 
+    /// §6's dock stands at an untouched prompt too. `Term::row_semantic` reports such a
+    /// prompt as *idle* so no command gutter appears beside it, and a dock keyed on those
+    /// flags blinked out whenever the user stopped typing — this reads the model instead.
     #[test]
-    fn format_previous_command_reports_a_zero_exit_as_ok() {
+    fn live_input_is_found_at_an_untouched_prompt() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07", 100);
+        assert_eq!(
+            live_input(&term, SemanticPhase::Input),
+            Some((0, 2, 2)),
+            "nothing typed yet, but the dock still has somewhere to draw"
+        );
+    }
+
+    #[test]
+    fn live_input_ends_at_the_caret_not_the_row_end() {
+        let mut term = Term::new(40, 5);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 100);
+        assert_eq!(live_input(&term, SemanticPhase::Input), Some((0, 2, 9)));
+    }
+
+    /// While a command runs its output owns the screen, and a finished block is history.
+    #[test]
+    fn live_input_is_none_once_the_command_runs_or_finishes() {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07", 100);
         term.advance(b"$ \x1b]133;B\x1b\\echo hi\r\n", 110);
+        assert_eq!(live_input(&term, SemanticPhase::Output), None);
         term.advance(b"\x1b]133;C\x07hi\r\n", 200);
+        assert_eq!(live_input(&term, SemanticPhase::Input), None, "output started");
         term.advance(b"\x1b]133;D;0\x07", 275);
-        let (duration, exit) =
-            format_previous_command(term.command_blocks()).expect("no completed block found");
-        assert!(duration.ends_with('s'), "duration {duration} has no unit");
-        let (label, ok) = exit.expect("no exit reported");
-        assert_eq!(label, "0");
-        assert!(ok);
+        assert_eq!(live_input(&term, SemanticPhase::Prompt), None, "block finished");
     }
 
+    /// A powerline prompt is several rows tall and every one of them is the shell's own
+    /// chrome — the dock replaces all of it, so all of it has to be hidden.
     #[test]
-    fn format_previous_command_reports_a_nonzero_exit_as_not_ok() {
+    fn live_prompt_rows_span_a_multi_line_prompt() {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07", 100);
-        term.advance(b"$ \x1b]133;B\x1b\\false\r\n", 110);
-        term.advance(b"\x1b]133;C\x07\r\n", 140);
-        term.advance(b"\x1b]133;D;3\x07", 150);
-        let (_, exit) =
-            format_previous_command(term.command_blocks()).expect("no completed block found");
-        let (label, ok) = exit.expect("no exit reported");
-        assert_eq!(label, "exit 3");
-        assert!(!ok);
-    }
-
-    #[test]
-    fn format_previous_command_is_none_before_any_block_completes() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo", 100);
-        assert_eq!(format_previous_command(term.command_blocks()), None);
+        term.advance(b"user@host ~/src\r\n> \x1b]133;B\x07echo", 110);
+        assert_eq!(live_prompt_rows(&term, SemanticPhase::Input), Some((0, 1)));
     }
 
     /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —

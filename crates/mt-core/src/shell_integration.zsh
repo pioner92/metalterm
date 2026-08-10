@@ -11,6 +11,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       _metalterm_command_running=0
     fi
     printf '\e]133;A\a'
+    # OSC 7 keeps the terminal's idea of the working directory current — the status bar's
+    # path and the branch it polls git for both hang off this, and without it the bar is
+    # blank however well the 133 markers land. bash and fish have always reported it.
+    printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
   }
 
   _metalterm_precmd_prompt_end() {
