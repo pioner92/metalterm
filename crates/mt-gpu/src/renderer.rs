@@ -2149,6 +2149,24 @@ impl Renderer {
         rows
     }
 
+    /// `SESSION.md` §5/§1.3: delegates the geometry to `GridLayout::feed_anchor_shift`.
+    /// This is only where the session state that decides `anchor_enabled` lives — the pure
+    /// math stays in `grid.rs` so it can be tested without a session.
+    ///
+    /// Cost: one `cursor()` read, two integer comparisons, one enum compare — no allocation,
+    /// run once per row-rebuild (already on the sub-line-scroll hot path this method joins).
+    fn feed_anchor_shift(&self) -> f32 {
+        let Some(session) = self.session.as_ref() else {
+            return 0.0;
+        };
+        let screen = &session.term().state.screen;
+        let anchor_enabled = session.view_offset() == 0
+            && screen.scrollback_len() == 0
+            && screen.mode() == mt_core::ScreenMode::Primary;
+        let used_rows = session.cursor().1.saturating_add(1);
+        self.layout.feed_anchor_shift(used_rows, anchor_enabled)
+    }
+
     /// Builds the row buffer into `rows`, reusing its allocation.
     ///
     /// On the smooth-scroll path this is the whole per-event cost, so it allocates
@@ -2185,8 +2203,9 @@ impl Renderer {
         // this is the one place every row's y is written, and it has to compose with
         // the fold displacement rather than fight it.
         let scroll_shift = self.scroll_shift as f32;
+        let anchor_shift = self.feed_anchor_shift();
         for row in rows.iter_mut() {
-            row.y += scroll_shift;
+            row.y += scroll_shift + anchor_shift;
             row.y -= f32::from(hidden_before) * self.layout.cell_h as f32;
             let output = row.packed & (1 << 2) != 0;
             let continues_block = output && row.block == previous_output_block;

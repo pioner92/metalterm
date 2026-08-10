@@ -458,6 +458,26 @@ impl GridLayout {
         (self.pad_y + f64::from(row) * self.cell_h).round()
     }
 
+    /// Vertical offset added to every feed row so a short buffer sits on the input dock
+    /// instead of floating under the titlebar (`SESSION.md` §5, §1.3).
+    ///
+    /// `used_rows` is how many of `self.rows` the live screen has actually written — the
+    /// caller passes the cursor's row plus one. The rows below it, still blank, become the
+    /// offset: as each new row arrives `used_rows` grows by one and the offset shrinks by
+    /// exactly one cell height, which is §1.3's "every arriving row lifts the feed by
+    /// exactly its own height" with no extra bookkeeping.
+    ///
+    /// `anchor_enabled` is the caller's job, not this function's — it must be false once the
+    /// view has ever scrolled, is scrolled back, or the alternate screen owns the grid, none
+    /// of which this pure geometry function can see.
+    #[must_use]
+    pub fn feed_anchor_shift(&self, used_rows: u16, anchor_enabled: bool) -> f32 {
+        if !anchor_enabled {
+            return 0.0;
+        }
+        f32::from(self.rows.saturating_sub(used_rows)) * self.cell_h as f32
+    }
+
     /// The pinned input card's band, device pixels, as `(top, height)`.
     ///
     /// It is the reservation `new` took off the bottom, so it is below every grid row by
@@ -690,6 +710,35 @@ mod tests {
 
     fn atlas() -> Atlas {
         Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    #[test]
+    fn a_short_buffer_anchors_to_the_card_not_the_titlebar() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        let used_rows = 3;
+        let shift = layout.feed_anchor_shift(used_rows, true);
+        let expected = f32::from(layout.rows - used_rows) * layout.cell_h as f32;
+        assert_eq!(shift, expected, "unused rows below the buffer must become the offset");
+        assert!(shift > 0.0, "a 3-line buffer in a full window has rows to spare");
+    }
+
+    #[test]
+    fn a_full_buffer_anchors_to_nothing() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        assert_eq!(layout.feed_anchor_shift(layout.rows, true), 0.0);
+    }
+
+    #[test]
+    fn a_buffer_taller_than_the_viewport_never_anchors_negative() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        // saturating_sub: more used rows than exist must clamp to zero, not wrap.
+        assert_eq!(layout.feed_anchor_shift(layout.rows + 50, true), 0.0);
+    }
+
+    #[test]
+    fn anchoring_disabled_never_moves_the_feed() {
+        let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
+        assert_eq!(layout.feed_anchor_shift(1, false), 0.0);
     }
 
     /// §5: an inline object occupies whole grid rows, and the row has to say so. The
