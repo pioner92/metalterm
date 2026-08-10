@@ -28,14 +28,18 @@ const CARET_H_PT: f64 = 16.0;
 /// Gap between the prompt glyph and the text, in points.
 const PROMPT_GAP_PT: f64 = 8.0;
 
-/// §6: "Padding 14 / 28 / 18" — top / sides / bottom. The sides are the dock's own,
-/// wider than the grid's `PAD_X_POINTS`: the input is a surface inset from the feed, not
-/// a row of it. The top and bottom come from [`grid`], which sizes the band from the
-/// same two numbers — a matching literal here would be a second definition of where this
-/// element's one line sits, and it is exactly that disagreement (the band reserved 14 pt
-/// above the text, the text ignored it) that left the prompt riding high in the dock
-/// with the padding stacked underneath it.
-const PAD_X_PT: f64 = 28.0;
+/// §6: "Padding 14 / 28 / 18" — top / sides / bottom. The top and bottom come from
+/// [`grid`], which sizes the band from the same two numbers — a matching literal here
+/// would be a second definition of where this element's one line sits, and it is exactly
+/// that disagreement (the band reserved 14 pt above the text, the text ignored it) that
+/// left the prompt riding high in the dock with the padding stacked underneath it.
+///
+/// **The sides are the grid's, not §6's 28.** A deliberate deviation, asked for after
+/// seeing both: the shell's prompt is now `❯ ` and nothing else, so a committed command
+/// in the feed starts with the same glyph the dock does. At 28 the two chevrons sat at
+/// different insets and the dock read as a separate panel; on the grid's inset the input
+/// reads as the line the feed is about to gain, which is what §6's commit describes.
+const PAD_X_PT: f64 = crate::grid::PAD_X_POINTS;
 
 pub const PROMPT: &str = "\u{276f}";
 
@@ -226,12 +230,15 @@ mod tests {
         (list, theme)
     }
 
-    /// §6: "Padding 14 / 28 / 18". The sides are the dock's own and are deliberately not
-    /// the grid's 12 pt — the input is a surface inset from the feed, not a row of it.
+    /// The dock's `❯` and a committed command's `❯` in the feed have to land on the same
+    /// pen, or the input reads as a separate panel rather than as the row the feed is
+    /// about to gain.
     #[test]
-    fn the_prompt_is_inset_by_the_docks_own_padding() {
-        let rect = Rect { x: 40.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE };
-        assert_eq!(prompt_x(rect, SCALE), 40.0 + 28.0 * SCALE);
+    fn the_prompt_lines_up_with_the_feeds_own_inset() {
+        let atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let layout = crate::grid::GridLayout::bare(&atlas, 1200.0, 800.0);
+        let rect = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE };
+        assert_eq!(prompt_x(rect, layout.scale), layout.column_x(0));
     }
 
     /// The band reserves 14 pt above the line, and `grid::card_row_y` hands that same
