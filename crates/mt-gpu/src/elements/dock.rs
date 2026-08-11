@@ -267,7 +267,12 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // History completion is shell state, not terminal output. Draw only a suffix at the
     // end of the buffer; a moved caret makes it stale and the shell will clear it on its
     // next ZLE redraw. Clipping is cell-based and allocation-free.
+    //
+    // Never against an empty buffer: there is nothing for a suffix to complete, and the
+    // hint stands where it would be drawn — 1.5 cells along, so the two runs interleave
+    // half a cell out of phase and the hint reads as overprinted.
     if !model.suggestion.is_empty()
+        && !flat.is_empty()
         && model.cursor == model.command.chars().count()
         && !model.committing
     {
@@ -506,6 +511,50 @@ mod tests {
         let (_, geometry) = draw_at_size("", 0, 24.0);
         let caret_right = geometry.text_x + geometry.caret_cells * geometry.cell + geometry.cell;
         assert!(f64::from(first) > caret_right, "the hint starts inside the caret");
+    }
+
+    /// Draws one model at the design's own metrics. The `Dock`-taking sibling of
+    /// `draw_at_size`, for the fields that are not the command and the caret.
+    fn draw_dock(model: &Dock) -> (DrawList, mt_core::Theme) {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            draw(&mut kit, Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE }, model);
+        }
+        (list, theme)
+    }
+
+    /// A history suffix belongs to a command, and an empty buffer has none. zsh publishes
+    /// one anyway — `line-finish` clears the buffer while the previous line's suffix is
+    /// still held, and the next prompt's `line-init` report carries it — so the dock has
+    /// to refuse it. Drawing it printed the suffix at the caret and §6's hint 1.5 cells
+    /// along: two dim runs half a cell out of phase, which reads as an overprinted hint.
+    #[test]
+    fn a_suffix_reported_against_an_empty_buffer_never_reaches_the_hint() {
+        let (stale, theme) = draw_dock(&Dock {
+            command: "",
+            cursor: 0,
+            suggestion: "atus --short",
+            ..Dock::default()
+        });
+        let (bare, _) = draw_dock(&Dock { command: "", cursor: 0, ..Dock::default() });
+        let dim = theme.d3();
+        let dim_runs = |list: &DrawList| {
+            list.glyphs
+                .iter()
+                .filter(|glyph| glyph.color == dim)
+                .map(|glyph| glyph.origin[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            dim_runs(&stale),
+            dim_runs(&bare),
+            "a suggestion was drawn under the empty-prompt hint"
+        );
     }
 
     #[test]

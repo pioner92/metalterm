@@ -281,7 +281,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     local text=${BUFFER[1,$_metalterm_buffer_max]}
     integer cursor=$(( CURSOR < _metalterm_buffer_max ? CURSOR : _metalterm_buffer_max ))
     local suggestion=
-    if (( CURSOR == ${#BUFFER} )); then
+    # An empty buffer has no suffix to complete, whichever source holds one. Both can
+    # still be carrying the previous line's: this hook does not run between `line-finish`
+    # and the next `line-init`, and neither does whatever clears them.
+    if [[ -n $BUFFER ]] && (( CURSOR == ${#BUFFER} )); then
       if (( _metalterm_owns_suggestion )); then
         suggestion=${_metalterm_suggested_suffix[1,$_metalterm_suggestion_max]}
       else
@@ -310,6 +313,11 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     _metalterm_reported_cursor=-1
     _metalterm_reported_buffer=
     _metalterm_reported_suggestion=
+    # The suffix was offered against the line Enter has just ended. `line-pre-redraw` is
+    # what normally retires it, and it does not run again until the user types — so the
+    # next prompt's `line-init` report would publish it against an empty buffer.
+    _metalterm_suggested_for=
+    _metalterm_suggested_suffix=
     printf '\e]7784;buf;0;;\a'
   }
 

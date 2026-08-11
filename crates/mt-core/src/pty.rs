@@ -1134,6 +1134,68 @@ mod tests {
         );
     }
 
+    /// Every `OSC 7784;buf` report in `raw`, as `(cursor, text, suggestion)`. The text is
+    /// escaped on the wire, so its own `;` cannot split a field.
+    fn buffer_reports(raw: &str) -> Vec<(&str, &str, &str)> {
+        raw.split("\x1b]7784;buf;")
+            .skip(1)
+            .filter_map(|rest| rest.split('\x07').next())
+            .map(|body| {
+                let mut field = body.splitn(3, ';');
+                (
+                    field.next().unwrap_or(""),
+                    field.next().unwrap_or(""),
+                    field.next().unwrap_or(""),
+                )
+            })
+            .collect()
+    }
+
+    /// A history suffix belongs to the line it was offered on, and Enter ends that line.
+    ///
+    /// `line-finish` says the buffer is gone, but the suffix that was offered against it
+    /// is separate state — and the next prompt's `line-init` reports before any redraw
+    /// hook has run to clear it. Republished against an empty buffer, the dock drew it
+    /// under §6's empty-prompt hint, half a cell out of phase.
+    #[test]
+    fn a_history_suffix_does_not_survive_into_the_next_prompt() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn zsh");
+        pty.write(b"echo METALTERM_STALE_SUFFIX_4471\n").unwrap();
+        let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+
+        // A strict prefix of that history entry, so a suffix is on offer when Enter lands.
+        pty.write(b"echo METALTERM_STALE").unwrap();
+        let offered = read_until(
+            &pty,
+            ";echo METALTERM_STALE;_SUFFIX_4471\x07",
+            Duration::from_secs(10),
+        );
+        assert!(
+            offered.contains(";echo METALTERM_STALE;_SUFFIX_4471\x07"),
+            "the setup never got a suffix to leave behind:\n{offered}"
+        );
+
+        // No needle: drain a fixed window, because the report this is about is one the
+        // shell should never send.
+        pty.write(b"\r").unwrap();
+        let next = read_until(&pty, "\u{0}", Duration::from_secs(3));
+        let stale: Vec<_> = buffer_reports(&next)
+            .into_iter()
+            .filter(|(_, text, suggestion)| text.is_empty() && !suggestion.is_empty())
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "the previous line's suffix was reported against an empty buffer: {stale:?}"
+        );
+    }
+
     #[test]
     fn zsh_tab_completes_git_subcommands_through_the_real_line_editor() {
         if std::env::var_os("SHELL")
