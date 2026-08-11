@@ -742,8 +742,12 @@ impl Perform for Performer<'_> {
                             t.screen.erase_cells(r, 0, cols, bg);
                         }
                     }
-                    // ED 3 erases scrollback. There is no scrollback model yet, so it
-                    // must not destroy the visible display. Unknown modes are ignored.
+                    // ED 3 erases the saved lines, and `clear(1)` sends it ahead of ED 2.
+                    // Deliberately ignored: here `clear` is "clear the viewport" and the
+                    // session stays scrollable behind it, while `⌘K` is the one gesture
+                    // that drops the buffer. A command typed to tidy the screen should not
+                    // be able to throw away output the user has not read. Unknown modes
+                    // are ignored the same way.
                     _ => {}
                 }
             }
@@ -2121,6 +2125,25 @@ mod tests {
         feed(&mut t, "editor");
         t.clear_screen_and_history();
         assert_eq!(line(&t, 0), "editor");
+    }
+
+    /// `clear(1)` sends ED 3 — *erase the saved lines* — ahead of `\x1b[H\x1b[2J`, and
+    /// this terminal ignores it on purpose: `clear` tidies the viewport and the session
+    /// stays scrollable behind it. `⌘K` is the one gesture that drops the buffer, so a
+    /// command cannot throw away output the user has not read. Pinned because the
+    /// difference between the two is a choice, not an oversight.
+    #[test]
+    fn ed_3_leaves_the_saved_lines_alone() {
+        let mut t = term(20, 3);
+        feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        let saved = t.state.screen.scrollback_len();
+        assert!(saved > 0, "nothing scrolled off");
+
+        // The whole of what `clear(1)` sends.
+        feed(&mut t, "\x1b[3J\x1b[H\x1b[2J");
+        assert_eq!(t.state.screen.scrollback_len(), saved, "`clear` dropped the history");
+        assert_eq!(line(&t, 0), "", "`clear` left the viewport behind");
+        assert_eq!(t.cursor(), (0, 0));
     }
 
     /// `SETTINGS.md` §6, Live: a theme change repaints the text that was following the
