@@ -217,6 +217,8 @@ pub struct TermState {
     semantic: SemanticTracker,
     /// Absolute logical line represented by visible row zero on the primary screen.
     viewport_line: u64,
+    /// High-water mark of [`Term::high_line`].
+    high_line: u64,
     pub bell: bool,
     now_ms: u32,
 }
@@ -261,6 +263,7 @@ impl TermState {
             title_revision: 0,
             semantic: SemanticTracker::default(),
             viewport_line: 0,
+            high_line: 0,
             bell: false,
             now_ms: 0,
         }
@@ -971,6 +974,32 @@ impl Term {
         self.parser.advance(&mut performer, bytes);
         // Once per batch, not once per scrolled line — see `trim_objects`.
         self.trim_objects();
+        // Once per batch as well, and for the same reason. The cursor ends a batch at or
+        // past every line the batch reached, so one comparison here records the whole
+        // run — see `high_line`.
+        if self.state.screen.mode() == ScreenMode::Primary {
+            self.state.high_line = self.state.high_line.max(self.cursor_line());
+        }
+    }
+
+    /// The furthest absolute line the output has ever reached on the primary screen.
+    ///
+    /// **The signal for `MOTION_SETTINGS.md` §2's New line**, and the only honest one.
+    /// A line is new when it takes a place the output has never occupied; a program
+    /// repainting a list, a clock ticking in `top`, or `less` redrawing its page all
+    /// write over lines that are already there, and none of them is a line arriving.
+    ///
+    /// Per-cell flags cannot answer this. `MORPH_SHORT` says a cell position held
+    /// content before, which on any screen that has scrolled once is true of *every*
+    /// cell — including the first line of a command's output. Measured: a plain
+    /// `hello world` printed after one screenful comes out ten cells of `MORPH_SHORT`
+    /// and none of `MORPH`.
+    ///
+    /// The alternate screen is excluded because it has no history: a full-screen program
+    /// owns its canvas and repaints it, and nothing there ever "arrives".
+    #[must_use]
+    pub fn high_line(&self) -> u64 {
+        self.state.high_line
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -1482,6 +1511,37 @@ mod osc_and_mouse_tests {
 
         t.state.screen.scroll_to_bottom();
         assert_eq!(t.line_at_row(0), bottom_top);
+    }
+
+    /// The signal `MOTION_SETTINGS.md` §2's New line needs, and the thing the per-cell
+    /// flags cannot express: a line is new when it takes a place the output has never
+    /// occupied. Repainting one is not a line arriving, however many cells change.
+    #[test]
+    fn the_high_water_line_only_moves_when_output_reaches_further() {
+        let mut t = term(20, 4);
+        assert_eq!(t.high_line(), 0);
+
+        feed(&mut t, "one\r\ntwo\r\nthree");
+        assert_eq!(t.high_line(), 2, "three lines printed, the last is line 2");
+
+        // Repainting a line that is already there — `top`'s clock, a list redrawing under
+        // an arrow key — reaches no further.
+        feed(&mut t, "\r\x1b[2Kthree again");
+        assert_eq!(t.high_line(), 2, "a repaint is not a line arriving");
+
+        // Moving the cursor back up and rewriting is not either.
+        feed(&mut t, "\x1b[1;1Hone again");
+        assert_eq!(t.high_line(), 2);
+
+        // Output that scrolls the screen does reach further.
+        feed(&mut t, "\x1b[4;1H\r\nfour\r\nfive");
+        assert!(t.high_line() > 2, "output past the last line must advance it");
+
+        // A full-screen program owns its canvas and repaints it; nothing there arrives.
+        let high = t.high_line();
+        feed(&mut t, "\x1b[?1049h");
+        feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
+        assert_eq!(t.high_line(), high, "the alternate screen has no history to extend");
     }
 
     #[test]
