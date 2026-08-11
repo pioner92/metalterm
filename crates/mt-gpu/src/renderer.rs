@@ -622,6 +622,13 @@ pub struct Renderer {
     dock_caret_x: Option<f64>,
     /// The clock the dock's caret measures its slide and its blink from.
     dock_caret_birth_ms: u32,
+    /// The buffer as the dock last drew it, and what the diff against the new one turned
+    /// up. `EFFECTS`'s decay is driven from *this*, not from the screen: the shell's echo
+    /// of the line is hidden, so there are no visible cells to come apart, and the
+    /// characters that actually left are the ones the report stopped carrying.
+    dock_text: String,
+    /// Characters removed since the last draw, as `(char, index into the new text)`.
+    dock_removed: Vec<(char, usize)>,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -801,6 +808,8 @@ impl Renderer {
             dock_revision: 0,
             dock_caret_x: None,
             dock_caret_birth_ms: 0,
+            dock_text: String::new(),
+            dock_removed: Vec::new(),
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -2049,6 +2058,7 @@ impl Renderer {
             self.parse_ms = session.last_parse_ms;
         }
 
+        let mut dock_changed = false;
         if let Some(session) = &self.session {
             let cwd = session.term().state.cwd.as_deref().unwrap_or("");
             if cwd != self.status_bar_cwd {
@@ -2066,7 +2076,11 @@ impl Renderer {
                 // drawn on. Nothing else asks for them: a keystroke changes no semantic
                 // phase and moves no row.
                 self.pacer.note_animation(now, 0.11);
+                dock_changed = true;
             }
+        }
+        if dock_changed {
+            self.diff_dock_text();
         }
         self.sync_dock_band();
         if let Some(status) = self.git_watcher.poll() {
@@ -3387,7 +3401,7 @@ impl Renderer {
         // gate everything on.
         self.draw_header_rule(&mut atlas);
         self.draw_status_bar(&mut atlas);
-        self.draw_input_dock(&mut atlas);
+        self.draw_input_dock(&mut atlas, now);
         self.chrome_dirty = false;
 
         if self.overlay.is_visible() {
@@ -3466,7 +3480,7 @@ impl Renderer {
 
     /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
     /// overlay — the arbitrary-x chrome layer needs no second GPU sync path per element.
-    fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas) {
+    fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
         // Not drawn at all when it is not the input surface — `nvim` gets the window and
         // the cursor, and the band it would have occupied has already gone back to the
         // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
@@ -3494,15 +3508,16 @@ impl Renderer {
         let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        let caret_x = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
+        let geometry = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command,
             cursor,
             shape,
             caret_was_at,
             now_ms,
         });
-        self.dock_caret_x = Some(caret_x);
+        self.dock_caret_x = Some(geometry.caret_x);
         self.dock_caret_birth_ms = now_ms;
+        self.spawn_input_decay(&geometry, now_ms, now);
     }
 
     /// Hands the dock's band to the program, or takes it back, when it stops or starts
@@ -3746,6 +3761,113 @@ impl Renderer {
         self.rows
             .get(usize::from(row))
             .is_some_and(|info| info.packed & row_flags::FOLD_ALPHA_MASK == 0)
+    }
+
+    /// Works out which characters left the input, for `EFFECTS`'s decay.
+    ///
+    /// A common prefix and suffix, which is all a line editor ever produces: typing
+    /// appends, Backspace removes at the caret, an arrow key changes nothing but the
+    /// cursor. Anything more elaborate than that is not an edit — it is the whole line
+    /// being replaced.
+    fn diff_dock_text(&mut self) {
+        let text = self
+            .session
+            .as_ref()
+            .and_then(|s| s.term().edit_line())
+            .map_or("", mt_core::EditLine::text);
+        self.dock_removed.clear();
+
+        let head = self
+            .dock_text
+            .chars()
+            .zip(text.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let tail = self
+            .dock_text
+            .chars()
+            .rev()
+            .zip(text.chars().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(self.dock_text.chars().count() - head)
+            .min(text.chars().count().saturating_sub(head));
+        let gone: Vec<char> = self
+            .dock_text
+            .chars()
+            .skip(head)
+            .take(self.dock_text.chars().count() - head - tail)
+            .collect();
+
+        // Two conditions, and both are needed to tell an edit from a replacement.
+        //
+        // Nothing was put in the removed characters' place: Backspace and `Ctrl+W` take
+        // text away, while `↑` through history and a paste over a selection swap one run
+        // for another. Without this a short line recalled into a long one reads as seven
+        // characters deleted, which it is not.
+        //
+        // And what left is small. `Ctrl+U` on a long line removes and adds nothing, so
+        // the first test passes it; detonating a whole killed line is noise, and noise
+        // proportional to how long the line was.
+        const MAX_DECAY_CHARS: usize = 8;
+        let added = text.chars().count() - head - tail;
+        if !gone.is_empty() && added == 0 && gone.len() <= MAX_DECAY_CHARS {
+            self.dock_removed
+                .extend(gone.into_iter().enumerate().map(|(n, ch)| (ch, head + n)));
+        }
+        self.dock_text.clear();
+        self.dock_text.push_str(text);
+    }
+
+    /// Scatters the characters the diff found, at the dock's own coordinates.
+    ///
+    /// Reuses the grid's decay pool — it takes an origin, a glyph and a cell size, and
+    /// none of those have to come from the grid. What could not be reused is the
+    /// *source*: `Deletion`s come from cells changing on screen, and the cells this
+    /// input lives in are hidden.
+    fn spawn_input_decay(
+        &mut self,
+        geometry: &crate::elements::dock::DockGeometry,
+        now_ms: u32,
+        now: f64,
+    ) {
+        if self.dock_removed.is_empty() {
+            return;
+        }
+        if self.flags_mask & fx::DECAY == 0 || !self.motion_enabled {
+            self.dock_removed.clear();
+            return;
+        }
+        let scale = self.layout.scale as f32;
+        let colour = linear_rgba(self.theme.fg);
+        let cell = [geometry.cell as f32, geometry.row_h as f32];
+        let mut longest = 0.0f32;
+        let removed = std::mem::take(&mut self.dock_removed);
+        for (ch, index) in &removed {
+            let x = geometry.text_x + *index as f64 * geometry.cell;
+            let glyph = {
+                let atlas = Rc::clone(&self.atlas_handle.atlas);
+                let mut atlas = atlas.borrow_mut();
+                atlas.index_for_in(geometry.face_set, *ch, Style::Regular, 0)
+            };
+            longest = longest.max(self.decay.spawn(
+                DecayOrigins {
+                    glyph: [x as f32, geometry.baseline as f32],
+                    fragments: [x as f32, geometry.row_top as f32],
+                },
+                cell,
+                scale,
+                glyph,
+                now_ms,
+                colour,
+            ));
+        }
+        self.dock_removed = removed;
+        self.dock_removed.clear();
+        if longest > 0.0 {
+            self.decay.live_until = self.decay.live_until.max(now + f64::from(longest));
+            self.pacer.note_animation(now, f64::from(longest));
+        }
     }
 
     fn spawn_decay(&mut self, now: f64, deletions: &[Deletion]) {
@@ -4098,6 +4220,60 @@ mod tests {
             !dock_owns_input(&term, term.semantic_phase()),
             "the dock drew over a program that is reading"
         );
+    }
+
+    /// The decay is driven by what left the *buffer*, not by cells changing on screen —
+    /// the shell's echo of this line is hidden, so there are no visible cells to come
+    /// apart. And it is gated: past a handful of characters the line was not edited, it
+    /// was replaced.
+    #[test]
+    fn only_an_edit_scatters_characters_not_a_line_being_replaced() {
+        let removed = |before: &str, after: &str| {
+            let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+                return None;
+            };
+            let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+                return None;
+            };
+            renderer.resize(1200.0, 700.0, 2.0);
+            let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+                return None;
+            };
+            let report = |text: &str| {
+                format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
+            };
+            session.term_mut().advance(b"\x1b]133;A\x07", 0);
+            session.term_mut().advance(&report(before), 0);
+            renderer.session = Some(session);
+            renderer.diff_dock_text();
+
+            renderer.session.as_mut().unwrap().term_mut().advance(&report(after), 0);
+            renderer.diff_dock_text();
+            Some(renderer.dock_removed.clone())
+        };
+
+        let Some(one) = removed("echo hi", "echo h") else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        assert_eq!(one, vec![('i', 6)], "one Backspace scatters one character");
+
+        // `Ctrl+W` over a short word is still an edit.
+        assert_eq!(removed("echo hi", "echo ").unwrap(), vec![('h', 5), ('i', 6)]);
+
+        // `↑` through history replaces the line. Detonating a recalled command into
+        // particles is noise, and noise proportional to how long that command was.
+        assert!(
+            removed("echo hi", "cargo build --release --workspace").unwrap().is_empty(),
+            "a recalled command was blown apart"
+        );
+        assert!(
+            removed("cargo build --release --workspace", "").unwrap().is_empty(),
+            "a killed line was blown apart"
+        );
+
+        // Typing removes nothing.
+        assert!(removed("echo h", "echo hi").unwrap().is_empty());
     }
 
     /// bash and fish report no buffer, so there is nothing to draw and no honest way to

@@ -205,9 +205,32 @@ fn centred_baseline(kit: &mut Kit, rect: Rect, pt: f64, weight: f64) -> f64 {
     row_top(rect, &m) + ((row_h - height) * 0.5) + baseline
 }
 
-/// Draws the dock, returning where it put the caret — the `caret_was_at` of the next
-/// draw. One line, always: an empty command still shows the prompt and caret.
-pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> f64 {
+/// Where the dock put things, for the effects that have to land on top of them.
+///
+/// Returned rather than recomputed by the caller: the window, the type scale and the
+/// prompt's width all feed these, and a second derivation of any of them is a second
+/// answer waiting to disagree.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DockGeometry {
+    /// Where the caret was drawn — the `caret_was_at` of the next draw.
+    pub caret_x: f64,
+    /// The command text's pen.
+    pub text_x: f64,
+    /// Its baseline.
+    pub baseline: f64,
+    /// One character's advance.
+    pub cell: f64,
+    /// The row's height, which is the caret's.
+    pub row_h: f64,
+    /// The row's top.
+    pub row_top: f64,
+    /// The atlas size class the command text was drawn in — the one an effect that
+    /// scatters those same characters has to look them up in.
+    pub face_set: u8,
+}
+
+/// Draws the dock. One line, always: an empty command still shows the prompt and caret.
+pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let m = kit.metrics();
     let k = type_scale(&m);
     let accent = Role::Accent.color(kit.theme());
@@ -251,6 +274,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> f64 {
     };
 
     let [text_x, text_y] = text_origin(kit, rect);
+    let face_set = kit.face_set(TEXT_PT * k, TEXT_WEIGHT);
     let cell = kit.text_width(" ", TEXT_PT * k, TEXT_WEIGHT);
     let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
@@ -289,7 +313,16 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> f64 {
         // trick the selection band uses, and the reason typing costs no per-frame upload.
         anim: shape_anim::caret(model.caret_was_at.map_or(0.0, |was| was - caret_x)),
     });
-    caret_x
+
+    DockGeometry {
+        caret_x,
+        text_x,
+        baseline: text_y,
+        cell,
+        row_h: caret_h,
+        row_top: row_top(rect, &m),
+        face_set,
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +381,7 @@ mod tests {
                     Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
                     &Dock { command: "ls", cursor: 2, caret_was_at: was, ..Dock::default() },
                 )
+                .caret_x
             };
             let anim = list
                 .shapes

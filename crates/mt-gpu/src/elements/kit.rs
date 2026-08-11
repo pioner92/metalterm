@@ -588,6 +588,15 @@ impl<'a> Kit<'a> {
         face.baseline() * face.scale()
     }
 
+    /// The atlas size class a chrome run of this size and weight is drawn in.
+    ///
+    /// Exposed because an effect that has to *re-look-up* those same glyphs — the decay
+    /// scattering the characters an edit removed — must ask the same face they were
+    /// drawn from, or it scatters a different glyph at the same place.
+    pub fn face_set(&mut self, size: f64, weight: f64) -> u8 {
+        self.faces.get_or_open(self.atlas, size * self.m.zoom, weight)
+    }
+
     /// Width of `text` in the body face, device px.
     pub fn body_width(&self, text: &str) -> f64 {
         run_width(self.atlas, 0, text)
