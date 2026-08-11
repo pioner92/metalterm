@@ -588,6 +588,31 @@ impl<'a> Kit<'a> {
         face.baseline() * face.scale()
     }
 
+    /// `SESSION.md` §6's keypress echo: a warm duplicate of a glyph that has just
+    /// landed, expanding off it over 220 ms.
+    ///
+    /// Pushed *after* the glyph it copies and never in place of it — §6 is explicit that
+    /// the character arrives in the same frame as the key and never waits for an
+    /// animation to reveal it.
+    pub fn echo(&mut self, ch: char, pen: [f64; 2], size: f64, weight: f64, color: u32, birth_ms: u32) {
+        let size = size * self.m.zoom;
+        let set = self.faces.get_or_open(self.atlas, size, weight);
+        let before = self.list.glyphs.len();
+        let mut buffer = [0u8; 4];
+        push_run(
+            self.atlas,
+            set,
+            ch.encode_utf8(&mut buffer),
+            [pen[0] as f32, pen[1] as f32],
+            color,
+            &mut self.list.glyphs,
+        );
+        for glyph in &mut self.list.glyphs[before..] {
+            glyph.birth_ms = birth_ms;
+            glyph.anim = crate::uitext::ui_anim::ECHO;
+        }
+    }
+
     /// The atlas size class a chrome run of this size and weight is drawn in.
     ///
     /// Exposed because an effect that has to *re-look-up* those same glyphs — the decay

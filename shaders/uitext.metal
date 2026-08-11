@@ -19,12 +19,26 @@ struct UiGlyphInstance {
     float2 origin;   // device px: pen, x at the left edge, y on the baseline
     uint   glyph;    // bits 0..24 table index, 24..32 atlas slice
     uint   color;    // RGBA8 sRGB
+    uint   birthMs;  // when this instance was made, for the echo
+    uint   anim;     // 0 for ordinary text; 1 is SESSION.md §6's keypress echo
 };
 
 struct UiTextUniforms {
     float2 viewport;
     float  gammaBoost;
+    uint   timeMs;
 };
+
+/// SESSION.md §6, `Keypress (Echo)`: a warm duplicate of the glyph that just landed
+/// expands off it, `opacity .85 / scale 1` → `opacity 0 / scale 2.3` over 220 ms.
+///
+/// The glyph itself is *not* animated — §6 is explicit that it lands in the same frame
+/// as the key and never waits for an animation to reveal it. This is one extra instance
+/// on top of it, which is why it needs no second draw call and no second run.
+constant uint UI_ANIM_ECHO   = 1u;
+constant float ECHO_MS       = 220.0;
+constant float ECHO_ALPHA    = 0.85;
+constant float ECHO_SCALE    = 2.3;
 
 struct UiTextOut {
     float4 position [[position]];
@@ -71,7 +85,22 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
     }
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
-    const float2 p = g.origin + e.offset + corner * e.size;
+    float2 p = g.origin + e.offset + corner * e.size;
+    float alpha = 1.0;
+
+    if (g.anim == UI_ANIM_ECHO) {
+        const float t = float(U.timeMs - g.birthMs) / ECHO_MS;
+        if (t >= 1.0) {
+            return offscreen();
+        }
+        // Ease-out, so the duplicate leaves quickly and thins as it goes.
+        const float e1 = 1.0 - (1.0 - t) * (1.0 - t);
+        const float scale = mix(1.0, ECHO_SCALE, e1);
+        // About the glyph's own centre: an echo that grew from a corner would drift.
+        const float2 centre = g.origin + e.offset + e.size * 0.5;
+        p = centre + (p - centre) * scale;
+        alpha = ECHO_ALPHA * (1.0 - e1);
+    }
 
     UiTextOut out;
     out.position = float4(p.x / U.viewport.x * 2.0 - 1.0,
@@ -79,6 +108,7 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
                           0.0, 1.0);
     out.uv = e.uv + corner * e.uvSize;
     out.color = unpackSrgb(g.color);
+    out.color.a *= alpha;
     return out;
 }
 

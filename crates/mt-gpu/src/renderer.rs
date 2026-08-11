@@ -629,6 +629,9 @@ pub struct Renderer {
     dock_text: String,
     /// Characters removed since the last draw, as `(char, index into the new text)`.
     dock_removed: Vec<(char, usize)>,
+    /// The character a keystroke just inserted, for §6's echo. Taken by the draw that
+    /// spends it, so one keystroke echoes once however many times the chrome repaints.
+    dock_echo: Option<char>,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -810,6 +813,7 @@ impl Renderer {
             dock_caret_birth_ms: 0,
             dock_text: String::new(),
             dock_removed: Vec::new(),
+            dock_echo: None,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -2072,10 +2076,11 @@ impl Renderer {
             if dock_revision != self.dock_revision {
                 self.dock_revision = dock_revision;
                 self.chrome_dirty = true;
-                // §6's 110 ms caret slide is a shader curve, so it needs frames to be
-                // drawn on. Nothing else asks for them: a keystroke changes no semantic
-                // phase and moves no row.
-                self.pacer.note_animation(now, 0.11);
+                // §6's curves are shader-side, so they need frames to be drawn on, and
+                // nothing else asks for them: a keystroke changes no semantic phase and
+                // moves no row. The echo is the longer of the two at 220 ms — the 110 ms
+                // caret slide finishes inside it.
+                self.pacer.note_animation(now, 0.22);
                 dock_changed = true;
             }
         }
@@ -3514,6 +3519,7 @@ impl Renderer {
             shape,
             caret_was_at,
             now_ms,
+            echo: self.dock_echo.take(),
         });
         self.dock_caret_x = Some(geometry.caret_x);
         self.dock_caret_birth_ms = now_ms;
@@ -3679,7 +3685,7 @@ impl Renderer {
         // Element labels and captions sit over their own geometry, and over the blank
         // grid rows the object reserved — there is no cell text under them to fight.
         if !self.elements.glyphs.is_empty() {
-            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost);
+            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost, self.clock.time_ms());
             draw_calls +=
                 self.text
                     .encode_ui_text(&enc, slot, self.elements.glyphs.len(), &ui);
@@ -3712,7 +3718,7 @@ impl Renderer {
         // Two draw calls while open, none while closed.
         if !self.top.is_empty() {
             draw_calls += self.text.encode_top_shapes(&enc, slot, &shape_uniforms);
-            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost);
+            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost, self.clock.time_ms());
             draw_calls += self
                 .text
                 .encode_top_ui_text(&enc, slot, self.top.glyphs.len(), &ui);
@@ -3809,8 +3815,15 @@ impl Renderer {
         // And what left is small. `Ctrl+U` on a long line removes and adds nothing, so
         // the first test passes it; detonating a whole killed line is noise, and noise
         // proportional to how long the line was.
-        const MAX_DECAY_CHARS: usize = 8;
+        // §6's echo: exactly one character arrived, and it was not a space. One is what
+        // separates a keystroke from a paste, and §6 gives a space no echo — a blank
+        // duplicate expanding out of nothing is a flicker with no glyph in it.
         let added = text.chars().count() - head - tail;
+        if added == 1 && gone.is_empty() {
+            self.dock_echo = text.chars().nth(head).filter(|ch| !ch.is_whitespace());
+        }
+
+        const MAX_DECAY_CHARS: usize = 8;
         if !gone.is_empty() && added == 0 && gone.len() <= MAX_DECAY_CHARS {
             self.dock_removed
                 .extend(gone.into_iter().enumerate().map(|(n, ch)| (ch, head + n)));
@@ -4220,6 +4233,48 @@ mod tests {
             !dock_owns_input(&term, term.semantic_phase()),
             "the dock drew over a program that is reading"
         );
+    }
+
+    /// §6: one character arriving is a keypress and echoes; a run arriving is a paste
+    /// and does not; and a space never echoes, because a blank duplicate expanding out
+    /// of nothing is a flicker with no glyph in it.
+    #[test]
+    fn only_a_keystroke_echoes() {
+        let echo = |before: &str, after: &str| {
+            let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+                return None;
+            };
+            let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+                return None;
+            };
+            renderer.resize(1200.0, 700.0, 2.0);
+            let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+                return None;
+            };
+            let report = |text: &str| {
+                format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
+            };
+            session.term_mut().advance(b"\x1b]133;A\x07", 0);
+            session.term_mut().advance(&report(before), 0);
+            renderer.session = Some(session);
+            renderer.diff_dock_text();
+            renderer.session.as_mut().unwrap().term_mut().advance(&report(after), 0);
+            renderer.diff_dock_text();
+            Some(renderer.dock_echo)
+        };
+
+        let Some(one) = echo("ec", "ech") else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        assert_eq!(one, Some('h'), "a typed character must echo");
+
+        // Inserted into the middle, not only appended.
+        assert_eq!(echo("eco", "echo").unwrap(), Some('h'));
+
+        assert_eq!(echo("echo", "echo ").unwrap(), None, "a space has no glyph to echo");
+        assert_eq!(echo("", "cargo build").unwrap(), None, "a paste is not a keypress");
+        assert_eq!(echo("echo hi", "echo h").unwrap(), None, "a deletion is not a keypress");
     }
 
     /// The decay is driven by what left the *buffer*, not by cells changing on screen —

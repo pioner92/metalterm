@@ -80,6 +80,10 @@ pub struct Dock<'a> {
     pub caret_was_at: Option<f64>,
     /// The clock this frame's slide and blink are measured from.
     pub now_ms: u32,
+    /// The character that just landed, for §6's echo. `None` unless this draw follows a
+    /// keystroke that inserted exactly one character — a paste is not a keypress, and §6
+    /// gives a space no echo.
+    pub echo: Option<char>,
 }
 
 /// The three caret shapes, as `SETTINGS.md` offers them.
@@ -314,6 +318,19 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
         anim: shape_anim::caret(model.caret_was_at.map_or(0.0, |was| was - caret_x)),
     });
 
+    // §6 `Keypress (Echo)`, after the run so the duplicate sits over the glyph it copies
+    // rather than under it.
+    //
+    // A character that has just been typed is the one immediately left of the caret,
+    // whether it was appended or inserted into the middle — so `window` has already
+    // placed it, and its cell offset is the caret's less its own width. No second walk
+    // of the string, and nothing to disagree with what was drawn.
+    if let Some(ch) = model.echo {
+        let back = f64::from(char_width(ch));
+        let x = text_x + (caret - back).max(0.0) * cell;
+        kit.echo(ch, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, accent, model.now_ms);
+    }
+
     DockGeometry {
         caret_x,
         text_x,
@@ -359,6 +376,55 @@ mod tests {
             );
         }
         (list, theme)
+    }
+
+    /// §6's echo is an extra instance *on top of* the glyph that landed, never in place
+    /// of it — the character arrives in the same frame as the key and never waits for an
+    /// animation to reveal it.
+    #[test]
+    fn the_echo_is_a_duplicate_over_the_glyph_that_landed() {
+        let draw_echo = |echo| {
+            let mut atlas =
+                Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+            let mut faces = UiFaces::default();
+            let mut list = DrawList::default();
+            let theme = default_theme();
+            let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+            {
+                let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+                draw(
+                    &mut kit,
+                    Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
+                    &Dock { command: "ls", cursor: 2, echo, now_ms: 4242, ..Dock::default() },
+                );
+            }
+            (list, theme)
+        };
+
+        let (plain, _) = draw_echo(None);
+        let (echoed, theme) = draw_echo(Some('s'));
+        assert_eq!(
+            echoed.glyphs.len(),
+            plain.glyphs.len() + 1,
+            "the echo must add an instance, not replace the character"
+        );
+
+        let ghost = echoed
+            .glyphs
+            .iter()
+            .find(|g| g.anim == crate::uitext::ui_anim::ECHO)
+            .expect("no echo instance was pushed");
+        assert_eq!(ghost.birth_ms, 4242, "the echo rides its own birth clock");
+        assert_eq!(ghost.color, Role::Accent.color(&theme), "§6: the duplicate is warm");
+
+        // Over the `s`, which is the character left of the caret — not at the caret.
+        let caret = plain
+            .shapes
+            .iter()
+            .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
+            .expect("no caret")
+            .origin[0];
+        assert!(ghost.origin[0] < caret, "the echo sits on the glyph, not past it");
     }
 
     /// §6: the caret slides from where it was rather than appearing at the new

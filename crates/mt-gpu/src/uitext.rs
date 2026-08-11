@@ -24,6 +24,23 @@ pub struct UiGlyphInstance {
     pub glyph: u32,
     /// RGBA8, sRGB.
     pub color: u32,
+    /// When this instance was built, for [`ui_anim::ECHO`]. Ignored otherwise.
+    pub birth_ms: u32,
+    /// [`ui_anim`]. Zero for ordinary text, which is almost every glyph in the window.
+    pub anim: u32,
+}
+
+/// What a UI glyph can do besides sit still.
+pub mod ui_anim {
+    /// Ordinary chrome text.
+    pub const NONE: u32 = 0;
+    /// `SESSION.md` §6's keypress echo: a warm duplicate of the glyph that just landed,
+    /// expanding off it over 220 ms.
+    ///
+    /// An extra instance rather than a property of the glyph, because §6 is explicit
+    /// that the glyph itself lands in the same frame as the key and never waits for an
+    /// animation to reveal it. The duplicate is what moves.
+    pub const ECHO: u32 = 1;
 }
 
 /// What the UI text pass needs that the 144-byte grid `Uniforms` would otherwise have
@@ -35,15 +52,16 @@ pub struct UiTextUniforms {
     /// Coverage correction, shared with the cell pass — UI text must not read lighter
     /// than grid text at the same colour.
     pub gamma_boost: f32,
-    _pad: f32,
+    /// The frame clock, for [`ui_anim::ECHO`].
+    pub time_ms: u32,
 }
 
 impl UiTextUniforms {
-    pub fn new(viewport: [f64; 2], gamma_boost: f32) -> Self {
+    pub fn new(viewport: [f64; 2], gamma_boost: f32, time_ms: u32) -> Self {
         Self {
             viewport: [viewport[0] as f32, viewport[1] as f32],
             gamma_boost,
-            _pad: 0.0,
+            time_ms,
         }
     }
 }
@@ -104,6 +122,8 @@ pub fn push_run_styled(
         let glyph = atlas.index_for_in(set, c, style, bucket);
         if glyph != BLANK_INDEX {
             out.push(UiGlyphInstance {
+                birth_ms: 0,
+                anim: ui_anim::NONE,
                 origin: [whole as f32, pen[1]],
                 glyph,
                 color,
@@ -198,7 +218,7 @@ mod tests {
 
     #[test]
     fn layout_is_what_the_shader_expects() {
-        assert_eq!(size_of::<UiGlyphInstance>(), 16);
+        assert_eq!(size_of::<UiGlyphInstance>(), 24);
         assert_eq!(align_of::<UiGlyphInstance>(), 4);
         assert_eq!(size_of::<UiTextUniforms>(), 16);
         assert_eq!(align_of::<UiTextUniforms>(), 8);

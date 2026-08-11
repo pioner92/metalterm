@@ -1705,6 +1705,7 @@ impl TextHarness {
         let uniforms = mt_gpu::uitext::UiTextUniforms::new(
             self.layout.viewport,
             self.layout.uniforms().gamma_boost,
+            0,
         );
         let count = run.len();
         self.target.render(&self.gpu, black(), |enc| {
@@ -2086,7 +2087,7 @@ impl TextHarness {
             .unwrap();
 
         let uniforms = self.layout.uniforms();
-        let ui = mt_gpu::uitext::UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost);
+        let ui = mt_gpu::uitext::UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost, 0);
         let viewport = uniforms.viewport;
         let glyphs = list.glyphs.len();
         self.target.render(&self.gpu, black(), |enc| {
@@ -3118,7 +3119,7 @@ fn dump_list(
     text.sync_ui_glyphs(gpu, 0, &list.glyphs, 1).unwrap();
 
     let uniforms = layout.uniforms();
-    let ui = mt_gpu::uitext::UiTextUniforms::new(layout.viewport, uniforms.gamma_boost);
+    let ui = mt_gpu::uitext::UiTextUniforms::new(layout.viewport, uniforms.gamma_boost, 0);
     let glyphs = list.glyphs.len();
     let bg = mt_gpu::renderer::rgb_bytes(theme.bg);
     target.render(
@@ -3210,7 +3211,7 @@ fn dump_fuzzy_element() {
     text.sync_ui_glyphs(&gpu, 0, &list.glyphs, 1).unwrap();
 
     let uniforms = layout.uniforms();
-    let ui = mt_gpu::uitext::UiTextUniforms::new(layout.viewport, uniforms.gamma_boost);
+    let ui = mt_gpu::uitext::UiTextUniforms::new(layout.viewport, uniforms.gamma_boost, 0);
     let glyphs = list.glyphs.len();
     let bg = theme_bg_srgb();
     target.render(
