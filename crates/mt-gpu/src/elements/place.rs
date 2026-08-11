@@ -38,6 +38,13 @@ pub fn visible_objects(
     out.clear();
     let mut index = 0usize;
     while index < rows.len() {
+        // Prompt rows reuse the upper packed field for their prompt column. A column can
+        // have the same low bit as an object tag, so the semantic flag must win before
+        // interpreting that field as an object.
+        if rows[index].packed & u32::from(mt_core::row_flags::PROMPT) != 0 {
+            index += 1;
+            continue;
+        }
         let tag = (rows[index].packed >> row_flags::OBJECT_SHIFT) as u16;
         if !row_object::is_object(tag) {
             index += 1;
@@ -48,6 +55,9 @@ pub fn visible_objects(
 
         // Walk to the end of this object's run.
         while index < rows.len() {
+            if rows[index].packed & u32::from(mt_core::row_flags::PROMPT) != 0 {
+                break;
+            }
             let next = (rows[index].packed >> row_flags::OBJECT_SHIFT) as u16;
             if !row_object::is_object(next) || row_object::index(next) != object {
                 break;
@@ -122,6 +132,24 @@ mod tests {
         visible_objects(&rows, CELL, 800.0, |_| 2, &mut out);
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].index, out[1].index), (1, 2));
+    }
+
+    #[test]
+    fn a_prompt_column_that_looks_like_an_object_tag_is_ignored() {
+        let rows = [RowInfo {
+            y: 0.0,
+            prev_y: 0.0,
+            block: 4,
+            packed: u32::from(mt_core::row_flags::PROMPT)
+                | (37 << row_flags::OBJECT_SHIFT),
+            dx: 0.0,
+            wipe: 1.0,
+        }];
+        let mut out = Vec::new();
+
+        visible_objects(&rows, CELL, 800.0, |_| 1, &mut out);
+
+        assert!(out.is_empty());
     }
 
     /// An object scrolled half off the top still draws in the right place: its box is

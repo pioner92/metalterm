@@ -110,6 +110,7 @@ constant uint RF_FAILED   = 1u << 4;
 constant uint RF_COMPLETE = 1u << 5;
 constant uint RF_FOCUSED  = 1u << 6;
 constant uint RF_DIMMED   = 1u << 7;
+constant uint ROW_META_SHIFT = 16u;
 
 // EFFECTS §1: 150 ms resolve, columns staggered 8 ms apart.
 constant float MORPH_DURATION = 0.150;
@@ -600,6 +601,23 @@ static inline float semanticDepth(constant Uniforms& U, RowInfo row) {
     return min(5.0, float(U.semanticBlock - row.block));
 }
 
+/// Resolves the one terminal cell whose colour belongs to command semantics rather
+/// than to shell SGR: the prompt glyph. The upper half of a prompt row's packed value
+/// carries the exact OSC 133 `A` column; on other rows it remains object metadata.
+static inline uint semanticForeground(constant Uniforms& U, RowInfo row,
+                                      uint col, uint fallback) {
+    if (!(row.packed & RF_PROMPT) || col != (row.packed >> ROW_META_SHIFT)) {
+        return fallback;
+    }
+    if (row.packed & RF_FAILED) {
+        return U.themeError;
+    }
+    if (row.packed & RF_COMPLETE) {
+        return U.themeSuccess;
+    }
+    return U.themeAccent;
+}
+
 // --------------------------------------------------------------- command gutter
 
 vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id]],
@@ -861,7 +879,7 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     out.style = style == 0 ? UL_SINGLE : style;
     out.thickness = U.ruleThickness;
 
-    float4 fg = unpackSrgb(ci.fg);
+    float4 fg = unpackSrgb(semanticForeground(U, ri, col, ci.fg));
     // A faint underline has to be as faint as the glyph it belongs to; leaving this out
     // would draw a full-strength rule under dimmed text.
     if (ci.flags & CF_DIM) {
@@ -1106,7 +1124,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     out.glow = e.glow;
     out.soften = e.soften;
 
-    float4 fg = unpackSrgb(ci.fg);
+    // OSC 133 gives the prompt's exact cell and the command block's eventual exit
+    // status. Colour only that cell: the command and its ANSI colours remain untouched.
+    float4 fg = unpackSrgb(semanticForeground(U, ri, col, ci.fg));
     if (ci.flags & CF_DIM) {
         fg.a *= DIM_ALPHA;
     }

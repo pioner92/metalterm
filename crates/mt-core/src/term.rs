@@ -1259,6 +1259,7 @@ impl GridSource for Term {
         RowSemantic {
             block: block.id,
             flags,
+            prompt_col: block.prompt_start.col,
             object,
         }
     }
@@ -2361,6 +2362,17 @@ mod tests {
         for row in 1..4 {
             assert_eq!(t.row_semantic(row), RowSemantic::default());
         }
+    }
+
+    #[test]
+    fn prompt_semantics_keep_the_exact_marker_column() {
+        let mut t = term(20, 3);
+        t.advance(b"log \x1b]133;A\x07> \x1b]133;B\x07run\r\n", 100);
+        t.advance(b"\x1b]133;C\x07done\r\n\x1b]133;D;0\x07", 200);
+
+        let row = t.row_semantic(0);
+        assert_ne!(row.flags & row_flags::PROMPT, 0);
+        assert_eq!(row.prompt_col, 4);
     }
 
     #[test]

@@ -398,43 +398,6 @@ impl TextHarness {
         self.draw_source(&source, time_ms)
     }
 
-    /// Draws an instance buffer the test built itself, with the scramble strip bound —
-    /// for the cases that need to set `flags` and `birth_ms` by hand.
-    fn draw_cells(&mut self, cells: &[mt_gpu::CellInstance], time_ms: u32) -> Vec<u8> {
-        self.flush_atlas();
-        self.text.begin_frame();
-        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
-        self.text
-            .write_rows(&self.gpu, &self.layout.row_infos())
-            .unwrap();
-        self.text.write_instances(&self.gpu, 0, cells).unwrap();
-
-        let mut u = self.layout.uniforms();
-        u.time_ms = time_ms;
-        u.scramble_time = time_ms as f32 / 1000.0;
-        u.new_line_variant = self.new_line.code();
-        u.keypress_variant = self.keypress.code();
-        u.duration_scale = self.duration_scale;
-        u.cell_count = cells.len() as u32;
-        // These cells have never been on screen before, so §2's New line owns all of
-        // them. A `Uniforms` default of zero says exactly that, and it is what a fresh
-        // grid's first paint really is — the renderer narrows it per batch.
-        u.new_rows_from = self.new_rows_from;
-        let strip = self.atlas.scramble();
-        u.scramble_origin = strip.origin;
-        u.scramble_cell = strip.cell_uv;
-        u.scramble_stride = strip.stride;
-        u.scramble_count = strip.count.max(1);
-        u.scramble_offset = strip.quad_offset;
-        u.scramble_size = strip.quad_size;
-        let count = cells.len();
-        self.target.render(&self.gpu, black(), |enc| {
-            self.text.encode_below_text(enc, 0, count, &u);
-            self.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
-        });
-        self.target.read_bgra8()
-    }
-
     /// Draws prebuilt cells and rows with §3's commit clock running, flying from a card
     /// one full band below the row's settled position.
     fn draw_commit_cells(
@@ -517,7 +480,8 @@ impl TextHarness {
     fn draw_source(&mut self, source: &dyn GridSource, time_ms: u32) -> Vec<u8> {
         let mut cells = Vec::new();
         build_instances(&mut self.atlas, &self.layout, source, &mut cells);
-        let rows = self.layout.row_infos();
+        let mut rows = Vec::with_capacity(self.layout.render_rows() as usize);
+        self.layout.write_row_infos_from(source, &mut rows);
 
         // The atlas blit needs its own encoder, ahead of the render pass.
         self.flush_atlas();
@@ -611,6 +575,78 @@ impl TextHarness {
         }
         sum
     }
+
+    /// Strongest RGB sample in one cell. Peak channels make semantic-colour assertions
+    /// independent of glyph coverage and anti-aliasing at small test font sizes.
+    fn cell_peak(&self, pixels: &[u8], col: u16, row: u16) -> [u8; 3] {
+        let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
+        let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
+        let y0 = self.layout.row_y(row).max(0.0) as usize;
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h) as usize).min(TEXT_H);
+        let mut peak = [0; 3];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = self.target.pixel(pixels, x, y);
+                peak[0] = peak[0].max(p.0);
+                peak[1] = peak[1].max(p.1);
+                peak[2] = peak[2].max(p.2);
+            }
+        }
+        peak
+    }
+}
+
+/// The semantic prompt colour is applied only to the marker column. A completed
+/// command's text must retain its own ANSI foreground instead of inheriting status.
+#[test]
+fn completed_commands_colour_only_their_prompt_glyph() {
+    let Some(mut h) = text_harness_at(7.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    assert!(h.layout.rows >= 2, "the grid is too short for two command blocks");
+
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    term.advance(b"\x1b]133;A\x07> \x1b]133;B\x07ok\r\n\x1b]133;C\x07\x1b]133;D;0\x07", 100);
+    term.advance(b"\x1b]133;A\x07> \x1b]133;B\x07bad\x1b]133;C\x07\x1b]133;D;1\x07", 200);
+
+    // Use deliberately orthogonal test colours so channel dominance survives sRGB
+    // conversion and glyph antialiasing.
+    let mut cells = Vec::new();
+    build_instances(&mut h.atlas, &h.layout, &term, &mut cells);
+    let mut rows = Vec::new();
+    h.layout.write_row_infos_from(&term, &mut rows);
+    h.flush_atlas();
+    h.text.begin_frame();
+    h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
+    h.text.write_rows(&h.gpu, &rows).unwrap();
+    h.text.write_instances(&h.gpu, 0, &cells).unwrap();
+    let mut u = h.layout.uniforms();
+    u.time_ms = SETTLED_MS;
+    u.new_line_variant = NewLine::Off.code();
+    u.theme_success = rgba8(0, 255, 0, 255);
+    u.theme_error = rgba8(255, 0, 0, 255);
+    u.theme_accent = rgba8(0, 0, 255, 255);
+    u.cell_count = cells.len() as u32;
+    let count = cells.len();
+    h.target.render(&h.gpu, black(), |enc| {
+        h.text.encode_below_text(enc, 0, count, &u);
+        h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
+    });
+    let pixels = h.target.read_bgra8();
+
+    let success = h.cell_peak(&pixels, 0, 0);
+    let failure = h.cell_peak(&pixels, 0, 1);
+    let success_text = h.cell_peak(&pixels, 2, 0);
+    let failure_text = h.cell_peak(&pixels, 2, 1);
+    assert!(success[1] > success[0].saturating_mul(2), "success marker is not green: {success:?}");
+    assert!(failure[0] > failure[1].saturating_mul(2), "failed marker is not red: {failure:?}");
+    assert!(success_text[0] > 0 && success_text[1] > 0, "success command vanished");
+    assert!(failure_text[0] > 0 && failure_text[1] > 0, "failure command vanished");
+    assert!(
+        success_text[1] < success[1] && failure_text[0] < failure[0],
+        "status colour leaked from the marker into command text"
+    );
 }
 
 /// The whole text path: CoreText → atlas → glyph table → instanced draw. If this is

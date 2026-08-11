@@ -153,12 +153,21 @@ pub mod row_flags {
 
 /// Packs one row's semantic state into `RowInfo.packed`.
 ///
+/// Prompt rows store their prompt column in bits 16..31; every other row stores its
+/// inline-object tag there. Those states cannot overlap: prompts are terminal text,
+/// while objects replace output rows. Sharing the field keeps [`RowInfo`] at 24 bytes.
+///
 /// Fold alpha starts fully opaque; the renderer writes it down as a block collapses.
 #[inline]
 fn pack_row(semantic: &RowSemantic) -> u32 {
+    let upper = if semantic.flags & mt_core::row_flags::PROMPT != 0 {
+        semantic.prompt_col
+    } else {
+        semantic.object
+    };
     u32::from(semantic.flags)
         | (0xff << row_flags::FOLD_ALPHA_SHIFT)
-        | (u32::from(semantic.object) << row_flags::OBJECT_SHIFT)
+        | (u32::from(upper) << row_flags::OBJECT_SHIFT)
 }
 
 /// Per-row vertical state. 24 bytes, one per visible row plus margin.
@@ -981,6 +990,7 @@ mod tests {
         let semantic = RowSemantic {
             block: 9,
             flags: row_flags_core::OUTPUT,
+            prompt_col: 0,
             object: tagged,
         };
         let packed = pack_row(&semantic);
@@ -1003,6 +1013,18 @@ mod tests {
     fn an_ordinary_row_carries_no_object_tag() {
         let packed = pack_row(&RowSemantic::default());
         assert_eq!(packed >> row_flags::OBJECT_SHIFT, 0);
+    }
+
+    #[test]
+    fn a_prompt_row_carries_its_exact_column_in_the_shared_upper_field() {
+        let packed = pack_row(&RowSemantic {
+            block: 7,
+            flags: row_flags_core::PROMPT | row_flags_core::COMPLETE,
+            prompt_col: 37,
+            object: 0,
+        });
+
+        assert_eq!(packed >> row_flags::OBJECT_SHIFT, 37);
     }
 
     #[test]

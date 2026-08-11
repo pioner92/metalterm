@@ -52,9 +52,15 @@ pub struct RowSemantic {
     /// Non-zero OSC 133 command-block id.
     pub block: u32,
     pub flags: u8,
+    /// Column where OSC 133 `A` marked the start of the prompt.
+    ///
+    /// Only meaningful when [`row_flags::PROMPT`] is set. The renderer uses the exact
+    /// column to colour the prompt glyph without tinting the command beside it.
+    pub prompt_col: u16,
     /// Inline-object tag, packed by [`row_object`]. Zero means an ordinary text row.
     ///
-    /// Free: `u32 + u8` already padded to 8 bytes, so the `u16` costs nothing.
+    /// Prompt rows and object rows are mutually exclusive in the renderer, so their
+    /// values can share the upper half of the packed GPU row metadata.
     pub object: u16,
 }
 
@@ -107,11 +113,11 @@ pub mod row_flags {
 mod semantic_layout_tests {
     use super::*;
 
-    /// The object tag is free: `u32 + u8` already padded to 8, so the `u16` lands in
-    /// padding that was being paid for either way.
+    /// Both independent 16-bit coordinates remain represented without inflating the
+    /// GPU row record; this CPU-side value is short-lived and naturally 4-byte aligned.
     #[test]
-    fn the_object_tag_costs_no_bytes_in_row_semantic() {
-        assert_eq!(size_of::<RowSemantic>(), 8);
+    fn row_semantic_carries_the_prompt_column() {
+        assert_eq!(size_of::<RowSemantic>(), 12);
         assert_eq!(align_of::<RowSemantic>(), 4);
     }
 }
