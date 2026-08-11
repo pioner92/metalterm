@@ -15,8 +15,7 @@ use mt_core::char_width;
 
 use crate::elements::kit::{Kit, Rect, Role, rule};
 use crate::grid::{CARD_ROW_H_POINTS, CARD_TOP_PAD_POINTS};
-use crate::motion::CURSOR_THICKNESS_POINTS;
-use crate::shape::{ShapeInstance, shape_anim};
+use crate::shape::ShapeInstance;
 
 /// §6: `Prompt ❯ 14 pt / 700 --a; text 13 pt --f`.
 ///
@@ -30,7 +29,6 @@ const TEXT_PT: f64 = 13.0;
 const PROMPT_WEIGHT: f64 = 0.4;
 const TEXT_WEIGHT: f64 = 0.0;
 /// §6: `caret 7.5 × 16 pt --a`.
-const CARET_W_PT: f64 = 7.5;
 const CARET_H_PT: f64 = 16.0;
 
 /// The composer's flex `gap`, which sits between **every** pair of items in the row —
@@ -63,6 +61,13 @@ pub const PROMPT: &str = "\u{276f}";
 /// spec line to hunt for.
 pub const PLACEHOLDER: &str = "type a command";
 
+/// How far past the caret the hint starts, in cells. The caret fills the first — the
+/// column the first typed character will take — so the indent has to clear it: a block
+/// caret is very nearly a cell wide, and at one cell the hint reads as sitting against it.
+/// Half a cell of air past that is enough to separate them without opening a gap the eye
+/// reads as an indent.
+const HINT_INDENT_CELLS: f64 = 1.5;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dock<'a> {
     /// What the user has typed and not yet run. Empty at a fresh prompt.
@@ -70,18 +75,6 @@ pub struct Dock<'a> {
     /// The caret, as a character offset into `command`. Drawing it at the end of the
     /// text instead would put it in the wrong place the moment the user presses Left.
     pub cursor: usize,
-    /// Which of the three shapes the caret takes. §6 draws the block; the other two are
-    /// the user's setting, and a caret that ignores it is not the app's one caret — it is
-    /// a second one that happens to be alone on screen.
-    pub shape: CaretShape,
-    /// Where the caret was when this element was last drawn, device pixels, and when
-    /// that was. §6 slides it from there over 110 ms rather than letting it appear at
-    /// the new character.
-    ///
-    /// `None` the first time the dock is drawn and after it has been away — a caret that
-    /// slid in from wherever it stood before `nvim` opened would be travelling across a
-    /// distance that means nothing.
-    pub caret_was_at: Option<f64>,
     /// The clock this frame's slide and blink are measured from.
     pub now_ms: u32,
     /// The character that just landed, for §6's echo. `None` unless this draw follows a
@@ -92,31 +85,6 @@ pub struct Dock<'a> {
     /// starts, so without this the hint flashes in under the command that is still
     /// flying out of the dock.
     pub committing: bool,
-}
-
-/// The three caret shapes, as `SETTINGS.md` offers them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum CaretShape {
-    /// §6's `caret 7.5 × 16 pt --a`.
-    #[default]
-    Block,
-    Bar,
-    Underline,
-}
-
-impl CaretShape {
-    /// The caret's offset from the row's top-left and its size, device pixels.
-    ///
-    /// The row, not a grid cell: the dock's caret is 16 pt tall because the row is, and
-    /// `CURSOR_THICKNESS_POINTS` is the same 2 pt the grid's bar and underline use, so
-    /// the setting looks like itself on both surfaces.
-    fn rect(self, width: f64, height: f64, thickness: f64) -> ([f64; 2], [f64; 2]) {
-        match self {
-            Self::Block => ([0.0, 0.0], [width, height]),
-            Self::Bar => ([0.0, 0.0], [thickness, height]),
-            Self::Underline => ([0.0, height - thickness], [width, thickness]),
-        }
-    }
 }
 
 /// The slice of `command` to draw and where the caret sits inside it, both in
@@ -224,8 +192,6 @@ fn centred_baseline(kit: &mut Kit, rect: Rect, pt: f64, weight: f64) -> f64 {
 /// answer waiting to disagree.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DockGeometry {
-    /// Where the caret was drawn — the `caret_was_at` of the next draw.
-    pub caret_x: f64,
     /// The command text's pen.
     pub text_x: f64,
     /// Its baseline.
@@ -236,6 +202,10 @@ pub struct DockGeometry {
     pub row_h: f64,
     /// The row's top.
     pub row_top: f64,
+    /// The caret's offset from `text_x`, in this element's own character cells. What the
+    /// shared `Cursor` travels through, so the dock's caret takes §5's variant exactly as
+    /// the grid's does.
+    pub caret_cells: f64,
     /// The atlas size class the command text was drawn in — the one an effect that
     /// scatters those same characters has to look them up in.
     pub face_set: u8,
@@ -292,68 +262,39 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let (visible, caret) = window(&flat, model.cursor, budget);
     kit.text(&flat[visible], [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
 
-    // At the text's own pen, not past the caret: the caret sits on the hint's first letter
-    // exactly as it sits on a shell's ghost suggestion, and nothing shifts when the first
-    // character lands.
+    // One cell along, so the caret stands in front of the hint rather than on its first
+    // letter — the caret keeps the column the first typed character will take, and the
+    // hint starts after it.
     if flat.is_empty() && !model.committing {
         let dim = Role::Dim.color(kit.theme());
-        let (hint, _) = window(PLACEHOLDER, 0, budget);
-        kit.text(&PLACEHOLDER[hint], [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, dim);
+        let (hint, _) = window(PLACEHOLDER, 0, (budget - HINT_INDENT_CELLS).max(0.0));
+        let x = text_x + HINT_INDENT_CELLS * cell;
+        kit.text(&PLACEHOLDER[hint], [x, text_y], TEXT_PT * k, TEXT_WEIGHT, dim);
     }
-
-    // §6: a hard `steps(1)` blink, so the alpha is a shader curve rather than a colour
-    // this element rewrites every frame — the same pulse the grid's own caret rides.
-    //
-    // The caret *is* the row's height, so it needs no centring: it fills the row top to
-    // bottom, and the two runs beside it centre against it. Its x follows the text by the
-    // same flex `gap` that separates the prompt from the text, plus however far into the
-    // command the shell says the cursor is.
-    // Straight after the text, with no gap of its own. The composer's flex row does put
-    // one between the input span and the caret, but its input span is *empty* — that gap
-    // and the one after the `❯` are the whole distance in the mockup, and an empty
-    // command reproduces it here exactly, because the text pen already starts one gap
-    // along. Adding it again once something is typed pushes the caret a clear 10 pt off
-    // the end of the word, which no terminal does and the design never shows.
-    let caret_x = text_x + caret * cell;
-    let caret_w = CARET_W_PT * k * m.scale;
-    let caret_h = CARET_H_PT * k * m.scale;
-    let thickness = (CURSOR_THICKNESS_POINTS * k * m.scale).round().max(1.0);
-    let ([dx, dy], size) = model.shape.rect(caret_w, caret_h, thickness);
-    kit.push_shape(ShapeInstance {
-        origin: [(caret_x + dx) as f32, (row_top(rect, &m) + dy) as f32],
-        size: [size[0] as f32, size[1] as f32],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: accent,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: model.now_ms,
-        // §6: the caret slides from `translateX(−advance)` to rest. Emitted at its
-        // destination and displaced *backwards* by what is left of the journey, so this
-        // instance is written once per keystroke rather than once per frame — the same
-        // trick the selection band uses, and the reason typing costs no per-frame upload.
-        anim: shape_anim::caret(model.caret_was_at.map_or(0.0, |was| was - caret_x)),
-    });
 
     // §6 `Keypress (Echo)`, after the run so the duplicate sits over the glyph it copies
     // rather than under it.
     //
     // A character that has just been typed is the one immediately left of the caret,
     // whether it was appended or inserted into the middle — so `window` has already
-    // placed it, and its cell offset is the caret's less its own width. No second walk
-    // of the string, and nothing to disagree with what was drawn.
+    // placed it, and its cell offset is the caret's less its own width.
     if let Some(ch) = model.echo {
         let back = f64::from(char_width(ch));
         let x = text_x + (caret - back).max(0.0) * cell;
         kit.echo(ch, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, accent, model.now_ms);
     }
 
+    // No caret here. It is the *terminal's* caret, drawn by `Renderer::cursor_quad`
+    // wherever it happens to live, so it takes `MOTION_SETTINGS.md` §5's variant, its
+    // easing and its blink from the one animator the app has. The dock only says where
+    // it goes, in `caret_cells`.
+
     DockGeometry {
-        caret_x,
+        caret_cells: caret,
         text_x,
         baseline: text_y,
         cell,
-        row_h: caret_h,
+        row_h: CARET_H_PT * k * m.scale,
         row_top: row_top(rect, &m),
         face_set,
     }
@@ -379,20 +320,42 @@ mod tests {
     /// `cell_h_pt` is the grid's cell height, which is what §6's point sizes scale off.
     /// 24 pt is the design's own — `DESIGN_TOKENS.md` §2's default 15 pt type.
     fn draw_sized(command: &str, cursor: usize, cell_h_pt: f64) -> (DrawList, mt_core::Theme) {
+        let (list, _) = draw_at_size(command, cursor, cell_h_pt);
+        (list, default_theme())
+    }
+
+    /// The dock no longer draws the caret — `Renderer::cursor_quad` does, from the one
+    /// `Cursor` the app has. What the dock says about it is `caret_cells`, so that is
+    /// what these tests read.
+    fn draw_at_size(
+        command: &str,
+        cursor: usize,
+        cell_h_pt: f64,
+    ) -> (DrawList, DockGeometry) {
         let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
         let mut faces = UiFaces::default();
         let mut list = DrawList::default();
         let theme = default_theme();
         let m = Metrics::new(SCALE, 9.0 * SCALE, cell_h_pt * SCALE);
-        {
+        let geometry = {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
             draw(
                 &mut kit,
                 Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
-                &Dock { command, cursor, shape: CaretShape::Block, ..Dock::default() },
-            );
-        }
-        (list, theme)
+                &Dock { command, cursor, ..Dock::default() },
+            )
+        };
+        (list, geometry)
+    }
+
+    fn draw_with(_f: impl Fn(&mut Dock), command: &str, cursor: usize) -> (DrawList, DockGeometry) {
+        draw_at_size(command, cursor, 24.0)
+    }
+
+    /// Where the dock puts the caret, device pixels.
+    fn caret_at(command: &str, cursor: usize) -> f64 {
+        let (_, g) = draw_at_size(command, cursor, 24.0);
+        g.text_x + g.caret_cells * g.cell
     }
 
     /// §6's echo is an extra instance *on top of* the glyph that landed, never in place
@@ -435,100 +398,9 @@ mod tests {
         assert_eq!(ghost.color, Role::Accent.color(&theme), "§6: the duplicate is warm");
 
         // Over the `s`, which is the character left of the caret — not at the caret.
-        let caret = plain
-            .shapes
-            .iter()
-            .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
-            .expect("no caret")
-            .origin[0];
-        assert!(ghost.origin[0] < caret, "the echo sits on the glyph, not past it");
-    }
-
-    /// §6: the caret slides from where it was rather than appearing at the new
-    /// character. The instance is emitted at its *destination* and displaced backwards
-    /// by what is left of the journey, so a keystroke writes it once instead of the
-    /// renderer rewriting it every frame for 110 ms.
-    #[test]
-    fn the_caret_slides_from_where_it_was() {
-        let travel = |was: Option<f64>| {
-            let mut atlas =
-                Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
-            let mut faces = UiFaces::default();
-            let mut list = DrawList::default();
-            let theme = default_theme();
-            let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
-            let at = {
-                let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-                draw(
-                    &mut kit,
-                    Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
-                    &Dock { command: "ls", cursor: 2, caret_was_at: was, ..Dock::default() },
-                )
-                .caret_x
-            };
-            let anim = list
-                .shapes
-                .iter()
-                .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
-                .expect("no caret was drawn")
-                .anim;
-            (at, shape_anim::slide_travel(anim))
-        };
-
-        // Where the caret lands is the same either way — the slide is a displacement
-        // applied to the destination, never a different destination.
-        let (rest, none) = travel(None);
-        assert_eq!(none, 0.0, "a first draw has nowhere to slide from");
-
-        let (landed, back) = travel(Some(rest - 40.0));
-        assert_eq!(landed, rest);
-        assert_eq!(back, -40.0, "the caret must travel forward from 40 px behind");
-
-        // And backwards, for Left or a deletion.
-        assert_eq!(travel(Some(rest + 25.0)).1, 25.0);
-    }
-
-    /// One caret in the window means one setting behind it. A bar is thin and full
-    /// height, an underline is full width and sits on the row's floor, and §6's block is
-    /// the whole 7.5 × 16.
-    #[test]
-    fn the_caret_takes_the_shape_the_setting_asks_for() {
-        let caret = |shape| {
-            let mut atlas =
-                Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
-            let mut faces = UiFaces::default();
-            let mut list = DrawList::default();
-            let theme = default_theme();
-            let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
-            {
-                let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-                draw(
-                    &mut kit,
-                    Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
-                    &Dock { command: "ls", cursor: 2, shape, ..Dock::default() },
-                );
-            }
-            let s = list
-                .shapes
-                .iter()
-                .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
-                .copied()
-                .expect("no caret was drawn");
-            (s.origin, s.size)
-        };
-
-        let (block_at, block) = caret(CaretShape::Block);
-        let (bar_at, bar) = caret(CaretShape::Bar);
-        let (under_at, under) = caret(CaretShape::Underline);
-
-        assert!(bar[0] < block[0], "a bar is thinner than the block");
-        assert_eq!(bar[1], block[1], "a bar is the row's full height");
-        assert_eq!(bar_at, block_at, "a bar starts at the same edge");
-
-        assert_eq!(under[0], block[0], "an underline is the block's width");
-        assert!(under[1] < block[1], "an underline is thinner than the block");
-        assert!(under_at[1] > block_at[1], "an underline sits on the row's floor");
-        assert_eq!(under_at[1] + under[1], block_at[1] + block[1]);
+        let (_, geometry) = draw_with(|_| {}, "ls", 2);
+        let caret = geometry.text_x + geometry.caret_cells * geometry.cell;
+        assert!(f64::from(ghost.origin[0]) < caret, "the echo sits on the glyph, not past it");
     }
 
     /// The composer's `padding: 14px 28px 18px` — the sides are its own 28, not the
@@ -574,39 +446,14 @@ mod tests {
         );
     }
 
-    /// Finds the caret by its animation rather than by position in the list: the dock
-    /// also draws §6's top rule, and which shape lands first is not the point. `CARET` is
-    /// its own kind because §6 asks the caret to blink *and* slide, and `anim` carries
-    /// one kind per instance.
-    fn caret_x(list: &DrawList) -> f32 {
-        list.shapes
-            .iter()
-            .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
-            .expect("no caret was drawn")
-            .origin[0]
-    }
-
-    /// The caret rides the shared blink curve, so the blink uploads nothing per frame,
-    /// and it is the only thing in the dock that animates at all.
-    #[test]
-    fn the_caret_is_the_only_animated_shape_and_it_blinks_in_the_shader() {
-        let (list, _) = draw_model("ls");
-        let animated: Vec<_> = list
-            .shapes
-            .iter()
-            .filter(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
-            .collect();
-        assert_eq!(animated.len(), 1, "expected exactly the caret to animate");
-    }
-
     /// Typing moves the caret right by exactly the text it added, and an empty prompt
-    /// still draws prompt and caret.
+    /// still draws its prompt glyph.
     #[test]
     fn the_caret_follows_the_typed_text() {
-        let (empty, theme) = draw_model("");
-        let (typed, _) = draw_model("ls -la");
+        let (_, theme) = draw_model("");
+        let empty = draw_at_size("", 0, 24.0).0;
         assert!(
-            caret_x(&typed) > caret_x(&empty),
+            caret_at("ls -la", 6) > caret_at("", 0),
             "the caret did not move with the text"
         );
         // By colour, not by count: the hint an empty dock also draws would satisfy a
@@ -624,11 +471,22 @@ mod tests {
         let (empty, theme) = draw_model("");
         let (typed, _) = draw_model("ls");
         let dim = Role::Dim.color(&theme);
-        assert!(empty.glyphs.iter().any(|g| g.color == dim), "no hint at an empty prompt");
+        let first = empty
+            .glyphs
+            .iter()
+            .filter(|g| g.color == dim)
+            .map(|g| g.origin[0])
+            .reduce(f32::min)
+            .expect("no hint at an empty prompt");
         assert!(
             !typed.glyphs.iter().any(|g| g.color == dim),
             "the hint outlived the first keystroke"
         );
+        // Clear of the caret, with air between them — not merely a pixel past where it
+        // sits. The caret itself is the renderer's, so its width comes from the row.
+        let (_, geometry) = draw_at_size("", 0, 24.0);
+        let caret_right = geometry.text_x + geometry.caret_cells * geometry.cell + geometry.cell;
+        assert!(f64::from(first) > caret_right, "the hint starts inside the caret");
     }
 
     /// §3 clears the dock the instant the flight starts, so the hint would otherwise flash
@@ -658,15 +516,12 @@ mod tests {
     /// Left has to move it back.
     #[test]
     fn the_caret_sits_at_the_reported_offset() {
-        let (end, _) = draw_at("ls -la", 6);
-        let (middle, _) = draw_at("ls -la", 2);
-        let (home, _) = draw_at("ls -la", 0);
-        assert!(caret_x(&middle) < caret_x(&end));
-        assert!(caret_x(&home) < caret_x(&middle));
+        assert!(caret_at("ls -la", 2) < caret_at("ls -la", 6));
+        assert!(caret_at("ls -la", 0) < caret_at("ls -la", 2));
         // The caret carries no gap of its own, so an empty command and a cursor at 0 of a
         // typed one put it in the same place — one gap past the `❯`, which is where the
         // composer's own empty input span leaves it.
-        assert_eq!(caret_x(&home), caret_x(&draw_at("", 0).0));
+        assert_eq!(caret_at("ls -la", 0), caret_at("", 0));
     }
 
     /// A buffer is one string however many lines the editor shows it on. Line breaks
@@ -688,7 +543,11 @@ mod tests {
             list.glyphs.iter().all(|g| f64::from(g.origin[0]) < right),
             "the run overprinted the dock's right edge"
         );
-        assert!(f64::from(caret_x(&list)) < right, "the caret scrolled off the edge");
+        let (_, geometry) = draw_at_size(&text, text.chars().count(), 24.0);
+        assert!(
+            geometry.text_x + geometry.caret_cells * geometry.cell < right,
+            "the caret scrolled off the edge"
+        );
         assert!(
             list.glyphs.len() < 4000,
             "the whole buffer was drawn instead of a window onto it"

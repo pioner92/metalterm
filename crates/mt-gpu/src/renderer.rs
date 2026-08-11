@@ -616,12 +616,16 @@ pub struct Renderer {
     /// The `Term::edit_line_revision` the dock last drew, so a keystroke repaints it for
     /// a reason rather than as a side effect of bytes having arrived.
     dock_revision: u64,
-    /// Where the dock's caret stood at the last draw, device pixels — §6 slides it from
-    /// there. Cleared whenever the dock stops being the input surface, so it never slides
-    /// in from a position that belonged to a different prompt.
-    dock_caret_x: Option<f64>,
+    /// The dock's geometry as it was last drawn — where its text, caret and row sit.
+    /// `None` whenever the dock is not the input surface, which is what stops the shared
+    /// caret from travelling to a position that belongs to a prompt no longer on screen.
+    dock_geometry: Option<crate::elements::dock::DockGeometry>,
     /// The clock the dock's caret measures its slide and its blink from.
     dock_caret_birth_ms: u32,
+    /// `MOTION_SETTINGS.md` §2's New line, as an event: the first visible row of the run
+    /// that arrived, and the batch that brought it. `u32::MAX` means nothing arrived, so
+    /// nothing on screen takes an entrance.
+    new_rows: (u32, u32),
     /// The buffer as the dock last drew it, and what the diff against the new one turned
     /// up. `EFFECTS`'s decay is driven from *this*, not from the screen: the shell's echo
     /// of the line is hidden, so there are no visible cells to come apart, and the
@@ -809,8 +813,9 @@ impl Renderer {
             status_bar_cwd: String::new(),
             chrome_dirty: true,
             dock_revision: 0,
-            dock_caret_x: None,
+            dock_geometry: None,
             dock_caret_birth_ms: 0,
+            new_rows: (u32::MAX, 0),
             dock_text: String::new(),
             dock_removed: Vec::new(),
             dock_echo: None,
@@ -2044,6 +2049,10 @@ impl Renderer {
         self.clock.tick(now);
         self.poll_settings_file(now);
         let history_before = self.scrollback_lines();
+        // How far the output had reached before this batch. What comes after it is a
+        // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
+        // about — see `Term::high_line`.
+        let high_before = self.session.as_ref().map(|s| s.term().high_line());
 
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
         changed_rows.clear();
@@ -2114,6 +2123,7 @@ impl Renderer {
         if dock_changed {
             self.diff_dock_text();
         }
+        self.note_arrived_rows(high_before);
         self.sync_dock_band();
         if let Some(status) = self.git_watcher.poll() {
             if status != self.git_status {
@@ -3148,9 +3158,15 @@ impl Renderer {
         };
         u.reveal_scale = self.reveal_scale;
         u.new_line_variant = self.motion.new_line.code();
+        // §4's Keypress no longer reaches this pass at all — typed input is drawn by the
+        // dock, and this variant now governs the dock's echo and its caret's slide. The
+        // uniform stays because the shader's variant table is shared, and `cell_count`
+        // with it; nothing here doubles a draw any more.
         u.keypress_variant = self.motion.keypress.code();
-        // The divider a doubled (`Echo`) glyph draw splits on.
         u.cell_count = self.cells.len().min(u32::MAX as usize) as u32;
+        let (from, at) = self.new_rows;
+        u.new_rows_from = from;
+        u.new_rows_ms = at;
         // §9: reduce motion collapses translate/scale to the opacity component, which the
         // shader reads off `durationScale > 0` plus its own per-variant branch. The scale
         // itself still has to reach zero when the slider does, so `off` is really off.
@@ -3272,7 +3288,15 @@ impl Renderer {
         self.adopt_atlas_generation();
         self.ensure_scramble_strip();
 
-        let (ccol, crow) = self.session.as_ref().map_or((0, 0), Session::cursor);
+        // **One caret, one animator.** When the dock is the input surface the caret is
+        // its caret, and it travels through the same `Cursor` — the same §5 variant, the
+        // same easing, the same blink — measured in the dock's own cells rather than the
+        // grid's. Two animation paths for one concept is how `smear` came to do nothing
+        // in the input while working everywhere else.
+        let (ccol, crow) = match self.dock_caret_cell() {
+            Some(cell) => cell,
+            None => self.session.as_ref().map_or((0, 0), Session::cursor),
+        };
         self.cursor.move_to(ccol, crow);
         // §9: reduce motion collapses every path to its opacity component, and a caret has
         // none — so it becomes `Snap`, which is the row's own honest name for not moving.
@@ -3295,22 +3319,9 @@ impl Renderer {
                 && caret_on_screen
                 && self.session.as_ref().is_none_or(Session::cursor_visible),
         );
-        // Whichever caret is on screen is the one whose blink schedules the wake-ups.
-        // The dock's runs on §6's hard 1.05 s `steps(1)` from its own birth, which is a
-        // different cycle from `Cursor`'s sine — scheduling the grid's transitions while
-        // the dock owns the caret would wake the display on the wrong half-seconds and
-        // leave the visible caret stuck on whichever state a frame happened to catch.
-        let next_blink = if self.dock_is_input() {
-            self.cursor_blink.then(|| {
-                const HALF_CYCLE: f64 = 0.525;
-                let age = f64::from(
-                    self.clock.time_ms().wrapping_sub(self.dock_caret_birth_ms),
-                ) / 1000.0;
-                now + HALF_CYCLE - age.rem_euclid(HALF_CYCLE)
-            })
-        } else {
-            self.cursor.next_blink_transition(now, self.motion_enabled)
-        };
+        // One caret, one blink schedule — the dock's included, now that it travels
+        // through this same `Cursor` instead of carrying a cycle of its own.
+        let next_blink = self.cursor.next_blink_transition(now, self.motion_enabled);
         self.pacer.set_next_blink(next_blink);
 
         if self.advance_overlay(dt, now) {
@@ -3522,7 +3533,7 @@ impl Renderer {
         // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
         // §6's chevron and caret stand there with nothing typed.
         if !self.dock_is_input() {
-            self.dock_caret_x = None;
+            self.dock_geometry = None;
             return;
         }
         // Computed before the borrows below, which take `self`'s fields apart.
@@ -3539,23 +3550,45 @@ impl Renderer {
             .session
             .as_ref()
             .map_or(("", 0), |session| dock_command(session.term()));
-        let shape = self.caret_shape();
-        let caret_was_at = self.dock_caret_x;
         let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         let geometry = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command,
             cursor,
-            shape,
-            caret_was_at,
             now_ms,
             echo: self.dock_echo.take(),
             committing: self.commit_ms != 0,
         });
-        self.dock_caret_x = Some(geometry.caret_x);
+        self.dock_geometry = Some(geometry);
         self.dock_caret_birth_ms = now_ms;
-        self.spawn_input_decay(&geometry, now_ms, now);
+        self.spawn_input_decay(atlas, &geometry, now_ms, now);
+    }
+
+    /// Works out which rows the batch just brought, for §2's New line.
+    ///
+    /// Everything on screen below `new_rows_from` whose cells carry this batch's clock
+    /// took a place the output had never occupied. Everything above it, and everything
+    /// written into a row that was already there, is a repaint — `top`'s clock, a list
+    /// redrawing under an arrow key, `less` turning a page — and a repaint is not an
+    /// arrival, so it takes no entrance at all.
+    ///
+    /// Cleared when nothing arrived, rather than left standing: a stale run would give
+    /// the next repaint that happened to land on those rows an entrance it never earned.
+    fn note_arrived_rows(&mut self, high_before: Option<u64>) {
+        self.new_rows = (u32::MAX, 0);
+        let (Some(before), Some(session)) = (high_before, self.session.as_ref()) else {
+            return;
+        };
+        let term = session.term();
+        if term.high_line() <= before || term.is_alternate_screen() {
+            return;
+        }
+        // The first line past the old high-water mark, wherever it now sits on screen.
+        // It may have scrolled off the top already in a batch that printed more than a
+        // screenful, and then every visible row is new.
+        let first = term.viewport_row(before + 1).unwrap_or(0);
+        self.new_rows = (u32::from(first), self.clock.time_ms());
     }
 
     /// Hands the dock's band to the program, or takes it back, when it stops or starts
@@ -3587,26 +3620,24 @@ impl Renderer {
         }
     }
 
+    /// The dock's caret as a cell, for the shared `Cursor` to travel to.
+    ///
+    /// The column is the caret's offset in the dock's own character cells, which
+    /// `elements::dock::window` has already worked out; the row is the dock's row, which
+    /// is off the end of the grid and is what keeps the two caret positions from being
+    /// confused for one another.
+    fn dock_caret_cell(&self) -> Option<(u16, u16)> {
+        let geometry = self.dock_geometry?;
+        let col = (geometry.caret_cells.round().max(0.0) as u32).min(u32::from(u16::MAX));
+        Some((col as u16, self.layout.rows))
+    }
+
     /// Whether the dock is the input surface right now — see [`dock_owns_input`].
     ///
     /// The renderer's own view of it, so the four places that need the answer cannot
     /// each derive it slightly differently again.
-    /// The caret's shape, resolved once for whichever surface is drawing it.
-    ///
-    /// A program's `DECSCUSR` wins over the user's setting, and `None` means it has no
-    /// opinion — which is why the model stores an `Option` rather than a shape. There is
-    /// one caret in this window, so it resolves its shape one way wherever it is drawn:
-    /// the dock reading a different answer from the grid would be the setting meaning two
-    /// things.
-    fn caret_shape(&self) -> crate::elements::dock::CaretShape {
-        use crate::elements::dock::CaretShape;
-        match self.resolved_cursor_shape() {
-            CursorShape::Block => CaretShape::Block,
-            CursorShape::Underline => CaretShape::Underline,
-            CursorShape::Bar => CaretShape::Bar,
-        }
-    }
-
+    /// The caret's shape. A program's `DECSCUSR` wins over the user's setting, and
+    /// `None` means it has no opinion — which is why the model stores an `Option`.
     fn resolved_cursor_shape(&self) -> CursorShape {
         self.session
             .as_ref()
@@ -3851,7 +3882,7 @@ impl Renderer {
         // separates a keystroke from a paste, and §6 gives a space no echo — a blank
         // duplicate expanding out of nothing is a flicker with no glyph in it.
         let added = text.chars().count() - head - tail;
-        if added == 1 && gone.is_empty() {
+        if added == 1 && gone.is_empty() && self.motion.keypress != variants::Keypress::Off {
             self.dock_echo = text.chars().nth(head).filter(|ch| !ch.is_whitespace());
         }
 
@@ -3870,8 +3901,11 @@ impl Renderer {
     /// none of those have to come from the grid. What could not be reused is the
     /// *source*: `Deletion`s come from cells changing on screen, and the cells this
     /// input lives in are hidden.
+    /// Takes the atlas the chrome pass already holds: `rebuild_overlay_layer` borrows the
+    /// `RefCell` for the whole layer, so borrowing it again here panics.
     fn spawn_input_decay(
         &mut self,
+        atlas: &mut mt_atlas::Atlas,
         geometry: &crate::elements::dock::DockGeometry,
         now_ms: u32,
         now: f64,
@@ -3890,11 +3924,7 @@ impl Renderer {
         let removed = std::mem::take(&mut self.dock_removed);
         for (ch, index) in &removed {
             let x = geometry.text_x + *index as f64 * geometry.cell;
-            let glyph = {
-                let atlas = Rc::clone(&self.atlas_handle.atlas);
-                let mut atlas = atlas.borrow_mut();
-                atlas.index_for_in(geometry.face_set, *ch, Style::Regular, 0)
-            };
+            let glyph = atlas.index_for_in(geometry.face_set, *ch, Style::Regular, 0);
             longest = longest.max(self.decay.spawn(
                 DecayOrigins {
                     glyph: [x as f32, geometry.baseline as f32],
@@ -3993,6 +4023,53 @@ impl Renderer {
         out
     }
 
+    /// The caret inside the input dock, in the dock's own cells.
+    ///
+    /// Everything about it but the space it is measured in comes from the same place the
+    /// grid's does: `Cursor::position` for where it has travelled to, `Cursor::squash`
+    /// and `warp_span` for §5's variants, `resolved_cursor_shape` for its shape.
+    fn dock_cursor_quad(&self) -> Option<CursorQuad> {
+        let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
+        let scale = self.layout.scale;
+        let thickness = (CURSOR_THICKNESS_POINTS * scale).round().max(1.0);
+        let metrics = CellMetrics {
+            cell_w: geometry.cell,
+            cell_h: geometry.row_h,
+            // The dock's row is its caret's height, so the caret fills it: `baseline` and
+            // `ascent` cancel and `descent` is zero, which is `rect`'s way of saying
+            // "the whole row".
+            baseline: geometry.row_h,
+            ascent: geometry.row_h,
+            descent: 0.0,
+        };
+        let shape = self.resolved_cursor_shape();
+        let (offset, size) = shape.rect(metrics, thickness);
+
+        // The animated column, not the target: this is what makes the caret travel.
+        let col = self.cursor.position()[0];
+        let mut x = geometry.text_x + col * geometry.cell + offset[0];
+        let thin = !matches!(shape, CursorShape::Block);
+        let (along, across) = self.cursor.squash(thin);
+        let mut size = [size[0] * along, size[1] * across];
+        if let Some((left, width)) = self.cursor.warp_span() {
+            x = geometry.text_x + left * geometry.cell + offset[0];
+            size[0] = width * geometry.cell + size[0];
+        }
+
+        let fg = self.theme.fg;
+        let lin = |b: u8| srgb_to_linear(b) as f32;
+        Some(CursorQuad {
+            origin: [x as f32, (geometry.row_top + offset[1]) as f32],
+            size: [size[0] as f32, size[1] as f32],
+            color: [
+                lin((fg >> 24) as u8),
+                lin((fg >> 16) as u8),
+                lin((fg >> 8) as u8),
+                self.cursor.caret_alpha(),
+            ],
+        })
+    }
+
     fn cursor_quad(&self) -> Option<CursorQuad> {
         if !self.cursor.visible() {
             return None;
@@ -4000,15 +4077,17 @@ impl Renderer {
         if self.session.as_ref().is_some_and(|s| !s.cursor_visible()) {
             return None;
         }
-        // **There is one caret in this window.** While the dock is the input surface it
-        // owns it, and the grid draws none — not on the hidden row, not anywhere. That is
-        // the whole rule, and it replaces three narrower ones that each covered a case
-        // and let a caret through between them: the hidden-row check missed the frames
-        // after `⏎`, when `Output` un-hides the row before the shell has moved its cursor
-        // off it, and neither covered a program reading on the primary screen.
+        // **There is one caret in this window**, and this is it — in the dock while the
+        // dock is the input surface, in a grid cell otherwise, and never both. It is the
+        // same `Cursor`, so it takes §5's variant, its easing and its blink from one
+        // place; only the space it is measured in changes.
         //
-        // When the dock stands down — `nvim`, a `read` prompt, an un-instrumented shell —
-        // this caret is the only one, and it behaves exactly as any terminal's does.
+        // The dock's caret used to be a shape the element drew for itself, with its own
+        // curve. That is why `smear` did nothing in the input while working everywhere
+        // else: two animation paths for one concept, and the setting only reached one.
+        if let Some(quad) = self.dock_cursor_quad() {
+            return Some(quad);
+        }
         if self.dock_is_input() {
             return None;
         }
