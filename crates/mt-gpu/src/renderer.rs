@@ -328,12 +328,18 @@ fn feed_used_rows(term: &mt_core::Term) -> u16 {
 /// `None` means anchoring is disabled, so content changes on a full/scrolled/alternate
 /// screen do not trigger row-geometry rebuilds. A changed `Some` value means every row's
 /// y offset changed and the cached `RowInfo` buffer must be rebuilt.
+///
+/// It is the *live screen* that has to be sparse, not the session — `SESSION.md` §5 asks
+/// for a nearly-empty session to sit on the input rather than float at the top, and a
+/// screen is nearly empty whether or not something once scrolled. Keying this off an
+/// empty scrollback retired the anchor permanently the first time transient UI scrolled
+/// a line into history: a completion menu taller than the window does exactly that, and
+/// every prompt after it floated at the top with the window empty beneath it. A full
+/// screen needs no exception here — `feed_anchor_shift` is already zero when the rows
+/// are all used.
 fn feed_anchor_rows(term: &mt_core::Term) -> Option<u16> {
     let screen = &term.state.screen;
-    (screen.view_offset() == 0
-        && screen.scrollback_len() == 0
-        && screen.mode() == mt_core::ScreenMode::Primary)
-        .then(|| feed_used_rows(term))
+    (screen.mode() == mt_core::ScreenMode::Primary).then(|| feed_used_rows(term))
 }
 
 /// Recolours the matched cells' foreground.
@@ -667,6 +673,11 @@ pub struct Renderer {
     scroll: ScrollAnimator,
     scroll_shift: f64,
     applied_scroll_lines: usize,
+    /// The bottom anchor's offset as the rows currently on hand were built with it. The
+    /// sub-line scroll path moves those rows by a delta rather than rebuilding them, and
+    /// the anchor now shrinks as that same gesture spends it — so the delta has to carry
+    /// both halves or the feed drifts by whatever the anchor gave up.
+    applied_anchor_shift: f32,
     /// The atlas generation this terminal's glyph tables and instance buffer describe.
     ///
     /// The atlas is shared, so the terminal that repacks it is not necessarily the one
@@ -909,6 +920,7 @@ impl Renderer {
             scroll: ScrollAnimator::new(),
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
+            applied_anchor_shift: 0.0,
             seen_atlas_generation: 0,
             overlay: Overlay::new(),
             cursor_blink: true,
@@ -1882,7 +1894,15 @@ impl Renderer {
             // the one a smooth gesture spends almost all of its time on. Every row and
             // overlay receives the same delta; semantic metadata and search matches do
             // not need to be rediscovered for each trackpad event.
-            let delta = (self.scroll_shift - previous_shift) as f32;
+            //
+            // The anchor is part of that delta. It shrinks by exactly what the gesture
+            // moves while blank rows are still holding the feed on the dock, so the two
+            // halves cancel and nothing moves until the gap is spent — which is the whole
+            // point of subtracting the gesture there.
+            let anchor = self.feed_anchor_shift();
+            let delta = (self.scroll_shift - previous_shift) as f32
+                + (anchor - self.applied_anchor_shift);
+            self.applied_anchor_shift = anchor;
             if delta != 0.0 {
                 for row in &mut self.rows {
                     row.y += delta;
@@ -2415,11 +2435,11 @@ impl Renderer {
             }
         }
         self.sync_dock_band();
-        let feed_anchor_changed = self
+        let feed_anchor_now = self
             .session
             .as_ref()
-            .and_then(|session| feed_anchor_rows(session.term()))
-            != feed_anchor_before;
+            .and_then(|session| feed_anchor_rows(session.term()));
+        let feed_anchor_changed = feed_anchor_now != feed_anchor_before;
         let live_rows_changed = self
             .session
             .as_ref()
@@ -2451,14 +2471,27 @@ impl Renderer {
             self.apply_scroll(now, false);
         }
 
-        if arrived_lines > 0 && self.scroll.is_at_bottom() && self.motion_enabled {
+        // Rows the bottom anchor gave up. The gap is what holds a sparse feed on the
+        // dock, so every row it loses lifts the feed by that row's height — and the
+        // high-water line does not always see it. The shell's own `clear` erases the
+        // screen without touching history, so the prompt and everything after it re-use
+        // lines the terminal has already reached: `arrived_lines` is zero for a screenful
+        // while the feed really is moving, and §2's lift never fired to cover it.
+        let anchor_lines = match (feed_anchor_before, feed_anchor_now) {
+            (Some(before), Some(after)) => u64::from(after.saturating_sub(before)),
+            _ => 0,
+        };
+        // Whichever is larger, never their sum: on a screen that is both filling its last
+        // blank rows and pushing lines off the top, one row of output moves the feed once.
+        let lift_lines = arrived_lines.max(anchor_lines);
+        if lift_lines > 0 && self.scroll.is_at_bottom() && self.motion_enabled {
             // MOTION_SETTINGS §2: at the live bottom, every newly occupied row slides
             // the feed up by its own height. Key this to the terminal high-water line,
             // not scrollback growth: a short bottom-anchored buffer also moves upward,
             // and waiting until the viewport filled made all of its first rows jump.
             // This runs in every New line variant, `Off` included; only `Snap` changes
             // the shared feed curve by adding weight.
-            let lines = arrived_lines as f64;
+            let lines = lift_lines as f64;
             self.scroll.note_feed(
                 lines,
                 f64::from(self.motion.scale),
@@ -2700,6 +2733,7 @@ impl Renderer {
             self.build_row_infos_into(&mut rows);
         }
         self.rows = rows;
+        self.applied_anchor_shift = self.feed_anchor_shift();
         // The objects' boxes are anchored to row positions, so they follow the rows.
         self.rebuild_elements();
         self.rebuild_overlays();
@@ -2724,6 +2758,14 @@ impl Renderer {
     /// Cost: two cached row reads, integer comparisons and one enum compare — no scan or
     /// allocation, run once per row-rebuild (already on the sub-line-scroll hot path this
     /// method joins).
+    ///
+    /// The blank rows the anchor holds above the feed are also the first thing a scroll
+    /// back through history has to spend. Subtracting the gesture's own displacement is
+    /// what makes that continuous: while the gap is wider than the scroll, the feed does
+    /// not move at all and each recovered line lands in the space above it; once the
+    /// scroll has eaten the gap this is zero and scrolling is ordinary again. Switching
+    /// the anchor off the moment the view left the bottom instead threw the feed a whole
+    /// window's height in one frame.
     fn feed_anchor_shift(&self) -> f32 {
         let Some(session) = self.session.as_ref() else {
             return 0.0;
@@ -2731,7 +2773,9 @@ impl Renderer {
         let Some(used_rows) = feed_anchor_rows(session.term()) else {
             return 0.0;
         };
-        self.layout.feed_anchor_shift(used_rows, true)
+        let gap = f64::from(self.layout.feed_anchor_shift(used_rows, true));
+        let scrolled = self.scroll.position() * self.layout.cell_h;
+        (gap - scrolled).max(0.0) as f32
     }
 
     /// Builds the row buffer into `rows`, reusing its allocation.
@@ -5274,6 +5318,123 @@ mod tests {
         assert_eq!(feed_anchor_rows(&term), anchor_before);
     }
 
+    /// A menu taller than the window scrolls lines into history, and ZLE then erases it
+    /// and redraws a one-line prompt. That history is not the session filling the screen:
+    /// §5 still wants the nearly-empty screen on the dock. Anchoring keyed off an empty
+    /// scrollback retired itself permanently at the first such scroll, and every prompt
+    /// after it floated at the top of an otherwise empty window.
+    #[test]
+    fn history_from_a_transient_menu_does_not_retire_bottom_anchoring() {
+        let mut term = Term::new(40, 4);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
+        assert_eq!(feed_anchor_rows(&term), Some(1));
+
+        term.advance(b"\r\nalpha\r\nbravo\r\ncharlie\r\ndelta", 110);
+        assert!(
+            term.state.screen.scrollback_len() > 0,
+            "the setup did not scroll anything into history"
+        );
+
+        // The same two bytes `clear` sends, which is the other way a session with history
+        // ends up with one line on screen: it anchors too, and deliberately — §5 is about
+        // what is on screen now, not about what the session has been through.
+        term.advance(b"\x1b[2J\x1b[H$ ", 120);
+        assert_eq!(term.state.screen.content_rows(), 1);
+        assert_eq!(
+            feed_anchor_rows(&term),
+            Some(1),
+            "the menu's history left the feed floating at the top for good"
+        );
+
+        // Scrolling back does not retire it either — `Renderer::feed_anchor_shift` spends
+        // the gap against the gesture instead, so the feed stays put while the recovered
+        // lines fill the space above it. The alternate screen owns the grid outright.
+        term.state.screen.scroll_view(1);
+        assert_eq!(feed_anchor_rows(&term), Some(1));
+        term.state.screen.scroll_to_bottom();
+        term.state.screen.set_mode(mt_core::ScreenMode::Alternate);
+        assert_eq!(feed_anchor_rows(&term), None);
+    }
+
+    /// Scrolling back out of an anchored screen must not throw the feed a window's height
+    /// in one frame. The blank rows the anchor holds are the first thing the gesture
+    /// spends: while they last the feed does not move at all and each recovered line
+    /// lands above it, and past them scrolling is ordinary. Either way no frame moves the
+    /// feed further than the gesture itself did.
+    #[test]
+    fn scrolling_back_spends_the_bottom_anchor_instead_of_dropping_it() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // History, then a cleared screen with one line on it: the state a tall completion
+        // menu leaves behind.
+        let mut setup = String::from("\x1b]133;A\x07$ \x1b]133;B\x07");
+        for line in 0..usize::from(renderer.layout.rows) * 3 {
+            setup.push_str(&format!("\r\nline {line}"));
+        }
+        setup.push_str("\x1b[2J\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07ok");
+        session.term_mut().advance(setup.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+
+        let cell = renderer.layout.cell_h;
+        let history = renderer.scrollback_lines();
+        assert!(history > 2.0, "the setup produced no history to scroll into");
+        let gap = f64::from(renderer.feed_anchor_shift());
+        assert!(gap > 2.0 * cell, "the setup left no anchor gap to spend");
+
+        // Where the live screen's first row is drawn: it moves down the grid by one row
+        // per recovered line, so its own y has to come back up by the same amount for the
+        // feed to stand still.
+        let live_y = |renderer: &Renderer| {
+            let row = renderer
+                .applied_scroll_lines
+                .min(renderer.rows.len().saturating_sub(1));
+            f64::from(renderer.rows[row].y)
+        };
+
+        const STEP: f64 = 0.25;
+        let mut previous = live_y(&renderer);
+        let mut moved_while_gapped = 0.0f64;
+        for _ in 0..(usize::from(renderer.layout.rows) + 4) * 4 {
+            let gap_before = f64::from(renderer.feed_anchor_shift());
+            renderer.scroll.drag(STEP, history);
+            renderer.apply_scroll(1.0, true);
+            if renderer.grid_dirty {
+                // What `rebuild_grid` does at the end of a whole-line step.
+                renderer.refresh_row_infos();
+                renderer.grid_dirty = false;
+            }
+            let y = live_y(&renderer);
+            assert!(
+                (y - previous).abs() <= STEP * cell + 1.0,
+                "the feed jumped {:.1} px in one {STEP}-line step",
+                y - previous
+            );
+            if gap_before > STEP * cell {
+                moved_while_gapped += (y - previous).abs();
+            }
+            previous = y;
+            if renderer.applied_scroll_lines >= usize::from(renderer.layout.rows) {
+                break;
+            }
+        }
+        assert!(
+            moved_while_gapped < 1.0,
+            "the feed drifted {moved_while_gapped:.1} px while the anchor still had gap to spend"
+        );
+    }
+
     /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —
     /// `draw_input_dock` is what draws the chrome copy now. Drives a real `Renderer` +
     /// `Session` (the crate's own convention: `Session` has no mock mode), but advances the
@@ -5412,6 +5573,100 @@ mod tests {
             (first..=last).collect::<Vec<_>>(),
             "the row buffer still hides the input's old rows: the redrawn input draws \
              over the feed and a candidate row went blank"
+        );
+    }
+
+    /// The shell's own `clear` erases the screen and leaves history alone, so the prompt
+    /// and everything after it re-use lines the terminal has already reached — the
+    /// high-water line does not move for a whole screenful. The bottom anchor still gives
+    /// up a row for each row that arrives, so the feed genuinely lifts, and §2's animation
+    /// has to cover that or the rows already on screen step up with nothing in between.
+    /// ⌘K hid this by dropping the history, which put the high-water line back in play.
+    #[test]
+    fn output_after_a_shell_clear_still_animates_the_feed_lift() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        let mut now = 0.0;
+        let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+            for _ in 0..400 {
+                *now += 0.01;
+                renderer.poll_session(*now);
+                if until(renderer) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        let content_rows = |renderer: &Renderer| {
+            renderer
+                .session
+                .as_ref()
+                .map_or(0, |session| session.term().state.screen.content_rows())
+        };
+        let high_line = |renderer: &Renderer| {
+            renderer.session.as_ref().map_or(0, |session| session.term().high_line())
+        };
+
+        if !settle(&mut renderer, &mut now, &|renderer| content_rows(renderer) > 0) {
+            eprintln!("the shell never reached a prompt; skipping");
+            return;
+        }
+        renderer.send_input(b"seq 1 200\r", now, false);
+        if !settle(&mut renderer, &mut now, &|renderer| renderer.scrollback_lines() > 20.0) {
+            eprintln!("the shell produced no scrollback in time; skipping");
+            return;
+        }
+        renderer.send_input(b"clear\r", now, false);
+        if !settle(&mut renderer, &mut now, &|renderer| content_rows(renderer) == 1) {
+            eprintln!("`clear` did not leave a one-line screen; skipping");
+            return;
+        }
+
+        // The frame path is what normally retires a feed; there are no frames here, so
+        // finish it by hand and the reading below is this command's own lift.
+        renderer.scroll.advance(10.0);
+        assert_eq!(renderer.scroll.feed_offset(), 0.0, "the feed did not settle");
+        let gap_before = renderer.feed_anchor_shift();
+        let high_before = high_line(&renderer);
+
+        renderer.send_input(b"echo one\r", now, false);
+        if !settle(&mut renderer, &mut now, &|renderer| content_rows(renderer) > 1) {
+            eprintln!("the shell printed nothing in time; skipping");
+            return;
+        }
+        assert_eq!(
+            high_line(&renderer),
+            high_before,
+            "the setup no longer re-uses lines below the high-water mark, so this test \
+             is not exercising what it is about"
+        );
+        assert!(
+            renderer.feed_anchor_shift() < gap_before,
+            "the anchor did not give up any rows, so there was no lift to animate"
+        );
+        assert!(
+            renderer.scroll.feed_offset() > 0.0,
+            "the feed moved with no animation under it: the rows already on screen stepped"
         );
     }
 
