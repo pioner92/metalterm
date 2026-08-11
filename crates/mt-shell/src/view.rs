@@ -10,7 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSearchField,
+    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString,
     NSSplitView, NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
@@ -108,7 +108,6 @@ pub struct Ivars {
     /// trackpad. Bring-up only, like the flags above.
     scroll_test: Option<f64>,
     model_pump_started: Cell<bool>,
-    search: Retained<NSSearchField>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
     selection_dragging: Cell<bool>,
@@ -581,16 +580,6 @@ define_class!(
             guard("otherMouseUp:", || self.report_button(event, MouseEvent::Release));
         }
 
-        #[unsafe(method(searchChanged:))]
-        fn search_changed(&self, sender: &NSSearchField) {
-            guard("searchChanged:", || {
-                self.ivars()
-                    .renderer
-                    .borrow_mut()
-                    .set_search_query(&sender.stringValue().to_string(), current_time());
-            });
-        }
-
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             let flags = event.modifierFlags();
@@ -615,7 +604,11 @@ define_class!(
                             .charactersIgnoringModifiers()
                             .map(|value| value.to_string())
                             .unwrap_or_default();
-                        chars.eq_ignore_ascii_case("f")
+                        // Unshifted only. `⌘⇧F` was claimed here too and then matched
+                        // nothing in `on_key`, so it fell through to the legacy search
+                        // field — a second input surface reachable by a chord nothing
+                        // documented.
+                        !mods.shift && chars.eq_ignore_ascii_case("f")
                             || chars.eq_ignore_ascii_case("c")
                             || chars.eq_ignore_ascii_case("v")
                             || chars.eq_ignore_ascii_case("t")
@@ -739,14 +732,6 @@ impl TerminalView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
         configure_layer(&layer, &renderer.gpu().device);
-        let search = NSSearchField::initWithFrame(
-            NSSearchField::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 28.0)),
-        );
-        search.setHidden(true);
-        search.setSendsSearchStringImmediately(true);
-        search.setPlaceholderString(Some(&NSString::from_str("Find in visible output")));
-
         let this = Self::alloc(mtm).set_ivars(Ivars {
             layer,
             renderer: RefCell::new(renderer),
@@ -770,7 +755,6 @@ impl TerminalView {
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|rate| *rate > 0.0),
             model_pump_started: Cell::new(false),
-            search,
             selection_origin: Cell::new(None),
             selection_dragging: Cell::new(false),
             scroll_carry: Cell::new(0.0),
@@ -779,13 +763,6 @@ impl TerminalView {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
-        let search = &this.ivars().search;
-        unsafe {
-            search.setTarget(Some(this.as_ref()));
-            search.setAction(Some(sel!(searchChanged:)));
-        }
-        this.addSubview(search);
-        this.layout_search_field();
         this
     }
 
@@ -823,19 +800,6 @@ impl TerminalView {
         renderer.resize(px.width, px.height, scale);
         renderer.pacer.note_activity(current_time());
         drop(renderer);
-        self.layout_search_field();
-    }
-
-    fn layout_search_field(&self) {
-        let bounds = self.bounds();
-        let width = 260.0_f64.min((bounds.size.width - 40.0).max(120.0));
-        self.ivars().search.setFrame(NSRect::new(
-            NSPoint::new(
-                (bounds.size.width - width - 20.0).max(20.0),
-                (bounds.size.height - 70.0).max(8.0),
-            ),
-            NSSize::new(width, 28.0),
-        ));
     }
 
     /// Splits the window: a second terminal beside this one, drawing through the same
@@ -915,7 +879,16 @@ impl TerminalView {
                 }
             }
             ShellAction::SplitPane => self.split_terminal(),
-            ShellAction::ShowFind => self.show_search(),
+            // The Find overlay, the same surface `⌘F` toggles. There used to be a
+            // second one — a hidden `NSSearchField` in the view — and a window with two
+            // text inputs in it has no answer to "where does typing go".
+            ShellAction::ShowFind => {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_overlay(mt_gpu::OverlayKind::Find, current_time());
+                self.sync_mouse_moved_events();
+            }
             ShellAction::Copy => self.copy_selection(),
             ShellAction::Paste => self.paste_clipboard(),
         }
@@ -943,15 +916,6 @@ impl TerminalView {
         let mut renderer = self.ivars().renderer.borrow_mut();
         let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
         renderer.send_input(&bytes, now, false);
-    }
-
-    fn show_search(&self) {
-        let search = &self.ivars().search;
-        search.setHidden(false);
-        if let Some(window) = self.window() {
-            window.makeFirstResponder(Some(search));
-        }
-        unsafe { search.selectText(None) };
     }
 
     /// Asks the window for `mouseMoved:` only while a panel is open.
@@ -1149,10 +1113,9 @@ impl TerminalView {
             return;
         }
 
-        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("f") {
-            self.show_search();
-            return;
-        }
+        // No `⌘F` arm here. The overlay toggle above claims it, unshifted; this one
+        // took *any* shift state and opened the legacy search field, so `⌘⇧F` fell past
+        // the toggle and landed on a second input surface nothing documented.
 
         // The binding and the palette's `copy selection` are the same call — the palette
         // is a second way to reach an action, never a second implementation of it.
