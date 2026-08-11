@@ -13,6 +13,7 @@ use crate::semantic::{CommandBlock, SemanticPhase};
 use crate::source::{GridSource, RowSemantic, SourceCell};
 use crate::inline::{ElementId, InlineObject};
 use crate::term::Term;
+use crate::theme::{Theme, default_theme};
 
 /// Main-thread budget for one parser pump. A byte cap does not bound work: UTF-8 and
 /// escape-heavy streams can cost very different amounts per byte.
@@ -95,8 +96,12 @@ pub struct Session {
 
 impl Session {
     pub fn spawn(size: WinSize) -> io::Result<Self> {
-        let pty = Pty::spawn(size)?;
-        let term = Term::new(size.cols, size.rows);
+        Self::spawn_with_theme(size, default_theme())
+    }
+
+    pub fn spawn_with_theme(size: WinSize, theme: Theme) -> io::Result<Self> {
+        let pty = Pty::spawn_with_theme(size, theme)?;
+        let term = Term::with_theme(size.cols, size.rows, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let stopping = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
@@ -337,6 +342,12 @@ impl Session {
     pub fn resize(&mut self, size: WinSize) {
         self.term.resize(size.cols, size.rows);
         let _ = self.pty.resize(size);
+    }
+
+    pub fn set_shell_theme(&self, theme: Theme) {
+        // A palette refresh is cosmetic; a transient filesystem failure must not tear
+        // down an otherwise healthy terminal session.
+        let _ = self.pty.set_theme(theme);
     }
 
     /// Places an inline output element in the buffer and returns its index.

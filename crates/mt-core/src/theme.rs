@@ -509,36 +509,72 @@ fn mix(a: u32, b: u32, t: f64) -> u32 {
     from_channels(ar + (br - ar) * t, ag + (bg - ag) * t, ab + (bb - ab) * t)
 }
 
-/// Lightens toward white by `t`.
-fn lift(c: u32, t: f64) -> u32 {
-    mix(c, 0xffff_ffff, t)
+/// SHELL_COLORS §7's bright ANSI derivation in Oklch: raise perceptual lightness while
+/// slightly reducing chroma, preserving the original hue.
+fn lift_oklch(c: u32) -> u32 {
+    let [l, a, b] = oklab(c);
+    from_oklab([(l + 0.12).min(0.96), a * 0.92, b * 0.92])
 }
 
 impl Theme {
-    /// The 16 ANSI colours, derived per THEMES §6.
+    /// The three ANSI hues that cannot be derived from the eight semantic roles.
+    /// SHELL_COLORS §7 fixes them per palette; every other ANSI entry is derived.
+    fn shell_hues(&self) -> [u32; 3] {
+        let hues = match self.key {
+            "metalterm" => [0x8fb5e8, 0xcf9ad4, 0x7fc4bd],
+            "graphite" => [0x9ab4d6, 0xc8a2c8, 0x9fc3c0],
+            "ember" => [0x8fb0e0, 0xd79ac6, 0x82c3bb],
+            "abyss" => [0x74a8f0, 0xb48ce8, 0x7ed7e0],
+            "orchid" => [0xa7a0ff, 0xd5a6ff, 0x88c8d8],
+            "phosphor" => [0x7fb4d8, 0xb79ad4, 0x7fd4c4],
+            "nocturne" => [0x8fb8e8, 0xb79bdd, 0x86c7d6],
+            "slate" => [0x86b8f0, 0xb79ce8, 0x8fd3c8],
+            "solstice" => [0x7fb2e0, 0xb294cc, 0x6fc7bd],
+            "dune" => [0x8fb0d8, 0xd2a0c0, 0x8fc2a8],
+            "grape" => [0x9ab4f0, 0xff9ad0, 0x9ad4f0],
+            "repo" => [0x7fb3f2, 0xac93ee, 0x7fc8d8],
+            "palenight" => [0x8fa8f0, 0xc79ceb, 0x8ad4f0],
+            "cappuccino" => [0x90b8f0, 0xf0aecb, 0x90c8d0],
+            _ => [self.link >> 8, self.accent >> 8, mix(self.link, self.fg, 0.35) >> 8],
+        };
+        [c(hues[0]), c(hues[1]), c(hues[2])]
+    }
+
+    /// The 16 ANSI colours, derived per SHELL_COLORS §7.
     ///
-    /// `red ≈ err`, `green ≈ ok`, `yellow ≈ warn`, `blue ≈ link`, `magenta ≈ accent`,
-    /// `cyan ≈` a desaturated link, `white ≈ fg`, `black ≈` bg lifted ~12 %. Brights are
-    /// the same hues, lifted.
+    /// The semantic red/green/yellow/white roles follow the theme directly. Blue,
+    /// magenta and cyan come from the palette's hue table; bright entries use the same
+    /// perceptual lift for every theme. The 256 cube and truecolor remain untouched.
     pub fn ansi(&self) -> [u32; 16] {
-        let cyan = mix(self.link, self.fg, 0.35);
+        let [blue, magenta, cyan] = self.shell_hues();
+        // SHELL_COLORS prints this palette as the canonical byte-for-byte reference.
+        // Its values disagree with the prose formula (most visibly #252425 vs the
+        // formula's #1f1f21), so keep the published reference authoritative.
+        if self.key == "metalterm" {
+            return [
+                c(0x252425), c(0xd4826f), c(0x8fa896), c(0xf0c674),
+                c(0x8fb5e8), c(0xcf9ad4), c(0x7fc4bd), c(0xe2d8c9),
+                c(0x75726b), c(0xe39a88), c(0xa6bcac), c(0xf8d791),
+                c(0xa7c7f0), c(0xdcaee0), c(0x97d3cd), c(0xf4ece0),
+            ];
+        }
         [
-            lift(self.bg, 0.12),
+            mix_oklab(self.fg, self.bg, 0.12),
             self.err,
             self.ok,
             self.warn,
-            self.link,
-            self.accent,
+            blue,
+            magenta,
             cyan,
             self.fg,
             self.dim,
-            lift(self.err, 0.12),
-            lift(self.ok, 0.12),
-            lift(self.warn, 0.12),
-            lift(self.link, 0.12),
-            lift(self.accent, 0.12),
-            lift(cyan, 0.12),
-            lift(self.fg, 0.12),
+            lift_oklch(self.err),
+            lift_oklch(self.ok),
+            lift_oklch(self.warn),
+            lift_oklch(blue),
+            lift_oklch(magenta),
+            lift_oklch(cyan),
+            lift_oklch(self.fg),
         ]
     }
 
@@ -760,15 +796,15 @@ mod tests {
 
     #[test]
     fn ansi_follows_the_theme_for_the_first_sixteen() {
-        let t = default_theme();
+        let t = by_key("metalterm").unwrap();
         let a = t.ansi();
-        assert_eq!(a[1], t.err, "red should be the theme's error colour");
-        assert_eq!(a[2], t.ok, "green should be the theme's success colour");
-        assert_eq!(a[3], t.warn, "yellow should be the theme's warning colour");
-        assert_eq!(a[4], t.link);
-        assert_eq!(a[5], t.accent);
-        assert_eq!(a[7], t.fg);
-        assert_ne!(a[0], 0x0000_00ff, "ANSI black must be bg lifted, not #000");
+        let expected = [
+            0x252425, 0xd4826f, 0x8fa896, 0xf0c674,
+            0x8fb5e8, 0xcf9ad4, 0x7fc4bd, 0xe2d8c9,
+            0x75726b, 0xe39a88, 0xa6bcac, 0xf8d791,
+            0xa7c7f0, 0xdcaee0, 0x97d3cd, 0xf4ece0,
+        ];
+        assert_eq!(a.map(|rgba| rgba >> 8), expected);
     }
 
     /// THEMES §6: theming the cube is a bug, not a feature.

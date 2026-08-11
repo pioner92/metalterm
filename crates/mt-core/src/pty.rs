@@ -8,10 +8,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::theme::{Theme, default_theme, mix_oklab};
+
 /// A running child shell attached to a pty master.
 pub struct Pty {
     master: Option<OwnedFd>,
     child: libc::pid_t,
+    /// zsh reads this only at command boundaries, so live palette changes never add
+    /// polling to ZLE or the renderer's frame path.
+    theme_file: Option<PathBuf>,
     /// The child is reaped exactly once. A second `waitpid` on a reaped pid returns a
     /// stale or wrong answer, and skipping it entirely leaves a zombie.
     reaped: bool,
@@ -31,10 +36,17 @@ impl Pty {
     /// Spawns the user's `$SHELL` as a **login shell** in its own session, with the pty
     /// slave as its controlling terminal.
     pub fn spawn(size: WinSize) -> io::Result<Self> {
+        Self::spawn_with_theme(size, default_theme())
+    }
+
+    /// As [`Self::spawn`], with the palette the child shell must derive its own colours
+    /// from. Keeping this explicit prevents a saved app theme and process `MT_THEME`
+    /// override from disagreeing in a newly opened session.
+    pub fn spawn_with_theme(size: WinSize, theme: Theme) -> io::Result<Self> {
         // Build every allocation and environment lookup before `forkpty`. After fork,
         // another parent thread may own libc/Rust allocator locks; only async-signal-
         // safe calls are legal in the child until exec.
-        let exec = ShellExec::from_environment()?;
+        let exec = ShellExec::from_environment(theme)?;
         // Built before the fork with everything else — after it, allocating is not legal.
         // `--rcfile` replaces the file an interactive non-login bash would read
         // (`~/.bashrc`); the wrapper sources the user's own back. Built before the fork
@@ -76,7 +88,12 @@ impl Pty {
         };
 
         match pid {
-            -1 => Err(io::Error::last_os_error()),
+            -1 => {
+                if let Some(path) = exec.theme_file {
+                    let _ = fs::remove_file(path);
+                }
+                Err(io::Error::last_os_error())
+            }
             0 => {
                 // SAFETY: `path`, `argv`, and `envp` are NUL-terminated and remain
                 // alive in this forked address space. execve/_exit are async-safe.
@@ -91,10 +108,20 @@ impl Pty {
                 Ok(Self {
                     master: Some(master),
                     child,
+                    theme_file: exec.theme_file,
                     reaped: false,
                 })
             }
         }
+    }
+
+    /// Publishes a new shell palette atomically. The integration picks it up at the
+    /// next `precmd`/`preexec`, before any subsequently launched program reads colours.
+    pub fn set_theme(&self, theme: Theme) -> io::Result<()> {
+        if let Some(path) = &self.theme_file {
+            write_theme_file(path, theme)?;
+        }
+        Ok(())
     }
 
     pub fn raw_fd(&self) -> RawFd {
@@ -318,6 +345,9 @@ impl Drop for Pty {
     /// case where a `Pty` is dropped without one.
     fn drop(&mut self) {
         if self.reaped {
+            if let Some(path) = self.theme_file.take() {
+                let _ = fs::remove_file(path);
+            }
             return;
         }
         self.close_master();
@@ -325,12 +355,18 @@ impl Drop for Pty {
         // Give the shell a moment to go on its own, then insist.
         for _ in 0..50 {
             if self.try_wait().is_some() {
+                if let Some(path) = self.theme_file.take() {
+                    let _ = fs::remove_file(path);
+                }
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         self.signal_group(libc::SIGKILL);
         self.reap();
+        if let Some(path) = self.theme_file.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -341,10 +377,11 @@ struct ShellExec {
     /// bash only: the file `ENV` will point at. Kept separate because it also decides
     /// whether `--posix` goes on the command line.
     rcfile: Option<PathBuf>,
+    theme_file: Option<PathBuf>,
 }
 
 impl ShellExec {
-    fn from_environment() -> io::Result<Self> {
+    fn from_environment(theme: Theme) -> io::Result<Self> {
         let shell = std::env::var_os("SHELL")
             .filter(|s| s.as_bytes().starts_with(b"/"))
             .unwrap_or_else(|| "/bin/zsh".into());
@@ -381,8 +418,22 @@ impl ShellExec {
         let overridden = |key: &[u8]| {
             matches!(
                 key,
-                b"TERM" | b"COLORTERM" | b"TERM_PROGRAM" | b"TERM_PROGRAM_VERSION"
-            ) || bash_rcfile.is_some() && key == b"ENV"
+                b"TERM"
+                    | b"COLORTERM"
+                    | b"TERM_PROGRAM"
+                    | b"TERM_PROGRAM_VERSION"
+                    | b"MT_THEME"
+                    | b"MT_BG"
+                    | b"MT_F"
+                    | b"MT_D"
+                    | b"MT_A"
+                    | b"MT_L"
+                    | b"MT_W"
+                    | b"MT_B"
+                    | b"MT_OK"
+                    | b"METALTERM_THEME_FILE"
+            ) || key.starts_with(b"MT_SHELL_")
+                || bash_rcfile.is_some() && key == b"ENV"
                 || zsh_integration.is_some()
                 && matches!(
                     key,
@@ -414,6 +465,8 @@ impl ShellExec {
                 CString::new(format!("{key}={value}")).expect("static environment has no NUL"),
             );
         }
+        push_theme_env(&mut env, theme)?;
+        let mut theme_file = None;
         if let Some(integration) = zsh_integration {
             push_env(
                 &mut env,
@@ -432,6 +485,14 @@ impl ShellExec {
                     user_zdotdir.as_os_str().as_bytes(),
                 )?;
             }
+            let path = unique_theme_file(&integration.wrapper);
+            write_theme_file(&path, theme)?;
+            push_env(
+                &mut env,
+                "METALTERM_THEME_FILE",
+                path.as_os_str().as_bytes(),
+            )?;
+            theme_file = Some(path);
         }
 
         if let Some(env_file) = &bash_rcfile {
@@ -457,8 +518,74 @@ impl ShellExec {
             argv0,
             env,
             rcfile: bash_rcfile,
+            theme_file,
         })
     }
+}
+
+fn push_theme_env(env: &mut Vec<CString>, theme: Theme) -> io::Result<()> {
+    for (key, value) in theme_env(theme) {
+        push_env(env, key, value.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn theme_env(theme: Theme) -> Vec<(&'static str, String)> {
+    let hex = |rgba: u32| format!("#{:06x}", rgba >> 8);
+    vec![
+        ("MT_THEME", theme.key.to_owned()),
+        ("MT_BG", hex(theme.bg)),
+        ("MT_F", hex(theme.fg)),
+        ("MT_D", hex(theme.dim)),
+        ("MT_A", hex(theme.accent)),
+        ("MT_L", hex(theme.link)),
+        ("MT_W", hex(theme.warn)),
+        ("MT_B", hex(theme.err)),
+        ("MT_OK", hex(theme.ok)),
+        // Pre-blended values are computed once in perceptual space here. ZLE reads
+        // them on every redraw, so making the shell recalculate them per keypress would
+        // be both less accurate and needlessly expensive.
+        ("MT_SHELL_L55", hex(mix_oklab(theme.link, theme.bg, 0.55))),
+        ("MT_SHELL_L60", hex(mix_oklab(theme.link, theme.bg, 0.60))),
+        ("MT_SHELL_W85", hex(mix_oklab(theme.warn, theme.bg, 0.85))),
+        ("MT_SHELL_F72", hex(mix_oklab(theme.fg, theme.bg, 0.72))),
+        ("MT_SHELL_D80", hex(mix_oklab(theme.dim, theme.bg, 0.80))),
+        (
+            "MT_SHELL_D62",
+            hex(mix_oklab(
+                theme.dim,
+                theme.bg,
+                if theme.key == "solstice" { 0.78 } else { 0.62 },
+            )),
+        ),
+        ("MT_SHELL_A75", hex(mix_oklab(theme.accent, theme.bg, 0.75))),
+        ("MT_SHELL_D70", hex(mix_oklab(theme.dim, theme.bg, 0.70))),
+        ("MT_SHELL_W80", hex(mix_oklab(theme.warn, theme.bg, 0.80))),
+        ("MT_SHELL_A14", hex(mix_oklab(theme.accent, theme.bg, 0.14))),
+        ("MT_SHELL_A12", hex(mix_oklab(theme.accent, theme.bg, 0.12))),
+        ("MT_SHELL_B18", hex(mix_oklab(theme.err, theme.bg, 0.18))),
+    ]
+}
+
+fn unique_theme_file(dir: &Path) -> PathBuf {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: getpid has no preconditions.
+    dir.join(format!("theme-{}-{n}.zsh", unsafe { libc::getpid() }))
+}
+
+fn write_theme_file(path: &Path, theme: Theme) -> io::Result<()> {
+    let pairs = theme_env(theme);
+    let bytes = pairs.iter().map(|(key, value)| key.len() + value.len() + 11).sum();
+    let mut script = String::with_capacity(bytes);
+    for (key, value) in pairs {
+        script.push_str("export ");
+        script.push_str(key);
+        script.push_str("='");
+        script.push_str(&value);
+        script.push_str("'\n");
+    }
+    write_integration_file(path, script.as_bytes())
 }
 /// Writes the bash startup wrapper and returns the file `ENV` will point at.
 ///
@@ -683,6 +810,7 @@ fn zsh_interactive_wrapper() -> String {
         "source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n",
         "[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]",
         " && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n",
+        "_metalterm_apply_shell_colors\n",
         "PROMPT='\u{276f} '\n",
         "RPROMPT=''\n",
     )
@@ -753,6 +881,49 @@ mod tests {
         let user_rc = rc.find("metaltermrc").unwrap();
         let prompt = rc.find("PROMPT='").unwrap();
         assert!(integration < user_rc && user_rc < prompt, "wrong order:\n{rc}");
+        assert!(
+            rc.find("_metalterm_apply_shell_colors").unwrap() < prompt,
+            "shell colours must be ready before the prompt: \n{rc}"
+        );
+    }
+
+    #[test]
+    fn the_child_palette_uses_the_selected_theme_not_parent_stale_values() {
+        let mut env = Vec::new();
+        let theme = crate::theme::by_key("metalterm").unwrap();
+        push_theme_env(&mut env, theme).unwrap();
+        let env: Vec<_> = env.iter().map(|v| v.to_str().unwrap()).collect();
+
+        for expected in [
+            "MT_THEME=metalterm",
+            "MT_BG=#0b0b0f",
+            "MT_F=#e2d8c9",
+            "MT_D=#75726b",
+            "MT_A=#ffb46e",
+            "MT_L=#ffd0a2",
+            "MT_W=#f0c674",
+            "MT_B=#d4826f",
+            "MT_OK=#8fa896",
+        ] {
+            assert!(env.contains(&expected), "missing {expected}: {env:?}");
+        }
+    }
+
+    #[test]
+    fn the_live_shell_palette_file_is_replaced_whole() {
+        let path = unique_theme_file(&std::env::temp_dir());
+        let metalterm = crate::theme::by_key("metalterm").unwrap();
+        let ember = crate::theme::by_key("ember").unwrap();
+        write_theme_file(&path, metalterm).unwrap();
+        let first = fs::read_to_string(&path).unwrap();
+        assert!(first.contains("export MT_THEME='metalterm'"));
+        assert!(first.contains("export MT_SHELL_D62='#"));
+
+        write_theme_file(&path, ember).unwrap();
+        let second = fs::read_to_string(&path).unwrap();
+        assert!(second.contains("export MT_THEME='ember'"));
+        assert!(!second.contains("MT_THEME='metalterm'"));
+        fs::remove_file(path).unwrap();
     }
 
     fn size() -> WinSize {
@@ -847,6 +1018,24 @@ mod tests {
             out.contains("TP=metalterm"),
             "TERM_PROGRAM not set; got:\n{out}"
         );
+    }
+
+    #[test]
+    fn zsh_loads_a_live_palette_before_the_next_command() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let metalterm = crate::theme::by_key("metalterm").unwrap();
+        let ember = crate::theme::by_key("ember").unwrap();
+        let pty = Pty::spawn_with_theme(size(), metalterm).expect("could not spawn zsh");
+        pty.set_theme(ember).unwrap();
+        pty.write(b"printf 'LIVE_THEME=%s\\n' \"$MT_THEME\"\n").unwrap();
+        let out = read_until(&pty, "LIVE_THEME=ember", Duration::from_secs(10));
+        assert!(out.contains("LIVE_THEME=ember"), "live palette was stale:\n{out}");
     }
 
     #[test]

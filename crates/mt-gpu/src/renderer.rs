@@ -1205,6 +1205,7 @@ impl Renderer {
         let Some(session) = &mut self.session else {
             return;
         };
+        session.set_shell_theme(theme);
         session.term_mut().set_theme(theme);
         if let Some(lines) = scrollback {
             session.term_mut().set_history_limit(lines.max(0) as usize);
@@ -1383,6 +1384,7 @@ impl Renderer {
         self.theme = theme;
         self.clear_srgb = rgb_bytes(theme.bg);
         if let Some(session) = &mut self.session {
+            session.set_shell_theme(theme);
             session.term_mut().set_theme(theme);
         }
         // Every element, every overlay and every wash resolves through `Role`, so they
@@ -1559,7 +1561,7 @@ impl Renderer {
         if self.session.is_some() {
             return;
         }
-        match Session::spawn(self.win_size()) {
+        match Session::spawn_with_theme(self.win_size(), self.theme) {
             Ok(session) => {
                 self.cursor_source_ready = false;
                 // `MT_INPUT` types a command at startup. Bring-up only: it is how the

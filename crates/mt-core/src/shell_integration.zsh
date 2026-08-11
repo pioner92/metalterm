@@ -11,8 +11,97 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # nothing past it can be shown, and this write happens on every keystroke.
   typeset -gri _metalterm_buffer_max=1024
 
+  # SHELL_COLORS.md: the shell palette is derived from the same eight roles as chrome.
+  # The app exports `#rrggbb` values, which zsh-syntax-highlighting accepts directly;
+  # GNU LS_COLORS needs the equivalent SGR components.
+  _metalterm_rgb_triplet() {
+    local hex=${1#\#}
+    printf '%d;%d;%d' \
+      $(( 16#${hex[1,2]} )) $(( 16#${hex[3,4]} )) $(( 16#${hex[5,6]} ))
+  }
+
+  _metalterm_rgb_sgr() { printf '38;2;%s' "$(_metalterm_rgb_triplet "$1")"; }
+  _metalterm_bg_sgr() { printf '48;2;%s' "$(_metalterm_rgb_triplet "$1")"; }
+
+  _metalterm_apply_shell_colors() {
+    [[ ${MT_MANAGE_SHELL_COLORS:-1} == 0 ]] && return 0
+
+    typeset -gA ZSH_HIGHLIGHT_STYLES
+    ZSH_HIGHLIGHT_STYLES[default]="fg=$MT_F"
+    ZSH_HIGHLIGHT_STYLES[command]="fg=$MT_OK"
+    ZSH_HIGHLIGHT_STYLES[builtin]="fg=$MT_OK"
+    ZSH_HIGHLIGHT_STYLES[function]="fg=$MT_OK"
+    ZSH_HIGHLIGHT_STYLES[alias]="fg=$MT_OK"
+    ZSH_HIGHLIGHT_STYLES[hashed-command]="fg=$MT_OK"
+    ZSH_HIGHLIGHT_STYLES[unknown-token]="fg=$MT_B"
+    ZSH_HIGHLIGHT_STYLES[command-not-found]="fg=$MT_B"
+    ZSH_HIGHLIGHT_STYLES[precommand]="fg=$MT_B,bold"
+    ZSH_HIGHLIGHT_STYLES[reserved-word]="fg=$MT_A"
+    ZSH_HIGHLIGHT_STYLES[path]="fg=$MT_L"
+    ZSH_HIGHLIGHT_STYLES[path_pathseparator]="fg=$MT_SHELL_L55"
+    ZSH_HIGHLIGHT_STYLES[path_prefix]="fg=$MT_SHELL_L60,underline"
+    ZSH_HIGHLIGHT_STYLES[globbing]="fg=$MT_W"
+    ZSH_HIGHLIGHT_STYLES[single-quoted-argument]="fg=$MT_SHELL_W85"
+    ZSH_HIGHLIGHT_STYLES[double-quoted-argument]="fg=$MT_SHELL_W85"
+    ZSH_HIGHLIGHT_STYLES[dollar-quoted-argument]="fg=$MT_SHELL_W85"
+    ZSH_HIGHLIGHT_STYLES[single-quoted-argument-unclosed]="fg=$MT_B,underline"
+    ZSH_HIGHLIGHT_STYLES[double-quoted-argument-unclosed]="fg=$MT_B,underline"
+    ZSH_HIGHLIGHT_STYLES[dollar-quoted-argument-unclosed]="fg=$MT_B,underline"
+    ZSH_HIGHLIGHT_STYLES[dollar-double-quoted-argument]="fg=$MT_L"
+    ZSH_HIGHLIGHT_STYLES[back-double-quoted-argument]="fg=$MT_L"
+    ZSH_HIGHLIGHT_STYLES[command-substitution-delimiter]="fg=$MT_A"
+    ZSH_HIGHLIGHT_STYLES[process-substitution-delimiter]="fg=$MT_A"
+    ZSH_HIGHLIGHT_STYLES[back-quoted-argument-delimiter]="fg=$MT_A"
+    ZSH_HIGHLIGHT_STYLES[single-hyphen-option]="fg=$MT_SHELL_F72"
+    ZSH_HIGHLIGHT_STYLES[double-hyphen-option]="fg=$MT_SHELL_F72"
+    ZSH_HIGHLIGHT_STYLES[redirection]="fg=$MT_D"
+    ZSH_HIGHLIGHT_STYLES[commandseparator]="fg=$MT_D"
+    ZSH_HIGHLIGHT_STYLES[named-fd]="fg=$MT_D"
+    ZSH_HIGHLIGHT_STYLES[arithmetic-expansion]="fg=$MT_D"
+    ZSH_HIGHLIGHT_STYLES[assign]="fg=$MT_F"
+    ZSH_HIGHLIGHT_STYLES[history-expansion]="fg=$MT_A"
+    ZSH_HIGHLIGHT_STYLES[comment]="fg=$MT_SHELL_D80,italic"
+    ZSH_HIGHLIGHT_STYLES[bracket-level-1]="fg=$MT_A"
+    ZSH_HIGHLIGHT_STYLES[bracket-level-2]="fg=$MT_L"
+    ZSH_HIGHLIGHT_STYLES[bracket-level-3]="fg=$MT_W"
+    ZSH_HIGHLIGHT_STYLES[bracket-level-4]="fg=$MT_OK"
+    ZSH_HIGHLIGHT_STYLES[bracket-level-5]="fg=$MT_D"
+    ZSH_HIGHLIGHT_STYLES[cursor-matchingbracket]="fg=$MT_A,bg=$MT_SHELL_A14,bold"
+    ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE="fg=$MT_SHELL_D62"
+
+    local l=$(_metalterm_rgb_sgr "$MT_L")
+    local a=$(_metalterm_rgb_sgr "$MT_A")
+    local b=$(_metalterm_rgb_sgr "$MT_B")
+    local w=$(_metalterm_rgb_sgr "$MT_W")
+    local ok=$(_metalterm_rgb_sgr "$MT_OK")
+    local d=$(_metalterm_rgb_sgr "$MT_D")
+    local media=$(_metalterm_rgb_sgr "$MT_SHELL_A75")
+    local build=$(_metalterm_rgb_sgr "$MT_SHELL_D70")
+    local special=$(_metalterm_rgb_sgr "$MT_SHELL_W80")
+    local privilege_bg=$(_metalterm_bg_sgr "$MT_SHELL_B18")
+    export CLICOLOR=1
+    export LSCOLORS='GxFxCxDxBxegedabagaced'
+    export LS_COLORS="di=${l};1:ln=${a}:or=${b}:mi=${b}:ex=${ok}:so=${special}:pi=${special}:bd=${special}:cd=${special}:su=${b};${privilege_bg}:sg=${b};${privilege_bg}:tw=${b};${privilege_bg}:ow=${b};${privilege_bg}:st=${b};${privilege_bg}:*.zip=${w}:*.tar=${w}:*.gz=${w}:*.zst=${w}:*.xz=${w}:*.7z=${w}:*.png=${media}:*.jpg=${media}:*.jpeg=${media}:*.gif=${media}:*.webp=${media}:*.mp4=${media}:*.mov=${media}:*.mp3=${media}:*.wav=${media}:*.toml=${d}:*.yaml=${d}:*.yml=${d}:*.json=${d}:*.ini=${d}:.*=${d}:*.lock=${build}"
+    if [[ -z ${_metalterm_fzf_base_set+x} ]]; then
+      typeset -g _metalterm_fzf_base=${FZF_DEFAULT_OPTS:-}
+      typeset -g _metalterm_fzf_base_set=1
+    fi
+    export FZF_DEFAULT_OPTS="${_metalterm_fzf_base:+$_metalterm_fzf_base }--color=fg:$MT_F,bg:-1,hl:$MT_A,fg+:$MT_F,bg+:$MT_SHELL_A12,hl+:$MT_A,info:$MT_D,prompt:$MT_A,pointer:$MT_A,marker:$MT_OK,spinner:$MT_W,header:$MT_D"
+  }
+
+  # The parent cannot mutate a running shell's environment. It atomically replaces this
+  # tiny file on a live theme switch; command-boundary reads keep the hot ZLE redraw path
+  # free of stat calls and guarantee the next launched program inherits the new palette.
+  _metalterm_reload_theme() {
+    [[ -r ${METALTERM_THEME_FILE:-} ]] || return 0
+    local previous=$MT_THEME
+    source "$METALTERM_THEME_FILE"
+    [[ $MT_THEME == $previous ]] || _metalterm_apply_shell_colors
+  }
+
   _metalterm_precmd_start() {
     local command_status=$?
+    _metalterm_reload_theme
     if (( _metalterm_command_running )); then
       printf '\e]133;D;%d\a' "$command_status"
       _metalterm_command_running=0
@@ -32,6 +121,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   }
 
   _metalterm_preexec() {
+    _metalterm_reload_theme
     printf '\e]133;C\a'
     _metalterm_command_running=1
   }
