@@ -243,17 +243,24 @@ fn word_class(c: char) -> WordClass {
     }
 }
 
-/// A run of blanks this wide or wider ends the input: nothing typed contains it, and a
-//// The inclusive row span the shell's own echoed prompt line occupies on screen, or
+/// The inclusive row span the shell's own echoed prompt line occupies on screen, or
 /// `None` when there is none to hide.
 ///
 /// The shell still draws: `zsh` echoes `❯ ` and every character typed after it. The dock
 /// redraws that from the reported buffer, so the rows the shell put it on must draw
 /// nothing, or the same command appears twice in one frame.
 ///
-/// Runs from the block's `A` marker to the caret rather than assuming one row. With a
-/// bare shell that is one row, but a continuation line — a trailing `\`, an unclosed
-/// quote — puts the editor on a second, and half a hidden input is worse than none.
+/// Runs from the block's `A` marker to the caret when that marker still precedes the
+/// caret on screen. With a bare shell that is one row, but a continuation line — a
+/// trailing `\`, an unclosed quote — puts the editor on a second, and half a hidden
+/// input is worse than none.
+///
+/// Completion output is the exception. ZLE can print enough candidates to scroll the
+/// original `A` marker out of the viewport and then redraw the editor at the current
+/// cursor without emitting another semantic prompt marker. The cursor row is therefore
+/// authoritative: when the old anchor is absent or stale, hide that row alone. This
+/// keeps the redrawn shell input from appearing above the dock without swallowing the
+/// completion rows between the old prompt and the redraw.
 fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> {
     if phase == SemanticPhase::Output {
         return None;
@@ -262,9 +269,12 @@ fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, 
     if block.is_complete() || block.output_start.is_some() {
         return None;
     }
-    let first = term.viewport_row(block.prompt_start.line)?;
-    let last = term.viewport_row(term.cursor_line()).unwrap_or(first);
-    Some((first, last.max(first)))
+    let last = term.viewport_row(term.cursor_line())?;
+    let first = term
+        .viewport_row(block.prompt_start.line)
+        .filter(|&first| first <= last)
+        .unwrap_or(last);
+    Some((first, last))
 }
 
 /// Whether the input dock is the terminal's input surface right now.
@@ -5090,6 +5100,31 @@ mod tests {
         term.advance(b"\x1b]133;A\x07", 100);
         term.advance(b"user@host ~/src\r\n> \x1b]133;B\x07echo", 110);
         assert_eq!(live_prompt_rows(&term, SemanticPhase::Input), Some((0, 1)));
+    }
+
+    /// ZLE completion writes candidate rows without starting a new semantic command
+    /// block. If they scroll, the old prompt anchor leaves the viewport before ZLE
+    /// redraws the editor. The redraw's cursor row must still be hidden, while the
+    /// candidate rows above it remain available to the grid.
+    #[test]
+    fn live_prompt_rows_fall_back_to_the_cursor_after_completion_scrolls() {
+        let mut term = Term::new(40, 3);
+        term.advance(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]7784;buf;6;git st\x07git st",
+            100,
+        );
+        term.advance(
+            b"\r\nstash       status      stripspace\r\nmore candidates\r\n$ git st",
+            110,
+        );
+
+        let prompt_line = term.command_blocks().back().unwrap().prompt_start.line;
+        assert_eq!(term.viewport_row(prompt_line), None, "the setup did not scroll");
+        let cursor_row = term.viewport_row(term.cursor_line()).unwrap();
+        assert_eq!(
+            live_prompt_rows(&term, SemanticPhase::Input),
+            Some((cursor_row, cursor_row))
+        );
     }
 
     /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —
