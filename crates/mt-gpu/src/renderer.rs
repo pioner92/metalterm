@@ -3520,6 +3520,7 @@ impl Renderer {
             caret_was_at,
             now_ms,
             echo: self.dock_echo.take(),
+            committing: self.commit_ms != 0,
         });
         self.dock_caret_x = Some(geometry.caret_x);
         self.dock_caret_birth_ms = now_ms;

@@ -59,6 +59,10 @@ const PAD_X_PT: f64 = 28.0;
 
 pub const PROMPT: &str = "\u{276f}";
 
+/// What an empty dock says. Not §6 — the design's composer has no hint, so there is no
+/// spec line to hunt for.
+pub const PLACEHOLDER: &str = "type a command";
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Dock<'a> {
     /// What the user has typed and not yet run. Empty at a fresh prompt.
@@ -84,6 +88,10 @@ pub struct Dock<'a> {
     /// keystroke that inserted exactly one character — a paste is not a keypress, and §6
     /// gives a space no echo.
     pub echo: Option<char>,
+    /// Whether §3's commit flight is still in the air. The dock clears the instant it
+    /// starts, so without this the hint flashes in under the command that is still
+    /// flying out of the dock.
+    pub committing: bool,
 }
 
 /// The three caret shapes, as `SETTINGS.md` offers them.
@@ -283,6 +291,15 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
     kit.text(&flat[visible], [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+
+    // At the text's own pen, not past the caret: the caret sits on the hint's first letter
+    // exactly as it sits on a shell's ghost suggestion, and nothing shifts when the first
+    // character lands.
+    if flat.is_empty() && !model.committing {
+        let dim = Role::Dim.color(kit.theme());
+        let (hint, _) = window(PLACEHOLDER, 0, budget);
+        kit.text(&PLACEHOLDER[hint], [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, dim);
+    }
 
     // §6: a hard `steps(1)` blink, so the alpha is a shader curve rather than a colour
     // this element rewrites every frame — the same pulse the grid's own caret rides.
@@ -586,15 +603,54 @@ mod tests {
     /// still draws prompt and caret.
     #[test]
     fn the_caret_follows_the_typed_text() {
-        let (empty, _) = draw_model("");
+        let (empty, theme) = draw_model("");
         let (typed, _) = draw_model("ls -la");
         assert!(
             caret_x(&typed) > caret_x(&empty),
             "the caret did not move with the text"
         );
+        // By colour, not by count: the hint an empty dock also draws would satisfy a
+        // non-empty list on its own.
         assert!(
-            !empty.glyphs.is_empty(),
+            empty.glyphs.iter().any(|g| g.color == Role::Accent.color(&theme)),
             "an empty command must still draw the prompt glyph"
+        );
+    }
+
+    /// An empty dock says what to do with it, in `Dim` so it never reads as typed text —
+    /// and it goes the moment anything is typed.
+    #[test]
+    fn the_empty_dock_hints_what_to_type() {
+        let (empty, theme) = draw_model("");
+        let (typed, _) = draw_model("ls");
+        let dim = Role::Dim.color(&theme);
+        assert!(empty.glyphs.iter().any(|g| g.color == dim), "no hint at an empty prompt");
+        assert!(
+            !typed.glyphs.iter().any(|g| g.color == dim),
+            "the hint outlived the first keystroke"
+        );
+    }
+
+    /// §3 clears the dock the instant the flight starts, so the hint would otherwise flash
+    /// in under the command still flying out of it.
+    #[test]
+    fn the_hint_stays_away_while_a_command_is_in_flight() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            draw(
+                &mut kit,
+                Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
+                &Dock { command: "", committing: true, ..Dock::default() },
+            );
+        }
+        assert!(
+            !list.glyphs.iter().any(|g| g.color == Role::Dim.color(&theme)),
+            "the hint appeared during the commit flight"
         );
     }
 
