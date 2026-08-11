@@ -44,6 +44,9 @@ pub struct Dock<'a> {
     /// The caret, as a character offset into `command`. Drawing it at the end of the
     /// text instead would put it in the wrong place the moment the user presses Left.
     pub cursor: usize,
+    /// Shell-owned history suffix. Kept separate from `command`, so accepting or
+    /// dismissing it never mutates what the terminal will execute.
+    pub suggestion: &'a str,
     /// The clock this frame's slide and blink are measured from.
     pub now_ms: u32,
     /// The character that just landed, for §6's echo. `None` unless this draw follows a
@@ -259,6 +262,24 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
         None => {
             kit.text(run, [text_x, text_y], text_pt, TEXT_WEIGHT, fg);
         }
+    }
+
+    // History completion is shell state, not terminal output. Draw only a suffix at the
+    // end of the buffer; a moved caret makes it stale and the shell will clear it on its
+    // next ZLE redraw. Clipping is cell-based and allocation-free.
+    if !model.suggestion.is_empty()
+        && model.cursor == model.command.chars().count()
+        && !model.committing
+    {
+        let remaining = (budget - caret).max(0.0);
+        let (visible_suggestion, _) = window(model.suggestion, 0, remaining);
+        kit.text(
+            &model.suggestion[visible_suggestion],
+            [text_x + caret * cell, text_y],
+            text_pt,
+            0.0,
+            kit.theme().d3(),
+        );
     }
 
     // One cell along, so the caret stands in front of the hint rather than on its first
@@ -485,6 +506,40 @@ mod tests {
         let (_, geometry) = draw_at_size("", 0, 24.0);
         let caret_right = geometry.text_x + geometry.caret_cells * geometry.cell + geometry.cell;
         assert!(f64::from(first) > caret_right, "the hint starts inside the caret");
+    }
+
+    #[test]
+    fn a_history_suggestion_is_dim_and_does_not_move_the_caret() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let geometry = {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            draw(
+                &mut kit,
+                Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
+                &Dock {
+                    command: "git st",
+                    cursor: 6,
+                    suggestion: "atus --short",
+                    ..Dock::default()
+                },
+            )
+        };
+
+        let dim = theme.d3();
+        let first = list
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.color == dim)
+            .map(|glyph| glyph.origin[0])
+            .reduce(f32::min)
+            .expect("the history suffix was not drawn");
+        let caret = geometry.text_x + geometry.caret_cells * geometry.cell;
+        assert!((f64::from(first) - caret).abs() < 1.0);
+        assert_eq!(geometry.caret_cells, 6.0, "ghost text moved the real caret");
     }
 
     /// §3 clears the dock the instant the flight starts, so the hint would otherwise flash

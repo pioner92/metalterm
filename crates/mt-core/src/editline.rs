@@ -13,7 +13,7 @@
 //! # Protocol
 //!
 //! ```text
-//! OSC 7784 ; buf ; <cursor> ; <text> ST
+//! OSC 7784 ; buf ; <cursor> ; <text> ; <suggestion> ST
 //! ```
 //!
 //! `cursor` is a **character** offset into `text`, not a byte or a column: the shell
@@ -45,11 +45,15 @@ pub const SUB_BUFFER: &[u8] = b"buf";
 pub struct EditLine {
     text: String,
     cursor: usize,
+    /// History completion after the caret. This is a suffix rather than a second copy of
+    /// `text`, so the renderer can append it without comparing or slicing per frame.
+    suggestion: String,
     /// Decode target, kept between reports. A report arrives on every keystroke, and
     /// the decode has to finish before it can be compared against what is already
     /// held — so the buffer that receives it is owned here rather than allocated per
     /// report. Steady-state allocation is zero.
     scratch: String,
+    suggestion_scratch: String,
 }
 
 impl EditLine {
@@ -64,6 +68,11 @@ impl EditLine {
         self.cursor
     }
 
+    /// Shell-owned ghost text to draw after the caret.
+    pub fn suggestion(&self) -> &str {
+        &self.suggestion
+    }
+
     /// Applies a report's two parameters. Returns whether anything actually changed —
     /// the caller bumps a revision on that, and a redraw hangs off the revision.
     ///
@@ -71,9 +80,17 @@ impl EditLine {
     /// highlighting, an autosuggestion, a keymap change), and each one re-reports an
     /// unchanged buffer. The shell suppresses most of them; this catches the rest.
     pub fn update(&mut self, cursor: &[u8], text: &[u8]) -> bool {
+        self.update_report(cursor, text, b"")
+    }
+
+    /// Applies the complete wire report, including the optional history suffix.
+    pub fn update_report(&mut self, cursor: &[u8], text: &[u8], suggestion: &[u8]) -> bool {
         let mut decoded = std::mem::take(&mut self.scratch);
         decoded.clear();
         unescape(text, &mut decoded);
+        let mut decoded_suggestion = std::mem::take(&mut self.suggestion_scratch);
+        decoded_suggestion.clear();
+        unescape(suggestion, &mut decoded_suggestion);
 
         let cursor = std::str::from_utf8(cursor)
             .ok()
@@ -81,12 +98,16 @@ impl EditLine {
             .unwrap_or(0)
             .min(decoded.chars().count());
 
-        let changed = cursor != self.cursor || decoded != self.text;
+        let changed = cursor != self.cursor
+            || decoded != self.text
+            || decoded_suggestion != self.suggestion;
         if changed {
             std::mem::swap(&mut self.text, &mut decoded);
+            std::mem::swap(&mut self.suggestion, &mut decoded_suggestion);
             self.cursor = cursor;
         }
         self.scratch = decoded;
+        self.suggestion_scratch = decoded_suggestion;
         changed
     }
 }
@@ -171,6 +192,17 @@ mod tests {
         assert!(line.update(b"1", b"ls"));
         assert_eq!(line.text(), "ls");
         assert_eq!(line.cursor(), 1);
+    }
+
+    #[test]
+    fn a_history_suffix_has_its_own_deduplicated_state() {
+        let mut line = EditLine::default();
+        assert!(line.update_report(b"6", b"git st", b"atus --short"));
+        assert_eq!(line.text(), "git st");
+        assert_eq!(line.suggestion(), "atus --short");
+        assert!(!line.update_report(b"6", b"git st", b"atus --short"));
+        assert!(line.update_report(b"6", b"git st", b"ash list"));
+        assert_eq!(line.suggestion(), "ash list");
     }
 
     /// The caret counts characters, so a multi-byte buffer puts it where the user sees

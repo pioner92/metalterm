@@ -296,10 +296,10 @@ fn dock_owns_input(term: &mt_core::Term, phase: SemanticPhase) -> bool {
 /// One source, always. `dock_owns_input` has already established that a report exists —
 /// the dock is not drawn otherwise — so there is nothing to fall back to and nothing to
 /// choose between.
-fn dock_command(term: &mt_core::Term) -> (&str, usize) {
+fn dock_command(term: &mt_core::Term) -> (&str, usize, &str) {
     match term.edit_line() {
-        Some(line) => (line.text(), line.cursor()),
-        None => ("", 0),
+        Some(line) => (line.text(), line.cursor(), line.suggestion()),
+        None => ("", 0, ""),
     }
 }
 
@@ -3860,16 +3860,17 @@ impl Renderer {
         };
         let m = self.dock_metrics();
 
-        let (command, cursor) = self
+        let (command, cursor, suggestion) = self
             .session
             .as_ref()
-            .map_or(("", 0), |session| dock_command(session.term()));
+            .map_or(("", 0, ""), |session| dock_command(session.term()));
         let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         let geometry = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command,
             cursor,
+            suggestion,
             now_ms: self.dock_keypress_birth_ms,
             echo: self.dock_echo,
             typed: self.dock_typed,
@@ -4822,7 +4823,7 @@ mod tests {
         term.advance(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07", 0);
         term.advance(b"\x1b]7784;buf;5;echo hello\x07echo hello", 0);
         assert!(dock_owns_input(&term, term.semantic_phase()));
-        assert_eq!(dock_command(&term), ("echo hello", 5));
+        assert_eq!(dock_command(&term), ("echo hello", 5, ""));
 
         // Run it. The buffer is cleared as the line editor hands the command over.
         term.advance(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07hello\r\n", 0);
@@ -4835,7 +4836,7 @@ mod tests {
 
         term.advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
         assert!(dock_owns_input(&term, term.semantic_phase()));
-        assert_eq!(dock_command(&term), ("echo second", 11));
+        assert_eq!(dock_command(&term), ("echo second", 11, ""));
     }
 
     /// A full-screen program owns the terminal — its layout, its scrolling, and its
@@ -5078,7 +5079,7 @@ mod tests {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
         assert!(!dock_owns_input(&term, term.semantic_phase()));
-        assert_eq!(dock_command(&term), ("", 0));
+        assert_eq!(dock_command(&term), ("", 0, ""));
     }
 
     /// A powerline prompt is several rows tall and every one of them is the shell's own

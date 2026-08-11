@@ -6,10 +6,18 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # What was last reported, so a redraw that changed nothing writes nothing. zsh redraws
   # for reasons that are not typing — syntax highlighting, an autosuggestion, a keymap
   # change — and each one would otherwise repeat the whole buffer down the pty.
-  typeset -g _metalterm_reported=
+  typeset -gi _metalterm_reported_cursor=-1
+  typeset -g _metalterm_reported_buffer=
+  typeset -g _metalterm_reported_suggestion=
   # A buffer longer than this is reported truncated. The pinned input is one line, so
   # nothing past it can be shown, and this write happens on every keystroke.
   typeset -gri _metalterm_buffer_max=1024
+  typeset -gri _metalterm_suggestion_max=512
+  typeset -gi _metalterm_owns_postdisplay=0
+  typeset -g _metalterm_suggested_for=
+  typeset -g _metalterm_suggested_suffix=
+  typeset -gri _metalterm_history_max=256
+  typeset -ga _metalterm_history_recent=()
 
   # SHELL_COLORS.md: the shell palette is derived from the same eight roles as chrome.
   # The app exports `#rrggbb` values, which zsh-syntax-highlighting accepts directly;
@@ -122,8 +130,140 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
 
   _metalterm_preexec() {
     _metalterm_reload_theme
+    _metalterm_remember_history "$1"
     printf '\e]133;C\a'
     _metalterm_command_running=1
+  }
+
+  # Initialise zsh's own semantic completion engine once. Completion functions already
+  # know git subcommands, command options, aliases, PATH and filesystem context; copying
+  # any of that into the terminal would be slower and less correct. The dump skips the
+  # expensive fpath/security scan after the first shell startup.
+  _metalterm_setup_completion() {
+    [[ ${MT_COMPLETION:-1} == 0 ]] && return 0
+    if (( ! $+functions[compdef] )); then
+      autoload -Uz compinit
+      local cache_root=${METALTERM_USER_ZDOTDIR:-$HOME}
+      local dump=${METALTERM_COMPLETION_DUMP:-"$cache_root/.zcompdump-metalterm-$ZSH_VERSION"}
+      if [[ -s $dump ]]; then
+        compinit -C -d "$dump"
+      else
+        # Ignore insecure third-party completion directories instead of stopping an
+        # interactive app startup to ask a question on the hidden shell prompt.
+        compinit -i -d "$dump"
+      fi
+    fi
+    zmodload -i zsh/complist 2>/dev/null
+    zstyle ':completion:*' menu select=1
+    zstyle ':completion:*' group-name ''
+    zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+    zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+    zstyle ':completion:*' use-cache yes
+    # Enter menu selection on the first Tab; another Tab cycles and Shift-Tab walks
+    # backwards. ZLE commits the highlighted match when the user accepts it, then the
+    # normal redraw hook publishes the resulting BUFFER to the custom dock.
+    bindkey '^I' menu-complete
+    bindkey '^[[Z' reverse-menu-complete
+  }
+
+  _metalterm_remember_history() {
+    local command=$1
+    [[ -z $command || $command == $_metalterm_history_recent[1] ]] && return 0
+    _metalterm_history_recent=("$command" "${_metalterm_history_recent[@]:0:$_metalterm_history_max-1}")
+  }
+
+  _metalterm_setup_history() {
+    zmodload -i zsh/parameter 2>/dev/null
+    if [[ -z ${HISTFILE:-} ]]; then
+      HISTFILE=${METALTERM_HISTORY_FILE:-"${METALTERM_USER_ZDOTDIR:-$HOME}/.zsh_history"}
+      HISTSIZE=2000
+      SAVEHIST=2000
+      setopt append_history inc_append_history hist_ignore_dups hist_reduce_blanks
+    fi
+    if (( ${#history} <= 1 )) && [[ -r $HISTFILE ]]; then
+      fc -R "$HISTFILE" 2>/dev/null
+    fi
+
+    # Seed newest-first once. `fc` is a zsh builtin; the bounded 256-line result is the
+    # only startup work, and the live lookup below never touches the full history again.
+    local -a loaded
+    loaded=("${(@f)$(fc -ln -$_metalterm_history_max 2>/dev/null)}")
+    local command
+    for command in "${loaded[@]}"; do
+      _metalterm_remember_history "$command"
+    done
+  }
+
+  # A history prefix lookup in a bounded newest-first array. `(r)` asks zsh's C
+  # implementation for one matching value; there is no shell loop, process, filesystem
+  # read or render-thread work per key. Existing zsh-autosuggestions remains authoritative
+  # when the user loaded it from .metaltermrc.
+  _metalterm_history_suggest() {
+    if [[ -z $BUFFER || $CURSOR -ne ${#BUFFER} || $BUFFER == ' '* || $BUFFER == *$'\n'* ]]; then
+      POSTDISPLAY=
+      _metalterm_suggested_for=
+      _metalterm_suggested_suffix=
+      return 0
+    fi
+    if [[ $BUFFER != $_metalterm_suggested_for ]]; then
+      local pattern="${(b)BUFFER}?*"
+      local candidate=${_metalterm_history_recent[(r)${~pattern}]}
+      _metalterm_suggested_for=$BUFFER
+      _metalterm_suggested_suffix=
+      if [[ -n $candidate ]]; then
+        _metalterm_suggested_suffix=${candidate[${#BUFFER}+1,-1]}
+      fi
+    fi
+    POSTDISPLAY=$_metalterm_suggested_suffix
+  }
+
+  _metalterm_accept_suggestion() {
+    if [[ -n $POSTDISPLAY && $CURSOR -eq ${#BUFFER} ]]; then
+      BUFFER+=$POSTDISPLAY
+      CURSOR=${#BUFFER}
+      POSTDISPLAY=
+      _metalterm_suggested_for=
+    else
+      zle .forward-char
+    fi
+  }
+
+  _metalterm_accept_suggestion_end() {
+    if [[ -n $POSTDISPLAY && $CURSOR -eq ${#BUFFER} ]]; then
+      _metalterm_accept_suggestion
+    else
+      zle .end-of-line
+    fi
+  }
+
+  _metalterm_accept_suggestion_word() {
+    if [[ -z $POSTDISPLAY || $CURSOR -ne ${#BUFFER} ]]; then
+      zle .forward-word
+      return
+    fi
+    setopt localoptions extendedglob
+    local take=$POSTDISPLAY
+    if [[ $POSTDISPLAY == (#b)([[:space:]]#)([^[:space:]]##)(*) ]]; then
+      take=$match[1]$match[2]
+    fi
+    BUFFER+=$take
+    CURSOR=${#BUFFER}
+    POSTDISPLAY=${POSTDISPLAY#$take}
+    _metalterm_suggested_for=
+  }
+
+  # Escapes one OSC parameter into REPLY without a command substitution (and therefore
+  # without a fork/subshell) on the per-key reporting path.
+  _metalterm_escape_report() {
+    local text=$1
+    text=${text//\\/\\\\}
+    text=${text//$'\n'/\\n}
+    text=${text//$'\r'/\\r}
+    text=${text//$'\t'/\\t}
+    text=${text//$'\e'/\\e}
+    text=${text//$'\a'/\\a}
+    text=${text//[[:cntrl:]]/}
+    REPLY=${text//;/\\x3b}
   }
 
   # Reports the line editor's buffer, which is what the pinned input draws.
@@ -138,31 +278,33 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   _metalterm_report_buffer() {
     local text=${BUFFER[1,$_metalterm_buffer_max]}
     integer cursor=$(( CURSOR < _metalterm_buffer_max ? CURSOR : _metalterm_buffer_max ))
-    [[ "$cursor;$text" == "$_metalterm_reported" ]] && return
-    _metalterm_reported="$cursor;$text"
+    local suggestion=
+    if (( CURSOR == ${#BUFFER} )); then
+      suggestion=${POSTDISPLAY[1,$_metalterm_suggestion_max]}
+    fi
+    if (( cursor == _metalterm_reported_cursor )) \
+      && [[ $text == $_metalterm_reported_buffer \
+        && $suggestion == $_metalterm_reported_suggestion ]]; then
+      return 0
+    fi
+    _metalterm_reported_cursor=$cursor
+    _metalterm_reported_buffer=$text
+    _metalterm_reported_suggestion=$suggestion
 
-    # Backslash first: every rule below adds one, and escaping it afterwards would
-    # escape those too.
-    text=${text//\\/\\\\}
-    text=${text//$'\n'/\\n}
-    text=${text//$'\r'/\\r}
-    text=${text//$'\t'/\\t}
-    text=${text//$'\e'/\\e}
-    text=${text//$'\a'/\\a}
-    # Whatever control characters are left have no name here and would end the sequence
-    # early or be dropped by the parser anyway — losing them on this side at least makes
-    # it predictable. `;` is last because it is the parameter separator; `\;` would not
-    # help, the literal byte would still split it.
-    text=${text//[[:cntrl:]]/}
-    text=${text//;/\\x3b}
-    printf '\e]7784;buf;%d;%s\a' "$cursor" "$text"
+    _metalterm_escape_report "$text"
+    text=$REPLY
+    _metalterm_escape_report "$suggestion"
+    suggestion=$REPLY
+    printf '\e]7784;buf;%d;%s;%s\a' "$cursor" "$text" "$suggestion"
   }
 
   # `accept-line` leaves the buffer behind; nothing else would say it is gone until the
   # next prompt, and the input would hold the command that is already running.
   _metalterm_report_done() {
-    _metalterm_reported=
-    printf '\e]7784;buf;0;\a'
+    _metalterm_reported_cursor=-1
+    _metalterm_reported_buffer=
+    _metalterm_reported_suggestion=
+    printf '\e]7784;buf;0;;\a'
   }
 
   # `add-zle-hook-widget` appends to a list the dispatcher walks, so this composes with
@@ -170,23 +312,50 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # `widgets[zle-line-init]` and rebinding it — what this file used to do — does not: a
   # plugin that binds afterwards simply replaces the binding, which is how the `B` marker
   # came to go missing in the first place.
-  if autoload -Uz add-zle-hook-widget 2>/dev/null && (( $+functions[add-zle-hook-widget] )); then
-    add-zle-hook-widget line-pre-redraw _metalterm_report_buffer
-    add-zle-hook-widget line-init _metalterm_report_buffer
-    add-zle-hook-widget line-finish _metalterm_report_done
-  else
-    # zsh older than 5.3 has no hook list. Chain by hand and accept that a plugin loading
-    # after us wins.
-    if [[ ${widgets[zle-line-pre-redraw]-} == user:* ]]; then
-      typeset -g _metalterm_prev_redraw=${widgets[zle-line-pre-redraw]#user:}
+  _metalterm_setup_line_editor() {
+    (( ${_metalterm_line_editor_ready:-0} )) && return 0
+    typeset -gi _metalterm_line_editor_ready=1
+    _metalterm_setup_completion
+
+    if [[ ${MT_HISTORY_SUGGESTIONS:-1} == 0 ]] \
+      || (( $+functions[_zsh_autosuggest_fetch] || $+functions[_zsh_autosuggest_start] )); then
+      _metalterm_owns_postdisplay=0
+    else
+      _metalterm_owns_postdisplay=1
+      _metalterm_setup_history
+      zle -N _metalterm_accept_suggestion
+      zle -N _metalterm_accept_suggestion_end
+      zle -N _metalterm_accept_suggestion_word
+      bindkey '^[[C' _metalterm_accept_suggestion
+      bindkey '^[[F' _metalterm_accept_suggestion_end
+      bindkey '^E' _metalterm_accept_suggestion_end
+      bindkey '^[[1;3C' _metalterm_accept_suggestion_word
+      bindkey '^[[A' history-beginning-search-backward
+      bindkey '^[[B' history-beginning-search-forward
     fi
-    _metalterm_zle_line_pre_redraw() {
-      _metalterm_report_buffer
-      [[ -n ${_metalterm_prev_redraw-} ]] && "$_metalterm_prev_redraw" "$@"
-      return 0
-    }
-    zle -N zle-line-pre-redraw _metalterm_zle_line_pre_redraw
-  fi
+
+    # Installed after .metaltermrc, so autosuggestion/plugin hooks update POSTDISPLAY
+    # before the report snapshots it for the GPU dock.
+    if autoload -Uz add-zle-hook-widget 2>/dev/null \
+      && (( $+functions[add-zle-hook-widget] )); then
+      (( _metalterm_owns_postdisplay )) \
+        && add-zle-hook-widget line-pre-redraw _metalterm_history_suggest
+      add-zle-hook-widget line-pre-redraw _metalterm_report_buffer
+      add-zle-hook-widget line-init _metalterm_report_buffer
+      add-zle-hook-widget line-finish _metalterm_report_done
+    else
+      if [[ ${widgets[zle-line-pre-redraw]-} == user:* ]]; then
+        typeset -g _metalterm_prev_redraw=${widgets[zle-line-pre-redraw]#user:}
+      fi
+      _metalterm_zle_line_pre_redraw() {
+        (( _metalterm_owns_postdisplay )) && _metalterm_history_suggest
+        [[ -n ${_metalterm_prev_redraw-} ]] && "$_metalterm_prev_redraw" "$@"
+        _metalterm_report_buffer
+        return 0
+      }
+      zle -N zle-line-pre-redraw _metalterm_zle_line_pre_redraw
+    fi
+  }
 
   # Status capture must run before user hooks; the prompt suffix must run after them.
   precmd_functions=(

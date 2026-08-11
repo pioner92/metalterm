@@ -433,6 +433,11 @@ impl ShellExec {
                     | b"MT_OK"
                     | b"METALTERM_THEME_FILE"
             ) || key.starts_with(b"MT_SHELL_")
+                || cfg!(test)
+                    && matches!(
+                        key,
+                        b"METALTERM_COMPLETION_DUMP" | b"METALTERM_HISTORY_FILE"
+                    )
                 || bash_rcfile.is_some() && key == b"ENV"
                 || zsh_integration.is_some()
                 && matches!(
@@ -493,6 +498,11 @@ impl ShellExec {
                 path.as_os_str().as_bytes(),
             )?;
             theme_file = Some(path);
+            #[cfg(test)]
+            {
+                push_env(&mut env, "METALTERM_COMPLETION_DUMP", b"/dev/null")?;
+                push_env(&mut env, "METALTERM_HISTORY_FILE", b"/dev/null")?;
+            }
         }
 
         if let Some(env_file) = &bash_rcfile {
@@ -810,6 +820,7 @@ fn zsh_interactive_wrapper() -> String {
         "source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n",
         "[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]",
         " && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n",
+        "_metalterm_setup_line_editor\n",
         "_metalterm_apply_shell_colors\n",
         "PROMPT='\u{276f} '\n",
         "RPROMPT=''\n",
@@ -879,8 +890,12 @@ mod tests {
         // accidentally put a theme's back.
         let integration = rc.find("metalterm-integration.zsh").unwrap();
         let user_rc = rc.find("metaltermrc").unwrap();
+        let line_editor = rc.find("_metalterm_setup_line_editor").unwrap();
         let prompt = rc.find("PROMPT='").unwrap();
-        assert!(integration < user_rc && user_rc < prompt, "wrong order:\n{rc}");
+        assert!(
+            integration < user_rc && user_rc < line_editor && line_editor < prompt,
+            "wrong order:\n{rc}"
+        );
         assert!(
             rc.find("_metalterm_apply_shell_colors").unwrap() < prompt,
             "shell colours must be ready before the prompt: \n{rc}"
@@ -1036,6 +1051,91 @@ mod tests {
         pty.write(b"printf 'LIVE_THEME=%s\\n' \"$MT_THEME\"\n").unwrap();
         let out = read_until(&pty, "LIVE_THEME=ember", Duration::from_secs(10));
         assert!(out.contains("LIVE_THEME=ember"), "live palette was stale:\n{out}");
+    }
+
+    #[test]
+    fn zsh_completion_is_ready_before_the_first_command() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn zsh");
+        pty.write(b"printf 'COMPDEF=%s\\n' ${+functions[compdef]}\n")
+            .unwrap();
+        let out = read_until(&pty, "COMPDEF=1", Duration::from_secs(10));
+        assert!(out.contains("COMPDEF=1"), "zsh completion was not initialised:\n{out}");
+    }
+
+    #[test]
+    fn zsh_history_suggestion_reports_and_accepts_without_changing_the_command_early() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn zsh");
+        pty.write(b"echo METALTERM_HISTORY_COMPLETION_918273\n")
+            .unwrap();
+        let _ = read_until(
+            &pty,
+            "\x1b]7784;buf;0;;\x07",
+            Duration::from_secs(10),
+        );
+
+        let prefix = "echo METALTERM_HISTORY_";
+        pty.write(prefix.as_bytes()).unwrap();
+        let offered = read_until(
+            &pty,
+            ";COMPLETION_918273\x07",
+            Duration::from_secs(10),
+        );
+        assert!(
+            offered.contains(&format!(";{prefix};COMPLETION_918273\x07")),
+            "history was not reported as a separate suffix:\n{offered}"
+        );
+
+        pty.write(b"\x1b[C").unwrap();
+        let accepted = read_until(
+            &pty,
+            ";echo METALTERM_HISTORY_COMPLETION_918273;\x07",
+            Duration::from_secs(10),
+        );
+        assert!(
+            accepted.contains(";echo METALTERM_HISTORY_COMPLETION_918273;\x07"),
+            "Right did not accept the history suffix:\n{accepted}"
+        );
+    }
+
+    #[test]
+    fn zsh_tab_completes_git_subcommands_through_the_real_line_editor() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn zsh");
+        pty.write(b"git st\t").unwrap();
+        let choices = read_until(&pty, "stripspace", Duration::from_secs(10));
+        assert!(
+            choices.contains("stash") && choices.contains("status"),
+            "Tab did not open git's semantic candidates:\n{choices}"
+        );
+
+        // Enter accepts the highlighted completion; it does not run the command from
+        // menu-select. The redraw hook then reports the final BUFFER to the custom dock.
+        pty.write(b"\r").unwrap();
+        let accepted = read_until(&pty, ";git sta", Duration::from_secs(10));
+        assert!(
+            accepted.contains(";git sta"),
+            "the selected git completion did not reach the edit-line report:\n{accepted}"
+        );
     }
 
     #[test]

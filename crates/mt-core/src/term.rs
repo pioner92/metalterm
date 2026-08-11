@@ -937,7 +937,12 @@ impl Perform for Performer<'_> {
                 }
                 let cursor = params.get(2).copied().unwrap_or(b"0");
                 let text = params.get(3).copied().unwrap_or(b"");
-                if t.edit_line.get_or_insert_default().update(cursor, text) {
+                let suggestion = params.get(4).copied().unwrap_or(b"");
+                if t
+                    .edit_line
+                    .get_or_insert_default()
+                    .update_report(cursor, text, suggestion)
+                {
                     t.edit_line_revision = t.edit_line_revision.wrapping_add(1);
                 }
             }
@@ -1560,6 +1565,15 @@ mod osc_and_mouse_tests {
         assert_eq!(line.text(), "cargo build");
         assert_eq!(line.cursor(), 5);
         assert_eq!(t.edit_line_revision(), 1);
+    }
+
+    #[test]
+    fn osc_7784_records_history_ghost_text_without_joining_it_to_the_command() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;buf;6;git st;atus --short\x07");
+        let line = t.edit_line().expect("no buffer was recorded");
+        assert_eq!(line.text(), "git st");
+        assert_eq!(line.suggestion(), "atus --short");
     }
 
     /// A semicolon inside the command would split the OSC parameter, and a newline would
