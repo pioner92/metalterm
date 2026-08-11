@@ -113,6 +113,59 @@ variant!(AgentLight, Rails, {
     "ticks" => Ticks,
 });
 
+// SHELL_COLORS/MOTION_SETTINGS §7b. `Auto` is resolved per deletion before it reaches
+// the shader: a single Backspace uses Iris, key repeat within 170 ms uses Echo.
+variant!(Decay, Auto, {
+    "auto" => Auto,
+    "iris" => Iris,
+    "undertow" => Undertow,
+    "echo" => Echo,
+    "bleed" => Bleed,
+    "unravel" => Unravel,
+    "recede" => Recede,
+    "sublime" => Sublime,
+    "reverse" => Reverse,
+    "sweep" => Sweep,
+    "drain" => Drain,
+    "dissolve" => Dissolve,
+    "shatter" => Shatter,
+    "collapse" => Collapse,
+    "gravity" => Gravity,
+});
+
+impl Decay {
+    #[must_use]
+    pub const fn duration_seconds(self) -> f32 {
+        match self {
+            Self::Auto => 0.230,
+            Self::Iris => 0.230,
+            Self::Undertow => 0.260,
+            Self::Reverse => 0.240,
+            Self::Bleed => 0.200,
+            Self::Echo | Self::Sweep => 0.300,
+            Self::Drain => 0.400,
+            Self::Unravel | Self::Dissolve => 0.340,
+            Self::Recede => 0.320,
+            Self::Sublime => 0.420,
+            Self::Shatter => 0.760,
+            Self::Collapse => 0.420,
+            Self::Gravity => 0.760,
+        }
+    }
+
+    #[must_use]
+    pub const fn pieces(self) -> usize {
+        match self {
+            Self::Iris => 2,
+            Self::Echo => 4,
+            Self::Unravel => 6,
+            Self::Sublime => 11,
+            Self::Shatter => 15,
+            _ => 1,
+        }
+    }
+}
+
 /// How one row behaves inside the fold's container envelope (`MOTION_SETTINGS.md` §1).
 ///
 /// The container animates height in every variant; these are the *rows inside it*, which

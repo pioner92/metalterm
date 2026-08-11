@@ -11,6 +11,7 @@ use objc2_metal::{
 use mt_gpu::gpu::{DRAWABLE_FORMAT, Gpu};
 use mt_gpu::offscreen::{Offscreen, Rgba};
 use mt_gpu::renderer::{srgb_to_linear, theme_bg_srgb};
+use mt_gpu::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms};
 use mt_gpu::elements::fuzzy::{Fuzzy, FuzzyRow, draw as fuzzy_draw};
 use mt_gpu::elements::kit::{DrawList, Kit, Metrics, Rect, UiFaces};
 use mt_gpu::shape::{ShapeInstance, shape_anim};
@@ -322,7 +323,7 @@ use mt_atlas::{Atlas, FontSet};
 use mt_core::{GridSource, StaticGrid, Term};
 use mt_gpu::grid::{GridLayout, RuleRows, build_instances, rgba8};
 use mt_gpu::text::TextResources;
-use mt_gpu::variants::{Commit, Keypress, NewLine};
+use mt_gpu::variants::{Commit, Decay, Keypress, NewLine};
 
 /// Well past every animation in EFFECTS, so a frame drawn here is the settled state.
 const SETTLED_MS: u32 = 10_000;
@@ -647,6 +648,80 @@ fn completed_commands_colour_only_their_prompt_glyph() {
         success_text[1] < success[1] && failure_text[0] < failure[0],
         "status colour leaked from the marker into command text"
     );
+}
+
+/// Every DELETE PASS value must produce pixels through the one shared decay pipeline.
+/// This catches enum/shader code drift without introducing fourteen reference images.
+#[test]
+fn every_decay_variant_reaches_the_framebuffer() {
+    let Some(mut h) = text_harness_at(7.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let (pen_x, bucket) = Atlas::split_pen(h.layout.column_x(0));
+    let glyph = h.atlas.index_for('M', mt_atlas::Style::Regular, bucket);
+    h.flush_atlas();
+    h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
+
+    let mut pool = DecayPool::new();
+    let modes = [
+        Decay::Iris,
+        Decay::Undertow,
+        Decay::Echo,
+        Decay::Bleed,
+        Decay::Unravel,
+        Decay::Recede,
+        Decay::Sublime,
+        Decay::Reverse,
+        Decay::Sweep,
+        Decay::Drain,
+        Decay::Dissolve,
+        Decay::Shatter,
+        Decay::Collapse,
+        Decay::Gravity,
+    ];
+    for (n, mode) in modes.into_iter().enumerate() {
+        pool.clear();
+        let birth = 1_000 + n as u32 * 1_000;
+        let duration = pool.spawn_mode(
+            DecaySpawn {
+                origins: DecayOrigins {
+                    glyph: [pen_x as f32, (h.layout.row_y(0) + h.layout.baseline) as f32],
+                    fragments: [h.layout.column_x(0) as f32, h.layout.row_y(0) as f32],
+                },
+                cell: [h.layout.cell_w as f32, h.layout.cell_h as f32],
+                display_scale: h.layout.scale as f32,
+                glyph,
+                birth_ms: birth,
+                colour: [1.0; 4],
+                motion_scale: 1.0,
+            },
+            mode,
+        );
+        h.text.sync_particles(0, pool.particles(), pool.generation());
+        let uploaded = h.text.bytes_uploaded();
+        h.text.sync_particles(0, pool.particles(), pool.generation());
+        assert_eq!(
+            h.text.bytes_uploaded(),
+            uploaded,
+            "{mode:?} re-uploaded unchanged instances"
+        );
+        let time = birth + (duration * 450.0) as u32;
+        let u = DecayUniforms::new(
+            [TEXT_W as f32, TEXT_H as f32],
+            time,
+            1.0,
+            true,
+            h.layout.scale as f32,
+            [1.0, 0.5, 0.2, 1.0],
+            [0.4, 0.4, 0.4, 1.0],
+        );
+        h.target.render(&h.gpu, black(), |enc| {
+            h.text.encode_decay(enc, 0, &u);
+        });
+        let pixels = h.target.read_bgra8();
+        assert!(h.total_ink(&pixels) > 0, "{mode:?} produced no pixels");
+    }
 }
 
 /// The whole text path: CoreText → atlas → glyph table → instanced draw. If this is

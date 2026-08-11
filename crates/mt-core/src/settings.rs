@@ -82,6 +82,7 @@ pub enum Field {
     Keypress,
     CursorMotion,
     AgentLight,
+    DecayMode,
     Duration,
     ReduceMotion,
     Intensity,
@@ -165,7 +166,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Theme,
         Self::UiZoom,
         Self::CommandGutter,
@@ -178,6 +179,7 @@ impl Field {
         Self::Keypress,
         Self::CursorMotion,
         Self::AgentLight,
+        Self::DecayMode,
         Self::Duration,
         Self::ReduceMotion,
         Self::Intensity,
@@ -209,6 +211,7 @@ impl Field {
             Self::Keypress => ("motion", "keypress"),
             Self::CursorMotion => ("motion", "cursor_motion"),
             Self::AgentLight => ("motion", "agent_light"),
+            Self::DecayMode => ("motion", "delete_mode"),
             Self::Duration => ("motion", "duration"),
             Self::ReduceMotion => ("motion", "reduce_motion"),
             Self::Intensity => ("motion", "intensity"),
@@ -249,6 +252,7 @@ impl Field {
             | Self::Keypress
             | Self::CursorMotion
             | Self::AgentLight
+            | Self::DecayMode
             | Self::Duration
             | Self::ReduceMotion
             | Self::Intensity
@@ -296,6 +300,7 @@ impl Field {
             Self::Keypress => Value::Text(String::from("extrude")),
             Self::CursorMotion => Value::Text(String::from("ease")),
             Self::AgentLight => Value::Text(String::from("rails")),
+            Self::DecayMode => Value::Text(String::from("auto")),
             // §9: 260 ms, because above ~320 ms the terminal feels slow at 120 Hz.
             Self::Duration => Value::Int(260),
             Self::Intensity => Value::Float(1.0),
@@ -329,6 +334,7 @@ impl Field {
             Self::Keypress => "Keypress",
             Self::CursorMotion => "Cursor motion",
             Self::AgentLight => "Agent status light",
+            Self::DecayMode => "Delete pass",
             Self::Duration => "Duration",
             Self::ReduceMotion => "Reduce motion",
             Self::Intensity => "Intensity",
@@ -363,6 +369,7 @@ impl Field {
             Self::Keypress => "per-glyph arrival",
             Self::CursorMotion => "caret between cells",
             Self::AgentLight => "thinking \u{b7} approval \u{b7} running",
+            Self::DecayMode => "removal animation style",
             // §9 wants the cost said once: past ~320 ms it reads as slow at 120 Hz.
             Self::Duration => "scales every row above",
             Self::ReduceMotion => "follow system setting",

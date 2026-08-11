@@ -12,8 +12,13 @@
 
 use std::collections::VecDeque;
 
-/// Fixed capacity, as EFFECTS §7 suggests. 4096 covers 273 simultaneous deletions.
-pub const POOL: usize = 4096;
+use crate::variants::Decay;
+
+/// Fixed capacity. 1024 covers 68 simultaneous Shatter deletions — over five times the
+/// live set produced by ordinary 17 Hz key repeat — while the three GPU buffers consume
+/// only 144 KiB. Saturation drops old visual debris; it never drops terminal state.
+pub const POOL: usize = 1024;
+const INITIAL_POOL_CAPACITY: usize = 256;
 
 /// EFFECTS §7: one ghost glyph plus fourteen fragments per deleted character.
 pub const FRAGMENTS_PER_GLYPH: usize = 14;
@@ -70,7 +75,9 @@ impl InputDecayGate {
     }
 }
 
-/// Mirrors `Particle` in `decay.metal`. 48 bytes.
+/// Mirrors `Particle` in `decay.metal`. Kept at 48 bytes so the three in-flight GPU
+/// buffers consume 144 KiB rather than 192 KiB. `effect` packs mode, piece and the one
+/// per-instance scalar (seed or fragment size) without losing a shader attribute.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Particle {
@@ -78,17 +85,47 @@ pub struct Particle {
     pub velocity: [f32; 2],
     pub birth_ms: u32,
     pub life: f32,
-    pub size: f32,
     /// Glyph-table index for the ghost; 0 marks an untextured fragment.
     pub glyph: u32,
+    /// Bits 0..7: [`Decay`] code; 8..15: piece; 16..31: seed or 8.8 fragment size.
+    pub effect: u32,
     /// Original deleted-cell foreground, already converted to linear RGBA.
     pub colour: [f32; 4],
+}
+
+#[inline]
+fn effect_with_seed(mode: Decay, piece: usize, seed: f32) -> u32 {
+    let payload = (seed.clamp(0.0, 1.0) * u16::MAX as f32).round() as u32;
+    mode.code() | ((piece as u32) << 8) | (payload << 16)
+}
+
+#[inline]
+fn effect_with_size(mode: Decay, piece: usize, size: f32) -> u32 {
+    let fixed_8_8 = (size.max(0.0) * 256.0).round().min(u16::MAX as f32) as u32;
+    mode.code() | ((piece as u32) << 8) | (fixed_8_8 << 16)
+}
+
+#[cfg(test)]
+fn effect_parameter(effect: u32) -> u16 {
+    (effect >> 16) as u16
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct DecayOrigins {
     pub glyph: [f32; 2],
     pub fragments: [f32; 2],
+}
+
+/// Immutable event data uploaded once when one glyph is removed.
+#[derive(Debug, Clone, Copy)]
+pub struct DecaySpawn {
+    pub origins: DecayOrigins,
+    pub cell: [f32; 2],
+    pub display_scale: f32,
+    pub glyph: u32,
+    pub birth_ms: u32,
+    pub colour: [f32; 4],
+    pub motion_scale: f32,
 }
 
 /// Mirrors `DecayUniforms` in `decay.metal`.
@@ -100,6 +137,9 @@ pub struct DecayUniforms {
     pub intensity: f32,
     pub enabled: u32,
     pub gravity: f32,
+    pub _pad: [u32; 2],
+    pub accent: [f32; 4],
+    pub dim: [f32; 4],
 }
 
 impl DecayUniforms {
@@ -109,6 +149,8 @@ impl DecayUniforms {
         intensity: f32,
         enabled: bool,
         scale: f32,
+        accent: [f32; 4],
+        dim: [f32; 4],
     ) -> Self {
         Self {
             viewport,
@@ -116,6 +158,9 @@ impl DecayUniforms {
             intensity,
             enabled: u32::from(enabled),
             gravity: 52.0 * scale,
+            _pad: [0; 2],
+            accent,
+            dim,
         }
     }
 }
@@ -154,6 +199,7 @@ pub struct DecayPool {
     /// Wall-clock instant the newest particle finishes, so the pacer can be told.
     pub live_until: f64,
     rng: Rng,
+    last_spawn_ms: Option<u32>,
 }
 
 impl Default for DecayPool {
@@ -165,10 +211,13 @@ impl Default for DecayPool {
 impl DecayPool {
     pub fn new() -> Self {
         Self {
-            particles: Vec::with_capacity(POOL),
+            // 256 covers the complete steady-state Shatter set at normal key-repeat
+            // rates without eagerly reserving the exceptional 1024-record ceiling.
+            particles: Vec::with_capacity(INITIAL_POOL_CAPACITY),
             generation: 0,
             live_until: 0.0,
             rng: Rng::new(0x9E37_79B9),
+            last_spawn_ms: None,
         }
     }
 
@@ -184,6 +233,7 @@ impl DecayPool {
         self.particles.clear();
         self.generation = self.generation.wrapping_add(1);
         self.live_until = 0.0;
+        self.last_spawn_ms = None;
     }
 
     /// Spawns the burst for one deleted glyph.
@@ -203,7 +253,86 @@ impl DecayPool {
         birth_ms: u32,
         colour: [f32; 4],
     ) -> f32 {
+        self.spawn_mode(
+            DecaySpawn {
+                origins,
+                cell,
+                display_scale: scale,
+                glyph,
+                birth_ms,
+                colour,
+                motion_scale: 1.0,
+            },
+            Decay::Shatter,
+        )
+    }
+
+    /// Spawns the selected DELETE PASS variant. `Auto` resolves to Iris for an isolated
+    /// delete and Echo when key repeat produces another deletion within 170 ms.
+    pub fn spawn_mode(
+        &mut self,
+        request: DecaySpawn,
+        mode: Decay,
+    ) -> f32 {
+        let DecaySpawn {
+            origins,
+            cell,
+            display_scale: scale,
+            glyph,
+            birth_ms,
+            colour,
+            motion_scale,
+        } = request;
+        let motion_scale = motion_scale.max(0.0);
+        if motion_scale == 0.0 {
+            return 0.0;
+        }
         self.prune_expired(birth_ms);
+        let mode = if mode == Decay::Auto {
+            if self
+                .last_spawn_ms
+                .is_some_and(|last| birth_ms.wrapping_sub(last) < 170)
+            {
+                Decay::Echo
+            } else {
+                Decay::Iris
+            }
+        } else {
+            mode
+        };
+        self.last_spawn_ms = Some(birth_ms);
+
+        if mode != Decay::Shatter {
+            let pieces = mode.pieces();
+            let overflow = self
+                .particles
+                .len()
+                .saturating_add(pieces)
+                .saturating_sub(POOL);
+            if overflow > 0 {
+                self.particles.drain(..overflow.min(self.particles.len()));
+            }
+            let duration = mode.duration_seconds() * motion_scale;
+            for piece in 0..pieces {
+                let untextured = mode == Decay::Iris && piece == 1
+                    || mode == Decay::Sublime && piece >= 7;
+                let seed = self.rng.unit();
+                self.push(Particle {
+                    origin: origins.glyph,
+                    // Non-ballistic variants reuse velocity for the cell dimensions.
+                    velocity: cell,
+                    birth_ms,
+                    // The shader's shared clock drains life at LIFE_RATE.
+                    life: duration * LIFE_RATE,
+                    glyph: if untextured { 0 } else { glyph },
+                    effect: effect_with_seed(mode, piece, seed),
+                    colour,
+                });
+            }
+            self.generation = self.generation.wrapping_add(1);
+            return duration;
+        }
+
         let overflow = self
             .particles
             .len()
@@ -219,12 +348,12 @@ impl DecayPool {
             origin: origins.glyph,
             velocity: [0.0, -6.0 * scale],
             birth_ms,
-            life: 1.0,
-            size: 0.0,
+            life: motion_scale,
             glyph,
+            effect: effect_with_size(Decay::Shatter, 0, 0.0),
             colour,
         });
-        let mut longest = 1.0f32;
+        let mut longest = motion_scale;
 
         for _ in 0..FRAGMENTS_PER_GLYPH {
             let (r1, r2, r3, r4, r5) = (
@@ -234,7 +363,7 @@ impl DecayPool {
                 self.rng.unit(),
                 self.rng.unit(),
             );
-            let life = 0.7 + r4 * 0.4;
+            let life = (0.7 + r4 * 0.4) * motion_scale;
             longest = longest.max(life);
             self.push(Particle {
                 origin: [
@@ -244,10 +373,14 @@ impl DecayPool {
                 velocity: [(r3 - 0.5) * 34.0 * scale, (-8.0 - r5 * 34.0) * scale],
                 birth_ms,
                 life,
-                size: (1.0 + r5 * 1.6) * scale,
                 // 0 is the blank glyph-table entry, which the shader reads as
                 // "untextured fragment".
                 glyph: 0,
+                effect: effect_with_size(
+                    Decay::Shatter,
+                    0,
+                    (1.0 + r5 * 1.6) * scale,
+                ),
                 colour,
             });
         }
@@ -287,10 +420,22 @@ mod tests {
         DecayOrigins { glyph, fragments }
     }
 
+    fn request(origins: DecayOrigins, birth_ms: u32) -> DecaySpawn {
+        DecaySpawn {
+            origins,
+            cell: [18.0, 48.0],
+            display_scale: 2.0,
+            glyph: 7,
+            birth_ms,
+            colour: [1.0; 4],
+            motion_scale: 1.0,
+        }
+    }
+
     #[test]
     fn layout_matches_the_shader() {
         assert_eq!(size_of::<Particle>(), 48);
-        assert_eq!(size_of::<DecayUniforms>(), 24);
+        assert_eq!(size_of::<DecayUniforms>(), 64);
         assert_eq!(size_of::<DecayUniforms>() % 8, 0);
     }
 
@@ -312,6 +457,57 @@ mod tests {
             1,
             "exactly one textured ghost"
         );
+    }
+
+    #[test]
+    fn every_delete_mode_spawns_the_static_piece_count_its_shader_expects() {
+        for mode in [
+            Decay::Iris,
+            Decay::Undertow,
+            Decay::Echo,
+            Decay::Bleed,
+            Decay::Unravel,
+            Decay::Recede,
+            Decay::Sublime,
+            Decay::Reverse,
+            Decay::Sweep,
+            Decay::Drain,
+            Decay::Dissolve,
+            Decay::Shatter,
+            Decay::Collapse,
+            Decay::Gravity,
+        ] {
+            let mut p = pool();
+            p.spawn_mode(request(origins([100.0, 224.0], [100.0, 200.0]), 1000), mode);
+            assert_eq!(p.particles().len(), mode.pieces(), "{mode:?}");
+            assert!(p.particles().iter().all(|part| part.effect & 0xff == mode.code()));
+        }
+    }
+
+    #[test]
+    fn auto_uses_iris_once_and_echo_during_key_repeat() {
+        let mut p = pool();
+        let args = origins([100.0, 224.0], [100.0, 200.0]);
+        p.spawn_mode(request(args, 1000), Decay::Auto);
+        assert_eq!(p.particles().len(), Decay::Iris.pieces());
+        assert!(p.particles().iter().all(|part| part.effect & 0xff == Decay::Iris.code()));
+
+        p.spawn_mode(request(args, 1120), Decay::Auto);
+        assert_eq!(
+            p.particles().iter().filter(|part| part.effect & 0xff == Decay::Echo.code()).count(),
+            Decay::Echo.pieces()
+        );
+    }
+
+    #[test]
+    fn zero_motion_scale_does_not_create_or_upload_instances() {
+        let mut p = pool();
+        let mut event = request(origins([100.0, 224.0], [100.0, 200.0]), 1000);
+        event.motion_scale = 0.0;
+
+        assert_eq!(p.spawn_mode(event, Decay::Shatter), 0.0);
+        assert!(p.particles().is_empty());
+        assert_eq!(p.generation(), 0);
     }
 
     #[test]
@@ -367,11 +563,8 @@ mod tests {
                 "life {} out of range",
                 q.life
             );
-            assert!(
-                q.size >= 2.0 && q.size <= 5.2,
-                "size {} out of range",
-                q.size
-            );
+            let size = f32::from(effect_parameter(q.effect)) / 256.0;
+            assert!((2.0..=5.2).contains(&size), "size {size} out of range");
         }
     }
 

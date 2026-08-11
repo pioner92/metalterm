@@ -27,7 +27,7 @@ use mt_core::{
 
 use crate::cadence::Pacer;
 use crate::counters::GpuTimer;
-use crate::decay::{DecayOrigins, DecayPool, DecayUniforms, InputDecayGate};
+use crate::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms, InputDecayGate};
 use crate::detect;
 use crate::dirty::{SlotDirty, SlotWork};
 use crate::context::{AtlasHandle, GpuContext};
@@ -396,6 +396,7 @@ struct MotionVariants {
     keypress: variants::Keypress,
     cursor: variants::CursorMotion,
     agent_light: variants::AgentLight,
+    decay: variants::Decay,
     /// §0.1's `s`. 1.0 at the shipped 260 ms; 0.0 means every row is `off`.
     scale: f32,
 }
@@ -409,6 +410,7 @@ impl Default for MotionVariants {
             keypress: variants::Keypress::default(),
             cursor: variants::CursorMotion::default(),
             agent_light: variants::AgentLight::default(),
+            decay: variants::Decay::default(),
             scale: 1.0,
         }
     }
@@ -1273,6 +1275,10 @@ impl Renderer {
             }
             Field::AgentLight => {
                 self.motion.agent_light = variants::AgentLight::parse(chip(value));
+            }
+            Field::DecayMode => {
+                self.motion.decay = variants::Decay::parse(chip(value));
+                self.decay.clear();
             }
             Field::Duration => {
                 self.motion.scale = variants::duration_scale(value.as_int().unwrap_or(260));
@@ -4087,6 +4093,8 @@ impl Renderer {
                 self.intensity,
                 self.flags_mask & fx::DECAY != 0 && self.motion_enabled,
                 self.layout.scale as f32,
+                linear_rgba(self.theme.accent),
+                linear_rgba(self.theme.dim),
             );
             draw_calls += self.text.encode_decay(&enc, slot, &du);
         }
@@ -4285,16 +4293,20 @@ impl Renderer {
         for (ch, index) in &removed {
             let x = geometry.text_x + *index as f64 * geometry.cell;
             let glyph = atlas.index_for_in(geometry.face_set, *ch, Style::Regular, 0);
-            longest = longest.max(self.decay.spawn(
-                DecayOrigins {
-                    glyph: [x as f32, geometry.baseline as f32],
-                    fragments: [x as f32, geometry.row_top as f32],
+            longest = longest.max(self.decay.spawn_mode(
+                DecaySpawn {
+                    origins: DecayOrigins {
+                        glyph: [x as f32, geometry.baseline as f32],
+                        fragments: [x as f32, geometry.row_top as f32],
+                    },
+                    cell,
+                    display_scale: scale,
+                    glyph,
+                    birth_ms: now_ms,
+                    colour,
+                    motion_scale: self.motion.scale,
                 },
-                cell,
-                scale,
-                glyph,
-                now_ms,
-                colour,
+                self.motion.decay,
             ));
         }
         self.dock_removed = removed;
@@ -4329,16 +4341,20 @@ impl Renderer {
                 .rows
                 .get(usize::from(row))
                 .map_or_else(|| l.row_y(row), |info| f64::from(info.y));
-            longest = longest.max(self.decay.spawn(
-                DecayOrigins {
-                    glyph: [pen_x as f32, (row_y + l.baseline) as f32],
-                    fragments: [l.column_x(col) as f32, row_y as f32],
+            longest = longest.max(self.decay.spawn_mode(
+                DecaySpawn {
+                    origins: DecayOrigins {
+                        glyph: [pen_x as f32, (row_y + l.baseline) as f32],
+                        fragments: [l.column_x(col) as f32, row_y as f32],
+                    },
+                    cell: [l.cell_w as f32, l.cell_h as f32],
+                    display_scale: scale,
+                    glyph,
+                    birth_ms: time_ms,
+                    colour: linear_rgba(deletion.fg),
+                    motion_scale: self.motion.scale,
                 },
-                [l.cell_w as f32, l.cell_h as f32],
-                scale,
-                glyph,
-                time_ms,
-                linear_rgba(deletion.fg),
+                self.motion.decay,
             ));
         }
 

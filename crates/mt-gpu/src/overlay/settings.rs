@@ -1116,6 +1116,7 @@ fn control_of(field: Field) -> Control {
         | Field::Keypress
         | Field::CursorMotion
         | Field::AgentLight
+        | Field::DecayMode
         | Field::ReduceMotion
         | Field::CursorShape
         | Field::FrameCap => Control::Chips,
@@ -1197,6 +1198,23 @@ fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("meter"),
             text("rails"),
             text("ticks"),
+        ],
+        Field::DecayMode => vec![
+            text("auto"),
+            text("iris"),
+            text("undertow"),
+            text("echo"),
+            text("bleed"),
+            text("unravel"),
+            text("recede"),
+            text("sublime"),
+            text("reverse"),
+            text("sweep"),
+            text("drain"),
+            text("dissolve"),
+            text("shatter"),
+            text("collapse"),
+            text("gravity"),
         ],
         Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
         Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
@@ -1454,8 +1472,9 @@ mod tests {
         );
     }
 
-    /// §10: every Motion mode row starts with a working `off`, and every chip run can
-    /// actually be laid out.
+    /// §10: every standalone Motion mode row starts with a working `off`, and every chip
+    /// run can actually be laid out. Decay is gated by the separate Decay effect toggle,
+    /// so its selector correctly starts at the handoff's `auto` mode.
     ///
     /// §4 caps a chip row at seven "all short" modes — a *layout* constraint, so the run
     /// fits its line. The Keypress row carries ten once `Keypress.dc.html`'s unshipped
@@ -1473,7 +1492,9 @@ mod tests {
 
             // MOTION_SETTINGS §5 exempts one row by name: a caret that does not move is
             // `snap`, so spelling it `off` would be the dishonest label, not the honest one.
-            if field.section() == Section::Motion && field != Field::CursorMotion {
+            if field.section() == Section::Motion
+                && !matches!(field, Field::CursorMotion | Field::DecayMode)
+            {
                 assert_eq!(
                     entries[0].0,
                     "off",
