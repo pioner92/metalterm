@@ -616,6 +616,12 @@ pub struct Renderer {
     /// The `Term::edit_line_revision` the dock last drew, so a keystroke repaints it for
     /// a reason rather than as a side effect of bytes having arrived.
     dock_revision: u64,
+    /// Where the dock's caret stood at the last draw, device pixels — §6 slides it from
+    /// there. Cleared whenever the dock stops being the input surface, so it never slides
+    /// in from a position that belonged to a different prompt.
+    dock_caret_x: Option<f64>,
+    /// The clock the dock's caret measures its slide and its blink from.
+    dock_caret_birth_ms: u32,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -793,6 +799,8 @@ impl Renderer {
             status_bar_cwd: String::new(),
             chrome_dirty: true,
             dock_revision: 0,
+            dock_caret_x: None,
+            dock_caret_birth_ms: 0,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -2054,6 +2062,10 @@ impl Renderer {
             if dock_revision != self.dock_revision {
                 self.dock_revision = dock_revision;
                 self.chrome_dirty = true;
+                // §6's 110 ms caret slide is a shader curve, so it needs frames to be
+                // drawn on. Nothing else asks for them: a keystroke changes no semantic
+                // phase and moves no row.
+                self.pacer.note_animation(now, 0.11);
             }
         }
         self.sync_dock_band();
@@ -3233,8 +3245,23 @@ impl Renderer {
                 && caret_on_screen
                 && self.session.as_ref().is_none_or(Session::cursor_visible),
         );
-        self.pacer
-            .set_next_blink(self.cursor.next_blink_transition(now, self.motion_enabled));
+        // Whichever caret is on screen is the one whose blink schedules the wake-ups.
+        // The dock's runs on §6's hard 1.05 s `steps(1)` from its own birth, which is a
+        // different cycle from `Cursor`'s sine — scheduling the grid's transitions while
+        // the dock owns the caret would wake the display on the wrong half-seconds and
+        // leave the visible caret stuck on whichever state a frame happened to catch.
+        let next_blink = if self.dock_is_input() {
+            self.cursor_blink.then(|| {
+                const HALF_CYCLE: f64 = 0.525;
+                let age = f64::from(
+                    self.clock.time_ms().wrapping_sub(self.dock_caret_birth_ms),
+                ) / 1000.0;
+                now + HALF_CYCLE - age.rem_euclid(HALF_CYCLE)
+            })
+        } else {
+            self.cursor.next_blink_transition(now, self.motion_enabled)
+        };
+        self.pacer.set_next_blink(next_blink);
 
         if self.advance_overlay(dt, now) {
             self.pacer.note_animation(now, 0.016);
@@ -3445,6 +3472,7 @@ impl Renderer {
         // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
         // §6's chevron and caret stand there with nothing typed.
         if !self.dock_is_input() {
+            self.dock_caret_x = None;
             return;
         }
         // Computed before the borrows below, which take `self`'s fields apart.
@@ -3462,13 +3490,19 @@ impl Renderer {
             .as_ref()
             .map_or(("", 0), |session| dock_command(session.term()));
         let shape = self.caret_shape();
+        let caret_was_at = self.dock_caret_x;
+        let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
+        let caret_x = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command,
             cursor,
             shape,
+            caret_was_at,
+            now_ms,
         });
+        self.dock_caret_x = Some(caret_x);
+        self.dock_caret_birth_ms = now_ms;
     }
 
     /// Hands the dock's band to the program, or takes it back, when it stops or starts

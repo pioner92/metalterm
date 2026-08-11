@@ -39,6 +39,13 @@ constant uint ANIM_ROTATE        = 9u;
 constant uint ANIM_SLIDE         = 10u;
 // MOTION_SETTINGS §6: the agent status light. Param is `phase‰ << 12 | centiseconds`.
 constant uint ANIM_AGENT         = 11u;
+/// SESSION.md §6's input caret: it blinks *and* it slides. Param is the travel still to
+/// go at birth, device px, signed and biased — the same packing ANIM_SLIDE uses.
+///
+/// One kind rather than two because `anim` carries one kind per instance, and a caret
+/// that could only do one of the two would be either a caret that does not blink or a
+/// caret that jumps between characters.
+constant uint ANIM_CARET         = 12u;
 
 /// A flag, not a kind: the gradient runs top-to-bottom instead of left-to-right. It
 /// takes the top bit of the kind byte, leaving 0…127 for kinds.
@@ -49,6 +56,13 @@ constant uint ANIM_VERTICAL      = 0x80u;
 constant float ROW_EASE_RATE = 11.0;
 /// Under a twentieth of a row is visually settled; past that the exponential is noise.
 constant float SLIDE_SETTLED_PX = 0.05;
+
+/// §6: "The caret slides from `translateX(−advance)` to rest in 110 ms `E`."
+constant float CARET_SLIDE_MS = 110.0;
+/// §6: "hard blink 1.05 s `steps(1)`" — on for half the cycle, off for half, no ramp.
+/// The grid's caret breathes on a sine; this one does not, and the difference is the
+/// point: `steps(1)` is what makes it read as a text cursor rather than a glow.
+constant float CARET_BLINK_MS = 1050.0;
 
 /// §6 `diag`: the span bar breathes at 0.55 ± 0.35 over 420 ms. It never reaches zero —
 /// a span that blinked out would stop pointing at the error.
@@ -79,7 +93,7 @@ constant float INDETERMINATE_PERIOD_MS = 1800.0;
 ///
 /// Nothing here is frame-stepped and nothing is re-uploaded: the instance buffer is
 /// written once and read at a new `timeMs` every frame.
-static inline float animAlpha(uint anim, uint timeMs) {
+static inline float animAlpha(uint anim, uint birthMs, uint timeMs) {
     const uint kind = anim & 0x7fu;
     if (kind == ANIM_NONE) {
         return 1.0;
@@ -87,6 +101,17 @@ static inline float animAlpha(uint anim, uint timeMs) {
     if (kind == ANIM_PULSE) {
         // §6 `shell`: alpha 0.3 + 0.65·|sin(t / 620 ms)|.
         return 0.3 + 0.65 * fabs(sin(float(timeMs) / 620.0));
+    }
+    if (kind == ANIM_CARET) {
+        // A hard `steps(1)` blink, measured from the caret's own birth rather than from
+        // the clock. Two things fall out of that and both are what a text cursor does:
+        // it is solid for the whole slide, and every keystroke restarts the cycle, so
+        // typing never blinks out from under the hand.
+        const float age = float(timeMs - birthMs);
+        if (age < CARET_SLIDE_MS) {
+            return 1.0;
+        }
+        return fract(age / CARET_BLINK_MS) < 0.5 ? 1.0 : 0.0;
     }
     if (kind == ANIM_SPAN) {
         return 0.55 + 0.35 * sin(float(timeMs) / SPAN_PERIOD_MS);
@@ -139,6 +164,14 @@ static inline float2 animOffset(uint anim, uint birthMs, uint timeMs) {
         const float age = float(timeMs - birthMs) / 1000.0;
         const float remaining = float(packed) * exp(-ROW_EASE_RATE * age);
         return float2(0.0, abs(remaining) < SLIDE_SETTLED_PX ? 0.0 : remaining);
+    }
+    if (kind == ANIM_CARET) {
+        // §6: from `translateX(−advance)` to rest over 110 ms. `smoothstep` stands in
+        // for the handoff's `E`; over 110 px-scale travel and 110 ms the two are within
+        // a pixel of each other, and the shape pass has no bezier solver of its own.
+        const int packed = int((anim >> 8) & 0xffffu) - 32768;
+        const float t = clamp(float(timeMs - birthMs) / CARET_SLIDE_MS, 0.0, 1.0);
+        return float2(float(packed) * (1.0 - smoothstep(0.0, 1.0, t)), 0.0);
     }
     if (kind == ANIM_INDETERMINATE) {
         // A smoothstep over the cycle, so the segment eases in and out of each pass
@@ -294,7 +327,7 @@ vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
                           1.0 - p.y / U.viewport.y * 2.0,
                           0.0, 1.0);
     // The curve scales alpha, so a pulsing caret is the same geometry at a new time.
-    const float pulse = animAlpha(s.anim, U.timeMs);
+    const float pulse = animAlpha(s.anim, s.birthMs, U.timeMs);
     out.fill = unpackSrgb(s.fill);
     out.fill.a *= pulse;
     // A **zero word** means "flat" — not merely a zero alpha. Most callers want one

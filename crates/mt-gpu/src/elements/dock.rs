@@ -70,6 +70,16 @@ pub struct Dock<'a> {
     /// the user's setting, and a caret that ignores it is not the app's one caret — it is
     /// a second one that happens to be alone on screen.
     pub shape: CaretShape,
+    /// Where the caret was when this element was last drawn, device pixels, and when
+    /// that was. §6 slides it from there over 110 ms rather than letting it appear at
+    /// the new character.
+    ///
+    /// `None` the first time the dock is drawn and after it has been away — a caret that
+    /// slid in from wherever it stood before `nvim` opened would be travelling across a
+    /// distance that means nothing.
+    pub caret_was_at: Option<f64>,
+    /// The clock this frame's slide and blink are measured from.
+    pub now_ms: u32,
 }
 
 /// The three caret shapes, as `SETTINGS.md` offers them.
@@ -195,8 +205,9 @@ fn centred_baseline(kit: &mut Kit, rect: Rect, pt: f64, weight: f64) -> f64 {
     row_top(rect, &m) + ((row_h - height) * 0.5) + baseline
 }
 
-/// Draws the dock. One line, always: an empty command still shows the prompt and caret.
-pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
+/// Draws the dock, returning where it put the caret — the `caret_was_at` of the next
+/// draw. One line, always: an empty command still shows the prompt and caret.
+pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> f64 {
     let m = kit.metrics();
     let k = type_scale(&m);
     let accent = Role::Accent.color(kit.theme());
@@ -271,9 +282,14 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
         fill: accent,
         stroke_col: 0,
         grad_to: 0,
-        birth_ms: 0,
-        anim: shape_anim::pulse(),
+        birth_ms: model.now_ms,
+        // §6: the caret slides from `translateX(−advance)` to rest. Emitted at its
+        // destination and displaced *backwards* by what is left of the journey, so this
+        // instance is written once per keystroke rather than once per frame — the same
+        // trick the selection band uses, and the reason typing costs no per-frame upload.
+        anim: shape_anim::caret(model.caret_was_at.map_or(0.0, |was| was - caret_x)),
     });
+    caret_x
 }
 
 #[cfg(test)]
@@ -306,10 +322,53 @@ mod tests {
             draw(
                 &mut kit,
                 Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
-                &Dock { command, cursor, shape: CaretShape::Block },
+                &Dock { command, cursor, shape: CaretShape::Block, ..Dock::default() },
             );
         }
         (list, theme)
+    }
+
+    /// §6: the caret slides from where it was rather than appearing at the new
+    /// character. The instance is emitted at its *destination* and displaced backwards
+    /// by what is left of the journey, so a keystroke writes it once instead of the
+    /// renderer rewriting it every frame for 110 ms.
+    #[test]
+    fn the_caret_slides_from_where_it_was() {
+        let travel = |was: Option<f64>| {
+            let mut atlas =
+                Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+            let mut faces = UiFaces::default();
+            let mut list = DrawList::default();
+            let theme = default_theme();
+            let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+            let at = {
+                let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+                draw(
+                    &mut kit,
+                    Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
+                    &Dock { command: "ls", cursor: 2, caret_was_at: was, ..Dock::default() },
+                )
+            };
+            let anim = list
+                .shapes
+                .iter()
+                .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
+                .expect("no caret was drawn")
+                .anim;
+            (at, shape_anim::slide_travel(anim))
+        };
+
+        // Where the caret lands is the same either way — the slide is a displacement
+        // applied to the destination, never a different destination.
+        let (rest, none) = travel(None);
+        assert_eq!(none, 0.0, "a first draw has nowhere to slide from");
+
+        let (landed, back) = travel(Some(rest - 40.0));
+        assert_eq!(landed, rest);
+        assert_eq!(back, -40.0, "the caret must travel forward from 40 px behind");
+
+        // And backwards, for Left or a deletion.
+        assert_eq!(travel(Some(rest + 25.0)).1, 25.0);
     }
 
     /// One caret in the window means one setting behind it. A bar is thin and full
@@ -329,13 +388,13 @@ mod tests {
                 draw(
                     &mut kit,
                     Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
-                    &Dock { command: "ls", cursor: 2, shape },
+                    &Dock { command: "ls", cursor: 2, shape, ..Dock::default() },
                 );
             }
             let s = list
                 .shapes
                 .iter()
-                .find(|s| shape_anim::kind(s.anim) == shape_anim::PULSE)
+                .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
                 .copied()
                 .expect("no caret was drawn");
             (s.origin, s.size)
@@ -399,11 +458,13 @@ mod tests {
     }
 
     /// Finds the caret by its animation rather than by position in the list: the dock
-    /// also draws §6's top rule, and which shape lands first is not the point.
+    /// also draws §6's top rule, and which shape lands first is not the point. `CARET` is
+    /// its own kind because §6 asks the caret to blink *and* slide, and `anim` carries
+    /// one kind per instance.
     fn caret_x(list: &DrawList) -> f32 {
         list.shapes
             .iter()
-            .find(|s| shape_anim::kind(s.anim) == shape_anim::PULSE)
+            .find(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
             .expect("no caret was drawn")
             .origin[0]
     }
@@ -416,7 +477,7 @@ mod tests {
         let animated: Vec<_> = list
             .shapes
             .iter()
-            .filter(|s| shape_anim::kind(s.anim) == shape_anim::PULSE)
+            .filter(|s| shape_anim::kind(s.anim) == shape_anim::CARET)
             .collect();
         assert_eq!(animated.len(), 1, "expected exactly the caret to animate");
     }

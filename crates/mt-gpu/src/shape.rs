@@ -54,6 +54,23 @@ pub mod shape_anim {
     /// Param is `k`.
     pub const BRAILLE: u32 = 6;
 
+    /// `SESSION.md` §6's input caret: a hard `steps(1)` blink **and** a 110 ms slide
+    /// between characters. Param is the travel still to go at birth, device pixels,
+    /// signed and biased exactly as [`SLIDE`] packs it.
+    ///
+    /// One kind rather than two because `anim` carries one kind per instance. A caret
+    /// that could only do one of the two would be either a caret that does not blink or
+    /// a caret that jumps between characters, and §6 asks for both.
+    pub const CARET: u32 = 12;
+
+    /// Packs [`CARET`] with the distance the caret still has to travel.
+    #[inline]
+    #[must_use]
+    pub fn caret(travel_px: f64) -> u32 {
+        let biased = (travel_px.round() as i64 + 32768).clamp(0, 65535) as u32;
+        CARET | (biased << 8)
+    }
+
     /// `MOTION_SETTINGS.md` §6's agent status light.
     ///
     /// One kind for all six variants: the *state* picks the period and the *variant*
