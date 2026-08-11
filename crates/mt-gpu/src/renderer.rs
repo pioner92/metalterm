@@ -996,7 +996,7 @@ impl Renderer {
         let viewport = self.layout.viewport;
         let action = self
             .overlay
-            .click(point, viewport, self.layout.scale * self.ui_zoom, now);
+            .click(point, viewport, self.layout.scale * self.layout.ui_scale, now);
         self.pacer.note_activity(now);
         action.and_then(|action| self.perform(action, now))
     }
@@ -1010,7 +1010,7 @@ impl Renderer {
         let viewport = self.layout.viewport;
         if self
             .overlay
-            .pointer(point, viewport, self.layout.scale * self.ui_zoom)
+            .pointer(point, viewport, self.layout.scale * self.layout.ui_scale)
         {
             self.pacer.note_activity(now);
         }
@@ -1020,7 +1020,7 @@ impl Renderer {
     pub fn overlay_scroll(&mut self, lines: f64, now: f64) {
         let viewport = self.layout.viewport;
         self.overlay
-            .scroll(lines, viewport, self.layout.scale * self.ui_zoom);
+            .scroll(lines, viewport, self.layout.scale * self.layout.ui_scale);
         self.pacer.note_activity(now);
     }
 
@@ -3756,7 +3756,7 @@ impl Renderer {
                 &self.theme,
                 self.layout.viewport,
                 self.layout.scale,
-                self.ui_zoom,
+                self.layout.ui_scale,
                 now,
                 self.clock.time_ms(),
             );
@@ -3821,12 +3821,12 @@ impl Renderer {
             ahead: self.git_status.ahead,
         };
         let m = crate::elements::kit::Metrics::new(
-            self.layout.scale * self.ui_zoom,
+            self.layout.scale * self.layout.ui_scale,
             6.0 * self.layout.scale,
             16.0 * self.layout.scale,
         )
         .with_device_scale(self.layout.scale)
-        .with_zoom(self.ui_zoom);
+        .with_zoom(self.layout.ui_scale);
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::statusbar::draw(&mut kit, rect, &model);
     }
@@ -3977,7 +3977,7 @@ impl Renderer {
         // T supplies the real grid cell; U enters only through geometry scale. The body
         // face itself is therefore never zoomed with the surrounding chrome.
         crate::elements::kit::Metrics::new(
-            self.layout.scale * self.ui_zoom,
+            self.layout.scale * self.layout.ui_scale,
             self.layout.cell_w,
             self.layout.cell_h,
         )

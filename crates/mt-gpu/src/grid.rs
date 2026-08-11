@@ -323,6 +323,15 @@ pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 /// the first grid row renders under the traffic lights.
 pub const TITLEBAR_POINTS: f64 = 48.0;
 
+/// Product calibration for chrome. A user-facing U of 1.0 intentionally renders at
+/// the former 1.2 geometry; T and the terminal cell are never multiplied by this.
+pub const UI_BASE_SCALE: f64 = 1.2;
+
+#[must_use]
+pub fn effective_ui_scale(ui_scale: f64) -> f64 {
+    ui_scale * UI_BASE_SCALE
+}
+
 // AppKit lays out its native tab strip itself. Reserving space here too leaves an
 // empty 36 pt band whenever the strip is hidden (the common single-tab case).
 pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS;
@@ -449,6 +458,7 @@ impl GridLayout {
         dock: bool,
         ui_scale: f64,
     ) -> Self {
+        let ui_scale = effective_ui_scale(ui_scale);
         let band = if dock {
             atlas.font().cell_height() + 32.0 * ui_scale
         } else {
@@ -898,17 +908,28 @@ mod tests {
         let atlas = Atlas::new(FontSet::new(11.5, 2.0).expect("no usable monospace font"));
         let base = GridLayout::with_dock_ui(&atlas, 1600.0, 1000.0, true, 1.0);
         let large = GridLayout::with_dock_ui(&atlas, 1600.0, 1000.0, true, 1.3);
+        let close = |actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "expected {expected}, got {actual}"
+            );
+        };
 
         assert_eq!(base.cell_w, large.cell_w, "U must not change the column width");
         assert_eq!(base.cell_h, large.cell_h, "U must not change the row height");
         assert_eq!(base.cell_w, 11.5 * 0.60 * 2.0);
         assert_eq!(base.cell_h, (11.5_f64 * 1.74).round() * 2.0);
-        assert_eq!(base.chrome_top, 48.0 * 2.0);
-        assert_eq!(large.chrome_top, 48.0 * 1.3 * 2.0);
-        assert_eq!(base.pad_x, 16.0 * 2.0);
-        assert_eq!(large.pad_x, 16.0 * 1.3 * 2.0);
-        assert_eq!(base.status_bar_band().1, 28.0 * 2.0);
-        assert_eq!(large.status_bar_band().1, (28.0 * 1.3 * 2.0_f64).round());
+        close(base.ui_scale, 1.2);
+        close(large.ui_scale, 1.3 * 1.2);
+        close(base.chrome_top, 48.0 * 1.2 * 2.0);
+        close(large.chrome_top, 48.0 * 1.3 * 1.2 * 2.0);
+        close(base.pad_x, 16.0 * 1.2 * 2.0);
+        close(large.pad_x, 16.0 * 1.3 * 1.2 * 2.0);
+        assert_eq!(base.status_bar_band().1, (28.0 * 1.2 * 2.0_f64).round());
+        assert_eq!(
+            large.status_bar_band().1,
+            (28.0 * 1.3 * 1.2 * 2.0_f64).round()
+        );
     }
 
     /// §5: an inline object occupies whole grid rows, and the row has to say so. The
@@ -1097,10 +1118,13 @@ mod tests {
         // a grid starting at pad_y alone draws its first row under the traffic lights.
         let a = atlas();
         let l = GridLayout::new(&a, 2480.0, 1544.0);
-        let chrome = CHROME_TOP_POINTS * l.scale;
-        assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.scale);
-        assert_eq!(l.pad_x, PAD_X_POINTS * l.scale);
-        assert_eq!(l.pad_y, TITLEBAR_POINTS * l.scale + l.cell_h);
+        let chrome = CHROME_TOP_POINTS * l.ui_scale * l.scale;
+        assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.ui_scale * l.scale);
+        assert_eq!(l.pad_x, PAD_X_POINTS * l.ui_scale * l.scale);
+        assert_eq!(
+            l.pad_y,
+            TITLEBAR_POINTS * l.ui_scale * l.scale + l.cell_h
+        );
         assert!(
             l.row_y(0) >= chrome,
             "row 0 top {} is inside the chrome band ending at {chrome}",
@@ -1109,8 +1133,11 @@ mod tests {
 
         // The bottom band is the pinned input card's reservation, taken off the grid so
         // the committed row and the card are never the same place (MOTION_SETTINGS §3).
-        let band = l.cell_h + 32.0 * l.scale;
-        assert_eq!(l.chrome_bottom, CHROME_BOTTOM_POINTS * l.scale + band);
+        let band = l.cell_h + 32.0 * l.ui_scale * l.scale;
+        assert_eq!(
+            l.chrome_bottom,
+            CHROME_BOTTOM_POINTS * l.ui_scale * l.scale + band
+        );
         let bottom = l.row_y(l.rows - 1) + l.cell_h;
         let limit = 1544.0 - l.chrome_bottom;
         assert!(
