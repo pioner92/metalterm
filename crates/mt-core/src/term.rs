@@ -2229,7 +2229,6 @@ mod tests {
         assert_eq!(t.state.title, "my title");
     }
 
-    #[test]
     /// The inverse of `row_semantic`'s `viewport_line + row`: a caller holding a
     /// `SemanticPoint` needs the row its absolute line is showing on.
     #[test]

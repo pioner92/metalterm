@@ -3804,6 +3804,14 @@ impl Renderer {
         // for the same reason.
         // `row` is fractional while a sub-line scroll is in flight; the caret belongs to
         // the row it sits in, which for a non-negative value is the truncation.
+        // And while a commit is in flight. `⏎` puts the block into `Output`, which is
+        // what stops the row being hidden — but the shell has not yet printed anything to
+        // move its cursor off that row, so for the frames between the two the terminal's
+        // caret reappears on the command the dock just sent, riding the flight out into
+        // the feed. That row is being *carried*; it has no live caret.
+        if self.commit_ms != 0 {
+            return None;
+        }
         if self.row_is_hidden(row as u16) {
             return None;
         }
@@ -3998,7 +4006,6 @@ mod selection_tests {
 mod tests {
     use super::*;
     use mt_core::{StaticGrid, Term};
-    use std::collections::VecDeque;
 
     /// The whole reason the report exists, replayed: two prompts from a theme that
     /// rebuilds `PROMPT` in its own `precmd`, so the `B` marker rides along on the first

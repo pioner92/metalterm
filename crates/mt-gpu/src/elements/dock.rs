@@ -222,12 +222,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     // bottom, and the two runs beside it centre against it. Its x follows the text by the
     // same flex `gap` that separates the prompt from the text, plus however far into the
     // command the shell says the cursor is.
-    // The gap only applies when the caret is where the composer puts it — after the whole
-    // run. Moved into the line with an arrow key it marks a character, and a character is
-    // not a flex item.
-    let at_end = model.cursor >= flat.chars().count();
-    let trailing_gap = if at_end { GAP_PT * k * m.scale } else { 0.0 };
-    let caret_x = text_x + caret * cell + trailing_gap;
+    // Straight after the text, with no gap of its own. The composer's flex row does put
+    // one between the input span and the caret, but its input span is *empty* — that gap
+    // and the one after the `❯` are the whole distance in the mockup, and an empty
+    // command reproduces it here exactly, because the text pen already starts one gap
+    // along. Adding it again once something is typed pushes the caret a clear 10 pt off
+    // the end of the word, which no terminal does and the design never shows.
+    let caret_x = text_x + caret * cell;
     kit.push_shape(ShapeInstance {
         origin: [caret_x as f32, row_top(rect, &m) as f32],
         size: [(CARET_W_PT * k * m.scale) as f32, (CARET_H_PT * k * m.scale) as f32],
@@ -368,10 +369,10 @@ mod tests {
         let (home, _) = draw_at("ls -la", 0);
         assert!(caret_x(&middle) < caret_x(&end));
         assert!(caret_x(&home) < caret_x(&middle));
-        // An empty command puts the caret where the composer does — a flex item after
-        // the run, one `gap` along. A cursor at 0 of a *non-empty* command is marking its
-        // first character instead, so it sits a gap to the left of that.
-        assert!(caret_x(&home) < caret_x(&draw_at("", 0).0));
+        // The caret carries no gap of its own, so an empty command and a cursor at 0 of a
+        // typed one put it in the same place — one gap past the `❯`, which is where the
+        // composer's own empty input span leaves it.
+        assert_eq!(caret_x(&home), caret_x(&draw_at("", 0).0));
     }
 
     /// A buffer is one string however many lines the editor shows it on. Line breaks

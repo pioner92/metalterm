@@ -81,7 +81,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
     let modified_colour = Role::Link.color(&theme); // §7's --l
 
     let text_w = |kit: &mut Kit, s: &str| kit.text_width(s, TEXT_PT, TEXT_WEIGHT);
-    let mut draw_text =
+    let draw_text =
         |kit: &mut Kit, s: &str, x: f64, c: u32| kit.text(s, [x, y], TEXT_PT, TEXT_WEIGHT, c);
 
     // §7 reads left to right as one run — `path │ branch +3 ~1 ?9 ↑2` — so it is laid out
