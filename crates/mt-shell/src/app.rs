@@ -97,7 +97,10 @@ pub fn run() {
     window.setContentView(Some(&view));
     window.makeFirstResponder(Some(&view));
 
-    if !restored && !center_on_requested_screen_for_bring_up(&window, mtm) {
+    // An explicit bring-up placement outranks the restored frame: a saved frame on
+    // another display would otherwise make `MT_PREFER_MAX_REFRESH` measure the wrong
+    // panel with nothing said about it.
+    if !center_on_requested_screen_for_bring_up(&window, mtm) && !restored {
         window.center();
     }
     window.makeKeyAndOrderFront(None);
@@ -150,6 +153,17 @@ fn center_on_requested_screen_for_bring_up(window: &NSWindow, mtm: MainThreadMar
     };
 
     let visible = screen.visibleFrame();
+    // `MT_WINDOW_SIZE=WxH` sizes the bring-up window, so a measurement can cover a grid
+    // other than `DEFAULT_SIZE`'s. Clamped to the screen it is about to be centred on.
+    if let Ok(spec) = std::env::var("MT_WINDOW_SIZE")
+        && let Some((w, h)) = spec.split_once('x')
+        && let (Ok(w), Ok(h)) = (w.trim().parse::<f64>(), h.trim().parse::<f64>())
+    {
+        window.setContentSize(NSSize::new(
+            w.min(visible.size.width),
+            h.min(visible.size.height),
+        ));
+    }
     let size = window.frame().size;
     window.setFrameOrigin(NSPoint::new(
         visible.origin.x + (visible.size.width - size.width) * 0.5,

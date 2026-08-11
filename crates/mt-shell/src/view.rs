@@ -107,6 +107,9 @@ pub struct Ivars {
     /// report can answer "does a scroll hold the display's rate?" without a hand on the
     /// trackpad. Bring-up only, like the flags above.
     scroll_test: Option<f64>,
+    /// `MT_LOG_LONG=1` prints when each over-long display interval happened, so a
+    /// cumulative `long` count can be told apart from drops spread through the run.
+    log_long: bool,
     model_pump_started: Cell<bool>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
@@ -757,6 +760,7 @@ impl TerminalView {
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|rate| *rate > 0.0),
+            log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
             selection_origin: Cell::new(None),
             selection_dragging: Cell::new(false),
@@ -1416,6 +1420,13 @@ impl TerminalView {
             iv.max_interval.set(iv.max_interval.get().max(interval));
             if interval > nominal * 1.5 {
                 iv.long_intervals.set(iv.long_intervals.get() + 1);
+                if iv.log_long {
+                    eprintln!(
+                        "mt-shell: long interval {:.2} ms at t+{:.3}s",
+                        interval * 1_000.0,
+                        now - first
+                    );
+                }
             }
         }
 
