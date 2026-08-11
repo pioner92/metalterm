@@ -515,23 +515,22 @@ impl GridLayout {
         let pad_right = PAD_RIGHT_POINTS * ui_scale * scale;
         let chrome_top = chrome_top_pt * scale;
         let chrome_bottom = chrome_bottom_pt * scale;
-        // The first visible row starts immediately below the chrome divider. Fractional
-        // scrolling already asks the model for an overscan row and moves it through the
-        // clipped area above this boundary; reserving another cell here only creates an
-        // empty line between the header and the terminal.
-        let pad_y = chrome_top.round();
-
         let indent = 2.0 * cell_w;
         let usable_w = (width_px - pad_x - pad_right - indent).max(0.0);
-        let usable_h = (height_px
-            - pad_y
-            - chrome_bottom
-            - PAD_BOTTOM_POINTS * ui_scale * scale)
-            .max(0.0);
+        // A PTY can expose only whole rows. Anchor that integer-height lattice to the
+        // dock, where a gap is conspicuous, and put the unavoidable division remainder
+        // plus the designed padding above row zero. Both scroll clip edges can then land
+        // on real row boundaries for every drawable size and scale.
+        let feed_top = chrome_top.round();
+        let feed_bottom = (height_px - chrome_bottom).round().max(feed_top);
+        let usable_h =
+            (feed_bottom - feed_top - PAD_BOTTOM_POINTS * ui_scale * scale).max(0.0);
+        let rows = (usable_h / cell_h).floor().max(1.0) as u16;
+        let pad_y = (feed_bottom - f64::from(rows) * cell_h).max(feed_top);
 
         Self {
             cols: (usable_w / cell_w).floor().max(1.0) as u16,
-            rows: (usable_h / cell_h).floor().max(1.0) as u16,
+            rows,
             scale,
             ui_scale,
             cell_w,
@@ -585,13 +584,17 @@ impl GridLayout {
 
     /// The terminal feed's drawable vertical band, in device pixels.
     ///
-    /// The top is the first grid row. A history overscan row crosses the clipped region
-    /// above that boundary while entering or leaving, so it reaches zero visible height
-    /// before the model advances its whole-line offset.
+    /// Both edges are aligned to the grid lattice. History overscan rows cross the
+    /// clipped regions outside those boundaries while entering or leaving, so they reach
+    /// zero visible height before the model advances its whole-line offset. Using the
+    /// surrounding chrome edges instead leaves the drawable's fractional remainder and
+    /// padding inside the feed; a row is then still visible when the model drops it.
     #[must_use]
     #[inline]
     pub fn feed_clip_band(&self) -> (f64, f64) {
-        (self.pad_y, self.viewport[1] - self.chrome_bottom)
+        let grid_bottom = self.row_y(self.rows);
+        let chrome_bottom = self.viewport[1] - self.chrome_bottom;
+        (self.row_y(0), grid_bottom.min(chrome_bottom))
     }
 
     /// Vertical offset added to every feed row so a short buffer sits on the input dock
@@ -1156,7 +1159,8 @@ mod tests {
         let chrome = (CHROME_TOP_POINTS * l.ui_scale * l.scale).round();
         assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.ui_scale * l.scale);
         assert_eq!(l.pad_x, PAD_X_POINTS * l.ui_scale * l.scale);
-        assert_eq!(l.pad_y, (TITLEBAR_POINTS * l.ui_scale * l.scale).round());
+        assert!(l.pad_y >= chrome);
+        assert!(l.pad_y - chrome < l.cell_h + PAD_BOTTOM_POINTS * l.ui_scale * l.scale);
         assert!(
             l.row_y(0) >= chrome,
             "row 0 top {} is inside the chrome band ending at {chrome}",
@@ -1164,7 +1168,7 @@ mod tests {
         );
         assert_eq!(
             l.feed_clip_band().0,
-            l.pad_y,
+            l.row_y(0),
             "scroll clipping must begin at the first grid row, not at the titlebar"
         );
 
@@ -1177,11 +1181,34 @@ mod tests {
         );
         let bottom = l.row_y(l.rows - 1) + l.cell_h;
         let limit = 1544.0 - l.chrome_bottom;
-        assert_eq!(l.feed_clip_band().1, limit);
+        assert_eq!(l.feed_clip_band().1, l.row_y(l.rows));
+        assert_eq!(l.feed_clip_band().1, limit.round());
+        assert!(l.feed_clip_band().1 <= limit);
         assert!(
             bottom <= limit,
             "last row ends at {bottom}, past the bottom inset at {limit}"
         );
+    }
+
+    #[test]
+    fn the_feed_lattice_stays_bottom_aligned_across_sizes_and_scales() {
+        for font_size in [9.0, 11.5, 16.0, 24.0] {
+            for scale in [1.0, 2.0] {
+                let atlas = Atlas::new(FontSet::new(font_size, scale).unwrap());
+                for height in [480.0, 756.0, 901.0, 1544.0] {
+                    let layout = GridLayout::new(&atlas, 1600.0, height);
+                    let (top, bottom) = layout.feed_clip_band();
+                    let dock_top = (height - layout.chrome_bottom).round();
+                    assert_eq!(
+                        bottom, dock_top,
+                        "font {font_size} scale {scale} height {height} left a bottom gap"
+                    );
+                    assert_eq!(top, layout.row_y(0));
+                    assert!(top >= layout.chrome_top.round());
+                    assert!(bottom > top);
+                }
+            }
+        }
     }
 
     /// §3's flight only reads as motion if the card is somewhere no grid row is. The
