@@ -344,6 +344,8 @@ struct TextHarness {
     /// The Motion row under test. Defaults to the shipped chip so every other test keeps
     /// drawing what the product draws.
     new_line: NewLine,
+    /// `Uniforms::new_rows_from` — 0 while a harness draws first appearances.
+    new_rows_from: u32,
     keypress: Keypress,
     commit: Commit,
     duration_scale: f32,
@@ -374,6 +376,7 @@ fn text_harness_at(size: f64) -> Option<TextHarness> {
         cleared: false,
         shape_generation: 0,
         new_line: NewLine::default(),
+        new_rows_from: 0,
         keypress: Keypress::default(),
         commit: Commit::default(),
         duration_scale: 1.0,
@@ -412,8 +415,11 @@ impl TextHarness {
         u.new_line_variant = self.new_line.code();
         u.keypress_variant = self.keypress.code();
         u.duration_scale = self.duration_scale;
-        // The divider `Echo`'s doubled dispatch splits on.
         u.cell_count = cells.len() as u32;
+        // These cells have never been on screen before, so §2's New line owns all of
+        // them. A `Uniforms` default of zero says exactly that, and it is what a fresh
+        // grid's first paint really is — the renderer narrows it per batch.
+        u.new_rows_from = self.new_rows_from;
         let strip = self.atlas.scramble();
         u.scramble_origin = strip.origin;
         u.scramble_cell = strip.cell_uv;
@@ -479,6 +485,17 @@ impl TextHarness {
         self.draw_motion(lines, fg, time_ms, v, 1.0)
     }
 
+    /// Draws the same cells as a **repaint** — a program rewriting rows that are already
+    /// there, which is what `top`'s clock and a list redrawing under an arrow key are.
+    fn draw_repaint(&mut self, lines: &[&str], fg: u32, time_ms: u32, v: NewLine) -> Vec<u8> {
+        self.new_line = v;
+        self.new_rows_from = u32::MAX;
+        let out = self.draw_at(lines, fg, time_ms);
+        self.new_rows_from = 0;
+        self.new_line = NewLine::default();
+        out
+    }
+
     fn draw_motion(
         &mut self,
         lines: &[&str],
@@ -516,6 +533,7 @@ impl TextHarness {
         uniforms.keypress_variant = self.keypress.code();
         uniforms.duration_scale = self.duration_scale;
         uniforms.cell_count = cells.len() as u32;
+        uniforms.new_rows_from = self.new_rows_from;
         let strip = self.atlas.scramble();
         uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
@@ -858,6 +876,48 @@ fn glyph_colour_survives_the_srgb_round_trip() {
 
 // -------------------------------------------------------------------- motion (S3)
 
+/// §2's New line is an event — the output gained a line — and a program repainting rows
+/// that are already there is not that event.
+///
+/// This is the bug the whole signal was rebuilt for. The shader used to decide from a
+/// per-cell flag: `MORPH_SHORT` meant "this position held content before", which was read
+/// as *typed input* and given §4's Keypress row. On any screen that has scrolled once
+/// that is true of every cell, so a command's output animated as if it had been typed,
+/// echo ghost and all — while New line, which owned the other branch, ran almost nowhere.
+///
+/// Now a repaint takes no entrance at all: `top`'s clock, `less` turning a page, a list
+/// redrawing under an arrow key. Nothing arrived, so nothing enters.
+#[test]
+fn a_repaint_takes_no_entrance_however_much_it_changes() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    // Compared against the same cells repainted with the variant *off*, at the same
+    // instant. The glyph morph runs either way and is identical in both, so the only
+    // thing that can differ is the entrance — which is the claim being made.
+    let px = h.draw_repaint(&["MMMM"], fg, 40, NewLine::Off);
+    let baseline = h.total_ink(&px);
+
+    for variant in [NewLine::Slide, NewLine::Stagger, NewLine::Snap, NewLine::Focus] {
+        // The same variant on a line that really arrived is still entering at 40 ms —
+        // otherwise this test would pass against a variant that does nothing at all.
+        let px = h.draw_new_line(&["MMMM"], fg, 40, variant);
+        let arriving = h.total_ink(&px);
+
+        let px = h.draw_repaint(&["MMMM"], fg, 40, variant);
+        let repainted = h.total_ink(&px);
+
+        assert_ne!(arriving, baseline, "{variant:?} does not animate an arrival at 40 ms");
+        assert_eq!(
+            repainted, baseline,
+            "{variant:?}: a repaint animated — nothing arrived, so nothing may enter"
+        );
+    }
+}
+
 /// MOTION_SETTINGS §2. A row that has just appeared ramps up over its variant's own
 /// duration and then stops. Every variant runs entirely from the `time` uniform, which
 /// is §0.1's zero-per-frame-upload requirement.
@@ -1008,145 +1068,6 @@ fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
     h.commit = Commit::default();
 }
 
-/// `Keypress → Echo`: the glyph appears instantly and a warm copy of itself expands and
-/// fades off it.
-///
-/// Not one of `MOTION_SETTINGS.md` §4's six — it is `Keypress.dc.html`'s unshipped
-/// `echo`, added by request. It is the only Keypress variant that draws a **second quad
-/// per cell**, so the things worth pinning are that the ghost exists, that it is larger
-/// than the glyph, and that it leaves nothing behind.
-#[test]
-fn the_echo_ghost_expands_and_then_leaves_no_trace() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-
-    let mut cells = Vec::new();
-    let owned = vec!["M".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    // Typed input, born at t = 0 — the ghost rides the cell's own birth clock.
-    cells[0].flags |= mt_gpu::grid::flags::MORPH_SHORT;
-    cells[0].birth_ms = 0;
-
-    // The settled render, with the ghost long gone.
-    h.keypress = Keypress::Echo;
-    let settled = h.draw_cells(&cells, 4_000);
-
-    // Mid-flight the ghost is on screen, so there is strictly more ink than settled.
-    let flying = h.draw_cells(&cells, 60);
-    assert!(
-        h.total_ink(&flying) > h.total_ink(&settled),
-        "no ghost was drawn: {} ink mid-flight against {} settled",
-        h.total_ink(&flying),
-        h.total_ink(&settled)
-    );
-
-    // §0.3: it ends on the lattice. Past its 220 ms the frame is the plain glyph, and
-    // `Echo` settles on exactly what `Off` draws — the doubled dispatch leaves no
-    // residue once the ghost's alpha reaches zero.
-    h.keypress = Keypress::Off;
-    let plain = h.draw_cells(&cells, 4_000);
-    assert!(
-        settled == plain,
-        "Echo left something behind after the ghost expired"
-    );
-    h.keypress = Keypress::default();
-}
-
-/// Every Keypress chip animates a typed glyph in and settles on the plain render.
-///
-/// Ten now: `MOTION_SETTINGS.md` §4's six plus `Keypress.dc.html`'s four unshipped
-/// explorations. §10's two standing rules apply to all of them — the last frame is the
-/// static render, and `off` is indistinguishable from no motion at all.
-#[test]
-fn every_keypress_variant_arrives_and_settles_on_the_static_render() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-
-    let mut cells = Vec::new();
-    let owned = vec!["M".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    cells[0].flags |= mt_gpu::grid::flags::MORPH_SHORT;
-    cells[0].birth_ms = 0;
-
-    h.keypress = Keypress::Off;
-    let plain = h.draw_cells(&cells, 4_000);
-    let plain_ink = h.total_ink(&plain);
-    assert!(plain_ink > 0, "nothing was drawn at all");
-    assert!(
-        h.draw_cells(&cells, 0) == plain,
-        "`off` animated — §0.6 makes it a real state, not a disabled branch"
-    );
-
-    for variant in [
-        Keypress::Fade,
-        Keypress::Rise,
-        Keypress::Pop,
-        Keypress::Extrude,
-        Keypress::Heat,
-        Keypress::Echo,
-        Keypress::Drop,
-        Keypress::Ink,
-        Keypress::Squeeze,
-    ] {
-        h.keypress = variant;
-        // Early in its own window the glyph is not yet its settled self.
-        let early = h.draw_cells(&cells, 20);
-        assert!(
-            early != plain,
-            "{variant:?} drew the settled glyph on its first frame"
-        );
-        // §10: and the last frame is the static render, exactly.
-        let settled = h.draw_cells(&cells, 4_000);
-        assert!(
-            settled == plain,
-            "{variant:?} did not settle on the static render"
-        );
-    }
-    h.keypress = Keypress::default();
-}
-
-/// §0.6: `off` must be indistinguishable from a terminal that never had motion — and
-/// that has to hold with `Glyph morph` still on, which is the case that regressed once:
-/// the scramble ran on its own clock and ignored the row's chip entirely.
-#[test]
-fn keypress_off_does_not_scramble_even_with_glyph_morph_on() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    h.atlas
-        .build_scramble_strip(h.layout.cell_w, h.layout.cell_h);
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-
-    let mut cells = Vec::new();
-    let owned = vec![".".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    // Typed input, born at t = 0, with the morph pass left enabled.
-    cells[0].flags |= mt_gpu::grid::flags::MORPH_SHORT;
-    cells[0].birth_ms = 0;
-
-    h.keypress = Keypress::Off;
-    let early = h.draw_cells(&cells, 40);
-    let settled = h.draw_cells(&cells, 4_000);
-    h.keypress = Keypress::default();
-
-    assert!(
-        early == settled,
-        "`off` still animated: the frame at 40 ms differs from the settled one"
-    );
-}
-
-/// §9: Duration 0 is not a duration, it is every row set to `off` — so it must be
-/// pixel-identical to the `off` chip rather than merely fast.
 #[test]
 fn duration_zero_is_indistinguishable_from_off() {
     let Some(mut h) = text_harness() else {

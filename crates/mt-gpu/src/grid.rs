@@ -273,6 +273,18 @@ pub struct Uniforms {
     /// When the command was committed. The cells' own `birth_ms` is when they were
     /// *typed*, which is a different and much older clock.
     pub commit_ms: u32,
+    /// The first visible row of the run that **arrived** in the batch stamped
+    /// `new_rows_ms`, or `u32::MAX` when nothing arrived.
+    ///
+    /// `MOTION_SETTINGS.md` §2's New line is an event — the output gained a line — and
+    /// this is the only place that event is expressed. The per-cell flags cannot: a
+    /// `MORPH_SHORT` cell is one whose position held content before, which on any screen
+    /// that has scrolled once is every cell, output included. Rows below this one had
+    /// their content replaced, and a repaint is not an arrival.
+    pub new_rows_from: u32,
+    /// The batch that brought them, matched against the cells' own `birth_ms` so a row
+    /// that arrived earlier and has since scrolled up cannot re-enter.
+    pub new_rows_ms: u32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -974,8 +986,9 @@ mod tests {
         // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
         // and a shorter Rust struct would leave the shader reading past the binding.
         // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields,
-        // 184 with the echo divider. Still inside the ≤ 256 byte budget the doc claims.
-        assert_eq!(size_of::<Uniforms>(), 184);
+        // 184 with the echo divider, 192 once §2's New line got the run of rows that
+        // actually arrived. Still inside the ≤ 256 byte budget the doc claims.
+        assert_eq!(size_of::<Uniforms>(), 192);
         assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
@@ -1014,6 +1027,9 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, commit_variant), 168);
         assert_eq!(offset_of!(Uniforms, cell_count), 172);
         assert_eq!(offset_of!(Uniforms, commit_ms), 176);
+        assert_eq!(offset_of!(Uniforms, new_rows_from), 180);
+        assert_eq!(offset_of!(Uniforms, new_rows_ms), 184);
+        assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
     }
 
     #[test]

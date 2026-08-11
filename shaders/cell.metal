@@ -64,6 +64,8 @@ struct Uniforms {
     uint   commitVariant;
     uint   cellCount;       // splits a doubled draw into ghosts and real glyphs
     uint   commitMs;        // when the command was committed, not when it was typed
+    uint   newRowsFrom;     // first visible row of the run that arrived; ~0u for none
+    uint   newRowsMs;       // the batch that brought them
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -958,9 +960,11 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // Doubling the *draw* rather than the buffer is what keeps this free: the instance
     // data is read at `cellIndex`, which is always in range, so no extra bytes are
     // uploaded and every other variant dispatches exactly what it always did.
-    const bool doubled = (U.keypressVariant == KP_ECHO);
-    const bool isEcho = doubled && iid < U.cellCount;
-    const uint cellIndex = (doubled && !isEcho) ? iid - U.cellCount : iid;
+    // The echo's doubled draw is gone from this pass. §4's Keypress is about *typed
+    // input*, and typed input is not on this grid any more — it lives in the dock, whose
+    // own echo is one extra `UiGlyphInstance`. Everything that used to reach the doubled
+    // path here was a program repainting.
+    const uint cellIndex = iid;
 
     CellInstance ci = cells[cellIndex];
     GlyphEntry g = glyphs[ci.glyph & 0x00FFFFFFu];
@@ -998,9 +1002,22 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     float revealScale = (ri.packed & RF_OUTPUT) ? clamp(U.revealScale, 0.24, 1.0) : 1.0;
 
-    // Which Motion row owns this cell's arrival. A short morph is typed input and
-    // in-place update — the Keypress row (§4); everything else is output — New line (§2).
-    bool typed = (ci.flags & CF_MORPH_SHORT) != 0;
+    // Which Motion row owns this cell's arrival, and there is only one left that can:
+    // §2's New line. §4's Keypress belongs to typed input, which is drawn by the dock.
+    //
+    // `arrived` is an *event*, not a diff. It used to be `MORPH_SHORT` — "this cell
+    // position held content before" — which reads as typed input only by accident: on
+    // any screen that has scrolled once it is true of every cell, so the whole of a
+    // command's output took the Keypress row, echo ghost included, and New line ran
+    // almost nowhere. Measured on a plain `hello world` after one screenful: ten cells
+    // of `MORPH_SHORT`, none of `MORPH`.
+    //
+    // A line arrives when it takes a place the output has never occupied. The renderer
+    // works that out from the terminal's high-water line and hands over the run of rows
+    // and the batch that brought them; a repaint of a row that is already there — `top`'s
+    // clock, a list redrawing under an arrow key, `less` turning a page — matches
+    // neither and gets no entrance at all, because nothing arrived.
+    bool arrived = row >= U.newRowsFrom && ci.birthMs >= U.newRowsMs;
     float s = max(U.durationScale, 0.0);
 
     // §3: the row that just left the input card. It is the prompt row of the newest
@@ -1019,35 +1036,13 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     float shear = 0.0;
     Entrance e = entranceIdentity();
-    bool ghost = false;
 
-    if (isEcho) {
-        // The expanding ghost. It is a copy of a glyph that has *already arrived*, so it
-        // rides the cell's own birth clock and takes none of the entrance geometry —
-        // scaling one is not the same as scaling the other.
-        float p = saturate(age / (KP_ECHO_DURATION * max(s, 1e-4)));
-        if (!typed || s <= 0.0 || p >= 1.0) {
-            out.position = offscreen();
-            out.uv = 0.0;
-            out.scrambleUvA = 0.0;
-            out.scrambleUvB = 0.0;
-            out.scrambleFrameMix = 0.0;
-            out.scrambleMix = 0.0;
-            out.glow = 0.0;
-            out.soften = 0.0;
-            out.color = 0.0;
-            return out;
-        }
-        e.scale = float2(mix(1.0, KP_ECHO_SCALE, p));
-        e.alpha = KP_ECHO_ALPHA * (1.0 - p);
-        ghost = true;
-    } else if (committing) {
+    if (committing) {
         // Commit owns this row for the length of the flight: its cells were typed long
         // ago, so their own entrance has already finished and would contribute nothing.
         e = commitEntrance(U, commitAge, col, s, shear);
-    } else if (s > 0.0) {
-        e = typed ? keypressEntrance(U, age, s)
-                  : newLineEntrance(U, age, col, s, revealScale);
+    } else if (arrived && s > 0.0) {
+        e = newLineEntrance(U, age, col, s, revealScale);
     }
     alpha = e.alpha;
     // §2 `Recede`: the newest line is defined by every other row stepping back.
@@ -1062,13 +1057,15 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // scrambles for 130 ms before resolving is plainly distinguishable. `Glyph morph`
     // stays a separate toggle because it can be turned off *within* a variant — it
     // subtracts from the entrance, it never adds one back.
-    bool rowAnimates = typed ? (U.keypressVariant != KP_OFF)
-                             : (U.newLineVariant != NL_OFF);
+    // The scramble is the glyph-*substitution* half of an entrance. A row that arrived
+    // only scrambles if it has an entrance to compose with; a repaint has none, and its
+    // scramble is `FX_MORPH`'s alone — which is what the toggle has always been named
+    // for, and what makes a digit changing in `top` still resolve the way it does today.
+    bool rowAnimates = arrived ? (U.newLineVariant != NL_OFF) : true;
     bool morphing = (ci.flags & (CF_MORPH | CF_MORPH_SHORT))
         && (U.flagsMask & FX_MORPH)
         && rowAnimates
         && !committing   // a row in flight is being carried, not re-resolved
-        && !ghost        // the ghost copies the resolved glyph, never the scramble
         && s > 0.0
         && age < morphEnd * s;
 
@@ -1156,17 +1153,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (e.warm > 0.0) {
         // §4 `Heat`: `#ffd0a2 → theme.fg`. Mixed in linear, because `fg` already is.
         fg.rgb = mix(fg.rgb, srgbToLinear(KP_HEAT_COLOR), e.warm);
-    }
-    if (ghost) {
-        // The ghost is its own colour, not a tint of the cell's — a warm copy expanding
-        // off the glyph, per the exploration.
-        //
-        // Deviation, recorded: the exploration calls it an *additive* quad. This pass
-        // blends premultiplied over, and a per-draw blend state would mean a second
-        // pipeline for one variant. On the dark backgrounds this terminal ships, a bright
-        // warm quad at falling alpha reads the same; on a light theme it will read softer
-        // than the reference.
-        fg = float4(srgbToLinear(KP_ECHO_COLOR), 1.0);
     }
     float depth = semanticDepth(U, ri);
     if (depth > 0.0) {
