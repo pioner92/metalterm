@@ -4440,6 +4440,81 @@ mod tests {
         );
     }
 
+    /// The other half of the decay: that the characters the diff found actually reach
+    /// the pool, at the dock's own coordinates and carrying their own glyphs.
+    ///
+    /// `only_an_edit_scatters_characters_not_a_line_being_replaced` covers *which*
+    /// characters. This covers what happens to them, which is the half that could not be
+    /// confirmed by eye — a 400 ms effect cannot be caught by a screenshot taken seconds
+    /// later, and the window cannot be typed into while it is being photographed.
+    #[test]
+    fn a_deleted_character_reaches_the_decay_pool_at_the_docks_own_pen() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        let report = |text: &str| {
+            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
+        };
+        session.term_mut().advance(b"\x1b]133;A\x07", 0);
+        session.term_mut().advance(&report("echo hi"), 0);
+        renderer.session = Some(session);
+        renderer.diff_dock_text();
+        assert!(renderer.dock_is_input(), "the dock is not the input surface");
+
+        // One Backspace.
+        renderer.session.as_mut().unwrap().term_mut().advance(&report("echo h"), 0);
+        renderer.diff_dock_text();
+        assert_eq!(renderer.dock_removed, vec![('i', 6)]);
+
+        // Draw the dock, which is where the scatter is spawned from — it needs the pen
+        // and the face the character was actually drawn with.
+        let before = renderer.decay.particles().len();
+        let atlas = Rc::clone(&renderer.atlas_handle.atlas);
+        {
+            let mut atlas = atlas.borrow_mut();
+            renderer.draw_input_dock(&mut atlas, 1.0);
+        }
+        let spawned = &renderer.decay.particles()[before..];
+        assert!(!spawned.is_empty(), "the deleted character scattered nothing");
+        assert!(
+            renderer.dock_removed.is_empty(),
+            "the removal was not spent, so it would scatter again next repaint"
+        );
+
+        let geometry = renderer.dock_geometry.expect("the dock drew no geometry");
+        // Where the `i` of `echo hi` stood: seven characters along the run.
+        let expected = geometry.text_x + 6.0 * geometry.cell;
+        let (lo, hi) = (expected - geometry.cell, expected + 2.0 * geometry.cell);
+        for particle in spawned {
+            let x = f64::from(particle.origin[0]);
+            assert!(
+                x >= lo && x <= hi,
+                "a fragment landed at {x}, outside the character's own cell ({lo}..{hi})"
+            );
+            assert!(
+                f64::from(particle.origin[1]) >= geometry.row_top - geometry.row_h,
+                "a fragment landed above the dock's row"
+            );
+        }
+        assert!(
+            spawned.iter().any(|p| p.glyph != 0),
+            "no fragment carried the glyph — the ghost would be untextured"
+        );
+
+        // And the pool was told to keep drawing for as long as they live.
+        assert!(renderer.decay.live_until > 1.0, "the pool was not kept alive");
+    }
+
     /// The decay is driven by what left the *buffer*, not by cells changing on screen —
     /// the shell's echo of this line is hidden, so there are no visible cells to come
     /// apart. And it is gated: past a handful of characters the line was not edited, it
