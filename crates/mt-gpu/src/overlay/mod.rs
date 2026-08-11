@@ -286,6 +286,11 @@ impl Overlay {
             return None;
         }
         let rect = self.panel_rect(viewport, scale);
+        // The find card's rect is whatever the last draw recorded; before the first one
+        // it has no bounds, and a click then means nothing rather than "outside".
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return None;
+        }
         self.touch();
         if !contains(rect, point) {
             self.close();
@@ -371,8 +376,38 @@ impl Overlay {
     pub fn panel_rect(&self, viewport: [f64; 2], scale: f64) -> Rect {
         match self.kind {
             Kind::Settings => settings::panel_rect(viewport, scale),
+            // The find card is measured by the draw — its height comes from the kit's
+            // text metrics, which a hit test has no access to. Falling through to the
+            // palette's centred rect here is what made the three switches unclickable
+            // and a click *on* the card dismiss it.
+            Kind::Find => self.find.panel(),
             _ => palette::panel_rect(viewport, scale, self.palette.content_pt()),
         }
+    }
+
+    /// Text arriving from the clipboard rather than the keyboard.
+    ///
+    /// Returns what the surface wants run, as [`Self::key`] does. The settings screen has
+    /// no field to paste into; both panels that do take the first line and nothing else.
+    pub fn paste(&mut self, text: &str, now: f64) -> Option<Action> {
+        if !self.has_focus() {
+            return None;
+        }
+        let action = match self.kind {
+            Kind::Find => self.find.paste(text).map(Action::Find),
+            Kind::Palette => {
+                // Per character, because filtering the catalogue is what a keystroke
+                // does here anyway — and unlike a buffer search it costs no screen scan.
+                let line = text.split(['\n', '\r']).next().unwrap_or_default();
+                for c in line.chars().filter(|c| !c.is_control()) {
+                    self.palette.key(Key::Char(c), Mods::default(), now);
+                }
+                None
+            }
+            Kind::Settings | Kind::None => None,
+        };
+        self.touch();
+        action
     }
 
     /// Draws the whole layer into `list`: the scrim over the session, then the panel.

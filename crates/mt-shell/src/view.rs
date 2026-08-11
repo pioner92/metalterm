@@ -451,7 +451,17 @@ define_class!(
 
                 // A panel scrolls its own list. The session behind it keeps its position,
                 // which is the same promise `esc` makes about the caret.
-                if iv.renderer.borrow().overlay_has_focus() {
+                //
+                // The find card is the exception, and for the same reason it draws no
+                // scrim: the user is reading the matches behind it. It has nothing to
+                // scroll of its own, so swallowing the wheel only froze the buffer they
+                // were searching.
+                let panel_owns_wheel = {
+                    let renderer = iv.renderer.borrow();
+                    renderer.overlay_has_focus()
+                        && renderer.overlay_kind() != mt_gpu::OverlayKind::Find
+                };
+                if panel_owns_wheel {
                     let lines = if event.hasPreciseScrollingDeltas() {
                         raw / 16.0
                     } else {
@@ -905,6 +915,27 @@ impl TerminalView {
         pasteboard.setString_forType(&NSString::from_str(&text), string_type);
     }
 
+    /// `⌘V` while a panel owns the keyboard: the text belongs to its field, not to the
+    /// session behind it. Returns whether the panel took it.
+    fn paste_into_overlay(&self) -> bool {
+        if !self.ivars().renderer.borrow().overlay_has_focus() {
+            return false;
+        }
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // SAFETY: AppKit initializes this process-wide constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        let Some(text) = pasteboard.stringForType(string_type) else {
+            // Nothing to paste, but the chord still belonged to the panel: letting it
+            // fall through would close it and paste into the shell.
+            return true;
+        };
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .overlay_paste(&text.to_string(), current_time());
+        true
+    }
+
     fn paste_clipboard(&self) {
         let pasteboard = NSPasteboard::generalPasteboard();
         // SAFETY: AppKit initializes this process-wide constant.
@@ -1053,6 +1084,19 @@ impl TerminalView {
                 self.sync_mouse_moved_events();
                 return;
             }
+        }
+
+        // `⌘V` into an open panel's field. Before `on_overlay_key`, which has no
+        // clipboard and would pass the chord through — closing the panel and pasting
+        // into the shell behind it.
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && chars.eq_ignore_ascii_case("v")
+            && self.paste_into_overlay()
+        {
+            return;
         }
 
         // Everything else reaches the panel first while it has the keyboard — that is
@@ -1546,15 +1590,17 @@ fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
             // A chord's *letter* still has to reach the panel — `⌘⇧R` is a settings
             // binding — so the character is read from the unmodified string when a
             // modifier is down and from the typed one otherwise.
-            let text = if flags
-                .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
-            {
-                event.charactersIgnoringModifiers()
-            } else {
-                event.characters()
-            };
-            let c = text?.to_string().chars().next()?;
-            Key::Char(c.to_ascii_lowercase())
+            //
+            // The fold is part of that: a chord is matched against a lower-case letter,
+            // so `⌘⇧R` arrives as `r`. Typed text is *not* folded — folding it meant the
+            // find field could never hold a capital, which is exactly what the `Aa`
+            // switch exists to distinguish.
+            if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
+                let c = event.charactersIgnoringModifiers()?.to_string().chars().next()?;
+                return Some(Key::Char(c.to_ascii_lowercase()));
+            }
+            let c = event.characters()?.to_string().chars().next()?;
+            Key::Char(c)
         }
     };
     Some(key)

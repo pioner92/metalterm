@@ -900,6 +900,18 @@ impl Renderer {
         (outcome, shell)
     }
 
+    /// Clipboard text for the open panel — `⌘V` into the find field.
+    ///
+    /// One append and one search however long the text is, rather than a keystroke per
+    /// character: each of those would run a full screen scan.
+    pub fn overlay_paste(&mut self, text: &str, now: f64) {
+        let Some(action) = self.overlay.paste(text, now) else {
+            self.pacer.note_activity(now);
+            return;
+        };
+        self.perform(action, now);
+    }
+
     /// A click in the overlay, in device pixels. Outside the panel it dismisses.
     pub fn overlay_click(&mut self, point: [f64; 2], now: f64) -> Option<ShellAction> {
         let viewport = self.layout.viewport;
@@ -1027,9 +1039,24 @@ impl Renderer {
         use overlay::find::FindAction;
         match what {
             FindAction::Requery => {
-                self.search_options = self.overlay.find.options();
+                let options = self.overlay.find.options();
+                let options_changed = options != self.search_options;
+                self.search_options = options;
                 let query = self.overlay.find.query().to_string();
                 self.set_search_query(&query, now);
+                if options_changed {
+                    // A switch changes the result set without changing the query, and
+                    // `set_search_query` short-circuits on an identical string. Without
+                    // this, toggling `regex` with nothing currently matching re-ran
+                    // nothing at all — `step_match` returns early on an empty set — and
+                    // toggling it with matches up re-washed them while the recoloured
+                    // glyphs stayed on the old set, because only a query change marked
+                    // the grid dirty.
+                    self.current_match = None;
+                    self.rebuild_overlays();
+                    self.grid_dirty = true;
+                    self.pacer.note_activity(now);
+                }
                 // Step onto the first hit as the query is typed, so the view follows
                 // what is being searched for rather than waiting for a ⏎.
                 self.step_match(0, now);
@@ -2871,8 +2898,12 @@ impl Renderer {
         // The first `next` lands on the first match rather than the second — stepping
         // from "nothing selected" has to mean "take the first one", or the opening press
         // silently skips a hit.
+        //
+        // `>= 0`, not `> 0`: a requery steps by *zero* to land on a hit as the query is
+        // typed, and from "nothing selected" that fell into the backwards arm below —
+        // so every keystroke marked the last match on screen and the card read `12/12`.
         let index = match self.current_match {
-            None if delta > 0 => 0,
+            None if delta >= 0 => 0,
             None => total - 1,
             Some(current) => {
                 let step = current as isize + delta;
@@ -4103,6 +4134,8 @@ mod selection_tests {
     fn the_first_step_lands_on_the_first_match() {
         assert_eq!(step_from(None, 1, 5), 0);
         assert_eq!(step_from(None, -1, 5), 4);
+        // A requery steps by zero: typing must mark the *first* hit, not the last.
+        assert_eq!(step_from(None, 0, 5), 0);
     }
 
     #[test]
@@ -4117,7 +4150,7 @@ mod selection_tests {
     /// the load-bearing part: a plain `%` on a negative step gives a negative index.
     fn step_from(current: Option<usize>, delta: isize, total: usize) -> usize {
         match current {
-            None if delta > 0 => 0,
+            None if delta >= 0 => 0,
             None => total - 1,
             Some(current) => (current as isize + delta).rem_euclid(total as isize) as usize,
         }

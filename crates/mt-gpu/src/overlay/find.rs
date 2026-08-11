@@ -64,6 +64,14 @@ pub struct FindUi {
     total: usize,
     current: Option<usize>,
     hits: Vec<(Rect, Switch)>,
+    /// The card as it was last drawn, including the open curve's translate.
+    ///
+    /// Recorded rather than recomputed: the height needs the kit's text metrics, and the
+    /// overlay's hit test has no kit. Sharing one rect with the draw is also the only way
+    /// the switch rects below it and the panel's own bounds can agree — hit-testing the
+    /// *palette's* rect is what made the three chips unclickable and a click on the card
+    /// dismiss it.
+    panel: Rect,
 }
 
 impl Default for FindUi {
@@ -81,7 +89,15 @@ impl FindUi {
             total: 0,
             current: None,
             hits: Vec::new(),
+            panel: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
         }
+    }
+
+    /// The card as it was last drawn. Zero-sized until the first draw, which the overlay
+    /// reads as "nothing to hit yet" rather than as a click outside the panel.
+    #[must_use]
+    pub(super) const fn panel(&self) -> Rect {
+        self.panel
     }
 
     #[must_use]
@@ -134,6 +150,38 @@ impl FindUi {
                 self.toggle(switch);
                 return (KeyOutcome::Consumed, Some(FindAction::Requery));
             }
+            match key {
+                // `⌘G` / `⇧⌘G` are the same walk as `↑ ↓`, and the panel keeps the
+                // keyboard through them. Letting them pass through closed the panel and
+                // *then* stepped, so the chord every find bar binds to "next" dismissed
+                // the field it was typed into.
+                Key::Char('g') => {
+                    let delta = if mods.shift { -1 } else { 1 };
+                    return (KeyOutcome::Consumed, Some(FindAction::Step(delta)));
+                }
+                // `⌘⌫` clears the query. Passing it through reached `keys::encode`, which
+                // reads `⌘⌫` as Ctrl-U — so the chord wiped the *shell's* input line on
+                // its way out of a field the user was editing.
+                Key::Backspace => {
+                    let changed = !self.query.is_empty();
+                    self.query.clear();
+                    return (
+                        KeyOutcome::Consumed,
+                        changed.then_some(FindAction::Requery),
+                    );
+                }
+                _ => {}
+            }
+        }
+        // `⌥⌫` deletes the last word, for the same reason: unhandled it became `ESC DEL`
+        // at the prompt behind the panel.
+        if mods.option && !mods.command && !mods.control && key == Key::Backspace {
+            let before = self.query.len();
+            self.delete_word();
+            return (
+                KeyOutcome::Consumed,
+                (self.query.len() != before).then_some(FindAction::Requery),
+            );
         }
         if !mods.plain() {
             return (KeyOutcome::PassThrough, None);
@@ -159,6 +207,29 @@ impl FindUi {
             // through would close itself mid-query.
             _ => (KeyOutcome::Consumed, None),
         }
+    }
+
+    /// Drops the trailing run of spaces and then the word before it, as readline does.
+    fn delete_word(&mut self) {
+        while self.query.ends_with(' ') {
+            self.query.pop();
+        }
+        while !self.query.is_empty() && !self.query.ends_with(' ') {
+            self.query.pop();
+        }
+    }
+
+    /// `⌘V`. One append and one search, however long the text is — a paste delivered as
+    /// keystrokes would run a full screen scan per character.
+    ///
+    /// A newline ends the query: the clipboard often holds a whole line, and the rest of
+    /// it is not something a one-line field can show.
+    pub(super) fn paste(&mut self, text: &str) -> Option<FindAction> {
+        let text = text.split(['\n', '\r']).next().unwrap_or_default();
+        let before = self.query.len();
+        self.query
+            .extend(text.chars().filter(|c| !c.is_control()));
+        (self.query.len() != before).then_some(FindAction::Requery)
     }
 
     fn toggle(&mut self, switch: Switch) {
@@ -202,6 +273,9 @@ impl FindUi {
 
     pub fn draw(&mut self, kit: &mut Kit, rect: Rect, opacity: f64, scale: f64) {
         self.hits.clear();
+        // The rect the chips below are measured against, so a click lands on what was
+        // drawn — the open curve's translate included.
+        self.panel = rect;
         controls::panel(kit, rect, PANEL_RADIUS_PT, opacity, scale);
 
         let pad = PANEL_PAD_PT * scale;
@@ -312,9 +386,71 @@ impl FindUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elements::kit::{DrawList, Metrics, UiFaces};
+    use mt_atlas::{Atlas, FontSet};
+    use mt_core::default_theme;
 
     fn ui() -> FindUi {
         FindUi::new()
+    }
+
+    const SCALE: f64 = 2.0;
+    const VIEWPORT: [f64; 2] = [1600.0, 1000.0];
+
+    /// Lays the card out exactly as the overlay does, and returns where it landed.
+    fn draw(ui: &mut FindUi) -> Rect {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        let rect = ui.panel_rect(&mut kit, VIEWPORT, SCALE);
+        ui.draw(&mut kit, rect, 1.0, SCALE);
+        rect
+    }
+
+    /// The card records the rect it was drawn at, and the switches sit inside it.
+    ///
+    /// The overlay hit-tests that rect. It used to fall back to the *palette's* — a
+    /// centred panel nowhere near this card — so every click on a switch missed and a
+    /// click on the card itself was read as "outside" and dismissed it.
+    #[test]
+    fn a_click_lands_on_the_switch_it_was_drawn_over() {
+        let mut ui = ui();
+        let rect = draw(&mut ui);
+        assert_eq!(ui.panel(), rect, "the card did not record where it was drawn");
+        assert!(
+            (rect.right() - (VIEWPORT[0] - PANEL_INSET_PT * SCALE)).abs() < 0.5,
+            "the card is not against the right edge"
+        );
+
+        let (chip, switch) = *ui.hits.first().expect("no switch was drawn");
+        assert_eq!(switch, Switch::Case);
+        assert!(
+            super::super::contains(rect, [chip.x + chip.w / 2.0, chip.y + chip.h / 2.0]),
+            "a switch was drawn outside the card the overlay hit-tests"
+        );
+        assert_eq!(
+            ui.click([chip.x + chip.w / 2.0, chip.y + chip.h / 2.0]),
+            Some(FindAction::Requery)
+        );
+        assert!(ui.options().case, "clicking `Aa` did not toggle it");
+
+        // And the middle of the screen — where the palette's rect reaches — is not the
+        // card: a click there must not be delivered to a switch.
+        let palette_centre = [VIEWPORT[0] / 2.0, rect.bottom() + 100.0 * SCALE];
+        assert!(!super::super::contains(rect, palette_centre));
+        assert_eq!(ui.click(palette_centre), None);
+    }
+
+    /// Before the first draw the card has no bounds. The overlay reads that as "no hit
+    /// yet" rather than as a click outside it.
+    #[test]
+    fn an_undrawn_card_has_no_bounds() {
+        let ui = ui();
+        assert_eq!(ui.panel().w, 0.0);
+        assert_eq!(ui.panel().h, 0.0);
     }
 
     /// Typing edits the query and asks for a re-run; backspace on an empty query asks
@@ -368,6 +504,52 @@ mod tests {
         // And back off again.
         ui.key(Key::Char('c'), mods);
         assert!(!ui.options().case);
+    }
+
+    /// `⌘G` / `⇧⌘G` walk the matches and the panel keeps the keyboard.
+    ///
+    /// They used to pass through: the overlay closed behind an unhandled chord and the
+    /// window's own `⌘G` then stepped — so the chord that means "next match" dismissed
+    /// the field it was typed into.
+    #[test]
+    fn command_g_walks_without_closing_the_panel() {
+        let mut ui = ui();
+        let command = Mods { command: true, ..Mods::default() };
+        assert_eq!(ui.key(Key::Char('g'), command), (KeyOutcome::Consumed, Some(FindAction::Step(1))));
+        let back = Mods { shift: true, ..command };
+        assert_eq!(ui.key(Key::Char('g'), back), (KeyOutcome::Consumed, Some(FindAction::Step(-1))));
+    }
+
+    /// `⌘⌫` clears the query and `⌥⌫` takes the last word — both stay in the panel.
+    ///
+    /// Unhandled, they reached `keys::encode` behind it: `⌘⌫` is Ctrl-U, which wipes the
+    /// *shell's* input line, and `⌥⌫` deletes a word of it.
+    #[test]
+    fn the_delete_chords_edit_the_query_rather_than_the_shell() {
+        let mut ui = ui();
+        for c in "find the texel".chars() {
+            ui.key(Key::Char(c), Mods::default());
+        }
+        let option = Mods { option: true, ..Mods::default() };
+        assert_eq!(ui.key(Key::Backspace, option), (KeyOutcome::Consumed, Some(FindAction::Requery)));
+        assert_eq!(ui.query(), "find the ");
+
+        let command = Mods { command: true, ..Mods::default() };
+        assert_eq!(ui.key(Key::Backspace, command), (KeyOutcome::Consumed, Some(FindAction::Requery)));
+        assert_eq!(ui.query(), "");
+        // Nothing left to delete: still the panel's key, still no search to re-run.
+        assert_eq!(ui.key(Key::Backspace, command), (KeyOutcome::Consumed, None));
+        assert_eq!(ui.key(Key::Backspace, option), (KeyOutcome::Consumed, None));
+    }
+
+    /// `⌘V` appends in one go, and stops at the first line break.
+    #[test]
+    fn a_paste_appends_one_line_and_searches_once() {
+        let mut ui = ui();
+        ui.key(Key::Char('a'), Mods::default());
+        assert_eq!(ui.paste("texel\nsize"), Some(FindAction::Requery));
+        assert_eq!(ui.query(), "atexel");
+        assert_eq!(ui.paste(""), None, "an empty paste re-ran the search");
     }
 
     /// ⏎ and ↑/↓ walk the matches, in both directions.
