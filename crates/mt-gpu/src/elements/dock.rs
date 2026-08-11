@@ -50,9 +50,10 @@ pub struct Dock<'a> {
     /// keystroke that inserted exactly one character — a paste is not a keypress, and §6
     /// gives a space no echo.
     pub echo: Option<char>,
-    /// Where that character sits in the **visible** run, for §4's entrance. Separate
-    /// from `echo` because `Echo` is one variant of nine and the other eight animate the
-    /// glyph itself rather than a duplicate of it.
+    /// Where that character sits in the full buffer, for §4's entrance. `draw` resolves
+    /// it against the visible window; keeping it absolute is what lets the renderer use
+    /// the edit report's index directly. Separate from `echo` because `Echo` is one
+    /// variant of nine and the other eight animate the glyph itself.
     pub typed: Option<usize>,
     /// Whether §3's commit flight is still in the air. The dock clears the instant it
     /// starts, so without this the hint flashes in under the command that is still
@@ -236,12 +237,17 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
     let run = &flat[visible.clone()];
+    let hidden_chars = flat[..visible.start].chars().count();
 
     // §4 runs on the character that just landed, and on nothing else — the rest of the
     // line settled long ago. So the run is split around it: everything before, the
     // character itself carrying the entrance, everything after. Three runs at most, on
     // one line of chrome.
-    match model.typed.and_then(|at| split_at_char(run, at)) {
+    match model
+        .typed
+        .and_then(|at| at.checked_sub(hidden_chars))
+        .and_then(|at| split_at_char(run, at))
+    {
         Some((head, ch, tail)) => {
             let mut x = text_x;
             x += kit.text(head, [x, text_y], text_pt, TEXT_WEIGHT, fg);
@@ -544,6 +550,36 @@ mod tests {
             list.glyphs.len() < 4000,
             "the whole buffer was drawn instead of a window onto it"
         );
+    }
+
+    #[test]
+    fn a_typed_character_keeps_its_animation_after_the_front_is_windowed_off() {
+        let command: String = std::iter::repeat_n('x', 400).collect();
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            draw(
+                &mut kit,
+                Rect { x: 0.0, y: 0.0, w: 600.0, h: 48.0 * SCALE },
+                &Dock {
+                    command: &command,
+                    cursor: command.chars().count(),
+                    typed: Some(command.chars().count() - 1),
+                    now_ms: 91,
+                    ..Dock::default()
+                },
+            );
+        }
+        let typed = list
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.anim == crate::uitext::ui_anim::KEYPRESS)
+            .expect("windowing discarded the typed glyph's animation");
+        assert_eq!(typed.birth_ms, 91);
     }
 
     /// The window is arithmetic on character widths, so it can be checked exactly.

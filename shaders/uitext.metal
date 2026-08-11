@@ -263,7 +263,13 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
             warm = k.warm;
         }
     } else if (g.anim == UI_ANIM_ECHO) {
-        const float t = float(U.timeMs - g.birthMs) / ECHO_MS;
+        // Echo is a Keypress variant too: it must obey the selected chip, the shared
+        // Duration and Reduce Motion. The real glyph is already underneath, so at zero
+        // duration the correct static result is simply no duplicate.
+        if (U.keypressVariant != KP_ECHO || U.durationScale <= 0.0) {
+            return offscreen();
+        }
+        const float t = float(U.timeMs - g.birthMs) / (ECHO_MS * U.durationScale);
         if (t >= 1.0) {
             return offscreen();
         }

@@ -154,6 +154,12 @@ pub struct Cursor {
     /// Seconds since the current move began. `Warp` and `Beam` are keyframed rather than
     /// chased, so they need a clock the exponential variants do not.
     elapsed: f64,
+    /// `Arc`'s visual displacement from the straight eased path.
+    ///
+    /// Kept separate from `pos`: feeding last frame's bow back into the next chase makes
+    /// the displacement accumulate, so a declared 0.35-cell arc can drift several cells
+    /// off its row before it recovers.
+    arc_offset_y: f64,
 }
 
 /// The exploration's own curves for `Warp`, in closed form.
@@ -221,6 +227,7 @@ impl Cursor {
             origin: [0.0, 0.0],
             trail: Vec::new(),
             elapsed: 0.0,
+            arc_offset_y: 0.0,
         }
     }
 
@@ -228,11 +235,22 @@ impl Cursor {
         if variant != self.variant {
             // §0.4: a variant change retargets from the current value. Only the state the
             // old variant owned is dropped, so the caret never jumps on the swap.
+            self.pos[1] += self.arc_offset_y;
+            self.arc_offset_y = 0.0;
             self.spring_vel = [0.0, 0.0];
             self.trail.clear();
         }
         self.variant = variant;
         self.scale = scale;
+        if scale <= 0.0 {
+            // Duration 0 is Snap for the whole row, including body/trail effects. Leaving
+            // these live produced one last squash frame and phosphor ghosts after the
+            // caret itself had already snapped.
+            self.arc_offset_y = 0.0;
+            self.spring_vel = [0.0, 0.0];
+            self.velocity = [0.0, 0.0];
+            self.trail.clear();
+        }
     }
 
     /// §5's two keyframed variants run on their own windows rather than on the chase.
@@ -313,14 +331,14 @@ impl Cursor {
     /// Empty for every other variant, so the caller's draw loop costs nothing when the
     /// row is not on one of the two trailing paths.
     pub fn trail(&self) -> &[([f64; 2], f32)] {
-        &self.trail
+        if self.scale <= 0.0 { &[] } else { &self.trail }
     }
 
     /// §5's `Squash`: the stretch along the direction of travel, area-preserved, so the
     /// caret thins as it lengthens. `(along, across)` as multipliers of the caret rect.
     #[must_use]
     pub fn squash(&self, thin_caret: bool) -> (f64, f64) {
-        if self.variant != CursorMotion::Squash {
+        if self.variant != CursorMotion::Squash || self.scale <= 0.0 {
             return (1.0, 1.0);
         }
         let speed = self.velocity[0].abs().max(self.velocity[1].abs());
@@ -344,6 +362,11 @@ impl Cursor {
             // The distance tests in §5 are measured from where this move started, not
             // from the caret's live position — mid-flight the two disagree, and using the
             // live one would make `Arc` drop to `Ease` partway through its own arc.
+            // Bake Arc's current visual position into the new path. A retarget begins
+            // exactly where the user saw the caret, without carrying the old bow into
+            // the new move or jumping back to its hidden straight path.
+            self.pos[1] += self.arc_offset_y;
+            self.arc_offset_y = 0.0;
             self.origin = self.pos;
             self.elapsed = 0.0;
         }
@@ -361,12 +384,13 @@ impl Cursor {
 
     /// Advances the caret path and the blink. `dt` is clamped by the caller.
     pub fn update(&mut self, now: f64, dt: f64, blink_phase: f32, blink_enabled: bool) {
-        let before = self.pos;
+        let before = self.position();
         self.elapsed += dt;
         self.advance(dt);
+        let after = self.position();
         if dt > 0.0 {
             for axis in 0..2 {
-                self.velocity[axis] = (self.pos[axis] - before[axis]) / dt;
+                self.velocity[axis] = (after[axis] - before[axis]) / dt;
             }
         }
         self.advance_trail(before, dt);
@@ -388,6 +412,7 @@ impl Cursor {
     /// no per-move state, and its settle time scales with distance. The 140 ms in the
     /// design is the upper bound on perceived settle, not the law.
     fn advance(&mut self, dt: f64) {
+        self.arc_offset_y = 0.0;
         // §9 at 0 ms, and `Snap`: the caret is simply at the new column next frame.
         if self.variant == CursorMotion::Snap || self.scale <= 0.0 {
             self.pos = [f64::from(self.target[0]), f64::from(self.target[1])];
@@ -396,7 +421,7 @@ impl Cursor {
         }
 
         if self.variant == CursorMotion::Spring && self.jump_cols() >= SPRING_MIN_COLS {
-            self.advance_spring(dt);
+            self.advance_spring(dt / self.scale.max(0.05));
             return;
         }
 
@@ -445,7 +470,7 @@ impl Cursor {
                 let travelled = ((self.pos[0] - self.origin[0]) / span).clamp(0.0, 1.0);
                 // A half-sine: zero at both ends, so the caret still lands exactly on the
                 // lattice (§0.3) however far it bowed in the middle.
-                self.pos[1] -= (travelled * std::f64::consts::PI).sin() * 0.35;
+                self.arc_offset_y = -(travelled * std::f64::consts::PI).sin() * 0.35;
             }
         }
     }
@@ -476,21 +501,26 @@ impl Cursor {
 
     /// `Smear`'s fixed trail along the path and `Phosphor`'s time-decayed one.
     fn advance_trail(&mut self, before: [f64; 2], dt: f64) {
+        if self.scale <= 0.0 {
+            self.trail.clear();
+            return;
+        }
+        let position = self.position();
         match self.variant {
             CursorMotion::Smear => {
                 // §5: eight instances along the path, alpha falling toward the tail. It is
                 // the existing velocity-smear pass applied to one quad, so it is rebuilt
                 // from the current segment each frame rather than accumulated.
                 self.trail.clear();
-                let moved = (self.pos[0] - before[0]).abs() + (self.pos[1] - before[1]).abs();
+                let moved = (position[0] - before[0]).abs() + (position[1] - before[1]).abs();
                 if moved < 0.01 {
                     return;
                 }
                 for i in 1..=TRAIL_MAX {
                     let t = i as f64 / (TRAIL_MAX + 1) as f64;
                     let pos = [
-                        self.pos[0] + (before[0] - self.pos[0]) * t,
-                        self.pos[1] + (before[1] - self.pos[1]) * t,
+                        position[0] + (before[0] - position[0]) * t,
+                        position[1] + (before[1] - position[1]) * t,
                     ];
                     self.trail.push((pos, (1.0 - t as f32) * 0.55));
                 }
@@ -503,7 +533,7 @@ impl Cursor {
                     *alpha *= decay;
                 }
                 self.trail.retain(|(_, alpha)| *alpha > 0.02);
-                if (self.pos[0] - before[0]).abs() + (self.pos[1] - before[1]).abs() > 0.01 {
+                if (position[0] - before[0]).abs() + (position[1] - before[1]).abs() > 0.01 {
                     self.trail.push((before, 0.7));
                 }
                 if self.trail.len() > TRAIL_MAX {
@@ -516,7 +546,30 @@ impl Cursor {
     }
 
     pub fn position(&self) -> [f64; 2] {
-        self.pos
+        [self.pos[0], self.pos[1] + self.arc_offset_y]
+    }
+
+    /// Whether another frame can still change the caret's finite motion effects.
+    /// Blink is scheduled separately by [`Self::next_blink_transition`].
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        if self.scale <= 0.0 || self.variant == CursorMotion::Snap {
+            return false;
+        }
+        let target = [f64::from(self.target[0]), f64::from(self.target[1])];
+        let travelling = (self.pos[0] - target[0]).abs() > 0.002
+            || (self.pos[1] - target[1]).abs() > 0.002
+            || self.arc_offset_y.abs() > 0.002
+            || self.spring_vel[0].abs() > 0.02
+            || self.spring_vel[1].abs() > 0.02;
+        let keyed = match self.variant {
+            CursorMotion::Warp => {
+                self.elapsed < (Self::WARP_TRAIL_DELAY + Self::WARP_TRAIL) * self.scale
+            }
+            CursorMotion::Beam => self.elapsed < Self::BEAM_WINDOW * self.scale,
+            _ => false,
+        };
+        travelling || keyed || !self.trail.is_empty() || self.squash(false).0 > 1.001
     }
 
     pub fn visible(&self) -> bool {
@@ -698,6 +751,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duration_zero_clears_cursor_body_and_trail_effects() {
+        let mut phosphor = Cursor::new();
+        phosphor.set_variant(CursorMotion::Phosphor, 1.0);
+        phosphor.move_to(20, 0);
+        phosphor.update(0.0, 1.0 / 60.0, 0.0, false);
+        assert!(!phosphor.trail().is_empty(), "the test did not create a trail");
+        phosphor.set_variant(CursorMotion::Phosphor, 0.0);
+        assert!(phosphor.trail().is_empty(), "Duration 0 left phosphor ghosts");
+        assert!(!phosphor.is_animating());
+
+        let mut squash = Cursor::new();
+        squash.set_variant(CursorMotion::Squash, 1.0);
+        squash.move_to(200, 0);
+        squash.update(0.0, 1.0 / 60.0, 0.0, false);
+        assert!(squash.squash(false).0 > 1.0);
+        squash.set_variant(CursorMotion::Squash, 0.0);
+        assert_eq!(squash.squash(false), (1.0, 1.0));
+    }
+
     /// §5 and §10: `Spring` is suppressed below a three-column jump, because on a
     /// single-cell move the overshoot reads as a wobble.
     #[test]
@@ -727,6 +800,22 @@ mod tests {
         assert_eq!(c.position(), [40.0, 0.0], "the spring did not settle");
     }
 
+    #[test]
+    fn spring_honours_the_duration_multiplier() {
+        let after = |scale| {
+            let mut c = Cursor::new();
+            c.set_variant(CursorMotion::Spring, scale);
+            c.move_to(40, 0);
+            for _ in 0..6 {
+                c.update(0.0, 1.0 / 60.0, 0.0, false);
+            }
+            c.position()[0]
+        };
+        let normal = after(1.0);
+        let slow = after(2.0);
+        assert!(slow < normal, "2x Duration did not slow Spring: {slow} vs {normal}");
+    }
+
     /// §5: below the six-column threshold `Arc` *is* `Ease`; above it the caret bows, and
     /// §0.3 still requires it to land exactly on the lattice.
     #[test]
@@ -753,6 +842,26 @@ mod tests {
         }
         assert!(bowed, "a sixty-column Arc never left the straight line");
         assert_eq!(long.position(), [60.0, 3.0], "Arc did not land on the lattice");
+    }
+
+    #[test]
+    fn arc_bow_does_not_accumulate_between_frames() {
+        let mut arc = Cursor::new();
+        arc.set_variant(CursorMotion::Arc, 1.0);
+        arc.move_to(60, 3);
+        let mut ease = Cursor::new();
+        ease.set_variant(CursorMotion::Ease, 1.0);
+        ease.move_to(60, 3);
+
+        for _ in 0..120 {
+            arc.update(0.0, 1.0 / 120.0, 0.0, false);
+            ease.update(0.0, 1.0 / 120.0, 0.0, false);
+            let bow = ease.position()[1] - arc.position()[1];
+            assert!(
+                (-1e-9..=0.350_001).contains(&bow),
+                "the declared 0.35-cell bow accumulated to {bow}"
+            );
+        }
     }
 
     /// §5 and §10: `Phosphor` decays on time, not on frames — the trail must be the same

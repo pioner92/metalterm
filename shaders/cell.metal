@@ -547,7 +547,6 @@ static inline Entrance commitEntrance(constant Uniforms& U, float age, uint col,
 static inline bool commitOwnsRow(constant Uniforms& U, RowInfo row, float age, float s) {
     uint flags = row.packed & 0xFFu;
     return U.commitVariant != CM_OFF
-        && U.commitMs != 0u
         && s > 0.0
         && row.block == U.commitBlock
         && (flags & (RF_PROMPT | RF_OUTPUT))
@@ -982,7 +981,9 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // and the batch that brought them; a repaint of a row that is already there — `top`'s
     // clock, a list redrawing under an arrow key, `less` turning a page — matches
     // neither and gets no entrance at all, because nothing arrived.
-    bool arrived = row >= U.newRowsFrom && ci.birthMs >= U.newRowsMs;
+    // Exact batch identity lets the renderer retain the event for its whole animation
+    // window. A later repaint gets a later birth and cannot borrow this entrance.
+    bool arrived = row >= U.newRowsFrom && ci.birthMs == U.newRowsMs;
     float s = max(U.durationScale, 0.0);
 
     // §3: the block that just left the input card. Prompt and result rows keep their

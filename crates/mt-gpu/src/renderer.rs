@@ -416,20 +416,21 @@ fn animation_duration(
             duration = duration.max(MORPH_SHORT_DURATION * s);
         }
     }
-    // §0.5 "it stops": the pacer must stay awake for exactly as long as the chosen
-    // variant runs and no longer, or an idle terminal keeps the GPU alive.
-    if motion_enabled && s > 0.0 {
-        if animations.max_morph_col.is_some() {
-            duration = duration.max(motion.new_line.longest_seconds() * s);
-        }
-        if animations.short_morph {
-            duration = duration.max(motion.keypress.longest_seconds() * s);
-        }
-    }
+    // New line and Keypress are event-driven elsewhere. `max_morph_col` and
+    // `short_morph` describe glyph substitution, not line arrival or typed input;
+    // borrowing their clocks made a grid repaint keep the Keypress row alive while an
+    // actual sparse New line could receive no frames at all.
     if flags_mask & fx::FLASH != 0 && animations.flash {
         duration = duration.max(FLASH_DURATION);
     }
     duration
+}
+
+fn keypress_animation_duration(motion_enabled: bool, motion: MotionVariants) -> f64 {
+    if !motion_enabled || motion.scale <= 0.0 {
+        return 0.0;
+    }
+    motion.keypress.longest_seconds() * f64::from(motion.scale)
 }
 
 #[derive(Debug)]
@@ -494,7 +495,9 @@ pub struct Renderer {
     /// birth so the newly chosen entrance plays on what is already on screen.
     motion_replay: Option<u32>,
     /// §3: when the command was committed, and the **measured** card → row displacement
-    /// it flies from. Zeroed once the flight is over so the row stops being special.
+    /// it flies from. Activity is separate from the wrapping timestamp: zero is a valid
+    /// event time at startup and every 49 days.
+    commit_active: bool,
     commit_ms: u32,
     commit_block: u32,
     commit_from: [f32; 2],
@@ -661,8 +664,11 @@ pub struct Renderer {
     /// The clock the dock's caret measures its slide and its blink from.
     dock_caret_birth_ms: u32,
     /// `MOTION_SETTINGS.md` §2's New line, as an event: the first visible row of the run
-    /// that arrived, and the batch that brought it. `u32::MAX` means nothing arrived, so
-    /// nothing on screen takes an entrance.
+    /// that arrived, and the batch that brought it. `u32::MAX` means no live event.
+    ///
+    /// Kept across idle parser polls for the variant's full duration. The cell shader
+    /// matches the batch clock exactly, so retaining this event cannot animate a later
+    /// repaint that happens to touch the same row.
     new_rows: (u32, u32),
     /// The buffer as the dock last drew it, and what the diff against the new one turned
     /// up. `EFFECTS`'s decay is driven from *this*, not from the screen: the shell's echo
@@ -671,12 +677,14 @@ pub struct Renderer {
     dock_text: String,
     /// Characters removed since the last draw, as `(char, index into the new text)`.
     dock_removed: Vec<(char, usize)>,
-    /// The character a keystroke just inserted, for §6's echo. Taken by the draw that
-    /// spends it, so one keystroke echoes once however many times the chrome repaints.
+    /// The character a keystroke just inserted, for §6's echo. Retained for the event's
+    /// lifetime so an unrelated chrome rebuild cannot cut the GPU animation short.
     dock_echo: Option<char>,
-    /// Its index in the buffer, for §4's entrance on the glyph itself. Spent the same
-    /// way and for the same reason.
+    /// Its index in the buffer, for §4's entrance on the glyph itself.
     dock_typed: Option<usize>,
+    /// Birth shared by `dock_echo`/`dock_typed`. Presence, not zero, is the active flag:
+    /// zero is a valid clock timestamp at startup.
+    dock_keypress_birth_ms: u32,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -786,6 +794,7 @@ impl Renderer {
             newest_birth_ms: 0,
             fold_seam: None,
             motion_replay: None,
+            commit_active: false,
             commit_ms: 0,
             commit_block: 0,
             commit_from: [0.0, 0.0],
@@ -862,6 +871,7 @@ impl Renderer {
             dock_removed: Vec::new(),
             dock_echo: None,
             dock_typed: None,
+            dock_keypress_birth_ms: 0,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1053,34 +1063,34 @@ impl Renderer {
     /// Replays the entrance on what is already on screen, so picking a Motion chip is
     /// visible at once rather than only on the next byte of output.
     ///
-    /// Only the two rows whose effect is keyed to a cell's birth. `Block fold` needs a
-    /// fold to watch, `Cursor motion` needs the caret to move, and `Agent status light`
-    /// is chrome — re-stamping birth would show none of them anything.
+    /// Only New line is keyed to grid-cell birth. Keypress now belongs exclusively to
+    /// the dock's typed glyph, so replaying it over the grid would animate program
+    /// output and still fail to preview the actual input path.
     ///
-    /// `Duration` is deliberately *not* here even though it scales these two. It also
+    /// `Duration` is deliberately *not* here even though it scales this row. It also
     /// scales the fold, the caret and the feed, which a replay cannot show; and holding
     /// an arrow on the slider sends one action per key repeat, so replaying it would
     /// rebuild the whole instance buffer ~17 times across a 260 → 600 ms drag. The
     /// setting still applies live — it just does not re-run what is already on screen.
     fn arm_motion_replay(&mut self, field: mt_core::Field, now: f64) {
         use mt_core::Field;
-        if !matches!(field, Field::NewLine | Field::Keypress) {
+        if field != Field::NewLine {
             return;
         }
         // `newest_birth_ms` is left alone: it means "birth of the most recent write" for
         // §2 `Recede`, and after a replay every cell shares one birth — so pointing it at
         // now would say every row is the newest and suppress the dip entirely.
-        self.motion_replay = Some(self.clock.time_ms());
+        let stamp = self.clock.time_ms();
+        self.motion_replay = Some(stamp);
+        // Re-stamping birth alone is not an arrival: the shader requires the event's
+        // batch identity too. Keeping those two clocks paired makes the live preview use
+        // the exact shipping path instead of silently doing nothing.
+        self.new_rows = (0, stamp);
         self.grid_dirty = true;
         // §0.5 still applies: wake for exactly as long as the chosen variant runs.
         let scale = f64::from(self.motion.scale);
-        let longest = self
-            .motion
-            .new_line
-            .longest_seconds()
-            .max(self.motion.keypress.longest_seconds())
-            * scale;
-        if longest > 0.0 {
+        let longest = self.motion.new_line.longest_seconds() * scale;
+        if self.motion_enabled && longest > 0.0 {
             self.pacer.note_animation(now, longest);
         }
     }
@@ -1211,7 +1221,14 @@ impl Renderer {
                 flag(fx::FLASH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
             }
             Field::DecayFx => {
-                flag(fx::DECAY, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+                let enabled = value.as_bool().unwrap_or(true);
+                flag(fx::DECAY, enabled, &mut self.flags_mask);
+                if !enabled {
+                    // A disabled effect must not reappear halfway through an old burst
+                    // if the toggle is switched back on before its prior lifetime ends.
+                    self.decay.clear();
+                    self.input_decay.clear();
+                }
             }
             Field::BloomFx => {
                 flag(fx::BLOOM, value.as_bool().unwrap_or(true), &mut self.flags_mask);
@@ -1222,7 +1239,12 @@ impl Renderer {
                 self.motion.block_fold = variants::BlockFold::parse(chip(value));
             }
             Field::NewLine => self.motion.new_line = variants::NewLine::parse(chip(value)),
-            Field::Commit => self.motion.commit = variants::Commit::parse(chip(value)),
+            Field::Commit => {
+                self.motion.commit = variants::Commit::parse(chip(value));
+                if self.motion.commit == variants::Commit::Off {
+                    self.commit_active = false;
+                }
+            }
             Field::Keypress => self.motion.keypress = variants::Keypress::parse(chip(value)),
             Field::CursorMotion => {
                 self.motion.cursor = variants::CursorMotion::parse(chip(value));
@@ -1232,6 +1254,13 @@ impl Renderer {
             }
             Field::Duration => {
                 self.motion.scale = variants::duration_scale(value.as_int().unwrap_or(260));
+                if self.motion.scale <= 0.0 {
+                    self.commit_active = false;
+                    self.new_rows = (u32::MAX, 0);
+                    self.scroll.note_feed(0.0, 0.0, false);
+                    self.refresh_row_infos();
+                    self.slot_dirty.mark_row_info();
+                }
             }
             Field::Intensity => self.intensity = value.as_float().unwrap_or(1.0) as f32,
             Field::ReduceMotion => {
@@ -1240,6 +1269,15 @@ impl Renderer {
                     Some("on") => self.motion_enabled = false,
                     Some("off") => self.motion_enabled = true,
                     _ => {}
+                }
+                if !self.motion_enabled {
+                    self.decay.clear();
+                    self.input_decay.clear();
+                    self.commit_active = false;
+                    self.new_rows = (u32::MAX, 0);
+                    self.scroll.note_feed(0.0, 0.0, false);
+                    self.refresh_row_infos();
+                    self.slot_dirty.mark_row_info();
                 }
             }
             Field::FontSize => {
@@ -2210,18 +2248,27 @@ impl Renderer {
             if dock_revision != self.dock_revision {
                 self.dock_revision = dock_revision;
                 self.chrome_dirty = true;
-                // §6's curves are shader-side, so they need frames to be drawn on, and
+                // §4's curves are shader-side, so they need frames to be drawn on, and
                 // nothing else asks for them: a keystroke changes no semantic phase and
-                // moves no row. The echo is the longer of the two at 220 ms — the 110 ms
-                // caret slide finishes inside it.
-                self.pacer.note_animation(now, 0.22);
+                // moves no row. Use the selected chip and Duration — a hard-coded Echo
+                // window cut slow variants short and kept `Off` rendering needlessly.
+                let duration = keypress_animation_duration(self.motion_enabled, self.motion);
+                if duration > 0.0 {
+                    self.pacer.note_animation(now, duration);
+                }
                 dock_changed = true;
             }
         }
         if dock_changed {
             self.diff_dock_text();
         }
-        self.note_arrived_rows(high_before);
+        let arrived_lines = self.note_arrived_rows(high_before);
+        if arrived_lines > 0 && self.motion_enabled && self.motion.scale > 0.0 {
+            let duration = self.motion.new_line.longest_seconds() * f64::from(self.motion.scale);
+            if duration > 0.0 {
+                self.pacer.note_animation(now, duration);
+            }
+        }
         self.sync_dock_band();
         if let Some(status) = self.git_watcher.poll() {
             if status != self.git_status {
@@ -2247,22 +2294,39 @@ impl Renderer {
         } else if history_now < history_before {
             self.scroll.clamp(history_now);
             self.apply_scroll(now, false);
-        } else if history_now > history_before && self.motion_enabled {
-            // MOTION_SETTINGS §2: at the live bottom, new output slides the feed up by
-            // the new lines' height. This runs in **every** variant, `Off` included —
-            // it is orientation, not decoration, and §9 keeps it under reduce motion too.
-            // Only `Snap` gives it weight, by overshooting.
-            let lines = (history_now - history_before) as f64;
+        }
+
+        if arrived_lines > 0 && self.scroll.is_at_bottom() && self.motion_enabled {
+            // MOTION_SETTINGS §2: at the live bottom, every newly occupied row slides
+            // the feed up by its own height. Key this to the terminal high-water line,
+            // not scrollback growth: a short bottom-anchored buffer also moves upward,
+            // and waiting until the viewport filled made all of its first rows jump.
+            // This runs in every New line variant, `Off` included; only `Snap` changes
+            // the shared feed curve by adding weight.
+            let lines = arrived_lines as f64;
             self.scroll.note_feed(
                 lines,
                 f64::from(self.motion.scale),
                 self.motion.new_line == variants::NewLine::Snap,
             );
-            self.pacer.note_animation(now, 0.400 * f64::from(self.motion.scale));
+            let feed = if self.motion.new_line == variants::NewLine::Snap {
+                0.400
+            } else {
+                0.250
+            } * f64::from(self.motion.scale);
+            if feed > 0.0 {
+                self.pacer.note_animation(now, feed);
+            }
         }
 
         let committed_block = dock_input_block
             .filter(|block| committed_blocks.iter().any(|committed| committed == block));
+        if committed_block.is_some() {
+            // Clearing the editor buffer on Enter is a handoff, not a deletion. A fast
+            // command can already be at its next Input phase in this same pump, so the
+            // final semantic state alone cannot distinguish it from Backspace.
+            self.dock_removed.clear();
+        }
 
         if semantic_changed {
             if let Some((block, phase)) = semantic_event {
@@ -2596,6 +2660,7 @@ impl Renderer {
         let Some(settled_y) = settled else {
             return;
         };
+        self.commit_active = true;
         self.commit_ms = self.clock.time_ms();
         self.commit_block = block;
         // §6: "absolute translate computed from the two rects". The two rects are the
@@ -3271,13 +3336,11 @@ impl Renderer {
         // §9: reduce motion collapses translate/scale to the opacity component, which the
         // shader reads off `durationScale > 0` plus its own per-variant branch. The scale
         // itself still has to reach zero when the slider does, so `off` is really off.
-        u.duration_scale = self.motion.scale;
+        u.duration_scale = if self.motion_enabled { self.motion.scale } else { 0.0 };
         u.newest_birth_ms = self.newest_birth_ms;
-        // `commit_ms == 0` is the "no flight in progress" sentinel, and it has to suppress
-        // the *variant*, not just the distance. At startup the clock is near zero too, so
-        // a raw age test would read as a fresh commit — and `Lean` and `Streak` shear and
-        // smear on the curve alone, with no translation to be zero.
-        u.commit_variant = if self.commit_ms == 0 {
+        // Activity is explicit rather than encoded as `commit_ms != 0`: zero is a valid
+        // wrapping-clock timestamp at startup (and every 49 days).
+        u.commit_variant = if !self.commit_active {
             0
         } else {
             self.motion.commit.code()
@@ -3367,13 +3430,37 @@ impl Renderer {
         // `commit_ms` is a wrapping `u32` of milliseconds: left set, it comes back around
         // after ~49 days and flies the newest prompt row in unprompted. The same trap
         // `birth_ms` is documented against in `motion.rs`.
-        if self.commit_ms != 0 {
+        if self.commit_active {
             let elapsed = f64::from(self.clock.time_ms().wrapping_sub(self.commit_ms)) * 0.001;
             let span = (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * f64::from(self.motion.scale);
             if elapsed >= span {
+                self.commit_active = false;
                 self.commit_ms = 0;
                 self.commit_block = 0;
                 self.commit_from = [0.0, 0.0];
+            }
+        }
+        if self.new_rows.0 != u32::MAX {
+            let elapsed = f64::from(self.clock.time_ms().wrapping_sub(self.new_rows.1)) * 0.001;
+            let span = if self.motion_enabled {
+                self.motion.new_line.longest_seconds() * f64::from(self.motion.scale)
+            } else {
+                0.0
+            };
+            if elapsed >= span {
+                self.new_rows = (u32::MAX, 0);
+            }
+        }
+        if self.dock_echo.is_some() || self.dock_typed.is_some() {
+            let elapsed = f64::from(
+                self.clock
+                    .time_ms()
+                    .wrapping_sub(self.dock_keypress_birth_ms),
+            ) * 0.001;
+            let span = keypress_animation_duration(self.motion_enabled, self.motion);
+            if elapsed >= span {
+                self.dock_echo = None;
+                self.dock_typed = None;
             }
         }
 
@@ -3411,6 +3498,15 @@ impl Renderer {
         self.cursor.set_variant(caret, f64::from(self.motion.scale));
         self.cursor
             .update(now, dt, self.clock.blink_phase(), self.motion_enabled);
+        // Cursor motion is stateful rather than shader-keyframed. At large Duration an
+        // eased one-cell move can outlive the pacer's generic 400 ms activity window;
+        // keep scheduling frames until the path, body effect and retained trail have all
+        // settled, or the caret freezes between cells.
+        if self.cursor.is_animating() {
+            // Cover the next display tick even on a 30 Hz cap. A 16 ms nudge expires
+            // just before a 60 Hz tick and can strand a long-Duration caret mid-cell.
+            self.pacer.note_animation(now, 0.050);
+        }
         // The blink is the only unbounded animator; wake for its transitions rather than
         // rendering continuously (RENDERER §1). A caret scrolled off the bottom is not
         // drawn, so blinking it would wake the display twice a second to change nothing.
@@ -3671,10 +3767,10 @@ impl Renderer {
         let geometry = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command,
             cursor,
-            now_ms,
-            echo: self.dock_echo.take(),
-            typed: self.dock_typed.take(),
-            committing: self.commit_ms != 0,
+            now_ms: self.dock_keypress_birth_ms,
+            echo: self.dock_echo,
+            typed: self.dock_typed,
+            committing: self.commit_active,
         });
         self.dock_geometry = Some(geometry);
         self.dock_caret_birth_ms = now_ms;
@@ -3689,22 +3785,24 @@ impl Renderer {
     /// redrawing under an arrow key, `less` turning a page — and a repaint is not an
     /// arrival, so it takes no entrance at all.
     ///
-    /// Cleared when nothing arrived, rather than left standing: a stale run would give
-    /// the next repaint that happened to land on those rows an entrance it never earned.
-    fn note_arrived_rows(&mut self, high_before: Option<u64>) {
-        self.new_rows = (u32::MAX, 0);
+    /// An idle poll deliberately leaves the current event alone. Polling is independent
+    /// of presentation and commonly runs before the first animation frame; clearing here
+    /// made sparse output lose its entrance while a continuous screen-filling stream kept
+    /// refreshing the event and appeared to work.
+    fn note_arrived_rows(&mut self, high_before: Option<u64>) -> u64 {
         let (Some(before), Some(session)) = (high_before, self.session.as_ref()) else {
-            return;
+            return 0;
         };
         let term = session.term();
         if term.high_line() <= before || term.is_alternate_screen() {
-            return;
+            return 0;
         }
         // The first line past the old high-water mark, wherever it now sits on screen.
         // It may have scrolled off the top already in a batch that printed more than a
         // screenful, and then every visible row is new.
         let first = term.viewport_row(before + 1).unwrap_or(0);
         self.new_rows = (u32::from(first), self.clock.time_ms());
+        term.high_line() - before
     }
 
     /// Hands the dock's band to the program, or takes it back, when it stops or starts
@@ -3957,7 +4055,9 @@ impl Renderer {
     /// True while any particle is still alive, so the pass can be skipped entirely
     /// once the last one has faded.
     fn decay_live(&self, now: f64) -> bool {
-        now < self.decay.live_until
+        self.motion_enabled
+            && self.flags_mask & fx::DECAY != 0
+            && now < self.decay.live_until
     }
 
     /// Turns the terminal's deletions into decay bursts.
@@ -3980,6 +4080,7 @@ impl Renderer {
     /// cursor. Anything more elaborate than that is not an edit — it is the whole line
     /// being replaced.
     fn diff_dock_text(&mut self) {
+        let dock_is_input = self.dock_is_input();
         let text = self
             .session
             .as_ref()
@@ -4025,6 +4126,9 @@ impl Renderer {
         let added = text.chars().count() - head - tail;
         if added == 1 && gone.is_empty() && self.motion.keypress != variants::Keypress::Off {
             let typed = text.chars().nth(head);
+            self.dock_echo = None;
+            self.dock_typed = None;
+            self.dock_keypress_birth_ms = self.clock.time_ms();
             // `Echo` animates a *duplicate* and leaves the glyph alone — §6 is explicit
             // that the character lands in the same frame as the key. The other eight
             // animate the glyph itself, so only one of these is ever set.
@@ -4033,10 +4137,20 @@ impl Renderer {
             } else {
                 self.dock_typed = Some(head);
             }
+        } else if added > 0 || !gone.is_empty() {
+            // A paste, replacement or deletion is a newer edit event. It gets no
+            // Keypress entrance, and it must not leave the previous key's glyph/ghost
+            // attached to a now-different buffer.
+            self.dock_echo = None;
+            self.dock_typed = None;
         }
 
         const MAX_DECAY_CHARS: usize = 8;
-        if !gone.is_empty() && added == 0 && gone.len() <= MAX_DECAY_CHARS {
+        if dock_is_input
+            && !gone.is_empty()
+            && added == 0
+            && gone.len() <= MAX_DECAY_CHARS
+        {
             self.dock_removed
                 .extend(gone.into_iter().enumerate().map(|(n, ch)| (ch, head + n)));
         }
@@ -4442,6 +4556,61 @@ mod tests {
         assert_eq!(rect.y, 97);
         assert_eq!(rect.width, 1000);
         assert_eq!(rect.height, 406);
+    }
+
+    #[test]
+    fn an_idle_poll_does_not_erase_a_sparse_new_line_event() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.new_rows = (3, 120);
+
+        // This is the poll immediately after a sparse line arrived: no session/new
+        // high-water mark is available, but the GPU still owes the event visible frames.
+        renderer.note_arrived_rows(None);
+
+        assert_eq!(renderer.new_rows, (3, 120));
+    }
+
+    #[test]
+    fn new_line_replay_pairs_the_cells_and_event_to_the_same_clock() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.clock.tick(1.234);
+        renderer.arm_motion_replay(mt_core::Field::NewLine, 1.234);
+        let stamp = renderer.clock.time_ms();
+        assert_eq!(renderer.motion_replay, Some(stamp));
+        assert_eq!(renderer.new_rows, (0, stamp));
+    }
+
+    #[test]
+    fn a_commit_at_wrapping_timestamp_zero_is_still_active() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.commit_active = true;
+        renderer.commit_ms = 0;
+        renderer.commit_block = 7;
+        let uniforms = renderer.uniforms();
+        assert_eq!(uniforms.commit_variant, renderer.motion.commit.code());
+        assert_eq!(uniforms.commit_ms, 0);
+        assert_eq!(uniforms.commit_block, 7);
     }
 
     #[test]
@@ -4904,18 +5073,12 @@ mod tests {
         assert!((duration - 1.102).abs() < 1e-9, "got {duration}");
     }
 
-    /// §0.5: the pacer stays awake for exactly as long as the chosen variant runs. A
-    /// longer variant must extend the window, and Duration must scale it.
+    /// §0.5: the dock's pacer window follows the selected Keypress chip. Grid rewrite
+    /// flags must never borrow this clock now that typed input lives outside the grid.
     #[test]
     fn the_pacer_window_follows_the_chosen_variant() {
-        let animations = BatchAnimations {
-            short_morph: true,
-            ..Default::default()
-        };
         let with = |keypress, scale| {
-            animation_duration(
-                animations,
-                0,
+            keypress_animation_duration(
                 true,
                 MotionVariants {
                     keypress,
@@ -4932,6 +5095,13 @@ mod tests {
         // §9: Duration 0 is every row off, so there is nothing to stay awake for.
         assert_eq!(with(variants::Keypress::Heat, 0.0), 0.0);
         assert_eq!(with(variants::Keypress::Off, 1.0), 0.0);
+
+        let rewrite = BatchAnimations { short_morph: true, ..Default::default() };
+        assert_eq!(
+            animation_duration(rewrite, 0, true, MotionVariants::default()),
+            0.0,
+            "a grid rewrite borrowed the dock's Keypress clock"
+        );
     }
 
     /// The caret belongs to a cell. Scrolled back, it must travel down with its line

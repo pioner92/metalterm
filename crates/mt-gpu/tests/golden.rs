@@ -447,8 +447,7 @@ impl TextHarness {
         self.draw_commit_cells_at(cells, rows, commit_ms, 100_000)
     }
 
-    /// As above, but with `commit_ms` set literally — so a test can pass the renderer's
-    /// `0` sentinel rather than an age.
+    /// As above, but with `commit_ms` set literally — including wrapping timestamp zero.
     fn draw_commit_cells_at(
         &mut self,
         cells: &[mt_gpu::CellInstance],
@@ -1096,24 +1095,15 @@ fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
             "{variant:?} did not land on the static render"
         );
     }
-    // `commitMs == 0` is "no flight in progress". `Lean` and `Streak` deform on their
-    // curve alone, so without this the very first prompt after launch — when the clock is
-    // still near zero — would shear for 320 ms.
-    //
-    // The clock has to stay *inside* the flight window for this to test the sentinel
-    // rather than the age gate, which means the New line entrance would otherwise be
-    // running too. Turning that row off is what isolates the one thing under test.
+    // Zero is a valid wrapping-clock timestamp. Activity is carried by commitVariant,
+    // which the renderer sets to Off when there is no flight; treating the timestamp as
+    // a sentinel loses a command committed in the first millisecond after startup.
     h.new_line = NewLine::Off;
     h.commit = Commit::Off;
     let idle_baseline = h.draw_commit_cells_at(&cells, &rows, 0, 100);
-    for variant in [Commit::Lean, Commit::Streak, Commit::Carry] {
-        h.commit = variant;
-        let idle = h.draw_commit_cells_at(&cells, &rows, 0, 100);
-        assert!(
-            idle == idle_baseline,
-            "{variant:?} animated with no commit in flight"
-        );
-    }
+    h.commit = Commit::Carry;
+    let active_at_zero = h.draw_commit_cells_at(&cells, &rows, 0, 100);
+    assert_ne!(active_at_zero, idle_baseline, "timestamp zero lost an active commit");
     h.new_line = NewLine::default();
     h.commit = Commit::default();
 }
