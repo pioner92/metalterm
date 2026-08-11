@@ -313,6 +313,19 @@ fn dock_command(term: &mt_core::Term) -> (&str, usize, &str) {
     }
 }
 
+/// Rows the sparse feed must keep above the dock.
+///
+/// The terminal cursor is not a content boundary: ZLE draws completion candidates below
+/// the prompt and then restores the cursor to the edit line. `Screen::content_rows` is
+/// maintained with cell mutations, so this stays O(1) and allocation-free on the render
+/// path while retaining every row the shell still draws.
+fn feed_used_rows(term: &mt_core::Term) -> u16 {
+    term.state
+        .screen
+        .content_rows()
+        .max(term.cursor().1.saturating_add(1))
+}
+
 /// Recolours the matched cells' foreground.
 ///
 /// §3.6: the highlight sits behind the glyph and never out-weighs it — the recoloured
@@ -2658,8 +2671,9 @@ impl Renderer {
     /// This is only where the session state that decides `anchor_enabled` lives — the pure
     /// math stays in `grid.rs` so it can be tested without a session.
     ///
-    /// Cost: one `cursor()` read, two integer comparisons, one enum compare — no allocation,
-    /// run once per row-rebuild (already on the sub-line-scroll hot path this method joins).
+    /// Cost: two cached row reads, integer comparisons and one enum compare — no scan or
+    /// allocation, run once per row-rebuild (already on the sub-line-scroll hot path this
+    /// method joins).
     fn feed_anchor_shift(&self) -> f32 {
         let Some(session) = self.session.as_ref() else {
             return 0.0;
@@ -2668,7 +2682,7 @@ impl Renderer {
         let anchor_enabled = session.view_offset() == 0
             && screen.scrollback_len() == 0
             && screen.mode() == mt_core::ScreenMode::Primary;
-        let used_rows = session.cursor().1.saturating_add(1);
+        let used_rows = feed_used_rows(session.term());
         self.layout.feed_anchor_shift(used_rows, anchor_enabled)
     }
 
@@ -5125,6 +5139,30 @@ mod tests {
             live_prompt_rows(&term, SemanticPhase::Input),
             Some((cursor_row, cursor_row))
         );
+    }
+
+    /// A completion list is terminal content even after ZLE restores the caret to the
+    /// prompt. Cursor-based anchoring alone shifted these rows into the dock on a fresh,
+    /// otherwise empty screen; a full screen happened to work because scrollback had
+    /// already disabled sparse anchoring.
+    #[test]
+    fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
+        let mut term = Term::new(80, 8);
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
+        term.advance(
+            b"\r\nls  lsbom  lsm  lsof\r\nlsappinfo  lskg  lsmp\x1b[2A\r$ ls",
+            110,
+        );
+
+        assert_eq!(term.cursor().1, 0, "the setup did not restore the ZLE cursor");
+        assert_eq!(term.state.screen.content_rows(), 3);
+        assert_eq!(feed_used_rows(&term), 3);
+
+        // Once ZLE removes the menu, the cached height contracts as well; otherwise
+        // fixing the overlap would leave an empty two-row gap above the dock.
+        term.advance(b"\x1b[2J\x1b[H$ ls", 120);
+        assert_eq!(term.state.screen.content_rows(), 1);
+        assert_eq!(feed_used_rows(&term), 1);
     }
 
     /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —

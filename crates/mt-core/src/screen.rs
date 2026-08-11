@@ -202,6 +202,18 @@ impl Cell {
             written: true,
         }
     }
+
+    /// Whether this cell contributes visible content to its row.
+    ///
+    /// `written` is deliberately absent: an erased cell remembers that it was written
+    /// for morph classification, but it must not keep an otherwise empty row occupied.
+    const fn occupies_row(self) -> bool {
+        const VISIBLE_SPACE_ATTRS: u16 = flags::OVERLINE
+            | flags::UNDERLINE
+            | flags::STRIKE
+            | flags::CURSOR_CELL;
+        self.ch != ' ' || self.bg != 0 || self.flags & VISIBLE_SPACE_ATTRS != 0
+    }
 }
 
 /// How the alternate screen buffer changes morph behaviour (spec §9.7).
@@ -262,6 +274,14 @@ impl HistoryLine {
 
 pub struct Screen {
     cells: Vec<Cell>,
+    /// Number of visible cells in each live row, plus the last non-empty row.
+    ///
+    /// The renderer needs the live content height even when an application draws below
+    /// the cursor and then moves the cursor back (ZLE completion does exactly that).
+    /// Maintaining it where cells change keeps that query O(1), avoids a grid scan on
+    /// the 120 FPS render path, and costs two bytes per terminal row.
+    row_content: Vec<u16>,
+    last_content_row: Option<u16>,
     /// Combining marks, indexed exactly like `cells`.
     ///
     /// Parallel rather than inline: it stays empty for the whole life of an ASCII or
@@ -304,6 +324,8 @@ impl Screen {
         let count = usize::from(cols) * usize::from(rows);
         Self {
             cells: vec![Cell::blank(default_fg); count],
+            row_content: vec![0; usize::from(rows)],
+            last_content_row: None,
             marks: Vec::new(),
             cols,
             rows,
@@ -462,6 +484,15 @@ impl Screen {
         self.mode = mode;
     }
 
+    /// Live rows containing visible cells, measured from row zero.
+    ///
+    /// Unlike the cursor this includes transient UI drawn below it, such as a shell
+    /// completion menu. The cached answer is updated with cell mutations, so callers on
+    /// the render path pay one branch and no scan or allocation.
+    pub fn content_rows(&self) -> u16 {
+        self.last_content_row.map_or(0, |row| row + 1)
+    }
+
     /// Resizes, preserving overlapping content. Real reflow lands at S9.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.resize_dropping(cols, rows, 0);
@@ -480,6 +511,7 @@ impl Screen {
         }
         let count = usize::from(cols) * usize::from(rows);
         let mut next = vec![Cell::blank(self.default_fg); count];
+        let mut next_row_content = vec![0u16; usize::from(rows)];
         let mut next_marks = if self.marks.is_empty() {
             Vec::new()
         } else {
@@ -492,12 +524,18 @@ impl Screen {
                 let dst = usize::from(row) * usize::from(cols) + usize::from(col);
                 let src = usize::from(src_row) * usize::from(self.cols) + usize::from(col);
                 next[dst] = self.cells[src];
+                next_row_content[usize::from(row)] += u16::from(next[dst].occupies_row());
                 if !next_marks.is_empty() {
                     next_marks[dst] = self.marks[src];
                 }
             }
         }
         self.cells = next;
+        self.last_content_row = next_row_content
+            .iter()
+            .rposition(|&count| count != 0)
+            .map(|row| row as u16);
+        self.row_content = next_row_content;
         self.marks = next_marks;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
@@ -512,6 +550,61 @@ impl Screen {
     fn index(&self, col: u16, row: u16) -> Option<usize> {
         (col < self.cols && row < self.rows)
             .then(|| usize::from(row) * usize::from(self.cols) + usize::from(col))
+    }
+
+    #[inline]
+    fn replace_cell(&mut self, index: usize, row: u16, cell: Cell) {
+        let old_occupied = self.cells[index].occupies_row();
+        let new_occupied = cell.occupies_row();
+        if old_occupied != new_occupied {
+            let count = &mut self.row_content[usize::from(row)];
+            if new_occupied {
+                *count += 1;
+                debug_assert!(*count <= self.cols);
+                self.last_content_row =
+                    Some(self.last_content_row.map_or(row, |last| last.max(row)));
+            } else {
+                debug_assert!(*count > 0);
+                *count -= 1;
+                if *count == 0 && self.last_content_row == Some(row) {
+                    self.last_content_row = self.row_content[..usize::from(row)]
+                        .iter()
+                        .rposition(|&count| count != 0)
+                        .map(|row| row as u16);
+                }
+            }
+        }
+        self.cells[index] = cell;
+    }
+
+    fn recount_row(&mut self, row: u16) {
+        if row >= self.rows {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let start = usize::from(row) * cols;
+        let count = self.cells[start..start + cols]
+            .iter()
+            .filter(|cell| cell.occupies_row())
+            .count() as u16;
+        self.row_content[usize::from(row)] = count;
+        if count != 0 {
+            self.last_content_row =
+                Some(self.last_content_row.map_or(row, |last| last.max(row)));
+        } else if self.last_content_row == Some(row) {
+            self.last_content_row = self.row_content[..usize::from(row)]
+                .iter()
+                .rposition(|&count| count != 0)
+                .map(|row| row as u16);
+        }
+    }
+
+    fn refresh_last_content_row(&mut self) {
+        self.last_content_row = self
+            .row_content
+            .iter()
+            .rposition(|&count| count != 0)
+            .map(|row| row as u16);
     }
 
     // ---- scrollback -------------------------------------------------------------
@@ -622,7 +715,7 @@ impl Screen {
         // decoration. `written` is not enough — an erased cell is written but blank.
         let keep = full
             .iter()
-            .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & ATTR_MASK != 0)
+            .rposition(|cell| cell.occupies_row())
             .map_or(0, |last| last + 1);
 
         let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
@@ -769,7 +862,7 @@ impl Screen {
             return;
         };
         let bg = self.cells[partner_index].bg;
-        self.cells[partner_index] = Cell::erased(self.default_fg, bg);
+        self.replace_cell(partner_index, row, Cell::erased(self.default_fg, bg));
         self.clear_marks(partner_index);
     }
 
@@ -807,14 +900,14 @@ impl Screen {
                 self.note_deletion(col, row, false);
             }
 
-            self.cells[i] = Cell {
+            self.replace_cell(i, row, Cell {
                 ch,
                 fg,
                 bg,
                 flags: morph,
                 birth_ms: now_ms,
                 written: true,
-            };
+            });
             self.note_rewrite(i, morph);
         }
 
@@ -858,14 +951,14 @@ impl Screen {
         if ch == ' ' && attrs & flags::WIDE_TRAIL == 0 {
             self.note_deletion(col, row, false);
         }
-        self.cells[i] = Cell {
+        self.replace_cell(i, row, Cell {
             ch,
             fg,
             bg,
             flags: morph | attrs,
             birth_ms: now_ms,
             written: true,
-        };
+        });
         self.clear_marks(i);
         self.note_rewrite(i, morph);
         self.dirty[usize::from(row)] = true;
@@ -918,7 +1011,7 @@ impl Screen {
             let Some(i) = self.index(col, row) else {
                 continue;
             };
-            self.cells[i] = Cell::erased(self.default_fg, bg);
+            self.replace_cell(i, row, Cell::erased(self.default_fg, bg));
             self.clear_marks(i);
         }
         if from_col < to {
@@ -950,10 +1043,14 @@ impl Screen {
         let moved_cells = usize::from(moved) * cols;
         self.cells.copy_within(src..src + moved_cells, dst);
         self.marks_copy_within(src..src + moved_cells, dst);
+        let row_src = usize::from(top + n);
+        let row_end = usize::from(bottom) + 1;
+        self.row_content.copy_within(row_src..row_end, usize::from(top));
         self.dirty[usize::from(top)..usize::from(top + moved)].fill(true);
         for row in top + moved..=bottom {
             self.erase_cells_inner(row, 0, self.cols, bg, false);
         }
+        self.refresh_last_content_row();
     }
 
     /// Scrolls `[top, bottom]` down by `n` rows.
@@ -970,10 +1067,15 @@ impl Screen {
         let moved_cells = usize::from(moved) * cols;
         self.cells.copy_within(src..src + moved_cells, dst);
         self.marks_copy_within(src..src + moved_cells, dst);
+        let row_src = usize::from(top);
+        let row_end = usize::from(top + moved);
+        self.row_content
+            .copy_within(row_src..row_end, usize::from(top + n));
         self.dirty[usize::from(top + n)..=usize::from(bottom)].fill(true);
         for row in top..top + n {
             self.erase_cells_inner(row, 0, self.cols, bg, false);
         }
+        self.refresh_last_content_row();
     }
 
     /// Inserts `n` blank cells at `col`, shifting the rest of the row right.
@@ -991,6 +1093,7 @@ impl Screen {
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
         self.clear_marks_range(start..start + n);
+        self.recount_row(row);
         self.dirty[usize::from(row)] = true;
     }
 
@@ -1012,11 +1115,14 @@ impl Screen {
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
         self.clear_marks_range(end - n..end);
+        self.recount_row(row);
         self.dirty[usize::from(row)] = true;
     }
 
     pub fn clear(&mut self) {
         self.cells.fill(Cell::blank(self.default_fg));
+        self.row_content.fill(0);
+        self.last_content_row = None;
         self.marks.clear();
         self.marks.shrink_to_fit();
         self.dirty.fill(true);
@@ -1123,6 +1229,71 @@ mod scrollback_tests {
         for (i, text) in rows.iter().enumerate() {
             s.write_row(i as u16, text, 100);
         }
+    }
+
+    fn scanned_content_rows(s: &Screen) -> u16 {
+        s.cells
+            .chunks(usize::from(s.cols))
+            .rposition(|row| row.iter().any(|cell| cell.occupies_row()))
+            .map_or(0, |row| row as u16 + 1)
+    }
+
+    fn assert_content_index(s: &Screen) {
+        assert_eq!(s.content_rows(), scanned_content_rows(s));
+        for (row, cells) in s.cells.chunks(usize::from(s.cols)).enumerate() {
+            let expected = cells.iter().filter(|cell| cell.occupies_row()).count() as u16;
+            assert_eq!(s.row_content[row], expected, "bad content count for row {row}");
+        }
+    }
+
+    #[test]
+    fn content_rows_follow_visible_cells_not_write_history() {
+        let mut s = Screen::new(10, 4, FG);
+        assert_eq!(s.content_rows(), 0);
+
+        s.put(0, 2, 'x', FG, 0, 0, 100);
+        assert_eq!(s.content_rows(), 3);
+
+        // ZLE also clears list rows by painting ordinary default-colour spaces. The
+        // bookkeeping must follow visible ink, not DEFAULT_FG metadata.
+        s.put(0, 2, ' ', FG, 0, flags::DEFAULT_FG, 110);
+        assert_eq!(s.content_rows(), 0);
+
+        s.put(0, 2, 'x', FG, 0, 0, 120);
+
+        // Erasure keeps `Cell::written` for morph classification, but the row is no
+        // longer visible and must stop reserving sparse-feed height.
+        s.erase_cells(2, 0, 1, 0);
+        assert_eq!(s.content_rows(), 0);
+    }
+
+    #[test]
+    fn content_rows_move_with_scrolling_and_resizing() {
+        let mut s = Screen::new(10, 4, FG);
+        s.write_row(3, "bottom", 100);
+        assert_eq!(s.content_rows(), 4);
+        assert_content_index(&s);
+
+        s.scroll_up(0, 3, 1, 0);
+        assert_eq!(s.content_rows(), 3);
+        assert_content_index(&s);
+
+        s.scroll_down(0, 3, 1, 0);
+        assert_eq!(s.content_rows(), 4);
+        assert_content_index(&s);
+
+        s.write_row(0, "abc", 120);
+        s.insert_cells(0, 0, 2, 0);
+        s.delete_cells(0, 1, 3, 0);
+        assert_content_index(&s);
+
+        s.resize_dropping(10, 2, 2);
+        assert_eq!(s.content_rows(), 2);
+        assert_eq!(line(&s, 1), "bottom");
+        assert_content_index(&s);
+
+        s.clear();
+        assert_content_index(&s);
     }
 
     #[test]
