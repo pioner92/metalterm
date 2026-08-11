@@ -876,6 +876,55 @@ fn glyph_colour_survives_the_srgb_round_trip() {
 
 // -------------------------------------------------------------------- motion (S3)
 
+/// MOTION_SETTINGS §4 runs in the **input dock**, which draws through the UI text pass.
+///
+/// It used to run on grid cells, keyed off a per-cell flag that meant "this position held
+/// content before" — so it animated program output as if it had been typed. Typed input
+/// is not on the grid at all now, so the whole table moved here, and this is the test
+/// that it arrived: every chip animates its glyph in and settles on the plain render,
+/// and `off` is indistinguishable from a run that never had an entrance.
+#[test]
+fn every_keypress_variant_animates_the_typed_glyph_and_settles() {
+    use mt_gpu::variants::Keypress;
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let pen = [40.0, 60.0];
+
+    // The static render: `off` is a real path, drawn whole from its first frame.
+    let px = h.draw_ui_keypress(0, "M", pen, fg, Keypress::Off, 0);
+    let settled = h.total_ink(&px);
+    assert!(settled > 0, "`off` drew nothing");
+    let px = h.draw_ui_keypress(0, "M", pen, fg, Keypress::Off, 900);
+    assert_eq!(h.total_ink(&px), settled, "`off` animated");
+
+    for variant in [
+        Keypress::Fade,
+        Keypress::Rise,
+        Keypress::Pop,
+        Keypress::Extrude,
+        Keypress::Heat,
+        Keypress::Drop,
+        Keypress::Ink,
+        Keypress::Squeeze,
+    ] {
+        let px = h.draw_ui_keypress(0, "M", pen, fg, variant, 4);
+        let at_birth = h.total_ink(&px);
+        let px = h.draw_ui_keypress(0, "M", pen, fg, variant, 900);
+        let done = h.total_ink(&px);
+
+        assert_ne!(at_birth, settled, "{variant:?} did not animate at 4 ms");
+        assert_eq!(done, settled, "{variant:?} did not settle on the static render");
+    }
+
+    // `Echo` is the one that leaves the glyph alone — §6 is explicit that the character
+    // lands in the same frame as the key, and the duplicate is a separate instance.
+    let px = h.draw_ui_keypress(0, "M", pen, fg, Keypress::Echo, 4);
+    assert_eq!(h.total_ink(&px), settled, "`echo` animated the glyph itself");
+}
+
 /// §2's New line is an event — the output gained a line — and a program repainting rows
 /// that are already there is not that event.
 ///
@@ -1628,6 +1677,44 @@ impl TextHarness {
             self.layout.uniforms().gamma_boost,
             0,
         );
+        let count = run.len();
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_ui_text(enc, 0, count, &uniforms);
+        });
+        self.target.read_bgra8()
+    }
+
+    /// Draws one UI glyph carrying §4's Keypress entrance, at a chosen age.
+    fn draw_ui_keypress(
+        &mut self,
+        set: u8,
+        text: &str,
+        pen: [f32; 2],
+        color: u32,
+        variant: mt_gpu::variants::Keypress,
+        age_ms: u32,
+    ) -> Vec<u8> {
+        let mut run = Vec::new();
+        mt_gpu::uitext::push_run(&mut self.atlas, set, text, pen, color, &mut run);
+        for glyph in &mut run {
+            glyph.birth_ms = 0;
+            glyph.anim = mt_gpu::uitext::ui_anim::KEYPRESS;
+        }
+        self.flush_atlas();
+
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.shape_generation += 1;
+        self.text
+            .sync_ui_glyphs(&self.gpu, 0, &run, self.shape_generation)
+            .unwrap();
+
+        let uniforms = mt_gpu::uitext::UiTextUniforms::new(
+            self.layout.viewport,
+            self.layout.uniforms().gamma_boost,
+            age_ms,
+        )
+        .with_keypress(variant.code(), 1.0, self.layout.cell_w);
         let count = run.len();
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_ui_text(enc, 0, count, &uniforms);

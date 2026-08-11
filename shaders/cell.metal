@@ -161,33 +161,12 @@ constant float NL_RECEDE_DIP       = 0.32;   // §2: other rows dip 1 → .32 �
 constant float NL_RECEDE_WINDOW    = 0.460;
 
 // §4's per-variant numbers, at s = 1.
-constant float KP_FADE_DURATION    = 0.110;
-constant float KP_RISE_DURATION    = 0.150;
-constant float KP_RISE_OFFSET      = 5.0;    // device px
-constant float KP_POP_DURATION     = 0.150;
-constant float KP_POP_SCALE        = 1.4;
-constant float KP_EXTRUDE_DURATION = 0.150;
-constant float KP_HEAT_DURATION    = 0.460;
-constant float KP_HEAT_HOLD        = 0.20;   // §4: hold the warm colour for 20 %
 // §4: `#ffd0a2`, the link/approval warm. Linearised at use.
-constant float3 KP_HEAT_COLOR = float3(1.0, 0.8157, 0.6353);
 
 // `echo`, verbatim from the exploration: opacity .85 -> 0, scale 1 -> 2.3, over 220 ms,
 // in `#ffb46e`.
-constant float KP_ECHO_DURATION = 0.220;
-constant float KP_ECHO_SCALE    = 2.3;
-constant float KP_ECHO_ALPHA    = 0.85;
-constant float3 KP_ECHO_COLOR   = float3(1.0, 0.7059, 0.4314);
 
 // `drop`, `ink`, `squeeze` — the exploration's remaining three, verbatim.
-constant float KP_DROP_DURATION    = 0.190;
-constant float KP_DROP_RISE        = 7.0;    // starts 7 px above
-constant float KP_DROP_SETTLE      = 1.0;    // dips 1 px past at 72 %, then settles
-constant float KP_INK_DURATION     = 0.180;
-constant float KP_INK_ALPHA        = 0.1;
-constant float KP_SQUEEZE_DURATION = 0.160;
-constant float KP_SQUEEZE_START    = 0.12;   // scaleX, pivoting on the left edge
-constant float KP_SQUEEZE_ALPHA    = 0.5;
 // The exploration's own `E`, which is a hair off §0.1's `EASE` — kept distinct rather
 // than rounded to it, because these three were authored against this curve.
 constant float4 CURVE_EXPLORATION  = float4(0.2, 0.85, 0.25, 1.0);
@@ -416,79 +395,6 @@ static inline float easeOutBack(float p) {
     const float c3 = c1 + 1.0;
     float q = saturate(p) - 1.0;
     return 1.0 + c3 * q * q * q + c1 * q * q;
-}
-
-/// §4: runs per typed character. The caret's own catch-up is in `motion.rs` and runs in
-/// every variant including `Off` — it is input latency made visible, not decoration.
-static inline Entrance keypressEntrance(constant Uniforms& U, float age, float s) {
-    Entrance e = entranceIdentity();
-    switch (U.keypressVariant) {
-        case KP_FADE: {
-            // The floor. One attribute, linear.
-            e.alpha = saturate(age / (KP_FADE_DURATION * s));
-            break;
-        }
-        case KP_RISE: {
-            float p = smoother(saturate(age / (KP_RISE_DURATION * s)));
-            e.alpha = p;
-            e.offset.y = (1.0 - p) * KP_RISE_OFFSET;
-            break;
-        }
-        case KP_POP: {
-            // The glyph is briefly larger than its cell. §10: it must not be clipped to
-            // the cell rect — nothing here clips, the quad simply grows about its centre.
-            float p = saturate(age / (KP_POP_DURATION * s));
-            e.alpha = mix(0.35, 1.0, saturate(p * 2.0));
-            e.scale = float2(mix(KP_POP_SCALE, 1.0, easeOutBack(p)));
-            break;
-        }
-        case KP_EXTRUDE: {
-            // The glyph slides out of the caret by exactly one cell width, which is what
-            // makes the whole input line read as one mechanism rather than N glyphs.
-            float p = smoother(saturate(age / (KP_EXTRUDE_DURATION * s)));
-            e.alpha = p;
-            e.offset.x = (1.0 - p) * U.cellW;
-            break;
-        }
-        case KP_HEAT: {
-            // Colour only, no geometry: the newest characters are warmer and the warmth
-            // decays along the line, so the line carries its own recency gradient.
-            float p = saturate(age / (KP_HEAT_DURATION * s));
-            e.warm = 1.0 - smoothstep(KP_HEAT_HOLD, 1.0, p);
-            break;
-        }
-        case KP_DROP: {
-            // Falls in from above and dips 1 px past its line at 72 % before settling —
-            // the overshoot is in the curve, so the keyframe is implicit.
-            float t = saturate(age / (KP_DROP_DURATION * s));
-            float p = bezier(CURVE_DROP, t);
-            e.alpha = saturate(t * 3.0);
-            e.offset.y = mix(-KP_DROP_RISE, 0.0, p)
-                       + KP_DROP_SETTLE * sin(saturate(t / 0.72) * M_PI_F) * (1.0 - t);
-            break;
-        }
-        case KP_INK: {
-            // Bleeds into focus, like ink meeting paper. Reuses `Focus`'s tap widening —
-            // §10's "no second render target" applies to every blur in this file.
-            float t = saturate(age / (KP_INK_DURATION * s));
-            float p = bezier(CURVE_EXPLORATION, t);
-            e.alpha = mix(KP_INK_ALPHA, 1.0, p);
-            e.soften = 1.0 - p;
-            break;
-        }
-        case KP_SQUEEZE: {
-            // Unfurls horizontally from the left edge, so the glyph grows out of the
-            // caret's own column rather than swelling into its neighbours.
-            float t = saturate(age / (KP_SQUEEZE_DURATION * s));
-            float p = bezier(CURVE_EXPLORATION, t);
-            e.alpha = mix(KP_SQUEEZE_ALPHA, 1.0, p);
-            e.scale = float2(mix(KP_SQUEEZE_START, 1.0, p), 1.0);
-            e.anchor = float2(0.0, 0.5);
-            break;
-        }
-        default: break;   // KP_OFF: the glyph appears.
-    }
-    return e;
 }
 
 /// §2: the feed translate is the scroll animator's and runs in every variant including
@@ -1150,10 +1056,8 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (ci.flags & CF_DIM) {
         fg.a *= DIM_ALPHA;
     }
-    if (e.warm > 0.0) {
-        // §4 `Heat`: `#ffd0a2 → theme.fg`. Mixed in linear, because `fg` already is.
-        fg.rgb = mix(fg.rgb, srgbToLinear(KP_HEAT_COLOR), e.warm);
-    }
+    // No `warm` here any more: §4 `Heat` was the only thing that set it, and §4 now runs
+    // in the UI text pass where the input is drawn. Nothing in this file writes it.
     float depth = semanticDepth(U, ri);
     if (depth > 0.0) {
         alpha *= max(0.58, 1.0 - depth * 0.14);

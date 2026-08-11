@@ -588,6 +588,29 @@ impl<'a> Kit<'a> {
         face.baseline() * face.scale()
     }
 
+    /// The character that just landed, carrying `MOTION_SETTINGS.md` §4's entrance.
+    ///
+    /// Its own run rather than a stamp over the line's, because a run's instances skip
+    /// blanks — the nth glyph is not the nth character, and the one that has to animate
+    /// is picked by character index. One line of chrome, three runs at most.
+    pub fn text_typed(
+        &mut self,
+        text: &str,
+        pen: [f64; 2],
+        size: f64,
+        weight: f64,
+        color: u32,
+        birth_ms: u32,
+    ) -> f64 {
+        let before = self.list.glyphs.len();
+        let advance = self.text(text, pen, size, weight, color);
+        for glyph in &mut self.list.glyphs[before..] {
+            glyph.birth_ms = birth_ms;
+            glyph.anim = crate::uitext::ui_anim::KEYPRESS;
+        }
+        advance
+    }
+
     /// `SESSION.md` §6's keypress echo: a warm duplicate of a glyph that has just
     /// landed, expanding off it over 220 ms.
     ///

@@ -41,6 +41,9 @@ pub mod ui_anim {
     /// that the glyph itself lands in the same frame as the key and never waits for an
     /// animation to reveal it. The duplicate is what moves.
     pub const ECHO: u32 = 1;
+    /// `MOTION_SETTINGS.md` §4's other nine, on the character that just landed. The
+    /// variant comes from the uniforms, so one kind serves all of them.
+    pub const KEYPRESS: u32 = 2;
 }
 
 /// What the UI text pass needs that the 144-byte grid `Uniforms` would otherwise have
@@ -52,8 +55,13 @@ pub struct UiTextUniforms {
     /// Coverage correction, shared with the cell pass — UI text must not read lighter
     /// than grid text at the same colour.
     pub gamma_boost: f32,
-    /// The frame clock, for [`ui_anim::ECHO`].
+    /// The frame clock, for [`ui_anim::ECHO`] and [`ui_anim::KEYPRESS`].
     pub time_ms: u32,
+    /// `MOTION_SETTINGS.md` §4's chip, and §9's duration scale.
+    pub keypress_variant: u32,
+    pub duration_scale: f32,
+    /// One character's advance in the surface being drawn, for `Extrude`.
+    pub cell_w: f32,
 }
 
 impl UiTextUniforms {
@@ -62,7 +70,19 @@ impl UiTextUniforms {
             viewport: [viewport[0] as f32, viewport[1] as f32],
             gamma_boost,
             time_ms,
+            keypress_variant: 0,
+            duration_scale: 1.0,
+            cell_w: 0.0,
         }
+    }
+
+    /// §4's chip and the surface's own cell, for the run carrying [`ui_anim::KEYPRESS`].
+    #[must_use]
+    pub fn with_keypress(mut self, variant: u32, duration_scale: f32, cell_w: f64) -> Self {
+        self.keypress_variant = variant;
+        self.duration_scale = duration_scale;
+        self.cell_w = cell_w as f32;
+        self
     }
 }
 
@@ -220,7 +240,10 @@ mod tests {
     fn layout_is_what_the_shader_expects() {
         assert_eq!(size_of::<UiGlyphInstance>(), 24);
         assert_eq!(align_of::<UiGlyphInstance>(), 4);
-        assert_eq!(size_of::<UiTextUniforms>(), 16);
+        // 16 before §4's chip reached this pass, 32 with the variant, the duration
+        // scale and the surface's cell. Passed inline, so it never counts against the
+        // per-frame upload budget.
+        assert_eq!(size_of::<UiTextUniforms>(), 32);
         assert_eq!(align_of::<UiTextUniforms>(), 8);
     }
 }

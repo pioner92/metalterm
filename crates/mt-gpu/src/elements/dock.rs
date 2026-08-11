@@ -81,6 +81,10 @@ pub struct Dock<'a> {
     /// keystroke that inserted exactly one character — a paste is not a keypress, and §6
     /// gives a space no echo.
     pub echo: Option<char>,
+    /// Where that character sits in the **visible** run, for §4's entrance. Separate
+    /// from `echo` because `Echo` is one variant of nine and the other eight animate the
+    /// glyph itself rather than a duplicate of it.
+    pub typed: Option<usize>,
     /// Whether §3's commit flight is still in the air. The dock clears the instant it
     /// starts, so without this the hint flashes in under the command that is still
     /// flying out of the dock.
@@ -133,6 +137,13 @@ fn window(text: &str, cursor: usize, budget: f64) -> (std::ops::Range<usize>, f6
         end = start + byte + ch.len_utf8();
     }
     (start..end, caret)
+}
+
+/// Splits a run around the character at `at`, or `None` when it is not in the run —
+/// windowed off the front, or past its end.
+fn split_at_char(run: &str, at: usize) -> Option<(&str, char, &str)> {
+    let (byte, ch) = run.char_indices().nth(at)?;
+    Some((&run[..byte], ch, &run[byte + ch.len_utf8()..]))
 }
 
 /// Where the command text starts, relative to `rect` — the pen the caret and the
@@ -260,7 +271,25 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let cell = kit.text_width(" ", TEXT_PT * k, TEXT_WEIGHT);
     let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
-    kit.text(&flat[visible], [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+    let run = &flat[visible.clone()];
+
+    // §4 runs on the character that just landed, and on nothing else — the rest of the
+    // line settled long ago. So the run is split around it: everything before, the
+    // character itself carrying the entrance, everything after. Three runs at most, on
+    // one line of chrome.
+    match model.typed.and_then(|at| split_at_char(run, at)) {
+        Some((head, ch, tail)) => {
+            let mut x = text_x;
+            x += kit.text(head, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+            let mut buffer = [0u8; 4];
+            let typed = ch.encode_utf8(&mut buffer);
+            x += kit.text_typed(typed, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg, model.now_ms);
+            kit.text(tail, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+        }
+        None => {
+            kit.text(run, [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+        }
+    }
 
     // One cell along, so the caret stands in front of the hint rather than on its first
     // letter — the caret keeps the column the first typed character will take, and the

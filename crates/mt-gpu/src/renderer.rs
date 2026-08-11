@@ -81,8 +81,8 @@ pub fn theme_bg_srgb() -> [u8; 3] {
     rgb_bytes(default_theme().bg)
 }
 
-/// Default grid font size in points (DESIGN_TOKENS §2: 12–22, default 15).
-pub const DEFAULT_FONT_SIZE: f64 = 15.0;
+/// Default grid font size in points (`LAYOUT_SCALE.md`: 10–20, default 11.5).
+pub const DEFAULT_FONT_SIZE: f64 = 11.5;
 
 /// `MT_CLEAR=rrggbb` overrides the clear colour. Bring-up only: it exists so the
 /// on-screen colour pipeline can be probed with two known points instead of one.
@@ -636,6 +636,9 @@ pub struct Renderer {
     /// The character a keystroke just inserted, for §6's echo. Taken by the draw that
     /// spends it, so one keystroke echoes once however many times the chrome repaints.
     dock_echo: Option<char>,
+    /// Its index in the buffer, for §4's entrance on the glyph itself. Spent the same
+    /// way and for the same reason.
+    dock_typed: Option<usize>,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -688,7 +691,7 @@ pub fn configured_font_size() -> f64 {
     std::env::var("MT_FONT_SIZE")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
-        .filter(|s| (8.0..=48.0).contains(s))
+        .filter(|s| (10.0..=20.0).contains(s))
         .unwrap_or(DEFAULT_FONT_SIZE)
 }
 
@@ -819,6 +822,7 @@ impl Renderer {
             dock_text: String::new(),
             dock_removed: Vec::new(),
             dock_echo: None,
+            dock_typed: None,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1282,7 +1286,7 @@ impl Renderer {
     /// Regrid (§6): a new grid font size rebuilds the atlas, re-lays out the grid and
     /// tells the child about its new window.
     pub fn set_font_size(&mut self, size: f64) {
-        let size = size.clamp(8.0, 48.0);
+        let size = size.clamp(10.0, 20.0);
         let scale = self.atlas().font().scale();
         if (self.atlas().font().size() - size).abs() < f64::EPSILON {
             return;
@@ -3558,6 +3562,7 @@ impl Renderer {
             cursor,
             now_ms,
             echo: self.dock_echo.take(),
+            typed: self.dock_typed.take(),
             committing: self.commit_ms != 0,
         });
         self.dock_geometry = Some(geometry);
@@ -3781,7 +3786,17 @@ impl Renderer {
         // Two draw calls while open, none while closed.
         if !self.top.is_empty() {
             draw_calls += self.text.encode_top_shapes(&enc, slot, &shape_uniforms);
-            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost, self.clock.time_ms());
+            // §4's chip reaches the chrome layer, because the input dock is drawn there
+            // and the input is what Keypress is about. §9's Reduce Motion collapses the
+            // scale to zero, which is what makes `off` really off.
+            let scale = if self.motion_enabled { self.motion.scale } else { 0.0 };
+            let cell_w = self.dock_geometry.map_or(0.0, |g| g.cell);
+            let ui = UiTextUniforms::new(
+                self.layout.viewport,
+                uniforms.gamma_boost,
+                self.clock.time_ms(),
+            )
+            .with_keypress(self.motion.keypress.code(), scale, cell_w);
             draw_calls += self
                 .text
                 .encode_top_ui_text(&enc, slot, self.top.glyphs.len(), &ui);
@@ -3883,7 +3898,15 @@ impl Renderer {
         // duplicate expanding out of nothing is a flicker with no glyph in it.
         let added = text.chars().count() - head - tail;
         if added == 1 && gone.is_empty() && self.motion.keypress != variants::Keypress::Off {
-            self.dock_echo = text.chars().nth(head).filter(|ch| !ch.is_whitespace());
+            let typed = text.chars().nth(head);
+            // `Echo` animates a *duplicate* and leaves the glyph alone — §6 is explicit
+            // that the character lands in the same frame as the key. The other eight
+            // animate the glyph itself, so only one of these is ever set.
+            if self.motion.keypress == variants::Keypress::Echo {
+                self.dock_echo = typed.filter(|ch| !ch.is_whitespace());
+            } else {
+                self.dock_typed = Some(head);
+            }
         }
 
         const MAX_DECAY_CHARS: usize = 8;
@@ -4353,7 +4376,7 @@ mod tests {
     /// of nothing is a flicker with no glyph in it.
     #[test]
     fn only_a_keystroke_echoes() {
-        let echo = |before: &str, after: &str| {
+        let echo = |variant: variants::Keypress, before: &str, after: &str| {
             let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
                 return None;
             };
@@ -4369,25 +4392,52 @@ mod tests {
             };
             session.term_mut().advance(b"\x1b]133;A\x07", 0);
             session.term_mut().advance(&report(before), 0);
+            renderer.motion.keypress = variant;
             renderer.session = Some(session);
             renderer.diff_dock_text();
             renderer.session.as_mut().unwrap().term_mut().advance(&report(after), 0);
             renderer.diff_dock_text();
-            Some(renderer.dock_echo)
+            Some((renderer.dock_echo, renderer.dock_typed))
         };
 
-        let Some(one) = echo("ec", "ech") else {
+        let Some(one) = echo(variants::Keypress::Rise, "ec", "ech") else {
             eprintln!("no Metal device or no shell; skipping");
             return;
         };
-        assert_eq!(one, Some('h'), "a typed character must echo");
+        // Eight of the nine animate the glyph itself, so the entrance is what is armed.
+        assert_eq!(one, (None, Some(2)), "a typed character must take §4's entrance");
 
-        // Inserted into the middle, not only appended.
-        assert_eq!(echo("eco", "echo").unwrap(), Some('h'));
+        // `Echo` is the one that animates a *duplicate* and leaves the glyph alone, §6
+        // being explicit that the character lands in the same frame as the key.
+        assert_eq!(
+            echo(variants::Keypress::Echo, "ec", "ech").unwrap(),
+            (Some('h'), None)
+        );
 
-        assert_eq!(echo("echo", "echo ").unwrap(), None, "a space has no glyph to echo");
-        assert_eq!(echo("", "cargo build").unwrap(), None, "a paste is not a keypress");
-        assert_eq!(echo("echo hi", "echo h").unwrap(), None, "a deletion is not a keypress");
+        // Inserted into the middle, not only appended: `ec|h|o`.
+        assert_eq!(echo(variants::Keypress::Rise, "eco", "echo").unwrap().1, Some(2));
+
+        let none = (None, None);
+        assert_eq!(
+            echo(variants::Keypress::Echo, "echo", "echo ").unwrap(),
+            none,
+            "a space has no glyph to echo"
+        );
+        assert_eq!(
+            echo(variants::Keypress::Rise, "", "cargo build").unwrap(),
+            none,
+            "a paste is not a keypress"
+        );
+        assert_eq!(
+            echo(variants::Keypress::Rise, "echo hi", "echo h").unwrap(),
+            none,
+            "a deletion is not a keypress"
+        );
+        assert_eq!(
+            echo(variants::Keypress::Off, "ec", "ech").unwrap(),
+            none,
+            "`off` animates nothing at all"
+        );
     }
 
     /// The decay is driven by what left the *buffer*, not by cells changing on screen —
