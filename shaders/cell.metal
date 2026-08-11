@@ -66,6 +66,7 @@ struct Uniforms {
     uint   commitMs;        // when the command was committed, not when it was typed
     uint   newRowsFrom;     // first visible row of the run that arrived; ~0u for none
     uint   newRowsMs;       // the batch that brought them
+    uint   commitBlock;     // C event's block; semanticBlock may already be the next prompt
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -540,6 +541,32 @@ static inline Entrance commitEntrance(constant Uniforms& U, float age, uint col,
     return e;
 }
 
+/// Whether §3 owns this row right now. The committed command and the output that has
+/// already arrived are one spatial block: at the start the prompt sits in the dock and
+/// each result row is one cell below it, then the whole train lands on its final layout.
+static inline bool commitOwnsRow(constant Uniforms& U, RowInfo row, float age, float s) {
+    uint flags = row.packed & 0xFFu;
+    return U.commitVariant != CM_OFF
+        && U.commitMs != 0u
+        && s > 0.0
+        && row.block == U.commitBlock
+        && (flags & (RF_PROMPT | RF_OUTPUT))
+        && age < CM_DURATION * s + CM_RIPPLE_CAP * s;
+}
+
+/// Applies an entrance to cell-shaped geometry. Glyphs use their own ink-box pivot;
+/// backgrounds, rules and the gutter use this so coloured output cannot remain behind
+/// while its text travels with the committed block.
+static inline float2 entrancePoint(float2 p, float2 pivot, float baseline,
+                                   Entrance e, float shear) {
+    p = pivot + (p - pivot) * e.scale;
+    p += e.offset;
+    if (shear != 0.0) {
+        p.x += (p.y - baseline) * shear;
+    }
+    return p;
+}
+
 /// §2 `Recede`: every row that is not the newest dips `1 → .32 → 1`.
 ///
 /// Returns a multiplier, so a variant that is not `Recede` costs one compare. The
@@ -624,12 +651,22 @@ vertex BackgroundOut block_gutter_vertex(uint vid                    [[vertex_id
             alpha = max(alpha, 0.72 + 0.28 * completion);
         }
     }
+    float s = max(U.durationScale, 0.0);
+    float commitAge = ageSeconds(U, U.commitMs);
+    bool committing = commitOwnsRow(U, row, commitAge, s);
+    float shear = 0.0;
+    Entrance entrance = entranceIdentity();
+    if (committing) {
+        entrance = commitEntrance(U, commitAge, 0u, s, shear);
+    }
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 p = float2(U.gutterX, row.y) + corner * float2(width, U.cellH + 0.5);
+    float2 pivot = float2(U.gutterX + width * 0.5, row.y + U.cellH * 0.5);
+    p = entrancePoint(p, pivot, row.y + U.baseline, entrance, shear);
     out.position = toClip(U, p);
     out.uv = 0.0;
     float4 color = unpackSrgb(packed);
-    out.color = float4(color.rgb, color.a * alpha * foldAlpha);
+    out.color = float4(color.rgb, color.a * alpha * foldAlpha * entrance.alpha);
     return out;
 }
 
@@ -648,6 +685,17 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
 {
     CellInstance ci = cells[iid];
     BackgroundOut out;
+    uint col = iid % U.cols;
+    uint row = iid / U.cols;
+    RowInfo ri = rows[row];
+    float s = max(U.durationScale, 0.0);
+    float commitAge = ageSeconds(U, U.commitMs);
+    bool committing = commitOwnsRow(U, ri, commitAge, s);
+    float shear = 0.0;
+    Entrance entrance = entranceIdentity();
+    if (committing) {
+        entrance = commitEntrance(U, commitAge, col, s, shear);
+    }
 
     // EFFECTS §3: a cell that changed in place gets a brief background pulse. Quadratic
     // falloff over 620 ms, peaking at 0.13 alpha — deliberately subtle, because at 30
@@ -663,8 +711,10 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     // 540 ms. One quad per row and no glyph work at all, which is why it is the variant
     // that survives being seen out of the corner of the eye.
     float wash = 0.0;
-    float s = max(U.durationScale, 0.0);
-    if (U.newLineVariant == NL_GLOW && s > 0.0 && !(ci.flags & CF_MORPH_SHORT)) {
+    if (!committing
+        && U.newLineVariant == NL_GLOW
+        && s > 0.0
+        && !(ci.flags & CF_MORPH_SHORT)) {
         float p = saturate(age / (NL_GLOW_DURATION * s));
         if (p < 1.0) {
             // Two segments, so the 30 % hold in the middle is where the design puts it.
@@ -682,9 +732,6 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         return out;
     }
 
-    uint col = iid % U.cols;
-    uint row = iid / U.cols;
-    RowInfo ri = rows[row];
     float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
     if (ri.packed & RF_DIMMED) {
         flash *= 0.28;
@@ -702,6 +749,8 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     // independently would open seams between neighbours.
     float x0 = U.padX + float(col) * U.cellW + ri.dx;
     float2 p = float2(x0, ri.y) + corner * float2(U.cellW, U.cellH);
+    float2 pivot = float2(x0 + U.cellW * 0.5, ri.y + U.cellH * 0.5);
+    p = entrancePoint(p, pivot, ri.y + U.baseline, entrance, shear);
 
     out.position = toClip(U, p);
     out.uv = 0.0;
@@ -725,7 +774,7 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         float3 mixedSrgb = mix(base.rgb, float3(1.0), flash);
         bg = float4(srgbToLinear(mixedSrgb), 1.0);
     }
-    out.color = float4(bg.rgb, bg.a * foldAlpha);
+    out.color = float4(bg.rgb, bg.a * foldAlpha * entrance.alpha);
     return out;
 }
 
@@ -778,6 +827,14 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
         out.position = offscreen();
         return out;
     }
+    float s = max(U.durationScale, 0.0);
+    float commitAge = ageSeconds(U, U.commitMs);
+    bool committing = commitOwnsRow(U, ri, commitAge, s);
+    float shear = 0.0;
+    Entrance entrance = entranceIdentity();
+    if (committing) {
+        entrance = commitEntrance(U, commitAge, col, s, shear);
+    }
 
     const ushort style = which == 0u ? ((ci.flags & CF_ULSTYLE) >> 11) : 0;
     // Only an underline can be styled, and only two of the styles need extra height.
@@ -795,6 +852,8 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 p = float2(x0, y0) + corner * float2(U.cellW, height);
+    float2 pivot = float2(x0 + U.cellW * 0.5, y0 + height * 0.5);
+    p = entrancePoint(p, pivot, ri.y + U.baseline, entrance, shear);
     out.position = toClip(U, p);
     // The fragment needs where it is within the quad, and where the quad is on the line:
     // dots and dashes have to keep their phase across cell boundaries, or a dotted rule
@@ -809,7 +868,7 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     if (ci.flags & CF_DIM) {
         fg.a *= DIM_ALPHA;
     }
-    out.color = float4(fg.rgb, fg.a * foldAlpha);
+    out.color = float4(fg.rgb, fg.a * foldAlpha * entrance.alpha);
     return out;
 }
 
@@ -926,33 +985,27 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     bool arrived = row >= U.newRowsFrom && ci.birthMs >= U.newRowsMs;
     float s = max(U.durationScale, 0.0);
 
-    // §3: the row that just left the input card. It is the prompt row of the newest
-    // block, which the semantic model already marks — so `Commit` needs no per-cell flag
-    // and no second copy of the text.
+    // §3: the block that just left the input card. Prompt and result rows keep their
+    // settled spacing and share one displacement, so immediate output follows the
+    // command upward instead of appearing first and being crossed by it.
     float commitAge = ageSeconds(U, U.commitMs);
-    bool committing = U.commitVariant != CM_OFF
-        // 0 is the renderer's "no flight in progress" sentinel. Tested here as well as
-        // there because `Lean` and `Streak` deform on the curve alone — with no
-        // translation to be zero, a stale clock would shear the prompt for 320 ms.
-        && U.commitMs != 0u
-        && s > 0.0
-        && ri.block == U.semanticBlock
-        && (ri.packed & RF_PROMPT)
-        && commitAge < CM_DURATION * s + CM_RIPPLE_CAP * s;
+    bool committing = commitOwnsRow(U, ri, commitAge, s);
 
     float shear = 0.0;
     Entrance e = entranceIdentity();
 
     if (committing) {
-        // Commit owns this row for the length of the flight: its cells were typed long
-        // ago, so their own entrance has already finished and would contribute nothing.
+        // Commit owns every row already present in this block for the length of the
+        // flight, so New line cannot compose a second transform onto the result.
         e = commitEntrance(U, commitAge, col, s, shear);
     } else if (arrived && s > 0.0) {
         e = newLineEntrance(U, age, col, s, revealScale);
     }
     alpha = e.alpha;
     // §2 `Recede`: the newest line is defined by every other row stepping back.
-    alpha *= recedeDip(U, age, s);
+    if (!committing) {
+        alpha *= recedeDip(U, age, s);
+    }
 
     float morphEnd = (ci.flags & CF_MORPH_SHORT)
         ? MORPH_SHORT_DURATION

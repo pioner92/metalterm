@@ -52,10 +52,37 @@ impl Theme {
         mix_oklab(self.fg, self.bg, share::BG1)
     }
 
+    /// Floating surfaces: command palette, find panel and toasts.
+    #[must_use]
+    pub fn modal(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::MODAL)
+    }
+
+    /// Interior and exterior rules. These are opaque derived colours rather than
+    /// white-alpha seams, so warm and cool palettes keep their own temperature.
+    #[must_use]
+    pub fn line(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::LINE)
+    }
+    #[must_use]
+    pub fn line2(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::LINE2)
+    }
+
     /// §5.1: the accent-tinted surface — input frame, approval row, agent card.
     #[must_use]
     pub fn accent_surface(&self) -> u32 {
         mix_oklab(self.accent, self.bg, share::ACCENT_SURFACE)
+    }
+
+    /// Selection surfaces, weak and pressed/current respectively.
+    #[must_use]
+    pub fn selection_a(&self) -> u32 {
+        mix_oklab(self.accent, self.bg, share::SELECTION_A)
+    }
+    #[must_use]
+    pub fn selection_b(&self) -> u32 {
+        mix_oklab(self.accent, self.bg, share::SELECTION_B)
     }
 
     /// §5.2's foreground tiers: body prose, arguments, the footer's path root.
@@ -89,6 +116,31 @@ impl Theme {
     #[must_use]
     pub fn d5(&self) -> u32 {
         mix_oklab(self.dim, self.bg, share::D5)
+    }
+
+    /// Scrollbar thumb and the three semantic washes. `tokens.json` writes the washes
+    /// as mixes with transparent; once composited on the terminal they resolve to these
+    /// opaque colours, which avoids a second colour-space-dependent blend in Metal.
+    #[must_use]
+    pub fn thumb(&self) -> u32 {
+        mix_oklab(self.fg, self.bg, share::THUMB)
+    }
+    #[must_use]
+    pub fn wash_ok(&self) -> u32 {
+        mix_oklab(self.ok, self.bg, share::WASH_OK)
+    }
+    #[must_use]
+    pub fn wash_err(&self) -> u32 {
+        mix_oklab(self.err, self.bg, share::WASH_ERR)
+    }
+    #[must_use]
+    pub fn wash_warn(&self) -> u32 {
+        mix_oklab(self.warn, self.bg, share::WASH_WARN)
+    }
+
+    #[must_use]
+    pub fn toggle_on(&self) -> u32 {
+        mix_oklab(self.accent, self.bg, share::TOGGLE_ON)
     }
 }
 
@@ -178,7 +230,12 @@ mod share {
     pub const BG0: f32 = 0.12;
     pub const BG_UP: f32 = 0.03;
     pub const BG1: f32 = 0.06;
-    pub const ACCENT_SURFACE: f32 = 0.07;
+    pub const MODAL: f32 = 0.09;
+    pub const LINE: f32 = 0.10;
+    pub const LINE2: f32 = 0.18;
+    pub const ACCENT_SURFACE: f32 = 0.12;
+    pub const SELECTION_A: f32 = 0.15;
+    pub const SELECTION_B: f32 = 0.22;
 
     /// §5.2 text.
     pub const F2: f32 = 0.82;
@@ -188,6 +245,11 @@ mod share {
     pub const D3: f32 = 0.70;
     pub const D4: f32 = 0.52;
     pub const D5: f32 = 0.34;
+    pub const THUMB: f32 = 0.32;
+    pub const WASH_OK: f32 = 0.12;
+    pub const WASH_ERR: f32 = 0.12;
+    pub const WASH_WARN: f32 = 0.50;
+    pub const TOGGLE_ON: f32 = 0.30;
 }
 
 macro_rules! theme {
@@ -544,7 +606,12 @@ mod tests {
             (metalterm.bg0(), 0x08080b, "--bg0"),
             (metalterm.bg_up(), 0x101013, "--bgUp"),
             (metalterm.bg1(), 0x151518, "--bg1"),
-            (metalterm.accent_surface(), 0x181516, "accent surface"),
+            (metalterm.modal(), 0x1a1a1d, "--modal"),
+            (metalterm.line(), 0x1c1b1e, "--line"),
+            (metalterm.line2(), 0x2a292b, "--line2"),
+            (metalterm.accent_surface(), 0x221c1a, "--accS"),
+            (metalterm.selection_a(), 0x28201d, "--selA"),
+            (metalterm.selection_b(), 0x372b24, "--selB"),
             (metalterm.f2(), 0xb6aea3, "--f2"),
             (metalterm.f3(), 0x87817b, "--f3"),
             (metalterm.f4(), 0x706c68, "--f4"),
@@ -552,6 +619,11 @@ mod tests {
             (metalterm.d3(), 0x52504d, "--d3"),
             (metalterm.d4(), 0x3e3d3c, "--d4"),
             (metalterm.d5(), 0x2b2a2c, "--d5"),
+            (metalterm.thumb(), 0x464343, "--thumb"),
+            (metalterm.wash_ok(), 0x181a1d, "--washOk"),
+            (metalterm.wash_err(), 0x1f1719, "--washB"),
+            (metalterm.wash_warn(), 0x726040, "--washW"),
+            (metalterm.toggle_on(), 0x49372b, "--toggleOn"),
         ] {
             assert_eq!(got, c(want), "metalterm {token}");
         }
@@ -562,7 +634,7 @@ mod tests {
             (palenight.bg0(), 0x151725, "--bg0"),
             (palenight.bg_up(), 0x202333, "--bgUp"),
             (palenight.bg1(), 0x242838, "--bg1"),
-            (palenight.accent_surface(), 0x252639, "accent surface"),
+            (palenight.accent_surface(), 0x2d2b42, "--accS"),
         ] {
             assert_eq!(got, c(want), "palenight {token}");
         }

@@ -8,7 +8,7 @@ use crate::shape::ShapeInstance;
 
 /// §7: "padding 0 / 16", "14 pt gaps", "everything 10 pt mono".
 const PAD_X_PT: f64 = 16.0;
-const GAP_PT: f64 = 14.0;
+const GAP_PT: f64 = 12.0;
 const TEXT_PT: f64 = 10.0;
 const TEXT_WEIGHT: f64 = 0.0;
 
@@ -53,10 +53,10 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
     // §7: `top border 0.5 pt rgba(255,255,255,.06)`.
     kit.push_shape(ShapeInstance {
         origin: [rect.x as f32, rect.y as f32],
-        size: [rect.w as f32, (0.5 * scale).max(1.0) as f32],
+        size: [rect.w as f32, (0.5 * m.device_scale).max(1.0) as f32],
         radius: 0.0,
         stroke_w: 0.0,
-        fill: rule(&theme, 0.06),
+        fill: rule(&theme, 1.0),
         stroke_col: 0,
         grad_to: 0,
         birth_ms: 0,

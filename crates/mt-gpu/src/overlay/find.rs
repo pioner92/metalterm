@@ -16,18 +16,25 @@
 
 use crate::elements::kit::{Kit, Rect, Role};
 use crate::search::SearchOptions;
+use crate::shape::{ShapeInstance, shape_anim};
 
 use super::controls;
 use super::{Key, KeyOutcome, Mods};
 
 /// §2's panel metrics, at the find panel's own smaller scale.
-const PANEL_W_PT: f64 = 420.0;
-const PANEL_INSET_PT: f64 = 16.0;
-const PANEL_RADIUS_PT: f64 = 11.0;
-const PANEL_PAD_PT: f64 = 12.0;
+const PANEL_W_PT: f64 = 276.0;
+const PANEL_INSET_TOP_PT: f64 = 12.0;
+const PANEL_INSET_RIGHT_PT: f64 = 14.0;
+const PANEL_RADIUS_PT: f64 = 10.0;
+const PANEL_PAD_Y_PT: f64 = 8.0;
+const PANEL_PAD_X_PT: f64 = 10.0;
 /// The gap between the query row and the switch row — the second row `Options` adds.
-const ROW_GAP_PT: f64 = 10.0;
-const COUNT_GAP_PT: f64 = 12.0;
+const ROW_GAP_PT: f64 = 6.0;
+const COUNT_GAP_PT: f64 = 10.0;
+const COUNT_MIN_W_PT: f64 = 46.0;
+const QUERY_PT: f64 = 13.0;
+const CARET_W_PT: f64 = QUERY_PT * 0.60;
+const CARET_H_PT: f64 = QUERY_PT * 1.23;
 /// The `↑ ↓ esc` hint sits at the row's right end, in the faintest tier.
 const HINT: &str = "\u{2191} \u{2193} esc";
 
@@ -259,60 +266,56 @@ impl FindUi {
     /// the prompt, which is at the bottom.
     #[must_use]
     pub fn panel_rect(&self, kit: &mut Kit, viewport: [f64; 2], scale: f64) -> Rect {
-        let (_, line) = kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_REGULAR);
-        let switch_h = line + 2.0 * controls::CHIP_PAD_Y_DENSE_PT * scale;
-        let height = PANEL_PAD_PT * 2.0 * scale + line + ROW_GAP_PT * scale + switch_h;
-        let width = (PANEL_W_PT * scale).min(viewport[0] - 2.0 * PANEL_INSET_PT * scale);
+        let (_, query_line) = kit.text_metrics(QUERY_PT, controls::WEIGHT_REGULAR);
+        let (_, switch_line) =
+            kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_REGULAR);
+        let switch_h = switch_line + 2.0 * controls::CHIP_PAD_Y_DENSE_PT * scale;
+        let height =
+            PANEL_PAD_Y_PT * 2.0 * scale + query_line + ROW_GAP_PT * scale + switch_h;
+        let width = (PANEL_W_PT * scale)
+            .min(viewport[0] - 2.0 * PANEL_INSET_RIGHT_PT * scale);
         Rect {
-            x: viewport[0] - width - PANEL_INSET_PT * scale,
-            y: PANEL_INSET_PT * scale,
+            x: viewport[0] - width - PANEL_INSET_RIGHT_PT * scale,
+            y: 48.0 * scale + PANEL_INSET_TOP_PT * scale,
             w: width,
             h: height,
         }
     }
 
-    pub fn draw(&mut self, kit: &mut Kit, rect: Rect, opacity: f64, scale: f64) {
+    pub fn draw(
+        &mut self,
+        kit: &mut Kit,
+        rect: Rect,
+        opacity: f64,
+        scale: f64,
+        time_ms: u32,
+    ) {
         self.hits.clear();
         // The rect the chips below are measured against, so a click lands on what was
         // drawn — the open curve's translate included.
         self.panel = rect;
         controls::panel(kit, rect, PANEL_RADIUS_PT, opacity, scale);
 
-        let pad = PANEL_PAD_PT * scale;
-        let (baseline, line) = kit.text_metrics(controls::VALUE_PT, controls::WEIGHT_REGULAR);
-        let left = rect.x + pad;
-        let right = rect.right() - pad;
+        let pad_x = PANEL_PAD_X_PT * scale;
+        let pad_y = PANEL_PAD_Y_PT * scale;
+        let (baseline, line) = kit.text_metrics(QUERY_PT, controls::WEIGHT_REGULAR);
+        let left = rect.x + pad_x;
+        let right = rect.right() - pad_x;
 
         // ---- row 1: the query, and the counter at its right end ----
         let count = self.counter();
         let count_w = if count.is_empty() {
             0.0
         } else {
-            kit.text_width(&count, controls::VALUE_PT, controls::WEIGHT_REGULAR)
+            kit.text_width(&count, controls::NOTE_PT, controls::WEIGHT_REGULAR)
         };
-        let query_y = rect.y + pad + baseline;
+        let query_y = rect.y + pad_y + baseline;
 
-        // The prompt mark, so the field reads as one even while it is empty.
-        let mark = "\u{276f}";
-        let mark_w = kit.text_width(mark, controls::VALUE_PT, controls::WEIGHT_REGULAR);
-        kit.text(
-            mark,
-            [left, query_y],
-            controls::VALUE_PT,
-            controls::WEIGHT_REGULAR,
-            controls::ink(kit, Role::Accent, 1.0, opacity),
-        );
-
-        let query_x = left + mark_w + 8.0 * scale;
-        let query_limit = right - count_w - COUNT_GAP_PT * scale;
-        if self.query.is_empty() {
-            kit.text(
-                "find",
-                [query_x, query_y],
-                controls::VALUE_PT,
-                controls::WEIGHT_REGULAR,
-                controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity),
-            );
+        let query_x = left;
+        let count_col = count_w.max(COUNT_MIN_W_PT * scale);
+        let query_limit = right - count_col - COUNT_GAP_PT * scale;
+        let width = if self.query.is_empty() {
+            0.0
         } else {
             // Clipped from the *left* when it overruns: the tail is where the caret is,
             // and a field that hid what was just typed would be unusable.
@@ -320,26 +323,44 @@ impl FindUi {
             kit.text(
                 shown,
                 [query_x, query_y],
-                controls::VALUE_PT,
+                QUERY_PT,
                 controls::WEIGHT_REGULAR,
                 controls::ink(kit, Role::Fg, 1.0, opacity),
-            );
-        }
+            )
+        };
+
+        kit.push_shape(ShapeInstance {
+            origin: [
+                (query_x + width + scale) as f32,
+                (query_y - CARET_H_PT * scale * 0.82) as f32,
+            ],
+            size: [(CARET_W_PT * scale) as f32, (CARET_H_PT * scale) as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: controls::ink(kit, Role::Accent, 1.0, opacity),
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: time_ms,
+            anim: shape_anim::PULSE,
+        });
 
         if !count.is_empty() {
-            let colour = if self.total == 0 { Role::Warn } else { Role::Dim };
-            let tier = if self.total == 0 { 1.0 } else { controls::tier::SECONDARY };
+            let colour = if self.total == 0 {
+                crate::elements::kit::with_alpha(kit.theme().d2(), opacity as f32)
+            } else {
+                crate::elements::kit::with_alpha(kit.theme().f2(), opacity as f32)
+            };
             kit.text(
                 &count,
                 [right - count_w, query_y],
-                controls::VALUE_PT,
+                controls::NOTE_PT,
                 controls::WEIGHT_REGULAR,
-                controls::ink(kit, colour, tier, opacity),
+                colour,
             );
         }
 
         // ---- row 2: the three switches, and the key hint ----
-        let switch_y = rect.y + pad + line + ROW_GAP_PT * scale;
+        let switch_y = rect.y + pad_y + line + ROW_GAP_PT * scale;
         let switch_centre =
             switch_y + (line + 2.0 * controls::CHIP_PAD_Y_DENSE_PT * scale) / 2.0;
         let mut x = left;
@@ -361,7 +382,7 @@ impl FindUi {
             [right - hint_w, switch_y + hb],
             controls::EYEBROW_PT,
             controls::WEIGHT_REGULAR,
-            controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity),
+            controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity),
         );
     }
 
@@ -370,7 +391,7 @@ impl FindUi {
         let mut start = 0;
         while start < self.query.len() {
             let slice = &self.query[start..];
-            if kit.text_width(slice, controls::VALUE_PT, controls::WEIGHT_REGULAR) <= width {
+            if kit.text_width(slice, QUERY_PT, controls::WEIGHT_REGULAR) <= width {
                 return slice;
             }
             // Char boundaries: a multi-byte query must not be split mid-codepoint.
@@ -406,8 +427,29 @@ mod tests {
         let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
         let rect = ui.panel_rect(&mut kit, VIEWPORT, SCALE);
-        ui.draw(&mut kit, rect, 1.0, SCALE);
+        ui.draw(&mut kit, rect, 1.0, SCALE, 0);
         rect
+    }
+
+    #[test]
+    fn the_find_caret_uses_the_theme_accent() {
+        let mut ui = ui();
+        let mut atlas = Atlas::new(FontSet::new(11.5, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let mut list = DrawList::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 6.9 * SCALE, 20.0 * SCALE);
+        let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+        let rect = ui.panel_rect(&mut kit, VIEWPORT, SCALE);
+        ui.draw(&mut kit, rect, 1.0, SCALE, 42);
+
+        let caret = list
+            .shapes
+            .iter()
+            .find(|shape| shape_anim::kind(shape.anim) == shape_anim::PULSE)
+            .expect("find drew no blinking caret");
+        assert_eq!(caret.fill, theme.accent);
+        assert_eq!(caret.birth_ms, 42);
     }
 
     /// The card records the rect it was drawn at, and the switches sit inside it.
@@ -421,7 +463,7 @@ mod tests {
         let rect = draw(&mut ui);
         assert_eq!(ui.panel(), rect, "the card did not record where it was drawn");
         assert!(
-            (rect.right() - (VIEWPORT[0] - PANEL_INSET_PT * SCALE)).abs() < 0.5,
+            (rect.right() - (VIEWPORT[0] - PANEL_INSET_RIGHT_PT * SCALE)).abs() < 0.5,
             "the card is not against the right edge"
         );
 

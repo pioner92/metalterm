@@ -11,7 +11,6 @@ use crate::shape::ShapeInstance;
 const GUTTER_PT: f64 = 6.0;
 const MARK_PT: f64 = 2.5;
 const TRACK_ALPHA: f32 = 0.06;
-const THUMB_ALPHA: f32 = 0.32;
 
 /// What a mark points at. Each has its role, and §6 fixes the mapping.
 ///
@@ -88,7 +87,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Scroll) {
         gutter,
         thumb_h,
         gutter / 2.0,
-        Role::Fg.at(kit.theme(), THUMB_ALPHA),
+        kit.theme().thumb(),
     ));
 
     // The marks: absolute positions, mapped once. A mark does not know or care where the
@@ -198,7 +197,7 @@ mod tests {
         let thumb = |list: &DrawList| {
             list.shapes
                 .iter()
-                .find(|s| s.fill == Role::Fg.at(&theme, THUMB_ALPHA))
+                .find(|s| s.fill == theme.thumb())
                 .unwrap()
                 .origin[1]
         };
@@ -250,7 +249,7 @@ mod tests {
         let thumb = list
             .shapes
             .iter()
-            .find(|s| s.fill == Role::Fg.at(&theme, THUMB_ALPHA))
+            .find(|s| s.fill == theme.thumb())
             .unwrap();
         assert!(
             f64::from(thumb.size[1]) >= GUTTER_PT * m.scale - 0.01,

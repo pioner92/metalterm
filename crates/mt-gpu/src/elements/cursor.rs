@@ -74,7 +74,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Cursor) {
 
     let fg = Role::Fg.color(kit.theme());
     let dim = Role::Dim.color(kit.theme());
-    let hairline = Role::Fg.at(kit.theme(), 0.12);
+    let accent = Role::Accent.color(kit.theme());
+    let hairline = kit.theme().d5();
 
     let cell_w = CELL_W_PT * m.scale;
     let cell_h = CELL_H_PT * m.scale;
@@ -120,7 +121,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Cursor) {
             specimen.shape(),
             [x, row_top, cell_w, cell_h],
             metrics,
-            fg,
+            if specimen.is_hollow() { kit.theme().d2() } else { accent },
             THICKNESS_PT,
             specimen.is_hollow(),
             true,
@@ -150,10 +151,10 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Cursor) {
                 (f64::from(run.len) * m.cell_w) as f32,
                 m.cell_h as f32,
             ],
-            // §6: one rounded quad per selected run, radius 5, `accent @ 0.2`.
+            // One rounded quad per selected run, on the blueprint's strong selection.
             radius: m.chip_radius as f32,
             stroke_w: 0.0,
-            fill: Role::Accent.at(kit.theme(), 0.20),
+            fill: kit.theme().selection_b(),
             stroke_col: 0,
             grad_to: 0,
             birth_ms: 0,
@@ -250,7 +251,7 @@ mod tests {
         );
     }
 
-    /// §6: the selection is one rounded quad per run at `accent @ 0.2`, drawn behind
+    /// The selection is one rounded `--selB` quad per run, drawn behind
     /// the glyphs — the same rule §3.6 states for match highlights.
     #[test]
     fn the_selection_is_one_rounded_quad_per_run() {
@@ -258,7 +259,7 @@ mod tests {
         let runs: Vec<_> = list
             .shapes
             .iter()
-            .filter(|s| s.fill == Role::Accent.at(&theme, 0.20))
+            .filter(|s| s.fill == theme.selection_b())
             .collect();
         assert_eq!(runs.len(), 1, "one quad per run, not one per cell");
         assert_eq!(runs[0].radius, m.chip_radius as f32);
@@ -288,7 +289,7 @@ mod tests {
             let mut v: Vec<f32> = list
                 .shapes
                 .iter()
-                .filter(|s| s.stroke_col == Role::Fg.at(&theme, 0.12))
+                .filter(|s| s.stroke_col == theme.d5())
                 .map(|s| s.origin[0])
                 .collect();
             v.sort_by(f32::total_cmp);
@@ -309,8 +310,21 @@ mod tests {
         let boxes = list
             .shapes
             .iter()
-            .filter(|s| s.stroke_col == Role::Fg.at(&theme, 0.12) && s.stroke_w == m.hairline as f32)
+            .filter(|s| s.stroke_col == theme.d5() && s.stroke_w == m.hairline as f32)
             .count();
         assert_eq!(boxes, 4);
+    }
+
+    #[test]
+    fn focused_shapes_are_accent_and_hollow_is_d2() {
+        let (list, _, theme) = draw_model();
+        let carets: Vec<_> = list
+            .shapes
+            .iter()
+            .filter(|shape| shape_anim::kind(shape.anim) == shape_anim::PULSE)
+            .collect();
+        assert_eq!(carets.len(), 4);
+        assert!(carets[..3].iter().all(|shape| shape.fill == theme.accent));
+        assert_eq!(carets[3].stroke_col, theme.d2());
     }
 }

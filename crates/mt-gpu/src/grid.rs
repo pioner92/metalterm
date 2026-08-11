@@ -285,6 +285,9 @@ pub struct Uniforms {
     /// The batch that brought them, matched against the cells' own `birth_ms` so a row
     /// that arrived earlier and has since scrolled up cannot re-enter.
     pub new_rows_ms: u32,
+    /// The block whose input actually crossed OSC 133 C. Separate from
+    /// `semantic_block`, which may already name the next prompt after a fast command.
+    pub commit_block: u32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -307,9 +310,9 @@ pub const GAMMA_BOOST: f32 = 1.0 / 1.4;
 
 /// Compact terminal-style grid padding in points. The left inset still leaves room
 /// for the 2 pt command gutter without pushing the text noticeably into the window.
-pub const PAD_X_POINTS: f64 = 12.0;
-pub const PAD_RIGHT_POINTS: f64 = 12.0;
-pub const PAD_Y_POINTS: f64 = 8.0;
+pub const PAD_X_POINTS: f64 = 16.0;
+pub const PAD_RIGHT_POINTS: f64 = 16.0;
+pub const PAD_BOTTOM_POINTS: f64 = 10.0;
 pub const GUTTER_X_POINTS: f64 = 4.0;
 pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 
@@ -318,7 +321,7 @@ pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 /// The window uses `FullSizeContentView` so the chrome can be ours rather than
 /// AppKit's, which means the content view covers the titlebar too. Without these insets
 /// the first grid row renders under the traffic lights.
-pub const TITLEBAR_POINTS: f64 = 40.0;
+pub const TITLEBAR_POINTS: f64 = 48.0;
 
 // AppKit lays out its native tab strip itself. Reserving space here too leaves an
 // empty 36 pt band whenever the strip is hidden (the common single-tab case).
@@ -341,12 +344,12 @@ pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 /// user typed, which is worse than clipping the continuation. The card clips.
 pub const CARD_ROWS: f64 = 1.0;
 
-/// `SESSION.md` §6, and the composer's own style: `padding: 14px 28px 18px`.
+/// The blueprint's composer uses 16 pt above and below its terminal row.
 ///
 /// Only the top and bottom live here, because only they change the band's height; the
 /// sides are the dock element's own (`elements::dock::PAD_X_PT`).
-pub const CARD_TOP_PAD_POINTS: f64 = 14.0;
-pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
+pub const CARD_TOP_PAD_POINTS: f64 = 16.0;
+pub const CARD_BOTTOM_PAD_POINTS: f64 = 16.0;
 
 /// The height of the dock's one row, in points.
 ///
@@ -356,7 +359,7 @@ pub const CARD_BOTTOM_PAD_POINTS: f64 = 18.0;
 /// and both centre against it. Sizing the row off the grid's cell instead made the band
 /// 56 pt where the design's is 48, and the extra eight went nowhere the design puts
 /// anything.
-pub const CARD_ROW_H_POINTS: f64 = 16.0;
+pub const CARD_ROW_H_POINTS: f64 = 20.0;
 
 /// The band the card occupies, in points, for a given cell height in points.
 ///
@@ -365,16 +368,14 @@ pub const CARD_ROW_H_POINTS: f64 = 16.0;
 /// reads as motion if the card sits somewhere the row does not.
 #[must_use]
 pub fn card_band_points(cell_h_points: f64) -> f64 {
-    (CARD_TOP_PAD_POINTS + CARD_ROW_H_POINTS + CARD_BOTTOM_PAD_POINTS) * type_scale(cell_h_points)
+    cell_h_points + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS
 }
 
 /// The grid cell height the handoff's chrome numbers were authored at.
 ///
-/// `DESIGN_TOKENS.md` §2: the grid font is a setting, **12–22 pt, default 15**, and
-/// `cellHeight = round(fontSize · 1.62)` — 24 pt at that default. Every fixed point size
-/// in `SESSION.md` §6 (the `❯` at 14, the input text at 13, the caret at 7.5 × 16) and
-/// every one of its paddings is a measurement taken from that one rendering.
-pub const DESIGN_CELL_H_POINTS: f64 = 24.0;
+/// `LAYOUT_SCALE.md`: the default T is 11.5 pt and the row is
+/// `round(T · 1.74)` — 20 pt at that default.
+pub const DESIGN_CELL_H_POINTS: f64 = 20.0;
 
 /// How far the grid's type has been scaled from the size the chrome was drawn at.
 ///
@@ -393,6 +394,8 @@ pub struct GridLayout {
     pub cols: u16,
     pub rows: u16,
     pub scale: f64,
+    /// Appearance UI scale. It owns chrome only; `cell_w` and `cell_h` never include it.
+    pub ui_scale: f64,
     /// Device pixels.
     pub cell_w: f64,
     pub cell_h: f64,
@@ -435,17 +438,29 @@ impl GridLayout {
     /// Flipping this regrids and sends `SIGWINCH`, which is the same thing a window
     /// resize does and is what the program is already prepared for.
     pub fn with_dock(atlas: &Atlas, width_px: f64, height_px: f64, dock: bool) -> Self {
+        Self::with_dock_ui(atlas, width_px, height_px, dock, 1.0)
+    }
+
+    /// Session layout at one of the four UI-scale steps.
+    pub fn with_dock_ui(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        dock: bool,
+        ui_scale: f64,
+    ) -> Self {
         let band = if dock {
-            card_band_points(atlas.font().cell_height())
+            atlas.font().cell_height() + 32.0 * ui_scale
         } else {
             0.0
         };
-        Self::with_chrome(
+        Self::with_chrome_ui(
             atlas,
             width_px,
             height_px,
-            CHROME_TOP_POINTS,
-            CHROME_BOTTOM_POINTS + band,
+            CHROME_TOP_POINTS * ui_scale,
+            CHROME_BOTTOM_POINTS * ui_scale + band,
+            ui_scale,
         )
     }
 
@@ -462,25 +477,42 @@ impl GridLayout {
         chrome_top_pt: f64,
         chrome_bottom_pt: f64,
     ) -> Self {
+        Self::with_chrome_ui(atlas, width_px, height_px, chrome_top_pt, chrome_bottom_pt, 1.0)
+    }
+
+    fn with_chrome_ui(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        chrome_top_pt: f64,
+        chrome_bottom_pt: f64,
+        ui_scale: f64,
+    ) -> Self {
         let font = atlas.font();
         let scale = font.scale();
         let cell_w = font.cell_width() * scale;
         let cell_h = font.cell_height() * scale;
-        let pad_x = PAD_X_POINTS * scale;
-        let pad_right = PAD_RIGHT_POINTS * scale;
-        // PAD_Y is the breathing room inside the visible chrome band.
+        let pad_x = PAD_X_POINTS * ui_scale * scale;
+        let pad_right = PAD_RIGHT_POINTS * ui_scale * scale;
         let chrome_top = chrome_top_pt * scale;
         let chrome_bottom = chrome_bottom_pt * scale;
-        let pad_y = chrome_top + PAD_Y_POINTS * scale;
+        // The first visible row is one complete grid row below the chrome.
+        let pad_y = chrome_top + cell_h;
 
-        let usable_w = (width_px - pad_x - pad_right).max(0.0);
-        let usable_h =
-            (height_px - chrome_top - chrome_bottom - 2.0 * PAD_Y_POINTS * scale).max(0.0);
+        let indent = 2.0 * cell_w;
+        let usable_w = (width_px - pad_x - pad_right - indent).max(0.0);
+        let usable_h = (height_px
+            - chrome_top
+            - chrome_bottom
+            - cell_h
+            - PAD_BOTTOM_POINTS * ui_scale * scale)
+            .max(0.0);
 
         Self {
             cols: (usable_w / cell_w).floor().max(1.0) as u16,
             rows: (usable_h / cell_h).floor().max(1.0) as u16,
             scale,
+            ui_scale,
             cell_w,
             cell_h,
             pad_x,
@@ -557,15 +589,16 @@ impl GridLayout {
     /// to the block's first row a real, measurable displacement rather than a no-op.
     #[must_use]
     pub fn card_band(&self) -> (f64, f64) {
-        let height = card_band_points(self.cell_h / self.scale) * self.scale;
-        let top = self.viewport[1] - self.chrome_bottom.max(height);
+        let status = STATUS_BAR_POINTS * self.ui_scale * self.scale;
+        let height = self.cell_h + 32.0 * self.ui_scale * self.scale;
+        let top = self.viewport[1] - status - height;
         (top.round(), height.round())
     }
 
     /// The status bar's band, device pixels, as `(top, height)` — `SESSION.md` §7.
     #[must_use]
     pub fn status_bar_band(&self) -> (f64, f64) {
-        let height = (STATUS_BAR_POINTS * self.scale).round();
+        let height = (STATUS_BAR_POINTS * self.ui_scale * self.scale).round();
         let top = (self.viewport[1] - height).round();
         (top, height)
     }
@@ -580,7 +613,7 @@ impl GridLayout {
     /// §6's top padding, device pixels, scaled with the grid's type.
     #[must_use]
     pub fn card_top_pad(&self) -> f64 {
-        CARD_TOP_PAD_POINTS * type_scale(self.cell_h / self.scale) * self.scale
+        CARD_TOP_PAD_POINTS * self.ui_scale * self.scale
     }
 
     pub fn uniforms(&self) -> Uniforms {
@@ -845,35 +878,37 @@ mod tests {
     /// fixed padding around a 19 pt line at the smallest setting — a dock that is mostly
     /// air, and proportionally taller than the design's at every size but one.
     #[test]
-    fn the_card_band_scales_with_the_grids_type() {
+    fn the_card_band_is_one_grid_row_plus_ui_padding() {
         let design = card_band_points(DESIGN_CELL_H_POINTS);
-        // The composer's own box: `padding: 14px 28px 18px` around a 16 px row.
-        assert_eq!(design, 48.0, "the design's composer is 48 pt tall");
-
-        // Half the cell height is half the band, padding included.
+        assert_eq!(design, 52.0, "the base dock is 20 + 16 + 16");
         let half = card_band_points(DESIGN_CELL_H_POINTS / 2.0);
-        assert!((half - design / 2.0).abs() < 1e-9, "{half} is not half of {design}");
-
-        // And the whole settable range keeps the same ratio to its own line.
-        for font_pt in [12.0_f64, 15.0, 22.0] {
-            let cell = (font_pt * 1.62).round();
-            let ratio = card_band_points(cell) / cell;
-            assert!(
-                (ratio - design / DESIGN_CELL_H_POINTS).abs() < 1e-9,
-                "{font_pt} pt type gives a band {ratio}× its line, not {}×",
-                design / DESIGN_CELL_H_POINTS
-            );
-        }
+        assert_eq!(half, 42.0, "only T's row changes; U's 32 pt padding does not");
     }
 
     #[test]
-    fn the_card_band_uses_session_md_6s_asymmetric_padding() {
+    fn the_card_band_uses_the_blueprints_symmetric_padding() {
         let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
         let cell_h_points = layout.cell_h / layout.scale;
-        let k = type_scale(cell_h_points);
-        let expected =
-            (CARD_TOP_PAD_POINTS + CARD_ROW_H_POINTS + CARD_BOTTOM_PAD_POINTS) * k;
+        let expected = cell_h_points + CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS;
         assert_eq!(card_band_points(cell_h_points), expected);
+    }
+
+    #[test]
+    fn ui_scale_moves_chrome_without_resizing_the_terminal_grid() {
+        let atlas = Atlas::new(FontSet::new(11.5, 2.0).expect("no usable monospace font"));
+        let base = GridLayout::with_dock_ui(&atlas, 1600.0, 1000.0, true, 1.0);
+        let large = GridLayout::with_dock_ui(&atlas, 1600.0, 1000.0, true, 1.3);
+
+        assert_eq!(base.cell_w, large.cell_w, "U must not change the column width");
+        assert_eq!(base.cell_h, large.cell_h, "U must not change the row height");
+        assert_eq!(base.cell_w, 11.5 * 0.60 * 2.0);
+        assert_eq!(base.cell_h, (11.5_f64 * 1.74).round() * 2.0);
+        assert_eq!(base.chrome_top, 48.0 * 2.0);
+        assert_eq!(large.chrome_top, 48.0 * 1.3 * 2.0);
+        assert_eq!(base.pad_x, 16.0 * 2.0);
+        assert_eq!(large.pad_x, 16.0 * 1.3 * 2.0);
+        assert_eq!(base.status_bar_band().1, 28.0 * 2.0);
+        assert_eq!(large.status_bar_band().1, (28.0 * 1.3 * 2.0_f64).round());
     }
 
     /// §5: an inline object occupies whole grid rows, and the row has to say so. The
@@ -1029,6 +1064,7 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, commit_ms), 176);
         assert_eq!(offset_of!(Uniforms, new_rows_from), 180);
         assert_eq!(offset_of!(Uniforms, new_rows_ms), 184);
+        assert_eq!(offset_of!(Uniforms, commit_block), 188);
         assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
     }
 
@@ -1046,7 +1082,7 @@ mod tests {
 
         // Every column must fit inside the usable width.
         let right_edge = l.column_x(l.cols - 1) + l.cell_w;
-        let limit = 2480.0 - PAD_RIGHT_POINTS * l.scale;
+        let limit = 2480.0 - PAD_RIGHT_POINTS * l.scale - 2.0 * l.cell_w;
         assert!(
             right_edge <= limit + 1e-6,
             "last column ends at {right_edge}, past {limit}"
@@ -1064,7 +1100,7 @@ mod tests {
         let chrome = CHROME_TOP_POINTS * l.scale;
         assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.scale);
         assert_eq!(l.pad_x, PAD_X_POINTS * l.scale);
-        assert_eq!(l.pad_y, (TITLEBAR_POINTS + PAD_Y_POINTS) * l.scale);
+        assert_eq!(l.pad_y, TITLEBAR_POINTS * l.scale + l.cell_h);
         assert!(
             l.row_y(0) >= chrome,
             "row 0 top {} is inside the chrome band ending at {chrome}",
@@ -1073,7 +1109,7 @@ mod tests {
 
         // The bottom band is the pinned input card's reservation, taken off the grid so
         // the committed row and the card are never the same place (MOTION_SETTINGS §3).
-        let band = card_band_points(l.cell_h / l.scale) * l.scale;
+        let band = l.cell_h + 32.0 * l.scale;
         assert_eq!(l.chrome_bottom, CHROME_BOTTOM_POINTS * l.scale + band);
         let bottom = l.row_y(l.rows - 1) + l.cell_h;
         let limit = 1544.0 - l.chrome_bottom;

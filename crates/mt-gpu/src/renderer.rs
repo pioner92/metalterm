@@ -14,7 +14,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction,
+    MTLLoadAction, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect,
+    MTLStoreAction,
 };
 use objc2_quartz_core::CAMetalDrawable;
 
@@ -69,6 +70,42 @@ fn srgb_to_linear_uncached(byte: u8) -> f64 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// An integer Metal scissor wholly contained by the requested vertical band.
+///
+/// The inward rounding is deliberate: at fractional backing/UI scales, rounding the
+/// feed outward by one pixel lets animated terminal ink leak into the transparent
+/// input dock or titlebar.
+fn vertical_scissor(viewport: [f64; 2], top: f64, bottom: f64) -> MTLScissorRect {
+    let width = viewport[0].max(0.0).floor() as usize;
+    let viewport_bottom = viewport[1].max(0.0).floor();
+    let y = top.clamp(0.0, viewport_bottom).ceil();
+    let bottom = bottom.clamp(y, viewport_bottom).floor();
+    MTLScissorRect {
+        x: 0,
+        y: y as usize,
+        width,
+        height: (bottom - y).max(0.0) as usize,
+    }
+}
+
+fn feed_scissor(layout: &GridLayout) -> MTLScissorRect {
+    vertical_scissor(
+        layout.viewport,
+        layout.chrome_top,
+        layout.viewport[1] - layout.chrome_bottom,
+    )
+}
+
+fn full_scissor(layout: &GridLayout) -> MTLScissorRect {
+    vertical_scissor(layout.viewport, 0.0, layout.viewport[1])
+}
+
+/// The active caret is the theme accent in the final blueprint. When a modal surface
+/// owns keyboard focus, the session caret parks at `--d3` until that surface closes.
+fn cursor_colour(theme: &Theme, parked: bool) -> u32 {
+    if parked { theme.d3() } else { theme.accent }
 }
 
 /// Splits a packed `0xRRGGBBAA` into sRGB bytes.
@@ -459,6 +496,7 @@ pub struct Renderer {
     /// §3: when the command was committed, and the **measured** card → row displacement
     /// it flies from. Zeroed once the flight is over so the row stops being special.
     commit_ms: u32,
+    commit_block: u32,
     commit_from: [f32; 2],
     /// The Motion section's six variant rows (`MOTION_SETTINGS.md` §1–§6) and §9's
     /// duration multiplier. Live settings: read every frame, never uploaded per frame.
@@ -749,6 +787,7 @@ impl Renderer {
             fold_seam: None,
             motion_replay: None,
             commit_ms: 0,
+            commit_block: 0,
             commit_from: [0.0, 0.0],
             motion: MotionVariants::default(),
             selection_anchor: None,
@@ -924,7 +963,9 @@ impl Renderer {
     /// A click in the overlay, in device pixels. Outside the panel it dismisses.
     pub fn overlay_click(&mut self, point: [f64; 2], now: f64) -> Option<ShellAction> {
         let viewport = self.layout.viewport;
-        let action = self.overlay.click(point, viewport, self.layout.scale, now);
+        let action = self
+            .overlay
+            .click(point, viewport, self.layout.scale * self.ui_zoom, now);
         self.pacer.note_activity(now);
         action.and_then(|action| self.perform(action, now))
     }
@@ -936,7 +977,10 @@ impl Renderer {
     /// stream of events that all mean the same thing.
     pub fn overlay_pointer(&mut self, point: Option<[f64; 2]>, now: f64) {
         let viewport = self.layout.viewport;
-        if self.overlay.pointer(point, viewport, self.layout.scale) {
+        if self
+            .overlay
+            .pointer(point, viewport, self.layout.scale * self.ui_zoom)
+        {
             self.pacer.note_activity(now);
         }
     }
@@ -944,7 +988,8 @@ impl Renderer {
     /// A wheel notch over the panel, in grid lines.
     pub fn overlay_scroll(&mut self, lines: f64, now: f64) {
         let viewport = self.layout.viewport;
-        self.overlay.scroll(lines, viewport, self.layout.scale);
+        self.overlay
+            .scroll(lines, viewport, self.layout.scale * self.ui_zoom);
         self.pacer.note_activity(now);
     }
 
@@ -1203,7 +1248,7 @@ impl Renderer {
                 }
             }
             Field::UiZoom => {
-                self.ui_zoom = value.as_float().unwrap_or(1.0);
+                self.set_ui_scale(value.as_float().unwrap_or(1.0));
             }
             Field::CursorShape => {
                 if let Some(shape) = value.as_text().and_then(CursorShape::parse) {
@@ -1309,8 +1354,13 @@ impl Renderer {
                 // `Ref` into the shared cell, and holding it across the write would
                 // borrow `self` twice.
                 let dock = self.dock_is_input();
-                let layout =
-                    GridLayout::with_dock(&self.atlas(), viewport[0], viewport[1], dock);
+                let layout = GridLayout::with_dock_ui(
+                    &self.atlas(),
+                    viewport[0],
+                    viewport[1],
+                    dock,
+                    self.ui_zoom,
+                );
                 self.layout = layout;
                 write_column_buckets(&self.layout, &mut self.column_buckets);
                 self.mark_dirty();
@@ -1321,6 +1371,38 @@ impl Renderer {
                 self.overlay.touch();
             }
             Err(error) => eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}"),
+        }
+    }
+
+    /// Applies U to every chrome measurement while leaving T's terminal cell untouched.
+    pub fn set_ui_scale(&mut self, ui_scale: f64) {
+        const STEPS: [f64; 4] = [0.9, 1.0, 1.15, 1.3];
+        let ui_scale = STEPS
+            .into_iter()
+            .min_by(|a, b| {
+                (a - ui_scale)
+                    .abs()
+                    .total_cmp(&(b - ui_scale).abs())
+            })
+            .unwrap_or(1.0);
+        if (self.ui_zoom - ui_scale).abs() < f64::EPSILON {
+            return;
+        }
+        self.ui_zoom = ui_scale;
+        let viewport = self.layout.viewport;
+        let dock = self.dock_is_input();
+        let layout = {
+            let atlas = self.atlas();
+            GridLayout::with_dock_ui(&atlas, viewport[0], viewport[1], dock, ui_scale)
+        };
+        self.layout = layout;
+        write_column_buckets(&self.layout, &mut self.column_buckets);
+        self.mark_dirty();
+        self.chrome_dirty = true;
+        self.overlay.touch();
+        let win = self.win_size();
+        if let Some(session) = &mut self.session {
+            session.resize(win);
         }
     }
 
@@ -1375,7 +1457,8 @@ impl Renderer {
             }
         }
         let dock = self.dock_is_input();
-        let layout = GridLayout::with_dock(&self.atlas(), width_px, height_px, dock);
+        let layout =
+            GridLayout::with_dock_ui(&self.atlas(), width_px, height_px, dock, self.ui_zoom);
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
         {
@@ -2052,6 +2135,11 @@ impl Renderer {
     pub fn poll_session(&mut self, now: f64) {
         self.clock.tick(now);
         self.poll_settings_file(now);
+        // The dock can only hand off the block it owned before this parser pump. Keep
+        // that identity independently of the final semantic snapshot: a fast command
+        // may already have produced the next prompt by the time `pump` returns.
+        let dock_input_block = (self.semantic_event_phase == SemanticPhase::Input)
+            .then_some(self.semantic_event_block);
         let history_before = self.scrollback_lines();
         // How far the output had reached before this batch. What comes after it is a
         // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
@@ -2065,6 +2153,7 @@ impl Renderer {
         deletions.clear();
         let mut semantic_changed = false;
         let mut semantic_event = None;
+        let mut committed_blocks = Vec::new();
         let mut batch_rewrites = 0usize;
         let mut content_changed = false;
         if let Some(session) = &mut self.session {
@@ -2083,7 +2172,11 @@ impl Renderer {
             if animation > 0.0 {
                 self.pacer.note_animation(now, animation);
             }
-            if update.bell || update.title_changed || update.semantic_changed {
+            if update.bell
+                || update.title_changed
+                || update.semantic_changed
+                || !update.committed_blocks.is_empty()
+            {
                 self.pacer.note_activity(now);
             }
             semantic_changed = update.semantic_changed;
@@ -2100,6 +2193,7 @@ impl Renderer {
             self.batches = session.batches;
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
+            committed_blocks = update.committed_blocks;
         }
 
         let mut dock_changed = false;
@@ -2167,28 +2261,30 @@ impl Renderer {
             self.pacer.note_animation(now, 0.400 * f64::from(self.motion.scale));
         }
 
+        let committed_block = dock_input_block
+            .filter(|block| committed_blocks.iter().any(|committed| committed == block));
+
         if semantic_changed {
-            let was_input = self.semantic_event_phase == SemanticPhase::Input;
-            let mut commit_now = false;
             if let Some((block, phase)) = semantic_event {
                 self.semantic_event_ms = self.clock.time_ms();
                 self.semantic_event_block = block;
                 self.semantic_event_phase = phase;
                 self.pacer.note_animation(now, 0.48);
-
-                commit_now = was_input
-                    && phase == SemanticPhase::Output
-                    && self.motion_enabled
-                    && self.motion.commit != variants::Commit::Off;
             }
+        }
+        if semantic_changed || committed_block.is_some() {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
 
-            // MOTION_SETTINGS §3: `Input → Output` is the commit. Measured *after* the
-            // rebuild, not before: until it runs, the row is still pinned into the card,
-            // so `settled - card` would be zero and every variant would fly nowhere.
-            if commit_now {
-                self.begin_commit(now);
+            // MOTION_SETTINGS §3: OSC 133 C is the authoritative commit. It is carried
+            // as an event rather than inferred from the final phase because C/D/A/B can
+            // all land in one pump. Measure after the rebuild, when the old input block
+            // is no longer pinned into the card.
+            if let Some(block) = committed_block
+                && self.motion_enabled
+                && self.motion.commit != variants::Commit::Off
+            {
+                self.begin_commit(now, block);
             }
         }
 
@@ -2487,13 +2583,13 @@ impl Renderer {
     /// is where it settles now that the block owns it. The difference is `dx, dy` — the
     /// spec's "measured, never assumed", and it is non-zero only because the card's band
     /// is reserved off the grid rather than floated over it.
-    fn begin_commit(&mut self, now: f64) {
+    fn begin_commit(&mut self, now: f64, block: u32) {
         let card_y = self.layout.card_row_y() as f32;
         let settled = self
             .rows
             .iter()
             .find(|row| {
-                row.block == self.semantic_event_block
+                row.block == block
                     && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
             })
             .map(|row| row.y);
@@ -2501,6 +2597,7 @@ impl Renderer {
             return;
         };
         self.commit_ms = self.clock.time_ms();
+        self.commit_block = block;
         // §6: "absolute translate computed from the two rects". The two rects are the
         // dock's content box and the row's, and they no longer share an origin on either
         // axis — the dock is inset 28 pt where the grid is inset 12, and its one line
@@ -3187,6 +3284,7 @@ impl Renderer {
         };
         u.commit_from = self.commit_from;
         u.commit_ms = self.commit_ms;
+        u.commit_block = self.commit_block;
         u
     }
 
@@ -3274,6 +3372,7 @@ impl Renderer {
             let span = (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * f64::from(self.motion.scale);
             if elapsed >= span {
                 self.commit_ms = 0;
+                self.commit_block = 0;
                 self.commit_from = [0.0, 0.0];
             }
         }
@@ -3477,9 +3576,8 @@ impl Renderer {
     /// settings overlay uses, so it needs no second GPU sync path.
     /// The divider under the header band.
     ///
-    /// The header itself is painted by nothing — it is the window's clear colour, which
-    /// is why it is exactly `theme.bg` and needs no fill. The rule is the only mark on
-    /// it, and without it the titlebar and the feed are one undivided field.
+    /// The blueprint lifts the titlebar one surface step above the feed (`--bgUp`) and
+    /// closes it with the shared `--line` hairline.
     ///
     /// `THEMES.md`'s chrome table gives every rule in this window as
     /// `rgba(255,255,255,.06)`, so this is the same `Kit::rule` the status bar's top
@@ -3490,7 +3588,18 @@ impl Renderer {
         let width = self.layout.viewport[0];
         let m = self.dock_metrics();
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        let fill = crate::elements::kit::rule(kit.theme(), 0.06);
+        kit.push_shape(crate::shape::ShapeInstance {
+            origin: [0.0, 0.0],
+            size: [width as f32, y as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: self.theme.bg_up(),
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+        });
+        let fill = crate::elements::kit::rule(kit.theme(), 1.0);
         kit.push_shape(crate::shape::ShapeInstance {
             origin: [0.0, y as f32],
             size: [width as f32, (0.5 * scale).max(1.0) as f32],
@@ -3521,10 +3630,12 @@ impl Renderer {
             ahead: self.git_status.ahead,
         };
         let m = crate::elements::kit::Metrics::new(
-            self.layout.scale,
+            self.layout.scale * self.ui_zoom,
             6.0 * self.layout.scale,
             16.0 * self.layout.scale,
-        );
+        )
+        .with_device_scale(self.layout.scale)
+        .with_zoom(self.ui_zoom);
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::statusbar::draw(&mut kit, rect, &model);
     }
@@ -3609,12 +3720,19 @@ impl Renderer {
     /// was actually built.
     fn sync_dock_band(&mut self) {
         let wanted = self.dock_is_input();
-        let reserved = self.layout.chrome_bottom > crate::grid::CHROME_BOTTOM_POINTS * self.layout.scale + 1.0;
+        let reserved = self.layout.chrome_bottom
+            > crate::grid::CHROME_BOTTOM_POINTS * self.layout.ui_scale * self.layout.scale + 1.0;
         if wanted == reserved {
             return;
         }
         let viewport = self.layout.viewport;
-        let layout = GridLayout::with_dock(&self.atlas(), viewport[0], viewport[1], wanted);
+        let layout = GridLayout::with_dock_ui(
+            &self.atlas(),
+            viewport[0],
+            viewport[1],
+            wanted,
+            self.ui_zoom,
+        );
         write_column_buckets(&layout, &mut self.column_buckets);
         self.layout = layout;
         self.mark_dirty();
@@ -3663,15 +3781,14 @@ impl Renderer {
     /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
     /// measure the flight against exactly the geometry `draw_input_dock` laid out.
     fn dock_metrics(&self) -> crate::elements::kit::Metrics {
-        // The grid's real cell, not a pair of constants. §6's point sizes were measured
-        // at the design's default 15 pt type, and the dock scales them off this cell
-        // height — hand it a fixed 16 and the chevron, the caret and the band all stay
-        // the design's size while the terminal's text shrinks around them.
+        // T supplies the real grid cell; U enters only through geometry scale. The body
+        // face itself is therefore never zoomed with the surrounding chrome.
         crate::elements::kit::Metrics::new(
-            self.layout.scale,
+            self.layout.scale * self.ui_zoom,
             self.layout.cell_w,
             self.layout.cell_h,
         )
+        .with_device_scale(self.layout.scale)
     }
 
     /// Encodes and presents one already-prepared frame. `now` is the display link's
@@ -3738,6 +3855,11 @@ impl Renderer {
             return;
         };
         let uniforms = self.uniforms();
+        // The commit flight deliberately starts at the input dock, outside the feed's
+        // settled bounds. Clip every terminal-owned pass to the feed so fast command
+        // output cannot show through the next prompt's transparent dock while it flies
+        // upward. Chrome and input effects are encoded after restoring the full target.
+        enc.setScissorRect(feed_scissor(&self.layout));
         // Order is the only z-order this renderer has — there is no depth attachment.
         // Selection and search wash go *between* the backgrounds and the glyphs, so a
         // highlight sits behind the text it marks rather than over it (§3.6).
@@ -3758,6 +3880,10 @@ impl Renderer {
                 self.text
                     .encode_ui_text(&enc, slot, self.elements.glyphs.len(), &ui);
         }
+
+        // Decay also owns input-dock particles, and the shared caret can be in the dock;
+        // both need the full target. The always-on chrome and overlays below do too.
+        enc.setScissorRect(full_scissor(&self.layout));
 
         if self.decay_live(now) {
             let du = DecayUniforms::new(
@@ -4079,7 +4205,7 @@ impl Renderer {
             size[0] = width * geometry.cell + size[0];
         }
 
-        let fg = self.theme.fg;
+        let fg = cursor_colour(&self.theme, self.overlay.is_visible());
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, (geometry.row_top + offset[1]) as f32],
@@ -4179,7 +4305,7 @@ impl Renderer {
             size[0] = width * l.cell_w + size[0];
         }
 
-        let fg = self.theme.fg;
+        let fg = cursor_colour(&self.theme, self.overlay.is_visible());
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, y as f32],
@@ -4308,6 +4434,22 @@ mod selection_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_scissor_rounds_inward_and_never_reaches_chrome() {
+        let rect = vertical_scissor([1000.0, 601.0], 96.25, 503.75);
+        assert_eq!(rect.x, 0);
+        assert_eq!(rect.y, 97);
+        assert_eq!(rect.width, 1000);
+        assert_eq!(rect.height, 406);
+    }
+
+    #[test]
+    fn active_and_parked_cursors_use_blueprint_theme_roles() {
+        let theme = default_theme();
+        assert_eq!(cursor_colour(&theme, false), theme.accent);
+        assert_eq!(cursor_colour(&theme, true), theme.d3());
+    }
     use mt_core::{StaticGrid, Term};
 
     /// The reason the report exists, replayed: two prompts from a theme that rebuilds

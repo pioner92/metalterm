@@ -36,7 +36,7 @@ const QUEUE_CAP: usize = 8 * 1024 * 1024;
 /// sequence, or a repaint whose animations were revoked — and the renderer answered
 /// every one with 620 ms of scheduled animation, holding the display at full rate for
 /// output that changed nothing visible.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Update {
     /// Rows changed and need rebuilding.
     pub changed: bool,
@@ -46,6 +46,9 @@ pub struct Update {
     pub title_changed: bool,
     /// Shell semantic state (OSC 133 command boundaries) changed.
     pub semantic_changed: bool,
+    /// Blocks that crossed OSC 133 `C` during this pump. Unlike the final semantic
+    /// phase, these events survive a fast C/D/A/B lifecycle in one parser batch.
+    pub committed_blocks: Vec<u32>,
     pub bell: bool,
 }
 
@@ -56,6 +59,7 @@ impl Update {
             && self.animations.is_empty()
             && !self.title_changed
             && !self.semantic_changed
+            && self.committed_blocks.is_empty()
             && !self.bell
     }
 }
@@ -254,6 +258,7 @@ impl Session {
         let next_semantic_revision = self.term.semantic_revision();
         let semantic_changed = next_semantic_revision != self.semantic_revision;
         self.semantic_revision = next_semantic_revision;
+        let committed_blocks = self.term.take_committed_blocks();
         self.last_parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.max_parse_ms = self.max_parse_ms.max(self.last_parse_ms);
 
@@ -265,6 +270,7 @@ impl Session {
             repainted,
             title_changed,
             semantic_changed,
+            committed_blocks,
             bell: std::mem::take(&mut self.term.state.bell),
         }
     }
@@ -634,6 +640,38 @@ mod tests {
         let u = s.pump(2000);
         assert!(u.is_noop(), "an idle session reported work: {u:?}");
         assert!(u.animations.is_empty());
+    }
+
+    #[test]
+    fn a_semantic_commit_event_survives_a_coalesced_fast_command() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && s.semantic_phase() != SemanticPhase::Input {
+            s.pump(1000);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            s.semantic_phase(),
+            SemanticPhase::Input,
+            "no initial input prompt"
+        );
+        let input_block = s.command_blocks().next_back().unwrap().id;
+
+        // Put the complete lifecycle in one parser chunk, exactly as a quick command
+        // can arrive from the reader between display ticks.
+        {
+            let (lock, cv) = &*s.queue;
+            let mut queue = lock.lock().unwrap();
+            queue.bytes.extend(
+                b"\x1b]133;C\x07\r\nfast\r\n\x1b]133;D;0\x07\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07",
+            );
+            s.pending.store(true, Ordering::Release);
+            cv.notify_all();
+        }
+
+        let update = s.pump(1100);
+        assert_eq!(s.semantic_phase(), SemanticPhase::Input);
+        assert_eq!(update.committed_blocks, vec![input_block]);
     }
 
     #[test]

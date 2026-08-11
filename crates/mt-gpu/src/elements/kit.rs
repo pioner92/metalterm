@@ -11,9 +11,9 @@ use crate::motion::{CellMetrics, CursorShape};
 use crate::shape::{ShapeInstance, shape_anim};
 use crate::uitext::{UiGlyphInstance, push_run, push_run_styled, run_width};
 
-/// CoreText normalized weights. 0.3 is the family's SemiBold — the "weight 600" §3.1
-/// and §3.4 ask for on pill labels and keycaps.
-pub const WEIGHT_SEMIBOLD: f64 = 0.3;
+/// CoreText normalized weight for the blueprint's 500-weight labels and keycaps.
+/// UI never uses 600; the dock prompt is the sole 700-weight exception.
+pub const WEIGHT_SEMIBOLD: f64 = 0.23;
 pub const WEIGHT_REGULAR: f64 = 0.0;
 
 /// Element padding `P` (§4), in points.
@@ -225,6 +225,9 @@ pub enum Align {
 /// costs no multiply.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
+    /// Backing-store pixels per point. Unlike `scale`, this excludes UI scale so
+    /// hairlines stay optically constant while chrome grows.
+    pub device_scale: f64,
     pub scale: f64,
     /// The grid cell, device px. Element body text and match runs advance by this.
     pub cell_w: f64,
@@ -245,6 +248,7 @@ impl Metrics {
     pub fn new(scale: f64, cell_w: f64, cell_h: f64) -> Self {
         let row_pitch = cell_h + PITCH_OVER_CELL_PT * scale;
         Self {
+            device_scale: scale,
             scale,
             cell_w,
             cell_h,
@@ -264,6 +268,13 @@ impl Metrics {
     /// on-grid decorations leave `zoom` at its default `1.0`.
     pub fn with_zoom(mut self, zoom: f64) -> Self {
         self.zoom = zoom;
+        self
+    }
+
+    /// Separates physical pixel density from the chrome geometry multiplier.
+    pub fn with_device_scale(mut self, device_scale: f64) -> Self {
+        self.device_scale = device_scale;
+        self.hairline = HAIRLINE_PT * device_scale;
         self
     }
 }
@@ -500,16 +511,17 @@ impl<'a> Kit<'a> {
             // §3's `accent @ .15` is what the mock *looks like*, not a blend factor —
             // see `design_alpha`.
             RowStyle::Band { .. } => {
-                let accent = Role::Accent.color(self.theme);
-                let alpha = design_alpha(accent, self.theme.bg, 0.15);
-                (with_alpha(accent, alpha), 0, 0.0)
+                (
+                    self.theme.selection_a(),
+                    self.theme.line2(),
+                    0.5 * self.m.device_scale,
+                )
             }
             // `DESIGN_TOKENS.md` §3's `hover` surface. Neutral where the band is
             // accent-tinted, so the row the pointer is on and the row `⏎` would run are
             // different in *kind* and not merely in strength.
             RowStyle::Hover => {
-                let fg = Role::Fg.color(self.theme);
-                (with_alpha(fg, design_alpha(fg, self.theme.bg, 0.14)), 0, 0.0)
+                (self.theme.bg1(), 0, 0.0)
             }
             RowStyle::Passive => (Role::Fg.at(self.theme, 0.06), 0, 0.0),
         };
@@ -586,6 +598,15 @@ impl<'a> Kit<'a> {
     pub fn body_baseline(&self) -> f64 {
         let face = self.atlas.face_set(0).primary();
         face.baseline() * face.scale()
+    }
+
+    /// T, the only font size allowed inside the feed and input dock.
+    pub fn buffer_size(&self) -> f64 {
+        self.atlas.font().size()
+    }
+
+    pub fn buffer_line_height(&self) -> f64 {
+        self.atlas.font().cell_height() * self.atlas.font().scale()
     }
 
     /// The character that just landed, carrying `MOTION_SETTINGS.md` §4's entrance.
@@ -1336,8 +1357,7 @@ fn to_linear(c: f64) -> f64 {
 /// straight through draws the rule several times brighter than the mock.
 #[must_use]
 pub fn rule(theme: &Theme, alpha: f32) -> u32 {
-    const WHITE: u32 = 0xffff_ff00;
-    with_alpha(WHITE, design_alpha(WHITE, theme.bg, alpha))
+    with_alpha(theme.line(), alpha.min(1.0))
 }
 
 /// Replaces the alpha byte of an RGBA8 colour, leaving the rgb untouched.

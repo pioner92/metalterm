@@ -470,6 +470,7 @@ impl TextHarness {
         u.commit_variant = self.commit.code();
         u.commit_from = [0.0, self.layout.cell_h as f32 * 3.0];
         u.semantic_block = 1;
+        u.commit_block = 1;
         u.duration_scale = 1.0;
         u.new_line_variant = self.new_line.code();
         let count = cells.len();
@@ -1115,6 +1116,64 @@ fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
     }
     h.new_line = NewLine::default();
     h.commit = Commit::default();
+}
+
+/// Immediate output belongs to the same spatial handoff as its command. If only the
+/// prompt carries §3, a fast `git status` paints its result at rest and the command then
+/// crosses through it. The result row must instead follow below the prompt.
+#[test]
+fn immediate_output_travels_with_the_committed_command_block() {
+    let Some(mut h) = text_harness_at(6.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    assert!(h.layout.rows >= 2, "the harness needs a result row");
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let owned = vec![String::new(), "STATUS RESULT".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
+    let mut cells = Vec::new();
+    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
+    for cell in &mut cells {
+        cell.flags = 0;
+        cell.birth_ms = 0;
+    }
+    // An ANSI background is deliberately present: moving only glyphs would pass a
+    // text-only test while leaving a coloured status row behind at its final position.
+    let cols = usize::from(h.layout.cols);
+    for cell in &mut cells[cols..cols * 2] {
+        cell.bg = rgba8(0x28, 0x28, 0x28, 0xff);
+    }
+
+    let mut rows = h.layout.row_infos();
+    rows[0].block = 1;
+    rows[0].packed |= u32::from(mt_core::row_flags::PROMPT);
+    rows[1].block = 1;
+    rows[1].packed |= u32::from(mt_core::row_flags::OUTPUT);
+    h.commit = Commit::Carry;
+
+    let flying = h.draw_commit_cells(&cells, &rows, 160);
+    let settled = h.draw_commit_cells(&cells, &rows, 4_000);
+    let centroid_y = |pixels: &[u8]| {
+        let mut ink = 0u64;
+        let mut weighted = 0u64;
+        for y in 0..TEXT_H {
+            for x in 0..TEXT_W {
+                let p = h.target.pixel(pixels, x, y);
+                let luminance = u64::from(p.0) + u64::from(p.1) + u64::from(p.2);
+                ink += luminance;
+                weighted += luminance * y as u64;
+            }
+        }
+        assert!(ink > 0, "the result row was not drawn");
+        weighted as f64 / ink as f64
+    };
+
+    let flying_y = centroid_y(&flying);
+    let settled_y = centroid_y(&settled);
+    assert!(
+        flying_y > settled_y + 2.0,
+        "the result was already settled at {flying_y:.1}; expected it below {settled_y:.1}"
+    );
 }
 
 #[test]

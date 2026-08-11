@@ -1018,6 +1018,13 @@ impl Term {
         self.state.semantic.revision()
     }
 
+    /// Command blocks that crossed OSC 133 `C` since the previous drain. This is an
+    /// event stream, not a phase snapshot, so C cannot be hidden by a later D/A/B in
+    /// the same parser batch.
+    pub fn take_committed_blocks(&mut self) -> Vec<u32> {
+        self.state.semantic.take_committed_blocks()
+    }
+
     pub fn semantic_phase(&self) -> SemanticPhase {
         self.state.semantic.phase()
     }

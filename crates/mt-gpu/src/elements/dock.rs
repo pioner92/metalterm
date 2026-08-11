@@ -14,52 +14,21 @@ use std::borrow::Cow;
 use mt_core::char_width;
 
 use crate::elements::kit::{Kit, Rect, Role, rule};
-use crate::grid::{CARD_ROW_H_POINTS, CARD_TOP_PAD_POINTS};
 use crate::shape::ShapeInstance;
 
-/// §6: `Prompt ❯ 14 pt / 700 --a; text 13 pt --f`.
-///
-/// Every point size here is a measurement off the design's own rendering, where the grid
-/// is at its default 15 pt / 24 pt cell (`DESIGN_TOKENS.md` §2). The grid's size is a
-/// setting from 12 to 22 pt, and the dock is sized *for* its own glyphs — so all of these
-/// ride [`grid::type_scale`], and shrinking the terminal's font shrinks the chevron, the
-/// text, the caret and the band together.
-const PROMPT_PT: f64 = 14.0;
-const TEXT_PT: f64 = 13.0;
+/// The dock uses T for both prompt and input. Only the prompt changes weight (700);
+/// typed text stays at the handoff's 500.
 const PROMPT_WEIGHT: f64 = 0.4;
-const TEXT_WEIGHT: f64 = 0.0;
-/// §6: `caret 7.5 × 16 pt --a`.
-const CARET_H_PT: f64 = 16.0;
+const TEXT_WEIGHT: f64 = 0.23;
 
-/// The composer's flex `gap`, which sits between **every** pair of items in the row —
-/// prompt to text, and text to caret. It was 8, and only in the first of those places.
-const GAP_PT: f64 = 10.0;
-
-/// How far this element's type has been scaled from the size §6 was measured at.
-///
-/// Read off the metrics' cell height, which is the grid's — `Renderer::dock_metrics`
-/// hands it the real one for exactly this.
-fn type_scale(m: &crate::elements::kit::Metrics) -> f64 {
-    crate::grid::type_scale(m.cell_h / m.scale)
-}
-
-/// The composer's `padding: 14px 28px 18px`. The top and bottom live in [`grid`], which
-/// sizes the band from the same numbers — a matching literal here would be a second
-/// definition of where this element's row sits, and it is exactly that disagreement
-/// (the band reserved 14 pt above the text, the text ignored it) that left the prompt
-/// riding high in the dock with the padding stacked underneath it.
-///
-/// Note this does **not** line the dock's `❯` up with a committed command's in the feed,
-/// and in the design it is not supposed to: `DESIGN_TOKENS.md` §2 puts the grid's own
-/// left padding at 34 pt, so the composer at 28 sits slightly *left* of the feed. Ours
-/// is at 12 ([`grid::PAD_X_POINTS`]), which is what makes 28 read as indented instead.
-const PAD_X_PT: f64 = 28.0;
+/// The composer shares the 16 U window inset. Its text begins two terminal columns past
+/// the prompt, so U never changes the command grid.
+const PAD_X_PT: f64 = 16.0;
 
 pub const PROMPT: &str = "\u{276f}";
 
-/// What an empty dock says. Not §6 — the design's composer has no hint, so there is no
-/// spec line to hunt for.
-pub const PLACEHOLDER: &str = "type a command";
+/// The empty-session hint from the blueprint.
+pub const PLACEHOLDER: &str = "type a command · help";
 
 /// How far past the caret the hint starts, in cells. The caret fills the first — the
 /// column the first typed character will take — so the indent has to clear it: a block
@@ -154,17 +123,15 @@ fn split_at_char(run: &str, at: usize) -> Option<(&str, char, &str)> {
 #[must_use]
 pub fn text_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
     let m = kit.metrics();
-    let k = type_scale(&m);
-    let prompt_w = kit.text_width(PROMPT, PROMPT_PT * k, PROMPT_WEIGHT);
-    let x = prompt_x(rect, m.scale) + prompt_w + GAP_PT * k * m.scale;
-    [x, centred_baseline(kit, rect, TEXT_PT, TEXT_WEIGHT)]
+    let x = prompt_x(rect, m.scale) + 2.0 * m.cell_w;
+    [x, buffer_baseline(kit, rect)]
 }
 
 /// Where the prompt glyph's pen sits.
 #[must_use]
 pub fn prompt_origin(kit: &mut Kit, rect: Rect) -> [f64; 2] {
     let x = prompt_x(rect, kit.metrics().scale);
-    [x, centred_baseline(kit, rect, PROMPT_PT, PROMPT_WEIGHT)]
+    [x, buffer_baseline(kit, rect)]
 }
 
 /// The x the dock's prompt glyph starts at, given the band and the backing scale.
@@ -178,7 +145,7 @@ pub fn prompt_x(rect: Rect, scale: f64) -> f64 {
 
 /// The top of the dock's row, device pixels — the band inset by its top padding.
 fn row_top(rect: Rect, m: &crate::elements::kit::Metrics) -> f64 {
-    rect.y + CARD_TOP_PAD_POINTS * type_scale(m) * m.scale
+    rect.y + PAD_X_PT * m.scale
 }
 
 /// The baseline that centres a run of `pt` type on the row.
@@ -188,12 +155,9 @@ fn row_top(rect: Rect, m: &crate::elements::kit::Metrics) -> f64 {
 /// Sitting them all on one shared baseline, which is what a single `body_baseline` did,
 /// is not what centring them does, and at these sizes the difference is a visible step
 /// between the chevron and the command beside it.
-fn centred_baseline(kit: &mut Kit, rect: Rect, pt: f64, weight: f64) -> f64 {
+fn buffer_baseline(kit: &mut Kit, rect: Rect) -> f64 {
     let m = kit.metrics();
-    let k = type_scale(&m);
-    let (baseline, height) = kit.text_metrics(pt * k, weight);
-    let row_h = CARD_ROW_H_POINTS * k * m.scale;
-    row_top(rect, &m) + ((row_h - height) * 0.5) + baseline
+    row_top(rect, &m) + kit.body_baseline()
 }
 
 /// Where the dock put things, for the effects that have to land on top of them.
@@ -225,7 +189,7 @@ pub struct DockGeometry {
 /// Draws the dock. One line, always: an empty command still shows the prompt and caret.
 pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let m = kit.metrics();
-    let k = type_scale(&m);
+    let text_pt = kit.buffer_size();
     let accent = Role::Accent.color(kit.theme());
     let fg = Role::Fg.color(kit.theme());
 
@@ -239,10 +203,10 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // browser, which composites in sRGB — the rule measured `#393734` against the
     // `#17171b` the design asks for, four times the luminance and the most visible
     // seam in the window.
-    let top_rule = rule(kit.theme(), 0.05);
+    let top_rule = rule(kit.theme(), 1.0);
     kit.push_shape(ShapeInstance {
         origin: [rect.x as f32, rect.y as f32],
-        size: [rect.w as f32, (0.5 * m.scale).max(1.0) as f32],
+        size: [rect.w as f32, (0.5 * m.device_scale).max(1.0) as f32],
         radius: 0.0,
         stroke_w: 0.0,
         fill: top_rule,
@@ -253,7 +217,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     });
 
     let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);
-    kit.text(PROMPT, [prompt_pen, prompt_baseline], PROMPT_PT * k, PROMPT_WEIGHT, accent);
+    kit.text(PROMPT, [prompt_pen, prompt_baseline], text_pt, PROMPT_WEIGHT, accent);
 
     // A buffer is one string however many lines the editor shows it on — an unclosed
     // quote, a `for` loop. The dock is one line, so the breaks read as the spaces that
@@ -267,8 +231,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     };
 
     let [text_x, text_y] = text_origin(kit, rect);
-    let face_set = kit.face_set(TEXT_PT * k, TEXT_WEIGHT);
-    let cell = kit.text_width(" ", TEXT_PT * k, TEXT_WEIGHT);
+    let face_set = kit.face_set(text_pt, TEXT_WEIGHT);
+    let cell = m.cell_w;
     let budget = ((rect.right() - PAD_X_PT * m.scale - text_x) / cell).max(0.0);
     let (visible, caret) = window(&flat, model.cursor, budget);
     let run = &flat[visible.clone()];
@@ -280,14 +244,14 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     match model.typed.and_then(|at| split_at_char(run, at)) {
         Some((head, ch, tail)) => {
             let mut x = text_x;
-            x += kit.text(head, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+            x += kit.text(head, [x, text_y], text_pt, TEXT_WEIGHT, fg);
             let mut buffer = [0u8; 4];
             let typed = ch.encode_utf8(&mut buffer);
-            x += kit.text_typed(typed, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg, model.now_ms);
-            kit.text(tail, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+            x += kit.text_typed(typed, [x, text_y], text_pt, TEXT_WEIGHT, fg, model.now_ms);
+            kit.text(tail, [x, text_y], text_pt, TEXT_WEIGHT, fg);
         }
         None => {
-            kit.text(run, [text_x, text_y], TEXT_PT * k, TEXT_WEIGHT, fg);
+            kit.text(run, [text_x, text_y], text_pt, TEXT_WEIGHT, fg);
         }
     }
 
@@ -295,10 +259,9 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // letter — the caret keeps the column the first typed character will take, and the
     // hint starts after it.
     if flat.is_empty() && !model.committing {
-        let dim = Role::Dim.color(kit.theme());
         let (hint, _) = window(PLACEHOLDER, 0, (budget - HINT_INDENT_CELLS).max(0.0));
         let x = text_x + HINT_INDENT_CELLS * cell;
-        kit.text(&PLACEHOLDER[hint], [x, text_y], TEXT_PT * k, TEXT_WEIGHT, dim);
+        kit.text(&PLACEHOLDER[hint], [x, text_y], text_pt, 0.0, kit.theme().d3());
     }
 
     // §6 `Keypress (Echo)`, after the run so the duplicate sits over the glyph it copies
@@ -310,7 +273,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     if let Some(ch) = model.echo {
         let back = f64::from(char_width(ch));
         let x = text_x + (caret - back).max(0.0) * cell;
-        kit.echo(ch, [x, text_y], TEXT_PT * k, TEXT_WEIGHT, accent, model.now_ms);
+        kit.echo(ch, [x, text_y], text_pt, TEXT_WEIGHT, accent, model.now_ms);
     }
 
     // No caret here. It is the *terminal's* caret, drawn by `Renderer::cursor_quad`
@@ -323,8 +286,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
         text_x,
         baseline: text_y,
         cell,
-        row_h: CARET_H_PT * k * m.scale,
-        row_top: row_top(rect, &m),
+        row_h: (m.cell_h * 0.8).round(),
+        row_top: row_top(rect, &m) + (m.cell_h - (m.cell_h * 0.8).round()) * 0.5,
         face_set,
     }
 }
@@ -432,12 +395,12 @@ mod tests {
         assert!(f64::from(ghost.origin[0]) < caret, "the echo sits on the glyph, not past it");
     }
 
-    /// The composer's `padding: 14px 28px 18px` — the sides are its own 28, not the
-    /// grid's inset.
+    /// The handoff gives the composer 16 pt of horizontal padding, independent
+    /// from the grid inset.
     #[test]
     fn the_prompt_is_inset_by_the_composers_own_padding() {
         let rect = Rect { x: 40.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE };
-        assert_eq!(prompt_x(rect, SCALE), 40.0 + 28.0 * SCALE);
+        assert_eq!(prompt_x(rect, SCALE), 40.0 + 16.0 * SCALE);
     }
 
     /// The band reserves 14 pt above the line, and `grid::card_row_y` hands that same
@@ -499,7 +462,7 @@ mod tests {
     fn the_empty_dock_hints_what_to_type() {
         let (empty, theme) = draw_model("");
         let (typed, _) = draw_model("ls");
-        let dim = Role::Dim.color(&theme);
+        let dim = theme.d3();
         let first = empty
             .glyphs
             .iter()

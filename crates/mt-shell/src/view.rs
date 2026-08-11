@@ -1751,8 +1751,8 @@ mod tests {
 
     #[test]
     fn only_the_top_titlebar_band_starts_a_window_drag() {
-        assert!(!titlebar_contains_y(772.0, 731.9));
-        assert!(titlebar_contains_y(772.0, 732.0));
+        assert!(!titlebar_contains_y(772.0, 723.9));
+        assert!(titlebar_contains_y(772.0, 724.0));
         assert!(titlebar_contains_y(772.0, 772.0));
         assert!(!titlebar_contains_y(772.0, 772.1));
     }

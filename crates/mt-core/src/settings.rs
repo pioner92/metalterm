@@ -167,6 +167,7 @@ impl Value {
 impl Field {
     pub const ALL: [Self; 26] = [
         Self::Theme,
+        Self::UiZoom,
         Self::CommandGutter,
         Self::BlockDepth,
         // §3.1: within a section, most likely to be changed first. The six variant rows
@@ -185,7 +186,6 @@ impl Field {
         Self::DecayFx,
         Self::BloomFx,
         Self::FontSize,
-        Self::UiZoom,
         Self::CursorShape,
         Self::CursorBlink,
         Self::Scrollback,
@@ -217,7 +217,7 @@ impl Field {
             Self::DecayFx => ("motion", "decay"),
             Self::BloomFx => ("motion", "selective_bloom"),
             Self::FontSize => ("typography", "font_size"),
-            Self::UiZoom => ("typography", "ui_zoom"),
+            Self::UiZoom => ("appearance", "ui_scale"),
             Self::CursorShape => ("typography", "cursor"),
             Self::CursorBlink => ("typography", "cursor_blink"),
             Self::Scrollback => ("shell", "scrollback"),
@@ -229,10 +229,20 @@ impl Field {
         }
     }
 
+    /// Compatibility with settings written before UI scale moved to Appearance.
+    const fn legacy_path(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::UiZoom => Some(("typography", "ui_zoom")),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn section(self) -> Section {
         match self {
-            Self::Theme | Self::CommandGutter | Self::BlockDepth => Section::Appearance,
+            Self::Theme | Self::UiZoom | Self::CommandGutter | Self::BlockDepth => {
+                Section::Appearance
+            }
             Self::BlockFold
             | Self::NewLine
             | Self::Commit
@@ -248,7 +258,7 @@ impl Field {
             | Self::BloomFx => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
-            Self::FontSize | Self::UiZoom | Self::CursorShape | Self::CursorBlink => {
+            Self::FontSize | Self::CursorShape | Self::CursorBlink => {
                 Section::Typography
             }
             Self::Scrollback => Section::Shell,
@@ -291,7 +301,7 @@ impl Field {
             Self::Intensity => Value::Float(1.0),
             Self::MorphFx | Self::FlashFx | Self::DecayFx => Value::Bool(true),
             Self::BloomFx => Value::Bool(true),
-            Self::FontSize => Value::Float(15.0),
+            Self::FontSize => Value::Float(11.5),
             Self::UiZoom => Value::Float(1.0),
             // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
             // EFFECTS wins: it is the document the caret is actually implemented from,
@@ -327,7 +337,7 @@ impl Field {
             Self::DecayFx => "Decay",
             Self::BloomFx => "Selective bloom",
             Self::FontSize => "Size",
-            Self::UiZoom => "Zoom",
+            Self::UiZoom => "UI scale",
             Self::CursorShape => "Cursor",
             Self::CursorBlink => "Cursor blink",
             Self::Scrollback => "Scrollback",
@@ -362,7 +372,7 @@ impl Field {
             Self::DecayFx => "glyph breakup on delete",
             Self::BloomFx => "accent cells lift",
             Self::FontSize => "grid size, resizes the pty",
-            Self::UiZoom => "scales palette and settings text",
+            Self::UiZoom => "chrome only, never the grid",
             Self::CursorShape => "caret at the prompt",
             Self::CursorBlink => "suppressed after a keystroke",
             Self::Scrollback => "lines kept above the screen",
@@ -424,8 +434,12 @@ impl Settings {
     #[must_use]
     pub fn get(&self, field: Field) -> Value {
         let (table, key) = field.path();
-        self.document
-            .get(table, key)
+        let raw = self.document.get(table, key).or_else(|| {
+            field
+                .legacy_path()
+                .and_then(|(table, key)| self.document.get(table, key))
+        });
+        raw
             .and_then(|raw| parse_value(raw, &field.default_value()))
             .unwrap_or_else(|| field.default_value())
     }
@@ -441,7 +455,12 @@ impl Settings {
         self.invalid.clear();
         for field in Field::ALL {
             let (table, key) = field.path();
-            if let Some(raw) = self.document.get(table, key)
+            let raw = self.document.get(table, key).or_else(|| {
+                field
+                    .legacy_path()
+                    .and_then(|(table, key)| self.document.get(table, key))
+            });
+            if let Some(raw) = raw
                 && parse_value(raw, &field.default_value()).is_none()
             {
                 self.invalid.push(field);
@@ -461,6 +480,9 @@ impl Settings {
             return;
         }
         self.document.set(table, key, &toml);
+        if let Some((legacy_table, legacy_key)) = field.legacy_path() {
+            self.document.remove(legacy_table, legacy_key);
+        }
         self.invalid.retain(|f| *f != field);
         self.save();
     }
@@ -472,6 +494,9 @@ impl Settings {
         for field in Field::ALL.iter().filter(|f| f.section() == section) {
             let (table, key) = field.path();
             self.document.remove(table, key);
+            if let Some((legacy_table, legacy_key)) = field.legacy_path() {
+                self.document.remove(legacy_table, legacy_key);
+            }
         }
         self.revalidate();
         self.save();
@@ -821,6 +846,23 @@ favourite = \"a value this build has never heard of\"
             gutter > out.find("[appearance]").unwrap() && gutter < out.find("[mine]").unwrap(),
             "the key landed outside its table: {out}"
         );
+    }
+
+    #[test]
+    fn legacy_ui_zoom_is_read_and_migrated_to_appearance() {
+        let mut settings = Settings {
+            document: Document::parse("[typography]\nui_zoom = 1.15\n"),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        assert_eq!(settings.get(Field::UiZoom), Value::Float(1.15));
+
+        settings.set(Field::UiZoom, &Value::Float(1.3));
+        let text = settings.document.to_string();
+        assert!(text.contains("[appearance]"));
+        assert!(text.contains("ui_scale = 1.3"));
+        assert!(!text.contains("ui_zoom ="));
     }
 
     #[test]

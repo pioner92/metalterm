@@ -28,45 +28,38 @@ use crate::shape::{ShapeInstance, shape_anim};
 use super::controls::{self, WEIGHT_MEDIUM, WEIGHT_REGULAR};
 use super::{Action, Key, KeyOutcome, Mods, ShellAction};
 
-/// `DESIGN_TOKENS.md` §8's panel, at real-window size. `COMMAND_PALETTE.md` §3's
-/// "20 px from the session's edges" is the 430 px mock's geometry; at 1240 pt it reads
-/// as a full-width sheet. See the plan's §2.1.
-const PANEL_W_PT: f64 = 560.0;
-const PANEL_TOP_PT: f64 = 78.0;
+/// Blueprint geometry at real-window size: 28 U side insets, 72 U from the window top,
+/// and a 720 U width cap.
+const PANEL_W_PT: f64 = 720.0;
+const PANEL_TOP_PT: f64 = 72.0;
 const PANEL_MAX_H_PT: f64 = 440.0;
 /// §3: panel radius 11.
-const PANEL_RADIUS_PT: f64 = 11.0;
+const PANEL_RADIUS_PT: f64 = 12.0;
 
-/// §3's type, one step up throughout — asked for directly, and the palette is read at
-/// arm's length rather than studied. §3's 10 / 11 is the smaller original; query and row
-/// are now 14 pt. Everything that positions text measures the face, so the boxes below
-/// are the only numbers that had to move with it.
-///
-/// §3: query row padding 8 / 11.
-const QUERY_PAD_Y_PT: f64 = 8.0;
-const QUERY_PAD_X_PT: f64 = 11.0;
+/// The query is chrome input type; results use the terminal's T face.
+const QUERY_PAD_Y_PT: f64 = 10.0;
+const QUERY_PAD_X_PT: f64 = 12.0;
 /// The padding plus a line of the 11 pt query face — a fixed box rather than a measured
 /// one, so the panel's height and its hit geometry are known without an atlas.
-const QUERY_H_PT: f64 = 2.0 * QUERY_PAD_Y_PT + 20.0;
+const QUERY_H_PT: f64 = 2.0 * QUERY_PAD_Y_PT + 13.0;
 /// §3: query and prompt at 11 pt, counter at 9 pt.
-const QUERY_PT: f64 = 14.0;
+const QUERY_PT: f64 = 13.0;
 const COUNTER_PT: f64 = 10.0;
 /// §3: a 6 × 12 px caret, on the shared caret curve.
-const CARET_W_PT: f64 = 6.0;
-const CARET_H_PT: f64 = 13.5;
+const CARET_W_PT: f64 = QUERY_PT * 0.6;
+const CARET_H_PT: f64 = QUERY_PT * 1.23;
 
 /// §3: list padding 5 / 5 / 7.
-const LIST_PAD_TOP_PT: f64 = 5.0;
-const LIST_PAD_X_PT: f64 = 5.0;
-const LIST_PAD_BOTTOM_PT: f64 = 7.0;
+const LIST_PAD_TOP_PT: f64 = 6.0;
+const LIST_PAD_X_PT: f64 = 6.0;
+const LIST_PAD_BOTTOM_PT: f64 = 6.0;
 /// §3: group header padding 5 / 8 / 3 at 8.5 pt.
 const HEADER_H_PT: f64 = 18.0;
 /// §3: row padding 5 / 8, 10 pt / 1.3 — 23 pt of box.
 const ROW_H_PT: f64 = 26.0;
 const ROW_PAD_X_PT: f64 = 8.0;
 /// §3: the dense row corner, against an element row's 7.
-const ROW_RADIUS_PT: f64 = 5.0;
-const ROW_PT: f64 = 14.0;
+const ROW_RADIUS_PT: f64 = 7.0;
 
 /// §4: headers exist to turn 128 commands into three short lists. At five results or
 /// fewer they decorate rather than organise, so they go.
@@ -792,7 +785,7 @@ impl Palette {
             [left, baseline_y],
             QUERY_PT,
             WEIGHT_REGULAR,
-            controls::ink(kit, Role::Dim, 1.0, opacity),
+            with_alpha(kit.theme().d2(), opacity as f32),
         );
         let query_x = left + advance + 9.0 * scale;
         let width = kit.text(
@@ -832,7 +825,7 @@ impl Palette {
             ],
             COUNTER_PT,
             WEIGHT_REGULAR,
-            controls::ink(kit, Role::Dim, 1.0, opacity),
+            with_alpha(kit.theme().d2(), opacity as f32),
         );
 
         controls::rule(
@@ -840,7 +833,7 @@ impl Palette {
             panel.x,
             panel.y + QUERY_H_PT * scale,
             panel.w,
-            (0.08 * opacity) as f32,
+            opacity as f32,
         );
     }
 
@@ -862,15 +855,13 @@ impl Palette {
 
         if self.lines.is_empty() {
             // §6.4: one dim row, and the panel does not collapse or resize.
-            let (baseline, line_h) = kit.text_metrics(ROW_PT, WEIGHT_REGULAR);
-            kit.text(
+            let (baseline, line_h) = (kit.body_baseline(), kit.buffer_line_height());
+            kit.body(
                 "no command matches",
                 [
                     left + ROW_PAD_X_PT * scale,
                     list_top + (ROW_H_PT * scale - line_h) / 2.0 + baseline,
                 ],
-                ROW_PT,
-                WEIGHT_REGULAR,
                 controls::ink(kit, Role::Dim, 1.0, opacity),
             );
             return;
@@ -948,7 +939,7 @@ impl Palette {
         let ranked = self.ranked[position];
         let command = &self.commands[ranked.command];
         let selected = line == self.selected;
-        let (baseline, line_h) = kit.text_metrics(ROW_PT, WEIGHT_REGULAR);
+        let (baseline, line_h) = (kit.body_baseline(), kit.buffer_line_height());
         let text_x = left + ROW_PAD_X_PT * scale;
         let baseline_y = y + (ROW_H_PT * scale - line_h) / 2.0 + baseline;
 
@@ -958,7 +949,7 @@ impl Palette {
         let confirming = matches!(self.confirm, Some((index, _)) if index == ranked.command);
         let right_label = if confirming { Some("press again") } else { command.binding };
         if let Some(label) = right_label {
-            let w = kit.text_width(label, ROW_PT, WEIGHT_REGULAR);
+            let w = kit.text_width(label, COUNTER_PT, WEIGHT_REGULAR);
             // §6.3: a destructive command renders its binding column in `error`.
             let role = if confirming {
                 Role::Warn
@@ -978,7 +969,7 @@ impl Palette {
             kit.text(
                 label,
                 [left + width - ROW_PAD_X_PT * scale - w, baseline_y],
-                ROW_PT,
+                COUNTER_PT,
                 WEIGHT_REGULAR,
                 ink,
             );
@@ -986,7 +977,7 @@ impl Palette {
         }
 
         let cells = &self.cells[ranked.cells.0 as usize..(ranked.cells.0 + ranked.cells.1) as usize];
-        let cell_w = kit.text_width("0", ROW_PT, WEIGHT_REGULAR);
+        let cell_w = kit.body_width("0");
         // §5.1: the same `matchRun` buffer search, completion and fuzzy find call, so
         // consecutive matched cells merge into one run rather than into a row of chips.
         kit.match_runs(
@@ -1047,20 +1038,16 @@ fn draw_matched(
         }
         let hot = matched.get(cursor).copied() == Some(cell as u16);
         let mut buffer = [0u8; 4];
-        kit.text(
+        kit.body(
             c.encode_utf8(&mut buffer),
             [pen[0] + cell as f64 * cell_w, pen[1]],
-            ROW_PT,
-            WEIGHT_REGULAR,
             if hot { accent } else { plain },
         );
     }
     if clipped {
-        kit.text(
+        kit.body(
             "\u{2026}",
             [pen[0] + limit as f64 * cell_w, pen[1]],
-            ROW_PT,
-            WEIGHT_REGULAR,
             plain,
         );
     }
@@ -1079,7 +1066,7 @@ fn line_height_pt(line: &Line) -> f64 {
 /// Where the panel sits, device pixels. `content_pt` is what the list wants.
 #[must_use]
 pub fn panel_rect(viewport: [f64; 2], scale: f64, content_pt: f64) -> Rect {
-    let width = (PANEL_W_PT * scale).min(viewport[0] - 40.0 * scale);
+    let width = (PANEL_W_PT * scale).min(viewport[0] - 56.0 * scale);
     let height = (content_pt.min(PANEL_MAX_H_PT) * scale).min(viewport[1] - PANEL_TOP_PT * scale);
     Rect {
         x: ((viewport[0] - width) / 2.0).round(),
@@ -1682,13 +1669,8 @@ mod tests {
             palette.draw(&mut kit, panel, 1.0, 0.0, 0);
         }
 
-        let fg = Role::Fg.color(&theme);
-        let hover_fill = with_alpha(fg, crate::elements::kit::design_alpha(fg, theme.bg, 0.14));
-        let accent = Role::Accent.color(&theme);
-        let band_fill = with_alpha(
-            accent,
-            crate::elements::kit::design_alpha(accent, theme.bg, 0.15),
-        );
+        let hover_fill = theme.bg1();
+        let band_fill = theme.selection_a();
         assert_ne!(hover_fill, band_fill, "the two bands became the same paint");
 
         let hover = list.shapes.iter().find(|s| s.fill == hover_fill);

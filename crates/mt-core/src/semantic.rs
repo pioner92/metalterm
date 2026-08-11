@@ -54,6 +54,10 @@ impl CommandBlock {
 #[derive(Debug, Default)]
 pub struct SemanticTracker {
     blocks: VecDeque<CommandBlock>,
+    /// Command blocks that crossed the authoritative `C` boundary since the consumer
+    /// last drained them. Kept as events rather than inferred from [`Self::phase`]: a
+    /// fast command can emit C, D, A and B in one parser batch and finish back in Input.
+    committed_blocks: VecDeque<u32>,
     phase: SemanticPhase,
     revision: u64,
     next_id: u32,
@@ -72,6 +76,12 @@ impl SemanticTracker {
         &self.blocks
     }
 
+    /// Drains command-start events without losing their order when several commands
+    /// complete inside one parser batch.
+    pub fn take_committed_blocks(&mut self) -> Vec<u32> {
+        self.committed_blocks.drain(..).collect()
+    }
+
     pub fn marker(&mut self, marker: u8, point: SemanticPoint, now_ms: u32, status: Option<i32>) {
         match marker {
             b'A' => self.prompt(point),
@@ -88,8 +98,16 @@ impl SemanticTracker {
             }
             b'C' => {
                 let block = self.current_or_insert(point);
+                let first_output = block.output_start.is_none();
                 block.output_start = Some(point);
                 block.started_ms.get_or_insert(now_ms);
+                let block_id = block.id;
+                if first_output {
+                    if self.committed_blocks.len() == MAX_COMMAND_BLOCKS {
+                        self.committed_blocks.pop_front();
+                    }
+                    self.committed_blocks.push_back(block_id);
+                }
                 self.phase = SemanticPhase::Output;
             }
             b'D' => {
@@ -188,6 +206,42 @@ mod tests {
         assert_eq!(block.duration_ms(), Some(75));
         assert_eq!(tracker.phase(), SemanticPhase::Complete);
         assert_eq!(tracker.revision(), 4);
+    }
+
+    #[test]
+    fn a_commit_event_survives_later_markers_from_a_fast_command() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(4, 0), 100, None);
+        tracker.marker(b'B', point(4, 3), 110, None);
+        let committed = tracker.blocks().back().unwrap().id;
+
+        // A short command can run and return to the next editor prompt before the
+        // renderer gets another pump. The final phase is Input again, but C still
+        // happened and must remain observable as its own event.
+        tracker.marker(b'C', point(5, 0), 120, None);
+        tracker.marker(b'D', point(5, 0), 125, Some(0));
+        tracker.marker(b'A', point(6, 0), 130, None);
+        tracker.marker(b'B', point(6, 3), 135, None);
+
+        assert_eq!(tracker.phase(), SemanticPhase::Input);
+        assert_eq!(tracker.take_committed_blocks(), vec![committed]);
+        assert!(
+            tracker.take_committed_blocks().is_empty(),
+            "events must drain once"
+        );
+    }
+
+    #[test]
+    fn a_repeated_c_marker_does_not_commit_the_same_block_twice() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(4, 0), 100, None);
+        tracker.marker(b'B', point(4, 3), 110, None);
+        let committed = tracker.blocks().back().unwrap().id;
+
+        tracker.marker(b'C', point(5, 0), 120, None);
+        tracker.marker(b'C', point(5, 0), 121, None);
+
+        assert_eq!(tracker.take_committed_blocks(), vec![committed]);
     }
 
     #[test]

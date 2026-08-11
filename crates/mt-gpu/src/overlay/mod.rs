@@ -436,12 +436,15 @@ impl Overlay {
         // The curve is opacity plus a 6 px translate. Ease-out, so the panel arrives
         // rather than stops.
         let eased = 1.0 - (1.0 - self.phase).powi(3);
-        let rect = self.panel_rect(viewport, scale);
+        let ui_scale = scale * ui_zoom;
+        let rect = self.panel_rect(viewport, ui_scale);
         let rect = Rect {
-            y: rect.y - (1.0 - eased) * FADE_TRAVEL_PT * scale,
+            y: rect.y - (1.0 - eased) * FADE_TRAVEL_PT * ui_scale,
             ..rect
         };
-        let m = Metrics::new(scale, 1.0, 1.0).with_zoom(ui_zoom);
+        let m = Metrics::new(ui_scale, 1.0, 1.0)
+            .with_device_scale(scale)
+            .with_zoom(ui_zoom);
         let mut kit = Kit::new(atlas, faces, list, theme, m);
         // The find panel is the one surface that does not dim the session: §7 has the
         // user reading the matches behind it, and a scrim would grey out the thing they
@@ -453,9 +456,9 @@ impl Overlay {
             Kind::Palette => self.palette.draw(&mut kit, rect, eased, now, time_ms),
             Kind::Settings => self.settings.draw(&mut kit, rect, eased),
             Kind::Find => {
-                let mut card = self.find.panel_rect(&mut kit, viewport, scale);
-                card.y -= (1.0 - eased) * FADE_TRAVEL_PT * scale;
-                self.find.draw(&mut kit, card, eased, scale);
+                let mut card = self.find.panel_rect(&mut kit, viewport, ui_scale);
+                card.y -= (1.0 - eased) * FADE_TRAVEL_PT * ui_scale;
+                self.find.draw(&mut kit, card, eased, ui_scale, time_ms);
             }
             Kind::None => {}
         }

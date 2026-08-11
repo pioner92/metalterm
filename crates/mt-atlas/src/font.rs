@@ -11,9 +11,13 @@ use core_text::font_descriptor::kCTFontDefaultOrientation;
 /// font; the others keep the app usable if it is missing.
 pub const FALLBACK_CHAIN: [&str; 4] = ["JetBrains Mono", "JetBrainsMonoNL", "SF Mono", "Menlo"];
 
-/// Line height multiplier (DESIGN_TOKENS §2). Deliberately generous: the effects need
-/// vertical room and the density reads as calm rather than cramped.
-pub const LINE_HEIGHT_RATIO: f64 = 1.62;
+/// `LAYOUT_SCALE.md` §1.1: the one vertical unit in the feed.
+pub const LINE_HEIGHT_RATIO: f64 = 1.74;
+
+/// JetBrains Mono's authored terminal advance. It deliberately remains fractional;
+/// measuring a fallback face here would let the grid drift when the installed fallback
+/// differs from the bundled design face.
+pub const CELL_WIDTH_RATIO: f64 = 0.60;
 
 #[derive(Debug)]
 pub enum FontError {
@@ -63,7 +67,7 @@ impl Font {
     }
 
     /// Loads the first face in the fallback chain at a **CoreText weight** — 0.0 is
-    /// regular, 0.3 is semibold, 0.4 is bold.
+    /// regular, 0.23 is medium, 0.4 is bold.
     ///
     /// This is how OUTPUT_ELEMENTS §3.1's "weight 600" is served without adding a fifth
     /// [`Style`](crate::Style): `STYLES` is baked into fallback `FontId` arithmetic, and
@@ -147,8 +151,8 @@ impl Font {
     }
 
     fn from_ct(ct: CTFont, family: String, size: f64, scale: f64) -> Self {
-        // cellWidth = advance("M"), fractional, do not round (DESIGN_TOKENS §2).
-        let cell_width = advance_of(&ct, 'M').unwrap_or(size * 0.6);
+        // `LAYOUT_SCALE.md`: col = T · 0.60, never rounded.
+        let cell_width = size * CELL_WIDTH_RATIO;
         let cell_height = (size * LINE_HEIGHT_RATIO).round();
 
         let (ascent, descent) = (ct.ascent(), ct.descent());
@@ -335,8 +339,9 @@ mod tests {
     #[test]
     fn cell_metrics_follow_the_design_tokens() {
         let font = Font::new(15.0, 2.0).unwrap();
-        // cellHeight = round(fontSize * 1.62). At 15pt that is 24 (DESIGN_TOKENS §2).
-        assert_eq!(font.cell_height(), 24.0);
+        // row = round(T · 1.74). At 15 pt that is 26.
+        assert_eq!(font.cell_height(), 26.0);
+        assert_eq!(font.cell_width(), 9.0);
         // cellWidth must stay fractional — rounding it makes long lines drift.
         assert!(font.cell_width() > 0.0 && font.cell_width() < 15.0);
     }

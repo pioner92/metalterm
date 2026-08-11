@@ -216,7 +216,7 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
         )
     };
     window.setTitle(&NSString::from_str("metalterm"));
-    // Titlebar is 40 pt with the traffic lights drawn by AppKit (DESIGN_TOKENS §4);
+    // The 48 pt titlebar keeps native traffic lights while Metal paints its themed fill;
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
     window.setTabbingMode(NSWindowTabbingMode::Preferred);

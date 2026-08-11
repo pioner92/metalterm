@@ -26,12 +26,12 @@ use super::{Action, Key, KeyOutcome, Mods};
 /// §2: the window is capped at 1180 × 800.
 const PANEL_MAX_W_PT: f64 = 1180.0;
 const PANEL_MAX_H_PT: f64 = 800.0;
-const PANEL_INSET_PT: f64 = 32.0;
+const PANEL_INSET_PT: f64 = 16.0;
 const PANEL_RADIUS_PT: f64 = 15.0;
 
 /// §2's metrics, as the reference sets them.
-const TITLEBAR_H_PT: f64 = 46.0;
-const TITLEBAR_PAD_X_PT: f64 = 15.0;
+const TITLEBAR_H_PT: f64 = 48.0;
+const TITLEBAR_PAD_X_PT: f64 = 16.0;
 const TITLEBAR_GAP_PT: f64 = 14.0;
 const FOOTER_H_PT: f64 = 28.0;
 const FOOTER_PAD_X_PT: f64 = 16.0;
@@ -39,13 +39,13 @@ const SIDEBAR_W_PT: f64 = 196.0;
 const SIDEBAR_PAD_Y_PT: f64 = 14.0;
 const SIDEBAR_PAD_X_PT: f64 = 8.0;
 const SIDEBAR_ROW_H_PT: f64 = 30.0;
-const SIDEBAR_ROW_GAP_PT: f64 = 1.0;
+const SIDEBAR_ROW_GAP_PT: f64 = 4.0;
 const SIDEBAR_ROW_RADIUS_PT: f64 = 7.0;
-const SIDEBAR_ROW_PAD_X_PT: f64 = 9.0;
-const CONTENT_PAD_X_PT: f64 = 26.0;
-const CONTENT_PAD_TOP_PT: f64 = 22.0;
-const CONTENT_PAD_BOTTOM_PT: f64 = 30.0;
-const SECTION_GAP_PT: f64 = 26.0;
+const SIDEBAR_ROW_PAD_X_PT: f64 = 8.0;
+const CONTENT_PAD_X_PT: f64 = 24.0;
+const CONTENT_PAD_TOP_PT: f64 = 28.0;
+const CONTENT_PAD_BOTTOM_PT: f64 = 34.0;
+const SECTION_GAP_PT: f64 = 28.0;
 /// The eyebrow line, plus the 14 pt that separates it from the first row.
 const SECTION_HEAD_H_PT: f64 = 30.0;
 /// §2: the label column is fixed width **in Motion**, so the chip rows align down the
@@ -53,12 +53,12 @@ const SECTION_HEAD_H_PT: f64 = 30.0;
 const LABEL_COL_W_PT: f64 = 196.0;
 const LABEL_GAP_PT: f64 = 16.0;
 /// The gap between a label and its sub-label.
-const LABEL_STACK_GAP_PT: f64 = 3.0;
+const LABEL_STACK_GAP_PT: f64 = 2.0;
 /// Rows inside a section.
 const ROW_GAP_PT: f64 = 14.0;
 /// §2's terminal grid: `repeat(auto-fit, minmax(300px, 1fr))`, gap 14 / 26.
 const CELL_MIN_W_PT: f64 = 300.0;
-const CELL_GAP_X_PT: f64 = 26.0;
+const CELL_GAP_X_PT: f64 = 28.0;
 /// §2's theme grid.
 const CARD_W_PT: f64 = 168.0;
 const CARD_GAP_PT: f64 = 10.0;
@@ -393,8 +393,16 @@ impl SettingsUi {
 
     pub(super) fn draw(&mut self, kit: &mut Kit, panel: Rect, opacity: f64) {
         let scale = kit.metrics().scale;
+        let device_scale = kit.metrics().device_scale;
+        let theme = *kit.theme();
         self.hits.clear();
-        controls::panel(kit, panel, PANEL_RADIUS_PT, opacity, scale);
+        kit.panel(
+            panel,
+            PANEL_RADIUS_PT * scale,
+            with_alpha(theme.bg, opacity as f32),
+            with_alpha(theme.line2(), opacity as f32),
+            (controls::HAIRLINE_PT * device_scale).max(1.0),
+        );
         self.draw_titlebar(kit, panel, opacity, scale);
         self.draw_sidebar(kit, panel, opacity, scale);
         self.draw_content(kit, panel, opacity, scale);
@@ -408,19 +416,19 @@ impl SettingsUi {
         kit.panel(
             Rect { x: panel.x, y: panel.y, w: panel.w, h: height },
             0.0,
-            controls::wash(kit, Role::Fg, 0.02, opacity),
+            with_alpha(kit.theme().bg_up(), opacity as f32),
             0,
             0.0,
         );
-        controls::rule(kit, panel.x, panel.y + height, panel.w, (0.06 * opacity) as f32);
+        controls::rule(kit, panel.x, panel.y + height, panel.w, opacity as f32);
 
         let mut x = panel.x + TITLEBAR_PAD_X_PT * scale;
-        let (baseline, line) = kit.text_metrics(controls::LABEL_PT, controls::WEIGHT_MEDIUM);
+        let (baseline, line) = kit.text_metrics(controls::TITLE_PT, controls::WEIGHT_MEDIUM);
         let y = panel.y + (height - line) / 2.0 + baseline;
         x += kit.text(
             "settings",
             [x, y],
-            controls::LABEL_PT,
+            controls::TITLE_PT,
             controls::WEIGHT_MEDIUM,
             controls::text_tier(kit, Role::Fg, controls::tier::STRONG, opacity),
         ) + TITLEBAR_GAP_PT * scale;
@@ -428,7 +436,7 @@ impl SettingsUi {
         // §7: the file is the source of truth, so the titlebar says which file.
         let (nb, nl) = kit.text_metrics(controls::NOTE_PT, controls::WEIGHT_REGULAR);
         let note_y = panel.y + (height - nl) / 2.0 + nb;
-        let faint = controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity);
+        let faint = controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity);
         if let Some(path) = self.settings.path().map(|p| p.display().to_string()) {
             kit.text(&path, [x, note_y], controls::NOTE_PT, controls::WEIGHT_REGULAR, faint);
         }
@@ -454,15 +462,15 @@ impl SettingsUi {
         kit.panel(
             Rect { x: panel.x, y: top, w: width, h: bottom - top },
             0.0,
-            with_alpha(0x0000_0000, (0.35 * opacity) as f32),
+            with_alpha(kit.theme().bg0(), opacity as f32),
             0,
             0.0,
         );
-        controls::rule(kit, panel.x + width, top, 1.0, (0.06 * opacity) as f32);
+        controls::rule(kit, panel.x + width, top, 1.0, opacity as f32);
 
         let pad_x = SIDEBAR_PAD_X_PT * scale;
         let (eb, el) = kit.text_metrics(controls::EYEBROW_PT, controls::WEIGHT_MEDIUM);
-        let faint = controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity);
+        let faint = controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity);
         kit.text_tracked(
             "SETTINGS",
             [
@@ -490,7 +498,7 @@ impl SettingsUi {
                 kit.panel(
                     rect,
                     SIDEBAR_ROW_RADIUS_PT * scale,
-                    controls::wash(kit, Role::Accent, 0.14, opacity),
+                    with_alpha(kit.theme().accent_surface(), opacity as f32),
                     0,
                     0.0,
                 );
@@ -547,7 +555,7 @@ impl SettingsUi {
         let mut index = 0;
         for (ordinal, section) in Section::ALL.into_iter().enumerate() {
             if ordinal > 0 {
-                controls::rule(kit, left, y + SECTION_GAP_PT * scale / 2.0, width, (0.06 * opacity) as f32);
+                controls::rule(kit, left, y + SECTION_GAP_PT * scale / 2.0, width, opacity as f32);
                 y += SECTION_GAP_PT * scale;
             }
             if y > top - SECTION_HEAD_H_PT * scale && y < bottom {
@@ -673,7 +681,7 @@ impl SettingsUi {
             [left + advance + 10.0 * scale, y + baseline],
             controls::NOTE_PT,
             controls::WEIGHT_REGULAR,
-            controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity),
+            controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity),
         );
     }
 
@@ -1016,37 +1024,49 @@ impl SettingsUi {
         kit.panel(
             Rect { x: panel.x, y: top, w: panel.w, h: FOOTER_H_PT * scale },
             0.0,
-            with_alpha(0x0000_0000, (0.35 * opacity) as f32),
+            with_alpha(kit.theme().bg0(), opacity as f32),
             0,
             0.0,
         );
-        controls::rule(kit, panel.x, top, panel.w, (0.06 * opacity) as f32);
+        controls::rule(kit, panel.x, top, panel.w, opacity as f32);
 
         let (baseline, line) = kit.text_metrics(controls::NOTE_PT, controls::WEIGHT_REGULAR);
         let y = top + (FOOTER_H_PT * scale - line) / 2.0 + baseline;
-        let faint = controls::text_tier(kit, Role::Dim, controls::tier::FAINT, opacity);
-        // §7's promise, in the place the reference makes it.
-        let name = self
-            .settings
-            .path()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| String::from("settings.toml"));
-        let text = format!("{name}  \u{2502}  reload on write");
+        let metadata = controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity);
+        let left = "\u{2318}\u{21e7}R resets this section  \u{2502}  reload on write";
         kit.text(
-            &text,
+            left,
             [panel.x + FOOTER_PAD_X_PT * scale, y],
             controls::NOTE_PT,
             controls::WEIGHT_REGULAR,
-            faint,
+            metadata,
         );
-        let keys = "\u{2318}\u{21e7}R reset section \u{00b7} \u{2318}, close";
-        let w = kit.text_width(keys, controls::NOTE_PT, controls::WEIGHT_REGULAR);
+
+        let path = self
+            .settings
+            .path()
+            .map_or_else(|| String::from("~/.config/metalterm/settings.toml"), |p| {
+                p.display().to_string()
+            });
+        let (root, leaf) = path.rsplit_once('/').map_or(("", path.as_str()), |(root, leaf)| {
+            (&path[..root.len() + 1], leaf)
+        });
+        let root_w = kit.text_width(root, controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        let leaf_w = kit.text_width(leaf, controls::NOTE_PT, controls::WEIGHT_REGULAR);
+        let x = panel.right() - FOOTER_PAD_X_PT * scale - root_w - leaf_w;
         kit.text(
-            keys,
-            [panel.right() - FOOTER_PAD_X_PT * scale - w, y],
+            root,
+            [x, y],
             controls::NOTE_PT,
             controls::WEIGHT_REGULAR,
-            faint,
+            with_alpha(kit.theme().f4(), opacity as f32),
+        );
+        kit.text(
+            leaf,
+            [x + root_w, y],
+            controls::NOTE_PT,
+            controls::WEIGHT_REGULAR,
+            with_alpha(kit.theme().f2(), opacity as f32),
         );
     }
 }
@@ -1100,8 +1120,8 @@ fn control_of(field: Field) -> Control {
         | Field::CursorShape
         | Field::FrameCap => Control::Chips,
         Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
-        // Interface zoom is a Typography float the user nudges, like the font size.
-        Field::FontSize | Field::UiZoom => Control::Stepper,
+        Field::FontSize => Control::Stepper,
+        Field::UiZoom => Control::Chips,
     }
 }
 
@@ -1110,6 +1130,12 @@ fn control_of(field: Field) -> Control {
 fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
     match field {
+        Field::UiZoom => vec![
+            ("0.9×", Value::Float(0.9)),
+            ("1.0×", Value::Float(1.0)),
+            ("1.15×", Value::Float(1.15)),
+            ("1.3×", Value::Float(1.3)),
+        ],
         // MOTION_SETTINGS §1–§6. Ship the settings names, not the exploration ids (§0.2).
         Field::BlockFold => vec![
             text("off"),
@@ -1187,8 +1213,7 @@ fn range(field: Field) -> (f64, f64, f64) {
         // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
-        Field::FontSize => (9.0, 32.0, 1.0),
-        Field::UiZoom => (1.0, 1.5, 0.1),
+        Field::FontSize => (10.0, 20.0, 0.5),
         _ => (0.0, 1.0, 0.1),
     }
 }
@@ -1221,10 +1246,14 @@ fn format_value(field: Field, value: &Value) -> String {
                 format!("{} lines", thousands(lines))
             }
         }
-        Field::FontSize => format!("{} pt", value.as_float().unwrap_or(15.0).round() as i64),
-        // §4: a stepper shows the resolved value with its unit, never a bare number.
-        // A zoom factor's unit is a percentage.
-        Field::UiZoom => format!("{}%", (value.as_float().unwrap_or(1.0) * 100.0).round() as i64),
+        Field::FontSize => {
+            let value = value.as_float().unwrap_or(11.5);
+            if value.fract() == 0.0 {
+                format!("{value:.0} pt")
+            } else {
+                format!("{value:.1} pt")
+            }
+        }
         _ => value.as_text().unwrap_or_default().to_string(),
     }
 }

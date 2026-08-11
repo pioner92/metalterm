@@ -12,13 +12,13 @@ use crate::elements::kit::{Kit, Rect, Role, design_alpha, with_alpha};
 pub const HAIRLINE_PT: f64 = 0.5;
 /// §4's chip corner, and the dense variant the terminal rows use.
 pub const CHIP_RADIUS_PT: f64 = 7.0;
-pub const CHIP_RADIUS_DENSE_PT: f64 = 6.0;
+pub const CHIP_RADIUS_DENSE_PT: f64 = 5.0;
 /// Chip padding: 5 / 10 at the full size, 4 / 9 dense. Gap 5 either way.
-pub const CHIP_PAD_Y_PT: f64 = 5.0;
+pub const CHIP_PAD_Y_PT: f64 = 6.0;
 pub const CHIP_PAD_X_PT: f64 = 10.0;
-pub const CHIP_PAD_Y_DENSE_PT: f64 = 4.0;
-pub const CHIP_PAD_X_DENSE_PT: f64 = 9.0;
-pub const CHIP_GAP_PT: f64 = 5.0;
+pub const CHIP_PAD_Y_DENSE_PT: f64 = 3.0;
+pub const CHIP_PAD_X_DENSE_PT: f64 = 6.0;
+pub const CHIP_GAP_PT: f64 = 6.0;
 /// §4's toggle: 32 × 18, radius 10, knob 12.
 pub const TOGGLE_W_PT: f64 = 32.0;
 pub const TOGGLE_H_PT: f64 = 18.0;
@@ -38,12 +38,13 @@ pub const FOCUS_RING_PT: f64 = 1.0;
 const FOCUS_RING_ALPHA: f32 = 0.55;
 
 /// Row and label type, points, as the reference sets them.
-pub const LABEL_PT: f64 = 11.5;
+pub const LABEL_PT: f64 = 11.0;
 pub const SUBLABEL_PT: f64 = 9.5;
 pub const EYEBROW_PT: f64 = 8.5;
+pub const TITLE_PT: f64 = 11.5;
 /// The eyebrow's factual note, the titlebar's and the footer's runs.
 pub const NOTE_PT: f64 = 10.0;
-pub const VALUE_PT: f64 = 10.0;
+pub const VALUE_PT: f64 = 11.0;
 /// A stepper's and a slider's resolved value read one step larger than a chip.
 pub const NUMBER_PT: f64 = 11.0;
 /// §2's eyebrow tracking.
@@ -54,21 +55,18 @@ pub const WEIGHT_REGULAR: f64 = 0.0;
 
 /// `THEMES.md` §2's text tiers, as fractions of the role they descend from.
 ///
-/// The reference names six opaque colours — `#e2d8c9` body, `#c8bdae` strong,
-/// `#a8a49c` secondary, `#75726b` dim, `#5f5c56` metadata, `#4d4a45` faint. Two of them
-/// are `f` and `d` exactly; the other four are those two stepped down, and every ratio
-/// below is measured off that list. Kept as ratios rather than literals because §1 of
-/// `THEMES.md` forbids a colour outside the eight, and a literal would be Metalterm's
-/// alone.
+/// The four semantic text steps used by chrome. `text_tier` resolves these shares to
+/// each theme's opaque oklab-derived `f*`/`d*` token; the numbers are identifiers as
+/// well as the normative mix shares from `tokens.json`.
 pub mod tier {
-    /// `#c8bdae` — a row label's value, a slider's number.
-    pub const STRONG: f32 = 0.875;
-    /// `#a8a49c` — an inactive chip's label.
-    pub const SECONDARY: f32 = 0.76;
-    /// `#5f5c56`, off `dim` — a section eyebrow, a sub-label.
-    pub const METADATA: f32 = 0.81;
-    /// `#4d4a45`, off `dim` — the titlebar's path, a factual note, the footer.
-    pub const FAINT: f32 = 0.66;
+    /// `--f2`: a row label's value, a slider's number.
+    pub const STRONG: f32 = 0.82;
+    /// `--f3`: an inactive chip's label.
+    pub const SECONDARY: f32 = 0.62;
+    /// `--d2`: a section eyebrow, sub-label, and factual metadata.
+    pub const METADATA: f32 = 0.86;
+    /// `--d4`: decorative and de-emphasised copy.
+    pub const FAINT: f32 = 0.52;
 }
 
 /// The dim over the session (`COMMAND_PALETTE.md` §2).
@@ -76,7 +74,6 @@ pub mod tier {
 /// One full-screen quad, **not** a pause: the session keeps rendering underneath, so a
 /// running command's spinner keeps spinning through it.
 pub fn scrim(kit: &mut Kit, viewport: [f64; 2], opacity: f64) {
-    let bg = kit.theme().bg;
     kit.panel(
         Rect {
             x: 0.0,
@@ -85,7 +82,7 @@ pub fn scrim(kit: &mut Kit, viewport: [f64; 2], opacity: f64) {
             h: viewport[1],
         },
         0.0,
-        with_alpha(bg, (design_alpha(bg, 0, 0.62) as f64 * opacity) as f32),
+        with_alpha(0x0404_07ff, (0.50 * opacity) as f32),
         0,
         0.0,
     );
@@ -99,8 +96,7 @@ pub fn scrim(kit: &mut Kit, viewport: [f64; 2], opacity: f64) {
 /// three passes and a texture for a decoration; this reads the same at a glance and
 /// costs 48 bytes.
 pub fn panel(kit: &mut Kit, rect: Rect, radius_pt: f64, opacity: f64, scale: f64) {
-    let theme = kit.theme();
-    let (bg, fg) = (theme.bg, theme.fg);
+    let theme = *kit.theme();
     let radius = radius_pt * scale;
     // Three layers at growing spread and falling alpha, in place of the one hard-edged
     // rect this used to be. Each layer is still a crisp 1 px-AA edge — there is no blur
@@ -124,24 +120,24 @@ pub fn panel(kit: &mut Kit, rect: Rect, radius_pt: f64, opacity: f64, scale: f64
     kit.panel(
         rect,
         radius,
-        with_alpha(bg, (0.98 * opacity) as f32),
-        with_alpha(fg, (0.13 * opacity) as f32),
-        HAIRLINE_PT * scale,
+        with_alpha(theme.modal(), opacity as f32),
+        with_alpha(theme.line2(), opacity as f32),
+        HAIRLINE_PT * kit.metrics().device_scale,
     );
 }
 
 /// A 1 px rule, for the border under a query row or between two sections.
 pub fn rule(kit: &mut Kit, x: f64, y: f64, w: f64, alpha: f32) {
-    let fg = kit.theme().fg;
+    let line = kit.theme().line();
     kit.panel(
         Rect {
             x,
             y: y.round(),
             w,
-            h: 1.0,
+            h: (HAIRLINE_PT * kit.metrics().device_scale).max(1.0),
         },
         0.0,
-        with_alpha(fg, alpha),
+        with_alpha(line, alpha),
         0,
         0.0,
     );
@@ -197,14 +193,25 @@ pub fn chip(
         w: label_w + 2.0 * pad_x * scale,
         h: line + 2.0 * pad_y * scale,
     };
-    let (fill, ink_colour) = if active {
+    let theme = *kit.theme();
+    let (fill, ink_colour) = if active && dense {
         (
-            wash(kit, Role::Accent, 0.16, opacity),
+            with_alpha(theme.selection_a(), opacity as f32),
             ink(kit, Role::Link, 1.0, opacity),
+        )
+    } else if active {
+        (
+            with_alpha(theme.accent_surface(), opacity as f32),
+            ink(kit, Role::Link, 1.0, opacity),
+        )
+    } else if dense {
+        (
+            with_alpha(theme.bg1(), opacity as f32),
+            with_alpha(theme.d2(), opacity as f32),
         )
     } else {
         (
-            wash(kit, Role::Fg, 0.05, opacity),
+            with_alpha(theme.bg_up(), opacity as f32),
             text_tier(kit, Role::Fg, tier::SECONDARY, opacity),
         )
     };
@@ -235,18 +242,25 @@ pub fn chip_width(kit: &mut Kit, label: &str, active: bool, dense: bool, scale: 
 pub fn toggle(kit: &mut Kit, x: f64, y: f64, on: bool, scale: f64, opacity: f64) -> Rect {
     let (w, h) = (TOGGLE_W_PT * scale, TOGGLE_H_PT * scale);
     let rect = Rect { x, y: y - h / 2.0, w, h };
+    let theme = *kit.theme();
     let (fill, border) = if on {
         (
-            wash(kit, Role::Accent, 0.30, opacity),
-            wash(kit, Role::Accent, 0.40, opacity),
+            with_alpha(theme.toggle_on(), opacity as f32),
+            with_alpha(theme.accent, (0.30 * opacity) as f32),
         )
     } else {
         (
-            wash(kit, Role::Fg, 0.09, opacity),
-            wash(kit, Role::Fg, 0.14, opacity),
+            with_alpha(theme.line(), opacity as f32),
+            with_alpha(theme.line2(), opacity as f32),
         )
     };
-    kit.panel(rect, h / 2.0, fill, border, HAIRLINE_PT * scale);
+    kit.panel(
+        rect,
+        h / 2.0,
+        fill,
+        border,
+        HAIRLINE_PT * kit.metrics().device_scale,
+    );
 
     let knob = TOGGLE_KNOB_PT * scale;
     let inset = (h - knob) / 2.0;
@@ -254,7 +268,7 @@ pub fn toggle(kit: &mut Kit, x: f64, y: f64, on: bool, scale: f64, opacity: f64)
     let knob_ink = if on {
         ink(kit, Role::Accent, 1.0, opacity)
     } else {
-        text_tier(kit, Role::Fg, tier::SECONDARY, opacity)
+        with_alpha(theme.d3(), opacity as f32)
     };
     kit.panel(
         Rect { x: knob_x, y: y - knob / 2.0, w: knob, h: knob },
@@ -397,7 +411,7 @@ pub fn dropdown(
         CHIP_RADIUS_PT * scale,
         with_alpha(fg, (0.05 * opacity) as f32),
         with_alpha(fg, (0.12 * opacity) as f32),
-        HAIRLINE_PT * scale,
+        HAIRLINE_PT * kit.metrics().device_scale,
     );
     kit.text(
         label,
@@ -438,25 +452,32 @@ pub fn theme_card(
     scale: f64,
     opacity: f64,
 ) {
-    const PAD_PT: f64 = 11.0;
+    const PAD_PT: f64 = 12.0;
     const SWATCH_PT: f64 = 15.0;
     const SWATCH_GAP_PT: f64 = 4.0;
-    const STACK_GAP_PT: f64 = 9.0;
+    const STACK_GAP_PT: f64 = 8.0;
 
+    let theme = *kit.theme();
     let (fill, border) = if active {
         // The reference's accent-tinted surface: the accent laid over the background
         // rather than a colour of its own, so it follows the palette.
         (
-            wash(kit, Role::Accent, 0.10, opacity),
+            with_alpha(theme.accent_surface(), opacity as f32),
             ink(kit, Role::Accent, 1.0, opacity),
         )
     } else {
         (
-            wash(kit, Role::Fg, 0.03, opacity),
-            wash(kit, Role::Fg, 0.08, opacity),
+            with_alpha(theme.bg_up(), opacity as f32),
+            with_alpha(theme.line(), opacity as f32),
         )
     };
-    kit.panel(rect, 10.0 * scale, fill, border, HAIRLINE_PT * scale);
+    kit.panel(
+        rect,
+        10.0 * scale,
+        fill,
+        border,
+        HAIRLINE_PT * kit.metrics().device_scale,
+    );
 
     let pad = PAD_PT * scale;
     let (name_baseline, name_line) = kit.text_metrics(NUMBER_PT, WEIGHT_MEDIUM);
@@ -508,7 +529,7 @@ pub fn theme_card(
         [rect.x + pad, swatch_y + swatch + STACK_GAP_PT * scale + nb],
         SUBLABEL_PT,
         WEIGHT_REGULAR,
-        ink(kit, Role::Dim, 1.0, opacity),
+        with_alpha(kit.theme().d2(), opacity as f32),
     );
 }
 
@@ -516,7 +537,7 @@ pub fn theme_card(
 pub fn theme_card_height(kit: &mut Kit, scale: f64) -> f64 {
     let (_, name_line) = kit.text_metrics(NUMBER_PT, WEIGHT_MEDIUM);
     let (_, note_line) = kit.text_metrics(SUBLABEL_PT, WEIGHT_REGULAR);
-    2.0 * 11.0 * scale + name_line + 9.0 * scale + 15.0 * scale + 9.0 * scale + note_line
+    2.0 * 12.0 * scale + name_line + 8.0 * scale + 15.0 * scale + 8.0 * scale + note_line
 }
 
 /// A section or group eyebrow: 8.5 pt / 500, tracked `.14em`, dim.
@@ -559,8 +580,15 @@ pub fn wash(kit: &Kit, role: Role, alpha: f32, opacity: f64) -> u32 {
 /// that lands on the same pixel here.
 #[inline]
 pub fn text_tier(kit: &Kit, role: Role, tier: f32, opacity: f64) -> u32 {
-    if tier >= 1.0 {
-        return ink(kit, role, 1.0, opacity);
-    }
-    wash(kit, role, tier, opacity)
+    let theme = kit.theme();
+    let colour = match (role, tier) {
+        (Role::Fg, tier::STRONG) => theme.f2(),
+        (Role::Fg, tier::SECONDARY) => theme.f3(),
+        (Role::Fg, tier::FAINT) => theme.f4(),
+        (Role::Dim, tier::METADATA) => theme.d2(),
+        (Role::Dim, tier::FAINT) => theme.d4(),
+        _ if tier >= 1.0 => role.color(theme),
+        _ => return wash(kit, role, tier, opacity),
+    };
+    with_alpha(colour, opacity as f32)
 }
