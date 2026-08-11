@@ -2510,8 +2510,19 @@ impl Renderer {
             }
         }
 
+        // The dock owns deletions from the hidden input row. Do not let those invisible
+        // cell rewrites consume its physical Backspace/Delete permits before the chrome
+        // pass can spawn the effect at the coordinates the user actually saw.
+        let input_rows = self.session.as_ref().and_then(|session| {
+            live_prompt_rows(session.term(), session.semantic_phase())
+        });
+        deletions.retain(|deletion| {
+            let dock_owns_row = input_rows
+                .is_some_and(|(first, last)| (first..=last).contains(&deletion.row));
+            !dock_owns_row && !self.row_is_hidden(deletion.row)
+        });
         // Screen mutations alone never authorize this effect. Match at most one
-        // observed deletion to each recent physical Backspace/Forward Delete key.
+        // visible deletion to each recent physical Backspace/Forward Delete key.
         let allowed_deletions = self.input_decay.take(now, deletions.len());
         deletions.truncate(allowed_deletions);
         if self.flags_mask & fx::DECAY != 0 && self.motion_enabled && !deletions.is_empty() {
@@ -4330,6 +4341,16 @@ impl Renderer {
             self.dock_removed.clear();
             return;
         }
+        // A disappearing edit-line report is not proof of a deletion: `accept-line`
+        // reports an empty buffer before zsh's later preexec hook emits OSC 133 C. Only
+        // a recent physical Backspace/Forward Delete authorizes input Decay, exactly as
+        // it does for visible grid cells. This makes the decision independent of how the
+        // PTY reader happens to split those two reports across pumps.
+        let allowed = self.input_decay.take(now, self.dock_removed.len());
+        self.dock_removed.truncate(allowed);
+        if self.dock_removed.is_empty() {
+            return;
+        }
         let scale = self.layout.scale as f32;
         let colour = linear_rgba(self.theme.fg);
         let cell = [geometry.cell as f32, geometry.row_h as f32];
@@ -5021,6 +5042,7 @@ mod tests {
         renderer.session.as_mut().unwrap().term_mut().advance(&report("echo h"), 0);
         renderer.diff_dock_text();
         assert_eq!(renderer.dock_removed, vec![('i', 6)]);
+        renderer.input_decay.arm(1.0);
 
         // Draw the dock, which is where the scatter is spawned from — it needs the pen
         // and the face the character was actually drawn with.
@@ -5059,6 +5081,52 @@ mod tests {
 
         // And the pool was told to keep drawing for as long as they live.
         assert!(renderer.decay.live_until > 1.0, "the pool was not kept alive");
+    }
+
+    /// `zle-line-finish` clears the reported buffer before preexec emits OSC 133 C. The
+    /// two writes may reach different parser pumps, so the empty report alone must never
+    /// be mistaken for Backspace: its particles would sit behind the placeholder and
+    /// make the first few letters look overprinted when the next frame is drawn.
+    #[test]
+    fn accepting_a_short_command_cannot_decay_into_the_placeholder() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        let report = |text: &str| {
+            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
+        };
+        session.term_mut().advance(b"\x1b]133;A\x07", 0);
+        session.term_mut().advance(&report("git"), 0);
+        renderer.session = Some(session);
+        renderer.diff_dock_text();
+
+        // This is the real race: the line-finish report is drawable before C arrives.
+        renderer.session.as_mut().unwrap().term_mut().advance(&report(""), 0);
+        renderer.diff_dock_text();
+        assert_eq!(renderer.dock_removed.len(), 3, "the setup did not see the clear");
+
+        let before = renderer.decay.particles().len();
+        let atlas = Rc::clone(&renderer.atlas_handle.atlas);
+        {
+            let mut atlas = atlas.borrow_mut();
+            renderer.draw_input_dock(&mut atlas, 1.0);
+        }
+        assert_eq!(
+            renderer.decay.particles().len(),
+            before,
+            "Enter spawned input Decay without a physical deletion key"
+        );
+        assert!(renderer.dock_removed.is_empty(), "the rejected clear stayed pending");
     }
 
     /// The decay is driven by what left the *buffer*, not by cells changing on screen —
