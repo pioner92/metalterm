@@ -1140,6 +1140,15 @@ impl Term {
         self.state.edit_line.as_ref()
     }
 
+    /// Whether a full-screen program has taken the terminal over.
+    ///
+    /// The alternate screen is what `nvim`, `htop` and `less` switch to, and it means the
+    /// program owns the whole surface — its layout, its scrolling, and its cursor. Nothing
+    /// the terminal draws over the top of that is correct.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.state.screen.mode() == ScreenMode::Alternate
+    }
+
     /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it
     /// instead of on "some bytes arrived".
     pub fn edit_line_revision(&self) -> u64 {

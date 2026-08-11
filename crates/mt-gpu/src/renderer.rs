@@ -5,7 +5,6 @@
 //! the fast path from RENDERER §7, which is the state the terminal is in ~95% of the
 //! time. The offscreen target and composite arrive at S6.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -194,69 +193,16 @@ fn word_class(c: char) -> WordClass {
 }
 
 /// A run of blanks this wide or wider ends the input: nothing typed contains it, and a
-/// right-hand prompt is always pushed out by one.
-const INPUT_GAP: usize = 3;
-
-/// The typed input on `row`, starting at `start_col`.
+//// The inclusive row span the shell's own echoed prompt line occupies on screen, or
+/// `None` when there is none to hide.
 ///
-/// Ends at the first run of [`INPUT_GAP`] blanks rather than at the caret. The caret is
-/// the tempting choice and it is wrong: it moves for reasons that are not typing — an
-/// arrow key into the middle of the line, zsh's autosuggestion, the shell repainting —
-/// and every one of those would truncate the command mid-word. The gap is a property of
-/// the text itself, so it holds wherever the caret happens to be.
+/// The shell still draws: `zsh` echoes `❯ ` and every character typed after it. The dock
+/// redraws that from the reported buffer, so the rows the shell put it on must draw
+/// nothing, or the same command appears twice in one frame.
 ///
-/// What the gap is really for is zsh's `RPROMPT`, which shares the row with the input but
-/// sits hard against the right edge; without the cut its segments arrive in the dock as
-/// if the user had typed them.
-///
-/// Free, like `word_bounds`/`line_bounds` above it: the behaviour is small enough to test
-/// without a GPU, and a `Renderer` method would force every caller through a live session.
-fn input_text(source: &dyn GridSource, row: u16, start_col: u16, cols: u16) -> String {
-    let mut out = String::new();
-    let mut blanks = 0usize;
-    for col in start_col..cols {
-        let ch = source.cell(col, row).map_or(' ', |cell| cell.ch);
-        if ch == ' ' {
-            blanks += 1;
-            if blanks >= INPUT_GAP {
-                break;
-            }
-        } else {
-            blanks = 0;
-        }
-        out.push(ch);
-    }
-    out.truncate(out.trim_end().len());
-    out
-}
-
-/// Where a block's typed input begins on screen, as `(row, col)`, per its OSC 133 `B`
-/// marker.
-///
-/// Both halves have to come from the marker together. A multi-line prompt — a powerline
-/// theme is two rows — flags its *first* row as the prompt, while `B` lands on the last;
-/// taking the column from the marker and the row from the flag reads the right column of
-/// the wrong row, which is how the dock came to show the prompt's own right-hand segment
-/// as if the user had typed it.
-///
-/// `None` when the shell reported no `B`, or when that line has scrolled out of view —
-/// the caller then falls back to the whole flagged row, which is `SESSION.md` §6's honest
-/// answer for an un-instrumented shell: show everything rather than guess where a prompt
-/// ends.
-fn input_start_cell(term: &mt_core::Term, block_id: u32) -> Option<(u16, u16)> {
-    let point = term
-        .command_blocks()
-        .iter()
-        .find(|b| b.id == block_id)
-        .and_then(|b| b.input_start)?;
-    Some((term.viewport_row(point.line)?, point.col))
-}
-
-/// The inclusive row span the live prompt occupies on screen, or `None` when there is no
-/// live prompt to hide (a command is running, the block finished, or it has scrolled off).
-///
-/// A prompt is as tall as the theme makes it, so this runs from the block's `A` marker to
-/// the caret rather than assuming one row.
+/// Runs from the block's `A` marker to the caret rather than assuming one row. With a
+/// bare shell that is one row, but a continuation line — a trailing `\`, an unclosed
+/// quote — puts the editor on a second, and half a hidden input is worse than none.
 fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> {
     if phase == SemanticPhase::Output {
         return None;
@@ -270,60 +216,40 @@ fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, 
     Some((first, last.max(first)))
 }
 
-/// Where the live input starts on screen: `(row, col)`.
+/// Whether the input dock is the terminal's input surface right now.
 ///
-/// Read straight off the model rather than off `RowInfo`'s semantic flags. Those flags
-/// deliberately report an untouched prompt as *idle* — `Term::row_semantic` suppresses the
-/// command gutter until something is typed — so a dock keyed on them vanished the moment
-/// the user stopped typing and came back when they resumed. The dock is chrome: it has to
-/// be there for an empty prompt too.
+/// The one test everything about the dock hangs off: whether it is drawn, whether the
+/// shell's own echoed line is hidden under it, whether the grid's caret is suppressed,
+/// and whether the window reserves its band at all. There used to be four separate
+/// answers to that question and they disagreed — which is how nvim came to show the dock,
+/// its caret, *and* nvim's own cursor at the same time.
 ///
-/// `None` while a command is running (its output owns the screen), once the block has
-/// finished, or when the shell reported no `B` marker — without it there is no honest way
-/// to say where the prompt ends and the input begins.
-fn live_input(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> {
-    if phase == SemanticPhase::Output {
-        return None;
-    }
-    let block = term.command_blocks().back()?;
-    if block.is_complete() || block.output_start.is_some() {
-        return None;
-    }
-    input_start_cell(term, block.id)
+/// Three things have to hold:
+///
+/// * **The shell reported a line buffer.** Without one there is nothing to draw and no
+///   honest way to find the input on screen; bash and fish never report, so Metalterm is
+///   simply a plain terminal for them. This replaces the old screen-scraping fallback,
+///   which had to guess where a theme's prompt ended and was wrong for every theme that
+///   ended it somewhere new.
+/// * **The primary screen is active.** A full-screen program owns the terminal, cursor
+///   included.
+/// * **No command is running.** `phase == Output` covers everything the alternate screen
+///   does not: a `read` prompt, an ssh password, `fzf --height`, a REPL. The program is
+///   reading, so the caret on screen is its own.
+fn dock_owns_input(term: &mt_core::Term, phase: SemanticPhase) -> bool {
+    term.edit_line().is_some() && !term.is_alternate_screen() && phase != SemanticPhase::Output
 }
 
-/// What the dock draws, and where its caret goes — the text and a character offset
-/// into it.
+/// What the dock draws: the reported buffer and the caret's character offset into it.
 ///
-/// Once the shell has reported its line editor's buffer, that report is the only source,
-/// including when it reports an empty one. Falling back to the screen whenever the report
-/// is empty would put the two paths in a race, and the screen path is the one that lets a
-/// theme's right-hand prompt through.
-///
-/// The fallback is for a shell that has never reported at all — bash and fish, whose line
-/// editors offer no per-keystroke hook to report from. There the text is read back off
-/// the cells, and the caret can only go at its end.
-///
-/// Free, like `input_text` and `live_input` below it, so the choice between the two
-/// sources can be tested against a plain `Term` rather than a live GPU session.
-fn dock_command(term: &mt_core::Term, phase: SemanticPhase) -> (Cow<'_, str>, usize) {
-    // A running command's output owns the screen, and the dock stands empty under it.
-    // The shell clears its own buffer as the line editor hands the command over, so this
-    // is usually already true — but that clearing rides on a `zle-line-finish` hook, and
-    // this invariant is not one to hold on a hook firing. An interrupt, an `exec`, or an
-    // error in another plugin's widget would otherwise leave the running command sitting
-    // in the input as if it were still being typed.
-    if phase == SemanticPhase::Output {
-        return (Cow::Borrowed(""), 0);
+/// One source, always. `dock_owns_input` has already established that a report exists —
+/// the dock is not drawn otherwise — so there is nothing to fall back to and nothing to
+/// choose between.
+fn dock_command(term: &mt_core::Term) -> (&str, usize) {
+    match term.edit_line() {
+        Some(line) => (line.text(), line.cursor()),
+        None => ("", 0),
     }
-    if let Some(line) = term.edit_line() {
-        return (Cow::Borrowed(line.text()), line.cursor());
-    }
-    let text = live_input(term, phase)
-        .map(|(row, from)| input_text(term, row, from, term.cols()))
-        .unwrap_or_default();
-    let cursor = text.chars().count();
-    (Cow::Owned(text), cursor)
 }
 
 /// Recolours the matched cells' foreground.
@@ -1325,7 +1251,9 @@ impl Renderer {
                 // The atlas borrow ends before the assignment: `atlas()` hands back a
                 // `Ref` into the shared cell, and holding it across the write would
                 // borrow `self` twice.
-                let layout = GridLayout::new(&self.atlas(), viewport[0], viewport[1]);
+                let dock = self.dock_is_input();
+                let layout =
+                    GridLayout::with_dock(&self.atlas(), viewport[0], viewport[1], dock);
                 self.layout = layout;
                 write_column_buckets(&self.layout, &mut self.column_buckets);
                 self.mark_dirty();
@@ -1389,7 +1317,8 @@ impl Renderer {
                 }
             }
         }
-        let layout = GridLayout::new(&self.atlas(), width_px, height_px);
+        let dock = self.dock_is_input();
+        let layout = GridLayout::with_dock(&self.atlas(), width_px, height_px, dock);
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
         {
@@ -2127,6 +2056,7 @@ impl Renderer {
                 self.chrome_dirty = true;
             }
         }
+        self.sync_dock_band();
         if let Some(status) = self.git_watcher.poll() {
             if status != self.git_status {
                 self.git_status = status;
@@ -2532,6 +2462,9 @@ impl Renderer {
     /// alpha is recomputed from scratch every rebuild in `build_row_infos_into`, so there
     /// is no prior state here to clobber or restore.
     fn pin_input_card(&self, rows: &mut [RowInfo]) {
+        if !self.dock_is_input() {
+            return;
+        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -2539,18 +2472,17 @@ impl Renderer {
         else {
             return;
         };
-        // Every row of the live prompt, not just the one holding the text: the shell's own
-        // `PROMPT` is what those rows carry — a powerline theme paints a path, a branch and
-        // an exit segment across them — and `SESSION.md` §6's dock is the input surface, so
-        // none of it belongs on screen. The dock redraws the parts that are still wanted
-        // (`❯` and what was typed), and §7's status bar carries the path and branch.
+        // Every row of the live prompt, not just the one holding the text. With a bare
+        // shell that is one row and two columns, but the span is still taken from the
+        // model rather than assumed: a continuation line (`\` at the end, an unclosed
+        // quote) puts the editor on a second row, and half a hidden input is worse than
+        // none.
         for row in first..=last {
             if let Some(info) = rows.get_mut(usize::from(row)) {
                 info.packed &= !row_flags::FOLD_ALPHA_MASK;
             }
         }
     }
-
 
     fn advance_fold(&mut self, now: f64) {
         let Some(transition) = &self.fold_transition else {
@@ -3508,6 +3440,13 @@ impl Renderer {
     /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
     /// overlay — the arbitrary-x chrome layer needs no second GPU sync path per element.
     fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas) {
+        // Not drawn at all when it is not the input surface — `nvim` gets the window and
+        // the cursor, and the band it would have occupied has already gone back to the
+        // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
+        // §6's chevron and caret stand there with nothing typed.
+        if !self.dock_is_input() {
+            return;
+        }
         // Computed before the borrows below, which take `self`'s fields apart.
         let (top, height) = self.layout.card_band();
         let rect = crate::elements::kit::Rect {
@@ -3518,18 +3457,55 @@ impl Renderer {
         };
         let m = self.dock_metrics();
 
-        // Always drawn once there is a session: §6's dock is chrome, so it stands at an
-        // empty prompt too. Only the *text* depends on knowing what was typed.
-        let (command, cursor) = match self.session.as_ref() {
-            Some(session) => dock_command(session.term(), session.semantic_phase()),
-            None => (Cow::Borrowed(""), 0),
-        };
+        let (command, cursor) = self
+            .session
+            .as_ref()
+            .map_or(("", 0), |session| dock_command(session.term()));
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
-            command: &command,
+            command,
             cursor,
         });
+    }
+
+    /// Hands the dock's band to the program, or takes it back, when it stops or starts
+    /// being the input surface.
+    ///
+    /// The band is 48 pt of the window. Holding it back while `nvim` is up would leave a
+    /// dead strip along the bottom and give the program two fewer rows than the window
+    /// can show, for a surface that is not on screen — so the grid reclaims it, and the
+    /// child is told, exactly as a window resize tells it.
+    ///
+    /// The comparison is against the reserved band rather than a cached flag: the layout
+    /// is the state, and a flag beside it is one more thing that can disagree with what
+    /// was actually built.
+    fn sync_dock_band(&mut self) {
+        let wanted = self.dock_is_input();
+        let reserved = self.layout.chrome_bottom > crate::grid::CHROME_BOTTOM_POINTS * self.layout.scale + 1.0;
+        if wanted == reserved {
+            return;
+        }
+        let viewport = self.layout.viewport;
+        let layout = GridLayout::with_dock(&self.atlas(), viewport[0], viewport[1], wanted);
+        write_column_buckets(&layout, &mut self.column_buckets);
+        self.layout = layout;
+        self.mark_dirty();
+        self.chrome_dirty = true;
+        let size = self.win_size();
+        if let Some(session) = &mut self.session {
+            session.resize(size);
+        }
+    }
+
+    /// Whether the dock is the input surface right now — see [`dock_owns_input`].
+    ///
+    /// The renderer's own view of it, so the four places that need the answer cannot
+    /// each derive it slightly differently again.
+    fn dock_is_input(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| dock_owns_input(s.term(), s.semantic_phase()))
     }
 
     /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
@@ -3794,24 +3770,25 @@ impl Renderer {
         if self.session.as_ref().is_some_and(|s| !s.cursor_visible()) {
             return None;
         }
+        // **There is one caret in this window.** While the dock is the input surface it
+        // owns it, and the grid draws none — not on the hidden row, not anywhere. That is
+        // the whole rule, and it replaces three narrower ones that each covered a case
+        // and let a caret through between them: the hidden-row check missed the frames
+        // after `⏎`, when `Output` un-hides the row before the shell has moved its cursor
+        // off it, and neither covered a program reading on the primary screen.
+        //
+        // When the dock stands down — `nvim`, a `read` prompt, an un-instrumented shell —
+        // this caret is the only one, and it behaves exactly as any terminal's does.
+        if self.dock_is_input() {
+            return None;
+        }
         let [col, row] = self.cursor.position();
         // The caret belongs to a cell, not to a place on the glass: scrolled back, it
         // travels down with its line and leaves the screen with it.
         let row = cursor_view_row(row, self.applied_scroll_lines, self.layout.rows)?;
-        // A row drawn at zero fold alpha has no glyphs on screen, so it must not host a
-        // caret either. Today that is the live input row, whose caret `Shell` draws in the
-        // dock instead (`SESSION.md` §6); a folded block's hidden rows get the same answer
-        // for the same reason.
+        // A folded block's hidden rows draw no glyphs, so they host no caret either.
         // `row` is fractional while a sub-line scroll is in flight; the caret belongs to
         // the row it sits in, which for a non-negative value is the truncation.
-        // And while a commit is in flight. `⏎` puts the block into `Output`, which is
-        // what stops the row being hidden — but the shell has not yet printed anything to
-        // move its cursor off that row, so for the frames between the two the terminal's
-        // caret reappears on the command the dock just sent, riding the flight out into
-        // the feed. That row is being *carried*; it has no live caret.
-        if self.commit_ms != 0 {
-            return None;
-        }
         if self.row_is_hidden(row as u16) {
             return None;
         }
@@ -4007,183 +3984,76 @@ mod tests {
     use super::*;
     use mt_core::{StaticGrid, Term};
 
-    /// The whole reason the report exists, replayed: two prompts from a theme that
-    /// rebuilds `PROMPT` in its own `precmd`, so the `B` marker rides along on the first
-    /// prompt and is gone by the second. Screen-reading gave an empty dock from the
-    /// second prompt on; the report does not care.
+    /// The reason the report exists, replayed: two prompts from a theme that rebuilds
+    /// `PROMPT` in its own `precmd`, so the OSC 133 `B` marker rides along on the first
+    /// and is gone by the second. Reading the input back off the screen gave an empty
+    /// dock from the second prompt on; the report does not care.
     #[test]
     fn the_dock_reads_the_reported_buffer_at_every_prompt() {
         let mut term = Term::new(80, 6);
 
-        // First prompt: the theme still carries the marker.
-        term.advance(b"\x1b]133;A\x07~ \x1b]133;B\x07", 0);
+        term.advance(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07", 0);
         term.advance(b"\x1b]7784;buf;5;echo hello\x07echo hello", 0);
-        let (command, cursor) = dock_command(&term, term.semantic_phase());
-        assert_eq!((command.as_ref(), cursor), ("echo hello", 5));
+        assert!(dock_owns_input(&term, term.semantic_phase()));
+        assert_eq!(dock_command(&term), ("echo hello", 5));
 
         // Run it. The buffer is cleared as the line editor hands the command over.
         term.advance(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07hello\r\n", 0);
-        assert_eq!(dock_command(&term, term.semantic_phase()).0, "");
+        assert!(!dock_owns_input(&term, term.semantic_phase()), "a command is running");
 
         // Second prompt: `A` still arrives — it hangs off `precmd`, which no theme takes
         // away — but `B` does not, because `PROMPT` was rebuilt without it.
-        term.advance(b"\x1b]133;D;0\x07\x1b]133;A\x07~ ", 0);
+        term.advance(b"\x1b]133;D;0\x07\x1b]133;A\x07\xe2\x9d\xaf ", 0);
         assert_eq!(term.command_blocks().back().unwrap().input_start, None);
 
         term.advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
-        let (command, cursor) = dock_command(&term, term.semantic_phase());
-        assert_eq!((command.as_ref(), cursor), ("echo second", 11));
+        assert!(dock_owns_input(&term, term.semantic_phase()));
+        assert_eq!(dock_command(&term), ("echo second", 11));
     }
 
-    /// The dock stands empty under a running command whether or not the shell got round
-    /// to clearing its buffer — that clearing rides on a hook, and an interrupt or an
-    /// `exec` can take the hook away.
+    /// A full-screen program owns the terminal — its layout, its scrolling, and its
+    /// cursor. The dock stands down entirely, which is what leaves one caret on screen
+    /// instead of the two `nvim` used to get.
     #[test]
-    fn the_dock_is_empty_while_a_command_runs() {
+    fn a_full_screen_program_takes_the_terminal_over() {
         let mut term = Term::new(80, 6);
-        term.advance(b"\x1b]133;A\x07~ \x1b]7784;buf;4;make\x07make", 0);
-        assert_eq!(dock_command(&term, term.semantic_phase()).0, "make");
+        term.advance(b"\x1b]133;A\x07\x1b]7784;buf;0;\x07", 0);
+        assert!(dock_owns_input(&term, term.semantic_phase()));
 
-        // `C` without the `buf;0;` the line editor would normally have sent first.
-        term.advance(b"\r\n\x1b]133;C\x07", 0);
-        assert_eq!(
-            dock_command(&term, term.semantic_phase()).0,
-            "",
-            "the running command stayed in the input"
+        // `nvim`: run the command, then switch to the alternate screen.
+        term.advance(b"\x1b]133;C\x07\x1b[?1049h", 0);
+        assert!(!dock_owns_input(&term, term.semantic_phase()));
+
+        // Back out of it, and back to a prompt.
+        term.advance(b"\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07\x1b]7784;buf;0;\x07", 0);
+        assert!(dock_owns_input(&term, term.semantic_phase()));
+    }
+
+    /// Everything the alternate screen does not cover: a `read` prompt, an ssh password,
+    /// `fzf --height`, a REPL. The program is reading, so the caret on screen is its own
+    /// and the dock has no business drawing a second one.
+    #[test]
+    fn a_program_reading_on_the_primary_screen_keeps_the_cursor() {
+        let mut term = Term::new(80, 6);
+        term.advance(b"\x1b]133;A\x07\x1b]7784;buf;3;ssh\x07ssh", 0);
+        assert!(dock_owns_input(&term, term.semantic_phase()));
+
+        term.advance(b"\r\n\x1b]133;C\x07password: ", 0);
+        assert!(
+            !dock_owns_input(&term, term.semantic_phase()),
+            "the dock drew over a program that is reading"
         );
     }
 
-    /// A shell that never reports keeps the old behaviour, and an empty report is a
-    /// report — it must not fall back to the screen and pick the prompt up again.
+    /// bash and fish report no buffer, so there is nothing to draw and no honest way to
+    /// find the input on screen. Metalterm is a plain terminal for them rather than a
+    /// terminal guessing where their prompt ended.
     #[test]
-    fn the_dock_falls_back_to_the_screen_only_for_a_shell_that_never_reported() {
+    fn a_shell_that_reports_nothing_gets_no_dock() {
         let mut term = Term::new(40, 5);
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
-        assert_eq!(dock_command(&term, term.semantic_phase()).0, "echo hi");
-
-        term.advance(b"\x1b]7784;buf;0;\x07", 0);
-        assert_eq!(
-            dock_command(&term, term.semantic_phase()).0,
-            "",
-            "an empty report fell through to the screen"
-        );
-    }
-
-    #[test]
-    fn input_text_reads_from_the_column_and_trims_trailing_blanks() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"$ echo hi", 0);
-        let row = term.cursor().1;
-        assert_eq!(input_text(&term, row, 2, term.cols()), "echo hi");
-        assert_eq!(input_text(&term, row, 0, term.cols()), "$ echo hi");
-    }
-
-    /// Single blanks are part of the command and must survive.
-    #[test]
-    fn input_text_keeps_the_spaces_inside_a_command() {
-        let mut term = Term::new(60, 5);
-        term.advance(b"$ git commit -m hi", 0);
-        assert_eq!(
-            input_text(&term, term.cursor().1, 2, term.cols()),
-            "git commit -m hi"
-        );
-    }
-
-    /// A right-hand prompt shares the row with the input but sits hard against the right
-    /// edge, so a run of blanks always separates them.
-    #[test]
-    fn input_text_stops_before_a_right_hand_prompt() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"$ echo hi", 0);
-        let row = term.cursor().1;
-        // The theme paints its right-hand segment at the far edge of the same row.
-        term.advance(b"\x1b[1;36H[ok]", 0);
-        assert_eq!(
-            input_text(&term, row, 2, term.cols()),
-            "echo hi",
-            "the right-hand prompt leaked into the input"
-        );
-    }
-
-    /// The caret is not the end of the input. Moving it back into the middle of the line
-    /// — an arrow key, or zsh repainting — must not truncate what the dock shows.
-    #[test]
-    fn input_text_survives_the_caret_moving_into_the_middle() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"$ echo hi", 0);
-        let row = term.cursor().1;
-        term.advance(b"\x1b[1;5H", 0); // caret back to column 4
-        assert_eq!(input_text(&term, row, 2, term.cols()), "echo hi");
-    }
-
-    #[test]
-    fn input_start_cell_reads_the_osc_133_b_marker() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 100);
-        let block_id = term.command_blocks().back().expect("a block was started").id;
-        assert_eq!(
-            input_start_cell(&term, block_id),
-            Some((0, 2)),
-            "the marker landed on row 0, right after \"$ \""
-        );
-    }
-
-    /// A powerline prompt is two rows: the flag lands on the first, `B` on the second.
-    /// Reading the marker's column against the flagged row is what put the prompt's own
-    /// right-hand segment in the dock as if it had been typed.
-    #[test]
-    fn input_start_cell_follows_a_multi_line_prompt_to_its_last_row() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07", 100);
-        term.advance(b"user@host ~/src\r\n> \x1b]133;B\x07echo hi", 110);
-        let block_id = term.command_blocks().back().expect("a block was started").id;
-        assert_eq!(
-            input_start_cell(&term, block_id),
-            Some((1, 2)),
-            "input starts on the prompt's second row, not the flagged first one"
-        );
-    }
-
-    #[test]
-    fn input_start_cell_is_none_for_an_unknown_block() {
-        let term = Term::new(40, 5);
-        assert_eq!(input_start_cell(&term, 999), None);
-    }
-
-    /// §6's dock stands at an untouched prompt too. `Term::row_semantic` reports such a
-    /// prompt as *idle* so no command gutter appears beside it, and a dock keyed on those
-    /// flags blinked out whenever the user stopped typing — this reads the model instead.
-    #[test]
-    fn live_input_is_found_at_an_untouched_prompt() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07", 100);
-        assert_eq!(
-            live_input(&term, SemanticPhase::Input),
-            Some((0, 2)),
-            "nothing typed yet, but the dock still has somewhere to draw"
-        );
-    }
-
-    #[test]
-    fn live_input_points_at_the_marker() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 100);
-        let (row, col) = live_input(&term, SemanticPhase::Input).expect("no live input");
-        assert_eq!((row, col), (0, 2));
-        assert_eq!(input_text(&term, row, col, term.cols()), "echo hi");
-    }
-
-    /// While a command runs its output owns the screen, and a finished block is history.
-    #[test]
-    fn live_input_is_none_once_the_command_runs_or_finishes() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07", 100);
-        term.advance(b"$ \x1b]133;B\x1b\\echo hi\r\n", 110);
-        assert_eq!(live_input(&term, SemanticPhase::Output), None);
-        term.advance(b"\x1b]133;C\x07hi\r\n", 200);
-        assert_eq!(live_input(&term, SemanticPhase::Input), None, "output started");
-        term.advance(b"\x1b]133;D;0\x07", 275);
-        assert_eq!(live_input(&term, SemanticPhase::Prompt), None, "block finished");
+        assert!(!dock_owns_input(&term, term.semantic_phase()));
+        assert_eq!(dock_command(&term), ("", 0));
     }
 
     /// A powerline prompt is several rows tall and every one of them is the shell's own
@@ -4217,9 +4087,12 @@ mod tests {
             eprintln!("no shell; skipping");
             return;
         };
-        session
-            .term_mut()
-            .advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
+        // The reported buffer is what makes the dock the input surface, so it is what
+        // makes hiding the shell's own echo of it correct.
+        session.term_mut().advance(
+            b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]7784;buf;7;echo hi\x07echo hi",
+            0,
+        );
         renderer.session = Some(session);
         renderer.refresh_row_infos();
 

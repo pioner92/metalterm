@@ -409,13 +409,31 @@ impl GridLayout {
         // The card's band is in *points*, so it is taken from the font's own cell height
         // rather than a constant: at 32 pt the card has to be taller than at 9 pt, or the
         // input would not fit inside the reservation made for it.
-        let cell_h_points = atlas.font().cell_height();
+        Self::with_dock(atlas, width_px, height_px, true)
+    }
+
+    /// The session layout, with the input dock's band reserved or not.
+    ///
+    /// It is not always reserved, and that is deliberate. A full-screen program — `nvim`,
+    /// `htop`, anything on the alternate screen — owns the terminal, cursor included, so
+    /// the dock stands down while one is running. Holding its 48 pt back anyway would
+    /// leave a dead strip along the bottom of the window and give the program two fewer
+    /// rows than the window can show, for a surface that is not on screen.
+    ///
+    /// Flipping this regrids and sends `SIGWINCH`, which is the same thing a window
+    /// resize does and is what the program is already prepared for.
+    pub fn with_dock(atlas: &Atlas, width_px: f64, height_px: f64, dock: bool) -> Self {
+        let band = if dock {
+            card_band_points(atlas.font().cell_height())
+        } else {
+            0.0
+        };
         Self::with_chrome(
             atlas,
             width_px,
             height_px,
             CHROME_TOP_POINTS,
-            CHROME_BOTTOM_POINTS + card_band_points(cell_h_points),
+            CHROME_BOTTOM_POINTS + band,
         )
     }
 
