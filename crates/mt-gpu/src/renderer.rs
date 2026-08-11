@@ -5670,6 +5670,90 @@ mod tests {
         );
     }
 
+    /// `SETTINGS.md` §10: "Regrid must not lose scrollback or reflow position; the row
+    /// under the caret stays under the caret."
+    ///
+    /// Font size is the Regrid row most likely to break that quietly: it rebuilds the
+    /// atlas, recomputes the layout and tells the child. Drives a real shell, because
+    /// scrollback only exists once something has scrolled.
+    ///
+    /// Deliberately not asserted on the caret's *viewport row index*. A taller cell
+    /// leaves fewer rows in the same window, so a caret sitting on the last row of a full
+    /// screen must come up one — the index cannot be preserved and is not what §10 asks
+    /// for. What must not move is the line under the caret, which this reads from the
+    /// model directly.
+    #[test]
+    fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        renderer.send_input(b"printf 'line %s\\n' $(seq 1 120)\r", 0.0, false);
+        let mut now = 0.0;
+        for _ in 0..600 {
+            now += 0.01;
+            renderer.poll_session(now);
+            if renderer.scrollback_lines() > 40.0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if renderer.scrollback_lines() <= 0.0 {
+            eprintln!("the shell produced no scrollback in time; skipping");
+            return;
+        }
+
+        /// The text of the row above the caret — the last line of output, which is what
+        /// a reflow would slide out from under it.
+        fn row_above_caret(renderer: &Renderer) -> String {
+            let term = renderer.session.as_ref().expect("no session").term();
+            let row = renderer.cursor_cell().1.saturating_sub(1);
+            (0..renderer.layout.cols)
+                .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+        let caret_line = |renderer: &Renderer| {
+            renderer.session.as_ref().expect("no session").term().cursor_line()
+        };
+
+        let history = renderer.scrollback_lines();
+        let line = caret_line(&renderer);
+        let above = row_above_caret(&renderer);
+        let rows_before = renderer.layout.rows;
+
+        renderer.set_font_size(13.0);
+        renderer.poll_session(now + 0.1);
+
+        assert!(
+            renderer.layout.rows < rows_before,
+            "the setup did not change the row count, so it is not testing a regrid"
+        );
+        assert!(
+            renderer.scrollback_lines() >= history,
+            "the regrid truncated scrollback: {history} lines before, {} after",
+            renderer.scrollback_lines()
+        );
+        assert_eq!(caret_line(&renderer), line, "the regrid moved the line under the caret");
+        assert_eq!(row_above_caret(&renderer), above, "the regrid reflowed the row above it");
+        assert!(
+            renderer.cursor_cell().1 < renderer.layout.rows,
+            "the caret was left outside the grid"
+        );
+    }
+
     #[test]
     fn the_child_is_not_told_about_the_window_mid_drag() {
         // Dragging: never, however stale the geometry gets.

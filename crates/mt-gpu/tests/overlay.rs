@@ -165,59 +165,6 @@ fn an_unhandled_chord_reaches_the_session() {
     assert!(!renderer.overlay_has_focus());
 }
 
-/// `SETTINGS.md` §10: "A Regrid change keeps the caret's row under the caret and does
-/// not truncate scrollback."
-///
-/// Font size is the only Regrid row, and it is the one most likely to be quietly false:
-/// it rebuilds the atlas, recomputes the layout — which changes the row count — and tells
-/// the child. This drives a real shell, because scrollback only exists once something has
-/// scrolled off.
-#[test]
-fn a_regrid_keeps_the_scrollback_and_the_caret_row() {
-    let Some(Harness { mut renderer, .. }) = harness("regrid") else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    renderer.resize(1200.0, 700.0, 2.0);
-    renderer.start_session();
-    if renderer.startup_error.is_some() {
-        eprintln!("no shell; skipping");
-        return;
-    }
-    // Enough lines to push some off the top of a ~28-row grid.
-    renderer.send_input(b"printf 'line\\n%.0s' $(seq 1 120)\r", 0.0, false);
-
-    let mut now = 0.0;
-    for _ in 0..600 {
-        now += 0.01;
-        renderer.poll_session(now);
-        if renderer.scrollback_lines() > 40.0 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let history = renderer.scrollback_lines();
-    if history <= 0.0 {
-        eprintln!("the shell produced no scrollback in time; skipping");
-        return;
-    }
-    let caret = renderer.cursor_cell().1;
-
-    renderer.set_font_size(13.0);
-    renderer.poll_session(now + 0.1);
-
-    assert!(
-        renderer.scrollback_lines() >= history,
-        "the regrid truncated scrollback: {history} lines before, {} after",
-        renderer.scrollback_lines()
-    );
-    assert_eq!(
-        renderer.cursor_cell().1,
-        caret,
-        "the regrid moved the row the caret was on"
-    );
-}
-
 /// The panel's text has to reach the GPU on a terminal that has nothing else to say.
 ///
 /// The glyph table is shared by the cell pass and the UI-text pass, and it used to be
