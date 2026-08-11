@@ -2307,6 +2307,17 @@ impl Renderer {
             .session
             .as_ref()
             .and_then(|session| feed_anchor_rows(session.term()));
+        // Which rows the shell's own echo of the input occupies. `pin_input_card` writes
+        // that answer into the row buffer, so the buffer goes stale the moment the span
+        // moves — and a completion list moves it without touching anything else this
+        // function watches: ZLE prints the candidates, the screen scrolls, and the editor
+        // is redrawn some rows higher with no semantic marker, no committed block and no
+        // sparse anchor (scrollback has already disabled that one). The old index then
+        // hides a candidate row while the redrawn input draws over the feed.
+        let live_rows_before = self
+            .session
+            .as_ref()
+            .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()));
         // How far the output had reached before this batch. What comes after it is a
         // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
         // about — see `Term::high_line`.
@@ -2409,6 +2420,11 @@ impl Renderer {
             .as_ref()
             .and_then(|session| feed_anchor_rows(session.term()))
             != feed_anchor_before;
+        let live_rows_changed = self
+            .session
+            .as_ref()
+            .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()))
+            != live_rows_before;
         if let Some(status) = self.git_watcher.poll() {
             if status != self.git_status {
                 self.git_status = status;
@@ -2475,7 +2491,8 @@ impl Renderer {
                 self.pacer.note_animation(now, 0.48);
             }
         }
-        if semantic_changed || committed_block.is_some() || feed_anchor_changed {
+        if semantic_changed || committed_block.is_some() || feed_anchor_changed || live_rows_changed
+        {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
 
@@ -5297,6 +5314,105 @@ mod tests {
                 "row {row} of the live prompt still draws its grid glyphs"
             );
         }
+    }
+
+    /// The rows the shell's own echo occupies are pinned into the row buffer, and a
+    /// completion list moves them behind every trigger `poll_session` used to watch: ZLE
+    /// prints its candidates, the screen scrolls, and it redraws the editor some rows
+    /// higher — no semantic marker, no committed block, and scrollback has already turned
+    /// sparse anchoring off. The stale index then hid a candidate row while the shell's
+    /// redrawn input drew into the feed above the list, mirroring every keystroke until
+    /// the next command.
+    ///
+    /// Drives a real zsh, because this is about what ZLE does to the screen: the whole
+    /// defect is that the terminal's own model never sees an event.
+    #[test]
+    fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+
+        let mut now = 0.0;
+        // Polls until the shell has done what the step is waiting for, rather than for a
+        // fixed time: the same wall clock covers a warm and a cold `compinit`.
+        let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+            for _ in 0..500 {
+                *now += 0.01;
+                renderer.poll_session(*now);
+                if until(renderer) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        let live = |renderer: &Renderer| {
+            let session = renderer.session.as_ref()?;
+            live_prompt_rows(session.term(), session.semantic_phase())
+        };
+        let buffer = |renderer: &Renderer| {
+            renderer
+                .session
+                .as_ref()
+                .and_then(|session| session.term().edit_line())
+                .map_or(String::new(), |line| line.text().to_string())
+        };
+
+        if !settle(&mut renderer, &mut now, &|renderer| live(renderer).is_some()) {
+            eprintln!("the shell never reported a prompt; skipping");
+            return;
+        }
+        // `git` alone fills the screen, so the candidate list has to scroll it.
+        renderer.send_input(b"git\r", now, false);
+        settle(&mut renderer, &mut now, &|renderer| {
+            live(renderer).is_some_and(|(_, last)| last + 1 == renderer.layout.rows)
+        });
+        renderer.send_input(b"git st", now, false);
+        if !settle(&mut renderer, &mut now, &|renderer| buffer(renderer) == "git st") {
+            eprintln!("the shell never reported the typed prefix; skipping");
+            return;
+        }
+        let Some(before) = live(&renderer) else {
+            eprintln!("no live prompt to move; skipping");
+            return;
+        };
+
+        renderer.send_input(b"\t", now, false);
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            live(renderer).is_some_and(|span| span != before)
+        }) {
+            eprintln!("Tab produced no scrolling candidate list here; skipping");
+            return;
+        }
+
+        let (first, last) = live(&renderer).expect("the live prompt went away");
+        let hidden: Vec<u16> = (0..renderer.layout.rows)
+            .filter(|&row| renderer.row_is_hidden(row))
+            .collect();
+        assert_eq!(
+            hidden,
+            (first..=last).collect::<Vec<_>>(),
+            "the row buffer still hides the input's old rows: the redrawn input draws \
+             over the feed and a candidate row went blank"
+        );
     }
 
     #[test]
