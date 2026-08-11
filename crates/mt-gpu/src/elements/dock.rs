@@ -15,6 +15,7 @@ use mt_core::char_width;
 
 use crate::elements::kit::{Kit, Rect, Role, rule};
 use crate::grid::{CARD_ROW_H_POINTS, CARD_TOP_PAD_POINTS};
+use crate::motion::CURSOR_THICKNESS_POINTS;
 use crate::shape::{ShapeInstance, shape_anim};
 
 /// §6: `Prompt ❯ 14 pt / 700 --a; text 13 pt --f`.
@@ -65,6 +66,35 @@ pub struct Dock<'a> {
     /// The caret, as a character offset into `command`. Drawing it at the end of the
     /// text instead would put it in the wrong place the moment the user presses Left.
     pub cursor: usize,
+    /// Which of the three shapes the caret takes. §6 draws the block; the other two are
+    /// the user's setting, and a caret that ignores it is not the app's one caret — it is
+    /// a second one that happens to be alone on screen.
+    pub shape: CaretShape,
+}
+
+/// The three caret shapes, as `SETTINGS.md` offers them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaretShape {
+    /// §6's `caret 7.5 × 16 pt --a`.
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+impl CaretShape {
+    /// The caret's offset from the row's top-left and its size, device pixels.
+    ///
+    /// The row, not a grid cell: the dock's caret is 16 pt tall because the row is, and
+    /// `CURSOR_THICKNESS_POINTS` is the same 2 pt the grid's bar and underline use, so
+    /// the setting looks like itself on both surfaces.
+    fn rect(self, width: f64, height: f64, thickness: f64) -> ([f64; 2], [f64; 2]) {
+        match self {
+            Self::Block => ([0.0, 0.0], [width, height]),
+            Self::Bar => ([0.0, 0.0], [thickness, height]),
+            Self::Underline => ([0.0, height - thickness], [width, thickness]),
+        }
+    }
 }
 
 /// The slice of `command` to draw and where the caret sits inside it, both in
@@ -229,9 +259,13 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) {
     // along. Adding it again once something is typed pushes the caret a clear 10 pt off
     // the end of the word, which no terminal does and the design never shows.
     let caret_x = text_x + caret * cell;
+    let caret_w = CARET_W_PT * k * m.scale;
+    let caret_h = CARET_H_PT * k * m.scale;
+    let thickness = (CURSOR_THICKNESS_POINTS * k * m.scale).round().max(1.0);
+    let ([dx, dy], size) = model.shape.rect(caret_w, caret_h, thickness);
     kit.push_shape(ShapeInstance {
-        origin: [caret_x as f32, row_top(rect, &m) as f32],
-        size: [(CARET_W_PT * k * m.scale) as f32, (CARET_H_PT * k * m.scale) as f32],
+        origin: [(caret_x + dx) as f32, (row_top(rect, &m) + dy) as f32],
+        size: [size[0] as f32, size[1] as f32],
         radius: 0.0,
         stroke_w: 0.0,
         fill: accent,
@@ -272,10 +306,53 @@ mod tests {
             draw(
                 &mut kit,
                 Rect { x: 0.0, y: 0.0, w: 1200.0, h: 56.0 * SCALE },
-                &Dock { command, cursor },
+                &Dock { command, cursor, shape: CaretShape::Block },
             );
         }
         (list, theme)
+    }
+
+    /// One caret in the window means one setting behind it. A bar is thin and full
+    /// height, an underline is full width and sits on the row's floor, and §6's block is
+    /// the whole 7.5 × 16.
+    #[test]
+    fn the_caret_takes_the_shape_the_setting_asks_for() {
+        let caret = |shape| {
+            let mut atlas =
+                Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+            let mut faces = UiFaces::default();
+            let mut list = DrawList::default();
+            let theme = default_theme();
+            let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
+            {
+                let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+                draw(
+                    &mut kit,
+                    Rect { x: 0.0, y: 0.0, w: 1200.0, h: 48.0 * SCALE },
+                    &Dock { command: "ls", cursor: 2, shape },
+                );
+            }
+            let s = list
+                .shapes
+                .iter()
+                .find(|s| shape_anim::kind(s.anim) == shape_anim::PULSE)
+                .copied()
+                .expect("no caret was drawn");
+            (s.origin, s.size)
+        };
+
+        let (block_at, block) = caret(CaretShape::Block);
+        let (bar_at, bar) = caret(CaretShape::Bar);
+        let (under_at, under) = caret(CaretShape::Underline);
+
+        assert!(bar[0] < block[0], "a bar is thinner than the block");
+        assert_eq!(bar[1], block[1], "a bar is the row's full height");
+        assert_eq!(bar_at, block_at, "a bar starts at the same edge");
+
+        assert_eq!(under[0], block[0], "an underline is the block's width");
+        assert!(under[1] < block[1], "an underline is thinner than the block");
+        assert!(under_at[1] > block_at[1], "an underline sits on the row's floor");
+        assert_eq!(under_at[1] + under[1], block_at[1] + block[1]);
     }
 
     /// The composer's `padding: 14px 28px 18px` — the sides are its own 28, not the

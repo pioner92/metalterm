@@ -3461,11 +3461,13 @@ impl Renderer {
             .session
             .as_ref()
             .map_or(("", 0), |session| dock_command(session.term()));
+        let shape = self.caret_shape();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
             command,
             cursor,
+            shape,
         });
     }
 
@@ -3502,6 +3504,33 @@ impl Renderer {
     ///
     /// The renderer's own view of it, so the four places that need the answer cannot
     /// each derive it slightly differently again.
+    /// The caret's shape, resolved once for whichever surface is drawing it.
+    ///
+    /// A program's `DECSCUSR` wins over the user's setting, and `None` means it has no
+    /// opinion — which is why the model stores an `Option` rather than a shape. There is
+    /// one caret in this window, so it resolves its shape one way wherever it is drawn:
+    /// the dock reading a different answer from the grid would be the setting meaning two
+    /// things.
+    fn caret_shape(&self) -> crate::elements::dock::CaretShape {
+        use crate::elements::dock::CaretShape;
+        match self.resolved_cursor_shape() {
+            CursorShape::Block => CaretShape::Block,
+            CursorShape::Underline => CaretShape::Underline,
+            CursorShape::Bar => CaretShape::Bar,
+        }
+    }
+
+    fn resolved_cursor_shape(&self) -> CursorShape {
+        self.session
+            .as_ref()
+            .and_then(|s| s.term().state.cursor_shape)
+            .map_or(self.cursor_shape, |asked| match asked {
+                mt_core::CursorShape::Block => CursorShape::Block,
+                mt_core::CursorShape::Underline => CursorShape::Underline,
+                mt_core::CursorShape::Bar => CursorShape::Bar,
+            })
+    }
+
     fn dock_is_input(&self) -> bool {
         self.session
             .as_ref()
@@ -3806,15 +3835,7 @@ impl Renderer {
         // exiting and the shell resetting). That is why the model stores an `Option`
         // rather than a shape: there is no way to spell "no opinion" otherwise, and vim
         // leaving would otherwise strand the caret in whatever it last set.
-        let shape = self
-            .session
-            .as_ref()
-            .and_then(|s| s.term().state.cursor_shape)
-            .map_or(self.cursor_shape, |asked| match asked {
-                mt_core::CursorShape::Block => CursorShape::Block,
-                mt_core::CursorShape::Underline => CursorShape::Underline,
-                mt_core::CursorShape::Bar => CursorShape::Bar,
-            });
+        let shape = self.resolved_cursor_shape();
         let (offset, size) = shape.rect(metrics, thickness);
 
         let x = l.pad_x + col * l.cell_w + offset[0];
