@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn reduce_motion_keeps_the_caret_solid() {
+    fn disabling_blink_keeps_the_caret_solid() {
         let mut c = Cursor::new();
         c.update(1000.0, 0.016, 0.75, false);
         assert!(c.visible());

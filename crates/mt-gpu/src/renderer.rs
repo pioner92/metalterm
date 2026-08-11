@@ -169,6 +169,20 @@ fn cursor_view_row(live_row: f64, scroll_lines: usize, visible_rows: u16) -> Opt
     (view_row < f64::from(visible_rows)).then_some(view_row)
 }
 
+/// One blink policy for every place the shared caret can live.
+///
+/// The dock deliberately uses the synthetic row immediately after the terminal grid,
+/// so testing that row against `visible_rows` always says it is off-screen. Its own
+/// surface is visible whenever it owns input; the grid test only applies otherwise.
+fn cursor_blink_active(
+    setting: bool,
+    dock_is_input: bool,
+    grid_caret_on_screen: bool,
+    terminal_cursor_visible: bool,
+) -> bool {
+    setting && (dock_is_input || grid_caret_on_screen) && terminal_cursor_visible
+}
+
 fn shell_name() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
@@ -595,6 +609,12 @@ pub struct Renderer {
     pty_resize_pending: bool,
     clock: Clock,
     cursor: Cursor,
+    /// False only during the gap between spawning the PTY and receiving its first
+    /// visible state. `Term` and `Cursor` both correctly default to a visible caret at
+    /// `(0, 0)`, but drawing that model default before the child has produced anything
+    /// flashes a stray bar in the first feed cell. The input dock is allowed through
+    /// independently because its reported buffer has already resolved caret ownership.
+    cursor_source_ready: bool,
     /// Inspector pass toggles; all on by default.
     pub flags_mask: u32,
     pub intensity: f32,
@@ -839,6 +859,7 @@ impl Renderer {
             pty_resize_pending: true,
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
+            cursor_source_ready: false,
             flags_mask: fx::ALL,
             intensity: crate::grid::DEFAULT_INTENSITY,
             motion_enabled: true,
@@ -1293,7 +1314,13 @@ impl Renderer {
                     self.cursor_shape = shape;
                 }
             }
-            Field::CursorBlink => self.cursor_blink = value.as_bool().unwrap_or(true),
+            Field::CursorBlink => {
+                self.cursor_blink = value.as_bool().unwrap_or(true);
+                // A config-file reload can toggle this while the terminal is otherwise
+                // idle. Wake once so disabling restores a cursor that was in its hidden
+                // phase, and enabling installs the first scheduled transition.
+                self.pacer.note_activity(self.clock.now());
+            }
             Field::Scrollback => {
                 if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
                     session.term_mut().set_history_limit(lines.max(0) as usize);
@@ -1534,6 +1561,7 @@ impl Renderer {
         }
         match Session::spawn(self.win_size()) {
             Ok(session) => {
+                self.cursor_source_ready = false;
                 // `MT_INPUT` types a command at startup. Bring-up only: it is how the
                 // input → shell → grid → pixels loop gets verified without driving the
                 // GUI. `\n` in the value becomes a newline.
@@ -1674,10 +1702,62 @@ impl Renderer {
         sent
     }
 
-    /// The caret's grid position, for placing something at it — the input method's
-    /// candidate window, for one.
+    /// The terminal model's grid cursor. UI that needs the caret's visual position must
+    /// use [`Self::input_method_rect`]: while the dock owns input these coordinates point
+    /// at the hidden shell echo, not at the caret the user can see.
     pub fn cursor_cell(&self) -> (u16, u16) {
         self.session.as_ref().map_or((0, 0), Session::cursor)
+    }
+
+    /// The active input caret's rectangle in drawable pixels, with a top-left origin.
+    ///
+    /// AppKit uses this to place the input-source and composition candidate windows. The
+    /// terminal's model cursor is not sufficient: at a prompt its row is hidden and the
+    /// visible caret lives in the custom dock. Returning the model cell was why macOS put
+    /// its language badge beside the first feed row instead of beside the input.
+    pub fn input_method_rect(&self) -> [f64; 4] {
+        let layout = &self.layout;
+        if self.dock_is_input() {
+            if let Some(geometry) = self.dock_geometry {
+                return [
+                    geometry.text_x + geometry.caret_cells * geometry.cell,
+                    geometry.row_top,
+                    geometry.cell,
+                    geometry.row_h,
+                ];
+            }
+
+            // The prompt can become input between the parser pump and the chrome rebuild.
+            // Keep the system UI by the dock for that one frame instead of falling back
+            // to the hidden grid cursor. The next prepared frame supplies exact geometry.
+            return [
+                layout.pad_x,
+                layout.card_row_y(),
+                layout.cell_w,
+                layout.cell_h,
+            ];
+        }
+
+        let (col, live_row) = self.cursor_cell();
+        let view_row = cursor_view_row(
+            f64::from(live_row),
+            self.applied_scroll_lines,
+            layout.rows,
+        )
+        // A program can request composition while its live cursor is below a scrolled-back
+        // viewport. AppKit still needs a valid on-screen anchor, so use the bottom row.
+        .unwrap_or_else(|| f64::from(layout.rows.saturating_sub(1)));
+        let row_index = view_row.floor().max(0.0) as usize;
+        let y = self.rows.get(row_index).map_or_else(
+            || layout.row_y(row_index.min(usize::from(u16::MAX)) as u16),
+            |row| f64::from(row.y),
+        );
+        [
+            layout.column_x(col),
+            y,
+            layout.cell_w,
+            layout.cell_h,
+        ]
     }
 
     /// Whether the child is currently running the mouse.
@@ -2233,6 +2313,12 @@ impl Renderer {
             self.parse_ms = session.last_parse_ms;
             committed_blocks = update.committed_blocks;
         }
+
+        // Do not expose `Term`'s initial visible cursor at `(0, 0)` before the child has
+        // supplied a real frame. A reported input buffer is equally conclusive: it makes
+        // the dock the cursor owner even when the report itself changed no grid cells.
+        // This is deliberately state-driven rather than delayed by a startup timer.
+        self.cursor_source_ready |= content_changed || self.dock_is_input();
 
         let mut dock_changed = false;
         if let Some(session) = &self.session {
@@ -3496,8 +3582,27 @@ impl Renderer {
             variants::CursorMotion::Snap
         };
         self.cursor.set_variant(caret, f64::from(self.motion.scale));
+        // The dock's caret sits on the synthetic row just below the grid. That row is
+        // correctly rejected by `cursor_view_row`, but the dock itself is on screen —
+        // treating the two as the same thing disabled both its blink and its wakeups.
+        let dock_is_input = self.dock_is_input();
+        let grid_caret_on_screen =
+            cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows)
+                .is_some();
+        let terminal_cursor_visible = self.session.as_ref().is_none_or(Session::cursor_visible);
+        let blink_active = cursor_blink_active(
+            self.cursor_blink,
+            dock_is_input,
+            grid_caret_on_screen,
+            terminal_cursor_visible,
+        );
+        self.cursor.set_blinks(blink_active);
+        // Cursor blink is a Typography setting, independent of Reduce Motion. Passing
+        // `motion_enabled` here made every caret solid when the system preference was
+        // on, and passing it instead of the actual setting let a disabled blink freeze
+        // invisible on an unrelated future frame.
         self.cursor
-            .update(now, dt, self.clock.blink_phase(), self.motion_enabled);
+            .update(now, dt, self.clock.blink_phase(), blink_active);
         // Cursor motion is stateful rather than shader-keyframed. At large Duration an
         // eased one-cell move can outlive the pacer's generic 400 ms activity window;
         // keep scheduling frames until the path, body effect and retained trail have all
@@ -3507,20 +3612,10 @@ impl Renderer {
             // just before a 60 Hz tick and can strand a long-Duration caret mid-cell.
             self.pacer.note_animation(now, 0.050);
         }
-        // The blink is the only unbounded animator; wake for its transitions rather than
-        // rendering continuously (RENDERER §1). A caret scrolled off the bottom is not
-        // drawn, so blinking it would wake the display twice a second to change nothing.
-        let caret_on_screen =
-            cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows)
-                .is_some();
-        self.cursor.set_blinks(
-            self.cursor_blink
-                && caret_on_screen
-                && self.session.as_ref().is_none_or(Session::cursor_visible),
-        );
-        // One caret, one blink schedule — the dock's included, now that it travels
-        // through this same `Cursor` instead of carrying a cycle of its own.
-        let next_blink = self.cursor.next_blink_transition(now, self.motion_enabled);
+        // The blink is the only unbounded animator; wake only for its transitions rather
+        // than rendering continuously (RENDERER §1). `blink_active` already excludes a
+        // hidden or scrolled-off grid caret while retaining the visible dock caret.
+        let next_blink = self.cursor.next_blink_transition(now, blink_active);
         self.pacer.set_next_blink(next_blink);
 
         if self.advance_overlay(dt, now) {
@@ -4340,6 +4435,10 @@ impl Renderer {
         if self.session.as_ref().is_some_and(|s| !s.cursor_visible()) {
             return None;
         }
+        let dock_is_input = self.dock_is_input();
+        if !self.cursor_source_ready && !dock_is_input {
+            return None;
+        }
         // **There is one caret in this window**, and this is it — in the dock while the
         // dock is the input surface, in a grid cell otherwise, and never both. It is the
         // same `Cursor`, so it takes §5's variant, its easing and its blink from one
@@ -4351,7 +4450,7 @@ impl Renderer {
         if let Some(quad) = self.dock_cursor_quad() {
             return Some(quad);
         }
-        if self.dock_is_input() {
+        if dock_is_input {
             return None;
         }
         let [col, row] = self.cursor.position();
@@ -4618,6 +4717,79 @@ mod tests {
         let theme = default_theme();
         assert_eq!(cursor_colour(&theme, false), theme.accent);
         assert_eq!(cursor_colour(&theme, true), theme.d3());
+    }
+
+    #[test]
+    fn cursor_blink_covers_both_grid_and_dock_surfaces() {
+        assert!(cursor_blink_active(true, false, true, true), "grid caret");
+        assert!(
+            cursor_blink_active(true, true, false, true),
+            "dock caret uses an off-grid synthetic row"
+        );
+        assert!(
+            !cursor_blink_active(false, true, false, true),
+            "the setting must still disable dock blink"
+        );
+        assert!(
+            !cursor_blink_active(true, false, true, false),
+            "DECTCEM-hidden cursors must not schedule wakeups"
+        );
+    }
+
+    #[test]
+    fn input_method_anchors_to_the_visible_dock_caret() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;3;abc\x07", 0);
+        renderer.session = Some(session);
+        renderer.dock_geometry = Some(crate::elements::dock::DockGeometry {
+            text_x: 100.0,
+            baseline: 240.0,
+            cell: 12.0,
+            row_h: 28.0,
+            row_top: 220.0,
+            caret_cells: 3.0,
+            face_set: 0,
+        });
+
+        assert_eq!(renderer.input_method_rect(), [136.0, 220.0, 12.0, 28.0]);
+    }
+
+    /// The renderer exists and the display link is active before the shell has had a
+    /// chance to write its prompt. The model's correct terminal default is a visible
+    /// caret at `(0, 0)`, but that default is not yet a real frame from the child.
+    #[test]
+    fn the_startup_model_cursor_is_not_drawn_before_pty_output() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+
+        assert!(renderer.cursor_quad().is_none());
+
+        renderer.cursor_source_ready = true;
+        assert!(
+            renderer.cursor_quad().is_some(),
+            "the grid cursor did not return after terminal state became real"
+        );
     }
     use mt_core::{StaticGrid, Term};
 

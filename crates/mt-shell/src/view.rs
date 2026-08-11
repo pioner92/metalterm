@@ -281,23 +281,16 @@ define_class!(
         fn first_rect_for_range(&self, _range: NSRange, _actual: *mut NSRange) -> NSRect {
             guard("firstRectForCharacterRange:", || {
                 let iv = self.ivars();
-                let (rect, scale) = {
+                let rect = {
                     let renderer = iv.renderer.borrow();
                     let layout = renderer.layout();
-                    let (col, row) = renderer.cursor_cell();
                     let scale = layout.scale.max(1.0);
-                    (
-                        NSRect::new(
-                            NSPoint::new(
-                                layout.column_x(col) / scale,
-                                layout.row_y(row) / scale,
-                            ),
-                            NSSize::new(layout.cell_w / scale, layout.cell_h / scale),
-                        ),
-                        scale,
+                    let [x, y, width, height] = renderer.input_method_rect();
+                    NSRect::new(
+                        NSPoint::new(x / scale, y / scale),
+                        NSSize::new(width / scale, height / scale),
                     )
                 };
-                let _ = scale;
                 // The grid's y runs down from the top; AppKit's runs up from the bottom.
                 let height = self.bounds().size.height;
                 let flipped = NSRect::new(
