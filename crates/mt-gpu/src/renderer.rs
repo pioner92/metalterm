@@ -91,11 +91,8 @@ fn vertical_scissor(viewport: [f64; 2], top: f64, bottom: f64) -> MTLScissorRect
 }
 
 fn feed_scissor(layout: &GridLayout) -> MTLScissorRect {
-    vertical_scissor(
-        layout.viewport,
-        layout.chrome_top,
-        layout.viewport[1] - layout.chrome_bottom,
-    )
+    let (top, bottom) = layout.feed_clip_band();
+    vertical_scissor(layout.viewport, top, bottom)
 }
 
 fn full_scissor(layout: &GridLayout) -> MTLScissorRect {

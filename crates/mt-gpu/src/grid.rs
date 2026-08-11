@@ -515,15 +515,17 @@ impl GridLayout {
         let pad_right = PAD_RIGHT_POINTS * ui_scale * scale;
         let chrome_top = chrome_top_pt * scale;
         let chrome_bottom = chrome_bottom_pt * scale;
-        // The first visible row is one complete grid row below the chrome.
-        let pad_y = chrome_top + cell_h;
+        // The first visible row starts immediately below the chrome divider. Fractional
+        // scrolling already asks the model for an overscan row and moves it through the
+        // clipped area above this boundary; reserving another cell here only creates an
+        // empty line between the header and the terminal.
+        let pad_y = chrome_top.round();
 
         let indent = 2.0 * cell_w;
         let usable_w = (width_px - pad_x - pad_right - indent).max(0.0);
         let usable_h = (height_px
-            - chrome_top
+            - pad_y
             - chrome_bottom
-            - cell_h
             - PAD_BOTTOM_POINTS * ui_scale * scale)
             .max(0.0);
 
@@ -579,6 +581,17 @@ impl GridLayout {
     /// the pixel grid.
     pub fn row_y(&self, row: u16) -> f64 {
         (self.pad_y + f64::from(row) * self.cell_h).round()
+    }
+
+    /// The terminal feed's drawable vertical band, in device pixels.
+    ///
+    /// The top is the first grid row. A history overscan row crosses the clipped region
+    /// above that boundary while entering or leaving, so it reaches zero visible height
+    /// before the model advances its whole-line offset.
+    #[must_use]
+    #[inline]
+    pub fn feed_clip_band(&self) -> (f64, f64) {
+        (self.pad_y, self.viewport[1] - self.chrome_bottom)
     }
 
     /// Vertical offset added to every feed row so a short buffer sits on the input dock
@@ -1140,17 +1153,19 @@ mod tests {
         // a grid starting at pad_y alone draws its first row under the traffic lights.
         let a = atlas();
         let l = GridLayout::new(&a, 2480.0, 1544.0);
-        let chrome = CHROME_TOP_POINTS * l.ui_scale * l.scale;
+        let chrome = (CHROME_TOP_POINTS * l.ui_scale * l.scale).round();
         assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.ui_scale * l.scale);
         assert_eq!(l.pad_x, PAD_X_POINTS * l.ui_scale * l.scale);
-        assert_eq!(
-            l.pad_y,
-            TITLEBAR_POINTS * l.ui_scale * l.scale + l.cell_h
-        );
+        assert_eq!(l.pad_y, (TITLEBAR_POINTS * l.ui_scale * l.scale).round());
         assert!(
             l.row_y(0) >= chrome,
             "row 0 top {} is inside the chrome band ending at {chrome}",
             l.row_y(0)
+        );
+        assert_eq!(
+            l.feed_clip_band().0,
+            l.pad_y,
+            "scroll clipping must begin at the first grid row, not at the titlebar"
         );
 
         // The bottom band is the pinned input card's reservation, taken off the grid so
@@ -1162,6 +1177,7 @@ mod tests {
         );
         let bottom = l.row_y(l.rows - 1) + l.cell_h;
         let limit = 1544.0 - l.chrome_bottom;
+        assert_eq!(l.feed_clip_band().1, limit);
         assert!(
             bottom <= limit,
             "last row ends at {bottom}, past the bottom inset at {limit}"
