@@ -326,6 +326,19 @@ fn feed_used_rows(term: &mt_core::Term) -> u16 {
         .max(term.cursor().1.saturating_add(1))
 }
 
+/// The geometry key for bottom-anchoring a sparse primary screen.
+///
+/// `None` means anchoring is disabled, so content changes on a full/scrolled/alternate
+/// screen do not trigger row-geometry rebuilds. A changed `Some` value means every row's
+/// y offset changed and the cached `RowInfo` buffer must be rebuilt.
+fn feed_anchor_rows(term: &mt_core::Term) -> Option<u16> {
+    let screen = &term.state.screen;
+    (screen.view_offset() == 0
+        && screen.scrollback_len() == 0
+        && screen.mode() == mt_core::ScreenMode::Primary)
+        .then(|| feed_used_rows(term))
+}
+
 /// Recolours the matched cells' foreground.
 ///
 /// §3.6: the highlight sits behind the glyph and never out-weighs it — the recoloured
@@ -2290,6 +2303,13 @@ impl Renderer {
         let dock_input_block = (self.semantic_event_phase == SemanticPhase::Input)
             .then_some(self.semantic_event_block);
         let history_before = self.scrollback_lines();
+        // Row y positions cache sparse-feed anchoring. Content can grow below a cursor
+        // ZLE later restores, so cell damage alone is insufficient: remember the O(1)
+        // geometry key around the parser pump and rebuild metadata if it changes.
+        let feed_anchor_before = self
+            .session
+            .as_ref()
+            .and_then(|session| feed_anchor_rows(session.term()));
         // How far the output had reached before this batch. What comes after it is a
         // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
         // about — see `Term::high_line`.
@@ -2387,6 +2407,11 @@ impl Renderer {
             }
         }
         self.sync_dock_band();
+        let feed_anchor_changed = self
+            .session
+            .as_ref()
+            .and_then(|session| feed_anchor_rows(session.term()))
+            != feed_anchor_before;
         if let Some(status) = self.git_watcher.poll() {
             if status != self.git_status {
                 self.git_status = status;
@@ -2453,7 +2478,7 @@ impl Renderer {
                 self.pacer.note_animation(now, 0.48);
             }
         }
-        if semantic_changed || committed_block.is_some() {
+        if semantic_changed || committed_block.is_some() || feed_anchor_changed {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
 
@@ -2678,12 +2703,10 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return 0.0;
         };
-        let screen = &session.term().state.screen;
-        let anchor_enabled = session.view_offset() == 0
-            && screen.scrollback_len() == 0
-            && screen.mode() == mt_core::ScreenMode::Primary;
-        let used_rows = feed_used_rows(session.term());
-        self.layout.feed_anchor_shift(used_rows, anchor_enabled)
+        let Some(used_rows) = feed_anchor_rows(session.term()) else {
+            return 0.0;
+        };
+        self.layout.feed_anchor_shift(used_rows, true)
     }
 
     /// Builds the row buffer into `rows`, reusing its allocation.
@@ -5149,6 +5172,8 @@ mod tests {
     fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
         let mut term = Term::new(80, 8);
         term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
+        let anchor_before = feed_anchor_rows(&term);
+        assert_eq!(anchor_before, Some(1));
         term.advance(
             b"\r\nls  lsbom  lsm  lsof\r\nlsappinfo  lskg  lsmp\x1b[2A\r$ ls",
             110,
@@ -5157,12 +5182,14 @@ mod tests {
         assert_eq!(term.cursor().1, 0, "the setup did not restore the ZLE cursor");
         assert_eq!(term.state.screen.content_rows(), 3);
         assert_eq!(feed_used_rows(&term), 3);
+        assert_ne!(feed_anchor_rows(&term), anchor_before);
 
         // Once ZLE removes the menu, the cached height contracts as well; otherwise
         // fixing the overlap would leave an empty two-row gap above the dock.
         term.advance(b"\x1b[2J\x1b[H$ ls", 120);
         assert_eq!(term.state.screen.content_rows(), 1);
         assert_eq!(feed_used_rows(&term), 1);
+        assert_eq!(feed_anchor_rows(&term), anchor_before);
     }
 
     /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —

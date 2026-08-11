@@ -13,7 +13,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # nothing past it can be shown, and this write happens on every keystroke.
   typeset -gri _metalterm_buffer_max=1024
   typeset -gri _metalterm_suggestion_max=512
-  typeset -gi _metalterm_owns_postdisplay=0
+  typeset -gi _metalterm_owns_suggestion=0
   typeset -g _metalterm_suggested_for=
   typeset -g _metalterm_suggested_suffix=
   typeset -gri _metalterm_history_max=256
@@ -199,8 +199,11 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # read or render-thread work per key. Existing zsh-autosuggestions remains authoritative
   # when the user loaded it from .metaltermrc.
   _metalterm_history_suggest() {
+    # The custom dock is the only surface that draws our suffix. Putting it in ZLE's
+    # POSTDISPLAY also paints it into the hidden terminal row; when Enter reveals that
+    # row as committed history, the unaccepted suffix appears to have been executed.
+    POSTDISPLAY=
     if [[ -z $BUFFER || $CURSOR -ne ${#BUFFER} || $BUFFER == ' '* || $BUFFER == *$'\n'* ]]; then
-      POSTDISPLAY=
       _metalterm_suggested_for=
       _metalterm_suggested_suffix=
       return 0
@@ -214,22 +217,21 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
         _metalterm_suggested_suffix=${candidate[${#BUFFER}+1,-1]}
       fi
     fi
-    POSTDISPLAY=$_metalterm_suggested_suffix
   }
 
   _metalterm_accept_suggestion() {
-    if [[ -n $POSTDISPLAY && $CURSOR -eq ${#BUFFER} ]]; then
-      BUFFER+=$POSTDISPLAY
+    if [[ -n $_metalterm_suggested_suffix && $CURSOR -eq ${#BUFFER} ]]; then
+      BUFFER+=$_metalterm_suggested_suffix
       CURSOR=${#BUFFER}
-      POSTDISPLAY=
       _metalterm_suggested_for=
+      _metalterm_suggested_suffix=
     else
       zle .forward-char
     fi
   }
 
   _metalterm_accept_suggestion_end() {
-    if [[ -n $POSTDISPLAY && $CURSOR -eq ${#BUFFER} ]]; then
+    if [[ -n $_metalterm_suggested_suffix && $CURSOR -eq ${#BUFFER} ]]; then
       _metalterm_accept_suggestion
     else
       zle .end-of-line
@@ -237,18 +239,18 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   }
 
   _metalterm_accept_suggestion_word() {
-    if [[ -z $POSTDISPLAY || $CURSOR -ne ${#BUFFER} ]]; then
+    if [[ -z $_metalterm_suggested_suffix || $CURSOR -ne ${#BUFFER} ]]; then
       zle .forward-word
       return
     fi
     setopt localoptions extendedglob
-    local take=$POSTDISPLAY
-    if [[ $POSTDISPLAY == (#b)([[:space:]]#)([^[:space:]]##)(*) ]]; then
+    local take=$_metalterm_suggested_suffix
+    if [[ $_metalterm_suggested_suffix == (#b)([[:space:]]#)([^[:space:]]##)(*) ]]; then
       take=$match[1]$match[2]
     fi
     BUFFER+=$take
     CURSOR=${#BUFFER}
-    POSTDISPLAY=${POSTDISPLAY#$take}
+    _metalterm_suggested_suffix=${_metalterm_suggested_suffix#$take}
     _metalterm_suggested_for=
   }
 
@@ -280,7 +282,11 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     integer cursor=$(( CURSOR < _metalterm_buffer_max ? CURSOR : _metalterm_buffer_max ))
     local suggestion=
     if (( CURSOR == ${#BUFFER} )); then
-      suggestion=${POSTDISPLAY[1,$_metalterm_suggestion_max]}
+      if (( _metalterm_owns_suggestion )); then
+        suggestion=${_metalterm_suggested_suffix[1,$_metalterm_suggestion_max]}
+      else
+        suggestion=${POSTDISPLAY[1,$_metalterm_suggestion_max]}
+      fi
     fi
     if (( cursor == _metalterm_reported_cursor )) \
       && [[ $text == $_metalterm_reported_buffer \
@@ -319,9 +325,9 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
 
     if [[ ${MT_HISTORY_SUGGESTIONS:-1} == 0 ]] \
       || (( $+functions[_zsh_autosuggest_fetch] || $+functions[_zsh_autosuggest_start] )); then
-      _metalterm_owns_postdisplay=0
+      _metalterm_owns_suggestion=0
     else
-      _metalterm_owns_postdisplay=1
+      _metalterm_owns_suggestion=1
       _metalterm_setup_history
       zle -N _metalterm_accept_suggestion
       zle -N _metalterm_accept_suggestion_end
@@ -334,11 +340,11 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       bindkey '^[[B' history-beginning-search-forward
     fi
 
-    # Installed after .metaltermrc, so autosuggestion/plugin hooks update POSTDISPLAY
-    # before the report snapshots it for the GPU dock.
+    # Installed after .metaltermrc, so either our history hook updates its private suffix
+    # or an autosuggestion plugin updates POSTDISPLAY before the report snapshots it.
     if autoload -Uz add-zle-hook-widget 2>/dev/null \
       && (( $+functions[add-zle-hook-widget] )); then
-      (( _metalterm_owns_postdisplay )) \
+      (( _metalterm_owns_suggestion )) \
         && add-zle-hook-widget line-pre-redraw _metalterm_history_suggest
       add-zle-hook-widget line-pre-redraw _metalterm_report_buffer
       add-zle-hook-widget line-init _metalterm_report_buffer
@@ -348,7 +354,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
         typeset -g _metalterm_prev_redraw=${widgets[zle-line-pre-redraw]#user:}
       fi
       _metalterm_zle_line_pre_redraw() {
-        (( _metalterm_owns_postdisplay )) && _metalterm_history_suggest
+        (( _metalterm_owns_suggestion )) && _metalterm_history_suggest
         [[ -n ${_metalterm_prev_redraw-} ]] && "$_metalterm_prev_redraw" "$@"
         _metalterm_report_buffer
         return 0

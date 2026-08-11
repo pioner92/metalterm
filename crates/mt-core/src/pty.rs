@@ -1086,6 +1086,18 @@ mod tests {
             "\x1b]7784;buf;0;;\x07",
             Duration::from_secs(10),
         );
+        // A test-only widget exposes whether the suggestion leaked into ZLE's display
+        // suffix. Metalterm reports its private suffix to the dock; POSTDISPLAY must
+        // remain empty or Enter will preserve the unaccepted text in the committed row.
+        pty.write(
+            b"_metalterm_test_postdisplay() { printf '\\e]7798;postdisplay;%d\\a' ${#POSTDISPLAY}; }; zle -N _metalterm_test_postdisplay; bindkey '^X^P' _metalterm_test_postdisplay\n",
+        )
+        .unwrap();
+        let _ = read_until(
+            &pty,
+            "\x1b]7784;buf;0;;\x07",
+            Duration::from_secs(10),
+        );
 
         let prefix = "echo METALTERM_HISTORY_";
         pty.write(prefix.as_bytes()).unwrap();
@@ -1097,6 +1109,17 @@ mod tests {
         assert!(
             offered.contains(&format!(";{prefix};COMPLETION_918273\x07")),
             "history was not reported as a separate suffix:\n{offered}"
+        );
+
+        pty.write(b"\x18\x10").unwrap();
+        let display = read_until(
+            &pty,
+            "\x1b]7798;postdisplay;0\x07",
+            Duration::from_secs(10),
+        );
+        assert!(
+            display.contains("\x1b]7798;postdisplay;0\x07"),
+            "history suggestion leaked into the shell grid:\n{display}"
         );
 
         pty.write(b"\x1b[C").unwrap();
