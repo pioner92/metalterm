@@ -448,11 +448,11 @@ impl Settings {
             .unwrap_or_else(|| field.default_value());
         // Clamp the Scrollback field to the UI slider's range so a hand-edited config
         // value cannot reach tens of GB. The slider is the canonical source of the range.
-        if field == Field::Scrollback {
-            if let Value::Int(n) = value {
-                let (min, max, _) = range(field);
-                value = Value::Int(n.clamp(min as i64, max as i64));
-            }
+        if field == Field::Scrollback
+            && let Value::Int(n) = value
+        {
+            let (min, max, _) = range(field);
+            value = Value::Int(n.clamp(min as i64, max as i64));
         }
         value
     }

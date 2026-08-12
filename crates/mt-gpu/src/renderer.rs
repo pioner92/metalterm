@@ -611,9 +611,6 @@ pub struct Renderer {
     /// §1 `Seam`'s rule as `(y, height, alpha)`, recomputed each frame of a fold and
     /// consumed by `rebuild_overlays`. `None` in every other variant.
     fold_seam: Option<(f32, f32, f32)>,
-    /// Armed when a Motion row changes: the next grid rebuild re-stamps every cell's
-    /// birth so the newly chosen entrance plays on what is already on screen.
-    motion_replay: Option<u32>,
     /// §3: when the command was committed, and the **measured** card → row displacement
     /// it flies from. Activity is separate from the wrapping timestamp: zero is a valid
     /// event time at startup and every 49 days.
@@ -948,7 +945,6 @@ impl Renderer {
             reveal_scale: 1.0,
             newest_birth_ms: 0,
             fold_seam: None,
-            motion_replay: None,
             commit_active: false,
             commit_ms: 0,
             commit_block: 0,
@@ -1057,7 +1053,6 @@ impl Renderer {
 
     // ---- the overlay layer: ⌘⇧P and ⌘, ---------------------------------------
 
-    /// Whether a panel is on screen — including one still fading out.
     /// Which surface is up. Public for the overlay integration tests, which drive the
     /// real renderer rather than a model.
     #[must_use]
@@ -1069,10 +1064,6 @@ impl Renderer {
     #[must_use]
     pub fn find_panel(&self) -> &overlay::find::FindUi {
         &self.overlay.find
-    }
-
-    pub fn overlay_visible(&self) -> bool {
-        self.overlay.is_visible()
     }
 
     /// Whether a panel owns the keyboard. While this is true the session sees no input,
@@ -1215,41 +1206,6 @@ impl Renderer {
         None
     }
 
-    /// Replays the entrance on what is already on screen, so picking a Motion chip is
-    /// visible at once rather than only on the next byte of output.
-    ///
-    /// Only New line is keyed to grid-cell birth. Keypress now belongs exclusively to
-    /// the dock's typed glyph, so replaying it over the grid would animate program
-    /// output and still fail to preview the actual input path.
-    ///
-    /// `Duration` is deliberately *not* here even though it scales this row. It also
-    /// scales the fold, the caret and the feed, which a replay cannot show; and holding
-    /// an arrow on the slider sends one action per key repeat, so replaying it would
-    /// rebuild the whole instance buffer ~17 times across a 260 → 600 ms drag. The
-    /// setting still applies live — it just does not re-run what is already on screen.
-    fn arm_motion_replay(&mut self, field: mt_core::Field, now: f64) {
-        use mt_core::Field;
-        if field != Field::NewLine {
-            return;
-        }
-        // `newest_birth_ms` is left alone: it means "birth of the most recent write" for
-        // §2 `Recede`, and after a replay every cell shares one birth — so pointing it at
-        // now would say every row is the newest and suppress the dip entirely.
-        let stamp = self.clock.time_ms();
-        self.motion_replay = Some(stamp);
-        // Re-stamping birth alone is not an arrival: the shader requires the event's
-        // batch identity too. Keeping those two clocks paired makes the live preview use
-        // the exact shipping path instead of silently doing nothing.
-        self.new_rows = (0, stamp);
-        self.grid_dirty = true;
-        // §0.5 still applies: wake for exactly as long as the chosen variant runs.
-        let scale = f64::from(self.motion.scale);
-        let longest = self.motion.new_line.longest_seconds() * scale;
-        if self.motion_enabled && longest > 0.0 {
-            self.pacer.note_animation(now, longest);
-        }
-    }
-
     /// Runs what the find panel asked for.
     ///
     /// The panel owns the query and the three switches; the renderer owns the buffer and
@@ -1312,25 +1268,6 @@ impl Renderer {
     /// the other terminals. Taken, not read: one change is one broadcast.
     pub fn took_setting_change(&mut self) -> bool {
         std::mem::take(&mut self.settings_changed)
-    }
-
-    /// The overlay layer's geometry, for the tests that check what a rebuild emitted.
-    #[must_use]
-    pub fn top_shapes(&self) -> &[ShapeInstance] {
-        &self.top.shapes
-    }
-
-    /// The overlay layer's text, for the same reason.
-    #[must_use]
-    pub fn top_glyphs(&self) -> &[crate::uitext::UiGlyphInstance] {
-        &self.top.glyphs
-    }
-
-    #[doc(hidden)]
-    pub fn rebuild_for_test(&mut self, now: f64) {
-        self.chrome_dirty = true;
-        self.cached_overlay_revision = u64::MAX;
-        self.rebuild_overlay_layer(now);
     }
 
     /// Re-reads every row and applies it — the receiving half of a broadcast.
@@ -3694,21 +3631,6 @@ impl Renderer {
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
         }
-        // Picking a Motion chip replays the entrance on what is already on screen.
-        //
-        // Every variant is a function of the cell's `birth_ms` (§0.1), so without this a
-        // change to `New line` or `Keypress` shows nothing until the next byte of output
-        // — the setting is live, but invisible. Re-stamping birth is what makes the
-        // choice legible on the *shipping* render path rather than on a preview that
-        // would be a second implementation of the same seven curves.
-        if let Some(stamp) = self.motion_replay.take() {
-            for cell in &mut self.cells {
-                cell.birth_ms = stamp;
-                // Birth alone. Setting the morph bits too would scramble the whole
-                // screen, which is a different effect from the one being previewed.
-                cell.flags &= !(crate::grid::flags::MORPH | crate::grid::flags::MORPH_SHORT);
-            }
-        }
         // The return is ignored here on purpose: every row is being rebuilt and every
         // slot is already marked, so there is nothing left for a moved frame to ask for.
         let _ = self.refresh_frames();
@@ -4182,9 +4104,9 @@ impl Renderer {
         let atlas = Rc::clone(&self.atlas_handle.atlas);
         let mut atlas = atlas.borrow_mut();
 
-        // The status bar is chrome, not overlay content — it draws whether or not the
-        // settings panel is open, so it comes before the early return the panel used to
-        // gate everything on.
+        // The status bar, header rule, and dock are chrome, not overlay content — they
+        // draw on every rebuild regardless of whether a panel is open, so they sit
+        // outside the `is_visible` check below that gates the overlay's own geometry.
         self.draw_header_rule(&mut atlas);
         self.draw_status_bar(&mut atlas);
         self.draw_input_dock(&mut atlas, now);
@@ -4278,8 +4200,8 @@ impl Renderer {
         crate::elements::statusbar::draw(&mut kit, rect, &model, &mut self.status_bar_cache);
     }
 
-    /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
-    /// overlay — the arbitrary-x chrome layer needs no second GPU sync path per element.
+    /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the overlay
+    /// panels — the arbitrary-x chrome layer needs no second GPU sync path per element.
     fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
         // Not drawn at all when it is not the input surface — `nvim` gets the window and
         // the cursor, and the band it would have occupied has already gone back to the
@@ -5611,23 +5533,6 @@ mod tests {
         renderer.note_arrived_rows(None);
 
         assert_eq!(renderer.new_rows, (3, 120));
-    }
-
-    #[test]
-    fn new_line_replay_pairs_the_cells_and_event_to_the_same_clock() {
-        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-            eprintln!("no Metal device; skipping");
-            return;
-        };
-        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-            eprintln!("no renderer; skipping");
-            return;
-        };
-        renderer.clock.tick(1.234);
-        renderer.arm_motion_replay(mt_core::Field::NewLine, 1.234);
-        let stamp = renderer.clock.time_ms();
-        assert_eq!(renderer.motion_replay, Some(stamp));
-        assert_eq!(renderer.new_rows, (0, stamp));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 
 use std::fmt::Write as _;
 
-use mt_core::{THEMES, Theme};
+use mt_core::THEMES;
 
 use crate::elements::catalogue::Element;
 use crate::elements::kit::{Kit, MatchMode, Rect, Role, RowEase, RowStyle, with_alpha};
@@ -1388,12 +1388,6 @@ fn catalogue() -> Vec<Command> {
         });
     }
     out
-}
-
-/// Five swatches of a theme, for the settings card grid.
-#[must_use]
-pub fn swatches(theme: &Theme) -> [u32; 5] {
-    [theme.fg, theme.accent, theme.link, theme.warn, theme.err]
 }
 
 // ---- recency, persisted (§5) ------------------------------------------------

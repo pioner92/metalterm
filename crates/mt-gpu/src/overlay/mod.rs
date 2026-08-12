@@ -125,6 +125,12 @@ pub struct Overlay {
     revision: u64,
 }
 
+impl Default for Overlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Overlay {
     #[must_use]
     pub fn new() -> Self {
@@ -380,8 +386,8 @@ impl Overlay {
 
     /// Text arriving from the clipboard rather than the keyboard.
     ///
-    /// Returns what the surface wants run, as [`Self::key`] does. The settings screen has
-    /// no field to paste into; both panels that do take the first line and nothing else.
+    /// Returns what the surface wants run, as [`Self::key`] does. Both panels take the
+    /// first line and nothing else.
     pub fn paste(&mut self, text: &str, now: f64) -> Option<Action> {
         if !self.has_focus() {
             return None;
