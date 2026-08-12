@@ -88,6 +88,40 @@ fn two_renderers_share_one_settings() {
     drop(second);
 }
 
+/// A change made in one screen reaches another terminal without the file poll. The poll
+/// still exists for `$EDITOR` (§7); it is no longer how the app talks to itself.
+///
+/// The adoption is whole-file rather than per-field because `⌘⇧R` moves a whole section at
+/// once, and because `apply_all_settings` is the path that honours `env_override`.
+#[test]
+fn a_change_is_reported_for_broadcast() {
+    let Some(Harness {
+        mut renderer, ctx, ..
+    }) = harness("broadcast")
+    else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let mut second = Renderer::new(Rc::clone(&ctx), 2.0).expect("second renderer");
+    assert_eq!(second.theme.key, mt_core::theme::DEFAULT_THEME_KEY);
+
+    renderer.toggle_overlay(overlay::Kind::Palette, 0.0);
+    type_query(&mut renderer, "use ember");
+    renderer.overlay_key(Key::Enter, Mods::default(), 0.0);
+
+    assert!(
+        renderer.took_setting_change(),
+        "the change was not reported for broadcast"
+    );
+    assert!(
+        !renderer.took_setting_change(),
+        "a change must be reported once, not on every frame"
+    );
+
+    second.adopt_all_settings();
+    assert_eq!(second.theme.key, "ember", "the broadcast did not land");
+}
+
 /// The whole loop: `⌘⇧P`, type, `⏎` — the palette runs the command, the renderer's live
 /// state moves, and the file records it. No Save button was pressed because there is not
 /// one (`SETTINGS.md` §1.1).

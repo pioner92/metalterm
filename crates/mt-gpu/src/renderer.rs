@@ -689,6 +689,10 @@ pub struct Renderer {
     /// The process's settings — the same object `overlay.settings` reads. Held here as
     /// well so the apply path does not reach through the overlay to find them.
     settings: crate::settings_store::SharedSettings,
+    /// Set when a screen wrote to the file, so the window can tell the other terminals to
+    /// re-read it. A flag rather than the field that changed: `⌘⇧R` moves a whole section,
+    /// and a peer told only one field's name would stay stale on the rest of them.
+    settings_changed: bool,
     /// The overlay's geometry, drawn **over** everything the session drew.
     ///
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
@@ -930,6 +934,7 @@ impl Renderer {
             seen_atlas_generation: 0,
             overlay: Overlay::new(Rc::clone(&settings)),
             settings,
+            settings_changed: false,
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
@@ -1128,6 +1133,9 @@ impl Renderer {
             }
             Action::ResetSection(section) => {
                 self.settings.borrow_mut().reset_section(section);
+                // Not through `write_setting`, so the flag is set here: a reset is the
+                // case that made this a flag rather than a field in the first place.
+                self.settings_changed = true;
                 self.apply_all_settings();
             }
         }
@@ -1224,7 +1232,24 @@ impl Renderer {
     /// Writes one setting through to the file. There is no Save button (§1.1).
     fn write_setting(&mut self, field: mt_core::Field, value: mt_core::Value) {
         self.settings.borrow_mut().set(field, &value);
+        self.settings_changed = true;
         self.overlay.touch();
+    }
+
+    /// Whether a screen has written since this was last called, for the window to push to
+    /// the other terminals. Taken, not read: one change is one broadcast.
+    pub fn took_setting_change(&mut self) -> bool {
+        std::mem::take(&mut self.settings_changed)
+    }
+
+    /// Re-reads every row and applies it — the receiving half of a broadcast.
+    ///
+    /// The same path a `$EDITOR` reload takes, including its `env_override` skip, which is
+    /// why a broadcast is not a per-field apply: a field the environment pinned at startup
+    /// must stay pinned. Cheap on a peer that is already up to date, because `set_theme`
+    /// and `set_font_size` return early when the value has not moved.
+    pub fn adopt_all_settings(&mut self) {
+        self.apply_all_settings();
     }
 
     /// Reads every row out of the file and applies it. Startup, `⌘⇧R`, and a reload.

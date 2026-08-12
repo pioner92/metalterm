@@ -332,6 +332,7 @@ define_class!(
                     if let Some(action) = action {
                         self.perform_shell_action(action);
                     }
+                    self.flush_setting_change();
                     self.sync_mouse_moved_events();
                     return;
                 }
@@ -466,6 +467,7 @@ define_class!(
                     iv.renderer
                         .borrow_mut()
                         .overlay_scroll(lines, current_time());
+                    self.flush_setting_change();
                     return;
                 }
 
@@ -682,6 +684,9 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
                 self.resize_drawable();
                 self.observe_window();
+                // On the broadcast list for as long as it is on screen, so a settings
+                // change made in another window reaches this terminal at once.
+                crate::app::register_view(self);
             });
         }
 
@@ -698,6 +703,7 @@ define_class!(
         fn window_will_close(&self, note: &NSNotification) {
             guard("windowWillClose:", || {
                 self.teardown_window_runtime();
+                crate::app::unregister_view(self);
                 if let Some(object) = note.object()
                     && let Some(window) = object.downcast_ref::<NSWindow>()
                 {
@@ -863,7 +869,29 @@ impl TerminalView {
         if let Some(action) = action {
             self.perform_shell_action(action);
         }
+        self.flush_setting_change();
         matches!(outcome, mt_gpu::KeyOutcome::Consumed)
+    }
+
+    /// Re-reads the settings another window changed. The renderer that made the change
+    /// applied it as it went; this is every other one.
+    pub(crate) fn adopt_settings(&self) {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        renderer.adopt_all_settings();
+        renderer.pacer.note_activity(current_time());
+    }
+
+    /// Tells the other terminals to re-read, if this one just wrote.
+    ///
+    /// The borrow is taken and dropped inside the condition: `broadcast_settings` re-enters
+    /// every view, this one included, and a live `RefMut` here would panic on that
+    /// re-entry. Broadcasting back to the originator is deliberate — `adopt_all_settings`
+    /// is idempotent, so an "except this one" identity would buy nothing and add a way to
+    /// be wrong.
+    fn flush_setting_change(&self) {
+        if self.ivars().renderer.borrow_mut().took_setting_change() {
+            crate::app::broadcast_settings();
+        }
     }
 
     /// The part of a palette command only the window can do.
