@@ -10,8 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString,
-    NSSplitView, NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
+    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
+    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -889,7 +889,10 @@ impl TerminalView {
     pub(crate) fn adopt_settings(&self) {
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.adopt_all_settings();
-        renderer.pacer.note_activity(current_time());
+        // `wake_once`, not `note_activity`: the settings window is key while this one is
+        // being changed, so every terminal here is unfocused and `Suspended` — it would
+        // note the change, render nothing, and hold the old theme until clicked.
+        renderer.pacer.wake_once(current_time());
     }
 
     /// Tells the other terminals to re-read, if this one just wrote.
@@ -1095,10 +1098,16 @@ impl TerminalView {
         // `⌘K` clears the screen and the scrollback, the way every terminal binds it.
         // Straight through rather than via the palette: §6.3's second-`⏎` guards a row
         // that can be landed on by accident, and a chord is not an accident.
-        if mods.command && !mods.control && !mods.option && !mods.shift
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
             && chars.eq_ignore_ascii_case("k")
         {
-            self.ivars().renderer.borrow_mut().clear_screen(current_time());
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .clear_screen(current_time());
             return;
         }
 
@@ -1232,10 +1241,7 @@ impl TerminalView {
 
         if mods.command && !mods.control && !mods.option && key_code == keys::vk::RETURN {
             let now = current_time();
-            self.ivars()
-                .renderer
-                .borrow_mut()
-                .toggle_focused_fold(now);
+            self.ivars().renderer.borrow_mut().toggle_focused_fold(now);
             return;
         }
 
@@ -1435,7 +1441,10 @@ impl TerminalView {
         let mut renderer = iv.renderer.borrow_mut();
         renderer.pacer.set_key(window.isKeyWindow());
         renderer.pacer.set_occluded(!is_window_visible(&window));
-        renderer.pacer.note_activity(current_time());
+        // One frame owed, not merely noted. A window uncovered while another app or the
+        // settings panel holds focus is visible and not key, which is `Suspended` — it
+        // would come back on screen showing whatever it was showing when it went away.
+        renderer.pacer.wake_once(current_time());
     }
 
     fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
@@ -1648,7 +1657,11 @@ pub(crate) fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
             // find field could never hold a capital, which is exactly what the `Aa`
             // switch exists to distinguish.
             if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
-                let c = event.charactersIgnoringModifiers()?.to_string().chars().next()?;
+                let c = event
+                    .charactersIgnoringModifiers()?
+                    .to_string()
+                    .chars()
+                    .next()?;
                 return Some(Key::Char(c.to_ascii_lowercase()));
             }
             let c = event.characters()?.to_string().chars().next()?;
@@ -1737,9 +1750,9 @@ fn open_target(target: &str) {
     // A scheme, not a path: `link_target` only ever hands back one of the two, and the
     // schemes it recognises are `https`, `http`, `file`, `ftp` and `mailto`.
     let has_scheme = target.starts_with("mailto:")
-        || target
-            .split_once("://")
-            .is_some_and(|(scheme, rest)| !scheme.is_empty() && !scheme.contains('/') && !rest.is_empty());
+        || target.split_once("://").is_some_and(|(scheme, rest)| {
+            !scheme.is_empty() && !scheme.contains('/') && !rest.is_empty()
+        });
     let string = NSString::from_str(target);
     let url = if has_scheme {
         objc2_foundation::NSURL::URLWithString(&string)
@@ -1763,8 +1776,7 @@ fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_frame_delta, guard, panic_message, selection_drag_started,
-        titlebar_contains_y,
+        display_frame_delta, guard, panic_message, selection_drag_started, titlebar_contains_y,
     };
 
     #[test]
@@ -1790,7 +1802,10 @@ mod tests {
 
         let formatted =
             std::panic::catch_unwind(|| panic!("slot {} is still in flight", 2)).unwrap_err();
-        assert_eq!(panic_message(formatted.as_ref()), "slot 2 is still in flight");
+        assert_eq!(
+            panic_message(formatted.as_ref()),
+            "slot 2 is still in flight"
+        );
     }
 
     #[test]

@@ -32,8 +32,9 @@ pub struct Pacer {
     next_blink: Option<f64>,
     occluded: bool,
     key: bool,
-    /// One frame still owed to a window that has just resigned key.
-    farewell: bool,
+    /// One frame owed to a window that is not key: it has something new to show and no
+    /// cadence of its own to show it with.
+    owed: bool,
 }
 
 impl Default for Pacer {
@@ -51,7 +52,7 @@ impl Pacer {
             next_blink: None,
             occluded: false,
             key: true,
-            farewell: false,
+            owed: false,
         }
     }
 
@@ -81,9 +82,22 @@ impl Pacer {
         // is the case that found this — and a window suspended on the spot holds that
         // stale frame until something makes it key again.
         if self.key && !key && self.dirty {
-            self.farewell = true;
+            self.owed = true;
         }
         self.key = key;
+    }
+
+    /// Something changed that this window must show even though it is not key.
+    ///
+    /// A settings window is a second window: every terminal behind it is unfocused, and
+    /// `Suspended` means they sat on a stale frame until clicked. This is deliberately
+    /// **not** what `note_activity` does — pty output arriving behind a settings window is
+    /// exactly the traffic `Suspended` exists to skip. Only a change the user just made
+    /// somewhere else buys a frame.
+    pub fn wake_once(&mut self, now: f64) {
+        self.dirty = true;
+        self.last_activity = now;
+        self.owed = true;
     }
 
     pub fn cadence(&self, now: f64) -> Cadence {
@@ -92,7 +106,7 @@ impl Pacer {
             return Cadence::Suspended;
         }
         if !self.key {
-            return if self.farewell {
+            return if self.owed {
                 Cadence::Active
             } else {
                 Cadence::Suspended
@@ -114,7 +128,7 @@ impl Pacer {
         let render = self.cadence(now) == Cadence::Active;
         if render {
             self.dirty = false;
-            self.farewell = false;
+            self.owed = false;
         }
         render
     }
@@ -199,6 +213,34 @@ mod tests {
         p.set_key(false);
         p.note_activity(2.0);
         assert_eq!(p.cadence(2.0), Cadence::Suspended);
+    }
+
+    /// A change made in another window reaches this one even while it is unfocused.
+    ///
+    /// Picking a theme in the settings window leaves every terminal behind it not key.
+    /// They adopt the change and then have to *show* it — without this they held the old
+    /// theme until clicked, and so did every other setting.
+    #[test]
+    fn a_setting_changed_elsewhere_wakes_an_unfocused_window_once() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_key(false);
+        p.should_render(1.0);
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Suspended,
+            "asleep behind the panel"
+        );
+
+        p.wake_once(2.0);
+        assert_eq!(p.cadence(2.0), Cadence::Active);
+        assert!(p.should_render(2.0));
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Suspended,
+            "one frame, then back to sleep"
+        );
     }
 
     #[test]
