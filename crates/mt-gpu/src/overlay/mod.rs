@@ -9,9 +9,9 @@
 //! open and none while closed.
 //!
 //! `⌘,` was a third until 2026-08-12. Settings belong to the application rather than to a
-//! session, so the screen is its own window now — `mt-shell::settings_window`, still
-//! drawing [`SettingsUi`] through the same kit. What is left here is what genuinely wants
-//! a session underneath it: a palette that acts on this terminal, and a find bar whose
+//! session, so the screen is its own window now — `mt-shell::settings_ui`, drawn on
+//! AppKit rather than through this kit. What is left here is what genuinely wants a
+//! session underneath it: a palette that acts on this terminal, and a find bar whose
 //! whole point is the text behind it.
 //!
 //! The geometry rides its own [`DrawList`](crate::elements::kit::DrawList), separate
@@ -21,13 +21,11 @@
 pub mod controls;
 pub mod find;
 pub mod palette;
-pub mod settings;
 
 use crate::elements::kit::{DrawList, Kit, Metrics, Rect};
 use find::{FindAction, FindUi};
 
 pub use palette::{Palette, Scope};
-pub use settings::SettingsUi;
 
 /// The open/close curve: 140 ms of opacity and a 6 px translate, no scale and no blur
 /// (`COMMAND_PALETTE.md` §7).
@@ -122,7 +120,6 @@ pub struct Overlay {
     /// over without the two panels ever being on screen together.
     pending: Kind,
     pub palette: Palette,
-    pub settings: SettingsUi,
     pub find: FindUi,
     /// Bumped whenever the geometry the renderer holds is stale.
     revision: u64,
@@ -130,14 +127,13 @@ pub struct Overlay {
 
 impl Overlay {
     #[must_use]
-    pub fn new(settings: crate::settings_store::SharedSettings) -> Self {
+    pub fn new() -> Self {
         Self {
             kind: Kind::None,
             phase: 0.0,
             closing: false,
             pending: Kind::None,
             palette: Palette::new(),
-            settings: SettingsUi::new(settings),
             find: FindUi::new(),
             revision: 1,
         }
@@ -482,10 +478,6 @@ pub enum Action {
     ClearSelection,
     /// Destructive: takes the screen and the history, keeping the prompt row.
     Clear,
-    /// A settings row changed. The renderer applies it and writes the file.
-    Setting(settings::Change),
-    /// `⌘⇧R`: remove the visible section's keys from the file (`SETTINGS.md` §7).
-    ResetSection(mt_core::settings::Section),
 }
 
 #[inline]
@@ -500,12 +492,8 @@ fn contains(rect: Rect, point: [f64; 2]) -> bool {
 mod tests {
     use super::*;
 
-    /// An overlay over a `Settings` of its own. These tests never read a value, but the
-    /// process store would tie them to whatever else the binary ran.
     fn overlay() -> Overlay {
-        Overlay::new(std::rc::Rc::new(std::cell::RefCell::new(
-            mt_core::settings::Settings::default(),
-        )))
+        Overlay::new()
     }
 
     #[test]
