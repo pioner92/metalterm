@@ -342,6 +342,7 @@ impl FindUi {
             grad_to: 0,
             birth_ms: time_ms,
             anim: shape_anim::PULSE,
+            square_corners: 0,
         });
 
         if !count.is_empty() {

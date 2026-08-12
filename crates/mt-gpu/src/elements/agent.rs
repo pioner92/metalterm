@@ -134,6 +134,7 @@ pub fn draw(
             grad_to: 0,
             birth_ms: 0,
             anim: shape_anim::agent(period, phase),
+            square_corners: 0,
         });
     };
 

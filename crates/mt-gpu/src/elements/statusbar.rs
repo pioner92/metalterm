@@ -48,6 +48,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     });
 
     // §7: `top border 0.5 pt rgba(255,255,255,.06)`.
@@ -61,6 +62,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     });
 
     // "everything 10 pt mono", centred in the 28 pt band — not the grid's own size, which

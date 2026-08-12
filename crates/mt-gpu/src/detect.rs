@@ -822,6 +822,7 @@ fn mt_gpu_shape_rect(x: f64, y: f64, w: f64, h: f64, fill: u32) -> crate::shape:
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     }
 }
 

@@ -99,6 +99,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Md) {
                         grad_to: 0,
                         birth_ms: 0,
                         anim: 0,
+                        square_corners: 0,
                     });
                 }
                 kit.body_truncated(text, [left, y], fg, right - left, Truncate::Tail);
@@ -134,6 +135,7 @@ fn flat(x: f64, y: f64, w: f64, h: f64, fill: u32) -> ShapeInstance {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     }
 }
 

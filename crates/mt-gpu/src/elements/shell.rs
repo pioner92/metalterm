@@ -151,6 +151,7 @@ fn caret(kit: &mut Kit, x: f64, row_top: f64, color: u32) {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::pulse(),
+        square_corners: 0,
     });
 }
 

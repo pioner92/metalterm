@@ -218,6 +218,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     });
 
     let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);

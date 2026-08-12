@@ -116,6 +116,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &TestRun) {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             });
             x += w + gap;
         }
@@ -136,6 +137,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &TestRun) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
         x += swatch + m.cell_w * 0.5;
         // The count and its word, dim — the swatch already carries the role.

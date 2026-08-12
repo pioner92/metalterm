@@ -152,6 +152,7 @@ fn guides(kit: &mut Kit, lines: &[Line], rect: Rect, left: f64, right: f64, inde
                         grad_to: 0,
                         birth_ms: 0,
                         anim: 0,
+                        square_corners: 0,
                     });
                     start = None;
                 }

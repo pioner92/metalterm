@@ -85,6 +85,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Alert) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
 
         // §6 wants the rule "clipped to the block's corner radius". The pipeline has no
@@ -102,6 +103,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Alert) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
 
         // Icon and label in the role; body in dim. §6: "Role colour never touches the
