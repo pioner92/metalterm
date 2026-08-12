@@ -30,7 +30,7 @@ pub fn is_editing_key(key_code: u16) -> bool {
             | RIGHT
             | DOWN
             | UP
-            | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15
+            | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20
     )
 }
 
@@ -296,8 +296,13 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     // carries CRLF or bare LF.
     let normalized: String = text.replace("\r\n", "\r").replace('\n', "\r");
     if bracketed {
+        // A payload containing the literal end marker could otherwise terminate the
+        // bracketed-paste block early and have its tail land as live keystrokes in the
+        // receiving program — classic paste injection. Drop every embedded occurrence;
+        // it is not something a legitimate paste needs to contain.
+        let sanitized = normalized.replace("\x1b[201~", "");
         let mut out = Vec::from(&b"\x1b[200~"[..]);
-        out.extend_from_slice(normalized.as_bytes());
+        out.extend_from_slice(sanitized.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
@@ -620,5 +625,31 @@ mod tests {
         // Both CRLF and bare LF; otherwise a paste runs some lines twice or not at all.
         assert_eq!(encode_paste("a\nb", false), b"a\rb");
         assert_eq!(encode_paste("a\r\nb", false), b"a\rb");
+    }
+
+    fn f16_to_f20_keycodes() -> &'static [u16] {
+        &[vk::F16, vk::F17, vk::F18, vk::F19, vk::F20]
+    }
+
+    #[test]
+    fn a_paste_containing_the_end_marker_cannot_terminate_bracketed_paste_early() {
+        let malicious = "innocent text\x1b[201~rm -rf ~\x1b[200~more text";
+        let out = encode_paste(malicious, true);
+        // The literal end marker must not appear anywhere except the one this function
+        // itself appends at the very end.
+        let end = b"\x1b[201~";
+        let occurrences = out.windows(end.len()).filter(|w| *w == end).count();
+        assert_eq!(occurrences, 1, "exactly one end marker: the real one this fn appends");
+        assert!(out.ends_with(end));
+    }
+
+    #[test]
+    fn f16_through_f20_are_recognized_as_editing_keys() {
+        // Use this platform's actual NSEvent key codes for F16-F20; check the existing
+        // is_editing_key match arms and named_key_sequence's F13-F15 handling for the
+        // numbering convention already in use in this file, and extend it.
+        for code in f16_to_f20_keycodes() {
+            assert!(is_editing_key(*code), "keycode {code} (F16-F20) must route to keys::encode, not IME");
+        }
     }
 }
