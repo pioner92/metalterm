@@ -70,6 +70,16 @@ pub mod vk {
     pub const F18: u16 = 0x4F;
     pub const F19: u16 = 0x50;
     pub const F20: u16 = 0x5A;
+
+    // The stock US layout's dead keys: with Option held these compose an accent onto the
+    // next letter (´ ˆ ¨ ˜ `) rather than standing for themselves. Named here because
+    // that makes them the one carve-out in this terminal's Option-as-Meta rule — see
+    // `view::option_should_reach_ime`.
+    pub const E: u16 = 0x0E;
+    pub const I: u16 = 0x22;
+    pub const U: u16 = 0x20;
+    pub const N: u16 = 0x2D;
+    pub const GRAVE: u16 = 0x32;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

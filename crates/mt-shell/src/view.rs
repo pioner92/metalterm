@@ -116,6 +116,8 @@ pub struct Ivars {
     model_pump_started: Cell<bool>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
+    /// Presses reported to the child that have not been matched by a release yet.
+    release_owed: RefCell<ReleaseOwed>,
     selection_dragging: Cell<bool>,
     /// Sub-line remainder of a scroll gesture. A trackpad delivers fractions of a line
     /// at a time; dropping them would make slow scrolling do nothing at all.
@@ -350,6 +352,13 @@ define_class!(
                 let now = current_time();
                 // A program running the mouse owns the pointer: reporting the press and
                 // also starting a selection would have the terminal fighting it.
+                //
+                // The origin is remembered even so. Under button-only tracking (1000
+                // without 1002 or 1003) the child asked for presses and releases but not
+                // motion, so `mouseDragged:` hands the drag back to local selection — and
+                // a selection needs somewhere to have started. Under 1002 or 1003 the
+                // drag report succeeds and this is never read; `mouseUp:` clears it
+                // either way.
                 if let Some(cell) = cell
                     && iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Press,
@@ -359,7 +368,11 @@ define_class!(
                         now,
                     )
                 {
-                    iv.selection_origin.set(None);
+                    iv.release_owed
+                        .borrow_mut()
+                        .mark_pressed(button_of(event), cell);
+                    iv.selection_origin
+                        .set(selection_origin_at([point.x, point.y], Some(cell)));
                     return;
                 }
                 // ⌘-click opens a recognised URL or path. Behind ⌘ deliberately: a
@@ -375,10 +388,8 @@ define_class!(
                     open_target(&target);
                     return;
                 }
-                iv.selection_origin.set(cell.map(|cell| SelectionOrigin {
-                    point: [point.x, point.y],
-                    cell,
-                }));
+                iv.selection_origin
+                    .set(selection_origin_at([point.x, point.y], cell));
                 // A second or third click on the same spot takes a word or the line, and
                 // sets the granularity every later drag extends by. `clickCount` keeps
                 // counting past three, so the modulo makes a fourth click start over —
@@ -407,23 +418,32 @@ define_class!(
         fn mouse_dragged(&self, event: &NSEvent) {
             guard("mouseDragged:", || {
                 let iv = self.ivars();
-                if iv.renderer.borrow().mouse_tracking_active() {
-                    let (_, Some(cell)) = self.event_grid_location(event) else {
-                        return;
-                    };
-                    iv.renderer.borrow_mut().report_mouse(
+                let (point, cell) = self.event_grid_location(event);
+                // Whether the child took the drag, not whether it is running the mouse at
+                // all: with 1000 alone it asked for presses and releases and never for
+                // motion, so `report_mouse` declines and the drag is the terminal's own
+                // again. Gating on `mouse_tracking_active()` made that case report
+                // nothing and select nothing.
+                if let Some(cell) = cell {
+                    let button = button_of(event);
+                    let reported = iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Drag,
-                        button_of(event),
+                        button,
                         cell,
                         modifiers_of(event),
                         current_time(),
                     );
-                    return;
+                    if reported {
+                        // The button is still down and the child has now seen it here, so
+                        // this is the cell a release owes it if the pointer leaves.
+                        iv.release_owed.borrow_mut().note_drag(button, cell);
+                        return;
+                    }
                 }
                 let Some(origin) = iv.selection_origin.get() else {
                     return;
                 };
-                let (point, Some(cell)) = self.event_grid_location(event) else {
+                let Some(cell) = cell else {
                     return;
                 };
                 if !iv.selection_dragging.get()
@@ -548,12 +568,20 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             guard("mouseUp:", || {
                 let iv = self.ivars();
-                if iv.renderer.borrow().mouse_tracking_active()
-                    && let (_, Some(cell)) = self.event_grid_location(event)
+                let button = button_of(event);
+                let owed = iv.release_owed.borrow_mut().take_owed(button);
+                // A press the child took owes it a release. The pointer may have left the
+                // grid by now — over the titlebar, or off the window — and then there is
+                // no cell under it; the press's own cell stands in rather than the report
+                // being dropped and the button left down forever.
+                let tracking_active = iv.renderer.borrow().mouse_tracking_active();
+                if (tracking_active || owed.is_some())
+                    && let Some(cell) =
+                        release_report_cell(self.event_grid_location(event).1, owed)
                 {
                     iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Release,
-                        button_of(event),
+                        button,
                         cell,
                         modifiers_of(event),
                         current_time(),
@@ -805,6 +833,7 @@ impl TerminalView {
             log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
             selection_origin: Cell::new(None),
+            release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
             scroll_carry: Cell::new(0.0),
             last_refresh: Cell::new(0.0),
@@ -1115,15 +1144,32 @@ impl TerminalView {
     }
 
     /// Reports a non-left button event, if the child asked for pointer events.
+    ///
+    /// Carries the same release debt as the left button — a right-drag that ends outside
+    /// the grid would otherwise leave button 2 down in the child's model.
     fn report_button(&self, event: &NSEvent, kind: MouseEvent) {
-        if let (_, Some(cell)) = self.event_grid_location(event) {
-            self.ivars().renderer.borrow_mut().report_mouse(
+        let iv = self.ivars();
+        let button = button_of(event);
+        let owed = if kind == MouseEvent::Release {
+            iv.release_owed.borrow_mut().take_owed(button)
+        } else {
+            None
+        };
+        if let Some(cell) = release_report_cell(self.event_grid_location(event).1, owed) {
+            let reported = iv.renderer.borrow_mut().report_mouse(
                 kind,
-                button_of(event),
+                button,
                 cell,
                 modifiers_of(event),
                 current_time(),
             );
+            if reported {
+                match kind {
+                    MouseEvent::Press => iv.release_owed.borrow_mut().mark_pressed(button, cell),
+                    MouseEvent::Drag => iv.release_owed.borrow_mut().note_drag(button, cell),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1139,12 +1185,12 @@ impl TerminalView {
             // Option is excluded along with Command and Control: this terminal treats
             // Option as Meta (`keys::encode`), so Option-f must send `ESC f` for
             // readline's word motion. Handing it to the input method would compose `ƒ`
-            // and insert that instead. No input source needs Option to compose.
-            if flags.intersects(
-                NSEventModifierFlags::Command
-                    | NSEventModifierFlags::Control
-                    | NSEventModifierFlags::Option,
-            ) {
+            // and insert that instead. The five dead-key lead-ins are the exception —
+            // see `option_should_reach_ime`.
+            if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+                || (flags.contains(NSEventModifierFlags::Option)
+                    && !option_should_reach_ime(flags, event.keyCode()))
+            {
                 return false;
             }
             if keys::is_editing_key(event.keyCode()) {
@@ -1843,6 +1889,81 @@ fn open_target(target: &str) {
     objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+/// Whether Option with this key is a dead-key lead-in, and so still belongs to the input
+/// method even though this terminal reads Option as Meta.
+///
+/// macOS's stock US layout composes an accent from Option+e/i/u/n/` and the next letter
+/// (é î ü ñ è), with no opt-in anywhere — a user who types `é` gets it from the keyboard
+/// they already have. Excluding Option wholesale from composition took that away.
+///
+/// These five are the entire carve-out: Meta keeps Option everywhere else, so Option-f is
+/// still `ESC f` for readline's word motion. A chord is not a composition either — with
+/// Command or Control also down the key belongs to the session, not the input method.
+/// When the current layout has no dead key here, `handleEvent:` declines it and the Meta
+/// encoding runs anyway.
+fn option_should_reach_ime(flags: NSEventModifierFlags, key_code: u16) -> bool {
+    const DEAD_KEY_LEAD_INS: [u16; 5] =
+        [keys::vk::E, keys::vk::I, keys::vk::U, keys::vk::N, keys::vk::GRAVE];
+    flags.contains(NSEventModifierFlags::Option)
+        && !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+        && DEAD_KEY_LEAD_INS.contains(&key_code)
+}
+
+/// The origin a press leaves behind for a later drag to extend from.
+fn selection_origin_at(point: [f64; 2], cell: Option<(u16, u16)>) -> Option<SelectionOrigin> {
+    cell.map(|cell| SelectionOrigin { point, cell })
+}
+
+/// Where a release is reported: under the pointer, or — once the pointer has left the
+/// grid — wherever the child last saw the button.
+fn release_report_cell(current: Option<(u16, u16)>, owed: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    current.or(owed)
+}
+
+/// Slot for a button in `ReleaseOwed`. A match rather than `as usize`, so a new variant
+/// is a compile error here instead of an out-of-range index at runtime.
+const fn button_index(button: Button) -> usize {
+    match button {
+        Button::Left => 0,
+        Button::Middle => 1,
+        Button::Right => 2,
+        Button::WheelUp => 3,
+        Button::WheelDown => 4,
+    }
+}
+
+/// The cell a reported press happened in, held until its release is reported.
+///
+/// A press the child accepted owes it a release. The pointer can leave the grid before
+/// the button comes up — over the titlebar band, or off the window entirely — and then
+/// there is no cell under it to report, so the release was dropped and the child went on
+/// believing the button was down. The remembered cell is what the release falls back to.
+///
+/// Fixed size, no allocation: five slots of `Option<(u16, u16)>`, touched twice a click.
+#[derive(Default)]
+struct ReleaseOwed([Option<(u16, u16)>; 5]);
+
+impl ReleaseOwed {
+    fn mark_pressed(&mut self, button: Button, cell: (u16, u16)) {
+        self.0[button_index(button)] = Some(cell);
+    }
+
+    /// Keeps the fallback coordinate current while the button is down. Deliberately does
+    /// not create a debt: tracking switched on mid-gesture would otherwise owe a release
+    /// for a press the child never saw.
+    fn note_drag(&mut self, button: Button, cell: (u16, u16)) {
+        let slot = &mut self.0[button_index(button)];
+        if slot.is_some() {
+            *slot = Some(cell);
+        }
+    }
+
+    /// Clears the debt as it hands it over, so one press can force at most one release.
+    fn take_owed(&mut self, button: Button) -> Option<(u16, u16)> {
+        self.0[button_index(button)].take()
+    }
+}
+
 fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> bool {
     let dx = current[0] - origin[0];
     let dy = current[1] - origin[1];
@@ -1856,8 +1977,154 @@ fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_frame_delta, guard, panic_message, selection_drag_started, titlebar_contains_y,
+        Button, MouseEvent, NSEventModifierFlags, ReleaseOwed, display_frame_delta, guard,
+        option_should_reach_ime, panic_message, release_report_cell, selection_drag_started,
+        selection_origin_at, titlebar_contains_y,
     };
+    use crate::keys::vk;
+    use mt_core::mouse::Tracking;
+
+    /// `kVK_ANSI_F`. Not in `vk`, which names only the keys this app encodes specially —
+    /// the point of the test is that Option-f is *not* one of them.
+    const VK_F: u16 = 0x03;
+
+    #[test]
+    fn option_e_is_still_handed_to_the_input_method_for_a_pending_dead_key() {
+        assert!(
+            option_should_reach_ime(NSEventModifierFlags::Option, vk::E),
+            "Option-e is the US-layout dead key lead-in for é and must reach the input method"
+        );
+    }
+
+    #[test]
+    fn option_f_still_sends_meta_f_for_readline_word_motion() {
+        assert!(
+            !option_should_reach_ime(NSEventModifierFlags::Option, VK_F),
+            "Option-f has no dead-key meaning on the default layout and must stay ESC f"
+        );
+    }
+
+    /// The whole carve-out, so a key added to the table by accident shows up here.
+    #[test]
+    fn the_five_us_layout_dead_keys_are_the_entire_carve_out() {
+        for key in [vk::E, vk::I, vk::U, vk::N, vk::GRAVE] {
+            assert!(option_should_reach_ime(NSEventModifierFlags::Option, key));
+        }
+        // A sample of the keys Meta owns: none of them may reach composition.
+        for key in [VK_F, vk::LEFT, vk::RETURN, vk::TAB] {
+            assert!(!option_should_reach_ime(NSEventModifierFlags::Option, key));
+        }
+    }
+
+    /// A chord is not a composition. Without this, `⌃⌥e` and `⌘⌥e` would compose an
+    /// accent instead of reaching the session — the readline bug the gate exists for.
+    #[test]
+    fn a_dead_key_under_control_or_command_is_still_a_chord() {
+        for extra in [
+            NSEventModifierFlags::Control,
+            NSEventModifierFlags::Command,
+        ] {
+            assert!(!option_should_reach_ime(
+                NSEventModifierFlags::Option | extra,
+                vk::E
+            ));
+        }
+    }
+
+    #[test]
+    fn a_key_without_option_is_not_the_dead_key_path() {
+        assert!(!option_should_reach_ime(NSEventModifierFlags::empty(), vk::E));
+    }
+
+    #[test]
+    fn mouse_dragged_reports_to_the_child_only_when_drag_is_actually_wanted() {
+        let buttons_only = Tracking {
+            buttons: true,
+            drag: false,
+            any_motion: false,
+            sgr: false,
+        };
+        assert!(
+            !buttons_only.wants(MouseEvent::Drag),
+            "button-only tracking (1000 alone) does not want Drag events"
+        );
+        assert!(
+            buttons_only.active(),
+            "…while still being active, which is what `mouse_tracking_active()` reported \
+             and why the old gate swallowed the drag"
+        );
+        for wants_motion in [
+            Tracking {
+                drag: true,
+                ..Tracking::default()
+            },
+            Tracking {
+                any_motion: true,
+                ..Tracking::default()
+            },
+        ] {
+            assert!(wants_motion.wants(MouseEvent::Drag));
+        }
+    }
+
+    /// The other half of the dead zone: the drag can only fall through to a local
+    /// selection if the press that started it left an origin behind.
+    #[test]
+    fn a_press_the_child_took_still_remembers_where_it_started() {
+        assert!(selection_origin_at([10.0, 20.0], Some((3, 4))).is_some());
+        assert!(selection_origin_at([10.0, 20.0], None).is_none());
+    }
+
+    #[test]
+    fn mouse_release_is_still_delivered_after_the_pointer_leaves_the_grid() {
+        let mut owed = ReleaseOwed::default();
+        owed.mark_pressed(Button::Left, (3, 4));
+        let taken = owed.take_owed(Button::Left);
+        assert_eq!(taken, Some((3, 4)));
+        assert_eq!(
+            release_report_cell(None, taken),
+            Some((3, 4)),
+            "a release over the titlebar or off the window still owes the child a report"
+        );
+    }
+
+    #[test]
+    fn a_release_inside_the_grid_reports_where_the_pointer_actually_is() {
+        assert_eq!(release_report_cell(Some((1, 1)), Some((3, 4))), Some((1, 1)));
+        assert_eq!(release_report_cell(None, None), None);
+    }
+
+    /// Taking the debt clears it, so the forced path cannot report a second release for
+    /// a button whose release already went out.
+    #[test]
+    fn a_release_is_owed_at_most_once_per_press() {
+        let mut owed = ReleaseOwed::default();
+        owed.mark_pressed(Button::Left, (3, 4));
+        assert!(owed.take_owed(Button::Left).is_some());
+        assert!(owed.take_owed(Button::Left).is_none());
+    }
+
+    #[test]
+    fn buttons_owe_their_releases_independently() {
+        let mut owed = ReleaseOwed::default();
+        owed.mark_pressed(Button::Right, (7, 8));
+        assert!(owed.take_owed(Button::Left).is_none());
+        assert_eq!(owed.take_owed(Button::Right), Some((7, 8)));
+    }
+
+    /// A drag keeps the fallback coordinate current, but must not invent a debt for a
+    /// press the child never saw — tracking turned on mid-gesture would otherwise send a
+    /// release with no matching press.
+    #[test]
+    fn a_drag_refreshes_an_owed_cell_without_creating_one() {
+        let mut owed = ReleaseOwed::default();
+        owed.note_drag(Button::Left, (5, 5));
+        assert!(owed.take_owed(Button::Left).is_none());
+
+        owed.mark_pressed(Button::Left, (3, 4));
+        owed.note_drag(Button::Left, (5, 5));
+        assert_eq!(owed.take_owed(Button::Left), Some((5, 5)));
+    }
 
     #[test]
     fn display_delta_tracks_60_and_120_hz_ticks() {
