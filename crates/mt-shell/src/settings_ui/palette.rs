@@ -4,6 +4,7 @@
 //! nothing is cached across a change: the screen holds one [`Palette`] and builds a new one
 //! when the theme moves.
 
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSColor, NSFont};
 use objc2_foundation::NSString;
@@ -61,6 +62,15 @@ impl Palette {
         self.fg.colorWithAlphaComponent(fraction)
     }
 
+    /// Two colours blended, for a control mid-transition.
+    #[must_use]
+    pub fn mix(from: &NSColor, to: &NSColor, t: f64) -> Retained<NSColor> {
+        from.blendedColorWithFraction_ofColor(t.clamp(0.0, 1.0), to)
+            // `blendedColorWithFraction:` returns nil when the two are in colour spaces it
+            // cannot convert between. Ours are both sRGB, so this is the unreachable arm.
+            .unwrap_or_else(|| to.retain())
+    }
+
     /// A colour at a fraction of its own alpha, for washes and fills.
     #[must_use]
     pub fn wash(colour: &NSColor, fraction: f64) -> Retained<NSColor> {
@@ -81,13 +91,21 @@ pub(crate) mod fonts {
     pub const EYEBROW_NOTE_PT: f64 = 10.0;
     pub const VALUE_PT: f64 = 11.0;
 
+    /// Every size above, multiplied.
+    ///
+    /// The design's numbers are a browser's at 1×, and read small on a real display —
+    /// asked for directly: "at UI scale 1, the text should look like it does at 1.15".
+    /// Applied to the type only, so the chips and toggles keep the geometry §4 draws;
+    /// a chip is text plus padding, so it grows with its label anyway.
+    pub const TEXT_SCALE: f64 = 1.15;
+
     /// The design face, falling back exactly the way the atlas does.
     ///
     /// One chain, not two: a settings screen in Menlo while the grid is in JetBrains Mono
     /// is two different applications in one window.
     #[must_use]
     pub fn body(size: f64) -> Retained<NSFont> {
-        let size = super::super::sc(size);
+        let size = super::super::sc(size) * TEXT_SCALE;
         for family in mt_atlas::font::FALLBACK_CHAIN {
             let name = NSString::from_str(family);
             if let Some(font) = NSFont::fontWithName_size(&name, size) {
@@ -101,7 +119,7 @@ pub(crate) mod fonts {
     /// The medium cut, for labels and the selected chip.
     #[must_use]
     pub fn medium(size: f64) -> Retained<NSFont> {
-        let size = super::super::sc(size);
+        let size = super::super::sc(size) * TEXT_SCALE;
         for family in mt_atlas::font::FALLBACK_CHAIN {
             let name = NSString::from_str(&format!("{family}-Medium"));
             if let Some(font) = NSFont::fontWithName_size(&name, size) {

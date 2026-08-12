@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSBezierPath, NSEvent, NSView};
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSTimer};
 
 use mt_core::settings::{Control, Field, Value, choices, control_of, format_value, max_value, range};
 
@@ -49,6 +49,13 @@ pub struct RowIvars {
     track: Cell<Option<NSRect>>,
     /// The stepper's two buttons: minus, then plus.
     steps: RefCell<Vec<(NSRect, f64)>>,
+    /// Where the toggle's knob is, 0 off … 1 on, and where it is heading.
+    ///
+    /// The design animates it — `transition:left .18s ease, background .18s ease` — and a
+    /// switch that teleports is the one control where the jump is the whole gesture.
+    knob: Cell<f64>,
+    knob_target: Cell<f64>,
+    knob_timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 define_class!(
@@ -80,6 +87,12 @@ define_class!(
             });
         }
 
+        /// One frame of the toggle's 180 ms travel.
+        #[unsafe(method(tickKnob))]
+        fn tick_knob(&self) {
+            guard("tickKnob", || self.advance_knob());
+        }
+
         /// A slider follows the pointer. The chips and the toggle do not — a drag across
         /// them would set every value it passed over.
         #[unsafe(method(mouseDragged:))]
@@ -101,6 +114,9 @@ impl RowView {
             hits: RefCell::new(Vec::new()),
             track: Cell::new(None),
             steps: RefCell::new(Vec::new()),
+            knob: Cell::new(-1.0),
+            knob_target: Cell::new(0.0),
+            knob_timer: RefCell::new(None),
         });
         let this: Retained<Self> =
             unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -179,7 +195,7 @@ impl RowView {
     pub(crate) fn height_for(&self, width: f64) -> f64 {
         // `min-height:30px` plus the two stacked label lines, whichever is taller.
         let base = sc(super::ROW_H)
-            .max(sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT) + sc(8.0));
+            .max(sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + sc(8.0));
         let Some(field) = self.wired() else {
             return base;
         };
@@ -240,7 +256,7 @@ impl RowView {
         let faint = palette.tier(0.38);
         let (control_x, _) = self.control_box(bounds.size.width);
         let top = (self.bounds().size.height
-            - (sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)))
+            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
             .max(0.0)
             / 2.0;
         // Cropped to the label column: a sub-label is a sentence and would otherwise run
@@ -250,7 +266,7 @@ impl RowView {
             field.label(),
             NSRect::new(
                 NSPoint::new(0.0, top),
-                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
+                NSSize::new(column, sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + 4.0),
             ),
             &label_font,
             &strong,
@@ -258,8 +274,8 @@ impl RowView {
         super::draw_text_clipped(
             field.sublabel(),
             NSRect::new(
-                NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
-                NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
+                NSPoint::new(0.0, top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP)),
+                NSSize::new(column, sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0),
             ),
             &sub_font,
             &faint,
@@ -302,14 +318,14 @@ impl RowView {
         let (x, width) = self.control_box(bounds.size.width);
         let column = (x - sc(LABEL_GAP)).max(0.0);
         let top = (bounds.size.height
-            - (sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)))
+            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
             .max(0.0)
             / 2.0;
         super::draw_text_clipped(
             label,
             NSRect::new(
                 NSPoint::new(0.0, top),
-                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
+                NSSize::new(column, sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + 4.0),
             ),
             &label_font,
             &ink,
@@ -322,8 +338,8 @@ impl RowView {
         super::draw_text_clipped(
             &under,
             NSRect::new(
-                NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
-                NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
+                NSPoint::new(0.0, top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP)),
+                NSSize::new(column, sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0),
             ),
             &sub_font,
             &faint,
@@ -367,7 +383,7 @@ impl RowView {
                         label,
                         NSPoint::new(
                             cx + CHIP_PAD_X,
-                            rect.origin.y + (CHIP_H - fonts::VALUE_PT) / 2.0 - 2.0,
+                            rect.origin.y + (CHIP_H - fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0,
                         ),
                         &font,
                         &ink,
@@ -460,7 +476,10 @@ impl RowView {
                 pill(rect, 6.0, &palette);
                 draw_text(
                     keys,
-                    NSPoint::new(rect.origin.x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    NSPoint::new(
+                        rect.origin.x + sc(CHIP_PAD_X),
+                        centre - sc(fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0,
+                    ),
                     &font,
                     &faint,
                 );
@@ -481,17 +500,15 @@ impl RowView {
         let Some(field) = self.wired() else { return };
         let on = read(field).as_bool().unwrap_or(false);
         let palette = self.ivars().palette.borrow();
+        self.aim_knob(on);
+        let t = self.ivars().knob.get().clamp(0.0, 1.0);
         let track = NSRect::new(
             NSPoint::new(x, centre - sc(TOGGLE_H) / 2.0),
             NSSize::new(sc(TOGGLE_W), sc(TOGGLE_H)),
         );
         // `rgba(255,180,110,.3)` over `rgba(255,255,255,.09)`, with a half-point border a
-        // shade stronger than each.
-        if on {
-            Palette::wash(&palette.accent, 0.30).setFill();
-        } else {
-            palette.tier(0.09).setFill();
-        }
+        // shade stronger than each. Both cross-fade with the knob's travel.
+        Palette::mix(&palette.tier(0.09), &Palette::wash(&palette.accent, 0.30), t).setFill();
         let path = unsafe {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 track,
@@ -500,23 +517,15 @@ impl RowView {
             )
         };
         path.fill();
-        if on {
-            Palette::wash(&palette.accent, 0.40).setStroke();
-        } else {
-            palette.tier(0.12).setStroke();
-        }
+        Palette::mix(&palette.tier(0.12), &Palette::wash(&palette.accent, 0.40), t).setStroke();
         path.setLineWidth(0.5);
         path.stroke();
 
         let d = sc(TOGGLE_KNOB);
         let inset = sc(TOGGLE_INSET);
-        let knob_x = if on { sc(TOGGLE_W) - d - inset } else { inset };
+        let knob_x = inset + t * (sc(TOGGLE_W) - d - 2.0 * inset);
         // `#75726b` off, the accent on — a knob that stays one colour reads as a pill.
-        if on {
-            palette.accent.setFill();
-        } else {
-            palette.tier(0.44).setFill();
-        }
+        Palette::mix(&palette.tier(0.44), &palette.accent, t).setFill();
         unsafe {
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                 NSPoint::new(track.origin.x + knob_x, track.origin.y + inset),
@@ -569,7 +578,7 @@ impl RowView {
                 } else {
                     palette.tier(0.62)
                 };
-                let text_y = y + (CHIP_H - fonts::VALUE_PT) / 2.0 - 2.0;
+                let text_y = y + (CHIP_H - fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0;
                 draw_text(label, NSPoint::new(cx + CHIP_PAD_X, text_y), &font, &ink);
                 hits.push((rect, value.clone()));
                 cx += w + CHIP_GAP;
@@ -746,6 +755,55 @@ impl RowView {
             }
         }
         false
+    }
+
+    /// Moves the knob one 60 Hz step towards its target, stopping the timer when it lands.
+    ///
+    /// `ease` is the design's: fast out of the gate and settling in, which is what makes a
+    /// switch read as thrown rather than dragged.
+    fn advance_knob(&self) {
+        let ivars = self.ivars();
+        let (now, target) = (ivars.knob.get(), ivars.knob_target.get());
+        let delta = target - now;
+        // 1/60 of a second against a 180 ms journey, eased.
+        let step = (1.0 / 60.0) / 0.18;
+        let next = if delta.abs() <= step * 1.5 {
+            target
+        } else {
+            now + delta.signum() * step * (0.35 + 1.3 * (1.0 - (now - target).abs()))
+        };
+        ivars.knob.set(next.clamp(0.0, 1.0));
+        self.setNeedsDisplay(true);
+        if (next - target).abs() < f64::EPSILON
+            && let Some(timer) = ivars.knob_timer.borrow_mut().take()
+        {
+            timer.invalidate();
+        }
+    }
+
+    /// Points the knob at a state, starting the timer if it has anywhere to go.
+    fn aim_knob(&self, on: bool) {
+        let ivars = self.ivars();
+        let target = if on { 1.0 } else { 0.0 };
+        ivars.knob_target.set(target);
+        // First draw: land on the value rather than animating in from nowhere.
+        if ivars.knob.get() < 0.0 {
+            ivars.knob.set(target);
+            return;
+        }
+        if (ivars.knob.get() - target).abs() < f64::EPSILON || ivars.knob_timer.borrow().is_some() {
+            return;
+        }
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                1.0 / 60.0,
+                self,
+                objc2::sel!(tickKnob),
+                None,
+                true,
+            )
+        };
+        *ivars.knob_timer.borrow_mut() = Some(timer);
     }
 
     /// What every change does afterwards: repaint this row, and the window with it when
