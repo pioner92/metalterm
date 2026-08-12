@@ -1,0 +1,486 @@
+//! `⌘,` — the settings screen on AppKit (`SETTINGS.md`).
+//!
+//! An `NSScrollView` over a flipped document. The framework owns the scrolling, the
+//! clipping and the reflow on resize; what this module owns is §2's layout arithmetic and
+//! the controls, which have no themeable native equivalent — `NSSwitch` takes the system
+//! accent rather than one of fourteen themes, and `NSSegmentedControl` cannot wrap a chip
+//! run onto a second line.
+
+pub(crate) mod cards;
+pub(crate) mod chrome;
+pub(crate) mod document;
+pub(crate) mod palette;
+pub(crate) mod row;
+pub(crate) mod screen;
+
+use std::cell::RefCell;
+
+use objc2::rc::Retained;
+use objc2::{MainThreadOnly, sel};
+use objc2_app_kit::{
+    NSBackingStoreType, NSColor, NSFont, NSStringDrawing, NSView, NSWindow, NSWindowStyleMask,
+    NSWindowTabbingMode,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSDictionary, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
+};
+
+use mt_core::settings::{Field, Section, Value};
+
+/// §2's metrics, in points. The design's numbers, not this implementation's — the Metal
+/// screen holds the same list.
+pub(crate) const TITLEBAR_PAD_X: f64 = 16.0;
+/// Measured against the real close/minimise/zoom buttons: they end ~62 pt from the
+/// window's left edge. §2 drew a panel with no buttons in it.
+pub(crate) const TITLEBAR_TRAFFIC_INSET: f64 = 78.0;
+pub(crate) const FOOTER_H: f64 = 28.0;
+pub(crate) const FOOTER_PAD_X: f64 = 16.0;
+pub(crate) const SIDEBAR_W: f64 = 196.0;
+pub(crate) const SIDEBAR_PAD_Y: f64 = 14.0;
+pub(crate) const SIDEBAR_PAD_X: f64 = 8.0;
+pub(crate) const SIDEBAR_ROW_H: f64 = 30.0;
+pub(crate) const SIDEBAR_ROW_GAP: f64 = 4.0;
+pub(crate) const SIDEBAR_ROW_RADIUS: f64 = 7.0;
+/// `padding:0 9px` inside a nav row, then the dot, then `gap:9px` before the label.
+pub(crate) const SIDEBAR_DOT_X: f64 = 9.0;
+pub(crate) const SIDEBAR_DOT: f64 = 4.0;
+pub(crate) const SIDEBAR_LABEL_X: f64 = SIDEBAR_DOT_X + SIDEBAR_DOT + 9.0;
+pub(crate) const CONTENT_PAD_X: f64 = 24.0;
+pub(crate) const CONTENT_PAD_TOP: f64 = 28.0;
+pub(crate) const CONTENT_PAD_BOTTOM: f64 = 34.0;
+pub(crate) const SECTION_GAP: f64 = 28.0;
+/// The eyebrow line, plus the 14 pt that separates it from the first row.
+pub(crate) const SECTION_HEAD_H: f64 = 30.0;
+/// `flex-direction:column;gap:13px` between the rows of a group.
+pub(crate) const ROW_GAP: f64 = 13.0;
+/// §2's content grid: `repeat(auto-fit, minmax(300px, 1fr))`.
+pub(crate) const CELL_MIN_W: f64 = 300.0;
+pub(crate) const CELL_GAP_X: f64 = 28.0;
+/// §2: the label column is a fixed gutter **in Motion**, so its chip runs line up down the
+/// section. Everywhere else the label and its control sit at opposite ends of the cell.
+/// The design's own numbers, read off `Metalterm Settings.dc.html`:
+/// `width:216px;flex:none` for the label column, `gap:16px` beside it, `gap:3px` between a
+/// label and its sub-label, and `min-height:30px` for the row itself.
+pub(crate) const LABEL_COL_W: f64 = 216.0;
+pub(crate) const LABEL_GAP: f64 = 16.0;
+pub(crate) const LABEL_STACK_GAP: f64 = 3.0;
+pub(crate) const ROW_H: f64 = 30.0;
+/// `height:1px;background:rgba(255,255,255,.06)`.
+pub(crate) const HAIRLINE: f64 = 1.0;
+/// The lane the overlay scroller floats in, kept clear of the content.
+pub(crate) const SCROLLER_W: f64 = 16.0;
+
+/// §4's control geometry, copied from the design rather than re-derived — these are the
+/// same numbers `mt-gpu::overlay::controls` holds.
+pub(crate) const TOGGLE_W: f64 = 32.0;
+pub(crate) const TOGGLE_H: f64 = 18.0;
+/// `border-radius:10px` on a 18 pt track, and a 12 pt knob inset 2.5.
+pub(crate) const TOGGLE_RADIUS: f64 = 10.0;
+pub(crate) const TOGGLE_KNOB: f64 = 12.0;
+pub(crate) const TOGGLE_INSET: f64 = 2.5;
+pub(crate) const CHIP_H: f64 = 22.0;
+pub(crate) const CHIP_PAD_X: f64 = 10.0;
+pub(crate) const CHIP_RADIUS: f64 = 7.0;
+pub(crate) const CHIP_GAP: f64 = 8.0;
+pub(crate) const SLIDER_W: f64 = 190.0;
+pub(crate) const SLIDER_TRACK: f64 = 3.0;
+pub(crate) const SLIDER_KNOB: f64 = 14.0;
+pub(crate) const SLIDER_VALUE_GAP: f64 = 12.0;
+/// `width:24px;height:24px;border-radius:6px`, with a 52 pt centred value between them.
+pub(crate) const STEPPER_BUTTON: f64 = 24.0;
+pub(crate) const STEPPER_VALUE_W: f64 = 52.0;
+pub(crate) const STEPPER_GAP: f64 = 8.0;
+/// How much room a stub's control reserves. They are drawn at a fixed size because none of
+/// them has a value that can change.
+pub(crate) const STUB_W: f64 = 190.0;
+/// §2's theme grid.
+pub(crate) const CARD_W: f64 = 168.0;
+pub(crate) const CARD_H: f64 = 92.0;
+pub(crate) const CARD_GAP: f64 = 10.0;
+
+/// `UI scale`, as a multiplier on every measurement this screen draws.
+///
+/// The setting reads "tabs, panels, chrome" and this window is chrome, so it scales with
+/// it — including the window's own minimum size, which is why `DESIGN_MIN` is multiplied
+/// rather than fixed.
+#[must_use]
+pub(crate) fn zoom() -> f64 {
+    // The row's own range, not a literal: this window and the terminal's chrome have to
+    // agree on what a stop is, and they only do while both read the same one.
+    let (min, max, _) = mt_core::settings::range(Field::UiZoom);
+    read(Field::UiZoom)
+        .as_float()
+        .unwrap_or(1.0)
+        .clamp(min, max)
+}
+
+/// One measurement, scaled. **Every** measurement in this window goes through here —
+/// type included.
+///
+/// `UI_BASE_SCALE` is in it for the same reason the Metal chrome puts it in
+/// `effective_ui_scale`: a user-facing 1.0 means the calibrated look, not a browser's
+/// pixel. Type used to carry that factor separately, which meant a sub-label grew 20%
+/// while the 216 pt column holding it did not — so at 1.3 the notes ran out under their
+/// controls and the theme cards' descriptions ran off their cards.
+#[must_use]
+pub(crate) fn sc(points: f64) -> f64 {
+    points * zoom() * mt_gpu::grid::UI_BASE_SCALE
+}
+
+/// The height AppKit gives a titled window's title bar.
+///
+/// Asked rather than assumed, and **never** scaled by `UI scale`: the close, minimise and
+/// zoom buttons in this band are the system's own and do not move. A band drawn taller
+/// than the one they sit in leaves them riding high in a strip of nothing, which is what
+/// a flat 48 pt did.
+#[must_use]
+pub(crate) fn titlebar_h(mtm: MainThreadMarker) -> f64 {
+    // `FullSizeContentView` is deliberately absent: with it the content fills the frame
+    // and the difference this measures is zero.
+    let mask = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    let frame = unsafe { NSWindow::frameRectForContentRect_styleMask(NSRect::ZERO, mask, mtm) };
+    if frame.size.height > 0.0 {
+        frame.size.height
+    } else {
+        28.0
+    }
+}
+
+/// The content column's width for a window width.
+#[must_use]
+pub(crate) fn content_width(window: f64) -> f64 {
+    (window - sc(SIDEBAR_W) - 2.0 * sc(CONTENT_PAD_X)).max(0.0)
+}
+
+/// §2's `repeat(auto-fit, minmax(300px, 1fr))`, on the content column.
+#[must_use]
+pub(crate) fn columns_for(content: f64) -> usize {
+    (((content + CELL_GAP_X) / (CELL_MIN_W + CELL_GAP_X)).floor() as usize).max(1)
+}
+
+/// Every field, in section order — §3's one scrolling document rather than five pages.
+#[must_use]
+pub(crate) fn rows_in_order() -> Vec<Field> {
+    Section::ALL
+        .iter()
+        .flat_map(|section| {
+            Field::ALL
+                .iter()
+                .copied()
+                .filter(move |field| field.section() == *section)
+        })
+        .collect()
+}
+
+/// Text attributes for one run. Built per draw rather than cached: a theme change has to
+/// move every colour, and a cached attribute dictionary is exactly what would survive one.
+#[must_use]
+pub(crate) fn attributes(
+    font: &NSFont,
+    colour: &NSColor,
+) -> Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> {
+    unsafe {
+        NSDictionary::from_slices(
+            &[
+                objc2_app_kit::NSFontAttributeName,
+                objc2_app_kit::NSForegroundColorAttributeName,
+            ],
+            &[
+                &*(font as *const NSFont as *const objc2::runtime::AnyObject),
+                &*(colour as *const NSColor as *const objc2::runtime::AnyObject),
+            ],
+        )
+    }
+}
+
+/// Draws one run at a point, and reports how wide it was.
+pub(crate) fn draw_text(text: &str, at: NSPoint, font: &NSFont, colour: &NSColor) -> f64 {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.drawAtPoint_withAttributes(at, Some(&attrs)) };
+    unsafe { string.sizeWithAttributes(Some(&attrs)).width }
+}
+
+/// Draws one run inside a rect, letting AppKit crop it. Used for the label column, whose
+/// sub-labels are long enough to run under the control if nothing stops them.
+pub(crate) fn draw_text_clipped(text: &str, rect: NSRect, font: &NSFont, colour: &NSColor) {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.drawInRect_withAttributes(rect, Some(&attrs)) };
+}
+
+/// How wide a run would be.
+#[must_use]
+pub(crate) fn text_width(text: &str, font: &NSFont, colour: &NSColor) -> f64 {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.sizeWithAttributes(Some(&attrs)).width }
+}
+
+/// The store, read and written in one place so §1.1's "no Save button" stays true.
+pub(crate) fn read(field: Field) -> Value {
+    mt_gpu::settings_store::shared().borrow().get(field)
+}
+
+/// Writes one setting and pushes it to every terminal. This *is* the commit (§1.1).
+pub(crate) fn write(field: Field, value: &Value) {
+    mt_gpu::settings_store::shared()
+        .borrow_mut()
+        .set(field, value);
+    crate::app::broadcast_settings();
+}
+
+/// The theme the screen is drawn in — the file's, not any terminal's.
+#[must_use]
+pub(crate) fn current_theme() -> mt_core::Theme {
+    let key = read(Field::Theme);
+    let key = key.as_text().unwrap_or_default().to_string();
+    mt_core::THEMES
+        .iter()
+        .find(|theme| theme.key == key)
+        .copied()
+        .unwrap_or_else(mt_core::default_theme)
+}
+
+/// §2's frame, in the design's own units.
+const DESIGN_SIZE: NSSize = NSSize::new(1180.0, 800.0);
+const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
+
+/// One of the two sizes above, scaled like everything else and then held to the screen.
+///
+/// The frame goes through `sc` for the same reason the content does — a window that does
+/// not grow with what is inside it is a window whose theme grid loses a column at every
+/// stop. The clamp is what keeps that honest on a display smaller than the design.
+fn window_size(mtm: MainThreadMarker, design: NSSize) -> NSSize {
+    let (w, h) = (sc(design.width), sc(design.height));
+    let room = objc2_app_kit::NSScreen::mainScreen(mtm).map(|screen| screen.visibleFrame().size);
+    room.map_or(NSSize::new(w, h), |room| {
+        NSSize::new(w.min(room.width), h.min(room.height))
+    })
+}
+
+thread_local! {
+    /// One settings window for the process: a screen that edits one file must not be
+    /// openable twice.
+    static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+}
+
+/// Opens the settings window, or brings the open one forward.
+pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
+        window.makeKeyAndOrderFront(None);
+        return;
+    }
+
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), window_size(mtm, DESIGN_SIZE));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // Empty on purpose: §2's titlebar is drawn — the word and the file path — and a native
+    // title on top of it is the window saying its name twice.
+    window.setTitle(&NSString::from_str(""));
+    window.setTitlebarAppearsTransparent(true);
+    window.setContentMinSize(window_size(mtm, DESIGN_MIN));
+    // No maximum. The layout is `auto-fit`, so a wider window adds a column instead of
+    // stretching one — which is what the cap existed to prevent when the panel could not
+    // reflow. AppKit reflows.
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    unsafe { window.setReleasedWhenClosed(false) };
+    let name = NSString::from_str("metalterm-settings-appkit");
+    let restored = window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name);
+    window.setRestorable(true);
+
+    let root = chrome::RootView::new(mtm, frame);
+    window.setContentView(Some(&root));
+    window.makeFirstResponder(Some(&root));
+    if !restored {
+        window.center();
+    }
+    window.makeKeyAndOrderFront(None);
+
+    let center = NSNotificationCenter::defaultCenter();
+    unsafe {
+        center.addObserver_selector_name_object(
+            &root,
+            sel!(windowWillClose:),
+            Some(&NSString::from_str("NSWindowWillCloseNotification")),
+            Some(&window),
+        );
+    }
+
+    WINDOW.with_borrow_mut(|slot| *slot = Some(window));
+}
+
+/// Called from the root view's `windowWillClose:`, so `⌘,` opens a fresh one afterwards.
+pub(crate) fn forget() {
+    WINDOW.with_borrow_mut(|slot| *slot = None);
+}
+
+/// Whether the settings window is open, so a theme change can repaint it.
+pub(crate) fn repaint_open_window() {
+    with_root(|root| root.retheme());
+}
+
+/// Re-lays out and repaints the open window. For a change that moves the geometry — the
+/// UI scale — rather than only the colours.
+pub(crate) fn rebuild_open_window() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let (min, size) = (window_size(mtm, DESIGN_MIN), window_size(mtm, DESIGN_SIZE));
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
+        // The minimum comes off first: AppKit refuses a content size below the one still
+        // in force, so raising the scale with the old minimum set would clamp the window.
+        window.setContentMinSize(NSSize::new(0.0, 0.0));
+        window.setContentSize(size);
+        window.setContentMinSize(min);
+    }
+    with_root(|root| {
+        root.retheme();
+        root.setNeedsLayout(true);
+    });
+}
+
+/// Runs `f` against the open window's root view, if there is one.
+fn with_root(f: impl FnOnce(&chrome::RootView)) {
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone())
+        && let Some(view) = window.contentView()
+        && let Some(root) = view.downcast_ref::<chrome::RootView>()
+    {
+        f(root);
+    }
+}
+
+/// Marks a view and everything under it for display. Used after a theme change, which
+/// moves every colour in the tree at once.
+pub(crate) fn mark_tree_dirty(view: &NSView) {
+    view.setNeedsDisplay(true);
+    for child in view.subviews() {
+        mark_tree_dirty(&child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §2's content grid. This is the number that decides whether a resize reflows or just
+    /// stretches, and it is the whole reason the window has no maximum any more.
+    #[test]
+    fn the_content_grid_is_auto_fit_at_300_points() {
+        assert_eq!(columns_for(0.0), 1, "never zero columns");
+        assert_eq!(columns_for(299.0), 1);
+        assert_eq!(columns_for(328.0), 1, "one cell plus its gap is still one");
+        assert_eq!(columns_for(656.0), 2);
+        assert_eq!(columns_for(984.0), 3);
+    }
+
+    /// The sidebar and the content padding come off before the grid sees the width.
+    #[test]
+    fn the_grid_measures_the_content_column_not_the_window() {
+        // Through `sc`, not against the raw constants: the sidebar and the padding are
+        // scaled measurements, and a bare 196 is only what they come to at one stop.
+        assert_eq!(
+            content_width(1180.0),
+            1180.0 - sc(SIDEBAR_W) - 2.0 * sc(CONTENT_PAD_X)
+        );
+        assert_eq!(
+            content_width(100.0),
+            0.0,
+            "a narrow window has no column, not a negative one"
+        );
+    }
+
+    /// §3: one document in section order, every field once.
+    #[test]
+    fn the_document_holds_every_field_in_section_order() {
+        let rows = rows_in_order();
+        assert_eq!(rows.len(), Field::ALL.len());
+        let mut seen = Vec::new();
+        for field in &rows {
+            let section = field.section();
+            if !seen.contains(&section) {
+                seen.push(section);
+            }
+            assert_eq!(
+                seen.last(),
+                Some(&section),
+                "{field:?} breaks the run of its section"
+            );
+        }
+        assert_eq!(seen.len(), Section::ALL.len(), "a section drew no rows");
+    }
+
+    /// Text is the same size here as it is in the terminal's chrome, at every tier.
+    ///
+    /// Not approximately: both surfaces read one ladder and apply one multiplier, so the
+    /// point sizes themselves have to be equal. This used to be two ladders that agreed
+    /// at the label tier and nowhere else, which is why a sub-label in this window was
+    /// four per cent smaller than the identical sub-label in the palette behind it.
+    #[test]
+    fn a_label_is_the_same_size_here_as_it_is_in_the_terminals_chrome() {
+        use mt_gpu::overlay::controls;
+
+        for (mine, theirs, tier) in [
+            (palette::fonts::TITLE_PT, controls::TITLE_PT, "title"),
+            (palette::fonts::LABEL_PT, controls::LABEL_PT, "label"),
+            (
+                palette::fonts::SUBLABEL_PT,
+                controls::SUBLABEL_PT,
+                "sub-label",
+            ),
+            (palette::fonts::EYEBROW_PT, controls::EYEBROW_PT, "eyebrow"),
+            (
+                palette::fonts::EYEBROW_NOTE_PT,
+                controls::NOTE_PT,
+                "eyebrow note",
+            ),
+            (palette::fonts::VALUE_PT, controls::VALUE_PT, "value"),
+        ] {
+            assert!(
+                (mine - theirs).abs() < f64::EPSILON,
+                "a {tier} is {mine} pt here and {theirs} pt in the chrome"
+            );
+        }
+    }
+
+    /// Type and geometry move together, which is the whole point of one `sc`.
+    ///
+    /// A window whose text scales and whose containers do not is a window that clips its
+    /// own sub-labels: at 1.3 the notes ran out from under the 216 pt column and the theme
+    /// cards' descriptions ran off their cards. The ratio between any two measurements has
+    /// to be the same at every stop the row offers.
+    #[test]
+    fn one_scale_governs_the_whole_window() {
+        let (min, max, step) = mt_core::settings::range(Field::UiZoom);
+        // `sc` reads the live setting, so the arithmetic is repeated here against each
+        // stop rather than mutating the file this process shares with the terminal.
+        let ratio = |zoom: f64| {
+            let s = |pt: f64| pt * zoom * mt_gpu::grid::UI_BASE_SCALE;
+            s(LABEL_COL_W) / s(palette::fonts::SUBLABEL_PT)
+        };
+        let base = ratio(1.0);
+        let mut stop = min;
+        while stop <= max + step / 2.0 {
+            let here = ratio(stop);
+            assert!(
+                (here - base).abs() < 1e-9,
+                "at {stop} the label column holds {here} sub-labels, not {base}"
+            );
+            stop += step;
+        }
+    }
+}

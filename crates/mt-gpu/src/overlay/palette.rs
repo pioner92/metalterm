@@ -1346,7 +1346,7 @@ fn catalogue() -> Vec<Command> {
             Scope::Settings,
             "open settings",
             Some("\u{2318},"),
-            Action::OpenSettings,
+            Action::Shell(ShellAction::OpenSettings),
         ),
     ];
 

@@ -6,6 +6,8 @@
 pub mod app;
 pub mod keys;
 pub mod menu;
+pub mod settings_ui;
+pub mod settings_window;
 pub mod view;
 
 pub use app::run;

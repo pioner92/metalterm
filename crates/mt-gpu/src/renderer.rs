@@ -26,31 +26,31 @@ use mt_core::{
 };
 
 use crate::cadence::Pacer;
+use crate::context::{AtlasHandle, GpuContext};
 use crate::counters::GpuTimer;
 use crate::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms, InputDecayGate};
 use crate::detect;
 use crate::dirty::{SlotDirty, SlotWork};
-use crate::context::{AtlasHandle, GpuContext};
-use crate::gpu::GpuError;
-#[allow(unused_imports)]
-use crate::grid::DEFAULT_INTENSITY;
 use crate::elements::agent::AgentState;
 use crate::elements::catalogue::{self, Element};
 use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Rect, Role, UiFaces};
 use crate::elements::place::{Placed, visible_objects};
 use crate::elements::samples::draw_sample;
-use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
-use crate::variants;
-use crate::shape::{ShapeInstance, ShapeUniforms, corners};
-use crate::uitext::UiTextUniforms;
+use crate::gpu::GpuError;
+#[allow(unused_imports)]
+use crate::grid::DEFAULT_INTENSITY;
 use crate::grid::{
     CellInstance, Chrome, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
     build_instances_with_buckets, fx, rgba8, row_flags, write_column_buckets,
 };
 use crate::hud::{FrameStats, Hud};
 use crate::motion::{CURSOR_THICKNESS_POINTS, CellMetrics, Clock, Cursor, CursorShape};
+use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
 use crate::scroll::ScrollAnimator;
+use crate::shape::{ShapeInstance, ShapeUniforms, corners};
 use crate::text::{CursorQuad, FRAMES_IN_FLIGHT, TextResources, clear_atlas};
+use crate::uitext::UiTextUniforms;
+use crate::variants;
 
 /// The exact piecewise sRGB transfer function.
 ///
@@ -202,7 +202,7 @@ fn shell_name() -> String {
 /// How often the settings file is checked for an outside edit (`SETTINGS.md` §7).
 const SETTINGS_POLL_INTERVAL: f64 = 1.0;
 
-const RESYNC_INTERVAL: f64= 1.0;
+const RESYNC_INTERVAL: f64 = 1.0;
 
 /// Minimum spacing between atlas resets.
 ///
@@ -739,6 +739,9 @@ pub struct Renderer {
     /// re-read it. A flag rather than the field that changed: `⌘⇧R` moves a whole section,
     /// and a peer told only one field's name would stay stale on the rest of them.
     settings_changed: bool,
+    /// True in the settings window. It owns a `Renderer` so it can reuse the whole encode
+    /// path, but it has no session and none of a terminal's chrome belongs in it.
+    settings_screen: bool,
     /// The overlay's geometry, drawn **over** everything the session drew.
     ///
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
@@ -747,7 +750,7 @@ pub struct Renderer {
     /// The GPU generation `self.top`'s content was last rebuilt at — bumped every time
     /// `rebuild_overlay_layer` actually redraws, so `InstanceRing::sync` (keyed on this
     /// value per frame slot) knows to re-upload. Distinct from `cached_overlay_revision`:
-    /// that one only tracks the settings overlay's own model, but the status bar and input
+    /// that one only tracks the overlay layer.s own model, but the status bar and input
     /// dock now also write into `self.top` on triggers the overlay knows nothing about — a
     /// generation borrowed from `overlay.revision()` alone stayed flat across those
     /// redraws and the GPU silently kept stale (often empty) glyph data.
@@ -765,7 +768,7 @@ pub struct Renderer {
     /// Set whenever something the always-on chrome draws has changed — a new git status,
     /// a new `cwd`, a new line-editor buffer, a resize, or a theme change — and cleared
     /// once `rebuild_overlay_layer` has redrawn it. Kept separate from `top_generation`
-    /// because that chrome must repaint even while the settings overlay is closed and its
+    /// because that chrome must repaint even while the overlay layer is closed and its
     /// own revision never changes.
     ///
     /// One flag for the status bar *and* the dock, deliberately. It was the status bar's
@@ -981,6 +984,7 @@ impl Renderer {
             overlay: Overlay::new(Rc::clone(&settings)),
             settings,
             settings_changed: false,
+            settings_screen: false,
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
@@ -1099,9 +1103,12 @@ impl Renderer {
     /// A click in the overlay, in device pixels. Outside the panel it dismisses.
     pub fn overlay_click(&mut self, point: [f64; 2], now: f64) -> Option<ShellAction> {
         let viewport = self.layout.viewport;
-        let action = self
-            .overlay
-            .click(point, viewport, self.layout.scale * self.layout.ui_scale, now);
+        let action = self.overlay.click(
+            point,
+            viewport,
+            self.layout.scale * self.layout.ui_scale,
+            now,
+        );
         self.pacer.note_activity(now);
         action.and_then(|action| self.perform(action, now))
     }
@@ -1147,7 +1154,6 @@ impl Renderer {
                     self.show_element(element.name(), now);
                 }
             }
-            Action::OpenSettings => self.overlay.toggle(overlay::Kind::Settings),
             Action::Find(what) => self.apply_find(what, now),
             Action::ClosePalette => self.overlay.close(),
             Action::ScrollToTop => {
@@ -1288,6 +1294,78 @@ impl Renderer {
         std::mem::take(&mut self.settings_changed)
     }
 
+    // ---- the settings window (`SETTINGS.md` §1) ------------------------------
+
+    /// Turns this renderer into the settings window's. Never call `start_session` on it.
+    pub fn become_settings_screen(&mut self) {
+        self.settings_screen = true;
+        self.overlay.settings.opened();
+        self.chrome_dirty = true;
+    }
+
+    /// The overlay layer's geometry, for the tests that check what a rebuild emitted.
+    #[must_use]
+    pub fn top_shapes(&self) -> &[ShapeInstance] {
+        &self.top.shapes
+    }
+
+    /// The overlay layer's text, for the same reason.
+    #[must_use]
+    pub fn top_glyphs(&self) -> &[crate::uitext::UiGlyphInstance] {
+        &self.top.glyphs
+    }
+
+    #[doc(hidden)]
+    pub fn rebuild_for_test(&mut self, now: f64) {
+        self.chrome_dirty = true;
+        self.cached_overlay_revision = u64::MAX;
+        self.rebuild_overlay_layer(now);
+    }
+
+    /// The screen fills the window: no inset, because the window frame is the panel now.
+    fn settings_rect(&self) -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: self.layout.viewport[0],
+            h: self.layout.viewport[1],
+        }
+    }
+
+    /// A key in the settings window. There is no pass-through: nothing sits behind it, so
+    /// an unhandled key is simply not ours.
+    pub fn settings_key(&mut self, key: Key, mods: Mods, now: f64) -> KeyOutcome {
+        let (outcome, action) = self.overlay.settings.key(key, mods);
+        if let Some(action) = action {
+            self.perform(action, now);
+        }
+        self.overlay.touch();
+        self.pacer.note_activity(now);
+        outcome
+    }
+
+    /// A click in the settings window, in device pixels.
+    pub fn settings_click(&mut self, point: [f64; 2], now: f64) {
+        let rect = self.settings_rect();
+        let scale = self.layout.scale * self.layout.ui_scale;
+        if let Some(action) = self.overlay.settings.click(point, rect, scale) {
+            self.perform(action, now);
+        }
+        self.overlay.touch();
+        self.pacer.note_activity(now);
+    }
+
+    // There is no `settings_pointer`. The screen has a hit list and no hover state —
+    // §4's controls are large enough to aim at without one — so the window posts no
+    // `mouseMoved:` and nothing here would have anything to do with it.
+
+    /// A wheel notch over the screen, in grid lines.
+    pub fn settings_scroll(&mut self, lines: f64, now: f64) {
+        self.overlay.settings.scroll(lines);
+        self.overlay.touch();
+        self.pacer.note_activity(now);
+    }
+
     /// Re-reads every row and applies it — the receiving half of a broadcast.
     ///
     /// The same path a `$EDITOR` reload takes, including its `env_override` skip, which is
@@ -1321,7 +1399,11 @@ impl Renderer {
     /// while ANSI colours and the default foreground stayed on the built-in one.
     fn adopt_session_settings(&mut self) {
         let theme = self.theme;
-        let scrollback = self.settings.borrow().get(mt_core::Field::Scrollback).as_int();
+        let scrollback = self
+            .settings
+            .borrow()
+            .get(mt_core::Field::Scrollback)
+            .as_int();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -1351,16 +1433,32 @@ impl Renderer {
         match field {
             Field::Theme => self.set_theme(overlay::settings::theme_for(value)),
             Field::CommandGutter => {
-                flag(fx::BLOCKS, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+                flag(
+                    fx::BLOCKS,
+                    value.as_bool().unwrap_or(true),
+                    &mut self.flags_mask,
+                );
             }
             Field::BlockDepth => {
-                flag(fx::DEPTH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+                flag(
+                    fx::DEPTH,
+                    value.as_bool().unwrap_or(true),
+                    &mut self.flags_mask,
+                );
             }
             Field::MorphFx => {
-                flag(fx::MORPH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+                flag(
+                    fx::MORPH,
+                    value.as_bool().unwrap_or(true),
+                    &mut self.flags_mask,
+                );
             }
             Field::FlashFx => {
-                flag(fx::FLASH, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+                flag(
+                    fx::FLASH,
+                    value.as_bool().unwrap_or(true),
+                    &mut self.flags_mask,
+                );
             }
             Field::DecayFx => {
                 let enabled = value.as_bool().unwrap_or(true);
@@ -1373,7 +1471,11 @@ impl Renderer {
                 }
             }
             Field::BloomFx => {
-                flag(fx::BLOOM, value.as_bool().unwrap_or(true), &mut self.flags_mask);
+                flag(
+                    fx::BLOOM,
+                    value.as_bool().unwrap_or(true),
+                    &mut self.flags_mask,
+                );
             }
             // The six variant rows. `chip` is the row's own default when the file holds
             // a chip this build does not know (`SETTINGS.md` §7).
@@ -1567,16 +1669,14 @@ impl Renderer {
     }
 
     /// Applies U to every chrome measurement while leaving T's terminal cell untouched.
+    ///
+    /// Clamped to the row's own range and nothing else. This used to snap to a private
+    /// list of four stops — the chips `UI scale` was drawn as — so once the row became a
+    /// stepper, half its stops moved the settings window and left the terminal where it
+    /// was. The range lives in `mt-core`; a second copy here is a second answer.
     pub fn set_ui_scale(&mut self, ui_scale: f64) {
-        const STEPS: [f64; 4] = [0.9, 1.0, 1.15, 1.3];
-        let ui_scale = STEPS
-            .into_iter()
-            .min_by(|a, b| {
-                (a - ui_scale)
-                    .abs()
-                    .total_cmp(&(b - ui_scale).abs())
-            })
-            .unwrap_or(1.0);
+        let (min, max, _) = mt_core::settings::range(mt_core::Field::UiZoom);
+        let ui_scale = ui_scale.clamp(min, max);
         if (self.ui_zoom - ui_scale).abs() < f64::EPSILON {
             return;
         }
@@ -1650,8 +1750,7 @@ impl Renderer {
             }
         }
         let chrome = self.chrome_wanted();
-        let layout =
-            GridLayout::session(&self.atlas(), width_px, height_px, chrome, self.ui_zoom);
+        let layout = GridLayout::session(&self.atlas(), width_px, height_px, chrome, self.ui_zoom);
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
         {
@@ -1737,12 +1836,12 @@ impl Renderer {
                 if let Ok(list) = std::env::var("MT_SUBSTITUTE") {
                     self.allowed = detect::Allowed::from_list(&list);
                 }
-                // `MT_OVERLAY=palette|settings` opens a panel at startup, the same
-                // bring-up path as `MT_INPUT`: the overlay is keyboard-driven, and there
-                // is otherwise no way to see one from a headless run.
+                // `MT_OVERLAY=palette|find` opens a panel at startup, the same bring-up
+                // path as `MT_INPUT`: the overlay is keyboard-driven, and there is
+                // otherwise no way to see one from a headless run. Settings left this
+                // list when it became a window — `MT_SETTINGS_WINDOW=1` opens that.
                 match std::env::var("MT_OVERLAY").as_deref() {
                     Ok("palette") => self.overlay.toggle(overlay::Kind::Palette),
-                    Ok("settings") => self.overlay.toggle(overlay::Kind::Settings),
                     Ok("find") => self.overlay.toggle(overlay::Kind::Find),
                     Ok(other) => eprintln!("metalterm: no overlay named `{other}`"),
                     Err(_) => {}
@@ -1881,25 +1980,16 @@ impl Renderer {
         }
 
         let (col, live_row) = self.cursor_cell();
-        let view_row = cursor_view_row(
-            f64::from(live_row),
-            self.applied_scroll_lines,
-            layout.rows,
-        )
-        // A program can request composition while its live cursor is below a scrolled-back
-        // viewport. AppKit still needs a valid on-screen anchor, so use the bottom row.
-        .unwrap_or_else(|| f64::from(layout.rows.saturating_sub(1)));
+        let view_row = cursor_view_row(f64::from(live_row), self.applied_scroll_lines, layout.rows)
+            // A program can request composition while its live cursor is below a scrolled-back
+            // viewport. AppKit still needs a valid on-screen anchor, so use the bottom row.
+            .unwrap_or_else(|| f64::from(layout.rows.saturating_sub(1)));
         let row_index = view_row.floor().max(0.0) as usize;
         let y = self.rows.get(row_index).map_or_else(
             || layout.row_y(row_index.min(usize::from(u16::MAX)) as u16),
             |row| f64::from(row.y),
         );
-        [
-            layout.column_x(col),
-            y,
-            layout.cell_w,
-            layout.cell_h,
-        ]
+        [layout.column_x(col), y, layout.cell_w, layout.cell_h]
     }
 
     /// Whether the child is currently running the mouse.
@@ -1989,8 +2079,8 @@ impl Renderer {
             // halves cancel and nothing moves until the gap is spent — which is the whole
             // point of subtracting the gesture there.
             let anchor = self.feed_anchor_shift();
-            let delta = (self.scroll_shift - previous_shift) as f32
-                + (anchor - self.applied_anchor_shift);
+            let delta =
+                (self.scroll_shift - previous_shift) as f32 + (anchor - self.applied_anchor_shift);
             self.applied_anchor_shift = anchor;
             if delta != 0.0 {
                 for row in &mut self.rows {
@@ -2652,12 +2742,13 @@ impl Renderer {
         // The dock owns deletions from the hidden input row. Do not let those invisible
         // cell rewrites consume its physical Backspace/Delete permits before the chrome
         // pass can spawn the effect at the coordinates the user actually saw.
-        let input_rows = self.session.as_ref().and_then(|session| {
-            live_prompt_rows(session.term(), session.semantic_phase())
-        });
+        let input_rows = self
+            .session
+            .as_ref()
+            .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()));
         deletions.retain(|deletion| {
-            let dock_owns_row = input_rows
-                .is_some_and(|(first, last)| (first..=last).contains(&deletion.row));
+            let dock_owns_row =
+                input_rows.is_some_and(|(first, last)| (first..=last).contains(&deletion.row));
             !dock_owns_row && !self.row_is_hidden(deletion.row)
         });
         // Screen mutations alone never authorize this effect. Match at most one
@@ -2912,8 +3003,7 @@ impl Renderer {
             if output {
                 previous_output_block = row.block;
             }
-            let hidden =
-                continues_block && self.folded_blocks.contains(&row.block);
+            let hidden = continues_block && self.folded_blocks.contains(&row.block);
             let alpha = if hidden { 0 } else { 0xff };
             row.packed =
                 (row.packed & !row_flags::FOLD_ALPHA_MASK) | (alpha << row_flags::FOLD_ALPHA_SHIFT);
@@ -2952,8 +3042,7 @@ impl Renderer {
             .rows
             .iter()
             .find(|row| {
-                row.block == block
-                    && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
+                row.block == block && row.packed & u32::from(mt_core::row_flags::PROMPT) != 0
             })
             .map(|row| row.y);
         let Some(settled_y) = settled else {
@@ -3001,8 +3090,7 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some((first, last)) = live_prompt_rows(session.term(), session.semantic_phase())
-        else {
+        let Some((first, last)) = live_prompt_rows(session.term(), session.semantic_phase()) else {
             return;
         };
         // Every row of the live prompt, not just the one holding the text. With a bare
@@ -3041,7 +3129,11 @@ impl Renderer {
         // §1 `Seam`: a 2 px accent rule that grows at the fold line and fades —
         // `height 0 → 2 px`, `opacity 0 → 1 → 0`, 340 ms closing / 220 ms opening.
         self.fold_seam = (variant == variants::BlockFold::Seam).then(|| {
-            let span = (if transition.closing { SEAM_CLOSING } else { SEAM_OPENING }) * scale;
+            let span = (if transition.closing {
+                SEAM_CLOSING
+            } else {
+                SEAM_OPENING
+            }) * scale;
             let t = (elapsed / span.max(1e-4)).clamp(0.0, 1.0) as f32;
             // Opening runs the same keyframes reversed, so the rule collapses as the
             // content comes back rather than growing over it.
@@ -3056,8 +3148,10 @@ impl Renderer {
         let container_p = (elapsed / container).clamp(0.0, 1.0);
         // The container's own curve, unchanged: every variant shares this envelope and
         // differs only in how its rows behave inside it.
-        let container_p =
-            container_p * container_p * container_p * (container_p * (container_p * 6.0 - 15.0) + 10.0);
+        let container_p = container_p
+            * container_p
+            * container_p
+            * (container_p * (container_p * 6.0 - 15.0) + 10.0);
 
         // Rows animate in index order opening and reverse index order closing; only the
         // rows that actually move take part, so a fold at the bottom of a long scrollback
@@ -3067,21 +3161,22 @@ impl Renderer {
             .iter()
             .zip(&transition.to)
             .enumerate()
-            .filter(|(_, (from, to))| (from.y - to.y).abs() > f32::EPSILON || from.packed != to.packed)
+            .filter(|(_, (from, to))| {
+                (from.y - to.y).abs() > f32::EPSILON || from.packed != to.packed
+            })
             .map(|(index, _)| index)
             .collect();
         let count = moving.len();
-        let order: std::collections::HashMap<usize, usize> =
-            moving.iter().enumerate().map(|(rank, row)| (*row, rank)).collect();
+        let order: std::collections::HashMap<usize, usize> = moving
+            .iter()
+            .enumerate()
+            .map(|(rank, row)| (*row, rank))
+            .collect();
 
         self.rows.clear();
-        self.rows.extend(
-            transition
-                .from
-                .iter()
-                .zip(&transition.to)
-                .enumerate()
-                .map(|(index, (from, to))| {
+        self.rows
+            .extend(transition.from.iter().zip(&transition.to).enumerate().map(
+                |(index, (from, to))| {
                     let rank = order.get(&index).copied().unwrap_or(0);
                     let spec = variant.row(rank, count);
                     // §10: no per-element delay outlives its container's duration.
@@ -3098,12 +3193,14 @@ impl Renderer {
                     // two is what keeps a 300-row block reading as one motion.
                     let lerped = f64::from(from_alpha)
                         + (f64::from(to_alpha) - f64::from(from_alpha)) * container_p;
-                    let alpha = (lerped * f64::from(spec.from_alpha + (1.0 - spec.from_alpha) * eased as f32))
-                        .round()
-                        .clamp(0.0, 255.0) as u32;
+                    let alpha = (lerped
+                        * f64::from(spec.from_alpha + (1.0 - spec.from_alpha) * eased as f32))
+                    .round()
+                    .clamp(0.0, 255.0) as u32;
 
                     RowInfo {
-                        y: from.y + (to.y - from.y) * container_p as f32
+                        y: from.y
+                            + (to.y - from.y) * container_p as f32
                             + spec.offset[1] * (1.0 - eased as f32),
                         prev_y: from.y,
                         block: to.block,
@@ -3112,8 +3209,8 @@ impl Renderer {
                         dx: spec.offset[0] * (1.0 - eased as f32),
                         wipe: if spec.wipe { eased as f32 } else { 1.0 },
                     }
-                }),
-        );
+                },
+            ));
         self.slot_dirty.mark_row_info();
 
         // The container may finish before the last row does, so the transition ends on
@@ -3196,7 +3293,11 @@ impl Renderer {
             let cols = self.layout.cols;
             let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
             let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
-            let (start, end) = if a <= b { (anchor, head) } else { (head, anchor) };
+            let (start, end) = if a <= b {
+                (anchor, head)
+            } else {
+                (head, anchor)
+            };
             let color = Role::Accent.at(&self.theme, SELECTION_ALPHA);
             let cell_h = self.layout.cell_h as f32;
             // The run last pushed: where it sits in `overlays`, its span, and the y of
@@ -3253,8 +3354,7 @@ impl Renderer {
                 glyphs: Vec::new(),
             };
             {
-                let mut kit =
-                    Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
+                let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
                 for (index, &(row, col, len)) in self.matches.iter().enumerate() {
                     let Some(info) = self.rows.get(usize::from(row)) else {
                         continue;
@@ -3689,7 +3789,11 @@ impl Renderer {
         // §9: reduce motion collapses translate/scale to the opacity component, which the
         // shader reads off `durationScale > 0` plus its own per-variant branch. The scale
         // itself still has to reach zero when the slider does, so `off` is really off.
-        u.duration_scale = if self.motion_enabled { self.motion.scale } else { 0.0 };
+        u.duration_scale = if self.motion_enabled {
+            self.motion.scale
+        } else {
+            0.0
+        };
         u.newest_birth_ms = self.newest_birth_ms;
         // Activity is explicit rather than encoded as `commit_ms != 0`: zero is a valid
         // wrapping-clock timestamp at startup (and every 49 days).
@@ -3725,17 +3829,21 @@ impl Renderer {
         match self.slot_dirty.work(slot) {
             SlotWork::None => {}
             SlotWork::Everything => {
-                self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
-                self.text.write_instances(&self.ctx.gpu, slot, &self.cells)?;
+                self.text
+                    .write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
+                self.text
+                    .write_instances(&self.ctx.gpu, slot, &self.cells)?;
                 self.slot_dirty.clear(slot);
             }
             SlotWork::RowInfo => {
-                self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
+                self.text
+                    .write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
                 self.slot_dirty.clear_row_info(slot);
             }
             SlotWork::Rows { row_info } => {
                 if row_info {
-                    self.text.write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
+                    self.text
+                        .write_rows_for_slot(&self.ctx.gpu, slot, &self.rows)?;
                     self.slot_dirty.clear_row_info(slot);
                 }
                 // Lent out rather than borrowed: the upload needs `&mut self.text` while
@@ -3854,8 +3962,7 @@ impl Renderer {
         // treating the two as the same thing disabled both its blink and its wakeups.
         let dock_is_input = self.dock_is_input();
         let grid_caret_on_screen =
-            cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows)
-                .is_some();
+            cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows).is_some();
         let terminal_cursor_visible = self.session.as_ref().is_none_or(Session::cursor_visible);
         let blink_active = cursor_blink_active(
             self.cursor_blink,
@@ -4005,6 +4112,15 @@ impl Renderer {
         let atlas = Rc::clone(&self.atlas_handle.atlas);
         let mut atlas = atlas.borrow_mut();
 
+        if self.settings_screen {
+            // No header band, no status bar, no dock. Neither of the first two consults
+            // `session`, so without this gate the settings window — which has no session
+            // at all — would paint a terminal's chrome over its own titlebar.
+            self.draw_settings_screen(&mut atlas);
+            self.chrome_dirty = false;
+            return;
+        }
+
         // The status bar is chrome, not overlay content — it draws whether or not the
         // settings panel is open, so it comes before the early return the panel used to
         // gate everything on.
@@ -4031,8 +4147,24 @@ impl Renderer {
         }
     }
 
+    /// The settings screen, filling the window.
+    ///
+    /// No scrim and no open curve: the window manager owns both, which is why the panel's
+    /// inset and corner radius went with them. The metrics pass 1.0 for the cell size
+    /// because this screen has never read the grid — that is what let it move out of the
+    /// overlay unchanged.
+    fn draw_settings_screen(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let rect = self.settings_rect();
+        let ui_scale = self.layout.scale * self.layout.ui_scale;
+        let m = Metrics::new(ui_scale, 1.0, 1.0)
+            .with_device_scale(self.layout.scale)
+            .with_zoom(self.layout.ui_scale);
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        self.overlay.settings.draw(&mut kit, rect, 1.0);
+    }
+
     /// `SESSION.md` §7. Draws into `self.top`, the same arbitrary-x chrome layer the
-    /// settings overlay uses, so it needs no second GPU sync path.
+    /// overlay and the settings screen use, so it needs no second GPU sync path.
     /// The divider under the header band.
     ///
     /// The blueprint lifts the titlebar one surface step above the feed (`--bgUp`) and
@@ -4129,15 +4261,19 @@ impl Renderer {
         let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        let geometry = crate::elements::dock::draw(&mut kit, rect, &crate::elements::dock::Dock {
-            command,
-            cursor,
-            suggestion,
-            now_ms: self.dock_keypress_birth_ms,
-            echo: self.dock_echo,
-            typed: self.dock_typed,
-            committing: self.commit_active,
-        });
+        let geometry = crate::elements::dock::draw(
+            &mut kit,
+            rect,
+            &crate::elements::dock::Dock {
+                command,
+                cursor,
+                suggestion,
+                now_ms: self.dock_keypress_birth_ms,
+                echo: self.dock_echo,
+                typed: self.dock_typed,
+                committing: self.commit_active,
+            },
+        );
         self.dock_geometry = Some(geometry);
         self.dock_caret_birth_ms = now_ms;
         self.spawn_input_decay(atlas, &geometry, now_ms, now);
@@ -4189,8 +4325,13 @@ impl Renderer {
             return;
         }
         let viewport = self.layout.viewport;
-        let layout =
-            GridLayout::session(&self.atlas(), viewport[0], viewport[1], wanted, self.ui_zoom);
+        let layout = GridLayout::session(
+            &self.atlas(),
+            viewport[0],
+            viewport[1],
+            wanted,
+            self.ui_zoom,
+        );
         write_column_buckets(&layout, &mut self.column_buckets);
         self.layout = layout;
         self.mark_dirty();
@@ -4249,7 +4390,10 @@ impl Renderer {
 
     /// The chrome the current session state calls for.
     fn chrome_wanted(&self) -> Chrome {
-        Chrome { dock: self.dock_is_input(), alt: self.alt_screen() }
+        Chrome {
+            dock: self.dock_is_input(),
+            alt: self.alt_screen(),
+        }
     }
 
     /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
@@ -4350,10 +4494,14 @@ impl Renderer {
         // Element labels and captions sit over their own geometry, and over the blank
         // grid rows the object reserved — there is no cell text under them to fight.
         if !self.elements.glyphs.is_empty() {
-            let ui = UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost, self.clock.time_ms());
-            draw_calls +=
-                self.text
-                    .encode_ui_text(&enc, slot, self.elements.glyphs.len(), &ui);
+            let ui = UiTextUniforms::new(
+                self.layout.viewport,
+                uniforms.gamma_boost,
+                self.clock.time_ms(),
+            );
+            draw_calls += self
+                .text
+                .encode_ui_text(&enc, slot, self.elements.glyphs.len(), &ui);
         }
 
         // Decay also owns input-dock particles, and the shared caret can be in the dock;
@@ -4392,7 +4540,11 @@ impl Renderer {
             // §4's chip reaches the chrome layer, because the input dock is drawn there
             // and the input is what Keypress is about. §9's Reduce Motion collapses the
             // scale to zero, which is what makes `off` really off.
-            let scale = if self.motion_enabled { self.motion.scale } else { 0.0 };
+            let scale = if self.motion_enabled {
+                self.motion.scale
+            } else {
+                0.0
+            };
             let cell_w = self.dock_geometry.map_or(0.0, |g| g.cell);
             let ui = UiTextUniforms::new(
                 self.layout.viewport,
@@ -4442,9 +4594,7 @@ impl Renderer {
     /// True while any particle is still alive, so the pass can be skipped entirely
     /// once the last one has faded.
     fn decay_live(&self, now: f64) -> bool {
-        self.motion_enabled
-            && self.flags_mask & fx::DECAY != 0
-            && now < self.decay.live_until
+        self.motion_enabled && self.flags_mask & fx::DECAY != 0 && now < self.decay.live_until
     }
 
     /// Turns the terminal's deletions into decay bursts.
@@ -4533,11 +4683,7 @@ impl Renderer {
         }
 
         const MAX_DECAY_CHARS: usize = 8;
-        if dock_is_input
-            && !gone.is_empty()
-            && added == 0
-            && gone.len() <= MAX_DECAY_CHARS
-        {
+        if dock_is_input && !gone.is_empty() && added == 0 && gone.len() <= MAX_DECAY_CHARS {
             self.dock_removed
                 .extend(gone.into_iter().enumerate().map(|(n, ch)| (ch, head + n)));
         }
@@ -4917,10 +5063,7 @@ mod selection_tests {
     /// A renderer with a real layout and a selection set, returning the band's own
     /// instances — the accent-coloured ones — in draw order, with the row height they
     /// were measured against.
-    fn selection_band(
-        anchor: (u16, u16),
-        head: (u16, u16),
-    ) -> Option<(Vec<ShapeInstance>, f32)> {
+    fn selection_band(anchor: (u16, u16), head: (u16, u16)) -> Option<(Vec<ShapeInstance>, f32)> {
         selection_band_with(anchor, head, |_| {})
     }
 
@@ -4979,7 +5122,11 @@ mod selection_tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        assert_eq!(band.len(), 3, "a partial head, a full middle, a partial tail");
+        assert_eq!(
+            band.len(),
+            3,
+            "a partial head, a full middle, a partial tail"
+        );
         assert_eq!(
             band[0].square_corners,
             corners::BOTTOM_LEFT | corners::BOTTOM_RIGHT,
@@ -5053,7 +5200,12 @@ mod selection_tests {
     }
 
     fn grid(line: &str) -> StaticGrid {
-        StaticGrid::new(&[line.to_string()], line.chars().count() as u16, 1, 0xFFFFFFFF)
+        StaticGrid::new(
+            &[line.to_string()],
+            line.chars().count() as u16,
+            1,
+            0xFFFFFFFF,
+        )
     }
 
     fn word(line: &str, col: u16) -> String {
@@ -5105,7 +5257,10 @@ mod selection_tests {
     fn a_path_and_a_host_stay_whole() {
         assert_eq!(word("see src/main.rs:42 for it", 8), "src/main.rs:42");
         assert_eq!(word("ssh alex@host.example -p 22", 6), "alex@host.example");
-        assert_eq!(word("cd ~/Documents/metal-terminal", 5), "~/Documents/metal-terminal");
+        assert_eq!(
+            word("cd ~/Documents/metal-terminal", 5),
+            "~/Documents/metal-terminal"
+        );
     }
 
     #[test]
@@ -5138,7 +5293,6 @@ mod selection_tests {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5167,7 +5321,10 @@ mod tests {
             "the gutter is on off the alternate screen"
         );
 
-        renderer.layout.chrome = Chrome { dock: false, alt: true };
+        renderer.layout.chrome = Chrome {
+            dock: false,
+            alt: true,
+        };
         assert_eq!(
             renderer.uniforms().flags_mask & fx::BLOCKS,
             0,
@@ -5178,6 +5335,50 @@ mod tests {
             0,
             "the user's own settings.fx.blocks chip must survive"
         );
+    }
+
+    /// Every stop `UI scale` offers has to move the terminal's chrome.
+    ///
+    /// `set_ui_scale` used to snap to a private list of four — the chips the row was once
+    /// drawn as. When the row became a stepper over tenths, `1.1` and `1.2` both landed on
+    /// `1.15`: the settings window resized and the terminal behind it did not, so two
+    /// surfaces meant to scale together drifted apart at exactly those two stops.
+    #[test]
+    fn every_stop_the_settings_row_offers_reaches_the_chrome() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1600.0, 1000.0, 2.0);
+
+        let (min, max, step) = mt_core::settings::range(mt_core::Field::UiZoom);
+        let mut stop = min;
+        let mut seen: Vec<(f64, f64)> = Vec::new();
+        while stop <= max + step / 2.0 {
+            renderer.set_ui_scale(stop);
+            assert!(
+                (renderer.ui_zoom - stop).abs() < 1e-9,
+                "{stop} was quantised to {}",
+                renderer.ui_zoom
+            );
+            seen.push((stop, renderer.layout.chrome_top));
+            stop += step;
+        }
+
+        // And each one is a different chrome, not merely a different number held.
+        for pair in seen.windows(2) {
+            let [(a, top_a), (b, top_b)] = pair else {
+                continue;
+            };
+            assert!(
+                top_b > top_a,
+                "{a} and {b} draw the same chrome ({top_a} pt)"
+            );
+        }
     }
 
     /// The old `sync_dock_band` recovered the reserved state by measuring `chrome_bottom`
@@ -5217,7 +5418,10 @@ mod tests {
             renderer.chrome_wanted(),
             "sync_chrome left the layout disagreeing with the session"
         );
-        assert!(renderer.layout.rows > before, "releasing the dock's band must add rows");
+        assert!(
+            renderer.layout.rows > before,
+            "releasing the dock's band must add rows"
+        );
 
         // Already in sync: the second call must be a no-op rather than a second regrid.
         let rows = renderer.layout.rows;
@@ -5244,13 +5448,18 @@ mod tests {
             },
             1.0,
         );
-        let idle =
-            crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
-        assert!(alt.cols > idle.cols, "the program did not get the padding back");
+        let idle = crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+        assert!(
+            alt.cols > idle.cols,
+            "the program did not get the padding back"
+        );
         assert!(alt.pad_x < alt.cell_w);
 
         term.advance(b"\x1b[?1049l", 1000);
-        assert!(!term.is_alternate_screen(), "1049l did not restore the primary screen");
+        assert!(
+            !term.is_alternate_screen(),
+            "1049l did not restore the primary screen"
+        );
         // And the geometry comes back exactly. Compared against a dockless layout rather
         // than `idle`, so the dock axis cannot stand in for the padding axis here.
         let back = crate::grid::GridLayout::session(
@@ -5287,10 +5496,12 @@ mod tests {
             !dock_owns_input(&running, SemanticPhase::Output),
             "a command is running: the dock has no caret to draw"
         );
-        assert!(!running.is_alternate_screen(), "and yet no program owns the screen");
+        assert!(
+            !running.is_alternate_screen(),
+            "and yet no program owns the screen"
+        );
 
-        let idle =
-            crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+        let idle = crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
         let output = crate::grid::GridLayout::session(
             &a,
             1600.0,
@@ -5301,9 +5512,15 @@ mod tests {
             },
             1.0,
         );
-        assert_eq!(output.pad_x, idle.pad_x, "output must not move the window padding");
+        assert_eq!(
+            output.pad_x, idle.pad_x,
+            "output must not move the window padding"
+        );
         assert_eq!(output.cols, idle.cols, "nor the column count");
-        assert!(output.rows > idle.rows, "but the dock's band does come back as rows");
+        assert!(
+            output.rows > idle.rows,
+            "but the dock's band does come back as rows"
+        );
     }
 
     #[test]
@@ -5466,7 +5683,10 @@ mod tests {
 
         // Run it. The buffer is cleared as the line editor hands the command over.
         term.advance(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07hello\r\n", 0);
-        assert!(!dock_owns_input(&term, term.semantic_phase()), "a command is running");
+        assert!(
+            !dock_owns_input(&term, term.semantic_phase()),
+            "a command is running"
+        );
 
         // Second prompt: `A` still arrives — it hangs off `precmd`, which no theme takes
         // away — but `B` does not, because `PROMPT` was rebuilt without it.
@@ -5492,7 +5712,10 @@ mod tests {
         assert!(!dock_owns_input(&term, term.semantic_phase()));
 
         // Back out of it, and back to a prompt.
-        term.advance(b"\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07\x1b]7784;buf;0;\x07", 0);
+        term.advance(
+            b"\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07\x1b]7784;buf;0;\x07",
+            0,
+        );
         assert!(dock_owns_input(&term, term.semantic_phase()));
     }
 
@@ -5536,7 +5759,12 @@ mod tests {
             renderer.motion.keypress = variant;
             renderer.session = Some(session);
             renderer.diff_dock_text();
-            renderer.session.as_mut().unwrap().term_mut().advance(&report(after), 0);
+            renderer
+                .session
+                .as_mut()
+                .unwrap()
+                .term_mut()
+                .advance(&report(after), 0);
             renderer.diff_dock_text();
             Some((renderer.dock_echo, renderer.dock_typed))
         };
@@ -5546,7 +5774,11 @@ mod tests {
             return;
         };
         // Eight of the nine animate the glyph itself, so the entrance is what is armed.
-        assert_eq!(one, (None, Some(2)), "a typed character must take §4's entrance");
+        assert_eq!(
+            one,
+            (None, Some(2)),
+            "a typed character must take §4's entrance"
+        );
 
         // `Echo` is the one that animates a *duplicate* and leaves the glyph alone, §6
         // being explicit that the character lands in the same frame as the key.
@@ -5556,7 +5788,10 @@ mod tests {
         );
 
         // Inserted into the middle, not only appended: `ec|h|o`.
-        assert_eq!(echo(variants::Keypress::Rise, "eco", "echo").unwrap().1, Some(2));
+        assert_eq!(
+            echo(variants::Keypress::Rise, "eco", "echo").unwrap().1,
+            Some(2)
+        );
 
         let none = (None, None);
         assert_eq!(
@@ -5603,20 +5838,32 @@ mod tests {
             eprintln!("no shell; skipping");
             return;
         };
-        let report = |text: &str| {
-            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
-        };
+        let report =
+            |text: &str| format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
         session.term_mut().advance(b"\x1b]133;A\x07", 0);
         session.term_mut().advance(&report("echo hi"), 0);
         renderer.session = Some(session);
         renderer.diff_dock_text();
-        assert!(renderer.dock_is_input(), "the dock is not the input surface");
+        assert!(
+            renderer.dock_is_input(),
+            "the dock is not the input surface"
+        );
 
         // One Backspace.
-        renderer.session.as_mut().unwrap().term_mut().advance(&report("echo h"), 0);
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(&report("echo h"), 0);
         renderer.diff_dock_text();
         assert_eq!(renderer.dock_removed, vec![('i', 6)]);
         renderer.input_decay.arm(1.0);
+        // Set explicitly, not inherited. `Renderer::new` reads the settings file, so a
+        // developer who has turned decay off in the app made this test fail on their
+        // machine and nowhere else.
+        renderer.flags_mask |= fx::DECAY;
+        renderer.motion_enabled = true;
 
         // Draw the dock, which is where the scatter is spawned from — it needs the pen
         // and the face the character was actually drawn with.
@@ -5627,7 +5874,10 @@ mod tests {
             renderer.draw_input_dock(&mut atlas, 1.0);
         }
         let spawned = &renderer.decay.particles()[before..];
-        assert!(!spawned.is_empty(), "the deleted character scattered nothing");
+        assert!(
+            !spawned.is_empty(),
+            "the deleted character scattered nothing"
+        );
         assert!(
             renderer.dock_removed.is_empty(),
             "the removal was not spent, so it would scatter again next repaint"
@@ -5654,7 +5904,10 @@ mod tests {
         );
 
         // And the pool was told to keep drawing for as long as they live.
-        assert!(renderer.decay.live_until > 1.0, "the pool was not kept alive");
+        assert!(
+            renderer.decay.live_until > 1.0,
+            "the pool was not kept alive"
+        );
     }
 
     /// `zle-line-finish` clears the reported buffer before preexec emits OSC 133 C. The
@@ -5676,18 +5929,26 @@ mod tests {
             eprintln!("no shell; skipping");
             return;
         };
-        let report = |text: &str| {
-            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
-        };
+        let report =
+            |text: &str| format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
         session.term_mut().advance(b"\x1b]133;A\x07", 0);
         session.term_mut().advance(&report("git"), 0);
         renderer.session = Some(session);
         renderer.diff_dock_text();
 
         // This is the real race: the line-finish report is drawable before C arrives.
-        renderer.session.as_mut().unwrap().term_mut().advance(&report(""), 0);
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(&report(""), 0);
         renderer.diff_dock_text();
-        assert_eq!(renderer.dock_removed.len(), 3, "the setup did not see the clear");
+        assert_eq!(
+            renderer.dock_removed.len(),
+            3,
+            "the setup did not see the clear"
+        );
 
         let before = renderer.decay.particles().len();
         let atlas = Rc::clone(&renderer.atlas_handle.atlas);
@@ -5700,7 +5961,10 @@ mod tests {
             before,
             "Enter spawned input Decay without a physical deletion key"
         );
-        assert!(renderer.dock_removed.is_empty(), "the rejected clear stayed pending");
+        assert!(
+            renderer.dock_removed.is_empty(),
+            "the rejected clear stayed pending"
+        );
     }
 
     /// The decay is driven by what left the *buffer*, not by cells changing on screen —
@@ -5728,7 +5992,12 @@ mod tests {
             renderer.session = Some(session);
             renderer.diff_dock_text();
 
-            renderer.session.as_mut().unwrap().term_mut().advance(&report(after), 0);
+            renderer
+                .session
+                .as_mut()
+                .unwrap()
+                .term_mut()
+                .advance(&report(after), 0);
             renderer.diff_dock_text();
             Some(renderer.dock_removed.clone())
         };
@@ -5740,16 +6009,23 @@ mod tests {
         assert_eq!(one, vec![('i', 6)], "one Backspace scatters one character");
 
         // `Ctrl+W` over a short word is still an edit.
-        assert_eq!(removed("echo hi", "echo ").unwrap(), vec![('h', 5), ('i', 6)]);
+        assert_eq!(
+            removed("echo hi", "echo ").unwrap(),
+            vec![('h', 5), ('i', 6)]
+        );
 
         // `↑` through history replaces the line. Detonating a recalled command into
         // particles is noise, and noise proportional to how long that command was.
         assert!(
-            removed("echo hi", "cargo build --release --workspace").unwrap().is_empty(),
+            removed("echo hi", "cargo build --release --workspace")
+                .unwrap()
+                .is_empty(),
             "a recalled command was blown apart"
         );
         assert!(
-            removed("cargo build --release --workspace", "").unwrap().is_empty(),
+            removed("cargo build --release --workspace", "")
+                .unwrap()
+                .is_empty(),
             "a killed line was blown apart"
         );
 
@@ -5795,7 +6071,11 @@ mod tests {
         );
 
         let prompt_line = term.command_blocks().back().unwrap().prompt_start.line;
-        assert_eq!(term.viewport_row(prompt_line), None, "the setup did not scroll");
+        assert_eq!(
+            term.viewport_row(prompt_line),
+            None,
+            "the setup did not scroll"
+        );
         let cursor_row = term.viewport_row(term.cursor_line()).unwrap();
         assert_eq!(
             live_prompt_rows(&term, SemanticPhase::Input),
@@ -5818,7 +6098,11 @@ mod tests {
             110,
         );
 
-        assert_eq!(term.cursor().1, 0, "the setup did not restore the ZLE cursor");
+        assert_eq!(
+            term.cursor().1,
+            0,
+            "the setup did not restore the ZLE cursor"
+        );
         assert_eq!(term.state.screen.content_rows(), 3);
         assert_eq!(feed_used_rows(&term), 3);
         assert_ne!(feed_anchor_rows(&term), anchor_before);
@@ -5902,7 +6186,10 @@ mod tests {
 
         let cell = renderer.layout.cell_h;
         let history = renderer.scrollback_lines();
-        assert!(history > 2.0, "the setup produced no history to scroll into");
+        assert!(
+            history > 2.0,
+            "the setup produced no history to scroll into"
+        );
         let gap = f64::from(renderer.feed_anchor_shift());
         assert!(gap > 2.0 * cell, "the setup left no anchor gap to spend");
 
@@ -6050,7 +6337,9 @@ mod tests {
                 .map_or(String::new(), |line| line.text().to_string())
         };
 
-        if !settle(&mut renderer, &mut now, &|renderer| live(renderer).is_some()) {
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            live(renderer).is_some()
+        }) {
             eprintln!("the shell never reported a prompt; skipping");
             return;
         }
@@ -6060,7 +6349,9 @@ mod tests {
             live(renderer).is_some_and(|(_, last)| last + 1 == renderer.layout.rows)
         });
         renderer.send_input(b"git st", now, false);
-        if !settle(&mut renderer, &mut now, &|renderer| buffer(renderer) == "git st") {
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            buffer(renderer) == "git st"
+        }) {
             eprintln!("the shell never reported the typed prefix; skipping");
             return;
         }
@@ -6137,20 +6428,29 @@ mod tests {
                 .map_or(0, |session| session.term().state.screen.content_rows())
         };
         let high_line = |renderer: &Renderer| {
-            renderer.session.as_ref().map_or(0, |session| session.term().high_line())
+            renderer
+                .session
+                .as_ref()
+                .map_or(0, |session| session.term().high_line())
         };
 
-        if !settle(&mut renderer, &mut now, &|renderer| content_rows(renderer) > 0) {
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            content_rows(renderer) > 0
+        }) {
             eprintln!("the shell never reached a prompt; skipping");
             return;
         }
         renderer.send_input(b"seq 1 200\r", now, false);
-        if !settle(&mut renderer, &mut now, &|renderer| renderer.scrollback_lines() > 20.0) {
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            renderer.scrollback_lines() > 20.0
+        }) {
             eprintln!("the shell produced no scrollback in time; skipping");
             return;
         }
         renderer.send_input(b"clear\r", now, false);
-        if !settle(&mut renderer, &mut now, &|renderer| content_rows(renderer) == 1) {
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            content_rows(renderer) == 1
+        }) {
             eprintln!("`clear` did not leave a one-line screen; skipping");
             return;
         }
@@ -6158,12 +6458,18 @@ mod tests {
         // The frame path is what normally retires a feed; there are no frames here, so
         // finish it by hand and the reading below is this command's own lift.
         renderer.scroll.advance(10.0);
-        assert_eq!(renderer.scroll.feed_offset(), 0.0, "the feed did not settle");
+        assert_eq!(
+            renderer.scroll.feed_offset(),
+            0.0,
+            "the feed did not settle"
+        );
         let gap_before = renderer.feed_anchor_shift();
         let high_before = high_line(&renderer);
 
         renderer.send_input(b"echo one\r", now, false);
-        if !settle(&mut renderer, &mut now, &|renderer| content_rows(renderer) > 1) {
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            content_rows(renderer) > 1
+        }) {
             eprintln!("the shell printed nothing in time; skipping");
             return;
         }
@@ -6239,7 +6545,12 @@ mod tests {
                 .to_string()
         }
         let caret_line = |renderer: &Renderer| {
-            renderer.session.as_ref().expect("no session").term().cursor_line()
+            renderer
+                .session
+                .as_ref()
+                .expect("no session")
+                .term()
+                .cursor_line()
         };
 
         let history = renderer.scrollback_lines();
@@ -6259,8 +6570,16 @@ mod tests {
             "the regrid truncated scrollback: {history} lines before, {} after",
             renderer.scrollback_lines()
         );
-        assert_eq!(caret_line(&renderer), line, "the regrid moved the line under the caret");
-        assert_eq!(row_above_caret(&renderer), above, "the regrid reflowed the row above it");
+        assert_eq!(
+            caret_line(&renderer),
+            line,
+            "the regrid moved the line under the caret"
+        );
+        assert_eq!(
+            row_above_caret(&renderer),
+            above,
+            "the regrid reflowed the row above it"
+        );
         assert!(
             renderer.cursor_cell().1 < renderer.layout.rows,
             "the caret was left outside the grid"
@@ -6446,7 +6765,11 @@ mod tests {
         );
         let mut out = Vec::new();
         search_for(&grid, "en", 12, 2, MAX_MATCHES, &mut out);
-        assert_eq!(out, vec![(0, 1, 2)], "one run, at row 0 column 1, two cells long");
+        assert_eq!(
+            out,
+            vec![(0, 1, 2)],
+            "one run, at row 0 column 1, two cells long"
+        );
     }
 
     /// Buffer search has always been case-insensitive; moving onto `matchRun` must not
@@ -6556,7 +6879,10 @@ mod tests {
         assert_eq!(with(variants::Keypress::Heat, 0.0), 0.0);
         assert_eq!(with(variants::Keypress::Off, 1.0), 0.0);
 
-        let rewrite = BatchAnimations { short_morph: true, ..Default::default() };
+        let rewrite = BatchAnimations {
+            short_morph: true,
+            ..Default::default()
+        };
         assert_eq!(
             animation_duration(rewrite, 0, true, MotionVariants::default()),
             0.0,
@@ -6578,7 +6904,11 @@ mod tests {
         assert_eq!(cursor_view_row(10.0, 0, 24), Some(10.0));
         assert_eq!(cursor_view_row(10.0, 5, 24), Some(15.0));
         assert_eq!(cursor_view_row(10.0, 13, 24), Some(23.0));
-        assert_eq!(cursor_view_row(10.0, 14, 24), None, "scrolled past the bottom");
+        assert_eq!(
+            cursor_view_row(10.0, 14, 24),
+            None,
+            "scrolled past the bottom"
+        );
     }
 
     /// The caret's row is animated, so it arrives fractional. The offset must ride on
@@ -6605,6 +6935,9 @@ mod tests {
             animation_duration(animations, fx::ALL, false, motion),
             FLASH_DURATION
         );
-        assert_eq!(animation_duration(animations, fx::MORPH, false, motion), 0.0);
+        assert_eq!(
+            animation_duration(animations, fx::MORPH, false, motion),
+            0.0
+        );
     }
 }

@@ -10,10 +10,18 @@
 //!    setting this build applies; there is no greyed-out row, because §1.3 says an
 //!    absent row is better than a dead one.
 //!
-//! It is an overlay rather than the window §1 asks for. That deviation, and why, is in
-//! the plan's §2.1.
+//! It is the window §1 asks for. It was an overlay until 2026-08-12, because the user
+//! wanted the screen reachable from the palette and that outranked the spec; the
+//! requirement is unchanged and still met, by `ShellAction::OpenSettings`. Plan:
+//! `docs/superpowers/plans/2026-08-12-settings-window.md`.
+//!
+//! Nothing here knows it is in a window. The screen draws through the [`Kit`] into a rect
+//! it is handed, and its metrics pass 1.0 for the cell size — it has never read the grid,
+//! which is what let it move out of the overlay without an edit.
 
-use mt_core::settings::{Apply, Field, Section, Value};
+use mt_core::settings::{
+    Apply, Control, Field, Section, Value, choices, control_of, format_value, max_value, range,
+};
 use mt_core::{THEMES, Theme};
 
 use crate::elements::kit::{Kit, Rect, Role, with_alpha};
@@ -22,16 +30,20 @@ use super::controls;
 use super::palette::swatches;
 use super::{Action, Key, KeyOutcome, Mods};
 
-/// §2's window, as a panel. Capped so it never grows past the design's own frame.
-/// §2: the window is capped at 1180 × 800.
-const PANEL_MAX_W_PT: f64 = 1180.0;
-const PANEL_MAX_H_PT: f64 = 800.0;
-const PANEL_INSET_PT: f64 = 16.0;
+/// The corner the body is drawn with, matching the window's own.
+///
+/// §2's 1180 × 800 cap left with the panel: it is the window's `contentMaxSize` now
+/// (`mt-shell::settings_window`), because a window is sized by its frame rather than by a
+/// rect it centres inside a viewport.
 const PANEL_RADIUS_PT: f64 = 15.0;
 
 /// §2's metrics, as the reference sets them.
 const TITLEBAR_H_PT: f64 = 48.0;
 const TITLEBAR_PAD_X_PT: f64 = 16.0;
+/// Where the title run starts, measured against the real close/minimise/zoom buttons: they
+/// end ~62 pt from the window's left edge, and this leaves them a gap. §2 drew the panel
+/// with no buttons in it, so its 16 pt pad put the word under them.
+const TITLEBAR_TRAFFIC_INSET_PT: f64 = 78.0;
 const TITLEBAR_GAP_PT: f64 = 14.0;
 const FOOTER_H_PT: f64 = 28.0;
 const FOOTER_PAD_X_PT: f64 = 16.0;
@@ -74,16 +86,6 @@ const CHIP_ROW_GAP_PT: f64 = 6.0;
 pub struct Change {
     pub field: Field,
     pub value: Value,
-}
-
-/// Which control a row draws with (§4's vocabulary).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Control {
-    Cards,
-    Toggle,
-    Chips,
-    Slider,
-    Stepper,
 }
 
 /// What a click landed on.
@@ -171,7 +173,7 @@ impl SettingsUi {
 
     // ---- input (§9) ---------------------------------------------------------
 
-    pub(super) fn key(&mut self, key: Key, mods: Mods) -> (KeyOutcome, Option<Action>) {
+    pub(crate) fn key(&mut self, key: Key, mods: Mods) -> (KeyOutcome, Option<Action>) {
         // §9: `⌘⇧R` resets the visible section.
         if mods.command && mods.shift && key == Key::Char('r') {
             return (
@@ -210,6 +212,21 @@ impl SettingsUi {
             Key::Char(' ') | Key::Enter => (KeyOutcome::Consumed, self.activate()),
             _ => (KeyOutcome::PassThrough, None),
         }
+    }
+
+    /// Puts a row's section heading at the top of the content column.
+    ///
+    /// `row_extent` is in document points with the scroll already taken out, so its `top`
+    /// *is* the scroll value that lands the row at the column top; backing off by the
+    /// eyebrow's own height lands the heading instead, which is what the sidebar is
+    /// pointing at. A no-op before the first frame, like [`Self::follow_focus`]: nothing
+    /// has been laid out to scroll to.
+    fn scroll_to_row(&mut self, row: usize) {
+        let Some(&(top, _)) = self.row_extent.get(row) else {
+            return;
+        };
+        let max = (self.content_pt - self.window_pt).max(0.0);
+        self.scroll = (top - SECTION_HEAD_H_PT).clamp(0.0, max);
     }
 
     fn move_focus(&mut self, direction: isize) {
@@ -303,7 +320,7 @@ impl SettingsUi {
         self.nudge(1)
     }
 
-    pub(super) fn click(&mut self, point: [f64; 2], _panel: Rect, _scale: f64) -> Option<Action> {
+    pub(crate) fn click(&mut self, point: [f64; 2], _panel: Rect, _scale: f64) -> Option<Action> {
         // Copied out: the arms below take `&mut self`, and a slider needs the rect it
         // was hit in to turn an x into a value.
         let (target, rect) = self
@@ -315,12 +332,14 @@ impl SettingsUi {
             Target::Section(section) => {
                 // The sidebar is a filter over one document (§3): picking a section
                 // scrolls to it rather than swapping a page.
-                self.focus = self
-                    .rows
-                    .iter()
-                    .position(|field| field.section() == section)
-                    .unwrap_or(self.focus);
-                self.scroll = 0.0;
+                //
+                // It set `scroll = 0` instead, which is the top of the *document*, not of
+                // the section — so every pick below Appearance moved the focus, lit the
+                // sidebar row, and showed the wrong rows.
+                if let Some(index) = self.rows.iter().position(|f| f.section() == section) {
+                    self.focus = index;
+                    self.scroll_to_row(index);
+                }
                 None
             }
             Target::Choice(field, index) => {
@@ -378,18 +397,14 @@ impl SettingsUi {
     /// document off the top of the panel and leave an empty column with no way back but
     /// `Home`. Before the first draw the bound is zero, which is also right: there is
     /// nothing laid out to scroll.
-    pub(super) fn scroll(&mut self, lines: f64) {
+    pub(crate) fn scroll(&mut self, lines: f64) {
         let max = (self.content_pt - self.window_pt).max(0.0);
         self.scroll = (self.scroll - lines * MIN_TARGET_PT).clamp(0.0, max);
     }
 
-    pub(super) fn advance(&mut self, _dt: f64) -> bool {
-        false
-    }
-
     // ---- drawing ------------------------------------------------------------
 
-    pub(super) fn draw(&mut self, kit: &mut Kit, panel: Rect, opacity: f64) {
+    pub(crate) fn draw(&mut self, kit: &mut Kit, panel: Rect, opacity: f64) {
         let scale = kit.metrics().scale;
         let device_scale = kit.metrics().device_scale;
         let theme = *kit.theme();
@@ -420,7 +435,7 @@ impl SettingsUi {
         );
         controls::rule(kit, panel.x, panel.y + height, panel.w, opacity as f32);
 
-        let mut x = panel.x + TITLEBAR_PAD_X_PT * scale;
+        let mut x = panel.x + TITLEBAR_TRAFFIC_INSET_PT * scale;
         let (baseline, line) = kit.text_metrics(controls::TITLE_PT, controls::WEIGHT_MEDIUM);
         let y = panel.y + (height - line) / 2.0 + baseline;
         x += kit.text(
@@ -553,10 +568,15 @@ impl SettingsUi {
         let mut index = 0;
         for (ordinal, section) in Section::ALL.into_iter().enumerate() {
             if ordinal > 0 {
-                controls::rule(kit, left, y + SECTION_GAP_PT * scale / 2.0, width, opacity as f32);
+                // Culled like everything else in the column. It was not, so a scrolled
+                // document drew its separators across the titlebar and the footer.
+                let rule_y = y + SECTION_GAP_PT * scale / 2.0;
+                if rule_y >= top - 0.5 && rule_y < bottom {
+                    controls::rule(kit, left, rule_y, width, opacity as f32);
+                }
                 y += SECTION_GAP_PT * scale;
             }
-            if y > top - SECTION_HEAD_H_PT * scale && y < bottom {
+            if y >= top - 0.5 && y < bottom {
                 self.draw_section_head(kit, section, left, y, opacity, scale);
             }
             y += SECTION_HEAD_H_PT * scale;
@@ -617,7 +637,7 @@ impl SettingsUi {
                 }
                 let height = self.card_grid_height(kit, width, scale);
                 self.note_extent(row, y, height, top, scale);
-                if y + height > top - height && y < bottom {
+                if y >= top - 0.5 && y < bottom {
                     let value = self.settings.borrow().get(field);
                     self.draw_cards(kit, &value, left, y, width, opacity, scale, row == self.focus);
                 }
@@ -628,7 +648,7 @@ impl SettingsUi {
             let x = left + column as f64 * (cell_w + CELL_GAP_X_PT * scale);
             let height = self.row_height_wrapped(kit, field, section, cell_w, scale);
             self.note_extent(row, y, height, top, scale);
-            if y + height > top - height && y < bottom {
+            if y >= top - 0.5 && y < bottom {
                 self.draw_row(kit, row, field, section, x, y, cell_w, opacity, scale);
             }
             tallest = tallest.max(height);
@@ -901,6 +921,11 @@ impl SettingsUi {
                 let (min, max, _) = range(field);
                 let now = value.as_float().unwrap_or(min);
                 let text = format_value(field, &value);
+                // Measured against the row's largest value, not its current one: reserving
+                // for `10 000 lines` while showing `1 000 lines` keeps the track still
+                // under a drag instead of breathing by a glyph per step.
+                let widest = format_value(field, &max_value(field));
+                let reserve = kit.text_width(&widest, controls::VALUE_PT, controls::WEIGHT_REGULAR);
                 let track = controls::slider(
                     kit,
                     control_x,
@@ -908,6 +933,7 @@ impl SettingsUi {
                     control_w,
                     (now - min) / (max - min),
                     &text,
+                    reserve,
                     scale,
                     opacity,
                 );
@@ -1070,18 +1096,6 @@ impl SettingsUi {
     }
 }
 
-/// Where the screen sits, device pixels.
-#[must_use]
-pub fn panel_rect(viewport: [f64; 2], scale: f64) -> Rect {
-    let width = (PANEL_MAX_W_PT * scale).min(viewport[0] - 2.0 * PANEL_INSET_PT * scale);
-    let height = (PANEL_MAX_H_PT * scale).min(viewport[1] - 2.0 * PANEL_INSET_PT * scale);
-    Rect {
-        x: ((viewport[0] - width) / 2.0).round(),
-        y: ((viewport[1] - height) / 2.0).round(),
-        w: width.max(320.0 * scale),
-        h: height.max(240.0 * scale),
-    }
-}
 
 /// §9's minimum hit target, applied to a control drawn smaller than one.
 fn grow_to_target(rect: Rect, scale: f64) -> Rect {
@@ -1095,198 +1109,10 @@ fn grow_to_target(rect: Rect, scale: f64) -> Rect {
     }
 }
 
-fn control_of(field: Field) -> Control {
-    match field {
-        Field::Theme => Control::Cards,
-        Field::CommandGutter
-        | Field::BlockDepth
-        | Field::MorphFx
-        | Field::FlashFx
-        | Field::DecayFx
-        | Field::BloomFx
-        | Field::CursorBlink
-        | Field::SubstituteProgress
-        | Field::SubstituteDiff
-        | Field::SubstituteSpinner
-        | Field::SubstituteTree => Control::Toggle,
-        Field::BlockFold
-        | Field::NewLine
-        | Field::Commit
-        | Field::Keypress
-        | Field::CursorMotion
-        | Field::AgentLight
-        | Field::DecayMode
-        | Field::ReduceMotion
-        | Field::CursorShape
-        | Field::FrameCap => Control::Chips,
-        Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
-        Field::FontSize => Control::Stepper,
-        Field::UiZoom => Control::Chips,
-    }
-}
 
-/// The named modes of a chip row. §4: never more than seven, and a mode row's first chip
-/// is always a real, tested `off`.
-fn choices(field: Field) -> Vec<(&'static str, Value)> {
-    let text = |t: &'static str| (t, Value::Text(t.to_string()));
-    match field {
-        Field::UiZoom => vec![
-            ("0.9×", Value::Float(0.9)),
-            ("1.0×", Value::Float(1.0)),
-            ("1.15×", Value::Float(1.15)),
-            ("1.3×", Value::Float(1.3)),
-        ],
-        // MOTION_SETTINGS §1–§6. Ship the settings names, not the exploration ids (§0.2).
-        Field::BlockFold => vec![
-            text("off"),
-            text("height"),
-            text("stagger"),
-            text("wipe"),
-            text("converge"),
-            text("seam"),
-            text("drain"),
-        ],
-        Field::NewLine => vec![
-            text("off"),
-            text("slide"),
-            text("stagger"),
-            text("snap"),
-            text("glow"),
-            text("focus"),
-            text("recede"),
-        ],
-        Field::Commit => vec![
-            text("off"),
-            text("carry"),
-            text("arc"),
-            text("lean"),
-            text("ripple"),
-            text("streak"),
-            text("quantize"),
-        ],
-        Field::Keypress => vec![
-            text("off"),
-            text("fade"),
-            text("rise"),
-            text("pop"),
-            text("extrude"),
-            text("heat"),
-            // Not in §4's six. These four are `Keypress.dc.html`'s unshipped
-            // explorations, added by request — and they are what took this row past §4's
-            // seven-chip cap and into a dropdown.
-            text("echo"),
-            text("drop"),
-            text("ink"),
-            text("squeeze"),
-        ],
-        // §5: this row does not start with `off` — a caret that does not move is `snap`,
-        // and that is the honest name for it.
-        Field::CursorMotion => vec![
-            text("snap"),
-            text("ease"),
-            text("spring"),
-            text("smear"),
-            text("squash"),
-            text("phosphor"),
-            text("arc"),
-        ],
-        Field::AgentLight => vec![
-            text("off"),
-            text("hairline"),
-            text("chase"),
-            text("meter"),
-            text("rails"),
-            text("ticks"),
-        ],
-        Field::DecayMode => vec![
-            text("auto"),
-            text("iris"),
-            text("undertow"),
-            text("echo"),
-            text("bleed"),
-            text("unravel"),
-            text("recede"),
-            text("sublime"),
-            text("reverse"),
-            text("sweep"),
-            text("drain"),
-            text("dissolve"),
-            text("shatter"),
-            text("collapse"),
-            text("gravity"),
-        ],
-        Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
-        Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
-        Field::FrameCap => vec![text("display"), text("60"), text("120")],
-        _ => Vec::new(),
-    }
-}
 
-/// `(min, max, step)` for the numeric controls.
-fn range(field: Field) -> (f64, f64, f64) {
-    match field {
-        // EFFECTS' preamble: 0…1.8, step 0.05.
-        Field::Intensity => (0.0, 1.8, 0.05),
-        // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
-        Field::Duration => (0.0, 600.0, 20.0),
-        Field::Scrollback => (0.0, 50_000.0, 1_000.0),
-        Field::FontSize => (10.0, 20.0, 0.5),
-        _ => (0.0, 1.0, 0.1),
-    }
-}
 
-/// §4: the resolved value with its unit.
-fn format_value(field: Field, value: &Value) -> String {
-    match field {
-        Field::Intensity => {
-            let v = value.as_float().unwrap_or(1.0);
-            if v <= 0.0 {
-                String::from("off")
-            } else {
-                format!("{v:.2}\u{00d7}")
-            }
-        }
-        // §9: at 0 the screen says so rather than pretending 0 is a duration.
-        Field::Duration => {
-            let ms = value.as_int().unwrap_or(260);
-            if ms <= 0 {
-                String::from("off")
-            } else {
-                format!("{ms} ms")
-            }
-        }
-        Field::Scrollback => {
-            let lines = value.as_int().unwrap_or(0);
-            if lines == 0 {
-                String::from("none")
-            } else {
-                format!("{} lines", thousands(lines))
-            }
-        }
-        Field::FontSize => {
-            let value = value.as_float().unwrap_or(11.5);
-            if value.fract() == 0.0 {
-                format!("{value:.0} pt")
-            } else {
-                format!("{value:.1} pt")
-            }
-        }
-        _ => value.as_text().unwrap_or_default().to_string(),
-    }
-}
 
-/// `10 000`, with the thin space the design uses rather than a comma.
-fn thousands(value: i64) -> String {
-    let digits = value.abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, c) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(' ');
-        }
-        out.push(c);
-    }
-    if value < 0 { format!("-{out}") } else { out }
-}
 
 fn theme_index(value: &Value) -> usize {
     let key = value.as_text().unwrap_or("graphite");
@@ -1355,6 +1181,118 @@ mod tests {
             );
         }
         ui
+    }
+
+    /// The screen laid out the way the settings window lays it out: §2's frame in design
+    /// units, and a box scaled to match, so `zoom` changes only how big it is drawn.
+    fn laid_out_at_zoom(zoom: f64) -> SettingsUi {
+        use crate::elements::kit::Metrics;
+        use mt_atlas::{Atlas, FontSet};
+
+        const BACKING: f64 = 2.0;
+        let units = zoom * crate::grid::UI_BASE_SCALE;
+        let ui_scale = BACKING * units;
+        // What `settings_window::content_box` hands the view, in device pixels.
+        let (w, h) = (1180.0 * units * BACKING, 800.0 * units * BACKING);
+
+        let mut atlas = Atlas::new(FontSet::new(15.0, BACKING).expect("no usable font"));
+        let mut faces = crate::elements::kit::UiFaces::default();
+        let mut list = crate::elements::kit::DrawList::default();
+        let theme = mt_core::default_theme();
+        let m = Metrics::new(ui_scale, 1.0, 1.0)
+            .with_device_scale(BACKING)
+            .with_zoom(units);
+        let mut ui = ui();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            ui.draw(&mut kit, Rect { x: 0.0, y: 0.0, w, h }, 1.0);
+        }
+        ui
+    }
+
+    /// The zoom changes how big the screen is drawn, not how it is laid out.
+    ///
+    /// True only because the window's box scales with it too
+    /// (`mt-shell::settings_window::content_box`). While the box was fixed in points,
+    /// raising the scale shrank the window in design units instead: the content grid
+    /// collapsed from two columns to one by 1.15×, and the document went from 1884 to 2657
+    /// points — 14% of it visible where 28% had been.
+    #[test]
+    fn the_layout_does_not_depend_on_the_zoom() {
+        let a = laid_out_at_zoom(0.9);
+        let b = laid_out_at_zoom(1.3);
+
+        // Not exact, and cannot be: glyph advances and line heights are quantised to whole
+        // pixels, and 0.9× and 1.3× round differently. 1% separates "the same layout,
+        // rounded differently" — measured at 0.3% — from "a different layout", which is
+        // what the old box gave at 41%.
+        let close = |a: f64, b: f64| (a - b).abs() <= a.abs().max(b.abs()) * 0.01 + 1.0;
+        assert!(
+            close(a.window_pt, b.window_pt),
+            "the visible column is {} at 0.9× and {} at 1.3×",
+            a.window_pt,
+            b.window_pt
+        );
+        assert!(
+            close(a.content_pt, b.content_pt),
+            "the document is {} at 0.9× and {} at 1.3×",
+            a.content_pt,
+            b.content_pt
+        );
+        for (row, ((top_a, h_a), (top_b, h_b))) in
+            a.row_extent.iter().zip(&b.row_extent).enumerate()
+        {
+            assert!(
+                close(*top_a, *top_b) && close(*h_a, *h_b),
+                "row {row} sits at {top_a}+{h_a} at 0.9× and {top_b}+{h_b} at 1.3×"
+            );
+        }
+    }
+
+    /// §3: the sidebar is a filter over one document, so picking a section scrolls to it.
+    ///
+    /// It set the scroll to zero instead — the top of the *document*, not of the section —
+    /// so every pick below Appearance moved the focus, lit the sidebar row, and went on
+    /// showing Appearance.
+    #[test]
+    fn the_sidebar_scrolls_to_the_section_it_names() {
+        let mut ui = laid_out(520.0);
+        assert!(
+            ui.content_pt > ui.window_pt,
+            "the list fits the panel; this test has nothing to check"
+        );
+        let nowhere = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+
+        for section in Section::ALL {
+            let rect = ui
+                .hits
+                .iter()
+                .find(|hit| hit.target == Target::Section(section))
+                .map(|hit| hit.rect)
+                .unwrap_or_else(|| panic!("{section:?} has no sidebar row"));
+            ui.click([rect.x + rect.w / 2.0, rect.y + rect.h / 2.0], nowhere, 2.0);
+
+            let first = ui
+                .rows
+                .iter()
+                .position(|field| field.section() == section)
+                .expect("a section with no rows");
+            // `row_extent` is in document points, so it does not move when the scroll does.
+            let (top, _) = ui.row_extent[first];
+            assert!(
+                top >= ui.scroll - 0.001 && top < ui.scroll + ui.window_pt,
+                "{section:?} starts at {top}, outside the window {}…{}",
+                ui.scroll,
+                ui.scroll + ui.window_pt
+            );
+        }
+
+        // The last section is far enough down that landing on it cannot be the old
+        // `scroll = 0` passing by accident.
+        assert!(
+            ui.scroll > 0.0,
+            "the last section was reached without scrolling at all"
+        );
     }
 
     /// `⇥` and `↓` have to bring the document with them. `draw_content` drops a row that
@@ -1566,13 +1504,6 @@ mod tests {
         }
         let intensity = ui.settings.borrow().get(Field::Intensity).as_float();
         assert_eq!(intensity, Some(1.8));
-    }
-
-    #[test]
-    fn thousands_are_spaced_the_way_the_design_writes_them() {
-        assert_eq!(thousands(10_000), "10 000");
-        assert_eq!(thousands(500), "500");
-        assert_eq!(thousands(1_250_000), "1 250 000");
     }
 
     /// §1.2: `⌘⇧R` resets the *visible* section, which follows the focused row.

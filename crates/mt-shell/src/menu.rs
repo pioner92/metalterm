@@ -7,11 +7,47 @@
 //! The items are a table rather than a sequence of `addItem:` calls, so the chords can be
 //! checked without a main thread and a running `NSApplication`.
 
+use std::cell::RefCell;
+
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
-use objc2::{MainThreadOnly, sel};
+use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::{MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString};
+
+define_class!(
+    // SAFETY: NSObject imposes no subclassing requirements, and this type has no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTMenuTarget"]
+    struct MenuTarget;
+
+    impl MenuTarget {
+        /// `⌘,` and the Settings… item.
+        ///
+        /// Targeted explicitly rather than left to the responder chain: with every window
+        /// closed the chain reaches nobody, and the item would grey out exactly when the
+        /// user most needs it. Settings belong to the application, so they must open with
+        /// no terminal on screen.
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                crate::settings_window::open_or_focus(mtm);
+            }
+        }
+    }
+);
+
+thread_local! {
+    static TARGET: RefCell<Option<Retained<MenuTarget>>> = const { RefCell::new(None) };
+}
+
+fn menu_target(mtm: MainThreadMarker) -> Retained<MenuTarget> {
+    TARGET.with_borrow_mut(|slot| {
+        slot.get_or_insert_with(|| unsafe { msg_send![MenuTarget::alloc(mtm), init] })
+            .clone()
+    })
+}
 
 pub struct Item {
     pub title: &'static str,
@@ -131,6 +167,11 @@ fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMen
             entry.setKeyEquivalentModifierMask(
                 NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
             );
+        }
+        if item.selector == "openSettings:" {
+            // The only item with an explicit target. Everything else belongs to the
+            // responder chain, which is right for `copy:`, `performClose:` and friends.
+            unsafe { entry.setTarget(Some(&menu_target(mtm))) };
         }
         menu.addItem(&entry);
     }

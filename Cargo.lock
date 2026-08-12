@@ -164,6 +164,8 @@ dependencies = [
 name = "mt-shell"
 version = "0.1.0"
 dependencies = [
+ "mt-atlas",
+ "mt-core",
  "mt-gpu",
  "objc2",
  "objc2-app-kit",

@@ -10,8 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString,
-    NSSplitView, NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
+    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
+    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -33,7 +33,7 @@ const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
 
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.
-const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
+pub(crate) const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
 
 #[derive(Clone, Copy)]
 struct SelectionOrigin {
@@ -62,7 +62,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// The payload is logged, not just the callback name: swallowing the message is what
 /// turns "a bug" into "an unexplainable bug". The default panic hook has already
 /// printed the location and, when `RUST_BACKTRACE` is set, the trace.
-fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(payload) => {
@@ -915,13 +915,7 @@ impl TerminalView {
         let Some(key) = overlay_key_of(event) else {
             return false;
         };
-        let flags = event.modifierFlags();
-        let mods = mt_gpu::Mods {
-            command: flags.contains(NSEventModifierFlags::Command),
-            shift: flags.contains(NSEventModifierFlags::Shift),
-            control: flags.contains(NSEventModifierFlags::Control),
-            option: flags.contains(NSEventModifierFlags::Option),
-        };
+        let mods = overlay_mods_of(event);
         let (outcome, action) =
             self.ivars()
                 .renderer
@@ -939,7 +933,10 @@ impl TerminalView {
     pub(crate) fn adopt_settings(&self) {
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.adopt_all_settings();
-        renderer.pacer.note_activity(current_time());
+        // `wake_once`, not `note_activity`: the settings window is key while this one is
+        // being changed, so every terminal here is unfocused and `Suspended` — it would
+        // note the change, render nothing, and hold the old theme until clicked.
+        renderer.pacer.wake_once(current_time());
     }
 
     /// Tells the other terminals to re-read, if this one just wrote.
@@ -987,6 +984,13 @@ impl TerminalView {
             }
             ShellAction::Copy => self.copy_selection(),
             ShellAction::Paste => self.paste_clipboard(),
+            // §4's palette row. The requirement that once made settings an overlay, now
+            // met by the shell opening the window the spec asked for.
+            ShellAction::OpenSettings => {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::settings_window::open_or_focus(mtm);
+                }
+            }
         }
     }
 
@@ -1138,23 +1142,31 @@ impl TerminalView {
         // `⌘K` clears the screen and the scrollback, the way every terminal binds it.
         // Straight through rather than via the palette: §6.3's second-`⏎` guards a row
         // that can be landed on by accident, and a chord is not an accident.
-        if mods.command && !mods.control && !mods.option && !mods.shift
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
             && chars.eq_ignore_ascii_case("k")
         {
-            self.ivars().renderer.borrow_mut().clear_screen(current_time());
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .clear_screen(current_time());
             return;
         }
 
-        // `⌘⇧P` and `⌘,` before anything else, including before the open panel: they are
+        // `⌘⇧P` and `⌘F` before anything else, including before the open panel: they are
         // how it closes as well as how it opens.
+        //
+        // `⌘,` is not here any more. Settings is a window, and the menu owns that chord —
+        // it has to, because a chord handled in this method is unreachable the moment a
+        // window that is not a terminal becomes key.
         //
         // `COMMAND_PALETTE.md` §6.2 gives `⌘K` to the palette. Here it clears, because
         // that is the binding people arrive with, and the palette takes `⌘⇧P`.
         if mods.command && !mods.control && !mods.option {
             let kind = if mods.shift && chars.eq_ignore_ascii_case("p") {
                 Some(mt_gpu::OverlayKind::Palette)
-            } else if !mods.shift && chars == "," {
-                Some(mt_gpu::OverlayKind::Settings)
             } else if !mods.shift && chars.eq_ignore_ascii_case("f") {
                 // `⌘F` — the find panel. Same toggle path as the other two, so a second
                 // press closes it.
@@ -1273,10 +1285,7 @@ impl TerminalView {
 
         if mods.command && !mods.control && !mods.option && key_code == keys::vk::RETURN {
             let now = current_time();
-            self.ivars()
-                .renderer
-                .borrow_mut()
-                .toggle_focused_fold(now);
+            self.ivars().renderer.borrow_mut().toggle_focused_fold(now);
             return;
         }
 
@@ -1476,7 +1485,10 @@ impl TerminalView {
         let mut renderer = iv.renderer.borrow_mut();
         renderer.pacer.set_key(window.isKeyWindow());
         renderer.pacer.set_occluded(!is_window_visible(&window));
-        renderer.pacer.note_activity(current_time());
+        // One frame owed, not merely noted. A window uncovered while another app or the
+        // settings panel holds focus is visible and not key, which is `Suspended` — it
+        // would come back on screen showing whatever it was showing when it went away.
+        renderer.pacer.wake_once(current_time());
     }
 
     fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
@@ -1624,7 +1636,7 @@ impl TerminalView {
     }
 }
 
-fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>) {
+pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>) {
     layer.setDevice(Some(device));
     layer.setPixelFormat(DRAWABLE_FORMAT);
     layer.setFramebufferOnly(true);
@@ -1665,7 +1677,7 @@ fn reduce_motion() -> bool {
 /// Editing keys come from the key code, because that is the only thing that is the same
 /// on every layout; a character comes from `characters`, not
 /// `charactersIgnoringModifiers`, so a shifted letter arrives shifted.
-fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
+pub(crate) fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
     use mt_gpu::Key;
     let key = match event.keyCode() {
         keys::vk::UP => Key::Up,
@@ -1689,7 +1701,11 @@ fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
             // find field could never hold a capital, which is exactly what the `Aa`
             // switch exists to distinguish.
             if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
-                let c = event.charactersIgnoringModifiers()?.to_string().chars().next()?;
+                let c = event
+                    .charactersIgnoringModifiers()?
+                    .to_string()
+                    .chars()
+                    .next()?;
                 return Some(Key::Char(c.to_ascii_lowercase()));
             }
             let c = event.characters()?.to_string().chars().next()?;
@@ -1697,6 +1713,20 @@ fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
         }
     };
     Some(key)
+}
+
+/// Modifier state as the overlay understands it.
+///
+/// Lifted out of `on_overlay_key` so the settings window reads a chord exactly the way the
+/// palette does — two copies would be two chances for them to disagree about `⇥`.
+pub(crate) fn overlay_mods_of(event: &NSEvent) -> mt_gpu::Mods {
+    let flags = event.modifierFlags();
+    mt_gpu::Mods {
+        command: flags.contains(NSEventModifierFlags::Command),
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        control: flags.contains(NSEventModifierFlags::Control),
+        option: flags.contains(NSEventModifierFlags::Option),
+    }
 }
 
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.
@@ -1710,7 +1740,7 @@ pub fn current_time() -> f64 {
 /// the real 8.33/16.67 ms cadence even when no frame was submitted. A long pause means
 /// the link itself stalled; use its next-target interval then instead of teleporting an
 /// animation by the whole gap.
-fn display_frame_delta(previous: f64, now: f64, nominal: f64) -> f64 {
+pub(crate) fn display_frame_delta(previous: f64, now: f64, nominal: f64) -> f64 {
     const MAX_STEP: f64 = 0.048;
     let nominal = nominal.clamp(0.0, MAX_STEP);
     let observed = now - previous;
@@ -1764,9 +1794,9 @@ fn open_target(target: &str) {
     // A scheme, not a path: `link_target` only ever hands back one of the two, and the
     // schemes it recognises are `https`, `http`, `file`, `ftp` and `mailto`.
     let has_scheme = target.starts_with("mailto:")
-        || target
-            .split_once("://")
-            .is_some_and(|(scheme, rest)| !scheme.is_empty() && !scheme.contains('/') && !rest.is_empty());
+        || target.split_once("://").is_some_and(|(scheme, rest)| {
+            !scheme.is_empty() && !scheme.contains('/') && !rest.is_empty()
+        });
     let string = NSString::from_str(target);
     let url = if has_scheme {
         objc2_foundation::NSURL::URLWithString(&string)
@@ -1790,8 +1820,7 @@ fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        display_frame_delta, guard, panic_message, selection_drag_started,
-        titlebar_contains_y,
+        display_frame_delta, guard, panic_message, selection_drag_started, titlebar_contains_y,
     };
 
     #[test]
@@ -1817,7 +1846,10 @@ mod tests {
 
         let formatted =
             std::panic::catch_unwind(|| panic!("slot {} is still in flight", 2)).unwrap_err();
-        assert_eq!(panic_message(formatted.as_ref()), "slot 2 is still in flight");
+        assert_eq!(
+            panic_message(formatted.as_ref()),
+            "slot 2 is still in flight"
+        );
     }
 
     #[test]

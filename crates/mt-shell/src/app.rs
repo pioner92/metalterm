@@ -151,6 +151,13 @@ pub fn run() {
     view.start_display_link();
     view.arm_bring_up_deadline();
 
+    // `MT_SETTINGS_WINDOW=1` opens the settings window at startup. Bring-up only, and the
+    // same reason `MT_INPUT` and `MT_ELEMENT` exist: the window is otherwise reachable
+    // only by a chord, so nothing about it could be checked without a hand on a keyboard.
+    if std::env::var_os("MT_SETTINGS_WINDOW").is_some() {
+        crate::settings_window::open_or_focus(mtm);
+    }
+
     if std::env::var_os("MT_RUN_SECONDS").is_some() {
         // Lets a bring-up script capture exactly this window and nothing else.
         println!("window-number {}", window.windowNumber());

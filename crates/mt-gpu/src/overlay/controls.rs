@@ -286,6 +286,13 @@ pub fn toggle(kit: &mut Kit, x: f64, y: f64, on: bool, scale: f64, opacity: f64)
 /// `t` is 0…1. Draws the value column itself, because §4 makes the two one control: a
 /// track without its number is the thing §4 forbids. Returns the track's rect, which is
 /// also its hit box.
+/// `reserve` is the width the value column needs, in device pixels. The caller measures it
+/// against the **widest** value the row can hold rather than the current one, so the track
+/// keeps its length while the number under the pointer changes.
+///
+/// It used to be the flat `SLIDER_VALUE_PT`, 34 pt, which fits `1.8` and `260 ms` and not
+/// `10 000 lines` — that one is about 79 pt at 11 pt, so the number was drawn 33 pt back
+/// over the end of its own track.
 #[allow(clippy::too_many_arguments)]
 pub fn slider(
     kit: &mut Kit,
@@ -294,11 +301,13 @@ pub fn slider(
     width: f64,
     t: f64,
     value: &str,
+    reserve: f64,
     scale: f64,
     opacity: f64,
 ) -> Rect {
     let track_h = SLIDER_TRACK_PT * scale;
-    let track_w = width - (SLIDER_VALUE_PT + SLIDER_VALUE_GAP_PT) * scale;
+    let reserve = reserve.max(SLIDER_VALUE_PT * scale);
+    let track_w = width - reserve - SLIDER_VALUE_GAP_PT * scale;
     let rect = Rect { x, y: y - track_h / 2.0, w: track_w.max(track_h), h: track_h };
     kit.panel(rect, track_h / 2.0, wash(kit, Role::Fg, 0.10, opacity), 0, 0.0);
 

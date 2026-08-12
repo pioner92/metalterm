@@ -69,7 +69,8 @@ All three are read from the environment and unreachable from the UI.
 | `MT_CLEAR=rrggbb` | Override the clear colour, for probing the on-screen colour path |
 | `MT_FONT_SIZE=n` | Grid font size in points. Use 13 to exercise subpixel buckets 1 and 2, which the default 15 pt never reaches |
 | `MT_INPUT=cmd\n` | Type a command into the shell at startup, for verifying the input → shell → grid → pixels loop headlessly |
-| `MT_OVERLAY=palette\|settings` | Open `⌘⇧P` or `⌘,` at startup. The overlay is keyboard-driven, so this is the only way to see one from a headless run |
+| `MT_OVERLAY=palette\|find` | Open `⌘⇧P` or `⌘F` at startup. The overlay is keyboard-driven, so this is the only way to see one from a headless run |
+| `MT_SETTINGS_WINDOW=1` | Open the settings window at startup. Same reason: it is reachable only by `⌘,` or a palette row |
 
 ```bash
 MT_RUN_SECONDS=4 caffeinate -d -u ./dist/Metalterm.app/Contents/MacOS/Metalterm

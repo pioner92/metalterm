@@ -32,6 +32,9 @@ pub struct Pacer {
     next_blink: Option<f64>,
     occluded: bool,
     key: bool,
+    /// One frame owed to a window that is not key: it has something new to show and no
+    /// cadence of its own to show it with.
+    owed: bool,
 }
 
 impl Default for Pacer {
@@ -49,6 +52,7 @@ impl Pacer {
             next_blink: None,
             occluded: false,
             key: true,
+            owed: false,
         }
     }
 
@@ -73,12 +77,40 @@ impl Pacer {
     }
 
     pub fn set_key(&mut self, key: bool) {
+        // Resigning key still owes one frame. Whatever changed while this window was key
+        // has not been presented yet — the command palette closing behind `open settings`
+        // is the case that found this — and a window suspended on the spot holds that
+        // stale frame until something makes it key again.
+        if self.key && !key && self.dirty {
+            self.owed = true;
+        }
         self.key = key;
     }
 
+    /// Something changed that this window must show even though it is not key.
+    ///
+    /// A settings window is a second window: every terminal behind it is unfocused, and
+    /// `Suspended` means they sat on a stale frame until clicked. This is deliberately
+    /// **not** what `note_activity` does — pty output arriving behind a settings window is
+    /// exactly the traffic `Suspended` exists to skip. Only a change the user just made
+    /// somewhere else buys a frame.
+    pub fn wake_once(&mut self, now: f64) {
+        self.dirty = true;
+        self.last_activity = now;
+        self.owed = true;
+    }
+
     pub fn cadence(&self, now: f64) -> Cadence {
-        if self.occluded || !self.key {
+        // Occlusion is not negotiable: an invisible window has nowhere to put the frame.
+        if self.occluded {
             return Cadence::Suspended;
+        }
+        if !self.key {
+            return if self.owed {
+                Cadence::Active
+            } else {
+                Cadence::Suspended
+            };
         }
         if self.dirty
             || now < self.animations_live_until
@@ -96,6 +128,7 @@ impl Pacer {
         let render = self.cadence(now) == Cadence::Active;
         if render {
             self.dirty = false;
+            self.owed = false;
         }
         render
     }
@@ -140,8 +173,74 @@ mod tests {
         p.set_occluded(true);
         assert_eq!(p.cadence(1.0), Cadence::Suspended);
         p.set_occluded(false);
+        // Nothing outstanding, so resigning key suspends on the spot.
+        p.should_render(1.0);
         p.set_key(false);
         assert_eq!(p.cadence(1.0), Cadence::Suspended);
+    }
+
+    /// A window that resigns key mid-change still shows the change.
+    ///
+    /// `open settings` from the command palette is the case: the palette closes, the new
+    /// window takes key, and this window suspends before it ever draws the close — so the
+    /// palette stays on screen behind the settings window until something wakes it.
+    #[test]
+    fn resigning_key_with_a_pending_change_owes_one_frame() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(1.0), Cadence::Active, "inside the idle window");
+
+        // The palette closes: dirty again, and not yet drawn.
+        p.note_activity(1.0);
+        p.set_key(false);
+        assert_eq!(
+            p.cadence(1.0),
+            Cadence::Active,
+            "the change is still unshown"
+        );
+        assert!(p.should_render(1.0));
+        assert_eq!(p.cadence(1.0), Cadence::Suspended, "and only the one");
+    }
+
+    /// The owed frame is owed once. A window already asleep does not wake for the next
+    /// thing the session does behind it.
+    #[test]
+    fn a_window_that_is_not_key_stays_asleep_through_later_activity() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_key(false);
+        p.note_activity(2.0);
+        assert_eq!(p.cadence(2.0), Cadence::Suspended);
+    }
+
+    /// A change made in another window reaches this one even while it is unfocused.
+    ///
+    /// Picking a theme in the settings window leaves every terminal behind it not key.
+    /// They adopt the change and then have to *show* it — without this they held the old
+    /// theme until clicked, and so did every other setting.
+    #[test]
+    fn a_setting_changed_elsewhere_wakes_an_unfocused_window_once() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_key(false);
+        p.should_render(1.0);
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Suspended,
+            "asleep behind the panel"
+        );
+
+        p.wake_once(2.0);
+        assert_eq!(p.cadence(2.0), Cadence::Active);
+        assert!(p.should_render(2.0));
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Suspended,
+            "one frame, then back to sleep"
+        );
     }
 
     #[test]
@@ -171,7 +270,11 @@ mod idle_regression {
         let mut p = Pacer::new();
         p.note_activity(1.0);
         p.should_render(1.0);
-        assert_eq!(p.cadence(2.0), Cadence::Idle, "should be idle before any blink");
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Idle,
+            "should be idle before any blink"
+        );
 
         // A blink transition genuinely due wakes us for that instant.
         p.set_next_blink(Some(2.5));
@@ -187,7 +290,11 @@ mod idle_regression {
             Cadence::Idle,
             "rescheduling the blink kept the pacer awake"
         );
-        assert_eq!(p.cadence(3.6), Cadence::Active, "the next transition is due");
+        assert_eq!(
+            p.cadence(3.6),
+            Cadence::Active,
+            "the next transition is due"
+        );
     }
 
     #[test]
@@ -197,7 +304,11 @@ mod idle_regression {
         p.should_render(1.0);
         p.set_next_blink(None);
         for t in [2.0, 10.0, 100.0, 10_000.0] {
-            assert_eq!(p.cadence(t), Cadence::Idle, "woke at t={t} with no blink due");
+            assert_eq!(
+                p.cadence(t),
+                Cadence::Idle,
+                "woke at t={t} with no blink due"
+            );
         }
     }
 }

@@ -1,12 +1,18 @@
-//! The overlay layer: `⌘⇧P` and `⌘,`.
+//! The overlay layer: `⌘⇧P` and `⌘F`.
 //!
-//! Specs: `COMMAND_PALETTE.md`, `SETTINGS.md`. Plan:
+//! Specs: `COMMAND_PALETTE.md`. Plan:
 //! `docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`.
 //!
 //! Both surfaces are a **second grid drawn by the same renderer** — same atlas, same
 //! shape and UI-text pipelines — over a session that keeps rendering and keeps scrolling
 //! underneath. They own no window, take no focus ring, and cost two draw calls while
 //! open and none while closed.
+//!
+//! `⌘,` was a third until 2026-08-12. Settings belong to the application rather than to a
+//! session, so the screen is its own window now — `mt-shell::settings_window`, still
+//! drawing [`SettingsUi`] through the same kit. What is left here is what genuinely wants
+//! a session underneath it: a palette that acts on this terminal, and a find bar whose
+//! whole point is the text behind it.
 //!
 //! The geometry rides its own [`DrawList`](crate::elements::kit::DrawList), separate
 //! from the element list: `Renderer::rebuild_elements` clears that one on every row
@@ -86,15 +92,20 @@ pub enum ShellAction {
     ShowFind,
     Copy,
     Paste,
+    /// `SETTINGS.md` §1's window. Opening one is not something a renderer can do, and the
+    /// screen it opens is the application's rather than this session's.
+    OpenSettings,
 }
 
 /// Which surface is up.
+///
+/// Settings is not here: §1 asks for a window, and since 2026-08-12 it is one. What is
+/// left are the two surfaces that genuinely belong over a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     None,
     Palette,
-    Settings,
-    /// `⌘F`. Unlike the other two this never scrims: §7's whole point is that you are
+    /// `⌘F`. Unlike the palette this never scrims: §7's whole point is that you are
     /// looking at the matches behind it.
     Find,
 }
@@ -185,7 +196,6 @@ impl Overlay {
         self.pending = Kind::None;
         match kind {
             Kind::Palette => self.palette.opened(),
-            Kind::Settings => self.settings.opened(),
             Kind::Find => self.find.opened(),
             Kind::None => {}
         }
@@ -236,7 +246,6 @@ impl Overlay {
         }
         let (outcome, action) = match self.kind {
             Kind::Palette => self.palette.key(key, mods, now),
-            Kind::Settings => self.settings.key(key, mods),
             Kind::Find => {
                 let (outcome, action) = self.find.key(key, mods);
                 (outcome, action.map(Action::Find))
@@ -292,7 +301,6 @@ impl Overlay {
         }
         let action = match self.kind {
             Kind::Palette => self.palette.click(point, rect, scale, now),
-            Kind::Settings => self.settings.click(point, rect, scale),
             Kind::Find => self.find.click(point).map(Action::Find),
             Kind::None => None,
         };
@@ -313,10 +321,8 @@ impl Overlay {
         let inside = point.filter(|point| contains(rect, *point));
         let changed = match self.kind {
             Kind::Palette => self.palette.hover(inside, rect, scale),
-            // The settings screen has its own hit list and no hover state yet; §4's
-            // controls are large enough to aim at without one. The find panel's three
-            // chips are the same.
-            Kind::Settings | Kind::Find | Kind::None => false,
+            // The find panel has three chips, large enough to aim at without one.
+            Kind::Find | Kind::None => false,
         };
         if changed {
             self.touch();
@@ -334,7 +340,6 @@ impl Overlay {
             // The panel rect goes in because scrolling moves the hover: the pointer has
             // not moved, but what is under it has.
             Kind::Palette => self.palette.scroll(lines, rect, scale),
-            Kind::Settings => self.settings.scroll(lines),
             // Nothing to scroll: the find panel is two rows and never overflows.
             Kind::Find | Kind::None => {}
         }
@@ -350,7 +355,7 @@ impl Overlay {
     pub fn wake_for(&self, now: f64) -> f64 {
         match self.kind {
             Kind::Palette => self.palette.wake_for(now),
-            Kind::Settings | Kind::Find | Kind::None => 0.0,
+            Kind::Find | Kind::None => 0.0,
         }
     }
 
@@ -359,7 +364,6 @@ impl Overlay {
     pub fn advance_content(&mut self, dt: f64, now: f64) -> bool {
         match self.kind {
             Kind::Palette => self.palette.advance(dt, now),
-            Kind::Settings => self.settings.advance(dt),
             // Two static rows; the only thing that moves is the open fade.
             Kind::Find | Kind::None => false,
         }
@@ -369,7 +373,6 @@ impl Overlay {
     #[must_use]
     pub fn panel_rect(&self, viewport: [f64; 2], scale: f64) -> Rect {
         match self.kind {
-            Kind::Settings => settings::panel_rect(viewport, scale),
             // The find card is measured by the draw — its height comes from the kit's
             // text metrics, which a hit test has no access to. Falling through to the
             // palette's centred rect here is what made the three switches unclickable
@@ -398,7 +401,7 @@ impl Overlay {
                 }
                 None
             }
-            Kind::Settings | Kind::None => None,
+            Kind::None => None,
         };
         self.touch();
         action
@@ -448,7 +451,6 @@ impl Overlay {
         }
         match self.kind {
             Kind::Palette => self.palette.draw(&mut kit, rect, eased, now, time_ms),
-            Kind::Settings => self.settings.draw(&mut kit, rect, eased),
             Kind::Find => {
                 let mut card = self.find.panel_rect(&mut kit, viewport, ui_scale);
                 card.y -= (1.0 - eased) * FADE_TRAVEL_PT * ui_scale;
@@ -471,7 +473,6 @@ pub enum Action {
     Theme(usize),
     /// Place one output element by its catalogue id.
     Element(u16),
-    OpenSettings,
     ClosePalette,
     ScrollToTop,
     ScrollToBottom,
@@ -545,19 +546,22 @@ mod tests {
         );
     }
 
-    /// `⌘,` from an open palette swaps rather than stacks — one panel at a time, and
+    /// `⌘F` from an open palette swaps rather than stacks — one panel at a time, and
     /// `esc` always means "back to the session".
+    ///
+    /// Was `⌘,` until settings became a window. The swap is what is under test, and with
+    /// two surfaces left rather than three the find panel is the other one.
     #[test]
     fn opening_the_other_surface_swaps_through_a_close() {
         let mut overlay = overlay();
         overlay.toggle(Kind::Palette);
         while overlay.advance(1.0 / 120.0) {}
-        overlay.toggle(Kind::Settings);
+        overlay.toggle(Kind::Find);
         assert_eq!(overlay.kind(), Kind::Palette, "the first one is still fading");
         for _ in 0..64 {
             overlay.advance(1.0 / 120.0);
         }
-        assert_eq!(overlay.kind(), Kind::Settings);
+        assert_eq!(overlay.kind(), Kind::Find);
     }
 
     /// §6.2. An unhandled chord closes the palette *and* is delivered to the session.
