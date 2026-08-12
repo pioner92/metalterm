@@ -262,9 +262,7 @@ impl Field {
             | Self::BloomFx => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
-            Self::FontSize | Self::CursorShape | Self::CursorBlink => {
-                Section::Typography
-            }
+            Self::FontSize | Self::CursorShape | Self::CursorBlink => Section::Typography,
             Self::Scrollback => Section::Shell,
             _ => Section::Renderer,
         }
@@ -334,18 +332,18 @@ impl Field {
             Self::Keypress => "Keypress",
             Self::CursorMotion => "Cursor motion",
             Self::AgentLight => "Agent status light",
-            Self::DecayMode => "Delete pass",
-            Self::Duration => "Duration",
+            Self::DecayMode => "Erase",
+            Self::Duration => "Speed",
             Self::ReduceMotion => "Reduce motion",
             Self::Intensity => "Intensity",
             Self::MorphFx => "Glyph morph",
             Self::FlashFx => "Diff flash",
             Self::DecayFx => "Decay",
             Self::BloomFx => "Selective bloom",
-            Self::FontSize => "Size",
+            Self::FontSize => "Text size",
             Self::UiZoom => "UI scale",
-            Self::CursorShape => "Cursor",
-            Self::CursorBlink => "Cursor blink",
+            Self::CursorShape => "Shape",
+            Self::CursorBlink => "Blink",
             Self::Scrollback => "Scrollback",
             Self::FrameCap => "Frame cap",
             Self::SubstituteProgress => "Progress bars",
@@ -361,29 +359,29 @@ impl Field {
     pub const fn sublabel(self) -> &'static str {
         match self {
             Self::Theme => "every colour on screen",
-            Self::CommandGutter => "regions from OSC 133",
-            Self::BlockDepth => "history recedes on scroll",
+            Self::CommandGutter => "left marks per command",
+            Self::BlockDepth => "separation between command blocks",
             Self::BlockFold => "collapsing a command's output",
             Self::NewLine => "how output arrives",
             Self::Commit => "input \u{2192} committed row",
-            Self::Keypress => "per-glyph arrival",
+            Self::Keypress => "per-glyph arrival while you type",
             Self::CursorMotion => "caret between cells",
             Self::AgentLight => "thinking \u{b7} approval \u{b7} running",
-            Self::DecayMode => "removal animation style",
+            Self::DecayMode => "deleting a glyph \u{b7} clearing a line",
             // §9 wants the cost said once: past ~320 ms it reads as slow at 120 Hz.
-            Self::Duration => "scales every row above",
-            Self::ReduceMotion => "follow system setting",
+            Self::Duration => "multiplier on every duration",
+            Self::ReduceMotion => "follow the system setting",
             Self::Intensity => "global effect multiplier",
             Self::MorphFx => "scramble resolve on write",
             Self::FlashFx => "changed cells pulse",
             Self::DecayFx => "glyph breakup on delete",
             Self::BloomFx => "accent cells lift",
-            Self::FontSize => "grid size, resizes the pty",
-            Self::UiZoom => "chrome only, never the grid",
-            Self::CursorShape => "caret at the prompt",
-            Self::CursorBlink => "suppressed after a keystroke",
+            Self::FontSize => "terminal glyphs \u{b7} 10\u{2013}20 pt",
+            Self::UiZoom => "tabs, panels, chrome \u{b7} 0.8\u{2013}1.5\u{d7}",
+            Self::CursorShape => "DECSCUSR shape \u{b7} apps may override",
+            Self::CursorBlink => "stops while typing",
             Self::Scrollback => "lines kept above the screen",
-            Self::FrameCap => "present rate",
+            Self::FrameCap => "display follows ProMotion",
             Self::SubstituteProgress => "a bar becomes a track",
             Self::SubstituteDiff => "unified diff gains a gutter",
             Self::SubstituteSpinner => "braille turns in the shader",
@@ -446,8 +444,7 @@ impl Settings {
                 .legacy_path()
                 .and_then(|(table, key)| self.document.get(table, key))
         });
-        raw
-            .and_then(|raw| parse_value(raw, &field.default_value()))
+        raw.and_then(|raw| parse_value(raw, &field.default_value()))
             .unwrap_or_else(|| field.default_value())
     }
 
@@ -609,8 +606,9 @@ pub fn control_of(field: Field) -> Control {
         | Field::CursorShape
         | Field::FrameCap => Control::Chips,
         Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
-        Field::FontSize => Control::Stepper,
-        Field::UiZoom => Control::Chips,
+        // Both of §2's size rows are steppers. `UiZoom` was four chips, which is a
+        // different control for the same kind of quantity sitting directly under one.
+        Field::FontSize | Field::UiZoom => Control::Stepper,
     }
 }
 
@@ -620,12 +618,6 @@ pub fn control_of(field: Field) -> Control {
 pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
     match field {
-        Field::UiZoom => vec![
-            ("0.9×", Value::Float(0.9)),
-            ("1.0×", Value::Float(1.0)),
-            ("1.15×", Value::Float(1.15)),
-            ("1.3×", Value::Float(1.3)),
-        ],
         // MOTION_SETTINGS §1–§6. Ship the settings names, not the exploration ids (§0.2).
         Field::BlockFold => vec![
             text("off"),
@@ -721,6 +713,8 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
         Field::FontSize => (10.0, 20.0, 0.5),
+        // The design's own `0.8–1.5×`, in tenths: eight stops, and 1.0 is one of them.
+        Field::UiZoom => (0.8, 1.5, 0.1),
         _ => (0.0, 1.0, 0.1),
     }
 }
@@ -773,6 +767,9 @@ pub fn format_value(field: Field, value: &Value) -> String {
                 format!("{value:.1} pt")
             }
         }
+        // One decimal always, so stepping through the eight stops does not shuffle the
+        // number's width — and so `1.0×` reads as a multiplier rather than as `1`.
+        Field::UiZoom => format!("{:.1}\u{d7}", value.as_float().unwrap_or(1.0)),
         // A chip row reads as its chosen chip's label: `UiZoom` stores `1.0` and shows
         // `1.0×`. The Metal screen never asked — it draws chips from `choices` and calls
         // this only for sliders and steppers — so the old fallback assumed `Value::Text`
@@ -859,7 +856,9 @@ fn parse_value(raw: &str, shape: &Value) -> Option<Value> {
         Value::Float(_) => raw.replace('_', "").parse().ok().map(Value::Float),
         Value::Text(_) => {
             let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-            Some(Value::Text(inner.replace("\\\"", "\"").replace("\\\\", "\\")))
+            Some(Value::Text(
+                inner.replace("\\\"", "\"").replace("\\\\", "\\"),
+            ))
         }
     }
 }
@@ -875,7 +874,10 @@ pub struct Document {
 
 enum Line {
     Raw(String),
-    Header { table: String, raw: String },
+    Header {
+        table: String,
+        raw: String,
+    },
     Pair {
         table: String,
         key: String,
@@ -990,9 +992,9 @@ impl Document {
 
     /// Drops a key, leaving its table, its comments and everything else in place.
     pub fn remove(&mut self, table: &str, key: &str) {
-        self.lines.retain(|line| {
-            !matches!(line, Line::Pair { table: t, key: k, .. } if t == table && k == key)
-        });
+        self.lines.retain(
+            |line| !matches!(line, Line::Pair { table: t, key: k, .. } if t == table && k == key),
+        );
     }
 }
 
@@ -1160,7 +1162,10 @@ favourite = \"a value this build has never heard of\"
         assert_eq!(doc.get("a", "key"), None);
         doc.set("a", "key", "2");
         let out = doc.to_string();
-        assert!(out.contains("# key = 1"), "the comment was rewritten: {out}");
+        assert!(
+            out.contains("# key = 1"),
+            "the comment was rewritten: {out}"
+        );
         assert!(out.contains("key = 2"));
     }
 
@@ -1193,7 +1198,10 @@ favourite = \"a value this build has never heard of\"
         };
         settings.revalidate();
         assert!(settings.is_invalid(Field::FontSize));
-        assert_eq!(settings.get(Field::FontSize), Field::FontSize.default_value());
+        assert_eq!(
+            settings.get(Field::FontSize),
+            Field::FontSize.default_value()
+        );
         assert!(
             settings.document.to_string().contains("\"enormous\""),
             "the user's value was overwritten"
@@ -1226,7 +1234,10 @@ favourite = \"a value this build has never heard of\"
             .map(|entry| entry.file_name())
             .filter(|name| name != "settings.toml")
             .collect();
-        assert!(leftovers.is_empty(), "temp files were left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files were left behind: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1248,16 +1259,30 @@ favourite = \"a value this build has never heard of\"
         assert_eq!(thousands(1_250_000), "1 250 000");
     }
 
-    /// A chip row reads as its chip's label. `UiZoom` stores a float and shows `1.0×`; the
-    /// fallback used to assume `Value::Text` and hand back an empty string.
+    /// `UI scale` is a stepper, like the text size directly above it, and prints one
+    /// decimal at every stop — `1` would read as a count rather than a multiplier.
+    #[test]
+    fn ui_scale_reads_as_a_multiplier_at_every_stop() {
+        assert_eq!(control_of(Field::UiZoom), Control::Stepper);
+        let (min, max, step) = range(Field::UiZoom);
+        assert_eq!((min, max, step), (0.8, 1.5, 0.1));
+        assert_eq!(format_value(Field::UiZoom, &Value::Float(0.8)), "0.8×");
+        assert_eq!(format_value(Field::UiZoom, &Value::Float(1.0)), "1.0×");
+        assert_eq!(format_value(Field::UiZoom, &Value::Float(1.5)), "1.5×");
+    }
+
+    /// A chip row reads as its chip's label — the fallback used to assume `Value::Text`
+    /// and hand back an empty string for anything else.
     #[test]
     fn a_chip_rows_value_reads_as_its_label() {
-        assert_eq!(format_value(Field::UiZoom, &Value::Float(1.15)), "1.15×");
         assert_eq!(
             format_value(Field::CursorShape, &Value::Text(String::from("block"))),
             "block"
         );
-        assert_eq!(format_value(Field::Scrollback, &Value::Int(10_000)), "10 000 lines");
+        assert_eq!(
+            format_value(Field::Scrollback, &Value::Int(10_000)),
+            "10 000 lines"
+        );
     }
 
     /// The form model is data about fields, so it belongs beside them. Both the AppKit
@@ -1309,15 +1334,18 @@ favourite = \"a value this build has never heard of\"
             assert!((1..=3).contains(&words), "`{label}` is {words} words");
 
             // Lower case means "does not start a sentence", not "contains no acronym":
-            // `OSC 133` is the name of a thing and lowercasing it would be a different
-            // and wrong claim.
+            // `DECSCUSR` is the name of a thing and lowercasing it would be a different
+            // and wrong claim, wherever in the clause it falls.
             let sub = field.sublabel();
+            let first = sub.split_whitespace().next().unwrap_or_default();
+            let acronym = first.len() > 1 && first.chars().all(|c| c.is_uppercase() || c == '_');
             assert!(
-                sub.starts_with(|c: char| c.is_lowercase()),
+                acronym || sub.starts_with(|c: char| c.is_lowercase()),
                 "`{sub}` is not lower case"
             );
+            // The `·` joins two clauses; it is punctuation, not one of the six words.
             assert!(
-                sub.split_whitespace().count() <= 6,
+                sub.split_whitespace().filter(|w| *w != "\u{b7}").count() <= 6,
                 "`{sub}` is longer than six words"
             );
             assert!(!sub.contains('!'), "`{sub}` has an exclamation mark");

@@ -145,7 +145,10 @@ mod tests {
     #[test]
     fn the_body_font_comes_from_the_design_chain() {
         let font = fonts::body(fonts::LABEL_PT);
-        let family = font.familyName().expect("the font has no family").to_string();
+        let family = font
+            .familyName()
+            .expect("the font has no family")
+            .to_string();
         let norm = |s: &str| s.replace(' ', "").to_lowercase();
         assert!(
             mt_atlas::font::FALLBACK_CHAIN

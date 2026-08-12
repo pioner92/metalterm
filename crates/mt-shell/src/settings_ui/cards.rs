@@ -82,8 +82,8 @@ impl CardsView {
         let columns = Self::columns_for(width);
         // Capped at the design's own card width. Left to stretch, fourteen cards on a wide
         // window become fourteen billboards; §2 draws a grid of fixed cards that wraps.
-        let cell = (((width - (columns - 1) as f64 * CARD_GAP) / columns as f64).max(1.0))
-            .min(CARD_W);
+        let cell =
+            (((width - (columns - 1) as f64 * CARD_GAP) / columns as f64).max(1.0)).min(CARD_W);
         let (row, column) = (index / columns, index % columns);
         NSRect::new(
             NSPoint::new(
@@ -133,7 +133,10 @@ impl CardsView {
                 let w = text_width(text, &note_font, &palette.accent);
                 draw_text(
                     text,
-                    NSPoint::new(rect.origin.x + rect.size.width - pad - w, rect.origin.y + pad + 1.0),
+                    NSPoint::new(
+                        rect.origin.x + rect.size.width - pad - w,
+                        rect.origin.y + pad + 1.0,
+                    ),
                     &note_font,
                     &palette.accent,
                 );

@@ -17,8 +17,8 @@ use super::palette::{Palette, fonts};
 use super::{
     CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, SCROLLER_W, SIDEBAR_DOT, SIDEBAR_DOT_X,
     SIDEBAR_LABEL_X, SIDEBAR_PAD_X, SIDEBAR_PAD_Y, SIDEBAR_ROW_GAP, SIDEBAR_ROW_H,
-    SIDEBAR_ROW_RADIUS, SIDEBAR_W, TITLEBAR_H, TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text,
-    sc, text_width,
+    SIDEBAR_ROW_RADIUS, SIDEBAR_W, TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text, sc,
+    text_width,
 };
 use crate::view::guard;
 
@@ -101,7 +101,7 @@ impl RootView {
         // AppKit's own inset guessing would fight this, so it is switched off.
         unsafe { scroll.setAutomaticallyAdjustsContentInsets(false) };
         scroll.setContentInsets(NSEdgeInsets {
-            top: super::sc(TITLEBAR_H),
+            top: super::titlebar_h(mtm),
             left: 0.0,
             bottom: super::sc(FOOTER_H),
             right: 0.0,
@@ -145,6 +145,7 @@ impl RootView {
 
     fn lay_out(&self) {
         let bounds = self.bounds();
+        let titlebar = MainThreadMarker::new().map_or(28.0, super::titlebar_h);
         if let Some(scroll) = self.ivars().scroll.borrow().as_ref() {
             // The right pad leaves the overlay scroller its own lane at the window edge,
             // so it never lands on a control.
@@ -164,7 +165,7 @@ impl RootView {
         }
         for (index, band) in self.ivars().bands.borrow().iter().enumerate() {
             let (y, h) = if index == 0 {
-                (0.0, sc(TITLEBAR_H))
+                (0.0, titlebar)
             } else {
                 (bounds.size.height - sc(FOOTER_H), sc(FOOTER_H))
             };
@@ -175,10 +176,10 @@ impl RootView {
         }
         if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
             sidebar.setFrame(NSRect::new(
-                NSPoint::new(0.0, sc(TITLEBAR_H)),
+                NSPoint::new(0.0, titlebar),
                 NSSize::new(
                     sc(SIDEBAR_W),
-                    (bounds.size.height - sc(TITLEBAR_H) - sc(FOOTER_H)).max(1.0),
+                    (bounds.size.height - titlebar - sc(FOOTER_H)).max(1.0),
                 ),
             ));
         }
@@ -488,11 +489,12 @@ impl BandView {
                 NSSize::new(bounds.size.width, HAIRLINE),
             ));
             let title_font = fonts::medium(fonts::LABEL_PT);
-            let y = (bounds.size.height - fonts::LABEL_PT) / 2.0 - 2.0;
+            let y = (bounds.size.height - sc(fonts::LABEL_PT * fonts::TEXT_SCALE)) / 2.0 - 2.0;
             // Clear of the real close/minimise/zoom buttons; §2 drew a panel with none.
+            // Unscaled, because the buttons it clears are the system's and do not scale.
             draw_text(
                 "settings",
-                NSPoint::new(sc(TITLEBAR_TRAFFIC_INSET), y),
+                NSPoint::new(TITLEBAR_TRAFFIC_INSET, y),
                 &title_font,
                 &palette.tier(0.92),
             );

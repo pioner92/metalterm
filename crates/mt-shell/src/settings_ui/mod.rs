@@ -27,10 +27,8 @@ use objc2_foundation::{
 
 use mt_core::settings::{Field, Section, Value};
 
-
 /// §2's metrics, in points. The design's numbers, not this implementation's — the Metal
 /// screen holds the same list.
-pub(crate) const TITLEBAR_H: f64 = 48.0;
 pub(crate) const TITLEBAR_PAD_X: f64 = 16.0;
 /// Measured against the real close/minimise/zoom buttons: they end ~62 pt from the
 /// window's left edge. §2 drew a panel with no buttons in it.
@@ -107,13 +105,38 @@ pub(crate) const CARD_GAP: f64 = 10.0;
 /// rather than fixed.
 #[must_use]
 pub(crate) fn zoom() -> f64 {
-    read(Field::UiZoom).as_float().unwrap_or(1.0).clamp(0.8, 1.5)
+    read(Field::UiZoom)
+        .as_float()
+        .unwrap_or(1.0)
+        .clamp(0.8, 1.5)
 }
 
 /// One measurement, scaled.
 #[must_use]
 pub(crate) fn sc(points: f64) -> f64 {
     points * zoom()
+}
+
+/// The height AppKit gives a titled window's title bar.
+///
+/// Asked rather than assumed, and **never** scaled by `UI scale`: the close, minimise and
+/// zoom buttons in this band are the system's own and do not move. A band drawn taller
+/// than the one they sit in leaves them riding high in a strip of nothing, which is what
+/// a flat 48 pt did.
+#[must_use]
+pub(crate) fn titlebar_h(mtm: MainThreadMarker) -> f64 {
+    // `FullSizeContentView` is deliberately absent: with it the content fills the frame
+    // and the difference this measures is zero.
+    let mask = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    let frame = unsafe { NSWindow::frameRectForContentRect_styleMask(NSRect::ZERO, mask, mtm) };
+    if frame.size.height > 0.0 {
+        frame.size.height
+    } else {
+        28.0
+    }
 }
 
 /// The content column's width for a window width.
@@ -351,8 +374,15 @@ mod tests {
     /// The sidebar and the content padding come off before the grid sees the width.
     #[test]
     fn the_grid_measures_the_content_column_not_the_window() {
-        assert_eq!(content_width(1180.0), 1180.0 - SIDEBAR_W - 2.0 * CONTENT_PAD_X);
-        assert_eq!(content_width(100.0), 0.0, "a narrow window has no column, not a negative one");
+        assert_eq!(
+            content_width(1180.0),
+            1180.0 - SIDEBAR_W - 2.0 * CONTENT_PAD_X
+        );
+        assert_eq!(
+            content_width(100.0),
+            0.0,
+            "a narrow window has no column, not a negative one"
+        );
     }
 
     /// §3: one document in section order, every field once.
