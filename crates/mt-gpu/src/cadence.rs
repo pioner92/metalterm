@@ -32,6 +32,8 @@ pub struct Pacer {
     next_blink: Option<f64>,
     occluded: bool,
     key: bool,
+    /// One frame still owed to a window that has just resigned key.
+    farewell: bool,
 }
 
 impl Default for Pacer {
@@ -49,6 +51,7 @@ impl Pacer {
             next_blink: None,
             occluded: false,
             key: true,
+            farewell: false,
         }
     }
 
@@ -73,12 +76,27 @@ impl Pacer {
     }
 
     pub fn set_key(&mut self, key: bool) {
+        // Resigning key still owes one frame. Whatever changed while this window was key
+        // has not been presented yet — the command palette closing behind `open settings`
+        // is the case that found this — and a window suspended on the spot holds that
+        // stale frame until something makes it key again.
+        if self.key && !key && self.dirty {
+            self.farewell = true;
+        }
         self.key = key;
     }
 
     pub fn cadence(&self, now: f64) -> Cadence {
-        if self.occluded || !self.key {
+        // Occlusion is not negotiable: an invisible window has nowhere to put the frame.
+        if self.occluded {
             return Cadence::Suspended;
+        }
+        if !self.key {
+            return if self.farewell {
+                Cadence::Active
+            } else {
+                Cadence::Suspended
+            };
         }
         if self.dirty
             || now < self.animations_live_until
@@ -96,6 +114,7 @@ impl Pacer {
         let render = self.cadence(now) == Cadence::Active;
         if render {
             self.dirty = false;
+            self.farewell = false;
         }
         render
     }
@@ -140,8 +159,46 @@ mod tests {
         p.set_occluded(true);
         assert_eq!(p.cadence(1.0), Cadence::Suspended);
         p.set_occluded(false);
+        // Nothing outstanding, so resigning key suspends on the spot.
+        p.should_render(1.0);
         p.set_key(false);
         assert_eq!(p.cadence(1.0), Cadence::Suspended);
+    }
+
+    /// A window that resigns key mid-change still shows the change.
+    ///
+    /// `open settings` from the command palette is the case: the palette closes, the new
+    /// window takes key, and this window suspends before it ever draws the close — so the
+    /// palette stays on screen behind the settings window until something wakes it.
+    #[test]
+    fn resigning_key_with_a_pending_change_owes_one_frame() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(1.0), Cadence::Active, "inside the idle window");
+
+        // The palette closes: dirty again, and not yet drawn.
+        p.note_activity(1.0);
+        p.set_key(false);
+        assert_eq!(
+            p.cadence(1.0),
+            Cadence::Active,
+            "the change is still unshown"
+        );
+        assert!(p.should_render(1.0));
+        assert_eq!(p.cadence(1.0), Cadence::Suspended, "and only the one");
+    }
+
+    /// The owed frame is owed once. A window already asleep does not wake for the next
+    /// thing the session does behind it.
+    #[test]
+    fn a_window_that_is_not_key_stays_asleep_through_later_activity() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_key(false);
+        p.note_activity(2.0);
+        assert_eq!(p.cadence(2.0), Cadence::Suspended);
     }
 
     #[test]
@@ -171,7 +228,11 @@ mod idle_regression {
         let mut p = Pacer::new();
         p.note_activity(1.0);
         p.should_render(1.0);
-        assert_eq!(p.cadence(2.0), Cadence::Idle, "should be idle before any blink");
+        assert_eq!(
+            p.cadence(2.0),
+            Cadence::Idle,
+            "should be idle before any blink"
+        );
 
         // A blink transition genuinely due wakes us for that instant.
         p.set_next_blink(Some(2.5));
@@ -187,7 +248,11 @@ mod idle_regression {
             Cadence::Idle,
             "rescheduling the blink kept the pacer awake"
         );
-        assert_eq!(p.cadence(3.6), Cadence::Active, "the next transition is due");
+        assert_eq!(
+            p.cadence(3.6),
+            Cadence::Active,
+            "the next transition is due"
+        );
     }
 
     #[test]
@@ -197,7 +262,11 @@ mod idle_regression {
         p.should_render(1.0);
         p.set_next_blink(None);
         for t in [2.0, 10.0, 100.0, 10_000.0] {
-            assert_eq!(p.cadence(t), Cadence::Idle, "woke at t={t} with no blink due");
+            assert_eq!(
+                p.cadence(t),
+                Cadence::Idle,
+                "woke at t={t} with no blink due"
+            );
         }
     }
 }
