@@ -165,6 +165,17 @@ pub(crate) fn rewrap(
                 let cell = source.cells[i];
                 let wide = cell.flags & flags::WIDE != 0;
                 let need = if wide { 2 } else { 1 };
+                if need > width {
+                    // need > width only when need == 2, i.e. only for a wide cell (a
+                    // narrow cell's need of 1 never exceeds width, which is >= 1).
+                    // A wide cell cannot fit any row at this width at all — drop it
+                    // (and its trail, if present) rather than writing past the row.
+                    // Unreachable through the shipping UI's minimum window size today,
+                    // but `new_cols.max(1)` above makes width 1 a contract-valid input.
+                    debug_assert!(wide);
+                    i += if i + 1 < source.cells.len() { 2 } else { 1 };
+                    continue;
+                }
                 if col + need > width {
                     out.last_mut().expect("a row is always open").wrapped = true;
                     out.push(OutRow {
@@ -350,5 +361,73 @@ mod tests {
             (0, 0),
             "an unmapped line answers, it does not panic"
         );
+    }
+
+    #[test]
+    fn rewrap_to_one_column_does_not_panic_on_a_wide_cell() {
+        let wide_cell = Cell {
+            ch: '\u{4e2d}',
+            flags: flags::WIDE,
+            ..Cell::blank(0)
+        }; // 中
+        let trail = Cell {
+            flags: flags::WIDE_TRAIL,
+            ..Cell::blank(0)
+        };
+        let row = SourceRow {
+            cells: &[wide_cell, trail],
+            marks: None,
+            wrapped: false,
+        };
+        // Must not panic; a wide cell that cannot fit a 1-column row is dropped/blanked,
+        // not written out of bounds.
+        let (out, _map) = rewrap(&[row], 1, 0, 0);
+        assert_eq!(out.len(), 1, "no extra blank row from the guard");
+        assert_eq!(out[0].cells.len(), 1);
+        assert_eq!(
+            out[0].cells[0].ch, ' ',
+            "the unfittable pair was dropped, not written"
+        );
+        assert_eq!(
+            out[0].from[0], NO_SOURCE,
+            "the dropped pair leaves no source mapping"
+        );
+    }
+
+    #[test]
+    fn a_dropped_wide_pair_does_not_shift_its_neighbours_at_one_column() {
+        // The Global Constraints worry: does dropping a mid-row wide pair silently
+        // misplace the cells around it? Assert exact positions, not just "no panic".
+        let mut cells = row("a", 4);
+        cells[1].ch = '漢';
+        cells[1].flags |= flags::WIDE;
+        cells[2].flags |= flags::WIDE_TRAIL;
+        cells[3].ch = 'b';
+        let (out, _) = rewrap(&[src(&cells, false)], 1, 0, 0);
+        assert_eq!(out.len(), 2, "'a' and 'b' survive, one per row");
+        assert_eq!(out[0].cells[0].ch, 'a');
+        assert_eq!(out[1].cells[0].ch, 'b');
+        assert_eq!(out[0].from[0], pack_source(0, 0));
+        assert_eq!(out[1].from[0], pack_source(0, 3));
+        assert!(
+            out[0].wrapped,
+            "the dropped pair still ends the row, same as an overflow"
+        );
+    }
+
+    #[test]
+    fn a_wide_pair_exactly_fills_a_two_column_row() {
+        // The narrowest width a wide pair *can* still occupy — guards against the
+        // `need > width` check above accidentally swallowing the width == need case.
+        let mut cells = row("a", 3);
+        cells[1].ch = '漢';
+        cells[1].flags |= flags::WIDE;
+        cells[2].ch = ' ';
+        cells[2].flags |= flags::WIDE_TRAIL;
+        let (out, _) = rewrap(&[src(&cells, false)], 2, 0, 0);
+        assert_eq!(out.len(), 2, "'a' alone, then the pair on its own row");
+        assert_eq!(out[0].cells[0].ch, 'a');
+        assert_eq!(out[1].cells[0].ch, '漢');
+        assert_eq!(out[1].cells[1].flags & flags::WIDE_TRAIL, flags::WIDE_TRAIL);
     }
 }
