@@ -8,12 +8,11 @@ metalterm|Metalterm,
 #	Truecolor. `RGB` is the ncurses form, `Tc` the one tmux reads.
 	Tc,
 	RGB#8,
-#	SGR 4:x underline styles, and SGR 58/59 underline colour. Without these declared,
-#	nvim and friends never emit the sequences the styles exist to draw.
+#	SGR 4:x underline styles. Without this declared, nvim and friends never emit the
+#	sequences the styles exist to draw. Underline colour (SGR 58/59) is deliberately
+#	NOT declared here — apply_sgr has no arm for it, so advertising it would just make
+#	programs emit sequences we drop.
 	Smulx=\E[4:%p1%dm,
-	Setulc=\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%dm,
-	Setulc1=\E[58:5:%p1%dm,
-	ol=\E[59m,
 #	Styled-underline flag some of the ecosystem checks instead of Smulx.
 	Su,
 #	SGR 53/55 overline.

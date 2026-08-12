@@ -687,6 +687,8 @@ impl TermState {
                     self.pen.attrs &= !flags::DEFAULT_FG;
                 }
                 n @ 100..=107 => self.pen.bg = self.ansi[(n - 100 + 8) as usize],
+                // 58/59 (underline colour) land here on purpose — no per-cell colour
+                // storage yet, so the terminfo entry doesn't advertise them either.
                 _ => {}
             }
         }

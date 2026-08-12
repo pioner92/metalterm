@@ -710,8 +710,8 @@ struct ZshIntegration {
 /// to use.
 ///
 /// SUBSTITUTION.md §7: programs only emit what the terminal claims. `xterm-256color`
-/// carries neither `Smulx` nor `Setulc`, so `nvim` never sends a `4:3` undercurl however
-/// well we draw one — declaring the capability *is* the feature's other half.
+/// carries no `Smulx`, so `nvim` never sends a `4:3` undercurl however well we draw
+/// one — declaring the capability *is* the feature's other half.
 ///
 /// Falls back to `xterm-256color` on any failure, and that direction matters: a `TERM`
 /// the child cannot look up is worse than one that understates us, because every curses
@@ -1132,20 +1132,63 @@ mod tests {
     }
 
     /// The whole point of the entry. A `metalterm` that lacks these is the same as
-    /// `xterm-256color` and the underline styles stay dead.
+    /// `xterm-256color` and the underline styles stay dead. And the entry must not
+    /// claim more than `apply_sgr` implements: `Setulc`/`Setulc1`/`ol` (SGR 58/59
+    /// underline colour) have no arm there, so declaring them would make nvim emit
+    /// sequences we silently drop — worse than not declaring them at all.
+    ///
+    /// Compiles the embedded source into its own scratch `TERMINFO` dir rather than
+    /// going through `install_terminfo`'s real `~/.terminfo`: that path is cached
+    /// behind a version-stamped temp file and skips recompiling once an entry is
+    /// already installed, so it can read back a stale, pre-fix copy instead of what
+    /// this build actually ships.
     #[test]
-    fn the_entry_declares_the_capabilities_the_styles_need() {
-        if prepare_terminfo() != "metalterm" {
-            return; // no database to install into on this machine
-        }
+    fn the_entry_declares_only_the_capabilities_apply_sgr_implements() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-terminfo-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = dir.join("metalterm.ti");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&source, include_bytes!("metalterm.terminfo")).unwrap();
+        let Ok(status) = std::process::Command::new("tic")
+            .args(["-x", "-o"])
+            .arg(&dir)
+            .arg(&source)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        else {
+            return; // no tic on this machine
+        };
+        assert!(status.success(), "tic could not compile the metalterm entry");
         let out = std::process::Command::new("infocmp")
+            .env("TERMINFO", &dir)
             .args(["-x", "metalterm"])
             .output()
             .expect("infocmp");
         let text = String::from_utf8_lossy(&out.stdout);
-        for capability in ["Smulx", "Setulc", "Su", "Tc"] {
-            assert!(text.contains(capability), "{capability} missing from the entry");
+        // Token-exact, not substring: `text.contains("ol")` would false-hit inside
+        // `colors#256`.
+        let tokens: std::collections::HashSet<&str> = text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split('=').next().unwrap_or(s))
+            .collect();
+        for capability in ["Smulx", "Su", "Tc"] {
+            assert!(tokens.contains(capability), "{capability} missing from the entry");
         }
+        for capability in ["Setulc", "Setulc1", "ol"] {
+            assert!(
+                !tokens.contains(capability),
+                "{capability} is declared but apply_sgr has no arm for it"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
