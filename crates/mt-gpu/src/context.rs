@@ -175,16 +175,24 @@ impl GpuContext {
     /// `FontSet`. A tab dragged to a display with a different backing scale gets its
     /// own, because the rasterization differs — that is the whole reason scale is in
     /// the key rather than assumed.
+    ///
+    /// Opening a *new* combination first reclaims the atlases no terminal holds any
+    /// more, so walking the font size up and down, or dragging a window across displays,
+    /// cannot leave a 16 MB texture behind for each combination it passed through.
     pub fn atlas(&self, size: f64, scale: f64) -> Result<AtlasHandle, RendererError> {
         let key = AtlasKey::new(size, scale);
-        if let Some((_, handle)) = self
-            .atlases
-            .borrow()
-            .iter()
-            .find(|(existing, _)| *existing == key)
         {
-            return Ok(handle.clone());
+            let atlases = self.atlases.borrow();
+            if let Some((_, handle)) = atlases.iter().find(|(existing, _)| *existing == key) {
+                return Ok(handle.clone());
+            }
         }
+
+        // Cold path only, and never the entry just returned above: an atlas whose sole
+        // remaining reference is this cache's own clone has no terminal left to draw it.
+        self.atlases
+            .borrow_mut()
+            .retain(|(_, handle)| Rc::strong_count(&handle.atlas) > 1);
 
         let fonts = FontSet::new(size, scale)?;
         let atlas = Atlas::new(fonts);
@@ -257,8 +265,10 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        ctx.atlas(15.0, 2.0).unwrap();
-        ctx.atlas(13.0, 2.0).unwrap();
+        // Both handles stay bound: an unheld atlas is evicted by the next request, so
+        // dropping the first one would be measuring eviction rather than keying.
+        let _fifteen = ctx.atlas(15.0, 2.0).unwrap();
+        let _thirteen = ctx.atlas(13.0, 2.0).unwrap();
         assert_eq!(ctx.atlas_count(), 2);
     }
 
@@ -319,5 +329,95 @@ mod tests {
 
         assert_eq!(ctx.atlas_count(), 1, "the size did not key back to itself");
         assert!(Rc::ptr_eq(&first.atlas, &again.atlas));
+    }
+
+    /// Every size the user has ever tried, and every backing scale a window has ever been
+    /// dragged across, used to hold its 16 MB texture for the life of the process. Once
+    /// no terminal draws from an atlas any more, the next new combination reclaims it.
+    #[test]
+    fn an_atlas_with_no_live_renderer_is_evicted_on_the_next_request() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        {
+            let _handle = ctx.atlas(14.0, 2.0).unwrap();
+            assert_eq!(ctx.atlas_count(), 1);
+        } // dropped: nothing anywhere still holds this size and scale
+
+        let _other = ctx.atlas(16.0, 2.0).unwrap();
+        assert_eq!(
+            ctx.atlas_count(),
+            1,
+            "the (14.0, 2.0) atlas must have been evicted, only (16.0, 2.0) remains"
+        );
+    }
+
+    /// The other half of eviction, and the more important one: an atlas a terminal is
+    /// still drawing from must survive. Only an entry this cache alone holds may go.
+    #[test]
+    fn an_atlas_still_held_by_a_live_renderer_is_never_evicted() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let held = ctx.atlas(14.0, 2.0).unwrap();
+        let _other = ctx.atlas(16.0, 2.0).unwrap();
+
+        assert_eq!(
+            ctx.atlas_count(),
+            2,
+            "the still-held (14.0, 2.0) atlas must survive a sweep"
+        );
+        drop(held);
+    }
+
+    /// `Renderer` clones the inner `Rc` out of its handle a dozen times over, to borrow
+    /// the atlas without borrowing `self` twice. Such a clone can outlive the
+    /// `AtlasHandle` it came from, so the sweep counts `atlas` — the field those clones
+    /// land on — and not the private `needs_clear`, whose count only ever tracks whole
+    /// live handles. Counting the wrong one frees a texture still being drawn from.
+    #[test]
+    fn a_bare_shared_atlas_clone_outliving_its_handle_still_blocks_eviction() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let shared: SharedAtlas = {
+            let handle = ctx.atlas(14.0, 2.0).unwrap();
+            Rc::clone(&handle.atlas)
+        }; // the handle is gone; only the inner Rc survives
+
+        let _other = ctx.atlas(16.0, 2.0).unwrap();
+        assert_eq!(
+            ctx.atlas_count(),
+            2,
+            "an atlas still reachable through a SharedAtlas clone was evicted"
+        );
+        drop(shared);
+    }
+
+    /// Regression guard for the sharing invariant: two tabs at one size still get one
+    /// atlas, including across a sweep that evicted an unrelated entry in between.
+    #[test]
+    fn two_tabs_at_the_same_size_and_scale_still_share_one_atlas_after_eviction_lands() {
+        let Some(ctx) = context() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let a = ctx.atlas(14.0, 2.0).unwrap();
+        drop(ctx.atlas(12.0, 1.0).unwrap()); // an entry the next sweep will take
+        let _b = ctx.atlas(16.0, 2.0).unwrap(); // a new key, so the sweep runs here
+        let c = ctx.atlas(14.0, 2.0).unwrap();
+
+        assert!(
+            Rc::ptr_eq(&a.atlas, &c.atlas),
+            "the sweep broke same-key sharing"
+        );
+        assert_eq!(
+            ctx.atlas_count(),
+            2,
+            "only the unheld (12.0, 1.0) atlas should have gone"
+        );
     }
 }
