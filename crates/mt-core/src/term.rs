@@ -15,7 +15,7 @@ use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracke
 use crate::inline::{InlineObject, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
-use crate::mouse::Tracking;
+use crate::mouse::{MouseEvent, Tracking};
 use crate::width::char_width;
 
 /// A transparent background means "the grid clear already painted this".
@@ -242,6 +242,18 @@ pub struct TermState {
     pub bracketed_paste: bool,
     /// DECCKM: cursor keys use SS3 instead of CSI while set.
     pub application_cursor: bool,
+    /// IRM (`CSI 4 h`): a printed character opens a column instead of overwriting one.
+    /// Read only by `print_char`, which is why it stays private.
+    insert_mode: bool,
+    /// LNM (`CSI 20 h`): a line feed also returns the carriage.
+    newline_mode: bool,
+    /// `?1004`: the child wants `CSI I` / `CSI O` as the window takes and loses key
+    /// status. See [`Self::focus_report`] for the bytes and for who is expected to send
+    /// them — this model never observes a window.
+    focus_events: bool,
+    /// `?1007`: the wheel over the alternate screen becomes arrow keys. See
+    /// [`Self::alternate_scroll_keys`], which owns the whole predicate.
+    alternate_scroll: bool,
     pub title: String,
     title_revision: u64,
     semantic: SemanticTracker,
@@ -296,6 +308,10 @@ impl TermState {
             link: None,
             bracketed_paste: false,
             application_cursor: false,
+            insert_mode: false,
+            newline_mode: false,
+            focus_events: false,
+            alternate_scroll: false,
             title: String::new(),
             title_revision: 0,
             semantic: SemanticTracker::default(),
@@ -509,6 +525,69 @@ impl TermState {
         self.saved_primary.is_some()
     }
 
+    /// LNM (`CSI 20 h`). The *output* half is applied by `execute` — a line feed also
+    /// returns the carriage. The input half (the Return key sending `CR LF` rather than
+    /// `CR`) belongs to the shell's key encoder and is **not wired**: this accessor is
+    /// what it will read when it is. Nothing else consults it, so a program that sets
+    /// LNM today gets correct output and an unchanged Return key.
+    pub fn newline_mode(&self) -> bool {
+        self.newline_mode
+    }
+
+    /// Bytes owed to the child when the window takes or loses key status, or `None`
+    /// while no program has asked for focus reporting (`?1004`).
+    ///
+    /// This is the whole model side of the mode: `TermState` never observes a window, so
+    /// the shell calls this from its key-status handlers and writes the answer to the
+    /// pty. `None` is the overwhelmingly common case and it is not an optimisation — a
+    /// shell sitting at a prompt would *print* `^[[I` at the user, so nothing may go out
+    /// unasked.
+    ///
+    /// neovim turns `FocusGained`/`FocusLost` (and the `autoread` hanging off them) on
+    /// exactly these two sequences; tmux forwards them to its panes.
+    pub fn focus_report(&self, focused: bool) -> Option<&'static [u8]> {
+        if !self.focus_events {
+            return None;
+        }
+        Some(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] })
+    }
+
+    /// What one wheel notch becomes when alternate scroll (`?1007`) claims it, or `None`
+    /// when the wheel is the terminal's own to scroll history with.
+    ///
+    /// Three conditions, and each is the mode's point:
+    ///
+    /// * `?1007` is set. A program has to ask; unasked arrow keys would arrive in a
+    ///   shell's line editor as history recall.
+    /// * the alternate screen is up. The primary screen has real scrollback and the
+    ///   wheel belongs to it; the alternate screen has none, which is why the wheel over
+    ///   `less`, `man` or `git log` does nothing at all without this.
+    /// * the child is **not** tracking the mouse. 1000/1002/1003 already deliver the
+    ///   wheel as a button 4/5 report (`Tracking::wants(MouseEvent::Wheel)`), and a
+    ///   program that asked to see the pointer scrolls itself off that report — synthesising
+    ///   arrows on top would deliver the same notch twice, in two encodings. Tracking
+    ///   wins, which also matches the order the shell's wheel handler already tests in.
+    ///
+    /// The arrows follow DECCKM: `less` sends `smkx` on the way in, and a CSI arrow to a
+    /// program expecting SS3 is a key it does not recognize.
+    ///
+    /// The bytes are one line's worth. Repeat them for as many whole lines as the notch
+    /// is worth — the same loop the mouse-report path already runs.
+    pub fn alternate_scroll_keys(&self, up: bool) -> Option<&'static [u8]> {
+        if !self.alternate_scroll
+            || !self.alternate_active()
+            || self.mouse.wants(MouseEvent::Wheel)
+        {
+            return None;
+        }
+        Some(match (up, self.application_cursor) {
+            (true, false) => &b"\x1b[A"[..],
+            (false, false) => &b"\x1b[B"[..],
+            (true, true) => &b"\x1bOA"[..],
+            (false, true) => &b"\x1bOB"[..],
+        })
+    }
+
     /// The next tab stop after `col` — an explicit `HTS` stop past it if one exists,
     /// otherwise the implicit every-8 default plain `Tab` (`execute()`) already uses,
     /// *unless* `tab_defaults_cleared` (`TBC 3`) says that grid was explicitly erased:
@@ -569,13 +648,24 @@ impl TermState {
 
         let (fg, bg) = self.pen.resolved(&self.theme);
         let (col, row, attrs, now) = (self.col, self.row, self.pen.write_attrs(), self.now_ms);
+        let advance = if wide { 2 } else { 1 };
+
+        // IRM: open the columns this character is about to fill and let the rest of the
+        // row slide right, reusing ICH's own primitive rather than a second copy of it.
+        // It has to happen here — after every wrap decision above — or the shift lands on
+        // the row the character was going to wrap *off* of. A wide character opens both
+        // of its columns; whatever runs off the right edge is dropped, exactly as `ICH`
+        // drops it, because insert mode shifts within a row and never wraps.
+        if self.insert_mode {
+            self.screen.insert_cells(row, col, advance, bg);
+        }
+
         if wide {
             self.screen.put_wide(col, row, c, fg, bg, attrs, now);
         } else {
             self.screen.put(col, row, c, fg, bg, attrs, now);
         }
 
-        let advance = if wide { 2 } else { 1 };
         if self.col + advance < self.cols() {
             self.col += advance;
         } else {
@@ -881,6 +971,12 @@ impl Perform for Performer<'_> {
                 // A control character cancels deferred autowrap. Flushing it first and
                 // then applying LF moved two rows after an exactly full line.
                 t.wrap_pending = false;
+                // LNM (`CSI 20 h`): the line feed carries the carriage return with it.
+                // The one place the mode is consulted, and it covers VT and FF too —
+                // this arm already treats all three as a line feed.
+                if t.newline_mode {
+                    t.col = 0;
+                }
                 t.line_feed_wrapping(false);
             }
             b'\r' => {
@@ -1156,6 +1252,13 @@ impl Perform for Performer<'_> {
                         7 => t.autowrap = set,
                         25 => t.cursor_visible = set,
                         2004 => t.bracketed_paste = set,
+                        // Focus reporting and alternate scroll. Both are pure mode bits
+                        // here: what they *do* happens on an event the model never sees
+                        // (a window becoming key, a wheel notch), so each hands the shell
+                        // a predicate and the exact bytes — `focus_report` and
+                        // `alternate_scroll_keys`.
+                        1004 => t.focus_events = set,
+                        1007 => t.alternate_scroll = set,
                         code if t.mouse.set_mode(code, set) => {}
                         // `47` is the legacy, xterm-only alternate-screen switch —
                         // no cursor save/restore, unlike 1047, but this terminal has
@@ -1168,6 +1271,24 @@ impl Perform for Performer<'_> {
                                 t.leave_alternate();
                             }
                         }
+                        _ => {}
+                    }
+                }
+            }
+            // ANSI (non-private) modes: `CSI Pm h` / `CSI Pm l`. Structurally the twin of
+            // the private arm above, and it has to exist even for a short list — without
+            // it every ANSI mode a program sets is dropped silently, IRM included, and
+            // `smir`/`rmir` come free with our entry's `use=xterm-256color`.
+            'h' | 'l' if intermediates.is_empty() => {
+                let set = action == 'h';
+                for p in params.iter() {
+                    match p.first().copied().unwrap_or(0) {
+                        // IRM. Applied in `print_char`; `ICH`'s own primitive does the
+                        // shifting, so insert mode and `CSI @` cannot drift apart.
+                        4 => t.insert_mode = set,
+                        // LNM. Applied in `execute`'s line-feed arm. The Return *key*
+                        // half is the shell's — see `newline_mode`.
+                        20 => t.newline_mode = set,
                         _ => {}
                     }
                 }
@@ -1186,7 +1307,9 @@ impl Perform for Performer<'_> {
                     1000 => Some(t.mouse.buttons),
                     1002 => Some(t.mouse.drag),
                     1003 => Some(t.mouse.any_motion),
+                    1004 => Some(t.focus_events),
                     1006 => Some(t.mouse.sgr),
+                    1007 => Some(t.alternate_scroll),
                     2004 => Some(t.bracketed_paste),
                     _ => None,
                 };
@@ -1198,12 +1321,25 @@ impl Perform for Performer<'_> {
                 t.reply
                     .extend_from_slice(format!("\x1b[?{mode};{status}$y").as_bytes());
             }
-            // DECRQM, ANSI form: `CSI Pm $ p`. This terminal implements no ANSI
-            // (non-DEC) modes — there is no plain `'h'|'l'` arm at all above — so
-            // every query here reports "not recognized" rather than guessing.
+            // DECRQM, ANSI form: `CSI Pm $ p`. Read back off the same two flags the
+            // plain `'h'|'l'` arm above owns, for the reason the private form gives:
+            // a second table would drift from the first. Everything else — SRM, KAM,
+            // and the rest of the ANSI list — is honestly reported as "not recognized"
+            // rather than guessed at.
             'p' if intermediates == b"$" => {
+                let mode = arg(0, 0);
+                let owned = match mode {
+                    4 => Some(t.insert_mode),
+                    20 => Some(t.newline_mode),
+                    _ => None,
+                };
+                let status = match owned {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
                 t.reply
-                    .extend_from_slice(format!("\x1b[{};0$y", arg(0, 0)).as_bytes());
+                    .extend_from_slice(format!("\x1b[{mode};{status}$y").as_bytes());
             }
             // DECSTR: the soft reset. Same mode cleanup as RIS (`esc_dispatch` `ESC c`)
             // but the screen, scrollback and cursor position are left exactly where
@@ -1213,6 +1349,13 @@ impl Perform for Performer<'_> {
                 t.bracketed_paste = false;
                 t.mouse = Tracking::default();
                 t.application_cursor = false;
+                // IRM back to replace is named explicitly in DECSTR's own list; the
+                // other three are here for the reason the whole sequence exists — a
+                // program that died holding a mode must not leave it on.
+                t.insert_mode = false;
+                t.newline_mode = false;
+                t.focus_events = false;
+                t.alternate_scroll = false;
                 t.autowrap = true;
                 t.cursor_visible = true;
                 t.scroll_top = 0;
@@ -1295,6 +1438,10 @@ impl Perform for Performer<'_> {
                 t.bracketed_paste = false;
                 t.mouse = Tracking::default();
                 t.application_cursor = false;
+                t.insert_mode = false;
+                t.newline_mode = false;
+                t.focus_events = false;
+                t.alternate_scroll = false;
                 t.autowrap = true;
                 t.cursor_visible = true;
                 t.scroll_top = 0;
@@ -3373,6 +3520,236 @@ mod tests {
         let reply = String::from_utf8(t.state.reply.clone()).unwrap();
         assert!(reply.starts_with("\x1bP>|Metalterm "), "got {reply:?}");
         assert!(reply.ends_with("\x1b\\"), "got {reply:?}");
+    }
+
+    // --- BEL ---
+
+    /// Every `precmd` that sets the window title ends its OSC with a BEL. That byte is
+    /// the string's *terminator*, not a bell — a terminal that rang for it would beep on
+    /// every prompt, and any visual bell built on `state.bell` would strobe. This is the
+    /// test that decides whether the bell edge the model already reports is trustworthy.
+    #[test]
+    fn setting_the_window_title_does_not_ring_the_bell() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]0;my title\x07");
+        assert_eq!(t.state.title, "my title");
+        assert!(!t.state.bell, "the OSC string terminator rang the bell");
+    }
+
+    #[test]
+    fn a_bare_bel_byte_rings_the_bell_and_claims_no_column() {
+        let mut t = term(20, 5);
+        feed(&mut t, "a\x07b");
+        assert!(t.state.bell);
+        assert_eq!(line(&t, 0), "ab");
+    }
+
+    // --- IRM (CSI 4 h / CSI 4 l) ---
+
+    /// Insert mode. `smir`/`rmir` come free with `use=xterm-256color`, so our terminfo
+    /// entry has always promised this: text printed under it shifts the tail of the line
+    /// right instead of overwriting it.
+    #[test]
+    fn insert_mode_shifts_the_rest_of_the_line_right() {
+        let mut t = term(10, 3);
+        feed(&mut t, "abcd\r\x1b[4hXY");
+        assert_eq!(line(&t, 0), "XYabcd");
+        assert_eq!(t.cursor(), (2, 0), "the cursor still advances by what it wrote");
+    }
+
+    #[test]
+    fn replace_mode_is_the_default_and_rmir_returns_to_it() {
+        let mut t = term(10, 3);
+        feed(&mut t, "abcd\rX");
+        assert_eq!(line(&t, 0), "Xbcd", "output must overwrite until IRM is set");
+        feed(&mut t, "\x1b[4h\r\x1b[4lZ");
+        assert_eq!(line(&t, 0), "Zbcd", "CSI 4 l must go back to overwriting");
+    }
+
+    /// A double-width character claims two columns, so it has to open two.
+    #[test]
+    fn insert_mode_opens_two_columns_for_a_wide_character() {
+        let mut t = term(10, 3);
+        feed(&mut t, "abcd\r\x1b[4h中");
+        assert_eq!(t.cell(0, 0).unwrap().ch, '中');
+        assert!(t.cell(1, 0).unwrap().is_wide_trail());
+        assert_eq!(t.cell(2, 0).unwrap().ch, 'a', "the tail moved one column, not two");
+    }
+
+    /// The insert happens inside the row: what runs off the right edge is dropped, not
+    /// wrapped onto the next line.
+    #[test]
+    fn insert_mode_pushes_the_tail_off_the_right_edge() {
+        let mut t = term(5, 3);
+        feed(&mut t, "abcde\r\x1b[4hX");
+        assert_eq!(line(&t, 0), "Xabcd");
+        assert_eq!(line(&t, 1), "", "insert mode must not spill onto the next row");
+    }
+
+    // --- LNM (CSI 20 h / CSI 20 l) ---
+
+    /// A program that prints bare `\n` under LNM must get the carriage return too —
+    /// without it its output marches diagonally down the screen.
+    #[test]
+    fn newline_mode_makes_a_bare_line_feed_return_the_carriage() {
+        let mut t = term(10, 3);
+        feed(&mut t, "\x1b[20habc\ndef");
+        assert_eq!(line(&t, 0), "abc");
+        assert_eq!(line(&t, 1), "def");
+    }
+
+    #[test]
+    fn a_bare_line_feed_stays_in_its_column_by_default() {
+        let mut t = term(10, 3);
+        feed(&mut t, "abc\ndef");
+        assert_eq!(line(&t, 1), "   def");
+        feed(&mut t, "\x1b[20h\x1b[20l\r\nghi");
+        assert_eq!(line(&t, 2), "ghi", "CSI 20 l must undo LNM");
+    }
+
+    // --- ANSI (non-private) DECRQM ---
+
+    #[test]
+    fn ansi_decrqm_reports_insert_mode() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[4h\x1b[4$p");
+        assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[4;1$y");
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[4l\x1b[4$p");
+        assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[4;2$y");
+    }
+
+    /// SRM (12) is not implemented, and an unimplemented ANSI mode still has to answer
+    /// "not recognized" rather than guessing.
+    #[test]
+    fn ansi_decrqm_reports_a_mode_we_do_not_implement_as_zero() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[12$p");
+        assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[12;0$y");
+    }
+
+    // --- focus reporting (?1004) ---
+
+    /// neovim's `FocusGained`/`FocusLost` — and the `autoread` that reloads a file
+    /// edited outside the window — only fire if the terminal sends `CSI I`/`CSI O`, and
+    /// only for a program that asked. Nothing may go out unasked: a shell at a prompt
+    /// would print the bytes.
+    #[test]
+    fn focus_reports_are_silent_until_a_program_asks_for_them() {
+        let mut t = term(20, 5);
+        assert_eq!(t.state.focus_report(true), None);
+        assert_eq!(t.state.focus_report(false), None);
+
+        feed(&mut t, "\x1b[?1004h");
+        assert_eq!(t.state.focus_report(true), Some(&b"\x1b[I"[..]));
+        assert_eq!(t.state.focus_report(false), Some(&b"\x1b[O"[..]));
+
+        feed(&mut t, "\x1b[?1004l");
+        assert_eq!(t.state.focus_report(true), None);
+    }
+
+    #[test]
+    fn decrqm_reports_focus_reporting() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1004h\x1b[?1004$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?1004;1$y"
+        );
+    }
+
+    // --- alternate scroll (?1007) ---
+
+    /// The wheel over `less`, `man` or `git log` pages the program, because the
+    /// alternate screen has no history of its own to scroll.
+    #[test]
+    fn alternate_scroll_turns_the_wheel_into_arrow_keys_on_the_alternate_screen() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1007h");
+        assert_eq!(
+            t.state.alternate_scroll_keys(true),
+            None,
+            "the primary screen keeps its own scrollback"
+        );
+
+        feed(&mut t, "\x1b[?1049h");
+        assert_eq!(t.state.alternate_scroll_keys(true), Some(&b"\x1b[A"[..]));
+        assert_eq!(t.state.alternate_scroll_keys(false), Some(&b"\x1b[B"[..]));
+
+        feed(&mut t, "\x1b[?1049l");
+        assert_eq!(
+            t.state.alternate_scroll_keys(true),
+            None,
+            "leaving the alternate screen gives the wheel back to the scrollback"
+        );
+    }
+
+    #[test]
+    fn the_wheel_is_the_terminals_own_until_a_program_asks_for_alternate_scroll() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1049h");
+        assert_eq!(t.state.alternate_scroll_keys(true), None);
+    }
+
+    /// `less` sends `smkx` on the way in, which sets DECCKM. An arrow in the CSI form
+    /// while the program expects SS3 is a key it does not recognize.
+    #[test]
+    fn alternate_scroll_follows_the_cursor_key_mode() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1007h\x1b[?1049h\x1b[?1h");
+        assert_eq!(t.state.alternate_scroll_keys(true), Some(&b"\x1bOA"[..]));
+        assert_eq!(t.state.alternate_scroll_keys(false), Some(&b"\x1bOB"[..]));
+    }
+
+    /// A program that asked to see the wheel gets the wheel. Synthesising arrows on top
+    /// of its own button 4/5 report would deliver every notch twice.
+    #[test]
+    fn alternate_scroll_yields_to_a_program_tracking_the_mouse() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1007h\x1b[?1049h\x1b[?1000h");
+        assert_eq!(t.state.alternate_scroll_keys(true), None);
+        feed(&mut t, "\x1b[?1000l");
+        assert_eq!(
+            t.state.alternate_scroll_keys(true),
+            Some(&b"\x1b[A"[..]),
+            "the wheel comes back when the program stops tracking"
+        );
+    }
+
+    #[test]
+    fn decrqm_reports_alternate_scroll() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1007h\x1b[?1007$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?1007;1$y"
+        );
+    }
+
+    // --- resets cover the modes added above ---
+
+    #[test]
+    fn a_soft_reset_clears_insert_focus_and_alternate_scroll() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h");
+        feed(&mut t, "\x1b[!p"); // DECSTR
+        feed(&mut t, "abcd\rX");
+        assert_eq!(line(&t, 0), "Xbcd", "DECSTR must leave insert mode");
+        assert_eq!(t.state.focus_report(true), None);
+        feed(&mut t, "\x1b[?1049h");
+        assert_eq!(t.state.alternate_scroll_keys(true), None);
+    }
+
+    #[test]
+    fn ris_clears_insert_focus_and_newline_mode() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h");
+        feed(&mut t, "\x1bc"); // RIS
+        assert_eq!(t.state.focus_report(true), None);
+        feed(&mut t, "abcd\rX");
+        assert_eq!(line(&t, 0), "Xbcd", "RIS must leave insert mode");
+        feed(&mut t, "\r\nq\nz");
+        assert_eq!(line(&t, 2), " z", "RIS must leave newline mode");
     }
 }
 
