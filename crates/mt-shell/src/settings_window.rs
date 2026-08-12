@@ -1,0 +1,439 @@
+//! `⌘,` — the settings window (`SETTINGS.md` §1).
+//!
+//! Settings belong to the application, so this is one window for the process, not one
+//! panel per session. It holds a [`Renderer`] that is never given a child: every
+//! `self.session` site in that type is `Option`-guarded and `start_session` is opt-in, so
+//! a session-less renderer is a quiet one that still owns the whole encode path.
+//!
+//! The view below is [`TerminalView`](crate::view::TerminalView) minus everything a
+//! session needs — no pty, no selection, no mouse reporting, no input method, no bring-up
+//! instrumentation — and minus the pacer: a terminal's pacer tracks a feed, and there is
+//! no feed here. It presents when something changed or something is still moving, and
+//! otherwise not at all.
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSBackingStoreType, NSEvent, NSScreen, NSView, NSWindow, NSWindowStyleMask,
+    NSWindowTabbingMode,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSString,
+};
+use objc2_quartz_core::{
+    CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
+    CAMetalLayer, CATransaction,
+};
+
+use mt_gpu::Renderer;
+
+use crate::view::{configure_layer, current_time, display_frame_delta, guard};
+
+/// §2's frame — 1180 × 800, the cap `PANEL_MAX_W_PT` and `PANEL_MAX_H_PT` used to hold.
+///
+/// A maximum as well as a default: the content column is
+/// `repeat(auto-fit, minmax(300px, 1fr))`, so a window dragged wider would keep adding
+/// columns past the layout the design specifies. The panel could not exceed this and the
+/// window must not either.
+const DEFAULT_SIZE: NSSize = NSSize::new(1180.0, 800.0);
+/// The sidebar's 196 pt plus one 300 pt cell and the content padding, rounded up.
+const MIN_SIZE: NSSize = NSSize::new(640.0, 420.0);
+
+thread_local! {
+    /// The one settings window. `⌘,` focuses it rather than opening a second: a screen
+    /// that edits one file must not be openable twice.
+    static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+}
+
+/// Opens the settings window, or brings the open one forward.
+pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
+        window.makeKeyAndOrderFront(None);
+        return;
+    }
+    let Some(ctx) = crate::app::context() else {
+        return;
+    };
+    // The window is not on screen yet, so take the main screen's scale, as `app::run`
+    // does. `viewDidChangeBackingProperties` corrects it if it lands elsewhere.
+    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
+    let mut renderer = match Renderer::new(ctx, scale) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("metalterm: cannot open settings: {error}");
+            return;
+        }
+    };
+    renderer.become_settings_screen();
+
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // Empty on purpose. §2's titlebar is drawn — the word and the file path — and a native
+    // title on top of it is the same window saying its name twice.
+    window.setTitle(&NSString::from_str(""));
+    window.setTitlebarAppearsTransparent(true);
+    window.setContentMinSize(MIN_SIZE);
+    window.setContentMaxSize(DEFAULT_SIZE);
+    // Never a tab: it is not a terminal, and joining that group would put a settings
+    // screen behind a terminal's tab bar.
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    unsafe { window.setReleasedWhenClosed(false) };
+    // One window, so one fixed name — the slot recycling in `app.rs` exists only because
+    // terminals come in unbounded numbers.
+    let name = NSString::from_str("metalterm-settings");
+    let restored = window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name);
+    window.setRestorable(true);
+
+    let view = SettingsView::new(mtm, frame, renderer);
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+    // Centring a restored window throws the restore away — measured on the terminal
+    // window, where the size came back and the origin did not.
+    if !restored {
+        window.center();
+    }
+    window.makeKeyAndOrderFront(None);
+    view.start_display_link();
+
+    WINDOW.with_borrow_mut(|slot| *slot = Some(window));
+}
+
+/// Called from the view's `windowWillClose:`, so `⌘,` opens a fresh one afterwards.
+fn forget() {
+    WINDOW.with_borrow_mut(|slot| *slot = None);
+}
+
+pub struct Ivars {
+    layer: Retained<CAMetalLayer>,
+    renderer: RefCell<Renderer>,
+    last_timestamp: Cell<f64>,
+    /// Set once the layer has a non-zero drawable size.
+    sized: Cell<bool>,
+    link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+    /// Set by every input that can have changed the screen, and by a resize.
+    ///
+    /// The frame callback presents only when this or an unfinished animation says there is
+    /// something new. A settled settings screen must not hold a 120 Hz link busy, and
+    /// unlike a terminal there is no feed for a pacer to track.
+    dirty: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY: NSView imposes no subclassing requirements we violate, and this type has no
+    // Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTSettingsView"]
+    #[ivars = Ivars]
+    pub struct SettingsView;
+
+    impl SettingsView {
+        #[unsafe(method_id(makeBackingLayer))]
+        fn make_backing_layer(&self) -> Retained<CALayer> {
+            self.ivars().layer.clone().into_super()
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            guard("keyDown:", || {
+                let Some(key) = crate::view::overlay_key_of(event) else {
+                    return;
+                };
+                // `esc` closes the window. There is no panel to dismiss any more, and a
+                // key that did nothing at all would be the one place this screen stopped
+                // behaving like a window.
+                if key == mt_gpu::Key::Escape {
+                    if let Some(window) = self.window() {
+                        window.performClose(None);
+                    }
+                    return;
+                }
+                let mods = crate::view::overlay_mods_of(event);
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .settings_key(key, mods, current_time());
+                self.after_input();
+            });
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            guard("mouseDown:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .settings_click(self.device_point(point), current_time());
+                self.after_input();
+            });
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            guard("scrollWheel:", || {
+                let raw = event.scrollingDeltaY();
+                if raw == 0.0 {
+                    return;
+                }
+                // The two rates `TerminalView::scrollWheel:` uses: a trackpad delivers
+                // precise deltas, a wheel delivers notches.
+                let lines = if event.hasPreciseScrollingDeltas() {
+                    raw / 16.0
+                } else {
+                    raw * crate::view::SCROLL_LINES_PER_NOTCH
+                };
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .settings_scroll(lines, current_time());
+                self.after_input();
+            });
+        }
+
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn view_did_change_backing_properties(&self) {
+            guard("viewDidChangeBackingProperties", || {
+                let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
+                self.resize_drawable();
+            });
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            guard("setFrameSize:", || {
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                self.resize_drawable();
+            });
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            guard("viewDidMoveToWindow", || {
+                let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+                self.resize_drawable();
+                self.observe_window();
+            });
+        }
+
+        #[unsafe(method(windowStateChanged:))]
+        fn window_state_changed(&self, _note: &NSNotification) {
+            // A move between displays can change the panel's rate, and becoming key is a
+            // reason to repaint.
+            guard("windowStateChanged:", || {
+                self.sync_frame_rate_range();
+                self.ivars().dirty.set(true);
+            });
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _note: &NSNotification) {
+            guard("windowWillClose:", || {
+                if let Some(link) = self.ivars().link.borrow_mut().take() {
+                    link.invalidate();
+                }
+                unsafe { NSNotificationCenter::defaultCenter().removeObserver(self.as_ref()) };
+                forget();
+            });
+        }
+
+        /// So the menu item stays live while this window is key and no terminal is open.
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            guard("openSettings:", || {
+                if let Some(window) = self.window() {
+                    window.makeKeyAndOrderFront(None);
+                }
+            });
+        }
+    }
+
+    unsafe impl CAMetalDisplayLinkDelegate for SettingsView {
+        #[unsafe(method(metalDisplayLink:needsUpdate:))]
+        fn metal_display_link_needs_update(
+            &self,
+            _link: &CAMetalDisplayLink,
+            update: &CAMetalDisplayLinkUpdate,
+        ) {
+            guard("metalDisplayLink:needsUpdate:", || self.on_frame(update));
+        }
+    }
+);
+
+impl SettingsView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
+        let layer = CAMetalLayer::new();
+        configure_layer(&layer, &renderer.gpu().device);
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            layer,
+            renderer: RefCell::new(renderer),
+            last_timestamp: Cell::new(0.0),
+            sized: Cell::new(false),
+            link: RefCell::new(None),
+            dirty: Cell::new(true),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        this.setWantsLayer(true);
+        this
+    }
+
+    fn device_point(&self, point: NSPoint) -> [f64; 2] {
+        let scale = self
+            .window()
+            .map_or(2.0, |window| window.backingScaleFactor());
+        [
+            point.x * scale,
+            (self.bounds().size.height - point.y) * scale,
+        ]
+    }
+
+    /// What every input does afterwards: tell the terminals to re-read, then ask for a
+    /// frame. The renderer's borrow is taken and dropped inside the condition, because the
+    /// broadcast re-enters every view.
+    fn after_input(&self) {
+        if self.ivars().renderer.borrow_mut().took_setting_change() {
+            crate::app::broadcast_settings();
+        }
+        self.ivars().dirty.set(true);
+    }
+
+    fn resize_drawable(&self) {
+        let iv = self.ivars();
+        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        let bounds = self.bounds();
+        let px = NSSize::new(bounds.size.width * scale, bounds.size.height * scale);
+        if px.width < 1.0 || px.height < 1.0 {
+            iv.sized.set(false);
+            return;
+        }
+        // One CATransaction with actions disabled, so the drawable resize does not get an
+        // implicit animation (RENDERER §9.3).
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        iv.layer.setContentsScale(scale);
+        iv.layer.setDrawableSize(px);
+        CATransaction::commit();
+        iv.sized.set(true);
+        iv.renderer.borrow_mut().resize(px.width, px.height, scale);
+        iv.dirty.set(true);
+    }
+
+    /// Starts the frame loop. Must be called **after** the window is on screen: a
+    /// `CAMetalDisplayLink` created before the layer has a display binds to none and never
+    /// fires.
+    fn start_display_link(&self) {
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() || self.window().is_none() {
+            return;
+        }
+        let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &iv.layer);
+        let delegate: &ProtocolObject<dyn CAMetalDisplayLinkDelegate> =
+            ProtocolObject::from_ref(self);
+        link.setDelegate(Some(delegate));
+        link.setPreferredFrameLatency(1.0);
+        *iv.link.borrow_mut() = Some(link.clone());
+        self.sync_frame_rate_range();
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    }
+
+    /// Asks the link for the rate of the display the window is on.
+    ///
+    /// No `frame_cap`: that setting is a terminal's, and a screen that presents only on a
+    /// change has nothing to cap.
+    fn sync_frame_rate_range(&self) {
+        let Some(link) = self.ivars().link.borrow().clone() else {
+            return;
+        };
+        let panel = self
+            .window()
+            .and_then(|window| window.screen())
+            .map_or(0, |screen| screen.maximumFramesPerSecond()) as f32;
+        if panel <= 0.0 {
+            return;
+        }
+        link.setPreferredFrameRateRange(objc2_quartz_core::CAFrameRateRange {
+            minimum: 30.0_f32.min(panel),
+            maximum: panel,
+            preferred: panel,
+        });
+    }
+
+    fn observe_window(&self) {
+        let center = NSNotificationCenter::defaultCenter();
+        // `viewDidMoveToWindow` can fire more than once and registrations stack.
+        unsafe { center.removeObserver(self.as_ref()) };
+        let Some(window) = self.window() else { return };
+        for name in [
+            "NSWindowDidBecomeKeyNotification",
+            "NSWindowDidChangeScreenNotification",
+            "NSWindowWillCloseNotification",
+        ] {
+            unsafe {
+                center.addObserver_selector_name_object(
+                    self.as_ref(),
+                    if name == "NSWindowWillCloseNotification" {
+                        sel!(windowWillClose:)
+                    } else {
+                        sel!(windowStateChanged:)
+                    },
+                    Some(&NSString::from_str(name)),
+                    Some(&window),
+                );
+            }
+        }
+    }
+
+    fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
+        let iv = self.ivars();
+        if !iv.sized.get() {
+            return;
+        }
+        let now = update.targetPresentationTimestamp();
+        let previous = iv.last_timestamp.replace(now);
+        let frame_dt = display_frame_delta(previous, now, 1.0 / 60.0);
+
+        let mut renderer = iv.renderer.borrow_mut();
+        let moving = renderer.advance_overlay(frame_dt, now);
+        // The whole reason this window does not borrow the terminal's pacer: there is no
+        // feed to keep it honest, so "nothing changed" is the only thing worth asking.
+        if !moving && !iv.dirty.replace(false) {
+            return;
+        }
+        let Some(cpu_start) = renderer.prepare_frame(now, frame_dt) else {
+            return;
+        };
+        let drawable = update.drawable();
+        renderer.encode_frame(now, cpu_start, &drawable);
+    }
+}

@@ -33,7 +33,7 @@ const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
 
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.
-const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
+pub(crate) const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
 
 #[derive(Clone, Copy)]
 struct SelectionOrigin {
@@ -62,7 +62,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// The payload is logged, not just the callback name: swallowing the message is what
 /// turns "a bug" into "an unexplainable bug". The default panic hook has already
 /// printed the location and, when `RUST_BACKTRACE` is set, the trace.
-fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(payload) => {
@@ -871,13 +871,7 @@ impl TerminalView {
         let Some(key) = overlay_key_of(event) else {
             return false;
         };
-        let flags = event.modifierFlags();
-        let mods = mt_gpu::Mods {
-            command: flags.contains(NSEventModifierFlags::Command),
-            shift: flags.contains(NSEventModifierFlags::Shift),
-            control: flags.contains(NSEventModifierFlags::Control),
-            option: flags.contains(NSEventModifierFlags::Option),
-        };
+        let mods = overlay_mods_of(event);
         let (outcome, action) =
             self.ivars()
                 .renderer
@@ -1580,7 +1574,7 @@ impl TerminalView {
     }
 }
 
-fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>) {
+pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn MTLDevice>) {
     layer.setDevice(Some(device));
     layer.setPixelFormat(DRAWABLE_FORMAT);
     layer.setFramebufferOnly(true);
@@ -1621,7 +1615,7 @@ fn reduce_motion() -> bool {
 /// Editing keys come from the key code, because that is the only thing that is the same
 /// on every layout; a character comes from `characters`, not
 /// `charactersIgnoringModifiers`, so a shifted letter arrives shifted.
-fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
+pub(crate) fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
     use mt_gpu::Key;
     let key = match event.keyCode() {
         keys::vk::UP => Key::Up,
@@ -1655,6 +1649,20 @@ fn overlay_key_of(event: &NSEvent) -> Option<mt_gpu::Key> {
     Some(key)
 }
 
+/// Modifier state as the overlay understands it.
+///
+/// Lifted out of `on_overlay_key` so the settings window reads a chord exactly the way the
+/// palette does — two copies would be two chances for them to disagree about `⇥`.
+pub(crate) fn overlay_mods_of(event: &NSEvent) -> mt_gpu::Mods {
+    let flags = event.modifierFlags();
+    mt_gpu::Mods {
+        command: flags.contains(NSEventModifierFlags::Command),
+        shift: flags.contains(NSEventModifierFlags::Shift),
+        control: flags.contains(NSEventModifierFlags::Control),
+        option: flags.contains(NSEventModifierFlags::Option),
+    }
+}
+
 /// `CACurrentMediaTime()`, the same clock the display link timestamps use.
 pub fn current_time() -> f64 {
     objc2_quartz_core::CACurrentMediaTime()
@@ -1666,7 +1674,7 @@ pub fn current_time() -> f64 {
 /// the real 8.33/16.67 ms cadence even when no frame was submitted. A long pause means
 /// the link itself stalled; use its next-target interval then instead of teleporting an
 /// animation by the whole gap.
-fn display_frame_delta(previous: f64, now: f64, nominal: f64) -> f64 {
+pub(crate) fn display_frame_delta(previous: f64, now: f64, nominal: f64) -> f64 {
     const MAX_STEP: f64 = 0.048;
     let nominal = nominal.clamp(0.0, MAX_STEP);
     let observed = now - previous;

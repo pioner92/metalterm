@@ -32,6 +32,10 @@ const PANEL_RADIUS_PT: f64 = 15.0;
 /// §2's metrics, as the reference sets them.
 const TITLEBAR_H_PT: f64 = 48.0;
 const TITLEBAR_PAD_X_PT: f64 = 16.0;
+/// Where the title run starts, measured against the real close/minimise/zoom buttons: they
+/// end ~62 pt from the window's left edge, and this leaves them a gap. §2 drew the panel
+/// with no buttons in it, so its 16 pt pad put the word under them.
+const TITLEBAR_TRAFFIC_INSET_PT: f64 = 78.0;
 const TITLEBAR_GAP_PT: f64 = 14.0;
 const FOOTER_H_PT: f64 = 28.0;
 const FOOTER_PAD_X_PT: f64 = 16.0;
@@ -420,7 +424,7 @@ impl SettingsUi {
         );
         controls::rule(kit, panel.x, panel.y + height, panel.w, opacity as f32);
 
-        let mut x = panel.x + TITLEBAR_PAD_X_PT * scale;
+        let mut x = panel.x + TITLEBAR_TRAFFIC_INSET_PT * scale;
         let (baseline, line) = kit.text_metrics(controls::TITLE_PT, controls::WEIGHT_MEDIUM);
         let y = panel.y + (height - line) / 2.0 + baseline;
         x += kit.text(

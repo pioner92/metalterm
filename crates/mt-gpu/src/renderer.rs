@@ -1261,6 +1261,12 @@ impl Renderer {
         &self.top.shapes
     }
 
+    /// The overlay layer's text, for the same reason.
+    #[must_use]
+    pub fn top_glyphs(&self) -> &[crate::uitext::UiGlyphInstance] {
+        &self.top.glyphs
+    }
+
     #[doc(hidden)]
     pub fn rebuild_for_test(&mut self, now: f64) {
         self.chrome_dirty = true;

@@ -136,6 +136,41 @@ fn a_settings_screen_draws_no_terminal_chrome() {
     );
 }
 
+/// The drawn titlebar clears the real close/minimise/zoom buttons.
+///
+/// §2 drew the panel with no buttons in it, so its 16 pt left pad put the word "settings"
+/// directly under them once the panel became a window. Measured against the real buttons:
+/// they end ~62 pt from the window's left edge. Kept as a test because nothing else would
+/// notice the day someone tidies the padding back to a single constant.
+#[test]
+fn the_titlebar_clears_the_traffic_lights() {
+    let Some(Harness { mut renderer, .. }) = harness("lights") else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1180.0 * 2.0, 800.0 * 2.0, 2.0);
+    renderer.become_settings_screen();
+    renderer.rebuild_for_test(0.0);
+
+    let ui_scale = renderer.layout().scale * renderer.layout().ui_scale;
+    let band = 48.0 * ui_scale;
+    let leftmost = renderer
+        .top_glyphs()
+        .iter()
+        .filter(|g| f64::from(g.origin[1]) <= band)
+        .map(|g| f64::from(g.origin[0]))
+        .fold(f64::INFINITY, f64::min);
+
+    assert!(
+        leftmost.is_finite(),
+        "the titlebar drew no text to place at all"
+    );
+    assert!(
+        leftmost >= 70.0 * ui_scale,
+        "the title starts {leftmost:.0} px in, under the traffic lights"
+    );
+}
+
 /// A change made in one screen reaches another terminal without the file poll. The poll
 /// still exists for `$EDITOR` (§7); it is no longer how the app talks to itself.
 ///
