@@ -175,6 +175,17 @@ pub struct TermState {
     /// session that is never resized.
     settle: Option<crate::screen::Settle>,
     autowrap: bool,
+    /// HTS-set stops (`ESC H`), sorted ascending. Empty until a program sets one, at
+    /// which point `next_tab_stop`/`prev_tab_stop` prefer an explicit stop past the
+    /// cursor over the implicit every-8 default plain `Tab` still falls back to.
+    tab_stops: Vec<u16>,
+    /// SCS `ESC ( 0` names G0 the DEC special-graphics set; `SO`/`SI` (`^N`/`^O`)
+    /// choose whether it or plain ASCII is what `print()` places. Only G0 is
+    /// tracked — this terminal has no use for a separate G1 slot.
+    g0_is_dec_graphics: bool,
+    shifted_out: bool,
+    /// The last character `print()` placed, for `REP` (`CSI Ps b`) to repeat.
+    last_printed: Option<char>,
     pub cursor_visible: bool,
     /// Which pointer events the child has asked to see. Inactive almost always, and
     /// that is what leaves selection and wheel-scrolling to the terminal.
@@ -254,6 +265,10 @@ impl TermState {
             wrap_pending: false,
             settle: None,
             autowrap: true,
+            tab_stops: Vec::new(),
+            g0_is_dec_graphics: false,
+            shifted_out: false,
+            last_printed: None,
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
@@ -472,6 +487,77 @@ impl TermState {
         self.screen.add_combining(col, self.row, mark);
     }
 
+    /// Whether a full-screen program has the alternate screen up — `saved_primary` is
+    /// `Some` for exactly that long, so this is a name for the same invariant `resize`
+    /// already relies on, not a second source of truth.
+    pub fn alternate_active(&self) -> bool {
+        self.saved_primary.is_some()
+    }
+
+    /// The next tab stop after `col` — an explicit `HTS` stop past it if one exists,
+    /// otherwise the implicit every-8 default plain `Tab` (`execute()`) already uses.
+    /// An explicit stop wins outright rather than merging by distance: once a program
+    /// starts placing its own stops it owns the ground ahead of the cursor, and the
+    /// default grid is only a fallback for the columns it never touched.
+    fn next_tab_stop(&self, col: u16) -> u16 {
+        let max = self.cols().saturating_sub(1);
+        if let Some(&stop) = self.tab_stops.iter().find(|&&s| s > col) {
+            return stop.min(max);
+        }
+        let implicit = ((u32::from(col) / 8) + 1) * 8;
+        implicit.min(u32::from(max)) as u16
+    }
+
+    /// Symmetric with [`Self::next_tab_stop`], for `CBT`.
+    fn prev_tab_stop(&self, col: u16) -> u16 {
+        if let Some(&stop) = self.tab_stops.iter().rev().find(|&&s| s < col) {
+            return stop;
+        }
+        if col == 0 {
+            0
+        } else {
+            (((u32::from(col) - 1) / 8) * 8) as u16
+        }
+    }
+
+    /// Places one printable, already-charset-translated character at the cursor and
+    /// advances it. The body `print()` uses for ordinary output — shared with `REP`
+    /// (`CSI Ps b`) so a repeated character wraps, double-widens and defers exactly
+    /// like one that arrived twice, rather than a second copy of this logic drifting
+    /// from the first.
+    fn print_char(&mut self, c: char) {
+        self.flush_wrap();
+        let wide = char_width(c) == 2;
+
+        if wide && self.col + 1 >= self.cols() {
+            if !self.autowrap {
+                return;
+            }
+            let (fg, bg) = self.pen.resolved(&self.theme);
+            let (col, row, now) = (self.col, self.row, self.now_ms);
+            self.screen.put(col, row, ' ', fg, bg, 0, now);
+            self.wrap_pending = true;
+            self.flush_wrap();
+        }
+
+        let (fg, bg) = self.pen.resolved(&self.theme);
+        let (col, row, attrs, now) = (self.col, self.row, self.pen.write_attrs(), self.now_ms);
+        if wide {
+            self.screen.put_wide(col, row, c, fg, bg, attrs, now);
+        } else {
+            self.screen.put(col, row, c, fg, bg, attrs, now);
+        }
+
+        let advance = if wide { 2 } else { 1 };
+        if self.col + advance < self.cols() {
+            self.col += advance;
+        } else {
+            self.col = self.cols().saturating_sub(1);
+            self.wrap_pending = self.autowrap;
+        }
+        self.last_printed = Some(c);
+    }
+
     fn enter_alternate(&mut self) {
         if self.saved_primary.is_some() {
             return;
@@ -612,6 +698,96 @@ const fn pack(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff
 }
 
+/// The 31 VT100 "DEC Special Graphics" glyphs SCS `ESC ( 0` designates onto G0 — what
+/// tmux and vim reach for through `SO` (`^N`) to draw pane borders. Only the printable
+/// ASCII range `` ` ``–`~` (0x60–0x7e) is remapped; anything else, digits included,
+/// passes through unchanged, matching real DEC terminals.
+fn dec_special_graphics(c: char) -> Option<char> {
+    Some(match c {
+        '`' => '\u{25c6}', // ◆
+        'a' => '\u{2592}', // ▒
+        'b' => '\u{2409}', // ␉ HT
+        'c' => '\u{240c}', // ␌ FF
+        'd' => '\u{240d}', // ␍ CR
+        'e' => '\u{240a}', // ␊ LF
+        'f' => '\u{00b0}', // °
+        'g' => '\u{00b1}', // ±
+        'h' => '\u{2424}', // ␤ NL
+        'i' => '\u{240b}', // ␋ VT
+        'j' => '\u{2518}', // ┘
+        'k' => '\u{2510}', // ┐
+        'l' => '\u{250c}', // ┌
+        'm' => '\u{2514}', // └
+        'n' => '\u{253c}', // ┼
+        'o' => '\u{23ba}', // ⎺ scan line 1
+        'p' => '\u{23bb}', // ⎻ scan line 3
+        'q' => '\u{2500}', // ─ scan line 5
+        'r' => '\u{23bc}', // ⎼ scan line 7
+        's' => '\u{23bd}', // ⎽ scan line 9
+        't' => '\u{251c}', // ├
+        'u' => '\u{2524}', // ┤
+        'v' => '\u{2534}', // ┴
+        'w' => '\u{252c}', // ┬
+        'x' => '\u{2502}', // │
+        'y' => '\u{2264}', // ≤
+        'z' => '\u{2265}', // ≥
+        '{' => '\u{03c0}', // π
+        '|' => '\u{2260}', // ≠
+        '}' => '\u{00a3}', // £
+        '~' => '\u{00b7}', // ·
+        _ => return None,
+    })
+}
+
+/// Parses an OSC colour-set spec: `#RRGGBB`, or the X11-style `rgb:R.../G.../B...`
+/// where each channel is 1–4 hex digits. Shared by OSC 4/10/11/12 so there is exactly
+/// one place that understands the wire format, not one copy per sequence.
+fn parse_colour_spec(spec: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(spec).ok()?;
+    if let Some(hex) = text.strip_prefix('#') {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(pack(r, g, b));
+    }
+    let rest = text.strip_prefix("rgb:")?;
+    let mut parts = rest.split('/');
+    // xterm reads only the leading two hex digits of a channel that reports more, and
+    // doubles a lone digit — `f`, `ff` and `ffff` all mean full intensity.
+    let channel = |s: &str| -> Option<u8> {
+        if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let two = if s.len() >= 2 { s[..2].to_string() } else { s.repeat(2) };
+        u8::from_str_radix(&two, 16).ok()
+    };
+    let r = channel(parts.next()?)?;
+    let g = channel(parts.next()?)?;
+    let b = channel(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(pack(r, g, b))
+}
+
+/// Formats an OSC colour-query reply: `ESC ] <prefix> ; rgb:RRRR/GGGG/BBBB <terminator>`,
+/// each byte doubled into the 16-bit-per-channel form xterm itself replies with. The
+/// terminator echoes how the query itself arrived — a program that sent `ST` may not
+/// expect (or parse) a `BEL`-terminated answer.
+fn format_colour_reply(prefix: &str, colour: u32, bell_terminated: bool) -> Vec<u8> {
+    let (r, g, b) = (
+        (colour >> 24) & 0xff,
+        (colour >> 16) & 0xff,
+        (colour >> 8) & 0xff,
+    );
+    let terminator = if bell_terminated { "\x07" } else { "\x1b\\" };
+    format!("\x1b]{prefix};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}{terminator}")
+        .into_bytes()
+}
+
 struct Performer<'a>(&'a mut TermState);
 
 impl Perform for Performer<'_> {
@@ -620,46 +796,24 @@ impl Perform for Performer<'_> {
 
         // A combining mark claims no column. Writing one into its own cell is what
         // pushes the remainder of an accented line one column right of where the
-        // program that drew it believes it is.
+        // program that drew it believes it is. Checked on the untranslated codepoint —
+        // DEC special graphics only remaps printable ASCII, so this can never disagree
+        // with the translated form.
         if char_width(c) == 0 {
             t.add_combining(c);
             return;
         }
 
-        t.flush_wrap();
-        let wide = char_width(c) == 2;
-
-        // A double-width character cannot straddle the right margin. Wrap first, or —
-        // with autowrap off — refuse it, exactly as the cursor would refuse to advance.
-        if wide && t.col + 1 >= t.cols() {
-            if !t.autowrap {
-                return;
-            }
-            // Blank the odd column left over, so the row does not keep whatever the
-            // shell last drew there.
-            let (fg, bg) = t.pen.resolved(&t.theme);
-            let (col, row, now) = (t.col, t.row, t.now_ms);
-            t.screen.put(col, row, ' ', fg, bg, 0, now);
-            t.wrap_pending = true;
-            t.flush_wrap();
-        }
-
-        let (fg, bg) = t.pen.resolved(&t.theme);
-        let (col, row, attrs, now) = (t.col, t.row, t.pen.write_attrs(), t.now_ms);
-        if wide {
-            t.screen.put_wide(col, row, c, fg, bg, attrs, now);
+        // SCS `ESC ( 0` + `SO` (`^N`): G0 names the DEC line-drawing set and it is
+        // currently invoked, so an ASCII byte in its range draws a box-drawing glyph
+        // instead of the letter — what tmux and vim panes use for borders.
+        let c = if t.shifted_out && t.g0_is_dec_graphics {
+            dec_special_graphics(c).unwrap_or(c)
         } else {
-            t.screen.put(col, row, c, fg, bg, attrs, now);
-        }
+            c
+        };
 
-        let advance = if wide { 2 } else { 1 };
-        if t.col + advance < t.cols() {
-            t.col += advance;
-        } else {
-            // Defer: the cursor stays put until the next character actually arrives.
-            t.col = t.cols().saturating_sub(1);
-            t.wrap_pending = t.autowrap;
-        }
+        t.print_char(c);
     }
 
     fn execute(&mut self, byte: u8) {
@@ -684,10 +838,14 @@ impl Perform for Performer<'_> {
             }
             b'\t' => {
                 t.wrap_pending = false;
-                let next = ((u32::from(t.col) / 8) + 1) * 8;
-                t.col = (next.min(u32::from(t.cols().saturating_sub(1)))) as u16;
+                t.col = t.next_tab_stop(t.col);
             }
             0x07 => t.bell = true,
+            // SO/SI: invoke G0 or fall back to ASCII. See SCS (`ESC ( 0`/`ESC ( B`)
+            // in `esc_dispatch` for what G0 can be named, and `print()` for where the
+            // translation actually happens.
+            0x0e => t.shifted_out = true,
+            0x0f => t.shifted_out = false,
             _ => {}
         }
     }
@@ -892,6 +1050,36 @@ impl Perform for Performer<'_> {
                 }
             }
             'm' => t.apply_sgr(params),
+            // REP: repeats the last character `print()` placed. `None` — nothing has
+            // been printed since the terminal opened, or the last thing to happen was
+            // a control byte or cursor move — is a no-op, not a fallback to space.
+            'b' => {
+                if let Some(ch) = t.last_printed {
+                    for _ in 0..arg(0, 1) {
+                        t.print_char(ch);
+                    }
+                }
+            }
+            // TBC: Ps 0 clears the stop at the cursor, Ps 3 clears every stop. Unknown
+            // Ps (1, 2 — line/all tabs in an unsupported vertical-tab sense) are
+            // ignored, matching how an unknown ED/EL mode is dropped above.
+            'g' => match arg(0, 0) {
+                0 => t.tab_stops.retain(|&c| c != t.col),
+                3 => t.tab_stops.clear(),
+                _ => {}
+            },
+            'I' => {
+                for _ in 0..arg(0, 1) {
+                    t.col = t.next_tab_stop(t.col);
+                }
+                t.wrap_pending = false;
+            }
+            'Z' => {
+                for _ in 0..arg(0, 1) {
+                    t.col = t.prev_tab_stop(t.col);
+                }
+                t.wrap_pending = false;
+            }
             'h' | 'l' if private => {
                 let set = action == 'h';
                 for p in params.iter() {
@@ -901,7 +1089,11 @@ impl Perform for Performer<'_> {
                         25 => t.cursor_visible = set,
                         2004 => t.bracketed_paste = set,
                         code if t.mouse.set_mode(code, set) => {}
-                        1047 | 1049 => {
+                        // `47` is the legacy, xterm-only alternate-screen switch —
+                        // no cursor save/restore, unlike 1047, but this terminal has
+                        // never distinguished the two, and nested tmux/screen still
+                        // rely on the bare form to swap buffers.
+                        1047 | 1049 | 47 => {
                             if set {
                                 t.enter_alternate();
                             } else {
@@ -912,11 +1104,76 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
+            // DECRQM, DEC-private form: `CSI ? Pm $ p`. Reports whether a mode this
+            // terminal recognizes is currently set — the very list `'h'|'l'` above
+            // owns, read back rather than kept as a second table that could drift
+            // from it. `1` set / `2` reset / `0` not recognized, per the standard.
+            'p' if intermediates == b"?$" => {
+                let mode = arg(0, 0);
+                let owned = match mode {
+                    1 => Some(t.application_cursor),
+                    7 => Some(t.autowrap),
+                    25 => Some(t.cursor_visible),
+                    47 | 1047 | 1049 => Some(t.alternate_active()),
+                    1000 => Some(t.mouse.buttons),
+                    1002 => Some(t.mouse.drag),
+                    1003 => Some(t.mouse.any_motion),
+                    1006 => Some(t.mouse.sgr),
+                    2004 => Some(t.bracketed_paste),
+                    _ => None,
+                };
+                let status = match owned {
+                    Some(true) => 1,
+                    Some(false) => 2,
+                    None => 0,
+                };
+                t.reply
+                    .extend_from_slice(format!("\x1b[?{mode};{status}$y").as_bytes());
+            }
+            // DECRQM, ANSI form: `CSI Pm $ p`. This terminal implements no ANSI
+            // (non-DEC) modes — there is no plain `'h'|'l'` arm at all above — so
+            // every query here reports "not recognized" rather than guessing.
+            'p' if intermediates == b"$" => {
+                t.reply
+                    .extend_from_slice(format!("\x1b[{};0$y", arg(0, 0)).as_bytes());
+            }
+            // DECSTR: the soft reset. Same mode cleanup as RIS (`esc_dispatch` `ESC c`)
+            // but the screen, scrollback and cursor position are left exactly where
+            // they were — a program uses this to unstick a wedged mode without the
+            // user losing their place.
+            'p' if intermediates == b"!" => {
+                t.bracketed_paste = false;
+                t.mouse = Tracking::default();
+                t.application_cursor = false;
+                t.autowrap = true;
+                t.cursor_visible = true;
+                t.scroll_top = 0;
+                t.scroll_bottom = t.rows().saturating_sub(1);
+                t.cursor_shape = None;
+                t.cursor_blink = None;
+                t.shifted_out = false;
+                t.g0_is_dec_graphics = false;
+                t.pen = Pen::new(&t.theme);
+                // DECSC/DECRC state resets too — otherwise a `\x1b8` after DECSTR could
+                // restore a cursor position or pen from before the reset, which is the
+                // exact kind of stuck state this sequence exists to clear.
+                t.saved_cursor = (t.col, t.row);
+                t.saved_pen = t.pen;
+            }
+            // XTVERSION: `CSI > Ps q`. Answered as a DCS string per xterm's own
+            // format even though this crate cannot *parse* an incoming DCS (no
+            // `hook`/`put`/`unhook` on `Perform` below) — a reply is just bytes on
+            // the wire, and writing one needs none of that machinery.
+            'q' if intermediates == b">" => {
+                let version = env!("CARGO_PKG_VERSION");
+                t.reply
+                    .extend_from_slice(format!("\x1bP>|Metalterm {version}\x1b\\").as_bytes());
+            }
             _ => {}
         }
     }
 
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         let t = &mut *self.0;
         match byte {
             b'7' => {
@@ -935,11 +1192,65 @@ impl Perform for Performer<'_> {
                 t.col = 0;
                 t.line_feed_wrapping(false);
             }
+            // HTS: sets a tab stop at the cursor's current column.
+            b'H' if intermediates.is_empty() => {
+                if !t.tab_stops.contains(&t.col) {
+                    t.tab_stops.push(t.col);
+                    t.tab_stops.sort_unstable();
+                }
+            }
+            // SCS: names G0. Only the DEC special-graphics set and plain ASCII are
+            // distinguished — every other designation this terminal will ever see
+            // (UK, multinational, …) prints its bytes literally either way, so there
+            // is nothing to track for them.
+            b'0' if intermediates == b"(" => t.g0_is_dec_graphics = true,
+            b'B' if intermediates == b"(" => t.g0_is_dec_graphics = false,
+            // RIS: what `reset` sends when a wedged program has left the terminal
+            // stuck. Every mode a program can leave behind clears, the screen goes
+            // blank and the cursor homes — but scrollback and the user's chosen
+            // theme are left alone. `clear_screen_and_history` documents the same
+            // split for ⌘K vs. `clear`'s ED 3: a command meant to fix the terminal
+            // must not cost the user their history, and `reset` is exactly that kind
+            // of command.
+            b'c' => {
+                if t.alternate_active() {
+                    t.leave_alternate();
+                }
+                t.bracketed_paste = false;
+                t.mouse = Tracking::default();
+                t.application_cursor = false;
+                t.autowrap = true;
+                t.cursor_visible = true;
+                t.scroll_top = 0;
+                t.scroll_bottom = t.rows().saturating_sub(1);
+                t.tab_stops.clear();
+                t.cursor_shape = None;
+                t.cursor_blink = None;
+                t.shifted_out = false;
+                t.g0_is_dec_graphics = false;
+                t.pen = Pen::new(&t.theme);
+                // Any OSC 4 customization resets to the current theme's own palette —
+                // the same granularity real RIS resets, without touching the theme
+                // choice itself (that is a user setting, not terminal state).
+                t.ansi = t.theme.ansi();
+                t.wrap_pending = false;
+                t.col = 0;
+                t.row = 0;
+                // DECSC/DECRC state resets to match — a fresh terminal has nothing
+                // saved yet, and leaving the pre-reset cursor/pen in place would let a
+                // later `ESC 8` resurrect exactly the stuck state RIS just cleared.
+                t.saved_cursor = (0, 0);
+                t.saved_pen = t.pen;
+                let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.resolved(&t.theme).1);
+                for r in 0..rows {
+                    t.screen.erase_cells(r, 0, cols, bg);
+                }
+            }
             _ => {}
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         let t = &mut *self.0;
         let Some(kind) = params.first() else { return };
         match *kind {
@@ -973,6 +1284,65 @@ impl Perform for Performer<'_> {
                 // what makes it survive line wraps and scrolling for free.
                 let uri = params.get(2).map(|u| String::from_utf8_lossy(u).into_owned());
                 t.link = uri.filter(|u| !u.is_empty());
+            }
+            // `OSC 4 ; index ; spec [; index ; spec …]`. Sets a palette entry; `spec`
+            // of `?` queries it. Real programs (base16-shell and friends) set the
+            // whole 16-colour table in one sequence, so every `index;spec` pair after
+            // the leading `4` is handled, not just the first. Only indices 0–15 are
+            // retintable per session — the same footprint `apply_sgr` reads for SGR
+            // 30-37/90-97. The 256-cube and greyscale ramp stay pinned to the theme
+            // like every other exact colour a program asks for by number (THEMES §6),
+            // so an out-of-range index is skipped rather than growing a table nothing
+            // else reads.
+            b"4" => {
+                for pair in params[1..].chunks_exact(2) {
+                    let [index_raw, spec] = pair else { continue };
+                    let Ok(index) =
+                        std::str::from_utf8(index_raw).unwrap_or_default().parse::<usize>()
+                    else {
+                        continue;
+                    };
+                    if index >= t.ansi.len() {
+                        continue;
+                    }
+                    if *spec == b"?" {
+                        t.reply.extend_from_slice(&format_colour_reply(
+                            &format!("4;{index}"),
+                            t.ansi[index],
+                            bell_terminated,
+                        ));
+                    } else if let Some(colour) = parse_colour_spec(spec) {
+                        t.ansi[index] = colour;
+                    }
+                }
+            }
+            // OSC 10/11/12: default foreground / background / cursor colour, set or
+            // query. This model has no separate cursor-colour slot — the cursor reads
+            // the foreground the same way DECSCUSR's `None` shape reads the user's own
+            // setting — so OSC 12 answers with the foreground and does not accept a
+            // set.
+            b"10" | b"11" | b"12" => {
+                let Some(spec) = params.get(1).copied() else { return };
+                let current = if *kind == b"11" { t.theme.bg } else { t.theme.fg };
+                if spec == b"?" {
+                    t.reply.extend_from_slice(&format_colour_reply(
+                        &String::from_utf8_lossy(kind),
+                        current,
+                        bell_terminated,
+                    ));
+                } else if *kind != b"12"
+                    && let Some(colour) = parse_colour_spec(spec)
+                {
+                    if *kind == b"10" {
+                        t.theme.fg = colour;
+                        if t.pen.attrs & flags::DEFAULT_FG != 0 {
+                            t.pen.fg = colour;
+                        }
+                        t.screen.retint_default_fg(colour);
+                    } else {
+                        t.theme.bg = colour;
+                    }
+                }
             }
             b"52" => {
                 // `OSC 52 ; selection ; base64`. Only a *set* is honoured here; a read
@@ -2621,6 +2991,219 @@ mod tests {
         let mut t = term(u16::MAX, 1);
         feed(&mut t, "\x1b[65535G\t");
         assert_eq!(t.cursor(), (u16::MAX - 1, 0));
+    }
+
+    // --- RIS / DECSTR ---
+
+    #[test]
+    fn ris_resets_modes_bracketed_paste_and_mouse_tracking() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2004h\x1b[?1000h"); // bracketed paste + mouse tracking on
+        assert!(t.state.bracketed_paste);
+        assert!(t.state.mouse.buttons);
+        feed(&mut t, "\x1bc"); // RIS
+        assert!(!t.state.bracketed_paste);
+        assert!(!t.state.mouse.buttons);
+    }
+
+    /// A stale DECSC save surviving RIS would let a later `ESC 8` resurrect the exact
+    /// cursor position (and SGR state) `reset` was supposed to leave behind.
+    #[test]
+    fn ris_clears_the_saved_dec_cursor_too() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[5;5H\x1b7"); // move, then DECSC-save that position
+        feed(&mut t, "\x1bc"); // RIS
+        feed(&mut t, "\x1b8"); // DECRC: must land on the post-reset home, not (4, 4)
+        assert_eq!(t.cursor(), (0, 0), "ESC 8 after RIS restored a pre-reset cursor");
+    }
+
+    #[test]
+    fn decstr_soft_resets_modes_without_clearing_the_screen() {
+        let mut t = term(20, 5);
+        feed(&mut t, "hello\x1b[?1000h");
+        feed(&mut t, "\x1b[!p"); // DECSTR
+        assert!(!t.state.mouse.buttons);
+        assert_eq!(
+            t.cell(0, 0).unwrap().ch,
+            'h',
+            "DECSTR must not clear screen content"
+        );
+    }
+
+    // --- REP ---
+
+    #[test]
+    fn rep_repeats_the_last_printed_character() {
+        let mut t = term(20, 5);
+        feed(&mut t, "x\x1b[4b"); // print 'x', then repeat it 4 more times
+        for col in 0..5 {
+            assert_eq!(t.cell(col, 0).unwrap().ch, 'x', "col {col}");
+        }
+    }
+
+    #[test]
+    fn rep_with_no_prior_character_is_a_no_op() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[4b");
+        // An untouched cell reports `None` (`GridSource::cell`'s "nothing here" case),
+        // not `Some` of a blank — `.unwrap()` would panic on a no-op exactly as it
+        // would on a real one, so this reads it the same way `line()` above does.
+        assert_eq!(t.cell(0, 0).map_or(' ', |c| c.ch), ' ');
+    }
+
+    // --- Tab stops ---
+
+    #[test]
+    fn hts_sets_a_custom_stop_and_cht_jumps_to_it() {
+        let mut t = term(40, 5);
+        feed(&mut t, "\x1b[10G\x1bH"); // move to col 10 (1-based), set a stop there
+        feed(&mut t, "\x1b[5G\x1b[I"); // move to col 5, CHT (forward tab) once
+        assert_eq!(t.state.col, 9, "0-based col 9 == 1-based col 10, the custom stop");
+    }
+
+    #[test]
+    fn tbc_clears_the_stop_at_the_cursor() {
+        let mut t = term(40, 5);
+        feed(&mut t, "\x1b[10G\x1bH\x1b[0g"); // set a stop at col 10, then clear it (TBC Ps=0)
+        feed(&mut t, "\x1b[5G\x1b[I");
+        // With tab_stops empty again, this falls through to the same implicit
+        // every-8 grid `tabs_advance_to_eight_column_stops` already pins: from col 4
+        // (0-based) the next stop is 0-based col 8, not col 9's neighbour.
+        assert_eq!(t.state.col, 8, "falls through to the default every-8 stop at col 9 (0-based 8)");
+    }
+
+    #[test]
+    fn cbt_without_an_explicit_stop_uses_the_implicit_grid_backwards() {
+        let mut t = term(40, 5);
+        feed(&mut t, "\x1b[20G\x1b[Z"); // col 20 (1-based) = 0-based 19; back-tab once
+        assert_eq!(t.state.col, 16, "0-based col 16 is the implicit stop below 19");
+    }
+
+    // --- SCS / SO-SI (DEC special graphics charset) ---
+
+    #[test]
+    fn shift_out_switches_to_dec_line_drawing_and_shift_in_switches_back() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b(0"); // SCS G0 = DEC special graphics
+        feed(&mut t, "\x0e"); // SO: invoke G0
+        feed(&mut t, "q"); // 'q' in DEC special graphics is a horizontal line
+        feed(&mut t, "\x0f"); // SI: back to ASCII
+        feed(&mut t, "q");
+        assert_eq!(
+            t.cell(0, 0).unwrap().ch,
+            '\u{2500}',
+            "SO + DEC-graphics 'q' must draw a line, not the letter q"
+        );
+        assert_eq!(t.cell(1, 0).unwrap().ch, 'q', "after SI, 'q' must print literally again");
+    }
+
+    /// Beyond the horizontal line: the corner and tee glyphs tmux/vim box-drawing
+    /// actually leans on, so the table isn't a one-character demo that happens to work.
+    #[test]
+    fn dec_special_graphics_covers_the_box_drawing_set() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b(0\x0elkmjtuvwn\x0f");
+        for (col, ch) in "┌┐└┘├┤┴┬┼".chars().enumerate() {
+            assert_eq!(t.cell(col as u16, 0).unwrap().ch, ch, "col {col}");
+        }
+    }
+
+    // --- OSC 4/10/11/12 ---
+
+    #[test]
+    fn osc_11_query_replies_with_the_current_background_colour() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]11;?\x07");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert!(reply.starts_with("\x1b]11;rgb:"), "got {reply:?}");
+    }
+
+    #[test]
+    fn osc_4_sets_a_palette_entry() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]4;1;#ff0000\x07");
+        feed(&mut t, "\x1b[31mX"); // SGR 31 = palette index 1 (red)
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            pack(0xff, 0x00, 0x00),
+            "palette index 1 must now resolve to the OSC 4 colour"
+        );
+    }
+
+    #[test]
+    fn osc_10_sets_and_then_queries_the_default_foreground() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]10;#112233\x07");
+        assert_eq!(t.state.theme.fg, pack(0x11, 0x22, 0x33));
+        feed(&mut t, "\x1b]10;?\x07");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1b]10;rgb:1111/2222/3333\x07");
+    }
+
+    /// A reply is ST-terminated when the query was — `format_colour_reply` must not
+    /// hard-code `BEL`, or a program that sent `ST` (as base16-shell and friends do)
+    /// gets an answer it may not parse.
+    #[test]
+    fn osc_query_reply_echoes_the_terminator_the_query_used() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]11;?\x1b\\"); // ST-terminated query
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert!(reply.ends_with("\x1b\\"), "got {reply:?}");
+        assert!(!reply.contains('\x07'), "got {reply:?}");
+    }
+
+    /// base16-shell and similar palette scripts set the whole 16-colour table in one
+    /// `OSC 4 ; i0 ; spec0 ; i1 ; spec1 ; …` sequence — every pair after the first must
+    /// land, not just the leading one.
+    #[test]
+    fn osc_4_sets_multiple_palette_entries_in_one_sequence() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]4;1;#ff0000;2;#00ff00\x07");
+        feed(&mut t, "\x1b[31mR\x1b[32mG");
+        assert_eq!(t.cell(0, 0).unwrap().fg, pack(0xff, 0x00, 0x00), "index 1");
+        assert_eq!(t.cell(1, 0).unwrap().fg, pack(0x00, 0xff, 0x00), "index 2");
+    }
+
+    // --- bare ?47 ---
+
+    #[test]
+    fn bare_47_enters_and_leaves_the_alternate_screen_like_1049() {
+        let mut t = term(20, 5);
+        feed(&mut t, "hello");
+        feed(&mut t, "\x1b[?47h");
+        assert!(t.state.alternate_active(), "?47 alone must enter the alt screen");
+        feed(&mut t, "\x1b[?47l");
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'h', "leaving ?47 must restore the primary screen");
+    }
+
+    // --- DECRQM ---
+
+    #[test]
+    fn decrqm_reports_a_mode_we_own_as_set_or_reset() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2004h");
+        feed(&mut t, "\x1b[?2004$p");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1b[?2004;1$y");
+    }
+
+    #[test]
+    fn decrqm_reports_an_unrecognised_mode_as_zero() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?9999$p");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1b[?9999;0$y");
+    }
+
+    // --- XTVERSION (bonus, not one of the tracked 9 sub-items) ---
+
+    #[test]
+    fn xtversion_replies_with_a_dcs_version_string() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>q");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert!(reply.starts_with("\x1bP>|Metalterm "), "got {reply:?}");
+        assert!(reply.ends_with("\x1b\\"), "got {reply:?}");
     }
 }
 

@@ -4054,7 +4054,7 @@ impl Renderer {
             cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows).is_some();
         let terminal_cursor_visible = self.session.as_ref().is_none_or(Session::cursor_visible);
         let blink_active = cursor_blink_active(
-            self.cursor_blink,
+            self.resolved_cursor_blink(),
             dock_is_input,
             grid_caret_on_screen,
             terminal_cursor_visible,
@@ -4459,6 +4459,23 @@ impl Renderer {
                 mt_core::CursorShape::Underline => CursorShape::Underline,
                 mt_core::CursorShape::Bar => CursorShape::Bar,
             })
+    }
+
+    /// The caret's blink. Same override rule as [`Self::resolved_cursor_shape`]: a
+    /// program's `DECSCUSR` wins over the user's Typography setting, and `None` means
+    /// it has no opinion.
+    fn resolved_cursor_blink(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|s| s.term().state.cursor_blink)
+            .unwrap_or(self.cursor_blink)
+    }
+
+    /// The model's raw `cursor_blink`, unmerged with the user's own setting — so a
+    /// test can tell "DECSCUSR asked for solid" apart from "nothing has asked".
+    #[doc(hidden)]
+    pub fn cursor_blink_for_test(&self) -> Option<bool> {
+        self.session.as_ref().and_then(|s| s.term().state.cursor_blink)
     }
 
     fn dock_is_input(&self) -> bool {
@@ -7266,6 +7283,59 @@ mod tests {
         assert_eq!(
             animation_duration(animations, fx::MORPH, false, motion),
             0.0
+        );
+    }
+
+    /// DECSCUSR's blink bit reaching the caret the same way its shape already does —
+    /// a program that asks for a solid block (`CSI 2 SP q`) must not keep blinking
+    /// under the user's own Typography setting. Set the renderer's own setting to the
+    /// *opposite* of what the program asks, both directions, so a version of this test
+    /// that only read the raw model field (and never touched `resolved_cursor_blink`'s
+    /// override) could not pass by accident.
+    #[test]
+    fn cursor_blink_state_is_read_by_the_renderer() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let Ok(mut session) = Session::spawn(WinSize {
+            cols: 80,
+            rows: 24,
+            width_px: 640,
+            height_px: 384,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // Fed straight into the model rather than written to the pty and waited on: a
+        // real shell's echo of raw bytes is exactly what `session.rs`'s own pty tests
+        // exercise, and routing through it here would make this test's timing depend
+        // on the child's line discipline instead of on the one thing it actually
+        // checks — whether the renderer reads what the model already has.
+        renderer.cursor_blink = true; // user setting says "blink"
+        session.term_mut().advance(b"\x1b[2 q", 0); // program says "solid"
+        renderer.session = Some(session);
+        assert_eq!(
+            renderer.cursor_blink_for_test(),
+            Some(false),
+            "DECSCUSR's blink bit never reached the model"
+        );
+        assert!(
+            !renderer.resolved_cursor_blink(),
+            "the program's DECSCUSR must override the user's own blink setting"
+        );
+
+        // And the reverse: a program asking for blink must win over a user setting of
+        // solid, not just happen to agree with a `true` default.
+        renderer.cursor_blink = false;
+        renderer.session.as_mut().unwrap().term_mut().advance(b"\x1b[1 q", 0);
+        assert!(
+            renderer.resolved_cursor_blink(),
+            "the program's DECSCUSR must override the user's own solid setting"
         );
     }
 }
