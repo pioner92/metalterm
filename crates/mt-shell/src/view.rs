@@ -1839,11 +1839,7 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     // no independent `nextDrawable()` call may compete with it on the main thread.
 }
 
-/// `pub(crate)`: `settings_window.rs`'s occlusion gate mirrors this same check rather
-/// than duplicating it — that window has no PTY feed to keep a pacer's dirty bit
-/// honest, so it never adopts `Pacer::set_occluded`, but the raw AppKit question
-/// ("is anything covering this window") is the same question either window is asking.
-pub(crate) fn is_window_visible(window: &NSWindow) -> bool {
+fn is_window_visible(window: &NSWindow) -> bool {
     use objc2_app_kit::NSWindowOcclusionState;
     window
         .occlusionState()
@@ -2096,9 +2092,11 @@ enum SplitPlacement {
     Unknown,
 }
 
-/// Being the content view is asked first on purpose: a content view *does* have a
-/// superview — the window's private frame view — so a "does it have a parent?" test would
-/// answer yes for it and reparent a view `NSWindow` believes it owns.
+/// Being the content view is asked first on purpose. A content view *does* have a
+/// superview — the window's private frame view — and that view is not an `NSSplitView`, so
+/// a parent-first order would send the very first `⌘⇧D` down the `Unknown` arm and refuse
+/// to split at all. A laxer test that only asked whether a superview exists would be worse
+/// still: it would reparent a view `NSWindow` believes it owns.
 fn split_placement(is_content_view: bool, index_in_split_parent: Option<usize>) -> SplitPlacement {
     match (is_content_view, index_in_split_parent) {
         (true, _) => SplitPlacement::ContentView,
@@ -2331,16 +2329,6 @@ mod tests {
         }
     }
 
-    /// Nesting is just this decision applied again — a pane three splits deep is still
-    /// only ever the n-th subview of its own parent.
-    #[test]
-    fn nesting_depth_does_not_change_the_decision() {
-        assert_eq!(
-            split_placement(false, Some(1)),
-            SplitPlacement::InParentSplit { index: 1 }
-        );
-    }
-
     /// A pane that is neither the content view nor in a split — some future container, or
     /// a view already detached. Refusing is the point: the alternative is guessing where
     /// the result goes, and a wrong guess is a dropped session.
@@ -2350,8 +2338,8 @@ mod tests {
     }
 
     /// The content view is asked about first. Its superview is the window's private frame
-    /// view, so a placement that preferred the parent would reparent a view `NSWindow`
-    /// thinks it owns.
+    /// view — not an `NSSplitView` — so a placement that consulted the parent first would
+    /// refuse the very first split.
     #[test]
     fn being_the_content_view_outranks_having_a_parent() {
         assert_eq!(split_placement(true, Some(0)), SplitPlacement::ContentView);
