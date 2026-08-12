@@ -105,10 +105,13 @@ pub(crate) const CARD_GAP: f64 = 10.0;
 /// rather than fixed.
 #[must_use]
 pub(crate) fn zoom() -> f64 {
+    // The row's own range, not a literal: this window and the terminal's chrome have to
+    // agree on what a stop is, and they only do while both read the same one.
+    let (min, max, _) = mt_core::settings::range(Field::UiZoom);
     read(Field::UiZoom)
         .as_float()
         .unwrap_or(1.0)
-        .clamp(0.8, 1.5)
+        .clamp(min, max)
 }
 
 /// One measurement, scaled.
@@ -403,5 +406,42 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), Section::ALL.len(), "a section drew no rows");
+    }
+
+    /// Text is the same size here as it is in the terminal's chrome, at every tier.
+    ///
+    /// Not approximately: the two surfaces read one ladder and apply one multiplier, so
+    /// this is an equality. It used to be two ladders that happened to agree at the label
+    /// tier and nowhere else, which is why a sub-label in this window was four per cent
+    /// smaller than the identical sub-label in the command palette behind it.
+    #[test]
+    fn a_label_is_the_same_size_here_as_it_is_in_the_terminals_chrome() {
+        use mt_gpu::overlay::controls;
+
+        let here = |pt: f64| pt * palette::fonts::TEXT_SCALE;
+        let chrome = |pt: f64| pt * mt_gpu::grid::UI_BASE_SCALE;
+        // `UI scale` multiplies both sides equally, so agreeing at 1.0 is agreeing at
+        // every stop the row offers.
+        for (mine, theirs, tier) in [
+            (palette::fonts::LABEL_PT, controls::LABEL_PT, "label"),
+            (
+                palette::fonts::SUBLABEL_PT,
+                controls::SUBLABEL_PT,
+                "sub-label",
+            ),
+            (palette::fonts::EYEBROW_PT, controls::EYEBROW_PT, "eyebrow"),
+            (
+                palette::fonts::EYEBROW_NOTE_PT,
+                controls::NOTE_PT,
+                "eyebrow note",
+            ),
+            (palette::fonts::VALUE_PT, controls::VALUE_PT, "value"),
+        ] {
+            let (a, b) = (here(mine), chrome(theirs));
+            assert!(
+                (a - b).abs() < f64::EPSILON,
+                "a {tier} is {a} pt here and {b} pt in the chrome"
+            );
+        }
     }
 }

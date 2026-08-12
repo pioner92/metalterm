@@ -82,22 +82,24 @@ impl Palette {
 pub(crate) mod fonts {
     use super::{NSFont, NSString, Retained};
 
-    /// Points, read off the design: `400 11.5px` for a label, `400 9.5px` for its
-    /// sub-label, `500 8.5px` for a group's eyebrow, `400 10px` for the note beside it,
-    /// and `400 11px` in every control.
-    pub const LABEL_PT: f64 = 11.5;
-    pub const SUBLABEL_PT: f64 = 9.5;
-    pub const EYEBROW_PT: f64 = 8.5;
-    pub const EYEBROW_NOTE_PT: f64 = 10.0;
-    pub const VALUE_PT: f64 = 11.0;
-
-    /// Every size above, multiplied.
+    pub use mt_gpu::overlay::controls::SUBLABEL_PT;
+    /// The terminal chrome's own type scale, not a second copy of it.
     ///
-    /// The design's numbers are a browser's at 1×, and read small on a real display —
-    /// asked for directly: "at UI scale 1, the text should look like it does at 1.15".
-    /// Applied to the type only, so the chips and toggles keep the geometry §4 draws;
-    /// a chip is text plus padding, so it grows with its label anyway.
-    pub const TEXT_SCALE: f64 = 1.15;
+    /// These were the design file's numbers — `400 11.5px` for a label and so on — which
+    /// is the same scale `controls` holds to within half a point at one tier and four per
+    /// cent at another. Two nearly-equal ladders meant a label matched the palette behind
+    /// it while a sub-label did not, and no amount of tuning one of them fixes that. The
+    /// settings window is chrome; it reads chrome's ladder.
+    pub use mt_gpu::overlay::controls::{
+        EYEBROW_PT, LABEL_PT, NOTE_PT as EYEBROW_NOTE_PT, TITLE_PT, VALUE_PT,
+    };
+
+    /// Every size above, multiplied — and it is the *same* multiplier the Metal chrome
+    /// applies, so a given tier is the same number of points on both surfaces.
+    ///
+    /// This was 1.15, hand-fitted to make the design's numbers read right on a real
+    /// display. That number was the chrome's 1.2 arrived at by eye, one tier at a time.
+    pub const TEXT_SCALE: f64 = mt_gpu::grid::UI_BASE_SCALE;
 
     /// The design face, falling back exactly the way the atlas does.
     ///

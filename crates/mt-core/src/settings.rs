@@ -377,7 +377,7 @@ impl Field {
             Self::DecayFx => "glyph breakup on delete",
             Self::BloomFx => "accent cells lift",
             Self::FontSize => "terminal glyphs \u{b7} 10\u{2013}20 pt",
-            Self::UiZoom => "tabs, panels, chrome \u{b7} 0.8\u{2013}1.5\u{d7}",
+            Self::UiZoom => "tabs, panels, chrome \u{b7} 0.9\u{2013}1.3\u{d7}",
             Self::CursorShape => "DECSCUSR shape \u{b7} apps may override",
             Self::CursorBlink => "stops while typing",
             Self::Scrollback => "lines kept above the screen",
@@ -713,8 +713,10 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
         Field::FontSize => (10.0, 20.0, 0.5),
-        // The design's own `0.8–1.5×`, in tenths: eight stops, and 1.0 is one of them.
-        Field::UiZoom => (0.8, 1.5, 0.1),
+        // Tenths, with 1.0 among them. Narrower than the design's `0.8–1.5×`: below 0.9
+        // the chrome's hairlines stop resolving and above 1.3 the sidebar crowds the
+        // content column at the window's minimum width.
+        Field::UiZoom => (0.9, 1.3, 0.1),
         _ => (0.0, 1.0, 0.1),
     }
 }
@@ -1265,10 +1267,10 @@ favourite = \"a value this build has never heard of\"
     fn ui_scale_reads_as_a_multiplier_at_every_stop() {
         assert_eq!(control_of(Field::UiZoom), Control::Stepper);
         let (min, max, step) = range(Field::UiZoom);
-        assert_eq!((min, max, step), (0.8, 1.5, 0.1));
-        assert_eq!(format_value(Field::UiZoom, &Value::Float(0.8)), "0.8×");
+        assert_eq!((min, max, step), (0.9, 1.3, 0.1));
+        assert_eq!(format_value(Field::UiZoom, &Value::Float(0.9)), "0.9×");
         assert_eq!(format_value(Field::UiZoom, &Value::Float(1.0)), "1.0×");
-        assert_eq!(format_value(Field::UiZoom, &Value::Float(1.5)), "1.5×");
+        assert_eq!(format_value(Field::UiZoom, &Value::Float(1.3)), "1.3×");
     }
 
     /// A chip row reads as its chip's label — the fallback used to assume `Value::Text`

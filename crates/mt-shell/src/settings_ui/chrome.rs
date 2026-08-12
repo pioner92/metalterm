@@ -488,8 +488,9 @@ impl BandView {
                 NSPoint::new(0.0, bounds.size.height - HAIRLINE),
                 NSSize::new(bounds.size.width, HAIRLINE),
             ));
-            let title_font = fonts::medium(fonts::LABEL_PT);
-            let y = (bounds.size.height - sc(fonts::LABEL_PT * fonts::TEXT_SCALE)) / 2.0 - 2.0;
+            // The panel's own name, at §2's title tier rather than a row label's.
+            let title_font = fonts::medium(fonts::TITLE_PT);
+            let y = (bounds.size.height - sc(fonts::TITLE_PT * fonts::TEXT_SCALE)) / 2.0 - 2.0;
             // Clear of the real close/minimise/zoom buttons; §2 drew a panel with none.
             // Unscaled, because the buttons it clears are the system's and do not scale.
             draw_text(
