@@ -296,31 +296,64 @@ impl TermState {
         self.screen.rows()
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    pub fn resize(&mut self, cols: u16, rows: u16, window: Option<usize>) {
         let (cols, rows) = (cols.max(1), rows.max(1));
 
-        // Keep the cursor's line. If it would fall outside the shorter grid, scroll the
-        // content up by exactly the overflow instead of truncating the bottom.
-        let drop_top = (self.row + 1).saturating_sub(rows);
+        // `saved_primary` is `Some` exactly while the alternate screen is up, so one of
+        // these two branches always holds the primary — the screen whose absolute lines
+        // `objects` and `semantic` are keyed on.
+        if let Some(mut saved) = self.saved_primary.take() {
+            // A canvas, not a stream of lines. Its row 0 is the program's row 0, so it
+            // keeps the top and loses the bottom; the program repaints either way, and
+            // anchoring anywhere else makes the frame before that repaint look scrolled.
+            self.screen.resize_dropping(cols, rows, 0);
+            self.col = self.col.min(cols - 1);
+            self.row = self.row.min(rows - 1);
 
-        let primary = self.screen.mode() == ScreenMode::Primary;
-        self.screen.resize_dropping(cols, rows, drop_top);
-        if primary {
-            self.viewport_line = self.viewport_line.saturating_add(u64::from(drop_top));
+            // The parked primary still rewraps. Truncating it is what used to cut the
+            // shell's scrollback off for good when a full-screen program was resized —
+            // and rewrapping it from a made-up origin leaves every anchor in it off by
+            // however much the row count changed. It is off screen, so it can afford
+            // the unbounded pass.
+            let first_line = self
+                .viewport_line
+                .saturating_sub(saved.scrollback_len() as u64);
+            let cursor = self.alternate_cursor.unwrap_or((0, 0));
+            let out = saved.reflow(cols, rows, cursor, None, first_line);
+            self.saved_primary = Some(saved);
+            self.viewport_line = out.viewport_line;
+            self.alternate_cursor = Some(out.cursor);
+            self.objects.remap(&out.map);
+            self.semantic.remap(&out.map);
+        } else {
+            // The oldest history row's absolute line — the one thing `Screen` cannot
+            // work out for itself.
+            let first_line = self
+                .viewport_line
+                .saturating_sub(self.screen.scrollback_len() as u64);
+            let out = self
+                .screen
+                .reflow(cols, rows, (self.col, self.row), window, first_line);
+            self.viewport_line = out.viewport_line;
+            self.objects.remap(&out.map);
+            self.semantic.remap(&out.map);
+            (self.col, self.row) = out.cursor;
         }
-        if let Some(saved) = &mut self.saved_primary {
-            // The alternate screen is re-requested by the application, so it only needs
-            // to be the right shape.
-            saved.resize(cols, rows);
-        }
+
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
-        self.col = self.col.min(cols - 1);
-        self.row = (self.row - drop_top).min(rows - 1);
         self.wrap_pending = false;
     }
 
-    fn line_feed(&mut self) {
+    /// Moves to the next line. `wrapped` records *why*: an autowrap continues the
+    /// logical line, an explicit line feed ends it.
+    ///
+    /// Passing the answer in — rather than setting the flag around the call — is what
+    /// stops a later caller silently inheriting the wrong one. The flag is set before
+    /// the scroll because at the bottom of the region this row is about to become
+    /// history, and `push_history` reads it.
+    fn line_feed_wrapping(&mut self, wrapped: bool) {
+        self.screen.set_wrapped(self.row, wrapped);
         if self.row == self.scroll_bottom {
             let (top, bottom, bg) = (
                 self.scroll_top,
@@ -361,7 +394,7 @@ impl TermState {
     fn flush_wrap(&mut self) {
         if self.wrap_pending {
             self.col = 0;
-            self.line_feed();
+            self.line_feed_wrapping(true);
             self.wrap_pending = false;
         }
     }
@@ -593,7 +626,7 @@ impl Perform for Performer<'_> {
                 // A control character cancels deferred autowrap. Flushing it first and
                 // then applying LF moved two rows after an exactly full line.
                 t.wrap_pending = false;
-                t.line_feed();
+                t.line_feed_wrapping(false);
             }
             b'\r' => {
                 t.col = 0;
@@ -854,10 +887,10 @@ impl Perform for Performer<'_> {
                 t.row = t.row.min(t.rows().saturating_sub(1));
             }
             b'M' => t.reverse_index(),
-            b'D' => t.line_feed(),
+            b'D' => t.line_feed_wrapping(false),
             b'E' => {
                 t.col = 0;
-                t.line_feed();
+                t.line_feed_wrapping(false);
             }
             _ => {}
         }
@@ -1011,8 +1044,20 @@ impl Term {
         self.state.high_line
     }
 
+    /// Reshapes the terminal, rewrapping the whole buffer.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.state.resize(cols, rows);
+        self.state.resize(cols, rows, None);
+    }
+
+    /// As [`Self::resize`], but rewraps only enough history to fill the screen.
+    ///
+    /// This is the drag: a full 10 000-line scrollback is ~8 MB of cells, which is fine
+    /// once on mouse-up and not fine on every step of a drag. The rest of the history
+    /// keeps its old wrapping until the unbounded pass reaches it, which renders
+    /// correctly because a history line is variable-length already.
+    pub fn resize_bounded(&mut self, cols: u16, rows: u16) {
+        let window = usize::from(rows).saturating_mul(2);
+        self.state.resize(cols, rows, Some(window));
     }
 
     pub fn cursor(&self) -> (u16, u16) {
@@ -1192,6 +1237,12 @@ impl Term {
     /// the terminal draws over the top of that is correct.
     pub fn is_alternate_screen(&self) -> bool {
         self.state.screen.mode() == ScreenMode::Alternate
+    }
+
+    /// The screen currently on show — the alternate one while a full-screen program has
+    /// the terminal.
+    pub fn screen(&self) -> &Screen {
+        &self.state.screen
     }
 
     /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it
@@ -2602,6 +2653,127 @@ mod resize_tests {
             line(&t, 0),
             "aaa",
             "content scrolled when it did not need to"
+        );
+    }
+
+    #[test]
+    fn narrowing_rewraps_instead_of_truncating() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"abcdefghij", 1000);
+        t.resize(5, 4);
+        assert_eq!(line(&t, 0), "abcde");
+        assert_eq!(line(&t, 1), "fghij", "the tail was cut off instead of wrapped");
+    }
+
+    #[test]
+    fn widening_puts_a_wrapped_line_back_together() {
+        let mut t = Term::new(5, 4);
+        t.advance(b"abcdefghij", 1000);
+        t.resize(10, 4);
+        assert_eq!(line(&t, 0), "abcdefghij");
+    }
+
+    #[test]
+    fn the_alternate_screen_is_not_rewrapped() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"\x1b[?1049h", 1000);
+        t.advance(b"abcdefghij", 1000);
+        assert!(t.is_alternate_screen());
+        t.resize(5, 4);
+        assert_eq!(line(&t, 0), "abcde");
+        assert_eq!(line(&t, 1), "", "a canvas is truncated, not flowed");
+    }
+
+    /// A full-screen program's row 0 is its own row 0. Dropping from the top makes the
+    /// frame on screen before its repaint arrives look as though it scrolled — and with
+    /// a live SIGWINCH that frame is every frame of the drag.
+    #[test]
+    fn the_alternate_screen_shrinks_from_the_bottom() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"\x1b[?1049h", 1000);
+        for i in 0..4u16 {
+            t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
+        }
+        t.resize(10, 2);
+        assert_eq!(line(&t, 0), "row0", "the top of the canvas must not move");
+        assert_eq!(line(&t, 1), "row1");
+    }
+
+    /// Narrow the window inside `nvim`, quit, and the shell's history used to come back
+    /// permanently cut off at the new width.
+    #[test]
+    fn the_hidden_primary_screen_is_rewrapped_not_truncated() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"abcdefghij", 1000);
+        t.advance(b"\x1b[?1049h", 1000);
+        t.resize(5, 4);
+        t.advance(b"\x1b[?1049l", 1000);
+        assert_eq!(line(&t, 0), "abcde");
+        assert_eq!(line(&t, 1), "fghij", "the parked scrollback was truncated");
+    }
+
+    /// A screen parked behind a full-screen program is still the shell's own buffer, and
+    /// its absolute lines are what `objects` and `semantic` are keyed on. Rewrapping it
+    /// from a made-up origin leaves every one of them off by however much the rewrap
+    /// changed the row count — invisible in the cells, wrong in every anchor.
+    #[test]
+    fn a_resize_behind_a_full_screen_program_keeps_the_line_numbers_straight() {
+        let build = || {
+            let mut t = Term::new(10, 3);
+            t.advance(b"aaaaaaaaaa\r\nbbbbbbbbbb\r\ncccccccccc\r\n", 1000);
+            t
+        };
+        let mut direct = build();
+        direct.resize(5, 3);
+
+        let mut parked = build();
+        parked.advance(b"\x1b[?1049h", 1000);
+        parked.resize(5, 3);
+        parked.advance(b"\x1b[?1049l", 1000);
+
+        assert_eq!(
+            parked.cursor_line(),
+            direct.cursor_line(),
+            "the parked screen's absolute lines drifted from the same resize done live"
+        );
+        assert_eq!(parked.cursor(), direct.cursor());
+    }
+
+    /// A bounded pass is what every step of the drag runs; it has to agree with the
+    /// unbounded one on everything that is on screen, or the text visibly changes on
+    /// mouse-up.
+    #[test]
+    fn a_bounded_resize_agrees_with_an_unbounded_one_on_screen() {
+        let build = || {
+            let mut t = Term::new(10, 4);
+            for i in 0..8 {
+                t.advance(format!("line number {i} is long\r\n").as_bytes(), 1000);
+            }
+            t
+        };
+        let mut bounded = build();
+        bounded.resize_bounded(5, 4);
+        let mut full = build();
+        full.resize(5, 4);
+
+        for row in 0..4 {
+            assert_eq!(line(&bounded, row), line(&full, row), "row {row}");
+        }
+    }
+
+    /// The whole rewrap rests on telling these two apart, and nothing else in the model
+    /// can: both rows are full to the last column.
+    #[test]
+    fn autowrap_is_recorded_and_an_explicit_line_feed_is_not() {
+        let mut t = Term::new(5, 4);
+        t.advance(b"abcdefgh", 1000);
+        assert!(t.screen().is_wrapped(0), "abcde ran out of columns");
+
+        let mut t = Term::new(5, 4);
+        t.advance(b"abcde\r\nfgh", 1000);
+        assert!(
+            !t.screen().is_wrapped(0),
+            "a row that happens to be full is not a row that wrapped"
         );
     }
 }

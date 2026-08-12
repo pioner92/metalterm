@@ -115,6 +115,19 @@ impl ObjectTable {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Moves every anchor to where the rewrap put its line.
+    ///
+    /// A narrowing can land two anchors on the same line, so the table is re-sorted and
+    /// deduplicated rather than assumed to have stayed ordered — everything else here
+    /// binary-searches it.
+    pub fn remap(&mut self, map: &crate::ReflowMap) {
+        for (line, _) in &mut self.entries {
+            *line = map.point(*line, 0).0;
+        }
+        self.entries.sort_by_key(|&(line, _)| line);
+        self.entries.dedup_by_key(|&mut (line, _)| line);
+    }
 }
 
 /// The packed row tag for absolute `line`, or 0 when no object covers it.

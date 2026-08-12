@@ -339,9 +339,25 @@ impl Session {
         let _ = self.pty.write(bytes);
     }
 
-    pub fn resize(&mut self, size: WinSize) {
-        self.term.resize(size.cols, size.rows);
+    /// `bounded` is the drag: rewrap only enough history to fill the screen and leave
+    /// the rest for the pass on mouse-up.
+    pub fn resize(&mut self, size: WinSize, bounded: bool) {
+        self.resize_grid(size, bounded);
         let _ = self.pty.resize(size);
+    }
+
+    /// Reshapes the grid without telling the child.
+    ///
+    /// This is what makes the text flow while a drag is still in progress. The two
+    /// halves are separable on purpose: the model can follow the window every step of
+    /// the way, while the child is held at its old geometry so a wide drag does not
+    /// become twenty `SIGWINCH`es and twenty prompt redraws.
+    pub fn resize_grid(&mut self, size: WinSize, bounded: bool) {
+        if bounded {
+            self.term.resize_bounded(size.cols, size.rows);
+        } else {
+            self.term.resize(size.cols, size.rows);
+        }
     }
 
     pub fn set_shell_theme(&self, theme: Theme) {

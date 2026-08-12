@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 
+use crate::reflow::{OutRow, ReflowMap, SourceRow, rewrap};
 use crate::source::{GridSource, SourceCell};
 
 /// Cell attribute bits. Must match `mt_gpu::grid::flags`.
@@ -160,20 +161,20 @@ struct DeletionCandidate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Cell {
-    ch: char,
-    fg: u32,
-    bg: u32,
-    flags: u16,
-    birth_ms: u32,
+pub(crate) struct Cell {
+    pub(crate) ch: char,
+    pub(crate) fg: u32,
+    pub(crate) bg: u32,
+    pub(crate) flags: u16,
+    pub(crate) birth_ms: u32,
     /// True once anything has been written here. Distinguishes "first appearance" from
     /// "rewritten", which is the difference between MORPH and MORPH_SHORT.
-    written: bool,
+    pub(crate) written: bool,
 }
 
 impl Cell {
     /// A never-used cell.
-    const fn blank(fg: u32) -> Self {
+    pub(crate) const fn blank(fg: u32) -> Self {
         Self {
             ch: ' ',
             fg,
@@ -250,10 +251,32 @@ pub const DEFAULT_SCROLLBACK_LIMIT: usize = 10_000;
 /// window, so storing each at the full width would cost several times more for nothing:
 /// 10 000 lines at 200 columns would be 40 MB of mostly spaces.
 #[derive(Debug, Clone)]
-struct HistoryLine {
-    cells: Box<[Cell]>,
+pub(crate) struct HistoryLine {
+    pub(crate) cells: Box<[Cell]>,
     /// Allocated only for lines that actually carry combining marks.
-    marks: Option<Box<[Marks]>>,
+    pub(crate) marks: Option<Box<[Marks]>>,
+    /// This line's logical line continues on the next one. Measured: the struct goes
+    /// 32 → 40 bytes, so a full 10 000-line scrollback pays 80 KB for the answer.
+    pub(crate) wrapped: bool,
+}
+
+/// What a rewrap tells its caller.
+pub struct Reflowed {
+    pub map: ReflowMap,
+    /// The cursor's new `(col, row)` in the live grid.
+    pub cursor: (u16, u16),
+    /// The absolute display line live row 0 now sits on.
+    pub viewport_line: u64,
+}
+
+/// A history line keeps no blank tail — 10 000 lines at 200 columns would be 40 MB of
+/// mostly spaces.
+fn trim_trailing(cells: &[Cell]) -> Vec<Cell> {
+    let keep = cells
+        .iter()
+        .rposition(|cell| cell.occupies_row())
+        .map_or(0, |last| last + 1);
+    cells[..keep].to_vec()
 }
 
 impl HistoryLine {
@@ -295,6 +318,9 @@ pub struct Screen {
     mode: ScreenMode,
     /// Rows touched since the last `take_dirty_rows`.
     dirty: Vec<bool>,
+    /// Per live row: this row's logical line continues on the next. One byte a row, and
+    /// the only thing that can tell an autowrap from a line feed once the write is over.
+    wrapped: Vec<bool>,
     /// Cells given a rewrite animation during the current update, so a repaint can take
     /// it back at the batch boundary. Deduplicated via `batch_mark`.
     batch_rewrites: Vec<u32>,
@@ -332,6 +358,7 @@ impl Screen {
             default_fg,
             mode: ScreenMode::Primary,
             dirty: vec![false; usize::from(rows)],
+            wrapped: vec![false; usize::from(rows)],
             batch_rewrites: Vec::new(),
             batch_mark: vec![0; count],
             batch_id: 1,
@@ -493,6 +520,19 @@ impl Screen {
         self.last_content_row.map_or(0, |row| row + 1)
     }
 
+    /// Whether this row's logical line continues on the next one — an autowrap, not a
+    /// line feed. The rewrap cannot be correct without it, and nothing else records it.
+    #[must_use]
+    pub fn is_wrapped(&self, row: u16) -> bool {
+        self.wrapped.get(usize::from(row)).copied().unwrap_or(false)
+    }
+
+    pub fn set_wrapped(&mut self, row: u16, wrapped: bool) {
+        if let Some(slot) = self.wrapped.get_mut(usize::from(row)) {
+            *slot = wrapped;
+        }
+    }
+
     /// Resizes, preserving overlapping content. Real reflow lands at S9.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.resize_dropping(cols, rows, 0);
@@ -544,7 +584,169 @@ impl Screen {
         self.cols = cols;
         self.rows = rows;
         self.dirty = vec![true; usize::from(rows)];
+        self.wrapped = vec![false; usize::from(rows)];
         self.clamp_view();
+    }
+
+    /// Rewraps the buffer — history and live rows as one stream — to a new shape.
+    ///
+    /// Primary screen only. The alternate screen is an application's canvas, not a
+    /// stream of logical lines (`TERMINAL_CORE` §5); it keeps `resize_dropping`.
+    ///
+    /// `first_line` is the absolute display line of the oldest history row, which is the
+    /// only thing this type cannot work out for itself. `window` bounds the pass to that
+    /// many history lines for a drag; `None` rewraps everything.
+    pub fn reflow(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cursor: (u16, u16),
+        window: Option<usize>,
+        first_line: u64,
+    ) -> Reflowed {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        let live_used = self.content_rows();
+        let history_len = self.history.len();
+
+        // A bounded pass still has to begin where a logical line begins: a window
+        // opening mid-line re-emits that line's tail as though it were a whole line.
+        let head = match window {
+            None => 0,
+            Some(lines) => {
+                let mut start = history_len.saturating_sub(lines);
+                // One logical line can be a program printing 100 KB without a newline,
+                // so the walk is capped. Hitting the cap is one wrong join, repaired by
+                // the next unbounded pass — which walks from the front.
+                let floor = start.saturating_sub(lines.saturating_mul(2));
+                while start > floor && self.history[start - 1].wrapped {
+                    start -= 1;
+                }
+                start
+            }
+        };
+        let base = first_line + head as u64;
+
+        // The cursor is routinely below the content — a blank line after output, or a
+        // CUP into an empty row. There is no logical line to carry it through, so it
+        // keeps its distance from the content's end instead.
+        let cursor_below = live_used == 0 || cursor.1 >= live_used;
+        let gap = cursor.1.saturating_sub(live_used.saturating_sub(1));
+
+        let mut sources: Vec<SourceRow<'_>> =
+            Vec::with_capacity(history_len - head + usize::from(live_used));
+        for line in self.history.iter().skip(head) {
+            sources.push(SourceRow {
+                cells: &line.cells,
+                marks: line.marks.as_deref(),
+                wrapped: line.wrapped,
+            });
+        }
+        let stride = usize::from(self.cols);
+        for row in 0..live_used {
+            let at = usize::from(row) * stride;
+            sources.push(SourceRow {
+                cells: &self.cells[at..at + stride],
+                marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
+                wrapped: self.wrapped[usize::from(row)],
+            });
+        }
+
+        let (out, map) = rewrap(&sources, cols, base, base);
+        drop(sources);
+
+        // Where the cursor's own row landed, in absolute lines.
+        let (cursor_line, cursor_col) = if cursor_below {
+            // `gap` counts from the *last* content row, so the new anchor is the last
+            // emitted row — not one past it.
+            (
+                base + (out.len() as u64).saturating_sub(1) + u64::from(gap),
+                cursor.0,
+            )
+        } else {
+            map.point(
+                first_line + history_len as u64 + u64::from(cursor.1),
+                cursor.0,
+            )
+        };
+
+        // The live window ends far enough down to keep the cursor inside it.
+        let last = (base + out.len() as u64).max(cursor_line + 1);
+        let live_start = last.saturating_sub(u64::from(rows)).max(base);
+
+        // The anchor (`TERMINAL_CORE` §5): the line the user is reading keeps its
+        // absolute number, so the offset is recomputed from where it now sits relative
+        // to the live bottom. Read before `view_offset` is overwritten.
+        let watched = (self.view_offset > 0)
+            .then(|| first_line + history_len as u64 - self.view_offset as u64);
+
+        self.cols = cols;
+        self.rows = rows;
+        self.cells = vec![Cell::blank(self.default_fg); usize::from(cols) * usize::from(rows)];
+        self.marks = Vec::new();
+        self.row_content = vec![0; usize::from(rows)];
+        self.wrapped = vec![false; usize::from(rows)];
+
+        self.history.truncate(head);
+        for (index, row) in out.into_iter().enumerate() {
+            let at = base + index as u64;
+            if at < live_start {
+                self.history.push_back(HistoryLine {
+                    cells: trim_trailing(&row.cells).into_boxed_slice(),
+                    marks: row.marks.map(Vec::into_boxed_slice),
+                    wrapped: row.wrapped,
+                });
+            } else if let Ok(live) = u16::try_from(at - live_start)
+                && live < rows
+            {
+                self.write_reflowed_row(live, &row);
+            }
+        }
+        let dropped = self.history.len().saturating_sub(self.history_limit);
+        for _ in 0..dropped {
+            self.history.pop_front();
+        }
+
+        self.batch_mark = vec![0; self.cells.len()];
+        self.deletion_mark = vec![0; self.cells.len()];
+        self.batch_id = 0;
+        self.batch_rewrites.clear();
+        self.dirty = vec![true; usize::from(rows)];
+        self.refresh_last_content_row();
+
+        if let Some(watched) = watched {
+            let moved = map.point(watched, 0).0;
+            self.view_offset = (live_start.saturating_sub(moved) as usize).min(self.history.len());
+        }
+        self.clamp_view();
+
+        let row = u16::try_from(cursor_line.saturating_sub(live_start))
+            .unwrap_or(rows - 1)
+            .min(rows - 1);
+        Reflowed {
+            map,
+            cursor: (cursor_col.min(cols - 1), row),
+            viewport_line: live_start,
+        }
+    }
+
+    /// Lays one rewrapped row into the live grid.
+    fn write_reflowed_row(&mut self, row: u16, source: &OutRow) {
+        let stride = usize::from(self.cols);
+        let at = usize::from(row) * stride;
+        let count = source.cells.len().min(stride);
+        self.cells[at..at + count].copy_from_slice(&source.cells[..count]);
+        if let Some(marks) = &source.marks {
+            if self.marks.is_empty() {
+                self.marks = vec![NO_MARKS; self.cells.len()];
+            }
+            let n = marks.len().min(stride);
+            self.marks[at..at + n].copy_from_slice(&marks[..n]);
+        }
+        self.wrapped[usize::from(row)] = source.wrapped;
+        self.row_content[usize::from(row)] = self.cells[at..at + stride]
+            .iter()
+            .filter(|cell| cell.occupies_row())
+            .count() as u16;
     }
 
     fn index(&self, col: u16, row: u16) -> Option<usize> {
@@ -729,6 +931,7 @@ impl Screen {
         self.history.push_back(HistoryLine {
             cells: full[..keep].to_vec().into_boxed_slice(),
             marks,
+            wrapped: self.wrapped[usize::from(row)],
         });
         // Reading history while output arrives must not yank the view: hold the same
         // content on screen and let the live rows move under it.
@@ -995,6 +1198,11 @@ impl Screen {
         if row >= self.rows {
             return;
         }
+        // A row whose final cell is blank has no continuation. EL, ED and both scrolls'
+        // blanking all arrive here, so this is the only place that needs to say so.
+        if to_col >= self.cols {
+            self.set_wrapped(row, false);
+        }
         let to = to_col.min(self.cols);
         // A range can clip a pair at either end. The half hanging outside the range has
         // to go too — only the two boundary columns can straddle it.
@@ -1046,6 +1254,7 @@ impl Screen {
         let row_src = usize::from(top + n);
         let row_end = usize::from(bottom) + 1;
         self.row_content.copy_within(row_src..row_end, usize::from(top));
+        self.wrapped.copy_within(row_src..row_end, usize::from(top));
         self.dirty[usize::from(top)..usize::from(top + moved)].fill(true);
         for row in top + moved..=bottom {
             self.erase_cells_inner(row, 0, self.cols, bg, false);
@@ -1070,6 +1279,8 @@ impl Screen {
         let row_src = usize::from(top);
         let row_end = usize::from(top + moved);
         self.row_content
+            .copy_within(row_src..row_end, usize::from(top + n));
+        self.wrapped
             .copy_within(row_src..row_end, usize::from(top + n));
         self.dirty[usize::from(top + n)..=usize::from(bottom)].fill(true);
         for row in top..top + n {
@@ -1116,6 +1327,8 @@ impl Screen {
         }
         self.clear_marks_range(end - n..end);
         self.recount_row(row);
+        // The row shifted left, so its last column is blank and nothing continues.
+        self.set_wrapped(row, false);
         self.dirty[usize::from(row)] = true;
     }
 
@@ -2242,5 +2455,264 @@ mod deletion_tests {
         s.scroll_up(0, 3, 1, 0);
         s.finish_batch();
         assert!(s.deletions().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wrap_flag_tests {
+    use super::*;
+
+    const FG: u32 = 0xffff_ffff;
+
+    #[test]
+    fn a_fresh_row_is_not_wrapped() {
+        let s = Screen::new(10, 3, FG);
+        assert!(!s.is_wrapped(0));
+        assert!(!s.is_wrapped(2));
+        assert!(!s.is_wrapped(99), "out of range answers false, not a panic");
+    }
+
+    #[test]
+    fn erasing_through_the_last_column_clears_the_flag() {
+        let mut s = Screen::new(10, 3, FG);
+        s.set_wrapped(0, true);
+        // Stopping short of the last column leaves the continuation intact.
+        s.erase_cells(0, 0, 9, 0);
+        assert!(s.is_wrapped(0));
+        s.erase_cells(0, 0, 10, 0);
+        assert!(!s.is_wrapped(0), "the final cell is blank, so nothing continues");
+    }
+
+    #[test]
+    fn a_scroll_carries_the_flag_with_its_row() {
+        let mut s = Screen::new(10, 3, FG);
+        s.set_wrapped(1, true);
+        s.scroll_up(0, 2, 1, 0);
+        assert!(s.is_wrapped(0), "row 1 became row 0 and kept its flag");
+        assert!(!s.is_wrapped(2), "the row exposed at the bottom is blank");
+    }
+
+    #[test]
+    fn scrolling_down_carries_the_flag_the_other_way() {
+        let mut s = Screen::new(10, 3, FG);
+        s.set_wrapped(0, true);
+        s.scroll_down(0, 2, 1, 0);
+        assert!(s.is_wrapped(1));
+        assert!(!s.is_wrapped(0));
+    }
+
+    #[test]
+    fn deleting_cells_clears_the_flag() {
+        let mut s = Screen::new(10, 3, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        s.delete_cells(0, 0, 1, 0);
+        assert!(!s.is_wrapped(0), "the last column is blank now");
+    }
+
+    #[test]
+    fn inserting_cells_keeps_the_flag() {
+        let mut s = Screen::new(10, 3, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        s.insert_cells(0, 0, 1, 0);
+        assert!(
+            s.is_wrapped(0),
+            "content is pushed off the edge; the row is still full"
+        );
+    }
+
+    #[test]
+    fn history_remembers_that_a_line_was_wrapped() {
+        let mut s = Screen::new(10, 3, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        s.scroll_up(0, 2, 1, 0);
+        assert_eq!(s.scrollback_len(), 1);
+        assert!(s.history[0].wrapped);
+    }
+
+    #[test]
+    fn a_resize_does_not_leave_stale_flags_behind() {
+        let mut s = Screen::new(10, 3, FG);
+        s.set_wrapped(2, true);
+        s.resize(10, 6);
+        assert!(!s.is_wrapped(5), "rows that never existed cannot be wrapped");
+    }
+}
+
+#[cfg(test)]
+mod reflow_screen_tests {
+    use super::*;
+
+    const FG: u32 = 0xffff_ffff;
+
+    fn line(s: &Screen, row: u16) -> String {
+        (0..s.cols())
+            .map(|col| s.cell(col, row).map_or(' ', |c| c.ch))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// Three history rows holding one 15-cell logical line.
+    fn wrapped_history() -> Screen {
+        let mut s = Screen::new(5, 2, FG);
+        for (text, wrapped) in [("abcde", true), ("fghij", true), ("klmno", false)] {
+            s.write_row(0, text, 100);
+            s.set_wrapped(0, wrapped);
+            s.scroll_up(0, 1, 1, 0);
+        }
+        s
+    }
+
+    #[test]
+    fn narrowing_splits_a_line_instead_of_cutting_it() {
+        let mut s = Screen::new(10, 4, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        s.write_row(1, "klm", 100);
+        s.reflow(5, 4, (0, 1), None, 0);
+        assert_eq!(line(&s, 0), "abcde");
+        assert_eq!(line(&s, 1), "fghij", "the tail must survive, not be truncated");
+        assert_eq!(line(&s, 2), "klm");
+    }
+
+    #[test]
+    fn widening_rejoins_what_narrowing_split() {
+        let mut s = Screen::new(10, 4, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.reflow(5, 4, (0, 1), None, 0);
+        s.reflow(10, 4, (0, 2), None, 0);
+        assert_eq!(line(&s, 0), "abcdefghij");
+        assert_eq!(line(&s, 1), "");
+    }
+
+    #[test]
+    fn an_explicit_break_is_not_joined_by_widening() {
+        let mut s = Screen::new(5, 4, FG);
+        s.write_row(0, "abcde", 100);
+        s.write_row(1, "fghij", 100);
+        // Neither row is flagged, so these are two logical lines that happen to be full.
+        s.reflow(10, 4, (0, 2), None, 0);
+        assert_eq!(line(&s, 0), "abcde");
+        assert_eq!(line(&s, 1), "fghij");
+    }
+
+    #[test]
+    fn history_rewraps_with_the_live_screen() {
+        let mut s = wrapped_history();
+        assert_eq!(s.scrollback_len(), 3);
+        s.reflow(15, 2, (0, 0), None, 0);
+        // One 15-cell logical line at 15 columns is exactly one row.
+        assert_eq!(s.scrollback_len() + usize::from(s.content_rows()), 1);
+    }
+
+    #[test]
+    fn the_cursor_keeps_the_text_it_was_sitting_on() {
+        let mut s = Screen::new(10, 4, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.write_row(1, "second", 100);
+        // The cursor was on the 'c' of "second"; at 5 columns that row splits, so the
+        // meaningful assertion is the character, not the row's text.
+        let out = s.reflow(5, 4, (2, 1), None, 0);
+        assert_eq!(s.cell(out.cursor.0, out.cursor.1).unwrap().ch, 'c');
+    }
+
+    #[test]
+    fn a_cursor_below_the_content_keeps_its_distance_from_it() {
+        let mut s = Screen::new(10, 6, FG);
+        s.write_row(0, "abcdefghij", 100);
+        // Content ends on row 0; the cursor is three rows below it.
+        let out = s.reflow(5, 6, (0, 3), None, 0);
+        // At 5 columns the content ends on row 1, so three below that is row 4.
+        assert_eq!(out.cursor.1, 4);
+    }
+
+    #[test]
+    fn a_cursor_on_a_blank_screen_keeps_its_row() {
+        let mut s = Screen::new(10, 6, FG);
+        let out = s.reflow(5, 6, (3, 2), None, 0);
+        assert_eq!(out.cursor, (3, 2));
+    }
+
+    #[test]
+    fn the_reported_viewport_line_counts_the_rewrapped_history() {
+        let mut s = wrapped_history();
+        // Oldest history row is absolute line 700; the buffer is three rows.
+        let out = s.reflow(5, 2, (0, 0), None, 700);
+        // Still three rows at the same width, and the live screen holds the last two —
+        // so one row stays behind in history and live row 0 is 701.
+        assert_eq!(s.scrollback_len(), 1);
+        assert_eq!(out.viewport_line, 701);
+    }
+
+    /// Content that now fits comes back down onto the live screen rather than being
+    /// stranded in history — which is what makes widening the window feel like undo.
+    #[test]
+    fn widening_pulls_history_back_onto_the_live_screen() {
+        let mut s = wrapped_history();
+        let out = s.reflow(15, 2, (0, 0), None, 700);
+        assert_eq!(s.scrollback_len(), 0, "one row of content needs no history");
+        assert_eq!(out.viewport_line, 700);
+        assert_eq!(line(&s, 0), "abcdefghijklmno");
+    }
+
+    #[test]
+    fn the_view_anchor_survives_a_rewrap() {
+        let mut s = Screen::new(10, 2, FG);
+        for i in 0..6 {
+            s.write_row(0, &format!("row{i}"), 100);
+            s.scroll_up(0, 1, 1, 0);
+        }
+        s.scroll_view(3);
+        let anchored = line(&s, 0);
+        s.reflow(10, 2, (0, 0), None, 0);
+        assert_eq!(line(&s, 0), anchored, "the view jumped instead of holding");
+    }
+
+    /// A window that opens mid-logical-line would re-emit that line's tail as though it
+    /// were a whole line, and leave a `wrapped` flag outside the window describing a
+    /// structure that no longer exists — the next full pass then joins on it and
+    /// produces text nobody printed.
+    #[test]
+    fn a_bounded_pass_starts_on_a_line_start() {
+        let mut bounded = wrapped_history();
+        // A window of one line opens on "klmno" — the middle of the logical line.
+        bounded.reflow(15, 2, (0, 0), Some(1), 0);
+
+        let mut full = wrapped_history();
+        full.reflow(15, 2, (0, 0), None, 0);
+
+        assert_eq!(bounded.scrollback_len(), full.scrollback_len());
+        assert_eq!(line(&bounded, 0), line(&full, 0));
+    }
+
+    #[test]
+    fn an_unbounded_pass_repairs_what_the_cap_got_wrong() {
+        let mut s = Screen::new(5, 2, FG);
+        for _ in 0..12 {
+            s.write_row(0, "abcde", 100);
+            s.set_wrapped(0, true);
+            s.scroll_up(0, 1, 1, 0);
+        }
+        s.write_row(0, "end", 100);
+        s.scroll_up(0, 1, 1, 0);
+
+        // Small enough that the backward walk hits its cap mid-line.
+        s.reflow(10, 2, (0, 0), Some(1), 0);
+        // The release pass walks the whole buffer from the front and reconstructs it.
+        s.reflow(10, 2, (0, 0), None, 0);
+
+        let joined: String = s
+            .history
+            .iter()
+            .flat_map(|l| l.cells.iter().map(|c| c.ch))
+            .chain((0..s.cols()).map(|c| s.cell(c, 0).map_or(' ', |x| x.ch)))
+            .collect();
+        assert!(
+            joined.starts_with("abcdeabcde"),
+            "the capped join was not repaired: {joined}"
+        );
     }
 }

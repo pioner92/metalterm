@@ -82,6 +82,30 @@ impl SemanticTracker {
         self.committed_blocks.drain(..).collect()
     }
 
+    /// Follows every marker through a rewrap.
+    ///
+    /// The column matters as much as the line: the renderer colours a prompt from
+    /// `prompt_start.col` exactly, so a point that keeps its line but loses its column
+    /// tints the command beside the prompt.
+    pub fn remap(&mut self, map: &crate::ReflowMap) {
+        fn move_point(map: &crate::ReflowMap, p: &mut SemanticPoint) {
+            (p.line, p.col) = map.point(p.line, p.col);
+        }
+        for block in &mut self.blocks {
+            move_point(map, &mut block.prompt_start);
+            for point in [
+                block.input_start.as_mut(),
+                block.output_start.as_mut(),
+                block.finished_at.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                move_point(map, point);
+            }
+        }
+    }
+
     pub fn marker(&mut self, marker: u8, point: SemanticPoint, now_ms: u32, status: Option<i32>) {
         match marker {
             b'A' => self.prompt(point),
