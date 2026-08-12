@@ -114,10 +114,17 @@ pub(crate) fn zoom() -> f64 {
         .clamp(min, max)
 }
 
-/// One measurement, scaled.
+/// One measurement, scaled. **Every** measurement in this window goes through here —
+/// type included.
+///
+/// `UI_BASE_SCALE` is in it for the same reason the Metal chrome puts it in
+/// `effective_ui_scale`: a user-facing 1.0 means the calibrated look, not a browser's
+/// pixel. Type used to carry that factor separately, which meant a sub-label grew 20%
+/// while the 216 pt column holding it did not — so at 1.3 the notes ran out under their
+/// controls and the theme cards' descriptions ran off their cards.
 #[must_use]
 pub(crate) fn sc(points: f64) -> f64 {
-    points * zoom()
+    points * zoom() * mt_gpu::grid::UI_BASE_SCALE
 }
 
 /// The height AppKit gives a titled window's title bar.
@@ -242,6 +249,19 @@ pub(crate) fn current_theme() -> mt_core::Theme {
 const DESIGN_SIZE: NSSize = NSSize::new(1180.0, 800.0);
 const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
 
+/// One of the two sizes above, scaled like everything else and then held to the screen.
+///
+/// The frame goes through `sc` for the same reason the content does — a window that does
+/// not grow with what is inside it is a window whose theme grid loses a column at every
+/// stop. The clamp is what keeps that honest on a display smaller than the design.
+fn window_size(mtm: MainThreadMarker, design: NSSize) -> NSSize {
+    let (w, h) = (sc(design.width), sc(design.height));
+    let room = objc2_app_kit::NSScreen::mainScreen(mtm).map(|screen| screen.visibleFrame().size);
+    room.map_or(NSSize::new(w, h), |room| {
+        NSSize::new(w.min(room.width), h.min(room.height))
+    })
+}
+
 thread_local! {
     /// One settings window for the process: a screen that edits one file must not be
     /// openable twice.
@@ -255,10 +275,7 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
         return;
     }
 
-    let frame = NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(DESIGN_SIZE.width * zoom(), DESIGN_SIZE.height * zoom()),
-    );
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), window_size(mtm, DESIGN_SIZE));
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -276,10 +293,7 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     // title on top of it is the window saying its name twice.
     window.setTitle(&NSString::from_str(""));
     window.setTitlebarAppearsTransparent(true);
-    window.setContentMinSize(NSSize::new(
-        DESIGN_MIN.width * zoom(),
-        DESIGN_MIN.height * zoom(),
-    ));
+    window.setContentMinSize(window_size(mtm, DESIGN_MIN));
     // No maximum. The layout is `auto-fit`, so a wider window adds a column instead of
     // stretching one — which is what the cap existed to prevent when the panel could not
     // reflow. AppKit reflows.
@@ -323,10 +337,10 @@ pub(crate) fn repaint_open_window() {
 /// Re-lays out and repaints the open window. For a change that moves the geometry — the
 /// UI scale — rather than only the colours.
 pub(crate) fn rebuild_open_window() {
-    let (min, size) = (
-        NSSize::new(DESIGN_MIN.width * zoom(), DESIGN_MIN.height * zoom()),
-        NSSize::new(DESIGN_SIZE.width * zoom(), DESIGN_SIZE.height * zoom()),
-    );
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let (min, size) = (window_size(mtm, DESIGN_MIN), window_size(mtm, DESIGN_SIZE));
     if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
         // The minimum comes off first: AppKit refuses a content size below the one still
         // in force, so raising the scale with the old minimum set would clamp the window.
@@ -377,9 +391,11 @@ mod tests {
     /// The sidebar and the content padding come off before the grid sees the width.
     #[test]
     fn the_grid_measures_the_content_column_not_the_window() {
+        // Through `sc`, not against the raw constants: the sidebar and the padding are
+        // scaled measurements, and a bare 196 is only what they come to at one stop.
         assert_eq!(
             content_width(1180.0),
-            1180.0 - SIDEBAR_W - 2.0 * CONTENT_PAD_X
+            1180.0 - sc(SIDEBAR_W) - 2.0 * sc(CONTENT_PAD_X)
         );
         assert_eq!(
             content_width(100.0),
@@ -410,19 +426,16 @@ mod tests {
 
     /// Text is the same size here as it is in the terminal's chrome, at every tier.
     ///
-    /// Not approximately: the two surfaces read one ladder and apply one multiplier, so
-    /// this is an equality. It used to be two ladders that happened to agree at the label
-    /// tier and nowhere else, which is why a sub-label in this window was four per cent
-    /// smaller than the identical sub-label in the command palette behind it.
+    /// Not approximately: both surfaces read one ladder and apply one multiplier, so the
+    /// point sizes themselves have to be equal. This used to be two ladders that agreed
+    /// at the label tier and nowhere else, which is why a sub-label in this window was
+    /// four per cent smaller than the identical sub-label in the palette behind it.
     #[test]
     fn a_label_is_the_same_size_here_as_it_is_in_the_terminals_chrome() {
         use mt_gpu::overlay::controls;
 
-        let here = |pt: f64| pt * palette::fonts::TEXT_SCALE;
-        let chrome = |pt: f64| pt * mt_gpu::grid::UI_BASE_SCALE;
-        // `UI scale` multiplies both sides equally, so agreeing at 1.0 is agreeing at
-        // every stop the row offers.
         for (mine, theirs, tier) in [
+            (palette::fonts::TITLE_PT, controls::TITLE_PT, "title"),
             (palette::fonts::LABEL_PT, controls::LABEL_PT, "label"),
             (
                 palette::fonts::SUBLABEL_PT,
@@ -437,11 +450,37 @@ mod tests {
             ),
             (palette::fonts::VALUE_PT, controls::VALUE_PT, "value"),
         ] {
-            let (a, b) = (here(mine), chrome(theirs));
             assert!(
-                (a - b).abs() < f64::EPSILON,
-                "a {tier} is {a} pt here and {b} pt in the chrome"
+                (mine - theirs).abs() < f64::EPSILON,
+                "a {tier} is {mine} pt here and {theirs} pt in the chrome"
             );
+        }
+    }
+
+    /// Type and geometry move together, which is the whole point of one `sc`.
+    ///
+    /// A window whose text scales and whose containers do not is a window that clips its
+    /// own sub-labels: at 1.3 the notes ran out from under the 216 pt column and the theme
+    /// cards' descriptions ran off their cards. The ratio between any two measurements has
+    /// to be the same at every stop the row offers.
+    #[test]
+    fn one_scale_governs_the_whole_window() {
+        let (min, max, step) = mt_core::settings::range(Field::UiZoom);
+        // `sc` reads the live setting, so the arithmetic is repeated here against each
+        // stop rather than mutating the file this process shares with the terminal.
+        let ratio = |zoom: f64| {
+            let s = |pt: f64| pt * zoom * mt_gpu::grid::UI_BASE_SCALE;
+            s(LABEL_COL_W) / s(palette::fonts::SUBLABEL_PT)
+        };
+        let base = ratio(1.0);
+        let mut stop = min;
+        while stop <= max + step / 2.0 {
+            let here = ratio(stop);
+            assert!(
+                (here - base).abs() < 1e-9,
+                "at {stop} the label column holds {here} sub-labels, not {base}"
+            );
+            stop += step;
         }
     }
 }

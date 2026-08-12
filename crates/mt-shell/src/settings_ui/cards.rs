@@ -15,7 +15,7 @@ use mt_core::THEMES;
 use mt_core::settings::{Field, Value};
 
 use super::palette::{Palette, fonts};
-use super::{CARD_GAP, CARD_H, CARD_W, draw_text, read, text_width, write};
+use super::{CARD_GAP, CARD_H, CARD_W, draw_text, read, sc, text_width, write};
 use crate::view::guard;
 
 pub struct CardsIvars {
@@ -66,7 +66,7 @@ impl CardsView {
 
     #[must_use]
     pub(crate) fn columns_for(width: f64) -> usize {
-        (((width + CARD_GAP) / (CARD_W + CARD_GAP)).floor() as usize).max(1)
+        (((width + sc(CARD_GAP)) / (sc(CARD_W) + sc(CARD_GAP))).floor() as usize).max(1)
     }
 
     /// How tall the grid is at a width. The document needs it to lay out around it.
@@ -74,7 +74,7 @@ impl CardsView {
     pub(crate) fn height_for(width: f64) -> f64 {
         let columns = Self::columns_for(width);
         let rows = THEMES.len().div_ceil(columns);
-        rows as f64 * CARD_H + (rows.saturating_sub(1)) as f64 * CARD_GAP
+        rows as f64 * sc(CARD_H) + (rows.saturating_sub(1)) as f64 * sc(CARD_GAP)
     }
 
     /// Where card `index` sits at a width.
@@ -82,15 +82,15 @@ impl CardsView {
         let columns = Self::columns_for(width);
         // Capped at the design's own card width. Left to stretch, fourteen cards on a wide
         // window become fourteen billboards; §2 draws a grid of fixed cards that wraps.
-        let cell =
-            (((width - (columns - 1) as f64 * CARD_GAP) / columns as f64).max(1.0)).min(CARD_W);
+        let cell = (((width - (columns - 1) as f64 * sc(CARD_GAP)) / columns as f64).max(1.0))
+            .min(sc(CARD_W));
         let (row, column) = (index / columns, index % columns);
         NSRect::new(
             NSPoint::new(
-                column as f64 * (cell + CARD_GAP),
-                row as f64 * (CARD_H + CARD_GAP),
+                column as f64 * (cell + sc(CARD_GAP)),
+                row as f64 * (sc(CARD_H) + sc(CARD_GAP)),
             ),
-            NSSize::new(cell, CARD_H),
+            NSSize::new(cell, sc(CARD_H)),
         )
     }
 

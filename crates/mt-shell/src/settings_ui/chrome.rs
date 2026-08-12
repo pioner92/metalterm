@@ -367,7 +367,7 @@ impl SidebarView {
         let bounds = self.bounds();
         let palette = self.ivars().palette.borrow();
         let font = fonts::body(fonts::SUBLABEL_PT);
-        let line_h = sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE);
+        let line_h = sc(fonts::SUBLABEL_PT);
         let gap = sc(6.0);
         // Aligned with the dots, not the labels — the design pads this block by the same
         // 9 pt it pads a nav row by.
@@ -490,7 +490,7 @@ impl BandView {
             ));
             // The panel's own name, at §2's title tier rather than a row label's.
             let title_font = fonts::medium(fonts::TITLE_PT);
-            let y = (bounds.size.height - sc(fonts::TITLE_PT * fonts::TEXT_SCALE)) / 2.0 - 2.0;
+            let y = (bounds.size.height - sc(fonts::TITLE_PT)) / 2.0 - 2.0;
             // Clear of the real close/minimise/zoom buttons; §2 drew a panel with none.
             // Unscaled, because the buttons it clears are the system's and do not scale.
             draw_text(
@@ -541,7 +541,7 @@ impl BandView {
                 NSPoint::new(sc(FOOTER_PAD_X), y),
                 NSSize::new(
                     (bounds.size.width - 2.0 * sc(FOOTER_PAD_X) - w - sc(16.0)).max(0.0),
-                    sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0,
+                    sc(fonts::SUBLABEL_PT) + 4.0,
                 ),
             ),
             &note_font,

@@ -94,20 +94,13 @@ pub(crate) mod fonts {
         EYEBROW_PT, LABEL_PT, NOTE_PT as EYEBROW_NOTE_PT, TITLE_PT, VALUE_PT,
     };
 
-    /// Every size above, multiplied — and it is the *same* multiplier the Metal chrome
-    /// applies, so a given tier is the same number of points on both surfaces.
-    ///
-    /// This was 1.15, hand-fitted to make the design's numbers read right on a real
-    /// display. That number was the chrome's 1.2 arrived at by eye, one tier at a time.
-    pub const TEXT_SCALE: f64 = mt_gpu::grid::UI_BASE_SCALE;
-
     /// The design face, falling back exactly the way the atlas does.
     ///
     /// One chain, not two: a settings screen in Menlo while the grid is in JetBrains Mono
     /// is two different applications in one window.
     #[must_use]
     pub fn body(size: f64) -> Retained<NSFont> {
-        let size = super::super::sc(size) * TEXT_SCALE;
+        let size = super::super::sc(size);
         for family in mt_atlas::font::FALLBACK_CHAIN {
             let name = NSString::from_str(family);
             if let Some(font) = NSFont::fontWithName_size(&name, size) {
@@ -121,7 +114,7 @@ pub(crate) mod fonts {
     /// The medium cut, for labels and the selected chip.
     #[must_use]
     pub fn medium(size: f64) -> Retained<NSFont> {
-        let size = super::super::sc(size) * TEXT_SCALE;
+        let size = super::super::sc(size);
         for family in mt_atlas::font::FALLBACK_CHAIN {
             let name = NSString::from_str(&format!("{family}-Medium"));
             if let Some(font) = NSFont::fontWithName_size(&name, size) {

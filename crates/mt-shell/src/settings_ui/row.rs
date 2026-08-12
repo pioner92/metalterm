@@ -198,12 +198,8 @@ impl RowView {
     /// This row's height at a given width — chips wrap, so it is not a constant.
     pub(crate) fn height_for(&self, width: f64) -> f64 {
         // `min-height:30px` plus the two stacked label lines, whichever is taller.
-        let base = sc(super::ROW_H).max(
-            sc(fonts::LABEL_PT * fonts::TEXT_SCALE)
-                + sc(LABEL_STACK_GAP)
-                + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)
-                + sc(8.0),
-        );
+        let base = sc(super::ROW_H)
+            .max(sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT) + sc(8.0));
         let Some(field) = self.wired() else {
             return base;
         };
@@ -268,9 +264,7 @@ impl RowView {
         let faint = palette.tier(0.38);
         let (control_x, _) = self.control_box(bounds.size.width);
         let top = (self.bounds().size.height
-            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE)
-                + sc(LABEL_STACK_GAP)
-                + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
+            - (sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)))
         .max(0.0)
             / 2.0;
         // Cropped to the label column: a sub-label is a sentence and would otherwise run
@@ -280,7 +274,7 @@ impl RowView {
             field.label(),
             NSRect::new(
                 NSPoint::new(0.0, top),
-                NSSize::new(column, sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + 4.0),
+                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
             ),
             &label_font,
             &strong,
@@ -288,11 +282,8 @@ impl RowView {
         super::draw_text_clipped(
             field.sublabel(),
             NSRect::new(
-                NSPoint::new(
-                    0.0,
-                    top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP),
-                ),
-                NSSize::new(column, sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0),
+                NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
+                NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
             ),
             &sub_font,
             &faint,
@@ -351,16 +342,14 @@ impl RowView {
         let (x, width) = self.control_box(bounds.size.width);
         let column = (x - sc(LABEL_GAP)).max(0.0);
         let top = (bounds.size.height
-            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE)
-                + sc(LABEL_STACK_GAP)
-                + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
+            - (sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)))
         .max(0.0)
             / 2.0;
         super::draw_text_clipped(
             label,
             NSRect::new(
                 NSPoint::new(0.0, top),
-                NSSize::new(column, sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + 4.0),
+                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
             ),
             &label_font,
             &ink,
@@ -377,11 +366,8 @@ impl RowView {
         super::draw_text_clipped(
             &under,
             NSRect::new(
-                NSPoint::new(
-                    0.0,
-                    top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP),
-                ),
-                NSSize::new(column, sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0),
+                NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
+                NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
             ),
             &sub_font,
             &faint,
@@ -404,10 +390,10 @@ impl RowView {
             Stub::Chips(options, selected) => {
                 let mut cx = x;
                 for (index, label) in options.iter().enumerate() {
-                    let w = text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                    let w = text_width(label, &font, &palette.fg) + 2.0 * sc(CHIP_PAD_X);
                     let rect = NSRect::new(
-                        NSPoint::new(cx, (super::ROW_H - CHIP_H) / 2.0),
-                        NSSize::new(w, CHIP_H),
+                        NSPoint::new(cx, (sc(super::ROW_H) - sc(CHIP_H)) / 2.0),
+                        NSSize::new(w, sc(CHIP_H)),
                     );
                     if index == selected {
                         // Still the accent, at the strength the rest of the row is drawn
@@ -416,13 +402,13 @@ impl RowView {
                         unsafe {
                             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                                 rect,
-                                CHIP_RADIUS,
-                                CHIP_RADIUS,
+                                sc(CHIP_RADIUS),
+                                sc(CHIP_RADIUS),
                             )
                         }
                         .fill();
                     } else {
-                        pill(rect, CHIP_RADIUS);
+                        pill(rect, sc(CHIP_RADIUS));
                     }
                     let ink = if index == selected {
                         Palette::wash(&palette.accent, 0.45)
@@ -432,20 +418,19 @@ impl RowView {
                     draw_text(
                         label,
                         NSPoint::new(
-                            cx + CHIP_PAD_X,
-                            rect.origin.y + (CHIP_H - fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0
-                                - 2.0,
+                            cx + sc(CHIP_PAD_X),
+                            rect.origin.y + (sc(CHIP_H) - fonts::VALUE_PT) / 2.0 - 2.0,
                         ),
                         &font,
                         &ink,
                     );
-                    cx += w + CHIP_GAP;
+                    cx += w + sc(CHIP_GAP);
                 }
             }
             Stub::Toggle(on) => {
                 let rect = NSRect::new(
-                    NSPoint::new(x, centre - TOGGLE_H / 2.0),
-                    NSSize::new(TOGGLE_W, TOGGLE_H),
+                    NSPoint::new(x, centre - sc(TOGGLE_H) / 2.0),
+                    NSSize::new(sc(TOGGLE_W), sc(TOGGLE_H)),
                 );
                 if on {
                     Palette::wash(&palette.accent, 0.10).setFill();
@@ -455,14 +440,14 @@ impl RowView {
                 unsafe {
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                         rect,
-                        TOGGLE_H / 2.0,
-                        TOGGLE_H / 2.0,
+                        sc(TOGGLE_H) / 2.0,
+                        sc(TOGGLE_H) / 2.0,
                     )
                 }
                 .fill();
                 let inset = 2.0;
-                let d = TOGGLE_H - 2.0 * inset;
-                let knob_x = if on { TOGGLE_W - d - inset } else { inset };
+                let d = sc(TOGGLE_H) - 2.0 * inset;
+                let knob_x = if on { sc(TOGGLE_W) - d - inset } else { inset };
                 // The knob carries no accent even when the switch reads on: a switch that
                 // cannot be thrown should not look like the live one two rows above it.
                 off.setFill();
@@ -476,13 +461,13 @@ impl RowView {
             }
             Stub::Slider(value) => {
                 let w = text_width(value, &font, &palette.fg);
-                let track_w = (width - w - SLIDER_VALUE_GAP).max(SLIDER_TRACK);
+                let track_w = (width - w - sc(SLIDER_VALUE_GAP)).max(sc(SLIDER_TRACK));
                 pill(
                     NSRect::new(
-                        NSPoint::new(x, centre - SLIDER_TRACK / 2.0),
-                        NSSize::new(track_w, SLIDER_TRACK),
+                        NSPoint::new(x, centre - sc(SLIDER_TRACK) / 2.0),
+                        NSSize::new(track_w, sc(SLIDER_TRACK)),
                     ),
-                    SLIDER_TRACK / 2.0,
+                    sc(SLIDER_TRACK) / 2.0,
                 );
                 draw_text(
                     value,
@@ -493,38 +478,38 @@ impl RowView {
             }
             Stub::Dropdown(value) => {
                 let text = format!("{value}  \u{25be}");
-                let w = text_width(&text, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                let w = text_width(&text, &font, &palette.fg) + 2.0 * sc(CHIP_PAD_X);
                 let rect = NSRect::new(
-                    NSPoint::new(x, centre - CHIP_H / 2.0),
-                    NSSize::new(w, CHIP_H),
+                    NSPoint::new(x, centre - sc(CHIP_H) / 2.0),
+                    NSSize::new(w, sc(CHIP_H)),
                 );
                 pill(rect, 6.0);
                 draw_text(
                     &text,
-                    NSPoint::new(x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    NSPoint::new(x + sc(CHIP_PAD_X), centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
                     &off,
                 );
             }
             Stub::Text(value) => {
                 let rect = NSRect::new(
-                    NSPoint::new(x, centre - CHIP_H / 2.0),
-                    NSSize::new(width.max(CHIP_H), CHIP_H),
+                    NSPoint::new(x, centre - sc(CHIP_H) / 2.0),
+                    NSSize::new(width.max(sc(CHIP_H)), sc(CHIP_H)),
                 );
                 pill(rect, 6.0);
                 draw_text(
                     value,
-                    NSPoint::new(x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    NSPoint::new(x + sc(CHIP_PAD_X), centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
                     &off,
                 );
             }
             Stub::Keycap(keys) => {
                 let cap_font = fonts::medium(fonts::VALUE_PT);
-                let w = text_width(keys, &cap_font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                let w = text_width(keys, &cap_font, &palette.fg) + 2.0 * sc(CHIP_PAD_X);
                 let rect = NSRect::new(
-                    NSPoint::new(x + width - w, centre - CHIP_H / 2.0),
-                    NSSize::new(w, CHIP_H),
+                    NSPoint::new(x + width - w, centre - sc(CHIP_H) / 2.0),
+                    NSSize::new(w, sc(CHIP_H)),
                 );
                 // The design's own `rgba(255,255,255,.05)` under `#c8bdae` — a live chip,
                 // because the shortcut it prints is live.
@@ -534,7 +519,7 @@ impl RowView {
                     keys,
                     NSPoint::new(
                         rect.origin.x + sc(CHIP_PAD_X),
-                        centre - sc(fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0,
+                        centre - sc(fonts::VALUE_PT) / 2.0 - 2.0,
                     ),
                     &cap_font,
                     &palette.fg,
@@ -613,7 +598,7 @@ impl RowView {
         let mut hits = Vec::with_capacity(all.len());
 
         let mut index = 0usize;
-        let mut y = (super::ROW_H - CHIP_H) / 2.0;
+        let mut y = (sc(super::ROW_H) - sc(CHIP_H)) / 2.0;
         for count in lines {
             let mut cx = x;
             for _ in 0..count {
@@ -621,8 +606,8 @@ impl RowView {
                     break;
                 };
                 index += 1;
-                let w = text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
-                let rect = NSRect::new(NSPoint::new(cx, y), NSSize::new(w, CHIP_H));
+                let w = text_width(label, &font, &palette.fg) + 2.0 * sc(CHIP_PAD_X);
+                let rect = NSRect::new(NSPoint::new(cx, y), NSSize::new(w, sc(CHIP_H)));
                 let selected = *value == current;
                 if selected {
                     Palette::wash(&palette.accent, 0.22).setFill();
@@ -632,8 +617,8 @@ impl RowView {
                 unsafe {
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                         rect,
-                        CHIP_RADIUS,
-                        CHIP_RADIUS,
+                        sc(CHIP_RADIUS),
+                        sc(CHIP_RADIUS),
                     )
                 }
                 .fill();
@@ -642,12 +627,17 @@ impl RowView {
                 } else {
                     palette.tier(0.62)
                 };
-                let text_y = y + (CHIP_H - fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0;
-                draw_text(label, NSPoint::new(cx + CHIP_PAD_X, text_y), &font, &ink);
+                let text_y = y + (sc(CHIP_H) - fonts::VALUE_PT) / 2.0 - 2.0;
+                draw_text(
+                    label,
+                    NSPoint::new(cx + sc(CHIP_PAD_X), text_y),
+                    &font,
+                    &ink,
+                );
                 hits.push((rect, value.clone()));
-                cx += w + CHIP_GAP;
+                cx += w + sc(CHIP_GAP);
             }
-            y += CHIP_H + CHIP_GAP;
+            y += sc(CHIP_H) + sc(CHIP_GAP);
         }
         drop(palette);
         self.ivars().hits.replace(hits);
@@ -665,17 +655,17 @@ impl RowView {
         // its length while the number under the knob gains a digit.
         let widest = format_value(field, &max_value(field));
         let reserve = text_width(&widest, &font, &palette.fg);
-        let track_w = (width - reserve - SLIDER_VALUE_GAP).max(SLIDER_TRACK);
+        let track_w = (width - reserve - sc(SLIDER_VALUE_GAP)).max(sc(SLIDER_TRACK));
         let track = NSRect::new(
-            NSPoint::new(x, centre - SLIDER_TRACK / 2.0),
-            NSSize::new(track_w, SLIDER_TRACK),
+            NSPoint::new(x, centre - sc(SLIDER_TRACK) / 2.0),
+            NSSize::new(track_w, sc(SLIDER_TRACK)),
         );
         palette.tier(0.12).setFill();
         unsafe {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 track,
-                SLIDER_TRACK / 2.0,
-                SLIDER_TRACK / 2.0,
+                sc(SLIDER_TRACK) / 2.0,
+                sc(SLIDER_TRACK) / 2.0,
             )
         }
         .fill();
@@ -686,10 +676,10 @@ impl RowView {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 NSRect::new(
                     track.origin,
-                    NSSize::new((track_w * t).max(SLIDER_TRACK), SLIDER_TRACK),
+                    NSSize::new((track_w * t).max(sc(SLIDER_TRACK)), sc(SLIDER_TRACK)),
                 ),
-                SLIDER_TRACK / 2.0,
-                SLIDER_TRACK / 2.0,
+                sc(SLIDER_TRACK) / 2.0,
+                sc(SLIDER_TRACK) / 2.0,
             )
         }
         .fill();
@@ -698,10 +688,10 @@ impl RowView {
         unsafe {
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                 NSPoint::new(
-                    x + track_w * t - SLIDER_KNOB / 2.0,
-                    centre - SLIDER_KNOB / 2.0,
+                    x + track_w * t - sc(SLIDER_KNOB) / 2.0,
+                    centre - sc(SLIDER_KNOB) / 2.0,
                 ),
-                NSSize::new(SLIDER_KNOB, SLIDER_KNOB),
+                NSSize::new(sc(SLIDER_KNOB), sc(SLIDER_KNOB)),
             ))
         }
         .fill();
@@ -745,15 +735,18 @@ impl RowView {
         };
 
         let minus = NSRect::new(
-            NSPoint::new(x, centre - STEPPER_BUTTON / 2.0),
-            NSSize::new(STEPPER_BUTTON, STEPPER_BUTTON),
+            NSPoint::new(x, centre - sc(STEPPER_BUTTON) / 2.0),
+            NSSize::new(sc(STEPPER_BUTTON), sc(STEPPER_BUTTON)),
         );
         button(minus, "\u{2212}", &palette);
         steps.push((minus, -step));
 
         let plus = NSRect::new(
-            NSPoint::new(x + width - STEPPER_BUTTON, centre - STEPPER_BUTTON / 2.0),
-            NSSize::new(STEPPER_BUTTON, STEPPER_BUTTON),
+            NSPoint::new(
+                x + width - sc(STEPPER_BUTTON),
+                centre - sc(STEPPER_BUTTON) / 2.0,
+            ),
+            NSSize::new(sc(STEPPER_BUTTON), sc(STEPPER_BUTTON)),
         );
         button(plus, "+", &palette);
         steps.push((plus, step));
