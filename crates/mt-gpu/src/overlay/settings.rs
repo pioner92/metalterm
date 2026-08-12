@@ -222,6 +222,21 @@ impl SettingsUi {
         }
     }
 
+    /// Puts a row's section heading at the top of the content column.
+    ///
+    /// `row_extent` is in document points with the scroll already taken out, so its `top`
+    /// *is* the scroll value that lands the row at the column top; backing off by the
+    /// eyebrow's own height lands the heading instead, which is what the sidebar is
+    /// pointing at. A no-op before the first frame, like [`Self::follow_focus`]: nothing
+    /// has been laid out to scroll to.
+    fn scroll_to_row(&mut self, row: usize) {
+        let Some(&(top, _)) = self.row_extent.get(row) else {
+            return;
+        };
+        let max = (self.content_pt - self.window_pt).max(0.0);
+        self.scroll = (top - SECTION_HEAD_H_PT).clamp(0.0, max);
+    }
+
     fn move_focus(&mut self, direction: isize) {
         if self.rows.is_empty() {
             return;
@@ -325,12 +340,14 @@ impl SettingsUi {
             Target::Section(section) => {
                 // The sidebar is a filter over one document (§3): picking a section
                 // scrolls to it rather than swapping a page.
-                self.focus = self
-                    .rows
-                    .iter()
-                    .position(|field| field.section() == section)
-                    .unwrap_or(self.focus);
-                self.scroll = 0.0;
+                //
+                // It set `scroll = 0` instead, which is the top of the *document*, not of
+                // the section — so every pick below Appearance moved the focus, lit the
+                // sidebar row, and showed the wrong rows.
+                if let Some(index) = self.rows.iter().position(|f| f.section() == section) {
+                    self.focus = index;
+                    self.scroll_to_row(index);
+                }
                 None
             }
             Target::Choice(field, index) => {
@@ -559,10 +576,15 @@ impl SettingsUi {
         let mut index = 0;
         for (ordinal, section) in Section::ALL.into_iter().enumerate() {
             if ordinal > 0 {
-                controls::rule(kit, left, y + SECTION_GAP_PT * scale / 2.0, width, opacity as f32);
+                // Culled like everything else in the column. It was not, so a scrolled
+                // document drew its separators across the titlebar and the footer.
+                let rule_y = y + SECTION_GAP_PT * scale / 2.0;
+                if rule_y >= top - 0.5 && rule_y < bottom {
+                    controls::rule(kit, left, rule_y, width, opacity as f32);
+                }
                 y += SECTION_GAP_PT * scale;
             }
-            if y > top - SECTION_HEAD_H_PT * scale && y < bottom {
+            if y >= top - 0.5 && y < bottom {
                 self.draw_section_head(kit, section, left, y, opacity, scale);
             }
             y += SECTION_HEAD_H_PT * scale;
@@ -623,7 +645,7 @@ impl SettingsUi {
                 }
                 let height = self.card_grid_height(kit, width, scale);
                 self.note_extent(row, y, height, top, scale);
-                if y + height > top - height && y < bottom {
+                if y >= top - 0.5 && y < bottom {
                     let value = self.settings.borrow().get(field);
                     self.draw_cards(kit, &value, left, y, width, opacity, scale, row == self.focus);
                 }
@@ -634,7 +656,7 @@ impl SettingsUi {
             let x = left + column as f64 * (cell_w + CELL_GAP_X_PT * scale);
             let height = self.row_height_wrapped(kit, field, section, cell_w, scale);
             self.note_extent(row, y, height, top, scale);
-            if y + height > top - height && y < bottom {
+            if y >= top - 0.5 && y < bottom {
                 self.draw_row(kit, row, field, section, x, y, cell_w, opacity, scale);
             }
             tallest = tallest.max(height);
@@ -1348,6 +1370,52 @@ mod tests {
             );
         }
         ui
+    }
+
+    /// §3: the sidebar is a filter over one document, so picking a section scrolls to it.
+    ///
+    /// It set the scroll to zero instead — the top of the *document*, not of the section —
+    /// so every pick below Appearance moved the focus, lit the sidebar row, and went on
+    /// showing Appearance.
+    #[test]
+    fn the_sidebar_scrolls_to_the_section_it_names() {
+        let mut ui = laid_out(520.0);
+        assert!(
+            ui.content_pt > ui.window_pt,
+            "the list fits the panel; this test has nothing to check"
+        );
+        let nowhere = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+
+        for section in Section::ALL {
+            let rect = ui
+                .hits
+                .iter()
+                .find(|hit| hit.target == Target::Section(section))
+                .map(|hit| hit.rect)
+                .unwrap_or_else(|| panic!("{section:?} has no sidebar row"));
+            ui.click([rect.x + rect.w / 2.0, rect.y + rect.h / 2.0], nowhere, 2.0);
+
+            let first = ui
+                .rows
+                .iter()
+                .position(|field| field.section() == section)
+                .expect("a section with no rows");
+            // `row_extent` is in document points, so it does not move when the scroll does.
+            let (top, _) = ui.row_extent[first];
+            assert!(
+                top >= ui.scroll - 0.001 && top < ui.scroll + ui.window_pt,
+                "{section:?} starts at {top}, outside the window {}…{}",
+                ui.scroll,
+                ui.scroll + ui.window_pt
+            );
+        }
+
+        // The last section is far enough down that landing on it cannot be the old
+        // `scroll = 0` passing by accident.
+        assert!(
+            ui.scroll > 0.0,
+            "the last section was reached without scrolling at all"
+        );
     }
 
     /// `⇥` and `↓` have to bring the document with them. `draw_content` drops a row that
