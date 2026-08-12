@@ -444,8 +444,17 @@ impl Settings {
                 .legacy_path()
                 .and_then(|(table, key)| self.document.get(table, key))
         });
-        raw.and_then(|raw| parse_value(raw, &field.default_value()))
-            .unwrap_or_else(|| field.default_value())
+        let mut value = raw.and_then(|raw| parse_value(raw, &field.default_value()))
+            .unwrap_or_else(|| field.default_value());
+        // Clamp the Scrollback field to the UI slider's range so a hand-edited config
+        // value cannot reach tens of GB. The slider is the canonical source of the range.
+        if field == Field::Scrollback {
+            if let Value::Int(n) = value {
+                let (min, max, _) = range(field);
+                value = Value::Int(n.clamp(min as i64, max as i64));
+            }
+        }
+        value
     }
 
     /// §7: an unparseable value falls back to the default and the row says
@@ -1352,5 +1361,23 @@ favourite = \"a value this build has never heard of\"
             );
             assert!(!sub.contains('!'), "`{sub}` has an exclamation mark");
         }
+    }
+
+    /// A hand-written config file with a scrollback value beyond the UI slider's range
+    /// (which is 0–50,000) must clamp to the range, not flow through unclamped to
+    /// Screen::set_scrollback_limit.
+    #[test]
+    fn a_hand_edited_scrollback_value_beyond_the_slider_range_is_clamped() {
+        let settings = Settings {
+            document: Document::parse("[shell]\nscrollback = 10000000\n"),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        let value = settings.get(Field::Scrollback);
+        assert_eq!(
+            value, Value::Int(50_000),
+            "must clamp to the same range the UI slider uses (0–50,000)"
+        );
     }
 }
