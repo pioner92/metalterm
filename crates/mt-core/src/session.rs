@@ -801,29 +801,34 @@ mod tests {
 
         let payload = lines_a_stopped_shell_cannot_swallow(4 * 1024);
         let returned = AtomicBool::new(false);
-        let (in_time, elapsed) = std::thread::scope(|scope| {
+        let elapsed = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let start = Instant::now();
                 s.write(&payload);
                 returned.store(true, Ordering::Release);
                 start.elapsed()
             });
+            // Only to decide when it is safe to join — the assertion is on `elapsed`.
             let deadline = Instant::now() + Duration::from_millis(500);
             while !returned.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let in_time = returned.load(Ordering::Acquire);
             // Resume the child *before* joining: a write still blocked in the kernel
             // would otherwise never return and this test would hang rather than fail.
             s.pty.signal_group(libc::SIGCONT);
-            (in_time, writer.join().expect("the write thread panicked"))
+            writer.join().expect("the write thread panicked")
         });
         eprintln!(
             "write of {} bytes returned after {elapsed:?}",
             payload.len()
         );
+        // The bound, not just "it came back eventually". A hand-off costs microseconds;
+        // 200 ms is three orders of magnitude of slack for a loaded machine and still
+        // catches anything that has gone back to waiting on the child. Asserting the
+        // wait, rather than merely that the thread finished, is the whole point: this
+        // test is named for a bound, so it has to fail when the bound goes.
         assert!(
-            in_time,
+            elapsed < Duration::from_millis(200),
             "write waited {elapsed:?} on a child that was not reading"
         );
     }
@@ -919,6 +924,16 @@ mod tests {
         let (elapsed, reaped) = outcome.expect("shutdown never returned on a stuck writer");
         eprintln!("shutdown returned after {elapsed:?}");
         assert!(reaped, "the child was never reaped");
+        // The design bound is ~300 ms: the 200 ms SIGHUP grace before SIGKILL, plus at
+        // most one 50 ms poll for each of the two joins. A second is generous enough to
+        // ride out a loaded machine and still fails on anything that has started waiting
+        // on the child again — the `recv_timeout` above only catches a total hang, and a
+        // shutdown that took nine seconds would beachball the app on tab close just the
+        // same, because this runs from `Drop` on the main thread.
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown took {elapsed:?} on a stuck writer, expected ~300ms"
+        );
     }
 
     /// A pid is alive if it exists and is not a zombie.
