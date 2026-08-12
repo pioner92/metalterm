@@ -164,6 +164,10 @@ pub struct Ivars {
     /// something new. A settled settings screen must not hold a 120 Hz link busy, and
     /// unlike a terminal there is no feed for a pacer to track.
     dirty: Cell<bool>,
+    /// The UI scale the window was last sized for. Compared after every input, because
+    /// `UI scale` is a row on this very screen: changing it has to resize the window that
+    /// is showing it, or the box and its contents drift apart again.
+    sized_for_zoom: Cell<f64>,
 }
 
 define_class!(
@@ -327,6 +331,7 @@ impl SettingsView {
     fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
         configure_layer(&layer, &renderer.gpu().device);
+        let zoom = renderer.ui_zoom;
         let this = Self::alloc(mtm).set_ivars(Ivars {
             layer,
             renderer: RefCell::new(renderer),
@@ -334,6 +339,7 @@ impl SettingsView {
             sized: Cell::new(false),
             link: RefCell::new(None),
             dirty: Cell::new(true),
+            sized_for_zoom: Cell::new(zoom),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -356,8 +362,51 @@ impl SettingsView {
     fn after_input(&self) {
         if self.ivars().renderer.borrow_mut().took_setting_change() {
             crate::app::broadcast_settings();
+            self.sync_zoom();
         }
         self.ivars().dirty.set(true);
+    }
+
+    /// Resizes the window when the `UI scale` row on this screen changes.
+    ///
+    /// The renderer has already applied the new scale to itself, so the content is drawn
+    /// at the new size on the next frame; without this the box stays where it was and the
+    /// two drift apart exactly the way a box fixed in points did.
+    ///
+    /// The window keeps the fraction of its box it was using, so a user who had dragged it
+    /// smaller does not get it thrown back to full size by touching an unrelated row.
+    fn sync_zoom(&self) {
+        let zoom = self.ivars().renderer.borrow().ui_zoom;
+        let previous = self.ivars().sized_for_zoom.get();
+        if (zoom - previous).abs() < f64::EPSILON {
+            return;
+        }
+        self.ivars().sized_for_zoom.set(zoom);
+        let Some(window) = self.window() else { return };
+        let (min, max) = content_box(zoom, window.screen().as_deref());
+        let (old_min, old_max) = content_box(previous, window.screen().as_deref());
+        let current = self.bounds().size;
+        // Where the window sat between its old bounds, kept across the change.
+        let fraction = |now: f64, lo: f64, hi: f64| {
+            if hi - lo <= f64::EPSILON {
+                1.0
+            } else {
+                ((now - lo) / (hi - lo)).clamp(0.0, 1.0)
+            }
+        };
+        let fx = fraction(current.width, old_min.width, old_max.width);
+        let fy = fraction(current.height, old_min.height, old_max.height);
+
+        // Order matters: a new maximum below the current size is refused while the old
+        // minimum is still in force, and vice versa.
+        window.setContentMinSize(NSSize::new(0.0, 0.0));
+        window.setContentMaxSize(NSSize::new(f64::MAX, f64::MAX));
+        window.setContentSize(NSSize::new(
+            (min.width + fx * (max.width - min.width)).round(),
+            (min.height + fy * (max.height - min.height)).round(),
+        ));
+        window.setContentMinSize(min);
+        window.setContentMaxSize(max);
     }
 
     fn resize_drawable(&self) {

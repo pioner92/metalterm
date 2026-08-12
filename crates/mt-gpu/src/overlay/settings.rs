@@ -1372,6 +1372,72 @@ mod tests {
         ui
     }
 
+    /// The screen laid out the way the settings window lays it out: §2's frame in design
+    /// units, and a box scaled to match, so `zoom` changes only how big it is drawn.
+    fn laid_out_at_zoom(zoom: f64) -> SettingsUi {
+        use crate::elements::kit::Metrics;
+        use mt_atlas::{Atlas, FontSet};
+
+        const BACKING: f64 = 2.0;
+        let units = zoom * crate::grid::UI_BASE_SCALE;
+        let ui_scale = BACKING * units;
+        // What `settings_window::content_box` hands the view, in device pixels.
+        let (w, h) = (1180.0 * units * BACKING, 800.0 * units * BACKING);
+
+        let mut atlas = Atlas::new(FontSet::new(15.0, BACKING).expect("no usable font"));
+        let mut faces = crate::elements::kit::UiFaces::default();
+        let mut list = crate::elements::kit::DrawList::default();
+        let theme = mt_core::default_theme();
+        let m = Metrics::new(ui_scale, 1.0, 1.0)
+            .with_device_scale(BACKING)
+            .with_zoom(units);
+        let mut ui = ui();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
+            ui.draw(&mut kit, Rect { x: 0.0, y: 0.0, w, h }, 1.0);
+        }
+        ui
+    }
+
+    /// The zoom changes how big the screen is drawn, not how it is laid out.
+    ///
+    /// True only because the window's box scales with it too
+    /// (`mt-shell::settings_window::content_box`). While the box was fixed in points,
+    /// raising the scale shrank the window in design units instead: the content grid
+    /// collapsed from two columns to one by 1.15×, and the document went from 1884 to 2657
+    /// points — 14% of it visible where 28% had been.
+    #[test]
+    fn the_layout_does_not_depend_on_the_zoom() {
+        let a = laid_out_at_zoom(0.9);
+        let b = laid_out_at_zoom(1.3);
+
+        // Not exact, and cannot be: glyph advances and line heights are quantised to whole
+        // pixels, and 0.9× and 1.3× round differently. 1% separates "the same layout,
+        // rounded differently" — measured at 0.3% — from "a different layout", which is
+        // what the old box gave at 41%.
+        let close = |a: f64, b: f64| (a - b).abs() <= a.abs().max(b.abs()) * 0.01 + 1.0;
+        assert!(
+            close(a.window_pt, b.window_pt),
+            "the visible column is {} at 0.9× and {} at 1.3×",
+            a.window_pt,
+            b.window_pt
+        );
+        assert!(
+            close(a.content_pt, b.content_pt),
+            "the document is {} at 0.9× and {} at 1.3×",
+            a.content_pt,
+            b.content_pt
+        );
+        for (row, ((top_a, h_a), (top_b, h_b))) in
+            a.row_extent.iter().zip(&b.row_extent).enumerate()
+        {
+            assert!(
+                close(*top_a, *top_b) && close(*h_a, *h_b),
+                "row {row} sits at {top_a}+{h_a} at 0.9× and {top_b}+{h_b} at 1.3×"
+            );
+        }
+    }
+
     /// §3: the sidebar is a filter over one document, so picking a section scrolls to it.
     ///
     /// It set the scroll to zero instead — the top of the *document*, not of the section —
