@@ -88,6 +88,54 @@ fn two_renderers_share_one_settings() {
     drop(second);
 }
 
+/// A settings window is a `Renderer` that never spawns a child. It draws the screen and
+/// none of a terminal's chrome — `draw_header_rule` and `draw_status_bar` sit above the
+/// visibility gate and consult no session, so without the suppression flag the window gets
+/// a header band and an empty status bar over its own titlebar.
+///
+/// Checked by **order**, not by geometry. A terminal's chrome is four shapes and the first
+/// of them is the header band, `chrome_top` tall; the screen's first shape is its own
+/// backdrop, filling the window. Anything drawn before that backdrop is chrome that leaked
+/// through. Geometry cannot tell them apart: the screen's 28 pt footer lands at y≈1533,
+/// which is exactly where the status bar's band sits — the two scales happen to agree.
+#[test]
+fn a_settings_screen_draws_no_terminal_chrome() {
+    let Some(Harness { mut renderer, .. }) = harness("screen") else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1180.0 * 2.0, 800.0 * 2.0, 2.0);
+    let [width, height] = renderer.layout().viewport;
+    let chrome_top = renderer.layout().chrome_top;
+
+    // The terminal case first, so the assertion below is known to be able to fail.
+    renderer.rebuild_for_test(0.0);
+    let first = renderer.top_shapes().first().copied().expect("no chrome");
+    assert!(
+        (f64::from(first.size[1]) - chrome_top).abs() < 1.0,
+        "a terminal's first shape is the header band; got {:?}",
+        first.size
+    );
+
+    renderer.become_settings_screen();
+    renderer.rebuild_for_test(0.0);
+    let first = renderer
+        .top_shapes()
+        .first()
+        .copied()
+        .expect("the settings screen drew nothing at all");
+    assert!(
+        (f64::from(first.size[0]) - width).abs() < 1.0
+            && (f64::from(first.size[1]) - height).abs() < 1.0,
+        "something was drawn before the screen's backdrop — chrome leaked in: {:?}",
+        first.size
+    );
+    assert!(
+        !renderer.overlay_visible(),
+        "the settings window must not go through the overlay layer at all"
+    );
+}
+
 /// A change made in one screen reaches another terminal without the file poll. The poll
 /// still exists for `$EDITOR` (§7); it is no longer how the app talks to itself.
 ///

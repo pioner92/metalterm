@@ -171,7 +171,7 @@ impl SettingsUi {
 
     // ---- input (§9) ---------------------------------------------------------
 
-    pub(super) fn key(&mut self, key: Key, mods: Mods) -> (KeyOutcome, Option<Action>) {
+    pub(crate) fn key(&mut self, key: Key, mods: Mods) -> (KeyOutcome, Option<Action>) {
         // §9: `⌘⇧R` resets the visible section.
         if mods.command && mods.shift && key == Key::Char('r') {
             return (
@@ -303,7 +303,7 @@ impl SettingsUi {
         self.nudge(1)
     }
 
-    pub(super) fn click(&mut self, point: [f64; 2], _panel: Rect, _scale: f64) -> Option<Action> {
+    pub(crate) fn click(&mut self, point: [f64; 2], _panel: Rect, _scale: f64) -> Option<Action> {
         // Copied out: the arms below take `&mut self`, and a slider needs the rect it
         // was hit in to turn an x into a value.
         let (target, rect) = self
@@ -378,7 +378,7 @@ impl SettingsUi {
     /// document off the top of the panel and leave an empty column with no way back but
     /// `Home`. Before the first draw the bound is zero, which is also right: there is
     /// nothing laid out to scroll.
-    pub(super) fn scroll(&mut self, lines: f64) {
+    pub(crate) fn scroll(&mut self, lines: f64) {
         let max = (self.content_pt - self.window_pt).max(0.0);
         self.scroll = (self.scroll - lines * MIN_TARGET_PT).clamp(0.0, max);
     }
@@ -389,7 +389,7 @@ impl SettingsUi {
 
     // ---- drawing ------------------------------------------------------------
 
-    pub(super) fn draw(&mut self, kit: &mut Kit, panel: Rect, opacity: f64) {
+    pub(crate) fn draw(&mut self, kit: &mut Kit, panel: Rect, opacity: f64) {
         let scale = kit.metrics().scale;
         let device_scale = kit.metrics().device_scale;
         let theme = *kit.theme();

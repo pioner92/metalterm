@@ -693,6 +693,9 @@ pub struct Renderer {
     /// re-read it. A flag rather than the field that changed: `⌘⇧R` moves a whole section,
     /// and a peer told only one field's name would stay stale on the rest of them.
     settings_changed: bool,
+    /// True in the settings window. It owns a `Renderer` so it can reuse the whole encode
+    /// path, but it has no session and none of a terminal's chrome belongs in it.
+    settings_screen: bool,
     /// The overlay's geometry, drawn **over** everything the session drew.
     ///
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
@@ -935,6 +938,7 @@ impl Renderer {
             overlay: Overlay::new(Rc::clone(&settings)),
             settings,
             settings_changed: false,
+            settings_screen: false,
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
@@ -1240,6 +1244,72 @@ impl Renderer {
     /// the other terminals. Taken, not read: one change is one broadcast.
     pub fn took_setting_change(&mut self) -> bool {
         std::mem::take(&mut self.settings_changed)
+    }
+
+    // ---- the settings window (`SETTINGS.md` §1) ------------------------------
+
+    /// Turns this renderer into the settings window's. Never call `start_session` on it.
+    pub fn become_settings_screen(&mut self) {
+        self.settings_screen = true;
+        self.overlay.settings.opened();
+        self.chrome_dirty = true;
+    }
+
+    /// The overlay layer's geometry, for the tests that check what a rebuild emitted.
+    #[must_use]
+    pub fn top_shapes(&self) -> &[ShapeInstance] {
+        &self.top.shapes
+    }
+
+    #[doc(hidden)]
+    pub fn rebuild_for_test(&mut self, now: f64) {
+        self.chrome_dirty = true;
+        self.cached_overlay_revision = u64::MAX;
+        self.rebuild_overlay_layer(now);
+    }
+
+    /// The screen fills the window: no inset, because the window frame is the panel now.
+    fn settings_rect(&self) -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: self.layout.viewport[0],
+            h: self.layout.viewport[1],
+        }
+    }
+
+    /// A key in the settings window. There is no pass-through: nothing sits behind it, so
+    /// an unhandled key is simply not ours.
+    pub fn settings_key(&mut self, key: Key, mods: Mods, now: f64) -> KeyOutcome {
+        let (outcome, action) = self.overlay.settings.key(key, mods);
+        if let Some(action) = action {
+            self.perform(action, now);
+        }
+        self.overlay.touch();
+        self.pacer.note_activity(now);
+        outcome
+    }
+
+    /// A click in the settings window, in device pixels.
+    pub fn settings_click(&mut self, point: [f64; 2], now: f64) {
+        let rect = self.settings_rect();
+        let scale = self.layout.scale * self.layout.ui_scale;
+        if let Some(action) = self.overlay.settings.click(point, rect, scale) {
+            self.perform(action, now);
+        }
+        self.overlay.touch();
+        self.pacer.note_activity(now);
+    }
+
+    // There is no `settings_pointer`. The screen has a hit list and no hover state —
+    // §4's controls are large enough to aim at without one — so the window posts no
+    // `mouseMoved:` and nothing here would have anything to do with it.
+
+    /// A wheel notch over the screen, in grid lines.
+    pub fn settings_scroll(&mut self, lines: f64, now: f64) {
+        self.overlay.settings.scroll(lines);
+        self.overlay.touch();
+        self.pacer.note_activity(now);
     }
 
     /// Re-reads every row and applies it — the receiving half of a broadcast.
@@ -3889,6 +3959,15 @@ impl Renderer {
         let atlas = Rc::clone(&self.atlas_handle.atlas);
         let mut atlas = atlas.borrow_mut();
 
+        if self.settings_screen {
+            // No header band, no status bar, no dock. Neither of the first two consults
+            // `session`, so without this gate the settings window — which has no session
+            // at all — would paint a terminal's chrome over its own titlebar.
+            self.draw_settings_screen(&mut atlas);
+            self.chrome_dirty = false;
+            return;
+        }
+
         // The status bar is chrome, not overlay content — it draws whether or not the
         // settings panel is open, so it comes before the early return the panel used to
         // gate everything on.
@@ -3913,6 +3992,22 @@ impl Renderer {
                 self.clock.time_ms(),
             );
         }
+    }
+
+    /// The settings screen, filling the window.
+    ///
+    /// No scrim and no open curve: the window manager owns both, which is why the panel's
+    /// inset and corner radius went with them. The metrics pass 1.0 for the cell size
+    /// because this screen has never read the grid — that is what let it move out of the
+    /// overlay unchanged.
+    fn draw_settings_screen(&mut self, atlas: &mut mt_atlas::Atlas) {
+        let rect = self.settings_rect();
+        let ui_scale = self.layout.scale * self.layout.ui_scale;
+        let m = Metrics::new(ui_scale, 1.0, 1.0)
+            .with_device_scale(self.layout.scale)
+            .with_zoom(self.layout.ui_scale);
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        self.overlay.settings.draw(&mut kit, rect, 1.0);
     }
 
     /// `SESSION.md` §7. Draws into `self.top`, the same arbitrary-x chrome layer the
