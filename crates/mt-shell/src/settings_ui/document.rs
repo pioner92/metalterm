@@ -20,8 +20,8 @@ use super::palette::{Palette, fonts};
 use super::row::{Kind, RowView};
 use super::screen::{self, Row};
 use super::{
-    CELL_GAP_X, CONTENT_PAD_BOTTOM, CONTENT_PAD_TOP, HAIRLINE, ROW_GAP, SECTION_GAP,
-    SECTION_HEAD_H, columns_for, draw_text,
+    CONTENT_PAD_BOTTOM, CONTENT_PAD_TOP, HAIRLINE, ROW_GAP, SECTION_GAP, SECTION_HEAD_H,
+    draw_text, sc,
 };
 use crate::view::guard;
 
@@ -180,12 +180,12 @@ impl SettingsDocument {
         let mut heads = Vec::new();
         let mut rules = Vec::new();
         let mut index = 0usize;
-        let mut y = CONTENT_PAD_TOP;
+        let mut y = sc(CONTENT_PAD_TOP);
 
         for (ordinal, group) in tab.groups.iter().enumerate() {
             if ordinal > 0 {
-                rules.push(y + SECTION_GAP / 2.0);
-                y += SECTION_GAP;
+                rules.push(y + sc(SECTION_GAP) / 2.0);
+                y += sc(SECTION_GAP);
             }
             if !group.title.is_empty() {
                 heads.push(Head {
@@ -193,7 +193,7 @@ impl SettingsDocument {
                     note: group.note,
                     y,
                 });
-                y += SECTION_HEAD_H;
+                y += sc(SECTION_HEAD_H);
             }
 
             if group.cards
@@ -201,32 +201,19 @@ impl SettingsDocument {
             {
                 let height = CardsView::height_for(width);
                 cards.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(width, height)));
-                y += height + ROW_GAP;
+                y += height + sc(ROW_GAP);
             }
 
-            // §2's one named exception: a gutter group is one column, so its chip runs line
-            // up down the whole section. Everything else flows into `auto-fit`.
-            let columns = if group.gutter { 1 } else { columns_for(width) };
-            let cell_w = ((width - (columns - 1) as f64 * CELL_GAP_X) / columns as f64).max(1.0);
-
-            let mut column = 0usize;
-            let mut tallest: f64 = 0.0;
+            // One column, always. The design lays every row out as a flex row — a fixed
+            // 216 pt label column and its control beside it — and only the theme grid is a
+            // grid. `auto-fit` was this implementation's invention, and it put two rows
+            // side by side where the design has one.
             for _ in group.rows {
                 let Some(row) = rows.get(index) else { break };
                 index += 1;
-                let x = column as f64 * (cell_w + CELL_GAP_X);
-                let height = row.height_for(cell_w);
-                row.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(cell_w, height)));
-                tallest = tallest.max(height);
-                column += 1;
-                if column == columns {
-                    y += tallest + ROW_GAP;
-                    column = 0;
-                    tallest = 0.0;
-                }
-            }
-            if column > 0 {
-                y += tallest + ROW_GAP;
+                let height = row.height_for(width);
+                row.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(width, height)));
+                y += height + sc(ROW_GAP);
             }
         }
 
@@ -236,7 +223,7 @@ impl SettingsDocument {
 
         // The document's own size is what makes the scroll view scroll. No clamp, no
         // `content_pt`: the clip view compares this against its own bounds.
-        let height = y + CONTENT_PAD_BOTTOM;
+        let height = y + sc(CONTENT_PAD_BOTTOM);
         let frame = self.frame();
         if (frame.size.height - height).abs() > 0.5 || (frame.size.width - width).abs() > 0.5 {
             self.setFrameSize(NSSize::new(width, height));
@@ -259,7 +246,7 @@ impl SettingsDocument {
 
         // The eyebrow: the group, then the note that says what the group is for.
         let head_font = fonts::medium(fonts::EYEBROW_PT);
-        let note_font = fonts::body(fonts::EYEBROW_PT);
+        let note_font = fonts::body(fonts::EYEBROW_NOTE_PT);
         for head in self.ivars().heads.borrow().iter() {
             let w = draw_text(
                 head.title,
@@ -270,7 +257,7 @@ impl SettingsDocument {
             if !head.note.is_empty() {
                 draw_text(
                     head.note,
-                    NSPoint::new(w + 10.0, head.y),
+                    NSPoint::new(w + sc(10.0), head.y),
                     &note_font,
                     &palette.tier(0.32),
                 );

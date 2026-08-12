@@ -50,22 +50,33 @@ pub(crate) const CONTENT_PAD_BOTTOM: f64 = 34.0;
 pub(crate) const SECTION_GAP: f64 = 28.0;
 /// The eyebrow line, plus the 14 pt that separates it from the first row.
 pub(crate) const SECTION_HEAD_H: f64 = 30.0;
-pub(crate) const ROW_GAP: f64 = 14.0;
+/// `flex-direction:column;gap:13px` between the rows of a group.
+pub(crate) const ROW_GAP: f64 = 13.0;
 /// §2's content grid: `repeat(auto-fit, minmax(300px, 1fr))`.
 pub(crate) const CELL_MIN_W: f64 = 300.0;
 pub(crate) const CELL_GAP_X: f64 = 28.0;
 /// §2: the label column is a fixed gutter **in Motion**, so its chip runs line up down the
 /// section. Everywhere else the label and its control sit at opposite ends of the cell.
-pub(crate) const LABEL_COL_W: f64 = 196.0;
+/// The design's own numbers, read off `Metalterm Settings.dc.html`:
+/// `width:216px;flex:none` for the label column, `gap:16px` beside it, `gap:3px` between a
+/// label and its sub-label, and `min-height:30px` for the row itself.
+pub(crate) const LABEL_COL_W: f64 = 216.0;
 pub(crate) const LABEL_GAP: f64 = 16.0;
-pub(crate) const LABEL_STACK_GAP: f64 = 2.0;
-pub(crate) const ROW_H: f64 = 44.0;
+pub(crate) const LABEL_STACK_GAP: f64 = 3.0;
+pub(crate) const ROW_H: f64 = 30.0;
+/// `height:1px;background:rgba(255,255,255,.06)`.
 pub(crate) const HAIRLINE: f64 = 1.0;
+/// The lane the overlay scroller floats in, kept clear of the content.
+pub(crate) const SCROLLER_W: f64 = 16.0;
 
 /// §4's control geometry, copied from the design rather than re-derived — these are the
 /// same numbers `mt-gpu::overlay::controls` holds.
 pub(crate) const TOGGLE_W: f64 = 32.0;
 pub(crate) const TOGGLE_H: f64 = 18.0;
+/// `border-radius:10px` on a 18 pt track, and a 12 pt knob inset 2.5.
+pub(crate) const TOGGLE_RADIUS: f64 = 10.0;
+pub(crate) const TOGGLE_KNOB: f64 = 12.0;
+pub(crate) const TOGGLE_INSET: f64 = 2.5;
 pub(crate) const CHIP_H: f64 = 22.0;
 pub(crate) const CHIP_PAD_X: f64 = 10.0;
 pub(crate) const CHIP_RADIUS: f64 = 7.0;
@@ -74,7 +85,9 @@ pub(crate) const SLIDER_W: f64 = 190.0;
 pub(crate) const SLIDER_TRACK: f64 = 3.0;
 pub(crate) const SLIDER_KNOB: f64 = 14.0;
 pub(crate) const SLIDER_VALUE_GAP: f64 = 12.0;
-pub(crate) const STEPPER_BUTTON: f64 = 22.0;
+/// `width:24px;height:24px;border-radius:6px`, with a 52 pt centred value between them.
+pub(crate) const STEPPER_BUTTON: f64 = 24.0;
+pub(crate) const STEPPER_VALUE_W: f64 = 52.0;
 pub(crate) const STEPPER_GAP: f64 = 8.0;
 /// How much room a stub's control reserves. They are drawn at a fixed size because none of
 /// them has a value that can change.
@@ -84,10 +97,26 @@ pub(crate) const CARD_W: f64 = 168.0;
 pub(crate) const CARD_H: f64 = 92.0;
 pub(crate) const CARD_GAP: f64 = 10.0;
 
+/// `UI scale`, as a multiplier on every measurement this screen draws.
+///
+/// The setting reads "tabs, panels, chrome" and this window is chrome, so it scales with
+/// it — including the window's own minimum size, which is why `DESIGN_MIN` is multiplied
+/// rather than fixed.
+#[must_use]
+pub(crate) fn zoom() -> f64 {
+    read(Field::UiZoom).as_float().unwrap_or(1.0).clamp(0.8, 1.5)
+}
+
+/// One measurement, scaled.
+#[must_use]
+pub(crate) fn sc(points: f64) -> f64 {
+    points * zoom()
+}
+
 /// The content column's width for a window width.
 #[must_use]
 pub(crate) fn content_width(window: f64) -> f64 {
-    (window - SIDEBAR_W - 2.0 * CONTENT_PAD_X).max(0.0)
+    (window - sc(SIDEBAR_W) - 2.0 * sc(CONTENT_PAD_X)).max(0.0)
 }
 
 /// §2's `repeat(auto-fit, minmax(300px, 1fr))`, on the content column.
@@ -197,7 +226,10 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
         return;
     }
 
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DESIGN_SIZE);
+    let frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(DESIGN_SIZE.width * zoom(), DESIGN_SIZE.height * zoom()),
+    );
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -215,7 +247,10 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     // title on top of it is the window saying its name twice.
     window.setTitle(&NSString::from_str(""));
     window.setTitlebarAppearsTransparent(true);
-    window.setContentMinSize(DESIGN_MIN);
+    window.setContentMinSize(NSSize::new(
+        DESIGN_MIN.width * zoom(),
+        DESIGN_MIN.height * zoom(),
+    ));
     // No maximum. The layout is `auto-fit`, so a wider window adds a column instead of
     // stretching one — which is what the cap existed to prevent when the panel could not
     // reflow. AppKit reflows.
@@ -259,6 +294,17 @@ pub(crate) fn repaint_open_window() {
 /// Re-lays out and repaints the open window. For a change that moves the geometry — the
 /// UI scale — rather than only the colours.
 pub(crate) fn rebuild_open_window() {
+    let (min, size) = (
+        NSSize::new(DESIGN_MIN.width * zoom(), DESIGN_MIN.height * zoom()),
+        NSSize::new(DESIGN_SIZE.width * zoom(), DESIGN_SIZE.height * zoom()),
+    );
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
+        // The minimum comes off first: AppKit refuses a content size below the one still
+        // in force, so raising the scale with the old minimum set would clamp the window.
+        window.setContentMinSize(NSSize::new(0.0, 0.0));
+        window.setContentSize(size);
+        window.setContentMinSize(min);
+    }
     with_root(|root| {
         root.retheme();
         root.setNeedsLayout(true);

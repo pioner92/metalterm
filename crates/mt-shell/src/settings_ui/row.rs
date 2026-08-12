@@ -19,8 +19,9 @@ use super::screen::Stub;
 use super::palette::{Palette, fonts};
 use super::{
     CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, SLIDER_KNOB,
-    SLIDER_TRACK, SLIDER_VALUE_GAP, SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, TOGGLE_H, TOGGLE_W,
-    draw_text, read, text_width, write,
+    SLIDER_TRACK, SLIDER_VALUE_GAP, SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W,
+    TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W, draw_text, read, sc, text_width,
+    write,
 };
 use crate::view::guard;
 
@@ -126,52 +127,49 @@ impl RowView {
     }
 
     /// Where the control starts, and how wide it may be.
+    /// Where the control starts, and how wide it may be.
+    ///
+    /// Always the design's fixed gutter — `width:216px;flex:none` then `gap:16px`. The
+    /// flush-right variant was this implementation's, and it put every control at a
+    /// different x down the column.
     fn control_box(&self, width: f64) -> (f64, f64) {
-        if self.ivars().gutter.get() {
-            let x = super::LABEL_COL_W + LABEL_GAP;
-            // Capped at what the control wants. Chips take the rest so they can wrap;
-            // everything else keeps the design's own width — a slider given the whole
-            // window is the one thing §4 never draws.
-            let room = (width - x).max(0.0);
-            let needed = if self.wired().is_some_and(|f| control_of(f) == Control::Chips) {
-                room
-            } else {
-                self.control_width(width).min(room)
-            };
-            (x, needed)
+        let x = sc(super::LABEL_COL_W) + sc(LABEL_GAP);
+        let room = (width - x).max(0.0);
+        // Chips take the rest so they can wrap; everything else keeps the design's own
+        // width, because a slider given the whole window is what §4 never draws.
+        let needed = if self.wired().is_some_and(|f| control_of(f) == Control::Chips) {
+            room
         } else {
-            // Flush right, sized to what the control actually needs.
-            let needed = self.control_width(width);
-            ((width - needed).max(0.0), needed)
-        }
+            self.control_width(width).min(room)
+        };
+        (x, needed)
     }
 
     /// How wide this row's control wants to be.
     fn control_width(&self, width: f64) -> f64 {
         let Some(field) = self.wired() else {
             // A stub's control is drawn at a fixed size, so it reserves one.
-            return super::STUB_W;
+            return sc(super::STUB_W);
         };
         let palette = self.ivars().palette.borrow();
         match control_of(field) {
-            Control::Toggle => TOGGLE_W,
-            Control::Slider => SLIDER_W,
+            Control::Toggle => sc(TOGGLE_W),
+            Control::Slider => sc(SLIDER_W),
             Control::Stepper => {
                 let value = format_value(field, &read(field));
                 let font = fonts::body(fonts::VALUE_PT);
-                2.0 * STEPPER_BUTTON
-                    + 2.0 * STEPPER_GAP
-                    + text_width(&value, &font, &palette.fg).max(48.0)
+                let _ = value;
+                2.0 * sc(STEPPER_BUTTON) + 2.0 * sc(STEPPER_GAP) + sc(STEPPER_VALUE_W)
             }
             Control::Chips => {
                 let font = fonts::body(fonts::VALUE_PT);
                 let total: f64 = choices(field)
                     .iter()
                     .map(|(label, _)| {
-                        text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X + CHIP_GAP
+                        text_width(label, &font, &palette.fg) + 2.0 * sc(CHIP_PAD_X) + sc(CHIP_GAP)
                     })
                     .sum();
-                (total - CHIP_GAP).max(0.0).min(width)
+                (total - sc(CHIP_GAP)).max(0.0).min(width)
             }
             Control::Cards => 0.0,
         }
@@ -179,7 +177,9 @@ impl RowView {
 
     /// This row's height at a given width — chips wrap, so it is not a constant.
     pub(crate) fn height_for(&self, width: f64) -> f64 {
-        let base = super::ROW_H;
+        // `min-height:30px` plus the two stacked label lines, whichever is taller.
+        let base = sc(super::ROW_H)
+            .max(sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT) + sc(8.0));
         let Some(field) = self.wired() else {
             return base;
         };
@@ -188,7 +188,7 @@ impl RowView {
         }
         let (_, avail) = self.control_box(width);
         let lines = self.chip_lines(avail.max(1.0)).len() as f64;
-        base + (lines - 1.0).max(0.0) * (CHIP_H + CHIP_GAP)
+        base + (lines - 1.0).max(0.0) * (sc(CHIP_H) + sc(CHIP_GAP))
     }
 
     /// How many chips fit on each line. Never an empty line: a chip wider than the run
@@ -201,13 +201,13 @@ impl RowView {
         let font = fonts::body(fonts::VALUE_PT);
         let widths: Vec<f64> = choices(field)
             .iter()
-            .map(|(label, _)| text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X)
+            .map(|(label, _)| text_width(label, &font, &palette.fg) + 2.0 * sc(CHIP_PAD_X))
             .collect();
         let mut lines = Vec::new();
         let mut count = 0usize;
         let mut used = 0.0;
         for w in widths {
-            let needed = if count == 0 { w } else { used + CHIP_GAP + w };
+            let needed = if count == 0 { w } else { used + sc(CHIP_GAP) + w };
             if count > 0 && needed > width {
                 lines.push(count);
                 count = 1;
@@ -232,32 +232,41 @@ impl RowView {
         let palette = self.ivars().palette.borrow();
 
         // §2's label column: the name, and under it the sub-label that says what it does.
-        let label_font = fonts::medium(fonts::LABEL_PT);
+        // `400 11.5px` on `#e2d8c9` — the theme's own foreground, not a medium cut.
+        let label_font = fonts::body(fonts::LABEL_PT);
         let sub_font = fonts::body(fonts::SUBLABEL_PT);
-        let strong = palette.tier(0.92);
-        let faint = palette.tier(0.42);
+        let strong = palette.fg.clone();
+        // `#5f5c56` is `THEMES.md` §2's metadata tier.
+        let faint = palette.tier(0.38);
         let (control_x, _) = self.control_box(bounds.size.width);
+        let top = (self.bounds().size.height
+            - (sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)))
+            .max(0.0)
+            / 2.0;
         // Cropped to the label column: a sub-label is a sentence and would otherwise run
         // out under the control it describes.
-        let column = (control_x - LABEL_GAP).max(0.0);
+        let column = (control_x - sc(LABEL_GAP)).max(0.0);
         super::draw_text_clipped(
             field.label(),
-            NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(column, fonts::LABEL_PT + 4.0)),
+            NSRect::new(
+                NSPoint::new(0.0, top),
+                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
+            ),
             &label_font,
             &strong,
         );
         super::draw_text_clipped(
             field.sublabel(),
             NSRect::new(
-                NSPoint::new(0.0, 2.0 + fonts::LABEL_PT + LABEL_STACK_GAP + 2.0),
-                NSSize::new(column, fonts::SUBLABEL_PT + 4.0),
+                NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
+                NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
             ),
             &sub_font,
             &faint,
         );
 
         let (x, avail) = (control_x, self.control_box(bounds.size.width).1);
-        let centre = super::ROW_H / 2.0;
+        let centre = bounds.size.height / 2.0;
         drop(palette);
         match control_of(field) {
             Control::Toggle => self.draw_toggle(x, centre),
@@ -291,10 +300,17 @@ impl RowView {
         let faint = palette.tier(0.24);
 
         let (x, width) = self.control_box(bounds.size.width);
-        let column = (x - LABEL_GAP).max(0.0);
+        let column = (x - sc(LABEL_GAP)).max(0.0);
+        let top = (bounds.size.height
+            - (sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)))
+            .max(0.0)
+            / 2.0;
         super::draw_text_clipped(
             label,
-            NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(column, fonts::LABEL_PT + 4.0)),
+            NSRect::new(
+                NSPoint::new(0.0, top),
+                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
+            ),
             &label_font,
             &ink,
         );
@@ -306,14 +322,14 @@ impl RowView {
         super::draw_text_clipped(
             &under,
             NSRect::new(
-                NSPoint::new(0.0, 2.0 + fonts::LABEL_PT + LABEL_STACK_GAP + 2.0),
-                NSSize::new(column, fonts::SUBLABEL_PT + 4.0),
+                NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
+                NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
             ),
             &sub_font,
             &faint,
         );
 
-        let centre = super::ROW_H / 2.0;
+        let centre = bounds.size.height / 2.0;
         let font = fonts::body(fonts::VALUE_PT);
         let pill = |rect: NSRect, radius: f64, palette: &Palette| {
             palette.tier(0.05).setFill();
@@ -466,26 +482,41 @@ impl RowView {
         let on = read(field).as_bool().unwrap_or(false);
         let palette = self.ivars().palette.borrow();
         let track = NSRect::new(
-            NSPoint::new(x, centre - TOGGLE_H / 2.0),
-            NSSize::new(TOGGLE_W, TOGGLE_H),
+            NSPoint::new(x, centre - sc(TOGGLE_H) / 2.0),
+            NSSize::new(sc(TOGGLE_W), sc(TOGGLE_H)),
         );
+        // `rgba(255,180,110,.3)` over `rgba(255,255,255,.09)`, with a half-point border a
+        // shade stronger than each.
+        if on {
+            Palette::wash(&palette.accent, 0.30).setFill();
+        } else {
+            palette.tier(0.09).setFill();
+        }
+        let path = unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                track,
+                sc(TOGGLE_RADIUS),
+                sc(TOGGLE_RADIUS),
+            )
+        };
+        path.fill();
+        if on {
+            Palette::wash(&palette.accent, 0.40).setStroke();
+        } else {
+            palette.tier(0.12).setStroke();
+        }
+        path.setLineWidth(0.5);
+        path.stroke();
+
+        let d = sc(TOGGLE_KNOB);
+        let inset = sc(TOGGLE_INSET);
+        let knob_x = if on { sc(TOGGLE_W) - d - inset } else { inset };
+        // `#75726b` off, the accent on — a knob that stays one colour reads as a pill.
         if on {
             palette.accent.setFill();
         } else {
-            palette.tier(0.14).setFill();
+            palette.tier(0.44).setFill();
         }
-        unsafe {
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                track,
-                TOGGLE_H / 2.0,
-                TOGGLE_H / 2.0,
-            )
-        }
-        .fill();
-        let inset = 2.0;
-        let d = TOGGLE_H - 2.0 * inset;
-        let knob_x = if on { TOGGLE_W - d - inset } else { inset };
-        palette.bg.setFill();
         unsafe {
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                 NSPoint::new(track.origin.x + knob_x, track.origin.y + inset),

@@ -16,9 +16,9 @@ use objc2_foundation::{
 use super::document::SettingsDocument;
 use super::palette::{Palette, fonts};
 use super::{
-    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, SIDEBAR_PAD_X, SIDEBAR_PAD_Y,
+    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, SCROLLER_W, SIDEBAR_PAD_X, SIDEBAR_PAD_Y,
     SIDEBAR_ROW_GAP, SIDEBAR_ROW_H, SIDEBAR_ROW_PAD_X, SIDEBAR_ROW_RADIUS, SIDEBAR_W, TITLEBAR_H,
-    TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text, text_width,
+    TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text, sc, text_width,
 };
 use crate::view::guard;
 
@@ -93,13 +93,17 @@ impl RootView {
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(false);
         scroll.setAutohidesScrollers(true);
+        // Overlay, so the scroller floats at the window's edge and fades out instead of
+        // taking a legacy scroller's 15 pt out of the content — which is what put it on
+        // top of the toggles in the right-hand column.
+        scroll.setScrollerStyle(objc2_app_kit::NSScrollerStyle::Overlay);
         // The content scrolls **under** the drawn titlebar and footer, as §2 shows it.
         // AppKit's own inset guessing would fight this, so it is switched off.
         unsafe { scroll.setAutomaticallyAdjustsContentInsets(false) };
         scroll.setContentInsets(NSEdgeInsets {
-            top: TITLEBAR_H,
+            top: super::sc(TITLEBAR_H),
             left: 0.0,
-            bottom: FOOTER_H,
+            bottom: super::sc(FOOTER_H),
             right: 0.0,
         });
         scroll.setDocumentView(Some(&document));
@@ -142,10 +146,13 @@ impl RootView {
     fn lay_out(&self) {
         let bounds = self.bounds();
         if let Some(scroll) = self.ivars().scroll.borrow().as_ref() {
+            // The right pad leaves the overlay scroller its own lane at the window edge,
+            // so it never lands on a control.
             scroll.setFrame(NSRect::new(
-                NSPoint::new(SIDEBAR_W + CONTENT_PAD_X, 0.0),
+                NSPoint::new(sc(SIDEBAR_W) + sc(CONTENT_PAD_X), 0.0),
                 NSSize::new(
-                    (bounds.size.width - SIDEBAR_W - 2.0 * CONTENT_PAD_X).max(1.0),
+                    (bounds.size.width - sc(SIDEBAR_W) - sc(CONTENT_PAD_X) - sc(SCROLLER_W))
+                        .max(1.0),
                     bounds.size.height,
                 ),
             ));
@@ -157,9 +164,9 @@ impl RootView {
         }
         for (index, band) in self.ivars().bands.borrow().iter().enumerate() {
             let (y, h) = if index == 0 {
-                (0.0, TITLEBAR_H)
+                (0.0, sc(TITLEBAR_H))
             } else {
-                (bounds.size.height - FOOTER_H, FOOTER_H)
+                (bounds.size.height - sc(FOOTER_H), sc(FOOTER_H))
             };
             band.setFrame(NSRect::new(
                 NSPoint::new(0.0, y),
@@ -168,10 +175,10 @@ impl RootView {
         }
         if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
             sidebar.setFrame(NSRect::new(
-                NSPoint::new(0.0, TITLEBAR_H),
+                NSPoint::new(0.0, sc(TITLEBAR_H)),
                 NSSize::new(
-                    SIDEBAR_W,
-                    (bounds.size.height - TITLEBAR_H - FOOTER_H).max(1.0),
+                    sc(SIDEBAR_W),
+                    (bounds.size.height - sc(TITLEBAR_H) - sc(FOOTER_H)).max(1.0),
                 ),
             ));
         }
@@ -280,10 +287,10 @@ impl SidebarView {
     fn row_frame(index: usize, width: f64) -> NSRect {
         NSRect::new(
             NSPoint::new(
-                SIDEBAR_PAD_X,
-                SIDEBAR_PAD_Y + index as f64 * (SIDEBAR_ROW_H + SIDEBAR_ROW_GAP),
+                sc(SIDEBAR_PAD_X),
+                sc(SIDEBAR_PAD_Y) + index as f64 * (sc(SIDEBAR_ROW_H) + sc(SIDEBAR_ROW_GAP)),
             ),
-            NSSize::new((width - 2.0 * SIDEBAR_PAD_X).max(1.0), SIDEBAR_ROW_H),
+            NSSize::new((width - 2.0 * sc(SIDEBAR_PAD_X)).max(1.0), sc(SIDEBAR_ROW_H)),
         )
     }
 
@@ -295,7 +302,7 @@ impl SidebarView {
         let eyebrow = fonts::body(fonts::EYEBROW_PT);
         draw_text(
             "SETTINGS",
-            NSPoint::new(SIDEBAR_PAD_X + SIDEBAR_ROW_PAD_X, 0.0),
+            NSPoint::new(sc(SIDEBAR_PAD_X) + sc(SIDEBAR_ROW_PAD_X), 0.0),
             &eyebrow,
             &palette.tier(0.30),
         );
@@ -309,8 +316,8 @@ impl SidebarView {
                 unsafe {
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                         rect,
-                        SIDEBAR_ROW_RADIUS,
-                        SIDEBAR_ROW_RADIUS,
+                        sc(SIDEBAR_ROW_RADIUS),
+                        sc(SIDEBAR_ROW_RADIUS),
                     )
                 }
                 .fill();
@@ -318,8 +325,11 @@ impl SidebarView {
                 palette.accent.setFill();
                 unsafe {
                     NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                        NSPoint::new(rect.origin.x + 6.0, rect.origin.y + SIDEBAR_ROW_H / 2.0 - 2.0),
-                        NSSize::new(4.0, 4.0),
+                        NSPoint::new(
+                            rect.origin.x + sc(6.0),
+                            rect.origin.y + rect.size.height / 2.0 - sc(2.0),
+                        ),
+                        NSSize::new(sc(4.0), sc(4.0)),
                     ))
                 }
                 .fill();
@@ -332,8 +342,8 @@ impl SidebarView {
             draw_text(
                 tab.title,
                 NSPoint::new(
-                    rect.origin.x + SIDEBAR_ROW_PAD_X + 8.0,
-                    rect.origin.y + (SIDEBAR_ROW_H - fonts::LABEL_PT) / 2.0 - 2.0,
+                    rect.origin.x + sc(SIDEBAR_ROW_PAD_X) + sc(8.0),
+                    rect.origin.y + (rect.size.height - sc(fonts::LABEL_PT)) / 2.0 - 2.0,
                 ),
                 &font,
                 &ink,
@@ -430,7 +440,7 @@ impl BandView {
             // Clear of the real close/minimise/zoom buttons; §2 drew a panel with none.
             draw_text(
                 "settings",
-                NSPoint::new(TITLEBAR_TRAFFIC_INSET, y),
+                NSPoint::new(sc(TITLEBAR_TRAFFIC_INSET), y),
                 &title_font,
                 &palette.tier(0.92),
             );
@@ -439,7 +449,7 @@ impl BandView {
             let w = text_width(note, &note_font, &palette.fg);
             draw_text(
                 note,
-                NSPoint::new(bounds.size.width - TITLEBAR_PAD_X - w, y + 1.0),
+                NSPoint::new(bounds.size.width - sc(TITLEBAR_PAD_X) - w, y + 1.0),
                 &note_font,
                 &palette.tier(0.34),
             );
@@ -455,7 +465,7 @@ impl BandView {
         // §7: the file is the source of truth, so the footer says which file.
         draw_text(
             &path,
-            NSPoint::new(FOOTER_PAD_X, y),
+            NSPoint::new(sc(FOOTER_PAD_X), y),
             &note_font,
             &palette.tier(0.34),
         );
@@ -463,7 +473,7 @@ impl BandView {
         let w = text_width(note, &note_font, &palette.fg);
         draw_text(
             note,
-            NSPoint::new(bounds.size.width - FOOTER_PAD_X - w, y),
+            NSPoint::new(bounds.size.width - sc(FOOTER_PAD_X) - w, y),
             &note_font,
             &palette.tier(0.34),
         );

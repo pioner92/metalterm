@@ -72,10 +72,13 @@ impl Palette {
 pub(crate) mod fonts {
     use super::{NSFont, NSString, Retained};
 
-    /// Points, from `SETTINGS.md` §2.
+    /// Points, read off the design: `400 11.5px` for a label, `400 9.5px` for its
+    /// sub-label, `500 8.5px` for a group's eyebrow, `400 10px` for the note beside it,
+    /// and `400 11px` in every control.
     pub const LABEL_PT: f64 = 11.5;
     pub const SUBLABEL_PT: f64 = 9.5;
-    pub const EYEBROW_PT: f64 = 9.0;
+    pub const EYEBROW_PT: f64 = 8.5;
+    pub const EYEBROW_NOTE_PT: f64 = 10.0;
     pub const VALUE_PT: f64 = 11.0;
 
     /// The design face, falling back exactly the way the atlas does.
@@ -84,6 +87,7 @@ pub(crate) mod fonts {
     /// is two different applications in one window.
     #[must_use]
     pub fn body(size: f64) -> Retained<NSFont> {
+        let size = super::super::sc(size);
         for family in mt_atlas::font::FALLBACK_CHAIN {
             let name = NSString::from_str(family);
             if let Some(font) = NSFont::fontWithName_size(&name, size) {
@@ -97,13 +101,21 @@ pub(crate) mod fonts {
     /// The medium cut, for labels and the selected chip.
     #[must_use]
     pub fn medium(size: f64) -> Retained<NSFont> {
+        let size = super::super::sc(size);
         for family in mt_atlas::font::FALLBACK_CHAIN {
             let name = NSString::from_str(&format!("{family}-Medium"));
             if let Some(font) = NSFont::fontWithName_size(&name, size) {
                 return font;
             }
         }
-        body(size)
+        // Already scaled by the call above; do not scale twice.
+        for family in mt_atlas::font::FALLBACK_CHAIN {
+            let name = NSString::from_str(family);
+            if let Some(font) = NSFont::fontWithName_size(&name, size) {
+                return font;
+            }
+        }
+        NSFont::monospacedSystemFontOfSize_weight(size, 0.0)
     }
 }
 
