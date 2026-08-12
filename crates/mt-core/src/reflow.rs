@@ -548,6 +548,29 @@ mod tests {
     }
 
     #[test]
+    fn a_break_at_a_continued_rows_first_column_beats_that_rows_own_anchor() {
+        // The one path where a break *shadows* a row's own anchor instead of refining a
+        // later part of it: a continued row whose very first cell is a wide pair with no
+        // room beside the previous row's tail. Reachable at every width >= 2, unlike the
+        // width-1 drop, which makes it the most production-likely case of the lot.
+        let head = row("abc", 3);
+        let mut tail = row("中 x", 3);
+        tail[0].flags |= flags::WIDE;
+        tail[1].flags |= flags::WIDE_TRAIL;
+        let (out, map) = rewrap(&[src(&head, true), src(&tail, false)], 4, 0, 0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(text_of(&out[0]), "abc", "the pair could not fit beside 'abc'");
+
+        // Row 1's own anchor is (row 0, column 3) — where its walk resumed — so the old
+        // formula put its column 0 at (0, 3): the very column the pair vacated.
+        assert_eq!(map.point(1, 0), landed_at(&out, 1, 0));
+        assert_eq!(map.point(1, 0), (1, 0));
+        // And 'x' past the pair, where the old formula answered (1, 1).
+        assert_eq!(map.point(1, 2), landed_at(&out, 1, 2));
+        assert_eq!(map.point(1, 2), (1, 2));
+    }
+
+    #[test]
     fn a_dropped_wide_pair_does_not_drag_the_map_off_its_row() {
         // The width-1 guard drops a pair that fits no row at all: it consumes two source
         // columns and no output column, so a walk from the row's own anchor over-counts
