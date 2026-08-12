@@ -406,6 +406,25 @@ pub fn type_scale(cell_h_points: f64) -> f64 {
     cell_h_points / DESIGN_CELL_H_POINTS
 }
 
+/// Which chrome the grid reserves.
+///
+/// Two independent axes, and they must stay independent: the dock stands down whenever it
+/// is not the input surface — which includes every ordinary command's output — while the
+/// padding stands down only for a full-screen program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chrome {
+    pub dock: bool,
+    pub alt: bool,
+}
+
+impl Chrome {
+    /// A live session: the dock is up and no program owns the screen.
+    pub const SESSION: Self = Self { dock: true, alt: false };
+    /// No dock band, and the window's usual padding. What the offscreen constructors
+    /// record, and the honest value for a dockless primary screen.
+    pub const PLAIN: Self = Self { dock: false, alt: false };
+}
+
 /// Geometry of the grid for one drawable size and font.
 #[derive(Debug, Clone, Copy)]
 pub struct GridLayout {
@@ -414,6 +433,9 @@ pub struct GridLayout {
     pub scale: f64,
     /// Appearance UI scale. It owns chrome only; `cell_w` and `cell_h` never include it.
     pub ui_scale: f64,
+    /// The mode this layout was built for. Stored rather than measured back out of the
+    /// reserved bands: two independent axes leave no signature one distance can carry.
+    pub chrome: Chrome,
     /// Device pixels.
     pub cell_w: f64,
     pub cell_h: f64,
@@ -442,33 +464,30 @@ impl GridLayout {
         // The card's band is in *points*, so it is taken from the font's own cell height
         // rather than a constant: at 32 pt the card has to be taller than at 9 pt, or the
         // input would not fit inside the reservation made for it.
-        Self::with_dock(atlas, width_px, height_px, true)
+        Self::session(atlas, width_px, height_px, Chrome::SESSION, 1.0)
     }
 
-    /// The session layout, with the input dock's band reserved or not.
+    /// The session layout, with the input dock's band reserved or not, and the window's
+    /// padding stood down or not.
     ///
-    /// It is not always reserved, and that is deliberate. A full-screen program — `nvim`,
+    /// Neither is always reserved, and that is deliberate. A full-screen program — `nvim`,
     /// `htop`, anything on the alternate screen — owns the terminal, cursor included, so
     /// the dock stands down while one is running. Holding its 48 pt back anyway would
     /// leave a dead strip along the bottom of the window and give the program two fewer
-    /// rows than the window can show, for a surface that is not on screen.
+    /// rows than the window can show, for a surface that is not on screen. The same
+    /// argument retires the padding, which is why `Chrome` carries both.
     ///
-    /// Flipping this regrids and sends `SIGWINCH`, which is the same thing a window
+    /// Flipping either regrids and sends `SIGWINCH`, which is the same thing a window
     /// resize does and is what the program is already prepared for.
-    pub fn with_dock(atlas: &Atlas, width_px: f64, height_px: f64, dock: bool) -> Self {
-        Self::with_dock_ui(atlas, width_px, height_px, dock, 1.0)
-    }
-
-    /// Session layout at one of the four UI-scale steps.
-    pub fn with_dock_ui(
+    pub fn session(
         atlas: &Atlas,
         width_px: f64,
         height_px: f64,
-        dock: bool,
+        chrome: Chrome,
         ui_scale: f64,
     ) -> Self {
         let ui_scale = effective_ui_scale(ui_scale);
-        let band = if dock {
+        let band = if chrome.dock {
             atlas.font().cell_height() + 32.0 * ui_scale
         } else {
             0.0
@@ -480,6 +499,7 @@ impl GridLayout {
             CHROME_TOP_POINTS * ui_scale,
             CHROME_BOTTOM_POINTS * ui_scale + band,
             ui_scale,
+            chrome,
         )
     }
 
@@ -496,7 +516,15 @@ impl GridLayout {
         chrome_top_pt: f64,
         chrome_bottom_pt: f64,
     ) -> Self {
-        Self::with_chrome_ui(atlas, width_px, height_px, chrome_top_pt, chrome_bottom_pt, 1.0)
+        Self::with_chrome_ui(
+            atlas,
+            width_px,
+            height_px,
+            chrome_top_pt,
+            chrome_bottom_pt,
+            1.0,
+            Chrome::PLAIN,
+        )
     }
 
     fn with_chrome_ui(
@@ -506,33 +534,52 @@ impl GridLayout {
         chrome_top_pt: f64,
         chrome_bottom_pt: f64,
         ui_scale: f64,
+        chrome: Chrome,
     ) -> Self {
         let font = atlas.font();
         let scale = font.scale();
         let cell_w = font.cell_width() * scale;
         let cell_h = font.cell_height() * scale;
-        let pad_x = PAD_X_POINTS * ui_scale * scale;
-        let pad_right = PAD_RIGHT_POINTS * ui_scale * scale;
+        // A program on the alternate screen draws its own frame, gutters and status line,
+        // so every inset here is a column it cannot use. The chrome bands are surfaces
+        // rather than padding and stay put; `indent` reserves room for the command
+        // gutter, which has nothing to mark on a canvas it does not own.
+        let (pad_left_pt, pad_right_pt, pad_bottom_pt, indent) = if chrome.alt {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            (PAD_X_POINTS, PAD_RIGHT_POINTS, PAD_BOTTOM_POINTS, 2.0 * cell_w)
+        };
+        let pad_x = pad_left_pt * ui_scale * scale;
+        let pad_right = pad_right_pt * ui_scale * scale;
         let chrome_top = chrome_top_pt * scale;
         let chrome_bottom = chrome_bottom_pt * scale;
-        let indent = 2.0 * cell_w;
         let usable_w = (width_px - pad_x - pad_right - indent).max(0.0);
+        let cols = (usable_w / cell_w).floor().max(1.0) as u16;
+        // Off the alternate screen the remainder falls on the right, behind the designed
+        // 16 pt. With nothing designed there it would read as a misaligned window, so it
+        // is split — at most four points a side. Floored, so column zero starts on a whole
+        // device pixel, which is what `row_y` does for the other axis.
+        let pad_x = if chrome.alt {
+            ((width_px - f64::from(cols) * cell_w) / 2.0).floor().max(0.0)
+        } else {
+            pad_x
+        };
         // A PTY can expose only whole rows. Anchor that integer-height lattice to the
         // dock, where a gap is conspicuous, and put the unavoidable division remainder
         // plus the designed padding above row zero. Both scroll clip edges can then land
         // on real row boundaries for every drawable size and scale.
         let feed_top = chrome_top.round();
         let feed_bottom = (height_px - chrome_bottom).round().max(feed_top);
-        let usable_h =
-            (feed_bottom - feed_top - PAD_BOTTOM_POINTS * ui_scale * scale).max(0.0);
+        let usable_h = (feed_bottom - feed_top - pad_bottom_pt * ui_scale * scale).max(0.0);
         let rows = (usable_h / cell_h).floor().max(1.0) as u16;
         let pad_y = (feed_bottom - f64::from(rows) * cell_h).max(feed_top);
 
         Self {
-            cols: (usable_w / cell_w).floor().max(1.0) as u16,
+            cols,
             rows,
             scale,
             ui_scale,
+            chrome,
             cell_w,
             cell_h,
             pad_x,
@@ -866,6 +913,95 @@ mod tests {
         Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
     }
 
+    /// The refactor's whole contract: `session` at `Chrome::SESSION` is what `new` was.
+    #[test]
+    fn the_session_chrome_is_the_geometry_new_used_to_build() {
+        let a = atlas();
+        let old = GridLayout::new(&a, 1600.0, 1000.0);
+        let new = GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+        assert_eq!((new.cols, new.rows), (old.cols, old.rows));
+        assert_eq!(new.pad_x, old.pad_x);
+        assert_eq!(new.pad_y, old.pad_y);
+        assert_eq!(new.chrome, Chrome::SESSION, "the layout must carry its own mode");
+        assert_eq!(
+            GridLayout::bare(&a, 400.0, 400.0).chrome,
+            Chrome::PLAIN,
+            "offscreen targets keep today's padding"
+        );
+    }
+
+    /// A full-screen program draws its own frame; every point we inset is a column it
+    /// cannot use.
+    #[test]
+    fn the_alternate_screen_gets_the_padding_back_as_columns() {
+        for size in [9.0, 15.0, 32.0] {
+            let a = Atlas::new(FontSet::new(size, 2.0).expect("no usable monospace font"));
+            let normal = GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+            let alt = GridLayout::session(
+                &a,
+                1600.0,
+                1000.0,
+                Chrome { dock: false, alt: true },
+                1.0,
+            );
+            assert!(
+                alt.cols > normal.cols,
+                "T={size}: alt screen must be wider, got {} vs {}",
+                alt.cols,
+                normal.cols
+            );
+            assert!(
+                alt.rows >= normal.rows,
+                "T={size}: dropping the bottom pad must never cost a row"
+            );
+        }
+    }
+
+    /// A program that draws a full-width frame would otherwise sit against one edge with
+    /// `bg0` outside the other.
+    #[test]
+    fn the_alternate_screens_cell_remainder_is_split_between_the_sides() {
+        let a = atlas();
+        let alt = GridLayout::session(&a, 1601.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
+        let right = 1601.0 - alt.pad_x - f64::from(alt.cols) * alt.cell_w;
+        assert!(alt.pad_x < alt.cell_w, "pad_x {} is a whole cell or more", alt.pad_x);
+        assert!(
+            (right - alt.pad_x).abs() <= 1.0,
+            "the sides differ by more than a device pixel: left {} right {right}",
+            alt.pad_x
+        );
+        assert_eq!(alt.pad_x, alt.pad_x.floor(), "column zero must start on a whole pixel");
+    }
+
+    /// The seam where a program's status line meets our status bar is the conspicuous
+    /// one, so the vertical slack stays above row zero exactly as it does off the
+    /// alternate screen.
+    #[test]
+    fn the_alternate_screen_keeps_the_grid_anchored_to_the_bottom() {
+        let a = atlas();
+        let alt = GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
+        let feed_bottom = 1000.0 - alt.chrome_bottom;
+        let last_row_bottom = alt.pad_y + f64::from(alt.rows) * alt.cell_h;
+        assert!(
+            (last_row_bottom - feed_bottom).abs() < 1.0,
+            "the last row must still meet the status bar: {last_row_bottom} vs {feed_bottom}"
+        );
+        assert!(alt.pad_y >= alt.chrome_top, "row zero must stay under the titlebar band");
+    }
+
+    /// The chrome bands are surfaces, not padding, and are out of scope. Compared against
+    /// a dockless layout, because `Chrome::SESSION` folds the dock's 48 pt into
+    /// `chrome_bottom` and that band is the dock axis, not this one.
+    #[test]
+    fn the_alternate_screen_does_not_touch_the_titlebar_or_the_status_bar() {
+        let a = atlas();
+        let dockless =
+            GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: false }, 1.0);
+        let alt = GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
+        assert_eq!(alt.chrome_top, dockless.chrome_top, "the titlebar band is not padding");
+        assert_eq!(alt.chrome_bottom, dockless.chrome_bottom, "nor is the status bar");
+    }
+
     #[test]
     fn a_short_buffer_anchors_to_the_card_not_the_titlebar() {
         let layout = GridLayout::new(&atlas(), 1180.0, 756.0);
@@ -931,8 +1067,8 @@ mod tests {
     #[test]
     fn ui_scale_moves_chrome_without_resizing_the_terminal_grid() {
         let atlas = Atlas::new(FontSet::new(11.5, 2.0).expect("no usable monospace font"));
-        let base = GridLayout::with_dock_ui(&atlas, 1600.0, 1000.0, true, 1.0);
-        let large = GridLayout::with_dock_ui(&atlas, 1600.0, 1000.0, true, 1.3);
+        let base = GridLayout::session(&atlas, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+        let large = GridLayout::session(&atlas, 1600.0, 1000.0, Chrome::SESSION, 1.3);
         let close = |actual: f64, expected: f64| {
             assert!(
                 (actual - expected).abs() < 1e-9,

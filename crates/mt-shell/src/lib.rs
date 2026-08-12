@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod keys;
+pub mod menu;
 pub mod view;
 
 pub use app::run;

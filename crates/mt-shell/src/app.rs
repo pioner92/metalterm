@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::MainThreadOnly;
 use objc2::rc::Retained;
+use objc2::{MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
     NSScreen, NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
@@ -29,6 +29,35 @@ thread_local! {
     /// terminal in the process. Thread-local rather than global because all of it is
     /// main-thread-only by construction.
     static CONTEXT: RefCell<Option<Rc<GpuContext>>> = const { RefCell::new(None) };
+
+    /// Every terminal view currently on screen, so a settings change reaches all of them
+    /// at once instead of one `mtime` poll at a time.
+    static LIVE_VIEWS: RefCell<Vec<Retained<TerminalView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds a view to the broadcast list. Identity is the pointer: `viewDidMoveToWindow` can
+/// fire more than once for one view, and two registrations would adopt twice.
+pub(crate) fn register_view(view: &TerminalView) {
+    LIVE_VIEWS.with_borrow_mut(|views| {
+        if !views.iter().any(|existing| std::ptr::eq(&**existing, view)) {
+            views.push(view.retain());
+        }
+    });
+}
+
+pub(crate) fn unregister_view(view: &TerminalView) {
+    LIVE_VIEWS.with_borrow_mut(|views| views.retain(|existing| !std::ptr::eq(&**existing, view)));
+}
+
+/// Tells every terminal to re-read the settings.
+///
+/// Cloned out of the cell first: adopting can regrid a terminal, which reaches back into
+/// AppKit, and none of that may run while the registry itself is borrowed.
+pub(crate) fn broadcast_settings() {
+    let views = LIVE_VIEWS.with_borrow(|views| views.clone());
+    for view in views {
+        view.adopt_settings();
+    }
 }
 
 /// The shared GPU context, built on first use.
@@ -58,6 +87,9 @@ pub fn run() {
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // Before the first window: a chord that is not in the menu when a window which is not
+    // a terminal becomes key is a chord that does nothing at all.
+    crate::menu::install(mtm, &app);
 
     // Startup failures are reported and exit non-zero; they never panic (spec §6).
     // The window is not on screen yet, so take the main screen's scale; the view

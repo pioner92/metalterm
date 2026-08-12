@@ -44,7 +44,7 @@ use crate::variants;
 use crate::shape::{ShapeInstance, ShapeUniforms};
 use crate::uitext::UiTextUniforms;
 use crate::grid::{
-    CellInstance, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
+    CellInstance, Chrome, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
     build_instances_with_buckets, fx, rgba8, row_flags, write_column_buckets,
 };
 use crate::hud::{FrameStats, Hud};
@@ -686,6 +686,13 @@ pub struct Renderer {
     seen_atlas_generation: u32,
     /// `⌘⇧P` and `⌘,`: the panel over the session, and the models behind it.
     overlay: Overlay,
+    /// The process's settings — the same object `overlay.settings` reads. Held here as
+    /// well so the apply path does not reach through the overlay to find them.
+    settings: crate::settings_store::SharedSettings,
+    /// Set when a screen wrote to the file, so the window can tell the other terminals to
+    /// re-read it. A flag rather than the field that changed: `⌘⇧R` moves a whole section,
+    /// and a peer told only one field's name would stay stale on the rest of them.
+    settings_changed: bool,
     /// The overlay's geometry, drawn **over** everything the session drew.
     ///
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
@@ -822,6 +829,9 @@ impl Renderer {
             eprintln!("mt-gpu: device exposes no timestamp counter set; GPU timings will read 0");
         }
 
+        // One object for the process, not one per terminal: `SETTINGS.md` §1 makes these
+        // the application's.
+        let settings = crate::settings_store::shared();
         let size = configured_font_size();
         let handle = ctx.atlas(size, scale)?;
         {
@@ -922,7 +932,9 @@ impl Renderer {
             applied_scroll_lines: 0,
             applied_anchor_shift: 0.0,
             seen_atlas_generation: 0,
-            overlay: Overlay::new(),
+            overlay: Overlay::new(Rc::clone(&settings)),
+            settings,
+            settings_changed: false,
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
@@ -1120,7 +1132,10 @@ impl Renderer {
                 self.arm_motion_replay(field, now);
             }
             Action::ResetSection(section) => {
-                self.overlay.settings.settings.reset_section(section);
+                self.settings.borrow_mut().reset_section(section);
+                // Not through `write_setting`, so the flag is set here: a reset is the
+                // case that made this a flag rather than a field in the first place.
+                self.settings_changed = true;
                 self.apply_all_settings();
             }
         }
@@ -1216,8 +1231,25 @@ impl Renderer {
 
     /// Writes one setting through to the file. There is no Save button (§1.1).
     fn write_setting(&mut self, field: mt_core::Field, value: mt_core::Value) {
-        self.overlay.settings.settings.set(field, &value);
+        self.settings.borrow_mut().set(field, &value);
+        self.settings_changed = true;
         self.overlay.touch();
+    }
+
+    /// Whether a screen has written since this was last called, for the window to push to
+    /// the other terminals. Taken, not read: one change is one broadcast.
+    pub fn took_setting_change(&mut self) -> bool {
+        std::mem::take(&mut self.settings_changed)
+    }
+
+    /// Re-reads every row and applies it — the receiving half of a broadcast.
+    ///
+    /// The same path a `$EDITOR` reload takes, including its `env_override` skip, which is
+    /// why a broadcast is not a per-field apply: a field the environment pinned at startup
+    /// must stay pinned. Cheap on a peer that is already up to date, because `set_theme`
+    /// and `set_font_size` return early when the value has not moved.
+    pub fn adopt_all_settings(&mut self) {
+        self.apply_all_settings();
     }
 
     /// Reads every row out of the file and applies it. Startup, `⌘⇧R`, and a reload.
@@ -1226,7 +1258,7 @@ impl Renderer {
             if env_override(field) {
                 continue;
             }
-            let value = self.overlay.settings.settings.get(field);
+            let value = self.settings.borrow().get(field);
             self.apply_setting(field, &value);
         }
         self.overlay.touch();
@@ -1243,12 +1275,7 @@ impl Renderer {
     /// while ANSI colours and the default foreground stayed on the built-in one.
     fn adopt_session_settings(&mut self) {
         let theme = self.theme;
-        let scrollback = self
-            .overlay
-            .settings
-            .settings
-            .get(mt_core::Field::Scrollback)
-            .as_int();
+        let scrollback = self.settings.borrow().get(mt_core::Field::Scrollback).as_int();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -1471,12 +1498,12 @@ impl Renderer {
                 // The atlas borrow ends before the assignment: `atlas()` hands back a
                 // `Ref` into the shared cell, and holding it across the write would
                 // borrow `self` twice.
-                let dock = self.dock_is_input();
-                let layout = GridLayout::with_dock_ui(
+                let chrome = self.chrome_wanted();
+                let layout = GridLayout::session(
                     &self.atlas(),
                     viewport[0],
                     viewport[1],
-                    dock,
+                    chrome,
                     self.ui_zoom,
                 );
                 self.layout = layout;
@@ -1508,10 +1535,10 @@ impl Renderer {
         }
         self.ui_zoom = ui_scale;
         let viewport = self.layout.viewport;
-        let dock = self.dock_is_input();
+        let chrome = self.chrome_wanted();
         let layout = {
             let atlas = self.atlas();
-            GridLayout::with_dock_ui(&atlas, viewport[0], viewport[1], dock, ui_scale)
+            GridLayout::session(&atlas, viewport[0], viewport[1], chrome, ui_scale)
         };
         self.layout = layout;
         write_column_buckets(&self.layout, &mut self.column_buckets);
@@ -1574,9 +1601,9 @@ impl Renderer {
                 }
             }
         }
-        let dock = self.dock_is_input();
+        let chrome = self.chrome_wanted();
         let layout =
-            GridLayout::with_dock_ui(&self.atlas(), width_px, height_px, dock, self.ui_zoom);
+            GridLayout::session(&self.atlas(), width_px, height_px, chrome, self.ui_zoom);
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
         {
@@ -2434,7 +2461,7 @@ impl Renderer {
                 self.pacer.note_animation(now, duration);
             }
         }
-        self.sync_dock_band();
+        self.sync_chrome();
         let feed_anchor_now = self
             .session
             .as_ref()
@@ -3511,6 +3538,12 @@ impl Renderer {
             // (EFFECTS §11).
             self.flags_mask & fx::FLASH
         };
+        // The gutter sits 4 pt from the window edge, which is inside column zero once the
+        // padding has stood down. A mask rather than a settings change: the user's chip
+        // comes back when the program exits.
+        if self.layout.chrome.alt {
+            u.flags_mask &= !fx::BLOCKS;
+        }
         u.scramble_origin = strip.origin;
         u.scramble_cell = strip.cell_uv;
         u.scramble_stride = strip.stride;
@@ -3835,7 +3868,8 @@ impl Renderer {
             return;
         }
         self.last_settings_poll = now;
-        if self.overlay.settings.settings.reload_if_changed() {
+        let changed = self.settings.borrow_mut().reload_if_changed();
+        if changed {
             self.apply_all_settings();
         }
     }
@@ -4025,32 +4059,26 @@ impl Renderer {
         term.high_line() - before
     }
 
-    /// Hands the dock's band to the program, or takes it back, when it stops or starts
-    /// being the input surface.
+    /// Hands the dock's band, or the window's padding, to the program — or takes them
+    /// back — as the session state moves.
     ///
     /// The band is 48 pt of the window. Holding it back while `nvim` is up would leave a
     /// dead strip along the bottom and give the program two fewer rows than the window
     /// can show, for a surface that is not on screen — so the grid reclaims it, and the
-    /// child is told, exactly as a window resize tells it.
+    /// child is told, exactly as a window resize tells it. The padding goes the same way,
+    /// on its own axis.
     ///
-    /// The comparison is against the reserved band rather than a cached flag: the layout
-    /// is the state, and a flag beside it is one more thing that can disagree with what
-    /// was actually built.
-    fn sync_dock_band(&mut self) {
-        let wanted = self.dock_is_input();
-        let reserved = self.layout.chrome_bottom
-            > crate::grid::CHROME_BOTTOM_POINTS * self.layout.ui_scale * self.layout.scale + 1.0;
-        if wanted == reserved {
+    /// The comparison is against the mode the layout was built with rather than a cached
+    /// flag beside it, and rather than measuring the reserved bands back out: two
+    /// independent axes leave no signature one distance can carry.
+    fn sync_chrome(&mut self) {
+        let wanted = self.chrome_wanted();
+        if wanted == self.layout.chrome {
             return;
         }
         let viewport = self.layout.viewport;
-        let layout = GridLayout::with_dock_ui(
-            &self.atlas(),
-            viewport[0],
-            viewport[1],
-            wanted,
-            self.ui_zoom,
-        );
+        let layout =
+            GridLayout::session(&self.atlas(), viewport[0], viewport[1], wanted, self.ui_zoom);
         write_column_buckets(&layout, &mut self.column_buckets);
         self.layout = layout;
         self.mark_dirty();
@@ -4094,6 +4122,21 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(|s| dock_owns_input(s.term(), s.semantic_phase()))
+    }
+
+    /// Whether a full-screen program owns the screen right now.
+    ///
+    /// Deliberately not folded into [`dock_owns_input`]: that predicate is false during
+    /// every ordinary command's output as well, and the padding must not follow it.
+    fn alt_screen(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.term().is_alternate_screen())
+    }
+
+    /// The chrome the current session state calls for.
+    fn chrome_wanted(&self) -> Chrome {
+        Chrome { dock: self.dock_is_input(), alt: self.alt_screen() }
     }
 
     /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
@@ -4792,6 +4835,169 @@ mod selection_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gutter is drawn 4 pt from the window edge, which is inside column zero once
+    /// the padding has stood down — and it has nothing to mark on a canvas it does not
+    /// own. Masked, not unset: the user's own chip comes back when the program exits.
+    #[test]
+    fn the_alternate_screen_masks_the_gutter_without_touching_the_setting() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        // Set explicitly rather than trusting the defaults: `Renderer::new` loads the
+        // real settings file, and a developer with passes switched off would otherwise
+        // see this test pass without ever exercising the mask.
+        renderer.motion_enabled = true;
+        renderer.flags_mask = fx::ALL;
+        assert_ne!(
+            renderer.uniforms().flags_mask & fx::BLOCKS,
+            0,
+            "the gutter is on off the alternate screen"
+        );
+
+        renderer.layout.chrome = Chrome { dock: false, alt: true };
+        assert_eq!(
+            renderer.uniforms().flags_mask & fx::BLOCKS,
+            0,
+            "the gutter must not overprint column zero"
+        );
+        assert_ne!(
+            renderer.flags_mask & fx::BLOCKS,
+            0,
+            "the user's own settings.fx.blocks chip must survive"
+        );
+    }
+
+    /// The old `sync_dock_band` recovered the reserved state by measuring `chrome_bottom`
+    /// back out. Two independent axes leave no signature one distance can carry, so the
+    /// contract is now an equality against the mode the layout was built with.
+    #[test]
+    fn sync_chrome_rebuilds_until_the_layout_matches_what_the_session_wants() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        // `Renderer::new` builds a 1x1 placeholder layout, so give it a real window
+        // first — otherwise every row count below is clamped to one.
+        renderer.resize(1600.0, 1000.0, 2.0);
+        // No session attached, so nothing owns the input and nothing owns the screen.
+        assert_eq!(
+            renderer.chrome_wanted(),
+            Chrome::PLAIN,
+            "a renderer with no session wants neither band"
+        );
+        // Put it in the state a live session starts in, which is not what it wants.
+        let session_layout = {
+            let atlas = renderer.atlas();
+            GridLayout::session(&atlas, 1600.0, 1000.0, Chrome::SESSION, renderer.ui_zoom)
+        };
+        renderer.layout = session_layout;
+        let before = renderer.layout.rows;
+
+        renderer.sync_chrome();
+
+        assert_eq!(
+            renderer.layout.chrome,
+            renderer.chrome_wanted(),
+            "sync_chrome left the layout disagreeing with the session"
+        );
+        assert!(renderer.layout.rows > before, "releasing the dock's band must add rows");
+
+        // Already in sync: the second call must be a no-op rather than a second regrid.
+        let rows = renderer.layout.rows;
+        renderer.sync_chrome();
+        assert_eq!(renderer.layout.rows, rows);
+    }
+
+    /// DECSET 1049 is the signal, and it is the only one that retires the padding.
+    #[test]
+    fn entering_the_alternate_screen_is_what_retires_the_padding() {
+        let a = mt_atlas::Atlas::new(
+            mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"),
+        );
+        let mut term = mt_core::Term::new(80, 24);
+        term.advance(b"\x1b[?1049h", 1000);
+        assert!(term.is_alternate_screen(), "1049h did not reach the term");
+        let alt = crate::grid::GridLayout::session(
+            &a,
+            1600.0,
+            1000.0,
+            Chrome {
+                dock: dock_owns_input(&term, SemanticPhase::Output),
+                alt: term.is_alternate_screen(),
+            },
+            1.0,
+        );
+        let idle =
+            crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+        assert!(alt.cols > idle.cols, "the program did not get the padding back");
+        assert!(alt.pad_x < alt.cell_w);
+
+        term.advance(b"\x1b[?1049l", 1000);
+        assert!(!term.is_alternate_screen(), "1049l did not restore the primary screen");
+        // And the geometry comes back exactly. Compared against a dockless layout rather
+        // than `idle`, so the dock axis cannot stand in for the padding axis here.
+        let back = crate::grid::GridLayout::session(
+            &a,
+            1600.0,
+            1000.0,
+            Chrome {
+                dock: dock_owns_input(&term, SemanticPhase::Output),
+                alt: term.is_alternate_screen(),
+            },
+            1.0,
+        );
+        let plain = crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::PLAIN, 1.0);
+        assert_eq!(
+            (back.cols, back.rows, back.pad_x),
+            (plain.cols, plain.rows, plain.pad_x),
+            "leaving the alternate screen must restore the geometry exactly"
+        );
+    }
+
+    /// The regression the whole design exists to prevent. `dock_owns_input` is false in
+    /// three situations and only one of them is the alternate screen; keying the padding
+    /// on it would make the window breathe on every command.
+    ///
+    /// A guard, not a red step: it holds before the alt branch exists and after. Its job
+    /// is to fail on a *later* edit that re-keys padding onto the dock flag.
+    #[test]
+    fn ordinary_output_stands_the_dock_down_but_not_the_padding() {
+        let a = mt_atlas::Atlas::new(
+            mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"),
+        );
+        let running = mt_core::Term::new(80, 24);
+        assert!(
+            !dock_owns_input(&running, SemanticPhase::Output),
+            "a command is running: the dock has no caret to draw"
+        );
+        assert!(!running.is_alternate_screen(), "and yet no program owns the screen");
+
+        let idle =
+            crate::grid::GridLayout::session(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0);
+        let output = crate::grid::GridLayout::session(
+            &a,
+            1600.0,
+            1000.0,
+            Chrome {
+                dock: dock_owns_input(&running, SemanticPhase::Output),
+                alt: running.is_alternate_screen(),
+            },
+            1.0,
+        );
+        assert_eq!(output.pad_x, idle.pad_x, "output must not move the window padding");
+        assert_eq!(output.cols, idle.cols, "nor the column count");
+        assert!(output.rows > idle.rows, "but the dock's band does come back as rows");
+    }
 
     #[test]
     fn feed_scissor_rounds_inward_and_never_reaches_chrome() {

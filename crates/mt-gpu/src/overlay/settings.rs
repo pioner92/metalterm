@@ -13,7 +13,7 @@
 //! It is an overlay rather than the window §1 asks for. That deviation, and why, is in
 //! the plan's §2.1.
 
-use mt_core::settings::{Apply, Field, Section, Settings, Value};
+use mt_core::settings::{Apply, Field, Section, Value};
 use mt_core::{THEMES, Theme};
 
 use crate::elements::kit::{Kit, Rect, Role, with_alpha};
@@ -103,7 +103,11 @@ struct Hit {
 }
 
 pub struct SettingsUi {
-    pub settings: Settings,
+    /// Shared with every terminal in the process — `SETTINGS.md` §1's "settings are the
+    /// application's". Borrowed for one statement at a time and never across a call: the
+    /// draw methods take `&mut self` and call each other, and a live `Ref` held over one
+    /// of those is a panic on that row type alone.
+    pub settings: crate::settings_store::SharedSettings,
     /// Index into [`rows`](Self::rows) — §9's `⇥` walks rows, not chip runs.
     focus: usize,
     rows: Vec<Field>,
@@ -120,17 +124,11 @@ pub struct SettingsUi {
     content_pt: f64,
 }
 
-impl Default for SettingsUi {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SettingsUi {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(settings: crate::settings_store::SharedSettings) -> Self {
         Self {
-            settings: Settings::load(),
+            settings,
             focus: 0,
             // §3: the sidebar is a filter over one scrolling document, so the rows are
             // one list in section order rather than five pages.
@@ -154,7 +152,7 @@ impl SettingsUi {
     pub fn opened(&mut self) {
         // §7: a change made in `$EDITOR` must be on screen without a restart. Opening is
         // the cheapest place to be sure of it.
-        self.settings.reload_if_changed();
+        self.settings.borrow_mut().reload_if_changed();
         self.focus = 0;
         self.scroll = 0.0;
     }
@@ -261,7 +259,7 @@ impl SettingsUi {
     /// press, or the previous or next theme card.
     fn nudge(&mut self, direction: i32) -> Option<Action> {
         let field = self.field(self.focus)?;
-        let value = self.settings.get(field);
+        let value = self.settings.borrow().get(field);
         let next = match control_of(field) {
             Control::Toggle => Value::Bool(direction > 0),
             Control::Cards => {
@@ -296,7 +294,7 @@ impl SettingsUi {
     fn activate(&mut self) -> Option<Action> {
         let field = self.field(self.focus)?;
         if matches!(control_of(field), Control::Toggle) {
-            let now = self.settings.get(field).as_bool().unwrap_or(false);
+            let now = self.settings.borrow().get(field).as_bool().unwrap_or(false);
             return Some(Action::Setting(Change {
                 field,
                 value: Value::Bool(!now),
@@ -332,7 +330,7 @@ impl SettingsUi {
             }
             Target::Toggle(field) => {
                 self.focus_field(field);
-                let now = self.settings.get(field).as_bool().unwrap_or(false);
+                let now = self.settings.borrow().get(field).as_bool().unwrap_or(false);
                 Some(Action::Setting(Change {
                     field,
                     value: Value::Bool(!now),
@@ -437,7 +435,7 @@ impl SettingsUi {
         let (nb, nl) = kit.text_metrics(controls::NOTE_PT, controls::WEIGHT_REGULAR);
         let note_y = panel.y + (height - nl) / 2.0 + nb;
         let faint = controls::text_tier(kit, Role::Dim, controls::tier::METADATA, opacity);
-        if let Some(path) = self.settings.path().map(|p| p.display().to_string()) {
+        if let Some(path) = self.settings.borrow().path().map(|p| p.display().to_string()) {
             kit.text(&path, [x, note_y], controls::NOTE_PT, controls::WEIGHT_REGULAR, faint);
         }
 
@@ -620,7 +618,7 @@ impl SettingsUi {
                 let height = self.card_grid_height(kit, width, scale);
                 self.note_extent(row, y, height, top, scale);
                 if y + height > top - height && y < bottom {
-                    let value = self.settings.get(field);
+                    let value = self.settings.borrow().get(field);
                     self.draw_cards(kit, &value, left, y, width, opacity, scale, row == self.focus);
                 }
                 y += height + gap;
@@ -735,7 +733,7 @@ impl SettingsUi {
         dense: bool,
         scale: f64,
     ) -> (f64, Vec<usize>) {
-        let value = self.settings.get(field);
+        let value = self.settings.borrow().get(field);
         let gap = controls::CHIP_GAP_PT * scale;
         // Motion holds its control at a fixed gutter; elsewhere the run is flush right and
         // already sized to fit, so only the gutter case can overflow.
@@ -796,8 +794,8 @@ impl SettingsUi {
         scale: f64,
     ) {
         let focused = index == self.focus;
-        let value = self.settings.get(field);
-        let invalid = self.settings.is_invalid(field);
+        let value = self.settings.borrow().get(field);
+        let invalid = self.settings.borrow().is_invalid(field);
         // The label stack centres on the *first* chip line, not on a run that wrapped —
         // a two-line run would otherwise push its own label out of line with its
         // neighbours'.
@@ -969,7 +967,7 @@ impl SettingsUi {
             Control::Slider => SLIDER_W_PT * scale,
             Control::Chips => {
                 let gap = controls::CHIP_GAP_PT * scale;
-                let value = self.settings.get(field);
+                let value = self.settings.borrow().get(field);
                 let mut total = 0.0;
                 for (label, choice) in choices(field) {
                     total += controls::chip_width(kit, label, choice == value, dense, scale) + gap;
@@ -1044,6 +1042,7 @@ impl SettingsUi {
 
         let path = self
             .settings
+            .borrow()
             .path()
             .map_or_else(|| String::from("~/.config/metalterm/settings.toml"), |p| {
                 p.display().to_string()
@@ -1309,9 +1308,13 @@ pub fn theme_for(value: &Value) -> Theme {
 mod tests {
     use super::*;
 
+    /// A screen over a `Settings` of its own, not the process store: these tests assert on
+    /// values they write, and the store is shared with whatever else the binary ran.
     fn ui() -> SettingsUi {
         SettingsUi {
-            settings: Settings::default(),
+            settings: std::rc::Rc::new(std::cell::RefCell::new(
+                mt_core::settings::Settings::default(),
+            )),
             focus: 0,
             rows: Section::ALL
                 .iter()
@@ -1558,10 +1561,11 @@ mod tests {
         ui.focus_field(Field::Intensity);
         for _ in 0..100 {
             if let Some(Action::Setting(change)) = ui.nudge(1) {
-                ui.settings.set(change.field, &change.value);
+                ui.settings.borrow_mut().set(change.field, &change.value);
             }
         }
-        assert_eq!(ui.settings.get(Field::Intensity).as_float(), Some(1.8));
+        let intensity = ui.settings.borrow().get(Field::Intensity).as_float();
+        assert_eq!(intensity, Some(1.8));
     }
 
     #[test]

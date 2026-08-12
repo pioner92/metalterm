@@ -117,22 +117,16 @@ pub struct Overlay {
     revision: u64,
 }
 
-impl Default for Overlay {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Overlay {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(settings: crate::settings_store::SharedSettings) -> Self {
         Self {
             kind: Kind::None,
             phase: 0.0,
             closing: false,
             pending: Kind::None,
             palette: Palette::new(),
-            settings: SettingsUi::new(),
+            settings: SettingsUi::new(settings),
             find: FindUi::new(),
             revision: 1,
         }
@@ -505,9 +499,17 @@ fn contains(rect: Rect, point: [f64; 2]) -> bool {
 mod tests {
     use super::*;
 
+    /// An overlay over a `Settings` of its own. These tests never read a value, but the
+    /// process store would tie them to whatever else the binary ran.
+    fn overlay() -> Overlay {
+        Overlay::new(std::rc::Rc::new(std::cell::RefCell::new(
+            mt_core::settings::Settings::default(),
+        )))
+    }
+
     #[test]
     fn opening_the_same_surface_twice_closes_it() {
-        let mut overlay = Overlay::new();
+        let mut overlay = overlay();
         overlay.toggle(Kind::Palette);
         assert!(overlay.has_focus());
         overlay.toggle(Kind::Palette);
@@ -518,7 +520,7 @@ mod tests {
     /// during the fade types into the shell rather than into a ghost.
     #[test]
     fn a_closing_panel_owns_no_keys() {
-        let mut overlay = Overlay::new();
+        let mut overlay = overlay();
         overlay.toggle(Kind::Palette);
         overlay.close();
         assert!(overlay.is_visible(), "it is still on screen");
@@ -530,7 +532,7 @@ mod tests {
     /// The fade is 140 ms, and it finishes.
     #[test]
     fn the_open_curve_settles_within_its_duration() {
-        let mut overlay = Overlay::new();
+        let mut overlay = overlay();
         overlay.toggle(Kind::Palette);
         let mut elapsed = 0.0;
         while overlay.advance(1.0 / 120.0) {
@@ -547,7 +549,7 @@ mod tests {
     /// `esc` always means "back to the session".
     #[test]
     fn opening_the_other_surface_swaps_through_a_close() {
-        let mut overlay = Overlay::new();
+        let mut overlay = overlay();
         overlay.toggle(Kind::Palette);
         while overlay.advance(1.0 / 120.0) {}
         overlay.toggle(Kind::Settings);
@@ -561,7 +563,7 @@ mod tests {
     /// §6.2. An unhandled chord closes the palette *and* is delivered to the session.
     #[test]
     fn an_unhandled_chord_closes_and_passes_through() {
-        let mut overlay = Overlay::new();
+        let mut overlay = overlay();
         overlay.toggle(Kind::Palette);
         let mods = Mods {
             control: true,
