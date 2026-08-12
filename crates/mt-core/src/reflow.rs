@@ -64,6 +64,15 @@ pub struct ReflowMap {
     new_cols: u16,
     /// For each old row, where its column 0 landed: (new row offset, new column).
     starts: Vec<(u32, u16)>,
+    /// Where a row's walk restarts partway through it: (old row, old column, new row
+    /// offset, new column), in increasing order.
+    ///
+    /// A row's own anchor only describes the columns that sit a fixed distance from it,
+    /// and a wide character breaks that: a pair too wide for the rest of the row leaves
+    /// a column empty, and one too wide for *any* row at the new width takes two source
+    /// columns and no output column at all. Either way the columns after it need an
+    /// anchor of their own. Empty for a row of narrow cells, which is nearly all of them.
+    breaks: Vec<(u32, u16, u32, u16)>,
 }
 
 impl ReflowMap {
@@ -73,19 +82,38 @@ impl ReflowMap {
     /// bounded pass work: the history above the window was not touched, so its lines
     /// keep their numbers.
     ///
-    /// A wide pair vacating the last column of a row can shift the answer by one column.
-    /// That is cosmetic — the consumers are a prompt's start column and an object's
-    /// anchor — and exactness would mean storing a position per cell rather than per row.
+    /// Every column the rewrap actually emitted answers with where it put it: an anchor
+    /// is recorded at each row's start and again wherever a wide character restarted the
+    /// walk mid-row, so the shift a wide pair causes cannot accumulate across a row.
+    ///
+    /// What stays approximate is a column that was never emitted — one past the trailing
+    /// blanks the row was trimmed to, or the inside of a pair that could not fit the new
+    /// width — which extrapolates from the nearest anchor and can land a column or two
+    /// off. That is cosmetic, the consumers being a prompt's start column and an object's
+    /// anchor, and closing it would mean storing a position per cell rather than per
+    /// anchor.
     #[must_use]
     pub fn point(&self, line: u64, col: u16) -> (u64, u16) {
         let Some(index) = line.checked_sub(self.base_old) else {
             return (line, col);
         };
-        let Some(&(row, start_col)) = self.starts.get(index as usize) else {
+        let Some(&(mut row, mut anchor_col)) = self.starts.get(index as usize) else {
             return (line, col);
         };
+        // The row's own anchor governs, unless a mid-row break sits at or before `col`.
+        // Breaks are pushed in increasing (row, column) order, so the last one at or
+        // before the query is the one that covers it — and it has to belong to *this*
+        // row, or a row without breaks would borrow an earlier row's.
+        let mut anchored_at = 0;
+        let key = (index as u32, col);
+        let at = self.breaks.partition_point(|&(r, c, _, _)| (r, c) <= key);
+        if let Some(&(r, c, new_row, new_col)) = at.checked_sub(1).and_then(|i| self.breaks.get(i))
+            && r == key.0
+        {
+            (anchored_at, row, anchor_col) = (c, new_row, new_col);
+        }
         let cols = u32::from(self.new_cols.max(1));
-        let offset = u32::from(start_col) + u32::from(col);
+        let offset = u32::from(anchor_col) + u32::from(col.saturating_sub(anchored_at));
         (
             self.base_new + u64::from(row) + u64::from(offset / cols),
             (offset % cols) as u16,
@@ -113,6 +141,9 @@ pub(crate) fn rewrap(
     let width = usize::from(new_cols);
     let mut out: Vec<OutRow> = Vec::new();
     let mut starts: Vec<(u32, u16)> = Vec::with_capacity(rows.len());
+    // Stays empty unless a wide character actually breaks a row's walk, so narrow
+    // content pays one unallocated `Vec` for this.
+    let mut breaks: Vec<(u32, u16, u32, u16)> = Vec::new();
 
     let default_fg = rows
         .iter()
@@ -174,9 +205,22 @@ pub(crate) fn rewrap(
                     // but `new_cols.max(1)` above makes width 1 a contract-valid input.
                     debug_assert!(wide);
                     i += if i + 1 < source.cells.len() { 2 } else { 1 };
+                    // Two source columns that cost no output column: what follows no
+                    // longer sits a fixed distance from this row's anchor, so it gets
+                    // one here — at the column the walk resumes from, where it stands.
+                    breaks.push((
+                        (start + n) as u32,
+                        i as u16,
+                        (out.len() - 1) as u32,
+                        col as u16,
+                    ));
                     continue;
                 }
                 if col + need > width {
+                    // A pair that will not fit the rest of the row vacates a column and
+                    // needs an anchor; a plain wrap off the end of a full row wastes
+                    // nothing and stays linear from the one the row already has.
+                    let vacated = col < width;
                     out.last_mut().expect("a row is always open").wrapped = true;
                     out.push(OutRow {
                         cells: vec![Cell::blank(default_fg); width],
@@ -185,6 +229,9 @@ pub(crate) fn rewrap(
                         from: vec![NO_SOURCE; width],
                     });
                     col = 0;
+                    if vacated {
+                        breaks.push(((start + n) as u32, i as u16, (out.len() - 1) as u32, 0));
+                    }
                 }
                 let target = out.last_mut().expect("a row is always open");
                 target.cells[col] = cell;
@@ -208,11 +255,17 @@ pub(crate) fn rewrap(
         }
     }
 
+    // The walk only ever moves forward, so this holds by construction — asserted because
+    // `point()` binary-searches it, and an unsorted entry would misplace content quietly
+    // rather than fail.
+    debug_assert!(breaks.is_sorted_by_key(|&(row, col, _, _)| (row, col)));
+
     let map = ReflowMap {
         base_old,
         base_new,
         new_cols,
         starts,
+        breaks,
     };
     (out, map)
 }
@@ -239,6 +292,23 @@ mod tests {
             marks: None,
             wrapped,
         }
+    }
+
+    /// Where the rewrap actually put source `(row, col)`, read back from `from`.
+    ///
+    /// The ground truth [`ReflowMap::point`] is approximating: `from` is written per
+    /// output cell as the rewrap lays it down, so it cannot drift the way an anchor can.
+    fn landed_at(out: &[OutRow], row: usize, col: usize) -> (u64, u16) {
+        let want = pack_source(row, col);
+        out.iter()
+            .enumerate()
+            .find_map(|(r, o)| {
+                o.from
+                    .iter()
+                    .position(|&f| f == want)
+                    .map(|c| (r as u64, c as u16))
+            })
+            .expect("the cell was emitted somewhere")
     }
 
     fn text_of(out: &OutRow) -> String {
@@ -403,7 +473,7 @@ mod tests {
         cells[1].flags |= flags::WIDE;
         cells[2].flags |= flags::WIDE_TRAIL;
         cells[3].ch = 'b';
-        let (out, _) = rewrap(&[src(&cells, false)], 1, 0, 0);
+        let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0);
         assert_eq!(out.len(), 2, "'a' and 'b' survive, one per row");
         assert_eq!(out[0].cells[0].ch, 'a');
         assert_eq!(out[1].cells[0].ch, 'b');
@@ -413,6 +483,84 @@ mod tests {
             out[0].wrapped,
             "the dropped pair still ends the row, same as an overflow"
         );
+        // The map has to agree with `from`: the drop is two source columns that cost no
+        // output column, and the old formula answered (3, 0) for a two-row rewrap.
+        assert_eq!(map.point(0, 3), landed_at(&out, 0, 3));
+        assert_eq!(map.point(0, 3), (1, 0));
+    }
+
+    #[test]
+    fn point_stays_correct_across_two_wide_pair_wastes_in_one_row() {
+        // Two wide pairs placed so each straddles a wrap boundary at width 3: the first
+        // vacates column 2 of the first output row, the second vacates column 2 of the
+        // next. Both sit before the queried columns, so one anchor per source row
+        // under-counts twice and the error leaves the documented ±1 behind.
+        let mut cells = row("ab中 文 de", 8);
+        cells[2].flags |= flags::WIDE;
+        cells[3].flags |= flags::WIDE_TRAIL;
+        cells[4].flags |= flags::WIDE;
+        cells[5].flags |= flags::WIDE_TRAIL;
+        let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0);
+        assert_eq!(out.len(), 4);
+        assert_eq!(text_of(&out[0]), "ab", "the pair could not fit beside 'ab'");
+
+        // 'd' sits past both wastes: the old formula answered (2, 0), two columns short.
+        assert_eq!(map.point(0, 6), landed_at(&out, 0, 6));
+        assert_eq!(map.point(0, 6), (2, 2));
+        // 'e' compounds past the row's end: the old formula answered (2, 1) — not a
+        // column off, a *row* off.
+        assert_eq!(map.point(0, 7), landed_at(&out, 0, 7));
+        assert_eq!(map.point(0, 7), (3, 0));
+        // A line past the mapped span still answers with itself, waste anchors or not.
+        assert_eq!(map.point(9, 1), (9, 1));
+    }
+
+    #[test]
+    fn one_wide_pair_per_row_tightens_without_moving_its_neighbours() {
+        // The regression guard for the fix itself: the single-waste case is where the
+        // ±1 was documented, so nothing before the waste may move and the column after
+        // it may only get *closer* to where the cell actually landed.
+        let mut cells = row("ab中 c", 5);
+        cells[2].flags |= flags::WIDE;
+        cells[3].flags |= flags::WIDE_TRAIL;
+        let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0);
+        // Before the waste: identical to the old linear answer, to the column.
+        assert_eq!(map.point(0, 0), (0, 0));
+        assert_eq!(map.point(0, 1), (0, 1));
+        assert_eq!(map.point(0, 2), landed_at(&out, 0, 2), "the pair's own lead");
+        // After it: the old formula answered (1, 1), the cosmetic ±1. The anchor taken
+        // at the waste makes it exact — the bound tightened rather than moving.
+        assert_eq!(map.point(0, 4), landed_at(&out, 0, 4));
+        assert_eq!(map.point(0, 4), (1, 2));
+    }
+
+    #[test]
+    fn a_waste_anchor_does_not_leak_into_the_next_source_row() {
+        // The way this fix could misplace content: a mid-row anchor answering for a row
+        // that never had one. Row 1 is its own logical line and must use its own start.
+        let mut cells = row("ab中 c", 5);
+        cells[2].flags |= flags::WIDE;
+        cells[3].flags |= flags::WIDE_TRAIL;
+        let next = row("xyz", 3);
+        let (out, map) = rewrap(&[src(&cells, false), src(&next, false)], 3, 0, 0);
+        assert_eq!(map.point(1, 2), landed_at(&out, 1, 2));
+        assert_eq!(map.point(1, 2), (2, 2));
+    }
+
+    #[test]
+    fn a_dropped_wide_pair_does_not_drag_the_map_off_its_row() {
+        // The width-1 guard drops a pair that fits no row at all: it consumes two source
+        // columns and no output column, so a walk from the row's own anchor over-counts
+        // by two. Here the drop is at column 0, so no wrap follows to absorb it.
+        let mut cells = row("漢 b", 3);
+        cells[0].flags |= flags::WIDE;
+        cells[1].flags |= flags::WIDE_TRAIL;
+        let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cells[0].ch, 'b');
+        // The old formula answered (2, 0): two rows below the one row that exists.
+        assert_eq!(map.point(0, 2), landed_at(&out, 0, 2));
+        assert_eq!(map.point(0, 2), (0, 0));
     }
 
     #[test]
