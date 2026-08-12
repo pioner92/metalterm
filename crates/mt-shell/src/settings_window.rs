@@ -30,6 +30,7 @@ use objc2_quartz_core::{
 };
 
 use mt_gpu::Renderer;
+use mt_gpu::grid::UI_BASE_SCALE;
 
 use crate::view::{configure_layer, current_time, display_frame_delta, guard};
 
@@ -37,11 +38,40 @@ use crate::view::{configure_layer, current_time, display_frame_delta, guard};
 ///
 /// A maximum as well as a default: the content column is
 /// `repeat(auto-fit, minmax(300px, 1fr))`, so a window dragged wider would keep adding
-/// columns past the layout the design specifies. The panel could not exceed this and the
-/// window must not either.
-const DEFAULT_SIZE: NSSize = NSSize::new(1180.0, 800.0);
+/// columns past the layout the design specifies.
+///
+/// **In the design's own units, not in points.** See [`content_box`].
+const DESIGN_SIZE: NSSize = NSSize::new(1180.0, 800.0);
 /// The sidebar's 196 pt plus one 300 pt cell and the content padding, rounded up.
-const MIN_SIZE: NSSize = NSSize::new(640.0, 420.0);
+const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
+
+/// The window's content box in points, for a UI scale.
+///
+/// The screen draws every measurement at `zoom × UI_BASE_SCALE`, so a box fixed in points
+/// shows *less* of §2's layout the further the user zooms in. Measured at a 1180 × 800
+/// point window: 667 of §2's 800 points at 1.0×, 513 at 1.3× — and the content grid had
+/// collapsed from two columns to one by 1.15×, doubling the document's length. Sizing the
+/// box in the same units the content is drawn in keeps the amount of layout constant and
+/// lets the window grow instead of the layout shrinking.
+///
+/// Clamped to the screen: at 1.3× the box wants 1841 points of width, which no laptop
+/// panel has. There the layout gives a column back, and that is the honest outcome — the
+/// alternative is a window that does not fit on screen.
+fn content_box(zoom: f64, screen: Option<&NSScreen>) -> (NSSize, NSSize) {
+    let units = zoom * UI_BASE_SCALE;
+    let visible = screen.map_or(NSSize::new(f64::MAX, f64::MAX), |s| s.visibleFrame().size);
+    let max = NSSize::new(
+        (DESIGN_SIZE.width * units).min(visible.width),
+        (DESIGN_SIZE.height * units).min(visible.height),
+    );
+    // Never above `max`: AppKit takes a minimum larger than the maximum literally and the
+    // window becomes unresizable at the wrong size.
+    let min = NSSize::new(
+        (DESIGN_MIN.width * units).min(max.width),
+        (DESIGN_MIN.height * units).min(max.height),
+    );
+    (min, max)
+}
 
 thread_local! {
     /// The one settings window. `⌘,` focuses it rather than opening a second: a screen
@@ -60,7 +90,7 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     };
     // The window is not on screen yet, so take the main screen's scale, as `app::run`
     // does. `viewDidChangeBackingProperties` corrects it if it lands elsewhere.
-    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |screen| screen.backingScaleFactor());
+    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
     let mut renderer = match Renderer::new(ctx, scale) {
         Ok(renderer) => renderer,
         Err(error) => {
@@ -70,7 +100,9 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     };
     renderer.become_settings_screen();
 
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
+    let screen = NSScreen::mainScreen(mtm);
+    let (min, max) = content_box(renderer.ui_zoom, screen.as_deref());
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), max);
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -88,8 +120,8 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
     // title on top of it is the same window saying its name twice.
     window.setTitle(&NSString::from_str(""));
     window.setTitlebarAppearsTransparent(true);
-    window.setContentMinSize(MIN_SIZE);
-    window.setContentMaxSize(DEFAULT_SIZE);
+    window.setContentMinSize(min);
+    window.setContentMaxSize(max);
     // Never a tab: it is not a terminal, and joining that group would put a settings
     // screen behind a terminal's tab bar.
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
