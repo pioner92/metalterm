@@ -1105,7 +1105,6 @@ impl Renderer {
                     self.show_element(element.name(), now);
                 }
             }
-            Action::OpenSettings => self.overlay.toggle(overlay::Kind::Settings),
             Action::Find(what) => self.apply_find(what, now),
             Action::ClosePalette => self.overlay.close(),
             Action::ScrollToTop => {
@@ -1751,12 +1750,12 @@ impl Renderer {
                 if let Ok(list) = std::env::var("MT_SUBSTITUTE") {
                     self.allowed = detect::Allowed::from_list(&list);
                 }
-                // `MT_OVERLAY=palette|settings` opens a panel at startup, the same
-                // bring-up path as `MT_INPUT`: the overlay is keyboard-driven, and there
-                // is otherwise no way to see one from a headless run.
+                // `MT_OVERLAY=palette|find` opens a panel at startup, the same bring-up
+                // path as `MT_INPUT`: the overlay is keyboard-driven, and there is
+                // otherwise no way to see one from a headless run. Settings left this
+                // list when it became a window — `MT_SETTINGS_WINDOW=1` opens that.
                 match std::env::var("MT_OVERLAY").as_deref() {
                     Ok("palette") => self.overlay.toggle(overlay::Kind::Palette),
-                    Ok("settings") => self.overlay.toggle(overlay::Kind::Settings),
                     Ok("find") => self.overlay.toggle(overlay::Kind::Find),
                     Ok(other) => eprintln!("metalterm: no overlay named `{other}`"),
                     Err(_) => {}

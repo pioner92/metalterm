@@ -136,6 +136,26 @@ fn a_settings_screen_draws_no_terminal_chrome() {
     );
 }
 
+/// §4's palette row still opens the screen — that requirement is the whole reason the
+/// screen was an overlay in the first place. It comes back as a `ShellAction` now, because
+/// opening a window is something only the window layer can do.
+#[test]
+fn the_palette_asks_the_window_to_open_settings() {
+    let Some(Harness { mut renderer, .. }) = harness("opensettings") else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.toggle_overlay(overlay::Kind::Palette, 0.0);
+    type_query(&mut renderer, "open settings");
+    let (outcome, shell) = renderer.overlay_key(Key::Enter, Mods::default(), 0.0);
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    assert_eq!(
+        shell,
+        Some(overlay::ShellAction::OpenSettings),
+        "the palette handled it itself instead of asking the window"
+    );
+}
+
 /// The drawn titlebar clears the real close/minimise/zoom buttons.
 ///
 /// §2 drew the panel with no buttons in it, so its 16 pt left pad put the word "settings"
@@ -414,17 +434,15 @@ fn resetting_a_section_removes_its_keys() {
     renderer.overlay_key(Key::Enter, Mods::default(), 0.0);
     assert!(std::fs::read_to_string(&path).unwrap().contains("orchid"));
 
-    renderer.toggle_overlay(overlay::Kind::Settings, 0.0);
-    // The swap runs the first panel's close curve out before the second opens.
-    for _ in 0..64 {
-        renderer.advance_overlay(1.0 / 120.0, 0.0);
-    }
+    // Through the screen, not the overlay: there is no swap and no close curve to run
+    // out any more, because the screen is a window of its own.
+    renderer.become_settings_screen();
     let mods = Mods {
         command: true,
         shift: true,
         ..Mods::default()
     };
-    let (outcome, _) = renderer.overlay_key(Key::Char('r'), mods, 0.0);
+    let outcome = renderer.settings_key(Key::Char('r'), mods, 0.0);
     assert_eq!(outcome, KeyOutcome::Consumed);
 
     let written = std::fs::read_to_string(&path).unwrap();

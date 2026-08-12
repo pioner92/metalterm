@@ -937,6 +937,13 @@ impl TerminalView {
             }
             ShellAction::Copy => self.copy_selection(),
             ShellAction::Paste => self.paste_clipboard(),
+            // §4's palette row. The requirement that once made settings an overlay, now
+            // met by the shell opening the window the spec asked for.
+            ShellAction::OpenSettings => {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::settings_window::open_or_focus(mtm);
+                }
+            }
         }
     }
 
@@ -1095,16 +1102,18 @@ impl TerminalView {
             return;
         }
 
-        // `⌘⇧P` and `⌘,` before anything else, including before the open panel: they are
+        // `⌘⇧P` and `⌘F` before anything else, including before the open panel: they are
         // how it closes as well as how it opens.
+        //
+        // `⌘,` is not here any more. Settings is a window, and the menu owns that chord —
+        // it has to, because a chord handled in this method is unreachable the moment a
+        // window that is not a terminal becomes key.
         //
         // `COMMAND_PALETTE.md` §6.2 gives `⌘K` to the palette. Here it clears, because
         // that is the binding people arrive with, and the palette takes `⌘⇧P`.
         if mods.command && !mods.control && !mods.option {
             let kind = if mods.shift && chars.eq_ignore_ascii_case("p") {
                 Some(mt_gpu::OverlayKind::Palette)
-            } else if !mods.shift && chars == "," {
-                Some(mt_gpu::OverlayKind::Settings)
             } else if !mods.shift && chars.eq_ignore_ascii_case("f") {
                 // `⌘F` — the find panel. Same toggle path as the other two, so a second
                 // press closes it.

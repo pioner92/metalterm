@@ -22,11 +22,11 @@ use super::controls;
 use super::palette::swatches;
 use super::{Action, Key, KeyOutcome, Mods};
 
-/// §2's window, as a panel. Capped so it never grows past the design's own frame.
-/// §2: the window is capped at 1180 × 800.
-const PANEL_MAX_W_PT: f64 = 1180.0;
-const PANEL_MAX_H_PT: f64 = 800.0;
-const PANEL_INSET_PT: f64 = 16.0;
+/// The corner the body is drawn with, matching the window's own.
+///
+/// §2's 1180 × 800 cap left with the panel: it is the window's `contentMaxSize` now
+/// (`mt-shell::settings_window`), because a window is sized by its frame rather than by a
+/// rect it centres inside a viewport.
 const PANEL_RADIUS_PT: f64 = 15.0;
 
 /// §2's metrics, as the reference sets them.
@@ -385,10 +385,6 @@ impl SettingsUi {
     pub(crate) fn scroll(&mut self, lines: f64) {
         let max = (self.content_pt - self.window_pt).max(0.0);
         self.scroll = (self.scroll - lines * MIN_TARGET_PT).clamp(0.0, max);
-    }
-
-    pub(super) fn advance(&mut self, _dt: f64) -> bool {
-        false
     }
 
     // ---- drawing ------------------------------------------------------------
@@ -1071,19 +1067,6 @@ impl SettingsUi {
             controls::WEIGHT_REGULAR,
             with_alpha(kit.theme().f2(), opacity as f32),
         );
-    }
-}
-
-/// Where the screen sits, device pixels.
-#[must_use]
-pub fn panel_rect(viewport: [f64; 2], scale: f64) -> Rect {
-    let width = (PANEL_MAX_W_PT * scale).min(viewport[0] - 2.0 * PANEL_INSET_PT * scale);
-    let height = (PANEL_MAX_H_PT * scale).min(viewport[1] - 2.0 * PANEL_INSET_PT * scale);
-    Rect {
-        x: ((viewport[0] - width) / 2.0).round(),
-        y: ((viewport[1] - height) / 2.0).round(),
-        w: width.max(320.0 * scale),
-        h: height.max(240.0 * scale),
     }
 }
 
