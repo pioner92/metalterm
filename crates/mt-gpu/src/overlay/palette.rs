@@ -132,10 +132,30 @@ struct Ranked {
     cells: (u32, u32),
 }
 
+/// What a header in the drawn list names.
+///
+/// `Recent` is deliberately not a [`Scope`]: `rank` falls back to matching the query
+/// against `scope.label()` (§5), which would make `recent` typeable and give every command
+/// two scopes; and `Scope::ORDER` is §4's fixed contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Recent,
+    Scope(Scope),
+}
+
+impl Group {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "RECENT",
+            Self::Scope(scope) => scope.label(),
+        }
+    }
+}
+
 /// A line in the drawn list: either a group header or a result row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Line {
-    Header(Scope),
+    Header(Group),
     Row(usize),
 }
 
@@ -153,6 +173,11 @@ pub struct Palette {
     counter: String,
     /// A decaying use counter per command, persisted between runs.
     recency: Vec<f32>,
+    /// When each command last ran, unix seconds with fractions; `0.0` means never. A
+    /// second signal from `recency`, which is a decayed *frequency* — a command run twenty
+    /// times last week outranks one run five minutes ago, and the `RECENT` block wants the
+    /// opposite.
+    used_at: Vec<f64>,
     /// First visible line, for a list longer than the panel.
     scroll: usize,
     /// A destructive row waiting for its second `⏎`, and when the offer expires.
@@ -184,8 +209,8 @@ impl Palette {
     #[must_use]
     pub fn new() -> Self {
         let commands = catalogue();
-        let recency = load_recency(&commands);
-        Self::with_recency(commands, recency, true)
+        let (recency, used_at) = load_recency(&commands);
+        Self::with_recency(commands, recency, used_at, true)
     }
 
     /// A palette that reads and writes no file. For tests, and for any caller that wants
@@ -194,10 +219,16 @@ impl Palette {
     pub fn in_memory() -> Self {
         let commands = catalogue();
         let recency = vec![0.0; commands.len()];
-        Self::with_recency(commands, recency, false)
+        let used_at = vec![0.0; commands.len()];
+        Self::with_recency(commands, recency, used_at, false)
     }
 
-    fn with_recency(commands: Vec<Command>, recency: Vec<f32>, persist: bool) -> Self {
+    fn with_recency(
+        commands: Vec<Command>,
+        recency: Vec<f32>,
+        used_at: Vec<f64>,
+        persist: bool,
+    ) -> Self {
         let mut palette = Self {
             commands,
             query: String::new(),
@@ -208,6 +239,7 @@ impl Palette {
             ease: RowEase::at(0.0),
             counter: String::new(),
             recency,
+            used_at,
             scroll: 0,
             confirm: None,
             ranked_for: String::from("\u{0}"),
@@ -345,6 +377,7 @@ impl Palette {
 
         self.lines.clear();
         if headers {
+            self.push_recent();
             for scope in Scope::ORDER {
                 let mut taken = 0;
                 for (position, ranked) in self.ranked.iter().enumerate() {
@@ -352,7 +385,7 @@ impl Palette {
                         continue;
                     }
                     if taken == 0 {
-                        self.lines.push(Line::Header(scope));
+                        self.lines.push(Line::Header(Group::Scope(scope)));
                     }
                     self.lines.push(Line::Row(position));
                     taken += 1;
@@ -369,6 +402,46 @@ impl Palette {
         let _ = write!(self.counter, "{total} of {}", self.commands.len());
         self.select(self.first_row(), true, 0.0);
         self.scroll = 0;
+    }
+
+    /// The `RECENT` block: up to three commands, most-recently-run first, above §4's fixed
+    /// scope order.
+    ///
+    /// A departure from §6.4, asked for directly. It is gated on an empty query because §5
+    /// says recency never overrides a materially better match, and an empty query is the
+    /// only state with no match quality to override. Destructive commands are excluded
+    /// (§1.3, §6.3): the block exists so `⏎` can be pressed without reading the row.
+    fn push_recent(&mut self) {
+        if !self.query.is_empty() {
+            return;
+        }
+        // Three slots on the stack rather than a sorted `Vec`: this runs on the keystroke,
+        // and a list built to read three entries out of it would be freed in the same call.
+        let mut best = [(0.0f64, 0usize); MAX_ROWS_PER_GROUP];
+        let mut held = 0usize;
+        for (position, ranked) in self.ranked.iter().enumerate() {
+            let at = self.used_at[ranked.command];
+            if at <= 0.0 || self.commands[ranked.command].destructive {
+                continue;
+            }
+            if held == MAX_ROWS_PER_GROUP && at <= best[MAX_ROWS_PER_GROUP - 1].0 {
+                continue;
+            }
+            let mut slot = held.min(MAX_ROWS_PER_GROUP - 1);
+            while slot > 0 && best[slot - 1].0 < at {
+                best[slot] = best[slot - 1];
+                slot -= 1;
+            }
+            best[slot] = (at, position);
+            held = (held + 1).min(MAX_ROWS_PER_GROUP);
+        }
+        if held == 0 {
+            return;
+        }
+        self.lines.push(Line::Header(Group::Recent));
+        for (_, position) in &best[..held] {
+            self.lines.push(Line::Row(*position));
+        }
     }
 
     /// §6.3: a destructive command may not occupy row 0 unless the query is an exact
@@ -647,14 +720,16 @@ impl Palette {
         Some(self.commands[index].action.clone())
     }
 
-    /// §5's decaying counter. Everything ages a little, the used one gains a lot.
+    /// §5's decaying counter, plus the stamp the `RECENT` block reads. Everything ages a
+    /// little, the used one gains a lot — and records *when*.
     fn note_use(&mut self, index: usize) {
         for value in &mut self.recency {
             *value *= 0.92;
         }
         self.recency[index] += 1.0;
+        self.used_at[index] = now_unix();
         if self.persist {
-            save_recency(&self.commands, &self.recency);
+            save_recency(&self.commands, &self.recency, &self.used_at);
         }
     }
 
@@ -906,12 +981,12 @@ impl Palette {
                 continue;
             };
             match self.lines[index] {
-                Line::Header(scope) => {
+                Line::Header(group) => {
                     let (baseline, _) =
                         kit.text_metrics(controls::EYEBROW_PT, WEIGHT_MEDIUM);
                     controls::eyebrow(
                         kit,
-                        scope.label(),
+                        group.label(),
                         left + ROW_PAD_X_PT * scale,
                         box_.y + 5.0 * scale + baseline,
                         opacity,
@@ -1326,39 +1401,76 @@ fn recency_path() -> Option<std::path::PathBuf> {
     Some(mt_core::settings::config_dir()?.join("recency"))
 }
 
-/// Reads the decaying use counters. A missing, unreadable or malformed file means "no
-/// history yet" — a palette must open whatever the disk says.
-fn load_recency(commands: &[Command]) -> Vec<f32> {
-    let mut out = vec![0.0; commands.len()];
+/// Wall clock, not a per-process counter: recency is last-writer-wins across tabs, and two
+/// tabs' counters would disagree meaninglessly where two tabs' clocks agree. Fractions
+/// matter — two commands run inside one second must not tie.
+fn now_unix() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// Reads the decaying use counters and the last-run stamps. A missing, unreadable or
+/// malformed file means "no history yet" — a palette must open whatever the disk says.
+fn load_recency(commands: &[Command]) -> (Vec<f32>, Vec<f64>) {
+    let empty = || (vec![0.0; commands.len()], vec![0.0; commands.len()]);
     let Some(path) = recency_path() else {
-        return out;
+        return empty();
     };
     let Ok(text) = std::fs::read_to_string(path) else {
-        return out;
+        return empty();
     };
+    parse_recency(&text, commands)
+}
+
+/// The parse, without the file, so a round trip is testable without reaching into the
+/// developer's config directory.
+///
+/// Fields are read from the **right**. An `ELEMENT` key is a title and a title has spaces
+/// in it (§8), so the old `split_once(' ')` cut `show diff hunk 0.930` after `show` and
+/// dropped every element row on the floor — their recency never survived a restart.
+fn parse_recency(text: &str, commands: &[Command]) -> (Vec<f32>, Vec<f64>) {
+    let mut recency = vec![0.0; commands.len()];
+    let mut used_at = vec![0.0; commands.len()];
     for line in text.lines() {
-        let Some((id, value)) = line.split_once(' ') else {
+        let Some((head, last)) = line.trim_end().rsplit_once(' ') else {
             continue;
         };
-        let Ok(value) = value.trim().parse::<f32>() else {
+        let Ok(last) = last.parse::<f64>() else {
             continue;
+        };
+        // Three fields is `key recency used_at`; two is a file from before the stamp
+        // existed. A key with spaces looks like the first until its middle field fails to
+        // parse, which is how an old element line is recovered rather than dropped twice.
+        let (key, value, at) = match head.rsplit_once(' ') {
+            Some((key, middle)) => match middle.parse::<f32>() {
+                Ok(value) => (key, value, last),
+                Err(_) => (head, last as f32, 0.0),
+            },
+            None => (head, last as f32, 0.0),
         };
         // Elements and themes share an id space with their titles, so the title is the
         // key for those; `id` is the key for everything with a stable dotted one.
         for (index, command) in commands.iter().enumerate() {
-            if command.id == id || command.title == id {
-                out[index] = value;
+            if command.id == key || command.title == key {
+                recency[index] = value;
+                used_at[index] = at;
             }
         }
     }
-    out
+    (recency, used_at)
 }
 
-fn save_recency(commands: &[Command], recency: &[f32]) {
+fn save_recency(commands: &[Command], recency: &[f32], used_at: &[f64]) {
     let Some(path) = recency_path() else { return };
+    let _ = mt_core::settings::write_atomic(&path, &format_recency(commands, recency, used_at));
+}
+
+/// The serialise half of [`parse_recency`], split out for the same reason.
+fn format_recency(commands: &[Command], recency: &[f32], used_at: &[f64]) -> String {
     let mut text = String::new();
-    for (command, value) in commands.iter().zip(recency) {
-        if *value < 0.01 {
+    for ((command, value), at) in commands.iter().zip(recency).zip(used_at) {
+        if *value < 0.01 && *at <= 0.0 {
             continue;
         }
         let key = if command.id == "element" {
@@ -1366,9 +1478,9 @@ fn save_recency(commands: &[Command], recency: &[f32]) {
         } else {
             command.id
         };
-        let _ = writeln!(text, "{key} {value:.3}");
+        let _ = writeln!(text, "{key} {value:.3} {at:.3}");
     }
-    let _ = mt_core::settings::write_atomic(&path, &text);
+    text
 }
 
 #[cfg(test)]
@@ -1550,8 +1662,8 @@ mod tests {
             .lines
             .iter()
             .filter_map(|line| match line {
-                Line::Header(scope) => Some(*scope),
-                Line::Row(_) => None,
+                Line::Header(Group::Scope(scope)) => Some(*scope),
+                Line::Header(Group::Recent) | Line::Row(_) => None,
             })
             .collect();
         let mut sorted = headers.clone();
@@ -1559,19 +1671,30 @@ mod tests {
         assert_eq!(headers, sorted, "a group was re-ranked");
     }
 
-    /// §4: at most three rows per group once the result set spans more than three.
+    /// §4: at most three rows under any one header once the result set spans more than
+    /// three groups. Counted against the header above each row, not against the row's own
+    /// scope — a command in the `RECENT` block also appears in its group, and that second
+    /// appearance is not a fourth row of the group.
     #[test]
     fn a_broad_result_set_shows_three_rows_per_group() {
         let palette = Palette::in_memory();
-        let mut per_group = std::collections::BTreeMap::new();
+        let mut header = None;
+        let mut rows = 0usize;
         for line in &palette.lines {
-            if let Line::Row(position) = line {
-                let scope = palette.commands[palette.ranked[*position].command].scope;
-                *per_group.entry(scope).or_insert(0usize) += 1;
+            match line {
+                Line::Header(group) => {
+                    header = Some(*group);
+                    rows = 0;
+                }
+                Line::Row(_) => {
+                    rows += 1;
+                    assert!(
+                        rows <= MAX_ROWS_PER_GROUP,
+                        "{:?} showed {rows} rows",
+                        header.expect("a header above every row in a grouped list")
+                    );
+                }
             }
-        }
-        for (scope, count) in per_group {
-            assert!(count <= MAX_ROWS_PER_GROUP, "{scope:?} showed {count} rows");
         }
     }
 
@@ -1955,5 +2078,254 @@ mod tests {
             Some("fold the focused block"),
             "a saturated recency score outranked a prefix match"
         );
+    }
+
+    /// The block needs a header that is not a scope: `rank` matches the query against
+    /// scope names as a fallback (§5), so a `Recent` *scope* would be typeable and every
+    /// command would answer to two scopes.
+    #[test]
+    fn a_recent_header_is_not_a_scope() {
+        assert_eq!(Group::Recent.label(), "RECENT");
+        assert_eq!(Group::Scope(Scope::Session).label(), Scope::Session.label());
+        assert!(
+            !Scope::ORDER.iter().any(|scope| scope.label() == "RECENT"),
+            "`Recent` must stay out of `Scope`"
+        );
+    }
+
+    /// The block Alex asked for. A departure from §6.4 ("empty query | full catalogue,
+    /// grouped"), recorded in the design doc — the user's instruction wins.
+    ///
+    /// `settings.fx.bloom` is the deepest thing in the last group, so a stamp alone
+    /// lifting it to row 0 can only be the block doing it.
+    #[test]
+    fn the_last_command_run_leads_the_list() {
+        let mut palette = Palette::in_memory();
+        let index = palette
+            .commands
+            .iter()
+            .position(|c| c.id == "settings.fx.bloom")
+            .expect("a command");
+        palette.used_at[index] = 1_786_500_000.0;
+        palette.opened();
+
+        assert_eq!(palette.lines[0], Line::Header(Group::Recent));
+        assert_eq!(
+            palette.selected_command().map(|c| c.id),
+            Some("settings.fx.bloom"),
+            "the most recently run command did not lead the list"
+        );
+    }
+
+    /// Newest first, and never deeper than a group.
+    #[test]
+    fn the_recent_block_is_newest_first_and_capped() {
+        let mut palette = Palette::in_memory();
+        let ids = [
+            "settings.fx.bloom",
+            "blocks.previous",
+            "session.find",
+            "session.paste",
+        ];
+        for (offset, id) in ids.iter().enumerate() {
+            let index = palette
+                .commands
+                .iter()
+                .position(|c| c.id == *id)
+                .expect("a command");
+            palette.used_at[index] = 1_786_500_000.0 + offset as f64;
+        }
+        palette.opened();
+
+        let recent: Vec<&str> = palette.lines[1..=MAX_ROWS_PER_GROUP]
+            .iter()
+            .map(|line| match line {
+                Line::Row(position) => palette.commands[palette.ranked[*position].command].id,
+                Line::Header(_) => panic!("a header inside the block"),
+            })
+            .collect();
+        assert_eq!(
+            recent,
+            ["session.paste", "session.find", "blocks.previous"],
+            "the block is not newest-first"
+        );
+        assert_eq!(
+            palette.lines[MAX_ROWS_PER_GROUP + 1],
+            Line::Header(Group::Scope(Scope::Session)),
+            "the block must be exactly three rows deep"
+        );
+    }
+
+    /// §5: recency never overrides a materially better match, so the block is an
+    /// empty-query affordance and nothing else.
+    #[test]
+    fn a_typed_query_has_no_recent_block() {
+        let mut palette = Palette::in_memory();
+        let index = palette
+            .commands
+            .iter()
+            .position(|c| c.id == "settings.fx.bloom")
+            .expect("a command");
+        palette.used_at[index] = 1_786_500_000.0;
+        palette.opened();
+        type_query(&mut palette, "e");
+
+        // Without this the test would also pass from the flat branch — five results or
+        // fewer never reach `push_recent` at all, and the gate would go untested.
+        assert!(
+            palette.lines.iter().any(|l| matches!(l, Line::Header(_))),
+            "the fixture has to be a grouped list"
+        );
+        assert!(
+            !palette.lines.contains(&Line::Header(Group::Recent)),
+            "a query must be ranked on match quality alone"
+        );
+    }
+
+    /// A fresh install has no history, so it has today's list exactly.
+    #[test]
+    fn a_palette_with_no_history_has_no_block() {
+        let palette = Palette::in_memory();
+        assert!(!palette.lines.contains(&Line::Header(Group::Recent)));
+        assert_eq!(palette.lines[0], Line::Header(Group::Scope(Scope::Session)));
+    }
+
+    /// The block is laid over the catalogue, not carved out of it — which is what keeps
+    /// §6.4's "full catalogue, grouped" literally true below it.
+    ///
+    /// The counter is set as well as the stamp: without it `toggle selective bloom` is the
+    /// longest title in `SETTINGS` and would lose the group's three rows on the tie-break,
+    /// which would test the wrong thing.
+    #[test]
+    fn a_recent_command_still_appears_in_its_group() {
+        let mut palette = Palette::in_memory();
+        let index = palette
+            .commands
+            .iter()
+            .position(|c| c.id == "settings.fx.bloom")
+            .expect("a command");
+        palette.used_at[index] = 1_786_500_000.0;
+        palette.recency[index] = 100.0;
+        palette.opened();
+
+        let mut group = None;
+        let mut seen = Vec::new();
+        for line in &palette.lines {
+            match line {
+                Line::Header(header) => group = Some(*header),
+                Line::Row(position) => {
+                    if palette.ranked[*position].command == index {
+                        seen.push(group.expect("a header above every row"));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            [Group::Recent, Group::Scope(Scope::Settings)],
+            "a recent command must appear twice: in the block and in its group"
+        );
+    }
+
+    /// §1's third rule — the first row is safe to press blind — and §6.3. A block whose
+    /// whole purpose is `⏎` without looking is the last place a destructive command
+    /// belongs.
+    #[test]
+    fn a_destructive_command_never_enters_the_block() {
+        let mut palette = Palette::in_memory();
+        let clear = palette
+            .commands
+            .iter()
+            .position(|c| c.id == "session.clear")
+            .expect("a command");
+        assert!(
+            palette.commands[clear].destructive,
+            "the fixture must be destructive"
+        );
+        palette.used_at[clear] = 1_786_500_000.0;
+        palette.opened();
+        assert!(
+            !palette.lines.contains(&Line::Header(Group::Recent)),
+            "the only recent command was destructive, so there is no block at all"
+        );
+
+        // …and it is filtered, not merely suppressed: an older safe command still fills
+        // the block, and the newer destructive one does not push in above it.
+        let find = palette
+            .commands
+            .iter()
+            .position(|c| c.id == "session.find")
+            .expect("a command");
+        palette.used_at[find] = 1_786_499_000.0;
+        palette.opened();
+        assert_eq!(palette.lines[0], Line::Header(Group::Recent));
+        assert_eq!(
+            palette.selected_command().map(|c| c.id),
+            Some("session.find"),
+            "the block took the destructive command anyway"
+        );
+    }
+
+    /// The loader read `key value` with `split_once(' ')`, and an `ELEMENT` key *is* a
+    /// title — 2–4 words (§8) — so every element row was dropped on load.
+    #[test]
+    fn a_multi_word_key_survives_a_round_trip() {
+        let commands = catalogue();
+        let element = commands
+            .iter()
+            .position(|c| c.id == "element" && c.title.contains(' '))
+            .expect("a multi-word element title");
+        let mut recency = vec![0.0; commands.len()];
+        let mut used_at = vec![0.0; commands.len()];
+        recency[element] = 0.93;
+        used_at[element] = 1_786_500_000.5;
+
+        let text = format_recency(&commands, &recency, &used_at);
+        let (read_recency, read_used_at) = parse_recency(&text, &commands);
+        assert!(
+            (read_recency[element] - 0.93).abs() < 0.001,
+            "the counter was dropped: {text:?}"
+        );
+        assert!(
+            (read_used_at[element] - 1_786_500_000.5).abs() < 0.001,
+            "the timestamp was dropped: {text:?}"
+        );
+    }
+
+    /// A file written before `used_at` existed still loads — including the element lines
+    /// the old loader wrote correctly and then could never read back.
+    #[test]
+    fn a_two_field_file_from_an_older_build_still_loads() {
+        let commands = catalogue();
+        let dotted = commands
+            .iter()
+            .position(|c| c.id == "session.find")
+            .expect("session.find");
+        let element = commands
+            .iter()
+            .position(|c| c.id == "element" && c.title.contains(' '))
+            .expect("a multi-word element title");
+        let text = format!("session.find 0.500\n{} 0.250\n", commands[element].title);
+
+        let (recency, used_at) = parse_recency(&text, &commands);
+        assert!((recency[dotted] - 0.5).abs() < 0.001, "a dotted id was dropped");
+        assert!(
+            (recency[element] - 0.25).abs() < 0.001,
+            "an old element line has to be recovered, not dropped again"
+        );
+        assert_eq!(used_at[dotted], 0.0, "an old line means `never run`");
+    }
+
+    /// Running a command stamps the clock, which is what the `RECENT` block reads.
+    #[test]
+    fn running_a_command_stamps_the_clock() {
+        let mut palette = Palette::in_memory();
+        palette.query = String::from("clear the selection");
+        palette.retype();
+        let index = palette.selected_index().expect("a row");
+        assert_eq!(palette.used_at[index], 0.0, "nothing has run yet");
+
+        palette.run(0.0, true).expect("a non-destructive command runs");
+        assert!(palette.used_at[index] > 0.0, "`note_use` left no timestamp");
     }
 }
