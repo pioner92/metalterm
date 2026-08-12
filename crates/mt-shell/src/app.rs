@@ -87,6 +87,9 @@ pub fn run() {
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // Before the first window: a chord that is not in the menu when a window which is not
+    // a terminal becomes key is a chord that does nothing at all.
+    crate::menu::install(mtm, &app);
 
     // Startup failures are reported and exit non-zero; they never panic (spec §6).
     // The window is not on screen yet, so take the main screen's scale; the view

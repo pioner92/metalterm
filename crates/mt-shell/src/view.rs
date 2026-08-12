@@ -726,6 +726,23 @@ define_class!(
         fn pump_session(&self) {
             guard("pumpSession", || self.on_model_pump());
         }
+
+        /// The Edit menu's two items. `⌘C` and `⌘V` are already handled in `keyDown:`;
+        /// these exist so the menu entries are live rather than greyed out, which is what
+        /// an item with an action nobody responds to becomes.
+        #[unsafe(method(copy:))]
+        fn menu_copy(&self, _sender: Option<&AnyObject>) {
+            guard("copy:", || self.copy_selection());
+        }
+
+        #[unsafe(method(paste:))]
+        fn menu_paste(&self, _sender: Option<&AnyObject>) {
+            guard("paste:", || {
+                if !self.paste_into_overlay() {
+                    self.paste_clipboard();
+                }
+            });
+        }
     }
 
     unsafe impl CAMetalDisplayLinkDelegate for TerminalView {
