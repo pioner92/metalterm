@@ -83,6 +83,9 @@ pub struct Ivars {
     /// Set once the layer has a non-zero drawable size.
     sized: Cell<bool>,
     link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
+    /// The drag took the link down and owes it back. Distinguishes that from the link
+    /// simply not existing yet, which is the state every view starts in.
+    link_down_for_resize: Cell<bool>,
     /// Frames actually submitted, versus display-link callbacks received. The gap is
     /// the pacer doing its job.
     ticks: Cell<u64>,
@@ -664,6 +667,13 @@ define_class!(
             guard("viewWillStartLiveResize", || {
                 let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
                 self.ivars().renderer.borrow_mut().set_live_resizing(true);
+                // The link owns drawable acquisition, so it has to let go before
+                // `resize_drawable` can take one for itself (RENDERER §9.3).
+                if let Some(link) = self.ivars().link.borrow_mut().take() {
+                    link.invalidate();
+                    self.ivars().link_down_for_resize.set(true);
+                }
+                self.ivars().layer.setPresentsWithTransaction(true);
             });
         }
 
@@ -675,6 +685,13 @@ define_class!(
                 let mut renderer = self.ivars().renderer.borrow_mut();
                 renderer.set_live_resizing(false);
                 renderer.pacer.note_activity(now);
+                drop(renderer);
+                // Back to the pacer's asynchronous path: held on permanently,
+                // `presentsWithTransaction` puts a main-thread wait on every frame,
+                // which is what RENDERER §10 spends its latency budget avoiding.
+                self.ivars().link_down_for_resize.set(false);
+                self.ivars().layer.setPresentsWithTransaction(false);
+                self.start_display_link();
             });
         }
 
@@ -767,6 +784,7 @@ impl TerminalView {
             last_timestamp: Cell::new(0.0),
             sized: Cell::new(false),
             link: RefCell::new(None),
+            link_down_for_resize: Cell::new(false),
             ticks: Cell::new(0),
             submitted: Cell::new(0),
             first_timestamp: Cell::new(0.0),
@@ -828,8 +846,34 @@ impl TerminalView {
         iv.sized.set(true);
         let mut renderer = iv.renderer.borrow_mut();
         renderer.resize(px.width, px.height, scale);
-        renderer.pacer.note_activity(current_time());
+        let now = current_time();
+        renderer.pacer.note_activity(now);
+
+        if self.inLiveResize() {
+            // With the link down this is the only `poll_session` left, and the live
+            // SIGWINCH a full-screen program gets is inert without it: the child writes
+            // its repaint and nobody reads it until the drag ends.
+            renderer.poll_session(now);
+            if let Some(cpu_start) = renderer.prepare_frame(now, 0.0)
+                && let Some(drawable) = iv.layer.nextDrawable()
+            {
+                renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
+                iv.submitted.set(iv.submitted.get() + 1);
+            }
+        }
         drop(renderer);
+
+        // The drag stands the link down and `viewDidEndLiveResize` puts it back. If that
+        // pairing ever broke, the window would never draw again — so the restart is also
+        // asserted here, on every later geometry change.
+        //
+        // Gated on *our own* flag rather than on `link.is_none()`: at startup the link is
+        // legitimately absent and `start_display_link` must not run until the window has
+        // a screen, or it binds to no display and never fires (see its own note).
+        if !self.inLiveResize() && iv.link_down_for_resize.replace(false) {
+            iv.layer.setPresentsWithTransaction(false);
+            self.start_display_link();
+        }
     }
 
     /// Splits the window: a second terminal beside this one, drawing through the same
@@ -1518,7 +1562,7 @@ impl TerminalView {
         };
 
         let drawable = update.drawable();
-        renderer.encode_frame(now, cpu_start, &drawable);
+        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
         iv.submitted.set(iv.submitted.get() + 1);
     }
 

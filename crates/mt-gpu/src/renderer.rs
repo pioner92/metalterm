@@ -14,7 +14,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLLoadAction, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect,
+    MTLDrawable, MTLLoadAction, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLScissorRect,
     MTLStoreAction,
 };
 use objc2_quartz_core::CAMetalDrawable;
@@ -140,16 +140,30 @@ fn linear_rgba(c: u32) -> [f32; 4] {
     ]
 }
 
+/// Who presents the drawable.
+///
+/// Under `presentsWithTransaction` the present has to happen after the commit, on the
+/// main thread, so the layer's contents land in the same CA transaction as its bounds —
+/// which is what stops CoreAnimation scaling the previous frame to the new size.
+/// Everywhere else the command buffer does it and nothing blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Present {
+    OnCommandBuffer,
+    Deferred,
+}
+
 /// Whether the child should be told about the window's new geometry now.
 ///
-/// Never during a live drag. Each distinct column count while dragging would otherwise
-/// be its own `TIOCSWINSZ`, its own `SIGWINCH`, and its own prompt redraw — a wide drag
-/// stacked twenty prompts. One resize on release instead.
+/// Held back during a live drag on the **primary** screen: each distinct column count
+/// would otherwise be its own `TIOCSWINSZ`, its own `SIGWINCH` and its own prompt
+/// redraw, and a wide drag stacked twenty prompts. The rewrap (TERMINAL_CORE §5) keeps
+/// the text correct across the wait.
 ///
-/// Real terminals hide this by reflowing the scrollback (TERMINAL_CORE §5); until that
-/// lands, coalescing is what keeps a drag usable.
-fn should_resize_pty(live_resizing: bool, pending: bool, stale: bool) -> bool {
-    !live_resizing && (pending || stale)
+/// The alternate screen is the opposite case. There is no prompt to stack — a full-screen
+/// program clears and repaints its whole canvas, which is idempotent — and holding it at
+/// the old geometry leaves the window's new area as a dead band for the whole drag.
+fn should_resize_pty(live_resizing: bool, alt_screen: bool, pending: bool, stale: bool) -> bool {
+    (!live_resizing || alt_screen) && (pending || stale)
 }
 
 /// Where the cursor's live-screen row lands in the viewport, or `None` when it has been
@@ -1543,7 +1557,8 @@ impl Renderer {
                 self.mark_dirty();
                 let win = self.win_size();
                 if let Some(session) = &mut self.session {
-                    session.resize(win);
+                    // Not a drag — one geometry change, so it can afford the full pass.
+                    session.resize(win, false);
                 }
                 self.overlay.touch();
             }
@@ -1579,7 +1594,8 @@ impl Renderer {
         self.overlay.touch();
         let win = self.win_size();
         if let Some(session) = &mut self.session {
-            session.resize(win);
+            // Not a drag — one geometry change, so it can afford the full pass.
+            session.resize(win, false);
         }
     }
 
@@ -1643,18 +1659,32 @@ impl Renderer {
             self.layout = layout;
             self.mark_dirty();
             self.chrome_dirty = true;
+            // Selection anchors are (col, viewport row) — viewport-relative, with no
+            // identity that survives a rewrap, so there is nothing to carry over.
+            self.selection_anchor = None;
+            self.selection_head = None;
         }
         let size = self.win_size();
-        // Hold the child at its old geometry until the drag ends.
+        // Hold the shell at its old geometry until the drag ends; a full-screen program
+        // is told at once (`should_resize_pty`).
         let stale = self
             .session
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
-        if should_resize_pty(self.live_resizing, self.pty_resize_pending, stale)
+        let (alt, live) = (self.alt_screen(), self.live_resizing);
+        if should_resize_pty(live, alt, self.pty_resize_pending, stale) {
+            if let Some(session) = &mut self.session {
+                session.resize(size, live);
+                self.pty_resize_pending = false;
+            }
+        } else if stale
             && let Some(session) = &mut self.session
         {
-            session.resize(size);
-            self.pty_resize_pending = false;
+            // Mid-drag on the primary screen. The grid follows the window every step so
+            // the text visibly flows, while the child stays at its old geometry until
+            // mouse-up — the two are separable, and coupling them is what made a drag
+            // look like nothing was happening until it ended.
+            session.resize_grid(size, true);
         }
     }
 
@@ -3480,11 +3510,20 @@ impl Renderer {
             .session
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
-        if should_resize_pty(self.live_resizing, self.pty_resize_pending, stale)
+        let (alt, live) = (self.alt_screen(), self.live_resizing);
+        if should_resize_pty(live, alt, self.pty_resize_pending, stale) {
+            if let Some(session) = &mut self.session {
+                session.resize(size, live);
+                self.pty_resize_pending = false;
+            }
+        } else if stale
             && let Some(session) = &mut self.session
         {
-            session.resize(size);
-            self.pty_resize_pending = false;
+            // Mid-drag on the primary screen. The grid follows the window every step so
+            // the text visibly flows, while the child stays at its old geometry until
+            // mouse-up — the two are separable, and coupling them is what made a drag
+            // look like nothing was happening until it ended.
+            session.resize_grid(size, true);
         }
         if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
@@ -4158,7 +4197,8 @@ impl Renderer {
         self.chrome_dirty = true;
         let size = self.win_size();
         if let Some(session) = &mut self.session {
-            session.resize(size);
+            // Not a drag — one geometry change, so it can afford the full pass.
+            session.resize(size, false);
         }
     }
 
@@ -4232,6 +4272,7 @@ impl Renderer {
         now: f64,
         cpu_start: std::time::Instant,
         drawable: &ProtocolObject<dyn CAMetalDrawable>,
+        present: Present,
     ) {
         let slot = self.frame_index % FRAMES_IN_FLIGHT;
 
@@ -4365,8 +4406,16 @@ impl Renderer {
         }
         enc.endEncoding();
 
-        cb.presentDrawable(ProtocolObject::from_ref(drawable));
+        if present == Present::OnCommandBuffer {
+            cb.presentDrawable(ProtocolObject::from_ref(drawable));
+        }
         cb.commit();
+        if present == Present::Deferred {
+            // Ordered against the transaction, not against the GPU: the contents only
+            // have to be *scheduled* before the layer's new bounds commit.
+            cb.waitUntilScheduled();
+            drawable.present();
+        }
         self.in_flight[slot] = Some(cb);
         self.frame_index += 1;
 
@@ -6218,21 +6267,157 @@ mod tests {
         );
     }
 
+    /// The user-visible bug, end to end through a real shell: narrowing the window used
+    /// to cut the right-hand end off every line and never give it back.
+    ///
+    /// `a_regrid_keeps_the_scrollback_and_the_line_under_the_caret` covers a change in
+    /// the row count. This covers the column count, which is the one that rewraps.
     #[test]
-    fn the_child_is_not_told_about_the_window_mid_drag() {
-        // Dragging: never, however stale the geometry gets.
-        assert!(!should_resize_pty(true, true, true));
-        assert!(!should_resize_pty(true, false, true));
+    fn narrowing_the_window_rewraps_the_output_instead_of_cutting_it() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+
+        // Long enough to need most of the width, so halving it must wrap.
+        let width = usize::from(renderer.layout.cols).saturating_sub(12);
+        let body = "=".repeat(width.saturating_sub(11));
+        renderer.send_input(format!("printf 'HEAD{body}TAIL\\n'\r").as_bytes(), 0.0, false);
+
+        /// Every visible row, joined — the cheapest way to ask "is this text still here".
+        fn visible(renderer: &Renderer) -> String {
+            let term = renderer.session.as_ref().expect("no session").term();
+            (0..renderer.layout.rows)
+                .map(|row| {
+                    (0..renderer.layout.cols)
+                        .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
+                        .collect::<String>()
+                })
+                .collect()
+        }
+
+        let mut now = 0.0;
+        for _ in 0..600 {
+            now += 0.01;
+            renderer.poll_session(now);
+            if visible(&renderer).contains("TAIL") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !visible(&renderer).contains("TAIL") {
+            eprintln!("the shell produced no output in time; skipping");
+            return;
+        }
+        let cols_before = renderer.layout.cols;
+
+        // Halve the width. The line no longer fits, so it has to wrap rather than lose
+        // its tail — which is exactly what the old `cols.min(self.cols)` copy destroyed.
+        renderer.resize(600.0, 700.0, 2.0);
+        renderer.poll_session(now + 0.1);
+        assert!(
+            renderer.layout.cols < cols_before,
+            "the setup did not change the column count, so it is not testing a rewrap"
+        );
+        assert!(
+            visible(&renderer).contains("TAIL"),
+            "narrowing truncated the line instead of wrapping it"
+        );
+
+        // And back: the two halves rejoin on one row.
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.poll_session(now + 0.2);
+        let term_cols = renderer.layout.cols;
+        let rejoined = (0..renderer.layout.rows).any(|row| {
+            let term = renderer.session.as_ref().expect("no session").term();
+            let text: String = (0..term_cols)
+                .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
+                .collect();
+            text.contains("HEAD") && text.contains("TAIL")
+        });
+        assert!(rejoined, "widening left the line split across two rows");
+    }
+
+    /// A drag has to rewrap as it goes, not once it ends.
+    ///
+    /// The model reshape and the child's `SIGWINCH` are deliberately separable: the grid
+    /// follows the window every step so the text visibly flows, while the child is held
+    /// at its old geometry so a wide drag is not twenty prompt redraws. Running both
+    /// through one call coupled them, and the whole drag then looked frozen until
+    /// mouse-up.
+    #[test]
+    fn the_grid_follows_the_window_while_the_drag_is_still_going() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        let cols_before = renderer.session.as_ref().expect("no session").cols();
+
+        renderer.set_live_resizing(true);
+        renderer.resize(600.0, 700.0, 2.0);
+
+        let cols_after = renderer.session.as_ref().expect("no session").cols();
+        assert!(
+            cols_after < cols_before,
+            "the grid stayed at {cols_before} columns for the whole drag"
+        );
+        assert_eq!(
+            cols_after, renderer.layout.cols,
+            "the grid and the window disagree mid-drag"
+        );
+    }
+
+    #[test]
+    fn the_shell_is_not_told_about_the_window_mid_drag() {
+        // Dragging a shell: never, however stale the geometry gets.
+        assert!(!should_resize_pty(true, false, true, true));
+        assert!(!should_resize_pty(true, false, false, true));
 
         // Released with a pending flush, or simply out of date: exactly once.
         assert!(
-            should_resize_pty(false, true, false),
+            should_resize_pty(false, false, true, false),
             "the deferred resize never fired"
         );
-        assert!(should_resize_pty(false, false, true));
+        assert!(should_resize_pty(false, false, false, true));
 
         // Nothing to do.
-        assert!(!should_resize_pty(false, false, false));
+        assert!(!should_resize_pty(false, false, false, false));
+    }
+
+    /// Coalescing exists because a shell redraws its prompt at the cursor on every
+    /// SIGWINCH and that redraw is not idempotent. A full-screen program repaints its
+    /// whole canvas, which is idempotent — so holding it at the old geometry buys
+    /// nothing and leaves the window's new area dead for the length of the drag.
+    #[test]
+    fn a_full_screen_program_is_told_while_the_drag_is_still_going() {
+        assert!(should_resize_pty(true, true, false, true), "nvim, mid-drag");
+        assert!(should_resize_pty(true, true, true, false), "a pending flush");
+        assert!(
+            !should_resize_pty(true, true, false, false),
+            "nothing changed shape, so nothing is sent"
+        );
     }
 
     /// The renderer's own view of `search::find`, with the switches at their defaults —
