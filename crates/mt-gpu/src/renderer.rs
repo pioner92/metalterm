@@ -1632,6 +1632,9 @@ impl Renderer {
                     // Not a drag — one geometry change, so it can afford the full pass.
                     session.resize(win, false);
                 }
+                // ⌘+/⌘- rewraps exactly as a window drag does, and moves the offset the
+                // same way.
+                self.sync_scroll_to_view();
                 self.overlay.touch();
             }
             Err(error) => eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}"),
@@ -1667,6 +1670,7 @@ impl Renderer {
             // Not a drag — one geometry change, so it can afford the full pass.
             session.resize(win, false);
         }
+        self.sync_scroll_to_view();
     }
 
     /// The Metal device and queue this terminal draws with.
@@ -1770,13 +1774,16 @@ impl Renderer {
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
         let live = self.live_resizing;
-        if should_resize_pty(self.pty_resize_pending, stale)
-            && let Some(session) = &mut self.session
-        {
-            // Mid-drag the history rewrap is bounded to what fills the screen; the pass
-            // on mouse-up takes the rest (TERMINAL_CORE §5).
-            session.resize(size, live);
+        if should_resize_pty(self.pty_resize_pending, stale) && self.session.is_some() {
+            if let Some(session) = &mut self.session {
+                // Mid-drag the history rewrap is bounded to what fills the screen; the
+                // pass on mouse-up takes the rest (TERMINAL_CORE §5).
+                session.resize(size, live);
+            }
             self.pty_resize_pending = false;
+            // Before the settle: `arm_settle` rebuilds the row buffer, and that buffer
+            // carries the sub-line shift this may have changed.
+            self.sync_scroll_to_view();
             self.arm_settle(live);
         }
     }
@@ -2090,6 +2097,40 @@ impl Renderer {
             }
         }
         self.pacer.note_activity(now);
+    }
+
+    /// Adopts an offset the model moved on its own.
+    ///
+    /// A rewrap recomputes `view_offset` inside `Screen::reflow` so the line being read
+    /// keeps its place (`TERMINAL_CORE` §5). The animator is the authority on view
+    /// position and is not part of that: left holding its pre-resize position it writes
+    /// that back on the next gesture, and the view jumps to unrelated content. The
+    /// correction is a discrete one — the content is already drawn where the rewrap put
+    /// it — so it snaps rather than glides.
+    ///
+    /// At the live bottom, which is where the view spends nearly all of its time, the
+    /// rewrap leaves the offset at zero (`reflow` only anchors when `view_offset > 0`)
+    /// and the animator is already there, so this is a `placement` and a comparison and
+    /// nothing else runs.
+    fn sync_scroll_to_view(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let offset = session.view_offset();
+        // Compared through `placement`, which is what the model is actually handed: a
+        // fractional position agrees with an offset one line further back, by design.
+        // Comparing the raw position would call that a desync and snap the remainder
+        // away on every resize — including one that only changed the row count — which
+        // is the sub-line fidelity this whole path exists for.
+        if self.scroll.placement(self.layout.cell_h).lines == offset && !self.scroll.is_animating()
+        {
+            return;
+        }
+        let max = self.scrollback_lines();
+        self.scroll.snap_to(offset as f64, max);
+        // The same follow-up `poll_session` does after `follow_history`: the animator's
+        // position is only real once it has been pushed into the model and the row shift.
+        self.apply_scroll(self.clock.now(), false);
     }
 
     /// The URL or path under a cell, resolved to something openable.
@@ -3634,13 +3675,16 @@ impl Renderer {
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
         let live = self.live_resizing;
-        if should_resize_pty(self.pty_resize_pending, stale)
-            && let Some(session) = &mut self.session
-        {
-            // Mid-drag the history rewrap is bounded to what fills the screen; the pass
-            // on mouse-up takes the rest (TERMINAL_CORE §5).
-            session.resize(size, live);
+        if should_resize_pty(self.pty_resize_pending, stale) && self.session.is_some() {
+            if let Some(session) = &mut self.session {
+                // Mid-drag the history rewrap is bounded to what fills the screen; the
+                // pass on mouse-up takes the rest (TERMINAL_CORE §5).
+                session.resize(size, live);
+            }
             self.pty_resize_pending = false;
+            // This is where a drag's final unbounded pass lands when mouse-up carried no
+            // new size, and it moves the offset by the most of any of them.
+            self.sync_scroll_to_view();
             self.arm_settle(live);
         }
         if let Some(session) = &self.session {
@@ -6962,6 +7006,85 @@ mod tests {
         assert!(
             !moved,
             "the release still had distance to animate — the drag no longer keeps up"
+        );
+    }
+
+    /// `TERMINAL_CORE` §5's rewrap recomputes `view_offset` itself, so the line being read
+    /// keeps its place across a resize. The animator is the authority on where the
+    /// viewport is and it is not part of that conversation: left holding its pre-resize
+    /// position it writes that back on the next gesture, and the view jumps to whatever
+    /// happens to sit that many lines above the new bottom.
+    #[test]
+    fn a_resize_while_scrolled_back_keeps_the_scroll_animator_in_sync() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // Advanced directly rather than through the pty, the same reason the dock tests
+        // below do: the subject is the rewrap, and a real command would add a wait and a
+        // flake without adding coverage. The lines are long enough that halving the
+        // window splits every one of them, which is what moves the anchor.
+        let body = "=".repeat(usize::from(renderer.layout.cols) * 3 / 4);
+        let mut setup = String::new();
+        for line in 0..200 {
+            setup.push_str(&format!("line {line} {body}\r\n"));
+        }
+        session.term_mut().advance(setup.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+
+        const BACK: f64 = 20.0;
+        assert!(
+            renderer.scrollback_lines() > BACK,
+            "the setup produced no history to scroll into"
+        );
+        renderer.scroll_drag(BACK, 0.0);
+        let before = renderer.session.as_ref().expect("no session").view_offset();
+        assert_eq!(before, BACK as usize, "the drag never reached history");
+
+        renderer.resize(600.0, 700.0, 2.0);
+
+        let after = renderer.session.as_ref().expect("no session").view_offset();
+        assert_ne!(
+            after, before,
+            "the rewrap left the offset where it was, so this proves nothing"
+        );
+        assert_eq!(
+            renderer.scroll.target(),
+            after as f64,
+            "the animator kept its pre-resize target: animator={} screen={after}, before={before}",
+            renderer.scroll.target()
+        );
+        // `placement` reads `current`, and that is the field the next frame pushes back
+        // into the model — a synced `target` on its own would still snap.
+        assert_eq!(
+            renderer.scroll.placement(renderer.layout.cell_h).lines,
+            after,
+            "the next frame would write a stale position back over the rewrap's"
+        );
+
+        // The other half of the contract: a trackpad leaves a fractional position, which
+        // `placement` hands to the model as the line *above* it. That is agreement, not
+        // drift, and the sync must not snap the remainder away — it is the sub-line
+        // fidelity the whole scroll path exists for.
+        renderer.scroll_drag(0.4, 0.0);
+        let fractional = renderer.scroll.position();
+        assert!(fractional.fract() > 0.0, "the drag left nothing fractional");
+        renderer.sync_scroll_to_view();
+        assert_eq!(
+            renderer.scroll.position(),
+            fractional,
+            "the sync ate a legitimate sub-line remainder"
         );
     }
 

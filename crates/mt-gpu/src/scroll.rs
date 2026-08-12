@@ -77,6 +77,11 @@ impl ScrollAnimator {
         self.current
     }
 
+    /// Where the position is heading. Equal to `position` once it has arrived.
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+
     pub fn is_at_bottom(&self) -> bool {
         self.current <= EPSILON && self.target <= EPSILON
     }
@@ -105,6 +110,19 @@ impl ScrollAnimator {
     pub fn jump_to_bottom(&mut self) {
         self.current = 0.0;
         self.target = 0.0;
+    }
+
+    /// Adopts a position outright, with no journey to it.
+    ///
+    /// A rewrap recomputes the viewport's offset in one step to hold the anchored line
+    /// still, and the content is already drawn there. Gliding would animate *away* from
+    /// what is on screen, so this is `glide_to`'s discrete counterpart — and unlike
+    /// `follow_history`, which shifts by content sliding past, this replaces the position
+    /// rather than moving it. It lands on a whole line, which `placement` then hands to
+    /// the model unchanged.
+    pub fn snap_to(&mut self, lines: f64, max: f64) {
+        self.current = lines.clamp(0.0, max);
+        self.target = self.current;
     }
 
     /// Clamps to a history that has shrunk, or grown shorter than where we are.
