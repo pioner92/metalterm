@@ -8,10 +8,11 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
-    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow, NSWindowStyleMask,
+    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -935,13 +936,74 @@ impl TerminalView {
         }
     }
 
-    /// Splits the window: a second terminal beside this one, drawing through the same
-    /// context — same device, same pipelines, same 16 MB glyph atlas.
+    /// Splits *this pane*: a second terminal beside it, drawing through the same context —
+    /// same device, same pipelines, same 16 MB glyph atlas. Panes elsewhere in the window
+    /// are not touched, so `⌘⇧D` twice gives three terminals, as it does in every other
+    /// terminal that splits.
+    ///
+    /// # Ownership
+    ///
+    /// Every step below either hands a view to a new owner before the old one lets go, or
+    /// holds it here in between. Getting that wrong does not crash — it silently drops a
+    /// pane with a live `Session` and a running child in it.
+    ///
+    /// The pane is the whole content (`SplitPlacement::ContentView`):
+    /// 1. `split` is created: the local `Retained` is its only owner.
+    /// 2. `split.addSubview(self)` retains `self`; the window still owns it as its content
+    ///    view at this point, so the move is covered from both sides.
+    /// 3. `setContentView(split)` retains `split` and releases the old content view — which
+    ///    is `self`, now owned by `split`.
+    /// 4. The local `split` drops on return; the window owns it.
+    ///
+    /// The pane sits in a split already (`SplitPlacement::InParentSplit`):
+    /// 1. `self.retain()` — an owner of this pane that belongs to this function, so no
+    ///    step below can be the last release. The parent split is *not* the pane's only
+    ///    owner by luck of `app::LIVE_VIEWS`; that is not something to lean on.
+    /// 2. `addSubview:positioned:relativeTo:` puts the new split into the parent directly
+    ///    above the pane. The parent retains it, the local `Retained` still owns it, and no
+    ///    view leaves the parent — so nothing is released here at all.
+    /// 3. `split.addSubview(&me)` moves the pane one level down. The parent releases it;
+    ///    the retain from step 1 and `split`'s new one both outlive that. Because the pane
+    ///    leaves the slot below the new split, the split slides into the pane's old index —
+    ///    every sibling keeps its position, and the parent's dividers keep theirs, because
+    ///    the split was built with the pane's exact frame.
+    /// 4. The local `split` drops on return; the parent owns it.
+    ///
+    /// The pane moves between two superviews that are both in the window, so its `window`
+    /// never becomes nil and none of its per-window runtime (observers, model pump, display
+    /// link) is torn down and rebuilt underneath it.
     fn split_terminal(&self) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
         let Some(window) = self.window() else { return };
+
+        let me: &NSView = self;
+        let is_content_view = window
+            .contentView()
+            .is_some_and(|content| std::ptr::eq(&*content, me));
+        // A content view's superview is the window's private frame view, so this is only
+        // ever consulted for a pane that is not the content view.
+        let parent = unsafe { self.superview() };
+        let parent_split = parent
+            .as_deref()
+            .and_then(|view| view.downcast_ref::<NSSplitView>());
+        let index_in_parent = parent_split.and_then(|parent| {
+            parent
+                .subviews()
+                .iter()
+                .position(|sub| std::ptr::eq(&*sub, me))
+        });
+
+        let placement = split_placement(is_content_view, index_in_parent);
+        if placement == SplitPlacement::Unknown {
+            // Nothing is released on this path. Guessing where the result goes is what
+            // loses a pane, so the split simply does not happen.
+            eprintln!("metalterm: this terminal is not in a place that can be split");
+            return;
+        }
+
+        // After the decision: a failed split must not have created a session first.
         let ctx = Rc::clone(self.ivars().renderer.borrow().context());
         let renderer = match Renderer::new(ctx, window.backingScaleFactor()) {
             Ok(renderer) => renderer,
@@ -950,19 +1012,59 @@ impl TerminalView {
                 return;
             }
         };
-        let bounds = self.bounds();
-        let split = NSSplitView::initWithFrame(NSSplitView::alloc(mtm), bounds);
+
+        let frame = match placement {
+            // The window resizes its content view anyway; `bounds` is what the first split
+            // has always used and what `adjustSubviews` below measures against.
+            SplitPlacement::ContentView => self.bounds(),
+            // In a parent, the split has to take over exactly the rectangle the pane held,
+            // or the parent's dividers move.
+            _ => self.frame(),
+        };
+        let split = NSSplitView::initWithFrame(NSSplitView::alloc(mtm), frame);
         split.setVertical(true);
         split.setDividerStyle(NSSplitViewDividerStyle::Thin);
-        let second = TerminalView::new(mtm, bounds, renderer);
+        let second = TerminalView::new(mtm, frame, renderer);
 
-        // Adding the existing content view moves it under the split while retaining it;
-        // the local `split` owner remains alive until the window takes ownership.
-        split.addSubview(self);
-        split.addSubview(&second);
-        window.setContentView(Some(&split));
+        match placement {
+            SplitPlacement::ContentView => {
+                split.addSubview(self);
+                split.addSubview(&second);
+                window.setContentView(Some(&split));
+            }
+            SplitPlacement::InParentSplit { index } => {
+                // `parent_split` is `Some` for this arm by construction.
+                let Some(parent) = parent_split else { return };
+                // An owner of this pane that belongs to this function, held across both
+                // moves below so neither can be the last release.
+                let pane = self.retain();
+                let pane_view: &NSView = &pane;
+                let split_view: &NSView = &split;
+                parent.addSubview_positioned_relativeTo(
+                    split_view,
+                    NSWindowOrderingMode::Above,
+                    Some(pane_view),
+                );
+                split.addSubview(pane_view);
+                split.addSubview(&second);
+                // The pane's slot is the split's slot now. A mismatch would mean a sibling
+                // moved, and this is the one place that would ever be true.
+                let landed = parent
+                    .subviews()
+                    .iter()
+                    .position(|sub| std::ptr::eq(&*sub, split_view));
+                if landed != Some(index) {
+                    eprintln!(
+                        "metalterm: split landed at {landed:?}, not in its pane's slot {index}"
+                    );
+                }
+            }
+            // Returned above, before a session was created for it.
+            SplitPlacement::Unknown => return,
+        }
+
         split.adjustSubviews();
-        split.setPosition_ofDividerAtIndex(bounds.size.width * 0.5, 0);
+        split.setPosition_ofDividerAtIndex(split.bounds().size.width * 0.5, 0);
         window.makeFirstResponder(Some(&second));
         second.start_clock();
         second.start_display_link();
@@ -1976,12 +2078,41 @@ fn titlebar_contains_y(view_height: f64, y: f64) -> bool {
     y >= (view_height - TITLEBAR_POINTS).max(0.0) && y <= view_height
 }
 
+/// Where the split view `split_terminal` builds has to go.
+///
+/// Split out of the AppKit call because that call cannot be tested: an `NSView` needs a
+/// `MainThreadMarker` and the test harness runs on worker threads. The decision is the
+/// whole of the bug — the old code took the first arm unconditionally, so a second
+/// `⌘⇧D` replaced the window's contents with a split containing only the focused pane
+/// and dropped whatever else was in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitPlacement {
+    /// The pane is the window's whole content: the split becomes the new content view.
+    ContentView,
+    /// The pane is the `index`-th subview of a split: the new split takes that slot and
+    /// the panes on either side of it stay where they are.
+    InParentSplit { index: usize },
+    /// The pane hangs off something this code does not model.
+    Unknown,
+}
+
+/// Being the content view is asked first on purpose: a content view *does* have a
+/// superview — the window's private frame view — so a "does it have a parent?" test would
+/// answer yes for it and reparent a view `NSWindow` believes it owns.
+fn split_placement(is_content_view: bool, index_in_split_parent: Option<usize>) -> SplitPlacement {
+    match (is_content_view, index_in_split_parent) {
+        (true, _) => SplitPlacement::ContentView,
+        (false, Some(index)) => SplitPlacement::InParentSplit { index },
+        (false, None) => SplitPlacement::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Button, MouseEvent, NSEventModifierFlags, ReleaseOwed, display_frame_delta, guard,
-        option_should_reach_ime, panic_message, release_report_cell, selection_drag_started,
-        selection_origin_at, titlebar_contains_y,
+        Button, MouseEvent, NSEventModifierFlags, ReleaseOwed, SplitPlacement, display_frame_delta,
+        guard, option_should_reach_ime, panic_message, release_report_cell, selection_drag_started,
+        selection_origin_at, split_placement, titlebar_contains_y,
     };
     use crate::keys::vk;
     use mt_core::mouse::Tracking;
@@ -2177,6 +2308,53 @@ mod tests {
         assert!(!selection_drag_started([100.0, 80.0], [100.0, 80.0]));
         assert!(!selection_drag_started([100.0, 80.0], [102.0, 82.0]));
         assert!(selection_drag_started([100.0, 80.0], [103.0, 80.0]));
+    }
+
+    /// The first `⌘⇧D`: the pane is the window's whole content, and the split takes its
+    /// place. Unchanged behaviour, asserted so the fix cannot have moved it.
+    #[test]
+    fn the_first_split_still_becomes_the_windows_content_view() {
+        assert_eq!(split_placement(true, None), SplitPlacement::ContentView);
+    }
+
+    /// The bug. A pane already inside a split must subdivide *itself*: the old code
+    /// replaced the window's content view every time, which released the split holding
+    /// the other panes and took their live sessions off screen with it.
+    #[test]
+    fn a_pane_inside_a_split_subdivides_its_own_slot_instead_of_the_window() {
+        for index in [0, 1, 7] {
+            assert_eq!(
+                split_placement(false, Some(index)),
+                SplitPlacement::InParentSplit { index },
+                "the new split belongs where the pane was, not over the whole window"
+            );
+        }
+    }
+
+    /// Nesting is just this decision applied again — a pane three splits deep is still
+    /// only ever the n-th subview of its own parent.
+    #[test]
+    fn nesting_depth_does_not_change_the_decision() {
+        assert_eq!(
+            split_placement(false, Some(1)),
+            SplitPlacement::InParentSplit { index: 1 }
+        );
+    }
+
+    /// A pane that is neither the content view nor in a split — some future container, or
+    /// a view already detached. Refusing is the point: the alternative is guessing where
+    /// the result goes, and a wrong guess is a dropped session.
+    #[test]
+    fn a_pane_in_an_unknown_place_is_not_split_at_all() {
+        assert_eq!(split_placement(false, None), SplitPlacement::Unknown);
+    }
+
+    /// The content view is asked about first. Its superview is the window's private frame
+    /// view, so a placement that preferred the parent would reparent a view `NSWindow`
+    /// thinks it owns.
+    #[test]
+    fn being_the_content_view_outranks_having_a_parent() {
+        assert_eq!(split_placement(true, Some(0)), SplitPlacement::ContentView);
     }
 
     #[test]
