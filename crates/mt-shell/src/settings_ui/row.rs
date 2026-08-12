@@ -8,9 +8,8 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSColor, NSEvent, NSView};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSBezierPath, NSEvent, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
 use mt_core::settings::{Control, Field, Value, choices, control_of, format_value, max_value, range};
@@ -108,7 +107,16 @@ impl RowView {
     fn control_box(&self, width: f64) -> (f64, f64) {
         if self.ivars().gutter.get() {
             let x = super::LABEL_COL_W + LABEL_GAP;
-            (x, (width - x).max(0.0))
+            // Capped at what the control wants. Chips take the rest so they can wrap;
+            // everything else keeps the design's own width — a slider given the whole
+            // window is the one thing §4 never draws.
+            let room = (width - x).max(0.0);
+            let needed = if control_of(self.ivars().field) == Control::Chips {
+                room
+            } else {
+                self.control_width(width).min(room)
+            };
+            (x, needed)
         } else {
             // Flush right, sized to what the control actually needs.
             let needed = self.control_width(width);
@@ -437,21 +445,34 @@ impl RowView {
                     + (24.0 - rect.size.height).max(0.0) / 2.0
         };
 
-        for (rect, value) in self.ivars().hits.borrow().iter() {
-            if inside(rect) {
-                if commit {
-                    write(field, value);
-                }
-                return true;
+        // Copied out before writing: the write repaints, and a repaint re-enters `draw`,
+        // which replaces this very list.
+        let picked = self
+            .ivars()
+            .hits
+            .borrow()
+            .iter()
+            .find(|(rect, _)| inside(rect))
+            .map(|(_, value)| value.clone());
+        if let Some(value) = picked {
+            if commit {
+                write(field, &value);
+                self.changed();
             }
+            return true;
         }
-        for (rect, delta) in self.ivars().steps.borrow().iter() {
-            if inside(rect) {
-                if commit {
-                    self.nudge(*delta);
-                }
-                return true;
+        let step = self
+            .ivars()
+            .steps
+            .borrow()
+            .iter()
+            .find(|(rect, _)| inside(rect))
+            .map(|(_, delta)| *delta);
+        if let Some(delta) = step {
+            if commit {
+                self.nudge(delta);
             }
+            return true;
         }
         if let Some(track) = self.ivars().track.get() {
             let widened = NSRect::new(
@@ -466,6 +487,18 @@ impl RowView {
             }
         }
         false
+    }
+
+    /// What every change does afterwards: repaint this row, and the window with it when
+    /// the change was one the whole screen is drawn in.
+    fn changed(&self) {
+        self.setNeedsDisplay(true);
+        let field = self.ivars().field;
+        if matches!(field, Field::Theme | Field::UiZoom) {
+            super::rebuild_open_window();
+        } else {
+            super::repaint_open_window();
+        }
     }
 
     fn drag_slider(&self, point: NSPoint) {
@@ -485,8 +518,7 @@ impl RowView {
             _ => Value::Float((snapped * 100.0).round() / 100.0),
         };
         write(field, &value);
-        self.setNeedsDisplay(true);
-        super::repaint_open_window();
+        self.changed();
     }
 
     fn nudge(&self, delta: f64) {
@@ -499,7 +531,6 @@ impl RowView {
             _ => Value::Float((next * 100.0).round() / 100.0),
         };
         write(field, &value);
-        self.setNeedsDisplay(true);
-        super::repaint_open_window();
+        self.changed();
     }
 }

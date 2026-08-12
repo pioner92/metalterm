@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{NSBezierPath, NSEvent, NSScrollView, NSView};
 use objc2_foundation::{
@@ -25,6 +24,7 @@ use super::{
 use crate::view::guard;
 
 pub struct RootIvars {
+    bands: RefCell<Vec<Retained<BandView>>>,
     scroll: RefCell<Option<Retained<NSScrollView>>>,
     document: RefCell<Option<Retained<SettingsDocument>>>,
     sidebar: RefCell<Option<Retained<SidebarView>>>,
@@ -81,6 +81,7 @@ define_class!(
 impl RootView {
     pub(crate) fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(RootIvars {
+            bands: RefCell::new(Vec::new()),
             scroll: RefCell::new(None),
             document: RefCell::new(None),
             sidebar: RefCell::new(None),
@@ -105,9 +106,18 @@ impl RootView {
         scroll.setDocumentView(Some(&document));
 
         let sidebar = SidebarView::new(mtm, &document, &scroll);
+        let titlebar = BandView::new(mtm, true);
+        let footer = BandView::new(mtm, false);
 
+        // Order is z-order. The scroll view goes in first so the two bands cover it: the
+        // document scrolls *under* them, which is what the content insets set up and what
+        // §2 draws. Drawn in the root's own `drawRect:` they were beneath every subview,
+        // so the rows painted over the titlebar instead.
         this.addSubview(&scroll);
         this.addSubview(&sidebar);
+        this.addSubview(&titlebar);
+        this.addSubview(&footer);
+        *this.ivars().bands.borrow_mut() = vec![titlebar, footer];
         *this.ivars().scroll.borrow_mut() = Some(scroll);
         *this.ivars().document.borrow_mut() = Some(document);
         *this.ivars().sidebar.borrow_mut() = Some(sidebar);
@@ -123,6 +133,9 @@ impl RootView {
         }
         if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
             sidebar.retheme();
+        }
+        for band in self.ivars().bands.borrow().iter() {
+            band.retheme();
         }
         self.setNeedsDisplay(true);
     }
@@ -143,6 +156,17 @@ impl RootView {
         if let Some(document) = self.ivars().document.borrow().as_ref() {
             document.setNeedsLayout(true);
         }
+        for (index, band) in self.ivars().bands.borrow().iter().enumerate() {
+            let (y, h) = if index == 0 {
+                (0.0, TITLEBAR_H)
+            } else {
+                (bounds.size.height - FOOTER_H, FOOTER_H)
+            };
+            band.setFrame(NSRect::new(
+                NSPoint::new(0.0, y),
+                NSSize::new(bounds.size.width, h),
+            ));
+        }
         if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
             sidebar.setFrame(NSRect::new(
                 NSPoint::new(0.0, TITLEBAR_H),
@@ -155,87 +179,10 @@ impl RootView {
     }
 
     fn draw(&self) {
-        let bounds = self.bounds();
+        // Only the body. The two bands are views of their own, above the scroll view.
         let palette = self.ivars().palette.borrow();
         palette.bg.setFill();
-        NSBezierPath::fillRect(bounds);
-
-        // §2's titlebar: its own surface, one step above the body.
-        palette.bg_up.setFill();
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::ZERO,
-            NSSize::new(bounds.size.width, TITLEBAR_H),
-        ));
-        palette.line.setFill();
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(0.0, TITLEBAR_H),
-            NSSize::new(bounds.size.width, HAIRLINE),
-        ));
-
-        let title_font = fonts::medium(fonts::LABEL_PT);
-        let note_font = fonts::body(fonts::SUBLABEL_PT);
-        let baseline = (TITLEBAR_H - fonts::LABEL_PT) / 2.0 - 2.0;
-        // Starts clear of the real close/minimise/zoom buttons; §2 drew a panel that had
-        // none, and its 16 pt pad put the word underneath them.
-        let mut x = TITLEBAR_TRAFFIC_INSET;
-        x += draw_text(
-            "settings",
-            NSPoint::new(x, baseline),
-            &title_font,
-            &palette.tier(0.92),
-        ) + 14.0;
-        // §7: the file is the source of truth, so the titlebar says which file.
-        let path = mt_gpu::settings_store::shared()
-            .borrow()
-            .path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        draw_text(
-            &path,
-            NSPoint::new(x, baseline + 1.0),
-            &note_font,
-            &palette.tier(0.34),
-        );
-
-        // §1.1: nothing may imply a commit step, so the titlebar states there is not one.
-        let note = "\u{2318}, to open \u{00b7} saved on change";
-        let w = text_width(note, &note_font, &palette.fg);
-        draw_text(
-            note,
-            NSPoint::new(bounds.size.width - TITLEBAR_PAD_X - w, baseline + 1.0),
-            &note_font,
-            &palette.tier(0.34),
-        );
-
-        // The footer.
-        let footer_y = bounds.size.height - FOOTER_H;
-        palette.line.setFill();
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(0.0, footer_y),
-            NSSize::new(bounds.size.width, HAIRLINE),
-        ));
-        let fy = footer_y + (FOOTER_H - fonts::SUBLABEL_PT) / 2.0 - 2.0;
-        let mut fx = FOOTER_PAD_X;
-        fx += draw_text(
-            "\u{2318}\u{21e7}R resets this section",
-            NSPoint::new(fx, fy),
-            &note_font,
-            &palette.tier(0.34),
-        ) + 12.0;
-        fx += draw_text("\u{2502}", NSPoint::new(fx, fy), &note_font, &palette.tier(0.18)) + 12.0;
-        draw_text(
-            "reload on write",
-            NSPoint::new(fx, fy),
-            &note_font,
-            &palette.tier(0.34),
-        );
-        let w = text_width(&path, &note_font, &palette.fg);
-        draw_text(
-            &path,
-            NSPoint::new(bounds.size.width - FOOTER_PAD_X - w, fy),
-            &note_font,
-            &palette.tier(0.34),
-        );
+        NSBezierPath::fillRect(self.bounds());
     }
 
     fn on_key(&self, event: &NSEvent) {
@@ -413,5 +360,112 @@ impl SidebarView {
                 return;
             }
         }
+    }
+}
+
+pub struct BandIvars {
+    /// True for the titlebar, false for the footer.
+    top: bool,
+    palette: RefCell<Palette>,
+}
+
+define_class!(
+    // SAFETY: NSView imposes no subclassing requirements we violate; no Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTSettingsBand"]
+    #[ivars = BandIvars]
+    pub struct BandView;
+
+    impl BandView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            guard("band drawRect:", || self.draw());
+        }
+    }
+);
+
+impl BandView {
+    fn new(mtm: MainThreadMarker, top: bool) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(BandIvars {
+            top,
+            palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+        });
+        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+    }
+
+    pub(crate) fn retheme(&self) {
+        *self.ivars().palette.borrow_mut() = Palette::for_theme(&super::current_theme());
+        self.setNeedsDisplay(true);
+    }
+
+    fn draw(&self) {
+        let bounds = self.bounds();
+        let palette = self.ivars().palette.borrow();
+        let note_font = fonts::body(fonts::SUBLABEL_PT);
+        // Opaque, because the document scrolls underneath and a translucent band would
+        // show it through.
+        palette.bg_up.setFill();
+        NSBezierPath::fillRect(bounds);
+
+        let path = mt_gpu::settings_store::shared()
+            .borrow()
+            .path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        if self.ivars().top {
+            palette.line.setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(0.0, bounds.size.height - HAIRLINE),
+                NSSize::new(bounds.size.width, HAIRLINE),
+            ));
+            let title_font = fonts::medium(fonts::LABEL_PT);
+            let y = (bounds.size.height - fonts::LABEL_PT) / 2.0 - 2.0;
+            // Clear of the real close/minimise/zoom buttons; §2 drew a panel with none.
+            draw_text(
+                "settings",
+                NSPoint::new(TITLEBAR_TRAFFIC_INSET, y),
+                &title_font,
+                &palette.tier(0.92),
+            );
+            // §1.1: nothing may imply a commit step, so the band says there is not one.
+            let note = "saved on change";
+            let w = text_width(note, &note_font, &palette.fg);
+            draw_text(
+                note,
+                NSPoint::new(bounds.size.width - TITLEBAR_PAD_X - w, y + 1.0),
+                &note_font,
+                &palette.tier(0.34),
+            );
+            return;
+        }
+
+        palette.line.setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(bounds.size.width, HAIRLINE),
+        ));
+        let y = (bounds.size.height - fonts::SUBLABEL_PT) / 2.0 - 2.0;
+        // §7: the file is the source of truth, so the footer says which file.
+        draw_text(
+            &path,
+            NSPoint::new(FOOTER_PAD_X, y),
+            &note_font,
+            &palette.tier(0.34),
+        );
+        let note = "\u{2318}\u{21e7}R reset section \u{00b7} \u{2318}, close";
+        let w = text_width(note, &note_font, &palette.fg);
+        draw_text(
+            note,
+            NSPoint::new(bounds.size.width - FOOTER_PAD_X - w, y),
+            &note_font,
+            &palette.tier(0.34),
+        );
     }
 }

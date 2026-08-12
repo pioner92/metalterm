@@ -15,7 +15,6 @@ pub(crate) mod row;
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSFont, NSStringDrawing, NSView, NSWindow, NSWindowStyleMask,
@@ -27,7 +26,6 @@ use objc2_foundation::{
 
 use mt_core::settings::{Field, Section, Value};
 
-use palette::Palette;
 
 /// §2's metrics, in points. The design's numbers, not this implementation's — the Metal
 /// screen holds the same list.
@@ -251,10 +249,25 @@ pub(crate) fn forget() {
 
 /// Whether the settings window is open, so a theme change can repaint it.
 pub(crate) fn repaint_open_window() {
+    with_root(|root| root.retheme());
+}
+
+/// Re-lays out and repaints the open window. For a change that moves the geometry — the
+/// UI scale — rather than only the colours.
+pub(crate) fn rebuild_open_window() {
+    with_root(|root| {
+        root.retheme();
+        root.setNeedsLayout(true);
+    });
+}
+
+/// Runs `f` against the open window's root view, if there is one.
+fn with_root(f: impl FnOnce(&chrome::RootView)) {
     if let Some(window) = WINDOW.with_borrow(|slot| slot.clone())
         && let Some(view) = window.contentView()
+        && let Some(root) = view.downcast_ref::<chrome::RootView>()
     {
-        mark_tree_dirty(&view);
+        f(root);
     }
 }
 

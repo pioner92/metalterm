@@ -5232,6 +5232,11 @@ mod tests {
         renderer.diff_dock_text();
         assert_eq!(renderer.dock_removed, vec![('i', 6)]);
         renderer.input_decay.arm(1.0);
+        // Set explicitly, not inherited. `Renderer::new` reads the settings file, so a
+        // developer who has turned decay off in the app made this test fail on their
+        // machine and nowhere else.
+        renderer.flags_mask |= fx::DECAY;
+        renderer.motion_enabled = true;
 
         // Draw the dock, which is where the scatter is spawned from — it needs the pen
         // and the face the character was actually drawn with.

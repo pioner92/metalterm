@@ -11,14 +11,14 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSBezierPath, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
-use mt_core::settings::{Control, Field, Section, control_of};
+use mt_core::settings::{Control, Section, control_of};
 
 use super::cards::CardsView;
 use super::palette::{Palette, fonts};
 use super::row::RowView;
 use super::{
     CELL_GAP_X, CONTENT_PAD_BOTTOM, CONTENT_PAD_TOP, HAIRLINE, ROW_GAP, SECTION_GAP,
-    SECTION_HEAD_H, columns_for, draw_text, text_width,
+    SECTION_HEAD_H, columns_for, draw_text,
 };
 use crate::view::guard;
 
