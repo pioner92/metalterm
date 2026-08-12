@@ -1,12 +1,18 @@
-//! The overlay layer: `⌘⇧P` and `⌘,`.
+//! The overlay layer: `⌘⇧P` and `⌘F`.
 //!
-//! Specs: `COMMAND_PALETTE.md`, `SETTINGS.md`. Plan:
+//! Specs: `COMMAND_PALETTE.md`. Plan:
 //! `docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`.
 //!
 //! Both surfaces are a **second grid drawn by the same renderer** — same atlas, same
 //! shape and UI-text pipelines — over a session that keeps rendering and keeps scrolling
 //! underneath. They own no window, take no focus ring, and cost two draw calls while
 //! open and none while closed.
+//!
+//! `⌘,` was a third until 2026-08-12. Settings belong to the application rather than to a
+//! session, so the screen is its own window now — `mt-shell::settings_window`, still
+//! drawing [`SettingsUi`] through the same kit. What is left here is what genuinely wants
+//! a session underneath it: a palette that acts on this terminal, and a find bar whose
+//! whole point is the text behind it.
 //!
 //! The geometry rides its own [`DrawList`](crate::elements::kit::DrawList), separate
 //! from the element list: `Renderer::rebuild_elements` clears that one on every row

@@ -10,8 +10,14 @@
 //!    setting this build applies; there is no greyed-out row, because §1.3 says an
 //!    absent row is better than a dead one.
 //!
-//! It is an overlay rather than the window §1 asks for. That deviation, and why, is in
-//! the plan's §2.1.
+//! It is the window §1 asks for. It was an overlay until 2026-08-12, because the user
+//! wanted the screen reachable from the palette and that outranked the spec; the
+//! requirement is unchanged and still met, by `ShellAction::OpenSettings`. Plan:
+//! `docs/superpowers/plans/2026-08-12-settings-window.md`.
+//!
+//! Nothing here knows it is in a window. The screen draws through the [`Kit`] into a rect
+//! it is handed, and its metrics pass 1.0 for the cell size — it has never read the grid,
+//! which is what let it move out of the overlay without an edit.
 
 use mt_core::settings::{Apply, Field, Section, Value};
 use mt_core::{THEMES, Theme};

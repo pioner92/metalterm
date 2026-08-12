@@ -704,7 +704,7 @@ pub struct Renderer {
     /// The GPU generation `self.top`'s content was last rebuilt at — bumped every time
     /// `rebuild_overlay_layer` actually redraws, so `InstanceRing::sync` (keyed on this
     /// value per frame slot) knows to re-upload. Distinct from `cached_overlay_revision`:
-    /// that one only tracks the settings overlay's own model, but the status bar and input
+    /// that one only tracks the overlay layer.s own model, but the status bar and input
     /// dock now also write into `self.top` on triggers the overlay knows nothing about — a
     /// generation borrowed from `overlay.revision()` alone stayed flat across those
     /// redraws and the GPU silently kept stale (often empty) glyph data.
@@ -722,7 +722,7 @@ pub struct Renderer {
     /// Set whenever something the always-on chrome draws has changed — a new git status,
     /// a new `cwd`, a new line-editor buffer, a resize, or a theme change — and cleared
     /// once `rebuild_overlay_layer` has redrawn it. Kept separate from `top_generation`
-    /// because that chrome must repaint even while the settings overlay is closed and its
+    /// because that chrome must repaint even while the overlay layer is closed and its
     /// own revision never changes.
     ///
     /// One flag for the status bar *and* the dock, deliberately. It was the status bar's
@@ -4016,7 +4016,7 @@ impl Renderer {
     }
 
     /// `SESSION.md` §7. Draws into `self.top`, the same arbitrary-x chrome layer the
-    /// settings overlay uses, so it needs no second GPU sync path.
+    /// overlay and the settings screen use, so it needs no second GPU sync path.
     /// The divider under the header band.
     ///
     /// The blueprint lifts the titlebar one surface step above the feed (`--bgUp`) and
