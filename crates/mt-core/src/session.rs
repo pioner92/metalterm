@@ -31,6 +31,20 @@ const PARSE_CHUNK: usize = 16 * 1024;
 /// then onto the writing process, which is what a terminal is supposed to do.
 const QUEUE_CAP: usize = 8 * 1024 * 1024;
 
+/// How much *input* may wait for a child that is not reading it.
+///
+/// Sized against a different producer than `QUEUE_CAP`: not a program's output, which is
+/// unbounded by nature, but a person — keystrokes, or a paste the app is already holding
+/// in memory anyway. A megabyte is a few hundred pages of pasted text stacked up behind a
+/// child that has taken none of it. Past that the session is not busy, it is stuck, and
+/// holding more is a service to nobody.
+const WRITE_QUEUE_CAP: usize = 1024 * 1024;
+
+/// How long a write waits on a full queue before giving those bytes up: long enough for a
+/// child that is merely slow to catch up, short enough not to become the freeze the queue
+/// exists to prevent.
+const WRITE_STALL: Duration = Duration::from_millis(50);
+
 /// What one `pump` actually did.
 ///
 /// A bare `bool` reported "something arrived" for a title change, a no-op escape
@@ -75,10 +89,14 @@ pub struct Session {
     pty: Pty,
     term: Term,
     queue: Arc<(Mutex<Queue>, Condvar)>,
+    /// Input on its way to the child. Bytes wait here rather than in a `write` syscall on
+    /// the caller's thread.
+    write_queue: Arc<(Mutex<VecDeque<u8>>, Condvar)>,
     stopping: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     queue_high_water: Arc<AtomicUsize>,
     reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
     /// Reused across frames so a busy terminal does not allocate per update.
     parse_buf: Vec<u8>,
     title_revision: u64,
@@ -103,6 +121,7 @@ impl Session {
         let pty = Pty::spawn_with_theme(size, theme)?;
         let term = Term::with_theme(size.cols, size.rows, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let write_queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let stopping = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
         let queue_high_water = Arc::new(AtomicUsize::new(0));
@@ -110,7 +129,7 @@ impl Session {
         // The reader gets its **own** duplicate of the master fd rather than a share of
         // the `Pty`. Sharing kept the `Pty` alive for as long as the thread blocked in
         // `read()`, so its cleanup never ran and the shell outlived its window.
-        let reader_fd = pty.dup_reader()?;
+        let reader_fd = pty.dup_master()?;
         let reader = {
             let queue = Arc::clone(&queue);
             let stopping = Arc::clone(&stopping);
@@ -135,8 +154,12 @@ impl Session {
                             break;
                         }
                         let n = match Pty::read_fd(fd.as_raw_fd(), &mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => n,
+                            Ok(n) if n > 0 => n,
+                            // Readable, then nothing there: on a non-blocking master that
+                            // is "not yet", and only `Ok(0)` is the child closing the
+                            // slave for good. Confusing the two ends the session early.
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                            Ok(_) | Err(_) => break,
                         };
                         let (lock, cv) = &*queue;
                         let Ok(mut q) = lock.lock() else { break };
@@ -163,14 +186,79 @@ impl Session {
                 })?
         };
 
+        // The writer is the reader's mirror, and exists for the same reason: the syscall
+        // waits on the child, so it cannot happen on the thread the app draws from. A pty
+        // holds about a kilobyte of input; past that `write` returns only when the child
+        // reads, and a child that has stopped reading — suspended, hung, blocked on
+        // something of its own — never does. On the main thread that is not one slow tab,
+        // it is every window in the process.
+        let writer_fd = pty.dup_master()?;
+        let writer = {
+            let queue = Arc::clone(&write_queue);
+            let stopping = Arc::clone(&stopping);
+            std::thread::Builder::new()
+                .name("mt-pty-write".into())
+                .spawn(move || {
+                    use std::os::fd::AsRawFd;
+                    let fd = writer_fd;
+                    // Reused, so a session that types for hours allocates once.
+                    let mut chunk: Vec<u8> = Vec::new();
+                    'sending: loop {
+                        {
+                            let (lock, cv) = &*queue;
+                            let Ok(mut q) = lock.lock() else { break };
+                            while q.is_empty() && !stopping.load(Ordering::Acquire) {
+                                match cv.wait(q) {
+                                    Ok(next) => q = next,
+                                    Err(_) => return,
+                                }
+                            }
+                            if stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            chunk.clear();
+                            chunk.extend(q.drain(..));
+                            // Let go of anyone the cap held off.
+                            cv.notify_all();
+                        }
+                        let mut rest = &chunk[..];
+                        while !rest.is_empty() {
+                            if stopping.load(Ordering::Acquire) {
+                                break 'sending;
+                            }
+                            match Pty::wait_writable(fd.as_raw_fd(), 50) {
+                                Ok(false) => continue,
+                                Ok(true) => {}
+                                Err(_) => break 'sending,
+                            }
+                            match Pty::write_fd(fd.as_raw_fd(), rest) {
+                                Ok(0) => break 'sending,
+                                Ok(n) => rest = &rest[n..],
+                                // Reported writable and then took nothing: the slave has
+                                // gone, or the room the poll saw was gone by the time we
+                                // asked for it. Pace the retry so it cannot spin.
+                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                                // The pty is gone. What is left has nowhere to go, and
+                                // the reader is the one that reports the child exiting.
+                                Err(_) => break 'sending,
+                            }
+                        }
+                    }
+                })?
+        };
+
         Ok(Self {
             pty,
             term,
             queue,
+            write_queue,
             stopping,
             pending,
             queue_high_water,
             reader: Some(reader),
+            writer: Some(writer),
             parse_buf: Vec::with_capacity(READ_CHUNK),
             title_revision: 0,
             semantic_revision: 0,
@@ -289,10 +377,10 @@ impl Session {
         self.queue_high_water.load(Ordering::Relaxed)
     }
 
-    /// Ends the session: signal the process group, unblock and join the reader, reap.
-    /// Idempotent, and also run from `Drop`.
+    /// Ends the session: signal the process group, unblock and join the I/O threads,
+    /// reap. Idempotent, and also run from `Drop`.
     pub fn shutdown(&mut self) {
-        if self.reader.is_none() && self.pty.is_reaped() {
+        if self.reader.is_none() && self.writer.is_none() && self.pty.is_reaped() {
             return;
         }
         self.stopping.store(true, Ordering::Release);
@@ -305,10 +393,23 @@ impl Session {
             }
             cv.notify_all();
         }
+        // The writer parks on its own condvar with nothing to send, so it needs its own
+        // wakeup. Anything still queued is for a child this is about to hang up on.
+        {
+            let (lock, cv) = &*self.write_queue;
+            if let Ok(mut q) = lock.lock() {
+                q.clear();
+            }
+            cv.notify_all();
+        }
 
-        // The poll-bounded reader observes `stopping` within 50 ms. Join it before
-        // closing the master so no duplicate fd can keep the terminal alive.
+        // Both threads observe `stopping` within 50 ms — neither ever waits on the child
+        // for longer than one poll. Join them before closing the master so no duplicate
+        // fd can keep the terminal alive.
         if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.writer.take() {
             let _ = handle.join();
         }
         self.pty.close_master();
@@ -348,9 +449,39 @@ impl Session {
         });
     }
 
+    /// Hands input to the writer thread. Returns without waiting on the child.
+    ///
+    /// Every keystroke, paste, mouse report and terminal reply goes through here, from
+    /// the thread the app draws from — so what it must never do is wait for the child to
+    /// read. That wait now belongs to the writer thread. What is left is a lock, a copy
+    /// into the queue, and a wakeup: no syscall, and no allocation once the queue has
+    /// grown to a session's usual burst.
     pub fn write(&self, bytes: &[u8]) {
-        // A dead child is not an error worth surfacing on every keystroke.
-        let _ = self.pty.write(bytes);
+        // Past `stopping` the writer has gone and the child is being signalled; bytes
+        // handed over now would have nowhere to go. A keystroke that races a closing tab
+        // is lost either way, and losing it here costs nothing.
+        if bytes.is_empty() || self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let (lock, cv) = &*self.write_queue;
+        let Ok(mut q) = lock.lock() else { return };
+        // A full queue means the child has taken nothing while a megabyte piled up. Wait
+        // briefly, in case it is merely slow, then drop these bytes rather than become
+        // the freeze this queue exists to prevent. Note what is *not* done: a write is
+        // never split to fit, so a paste reaches the child whole or not at all — half of
+        // one is a command nobody typed.
+        let deadline = Instant::now() + WRITE_STALL;
+        while q.len() >= WRITE_QUEUE_CAP {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let Ok((next, _)) = cv.wait_timeout(q, left) else {
+                return;
+            };
+            q = next;
+        }
+        q.extend(bytes);
+        cv.notify_all();
     }
 
     /// Reshapes the grid and tells the child, in that order.
@@ -603,6 +734,191 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("child exit was never reported");
+    }
+
+    /// The first row showing `needle`, if any.
+    fn row_of(s: &Session, needle: &str) -> Option<u16> {
+        (0..s.rows()).find(|&row| line(s, row).contains(needle))
+    }
+
+    /// Waits until `ps` reports the process stopped (state `T`).
+    fn wait_until_stopped(pid: libc::pid_t, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(out) = std::process::Command::new("ps")
+                .args(["-o", "state=", "-p", &pid.to_string()])
+                .output()
+                && String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Input that a stopped shell cannot swallow.
+    ///
+    /// The size alone is not enough. A stopped shell leaves its pty in **canonical**
+    /// mode, where the master only blocks once a *whole line* is waiting — a partial
+    /// line past `TTYHOG` is discarded with a bell instead, and an editing character
+    /// (`^U` is the canonical KILL) empties the queue outright. So this is complete
+    /// lines, each one the shell's null command with filler for arguments, which cost
+    /// nothing when the shell finally does read them.
+    fn lines_a_stopped_shell_cannot_swallow(bytes: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes);
+        while out.len() < bytes {
+            out.push(b':');
+            out.extend(std::iter::repeat_n(b'x', 190));
+            out.push(b'\r');
+        }
+        out
+    }
+
+    /// The freeze this whole path exists to prevent. A child that has stopped draining
+    /// its stdin fills the pty's ~1 KB input queue, and a `write` that waits for room
+    /// waits for the child — on the real app that caller is AppKit's main thread, so
+    /// every window in the process stops, not just this tab.
+    ///
+    /// The write runs on a scoped thread only so that a regression *fails* here instead
+    /// of hanging the suite for good; the assertion is about the call returning promptly,
+    /// not about which thread makes it.
+    #[test]
+    fn a_write_does_not_wait_for_a_child_that_stopped_reading() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-stop-8821\r");
+        assert!(
+            pump_until(&mut s, "mt-stop-8821", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        let pid = s.pty.child_pid();
+        s.write(b"kill -STOP $$\r");
+        assert!(
+            wait_until_stopped(pid, Duration::from_secs(10)),
+            "the shell never stopped, so this proves nothing"
+        );
+        eprintln!("shell {pid} is stopped and no longer draining its stdin");
+
+        let payload = lines_a_stopped_shell_cannot_swallow(4 * 1024);
+        let returned = AtomicBool::new(false);
+        let (in_time, elapsed) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let start = Instant::now();
+                s.write(&payload);
+                returned.store(true, Ordering::Release);
+                start.elapsed()
+            });
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !returned.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let in_time = returned.load(Ordering::Acquire);
+            // Resume the child *before* joining: a write still blocked in the kernel
+            // would otherwise never return and this test would hang rather than fail.
+            s.pty.signal_group(libc::SIGCONT);
+            (in_time, writer.join().expect("the write thread panicked"))
+        });
+        eprintln!(
+            "write of {} bytes returned after {elapsed:?}",
+            payload.len()
+        );
+        assert!(
+            in_time,
+            "write waited {elapsed:?} on a child that was not reading"
+        );
+    }
+
+    /// Handing the bytes to a queue must not lose them or shuffle them: everything
+    /// written while the child was stopped arrives, in the order it was written.
+    #[test]
+    fn queued_writes_reach_the_child_in_order_once_it_resumes() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-order-6620\r");
+        assert!(
+            pump_until(&mut s, "mt-order-6620", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        let pid = s.pty.child_pid();
+        s.write(b"kill -STOP $$\r");
+        assert!(
+            wait_until_stopped(pid, Duration::from_secs(10)),
+            "the shell never stopped, so nothing would ever queue"
+        );
+        eprintln!("shell {pid} is stopped; writing past the pty's input queue");
+
+        // More than the pty's own queue holds, so the two commands behind it really do
+        // wait in the session's queue rather than the kernel's.
+        s.write(&lines_a_stopped_shell_cannot_swallow(4 * 1024));
+        s.write(b"echo mt-first-6620\r");
+        s.write(b"echo mt-second-6620\r");
+        s.pty.signal_group(libc::SIGCONT);
+
+        assert!(
+            pump_until(&mut s, "mt-second-6620", Duration::from_secs(20)),
+            "the queued writes never reached the child"
+        );
+        // Both, before comparing rows: a first command that scrolled off the top is a
+        // different failure from one that never arrived, and should not read as one.
+        let first = row_of(&s, "mt-first-6620");
+        let second = row_of(&s, "mt-second-6620");
+        assert!(
+            first.is_some() && second.is_some(),
+            "queued writes did not both reach the child: first={first:?} second={second:?}"
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(
+            first < second,
+            "queued writes arrived out of order: first on row {first}, second on row {second}"
+        );
+    }
+
+    /// The same freeze one step later, and the one this fix could have introduced by
+    /// itself: closing the tab has to end a writer that is parked feeding a child which
+    /// stopped reading. A writer waiting on the kernel rather than on a poll it can give
+    /// up on would be joined here forever — and `shutdown` runs from `Drop`, so that is
+    /// the main thread again.
+    ///
+    /// `shutdown` runs on its own thread so a regression is an assertion rather than a
+    /// suite that never finishes.
+    #[test]
+    fn shutdown_does_not_wait_on_a_writer_feeding_a_stopped_child() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-shut-3140\r");
+        assert!(
+            pump_until(&mut s, "mt-shut-3140", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        let pid = s.pty.child_pid();
+        s.write(b"kill -STOP $$\r");
+        assert!(
+            wait_until_stopped(pid, Duration::from_secs(10)),
+            "the shell never stopped, so this proves nothing"
+        );
+        // Far past what the pty will take, so the writer is certainly still trying when
+        // the session is torn down under it.
+        s.write(&lines_a_stopped_shell_cannot_swallow(256 * 1024));
+        // Let the writer take the queue and get properly stuck on it first. Without this
+        // the test proves nothing: shutdown would win the race, the writer would see
+        // `stopping` before it ever reached the pty, and a writer that *could* wedge
+        // would still be joined instantly.
+        std::thread::sleep(Duration::from_millis(200));
+        eprintln!("queued 256 KiB for stopped shell {pid}, now closing the session");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            s.shutdown();
+            let _ = tx.send((start.elapsed(), s.pty.is_reaped()));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(10));
+        if outcome.is_err() {
+            // The shutdown is wedged and owns the session; take the child out by hand so
+            // a failing run does not leave a stopped shell behind.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let (elapsed, reaped) = outcome.expect("shutdown never returned on a stuck writer");
+        eprintln!("shutdown returned after {elapsed:?}");
+        assert!(reaped, "the child was never reaped");
     }
 
     /// A pid is alive if it exists and is not a zombie.

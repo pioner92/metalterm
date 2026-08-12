@@ -117,6 +117,7 @@ impl Pty {
                 // and removes the theme file, the same cleanup `forkpty` failing
                 // above gets, so the live child this constructed is never orphaned.
                 set_cloexec(pty.raw_fd())?;
+                set_nonblocking(pty.raw_fd())?;
                 Ok(pty)
             }
         }
@@ -139,12 +140,15 @@ impl Pty {
         self.child
     }
 
-    /// A private duplicate of the master fd, for the reader thread.
+    /// A private duplicate of the master fd, one per I/O thread.
     ///
-    /// The reader must not share ownership of the `Pty` itself: it blocks in `read()`,
-    /// so an `Arc` would keep the `Pty` alive and its `Drop` would never run while the
-    /// thread lived — which is how the shell survived its window closing.
-    pub fn dup_reader(&self) -> io::Result<OwnedFd> {
+    /// Those threads must not share ownership of the `Pty` itself: they park waiting on
+    /// the child, so an `Arc` would keep the `Pty` alive and its `Drop` would never run
+    /// while a thread lived — which is how the shell survived its window closing.
+    ///
+    /// The duplicate shares the master's *open file description*, so it is non-blocking
+    /// for the same reason and by the same act as the master itself (`set_nonblocking`).
+    pub fn dup_master(&self) -> io::Result<OwnedFd> {
         let Some(master) = &self.master else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pty is closed"));
         };
@@ -154,7 +158,7 @@ impl Pty {
             return Err(io::Error::last_os_error());
         }
         // Close-on-exec for the same reason as the master: a tab opened after this
-        // reader thread starts must not inherit its private duplicate.
+        // I/O thread starts must not inherit its private duplicate.
         if let Err(err) = set_cloexec(fd) {
             // SAFETY: `fd` is ours to close — CLOEXEC failed before it was wrapped in
             // an `OwnedFd` below, so nothing else can own or close it.
@@ -166,6 +170,9 @@ impl Pty {
     }
 
     /// Reads from an arbitrary fd — used by the reader thread with its own duplicate.
+    ///
+    /// The master is non-blocking, so this returns `WouldBlock` rather than waiting when
+    /// nothing has arrived; `Ok(0)` still means EOF, and the two must not be confused.
     pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             // SAFETY: the caller owns `fd`, and `buf` is valid for its length.
@@ -181,34 +188,38 @@ impl Pty {
         }
     }
 
+    /// Writes what the pty will take right now — used by the writer thread with its own
+    /// duplicate. Returns how much went; `WouldBlock` when the child's input queue is
+    /// full, which is a child that is not reading, not an error.
+    pub fn write_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            // SAFETY: the caller owns `fd`, and `buf` is valid for its length.
+            let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+
     /// Waits until a read cannot block. A bounded wait lets the reader observe session
     /// shutdown even if a descendant keeps the pty slave open forever.
     pub fn wait_readable(fd: RawFd, timeout_ms: libc::c_int) -> io::Result<bool> {
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
-            revents: 0,
-        };
-        loop {
-            // SAFETY: `pollfd` is valid for one entry for the duration of the call.
-            let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-            if rc > 0 {
-                if pollfd.revents & libc::POLLNVAL != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "pty fd was closed",
-                    ));
-                }
-                return Ok(true);
-            }
-            if rc == 0 {
-                return Ok(false);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+        poll_fd(fd, libc::POLLIN | libc::POLLHUP | libc::POLLERR, timeout_ms)
+    }
+
+    /// Waits until the child's input queue has room. Bounded for the same reason as
+    /// [`Self::wait_readable`]: the writer has to notice shutdown even while the child
+    /// it is feeding has stopped reading altogether.
+    ///
+    /// Readiness here is not a promise that the *whole* buffer will fit — the pty holds
+    /// about a kilobyte — only that a write will make some progress instead of failing.
+    pub fn wait_writable(fd: RawFd, timeout_ms: libc::c_int) -> io::Result<bool> {
+        poll_fd(fd, libc::POLLOUT, timeout_ms)
     }
 
     /// Signals the child's whole process group.
@@ -250,33 +261,40 @@ impl Pty {
         }
     }
 
-    /// Writes bytes to the child. Short writes are retried; `EAGAIN` is surfaced.
+    /// Writes bytes to the child, waiting for room until all of them are gone.
+    ///
+    /// **This waits on the child.** A pty holds about a kilobyte of input, so anything
+    /// past that lands only as fast as the child reads it — and a child that has stopped
+    /// reading (suspended, hung, blocked on something else) never does. Nothing on a UI
+    /// thread may call this: [`crate::Session::write`] hands the bytes to that session's
+    /// writer thread instead, and that thread is the only caller in the app.
     pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
         let Some(master) = &self.master else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pty is closed"));
         };
+        let fd = master.as_raw_fd();
         while !bytes.is_empty() {
-            // SAFETY: the fd is owned and the slice is valid for its length.
-            let n = unsafe { libc::write(master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            match Self::write_fd(fd, bytes) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "pty write returned zero",
+                    ));
                 }
-                return Err(err);
+                Ok(n) => bytes = &bytes[n..],
+                // The master is non-blocking, so the wait is explicit. `-1` is the same
+                // wait the kernel used to do inside `write` itself.
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    Self::wait_writable(fd, -1)?;
+                }
+                Err(err) => return Err(err),
             }
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "pty write returned zero",
-                ));
-            }
-            bytes = &bytes[n as usize..];
         }
         Ok(())
     }
 
-    /// Reads whatever is available. Returns 0 at EOF, which means the child exited.
+    /// Reads whatever is available. Returns 0 at EOF, which means the child exited, and
+    /// `WouldBlock` when nothing has arrived — the master is non-blocking.
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         let Some(master) = &self.master else {
             return Ok(0);
@@ -845,6 +863,66 @@ fn zsh_interactive_wrapper() -> String {
     .to_owned()
 }
 
+/// Waits for `events` on `fd`, or `timeout_ms` (`-1` waits forever, `0` polls).
+fn poll_fd(fd: RawFd, events: libc::c_short, timeout_ms: libc::c_int) -> io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pollfd` is valid for one entry for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if rc > 0 {
+            if pollfd.revents & libc::POLLNVAL != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "pty fd was closed",
+                ));
+            }
+            return Ok(true);
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Puts the master in non-blocking mode.
+///
+/// `O_NONBLOCK` lives on the open file description, not the descriptor, so this covers
+/// every duplicate the session's I/O threads take — which is the point. A blocking write
+/// to a pty is bounded by nothing this process controls: it returns when the *child*
+/// reads, and a suspended or hung child never does. Non-blocking turns that unbounded
+/// wait into an explicit `poll` the writer thread can give up on, which is what lets
+/// session shutdown join it instead of hanging on it.
+///
+/// The cost is that reads can now return `EAGAIN`; both readers here poll first and
+/// treat it as "nothing yet", never as EOF.
+///
+/// The child is unaffected: it holds its own open file descriptions on the slave, and
+/// this flag is not one of the things `fork` shares with them.
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: the caller owns `fd` and it is open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // Unlike `F_GETFD` in `set_cloexec`, a failure here is not self-healing: -1 has every
+    // status flag set, and OR-ing that into `F_SETFL` would turn on flags nobody asked
+    // for (`O_APPEND`, `O_ASYNC`).
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Sets `FD_CLOEXEC` on `fd`. The return value is checked — unlike `F_GETFD`, whose
 /// failure is self-healing here (a -1 result has every bit set, `FD_CLOEXEC` included,
 /// so it survives the OR into the following `F_SETFD` unharmed) — because a silent
@@ -1012,6 +1090,9 @@ mod tests {
                         break;
                     }
                 }
+                // Readable then empty: the master is non-blocking, so this is "not yet",
+                // not the end of the stream.
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             }
         }
@@ -1472,15 +1553,36 @@ mod tests {
     }
 
     #[test]
-    fn the_readers_duplicate_fd_is_close_on_exec() {
+    fn an_io_threads_duplicate_fd_is_close_on_exec() {
         let pty = Pty::spawn(size()).expect("could not spawn a pty");
-        let reader_fd = pty.dup_reader().expect("dup_reader");
-        let flags = unsafe { libc::fcntl(reader_fd.as_raw_fd(), libc::F_GETFD) };
+        let thread_fd = pty.dup_master().expect("dup_master");
+        let flags = unsafe { libc::fcntl(thread_fd.as_raw_fd(), libc::F_GETFD) };
         assert_eq!(
             flags & libc::FD_CLOEXEC,
             libc::FD_CLOEXEC,
-            "the reader thread's duplicate fd must also be FD_CLOEXEC"
+            "an I/O thread's duplicate fd must also be FD_CLOEXEC"
         );
+    }
+
+    /// The property the writer thread's whole shutdown story rests on: no wait on this
+    /// fd is the kernel's to end. A blocking master would park the writer inside
+    /// `write()` until the child read — which a suspended child never does — and the
+    /// session could then neither cancel it nor join it.
+    #[test]
+    fn the_pty_master_is_non_blocking_for_every_duplicate_of_it() {
+        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        let thread_fd = pty.dup_master().expect("dup_master");
+        for (what, fd) in [
+            ("master", pty.raw_fd()),
+            ("duplicate", thread_fd.as_raw_fd()),
+        ] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_eq!(
+                flags & libc::O_NONBLOCK,
+                libc::O_NONBLOCK,
+                "the pty {what} must be O_NONBLOCK so no I/O thread can be parked in the kernel"
+            );
+        }
     }
 
     #[test]
