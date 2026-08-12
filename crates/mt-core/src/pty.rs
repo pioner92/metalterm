@@ -729,11 +729,57 @@ fn prepare_terminfo() -> &'static str {
     })
 }
 
+/// FNV-1a over `bytes`, evaluated at compile time over the embedded terminfo source.
+/// This keys the cache below on the entry's *content*, not `CARGO_PKG_VERSION` — the
+/// two have already drifted once (commit 77824d6 edited `metalterm.terminfo` without a
+/// version bump), and a version-keyed cache serves a stale entry forever to anyone who
+/// already compiled the old one.
+///
+/// `std::collections::hash_map::DefaultHasher` was the other option: no dependency
+/// either, but its output is explicitly unstable across Rust releases, so a toolchain
+/// upgrade would masquerade as a content change and force one spurious (harmless)
+/// recompile. FNV-1a is ~5 lines, has no dependency (this workspace has no hashing
+/// crate — checked `Cargo.toml`), and its output never changes.
+const fn fnv1a(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+const TERMINFO_HASH: u64 = fnv1a(include_bytes!("metalterm.terminfo"));
+
+/// Where the compiled-from source for the embedded terminfo entry lives, once written.
+/// The version stays in the name purely as a human-readable hint for anyone listing
+/// `/tmp` — the hash is what the cache decision below actually keys on.
+fn terminfo_source_path(temp_dir: &Path) -> PathBuf {
+    temp_dir.join(format!(
+        "metalterm-terminfo-{}-{}-{:016x}.ti",
+        // SAFETY: getuid has no preconditions and does not allocate.
+        unsafe { libc::getuid() },
+        env!("CARGO_PKG_VERSION"),
+        TERMINFO_HASH,
+    ))
+}
+
 fn install_terminfo() -> io::Result<()> {
     let home = std::env::var_os("HOME").ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "no HOME to install terminfo into")
     })?;
     let db = PathBuf::from(&home).join(".terminfo");
+    install_terminfo_into(&db, &std::env::temp_dir())
+}
+
+/// `db` and `temp_dir` are parameters (rather than reading `HOME`/`std::env::temp_dir()`
+/// directly) so tests can point both at a scratch directory and never touch the user's
+/// real `~/.terminfo`.
+fn install_terminfo_into(db: &Path, temp_dir: &Path) -> io::Result<()> {
     // `tic` files an entry under the first letter of its name — but ncurses 6 on macOS
     // uses the letter's hex code instead (`6d`, not `m`). Checking only one of the two
     // means recompiling on every single session, which is how this was found.
@@ -741,29 +787,37 @@ fn install_terminfo() -> io::Result<()> {
         .iter()
         .map(|dir| db.join(dir).join("metalterm"))
         .find(|path| path.exists());
-    let source = std::env::temp_dir().join(format!(
-        "metalterm-terminfo-{}-{}.ti",
-        // SAFETY: getuid has no preconditions and does not allocate.
-        unsafe { libc::getuid() },
-        env!("CARGO_PKG_VERSION")
-    ));
-    // Version-stamped source path, so an upgrade recompiles rather than trusting a stale
-    // entry that predates a capability we have since added.
+    let source = terminfo_source_path(temp_dir);
+    // Content-hash-keyed (see `fnv1a`): invalidates exactly when the embedded entry's
+    // bytes change, never otherwise. Stale files for old content/versions are left
+    // behind in /tmp uncleaned — they're a few KB each and /tmp self-clears, and this
+    // matches the pre-existing behaviour (the version-stamped name was never cleaned
+    // up either).
     if compiled.is_some() && source.exists() {
         return Ok(());
     }
-    fs::create_dir_all(&db)?;
+    fs::create_dir_all(db)?;
     write_integration_file(&source, include_bytes!("metalterm.terminfo"))?;
-    let status = std::process::Command::new("tic")
+    let result = std::process::Command::new("tic")
         .arg("-x")
         .arg("-o")
-        .arg(&db)
+        .arg(db)
         .arg(&source)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(io::Error::other("tic could not compile the metalterm entry"));
+        .status();
+    if !matches!(&result, Ok(status) if status.success()) {
+        // `source.exists()` is the only signal the shortcut above trusts to mean
+        // "already compiled for this content". Leaving it behind after a failed (or
+        // unspawnable) `tic` would make that failure permanent: every later call
+        // would see the same stale/missing compiled entry, find this marker, and
+        // skip retrying forever — until the content changes again or /tmp is
+        // cleared. Delete it so the next call retries instead of trusting a lie.
+        let _ = fs::remove_file(&source);
+        return match result {
+            Ok(_) => Err(io::Error::other("tic could not compile the metalterm entry")),
+            Err(err) => Err(err),
+        };
     }
     Ok(())
 }
@@ -1131,6 +1185,114 @@ mod tests {
         }
     }
 
+    /// Scratch `db`/`temp_dir`, never the real `~/.terminfo` — see
+    /// `install_terminfo_into`'s doc comment for why it takes them as parameters.
+    fn scratch_terminfo_dirs(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-terminfo-cache-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = dir.join("db");
+        let temp_dir = dir.join("tmp");
+        fs::create_dir_all(db.join("m")).unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+        (db, temp_dir)
+    }
+
+    /// When both the compiled entry and the content-hashed source already exist, the
+    /// cache must skip straight to `Ok` and touch neither — this is the fast path that
+    /// makes `prepare_terminfo` cheap on every ordinary launch.
+    #[test]
+    fn install_terminfo_skips_recompiling_when_the_content_hash_is_already_cached() {
+        let (db, temp_dir) = scratch_terminfo_dirs("skip");
+        // Satisfies `compiled.is_some()`; `tic` writes under `6d` on this machine's
+        // ncurses, so a successful (real) compile would never touch this file — safe
+        // to use as a "did tic run" sentinel too.
+        fs::write(db.join("m").join("metalterm"), b"compiled-marker").unwrap();
+        let source = terminfo_source_path(&temp_dir);
+        fs::write(&source, b"SENTINEL-DO-NOT-OVERWRITE").unwrap();
+
+        install_terminfo_into(&db, &temp_dir).expect("cached path must succeed");
+
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            b"SENTINEL-DO-NOT-OVERWRITE",
+            "the cached source was rewritten even though nothing should have run"
+        );
+        assert_eq!(
+            fs::read(db.join("m").join("metalterm")).unwrap(),
+            b"compiled-marker",
+            "the compiled marker was touched even though the cache should have short-circuited"
+        );
+        assert!(
+            !db.join("6d").join("metalterm").exists(),
+            "tic ran and wrote to db/6d/metalterm even though the cache should have short-circuited"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// Pins the bug this fix closes: editing `metalterm.terminfo`'s content — with no
+    /// version bump, exactly what commit 77824d6 did — must cause a recompile.
+    ///
+    /// Simulated as what a real upgrade leaves behind: a machine that ran the previous
+    /// binary has the *legacy, version-only* filename cached in `/tmp`, holding whatever
+    /// was compiled from the pre-edit entry — the exact name `terminfo_source_path`
+    /// produced before this fix. This test plants that legacy file (not a fabricated
+    /// hash) and expects the current, differently-shaped path to be created fresh.
+    ///
+    /// `assert_ne!` below is the other half of the guarantee this relies on: different
+    /// content must hash differently, or a content edit could coincidentally collide
+    /// with what's already cached and this whole mechanism would be moot.
+    #[test]
+    fn install_terminfo_recompiles_when_the_entrys_content_has_changed() {
+        assert_ne!(
+            fnv1a(b"a different, no-longer-shipped terminfo entry"),
+            TERMINFO_HASH,
+            "fnv1a must actually discriminate different content"
+        );
+
+        let (db, temp_dir) = scratch_terminfo_dirs("invalidate");
+        fs::write(db.join("m").join("metalterm"), b"compiled-marker").unwrap();
+        // The pre-fix cache filename: version-stamped, no content hash.
+        let legacy_source = temp_dir.join(format!(
+            "metalterm-terminfo-{}-{}.ti",
+            unsafe { libc::getuid() },
+            env!("CARGO_PKG_VERSION"),
+        ));
+        fs::write(&legacy_source, b"the pre-edit entry, compiled by the previous binary").unwrap();
+
+        let Ok(tic_version) = std::process::Command::new("tic")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        else {
+            eprintln!("no tic; skipping");
+            let _ = fs::remove_dir_all(db.parent().unwrap());
+            return;
+        };
+        assert!(tic_version.success(), "tic -V did not succeed");
+
+        install_terminfo_into(&db, &temp_dir).expect("recompile must succeed");
+
+        let current_source = terminfo_source_path(&temp_dir);
+        assert!(
+            current_source.exists(),
+            "no source was written at the current content's hash — the legacy file was \
+             wrongly trusted instead"
+        );
+        assert_eq!(
+            fs::read(&current_source).unwrap(),
+            include_bytes!("metalterm.terminfo"),
+            "the written source does not match the currently embedded entry"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
     /// The whole point of the entry. A `metalterm` that lacks these is the same as
     /// `xterm-256color` and the underline styles stay dead. And the entry must not
     /// claim more than `apply_sgr` implements: `Setulc`/`Setulc1`/`ol` (SGR 58/59
@@ -1138,10 +1300,8 @@ mod tests {
     /// sequences we silently drop — worse than not declaring them at all.
     ///
     /// Compiles the embedded source into its own scratch `TERMINFO` dir rather than
-    /// going through `install_terminfo`'s real `~/.terminfo`: that path is cached
-    /// behind a version-stamped temp file and skips recompiling once an entry is
-    /// already installed, so it can read back a stale, pre-fix copy instead of what
-    /// this build actually ships.
+    /// going through `install_terminfo`'s real `~/.terminfo`, purely to stay hermetic
+    /// — this test must never touch the developer's real terminfo database.
     #[test]
     fn the_entry_declares_only_the_capabilities_apply_sgr_implements() {
         let dir = std::env::temp_dir().join(format!(
