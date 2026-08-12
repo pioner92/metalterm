@@ -542,28 +542,25 @@ impl GridLayout {
         let cell_h = font.cell_height() * scale;
         // A program on the alternate screen draws its own frame, gutters and status line,
         // so every inset here is a column it cannot use. The chrome bands are surfaces
-        // rather than padding and stay put; `indent` reserves room for the command
-        // gutter, which has nothing to mark on a canvas it does not own.
-        let (pad_left_pt, pad_right_pt, pad_bottom_pt, indent) = if chrome.alt {
-            (0.0, 0.0, 0.0, 0.0)
+        // rather than padding and stay put.
+        let (pad_left_pt, pad_right_pt, pad_bottom_pt) = if chrome.alt {
+            (0.0, 0.0, 0.0)
         } else {
-            (PAD_X_POINTS, PAD_RIGHT_POINTS, PAD_BOTTOM_POINTS, 2.0 * cell_w)
+            (PAD_X_POINTS, PAD_RIGHT_POINTS, PAD_BOTTOM_POINTS)
         };
-        let pad_x = pad_left_pt * ui_scale * scale;
+        let pad_left = pad_left_pt * ui_scale * scale;
         let pad_right = pad_right_pt * ui_scale * scale;
         let chrome_top = chrome_top_pt * scale;
         let chrome_bottom = chrome_bottom_pt * scale;
-        let usable_w = (width_px - pad_x - pad_right - indent).max(0.0);
+        let usable_w = (width_px - pad_left - pad_right).max(0.0);
         let cols = (usable_w / cell_w).floor().max(1.0) as u16;
-        // Off the alternate screen the remainder falls on the right, behind the designed
-        // 16 pt. With nothing designed there it would read as a misaligned window, so it
-        // is split — at most four points a side. Floored, so column zero starts on a whole
-        // device pixel, which is what `row_y` does for the other axis.
-        let pad_x = if chrome.alt {
-            ((width_px - f64::from(cols) * cell_w) / 2.0).floor().max(0.0)
-        } else {
-            pad_x
-        };
+        // Whatever the division leaves over is split between the sides, on both screens:
+        // anchored left it would pile onto the right inset, and a window whose text sits
+        // nearer one edge than the other reads as misaligned however small the difference.
+        // Floored, so column zero starts on a whole device pixel, which is what `row_y`
+        // does for the other axis; the odd pixel then falls on the right.
+        let slack = (width_px - pad_left - pad_right - f64::from(cols) * cell_w).max(0.0);
+        let pad_x = (pad_left + slack / 2.0).floor().max(0.0);
         // A PTY can expose only whole rows. Anchor that integer-height lattice to the
         // dock, where a gap is conspicuous, and put the unavoidable division remainder
         // plus the designed padding above row zero. Both scroll clip edges can then land
@@ -973,6 +970,34 @@ mod tests {
         assert_eq!(alt.pad_x, alt.pad_x.floor(), "column zero must start on a whole pixel");
     }
 
+    /// The window's own padding is symmetric by design, and only stays symmetric if the
+    /// cell remainder is split. Anchoring column zero at the designed inset instead put
+    /// the whole remainder on the right, where it read as a window pushed left.
+    #[test]
+    fn the_window_padding_is_the_same_on_both_sides() {
+        for size in [9.0, 15.0, 32.0] {
+            let a = Atlas::new(FontSet::new(size, 2.0).expect("no usable monospace font"));
+            for width in [1280.0, 1600.0, 1601.0, 2480.0, 3024.0] {
+                let l = GridLayout::session(&a, width, 1000.0, Chrome::SESSION, 1.0);
+                let right = width - l.pad_x - f64::from(l.cols) * l.cell_w;
+                // Two pixels, not one: the designed inset is a fractional 38.4 device
+                // pixels at U's 1.2, and flooring column zero onto a whole pixel pushes
+                // whatever that drops onto the right — 1.2 px at T=9 on a 1280 window.
+                assert!(
+                    (right - l.pad_x).abs() <= 2.0,
+                    "T={size} w={width}: left {} and right {right} differ by more than a \
+                     rounding pixel",
+                    l.pad_x
+                );
+                assert!(
+                    l.pad_x >= PAD_X_POINTS * l.ui_scale * l.scale - 1.0,
+                    "T={size} w={width}: the inset fell below the designed 16 pt"
+                );
+                assert_eq!(l.pad_x, l.pad_x.floor(), "column zero must start on a pixel");
+            }
+        }
+    }
+
     /// The seam where a program's status line meets our status bar is the conspicuous
     /// one, so the vertical slack stays above row zero exactly as it does off the
     /// alternate screen.
@@ -1084,8 +1109,20 @@ mod tests {
         close(large.ui_scale, 1.3 * 1.2);
         close(base.chrome_top, 48.0 * 1.2 * 2.0);
         close(large.chrome_top, 48.0 * 1.3 * 1.2 * 2.0);
-        close(base.pad_x, 16.0 * 1.2 * 2.0);
-        close(large.pad_x, 16.0 * 1.3 * 1.2 * 2.0);
+        // `pad_x` carries half the cell remainder on top of the designed inset, so the
+        // claim is that U moved the inset — not that `pad_x` is an exact multiple of it.
+        let inset = |l: &GridLayout, pt: f64| {
+            let designed = pt * l.ui_scale * l.scale;
+            let slack = 1600.0 - 2.0 * designed - f64::from(l.cols) * l.cell_w;
+            assert!(
+                (l.pad_x - (designed + slack / 2.0)).abs() < 1.0,
+                "pad_x {} is not the designed {designed} plus half the {slack} remainder",
+                l.pad_x
+            );
+        };
+        inset(&base, 16.0);
+        inset(&large, 16.0);
+        assert!(large.pad_x > base.pad_x, "U must move the window inset");
         assert_eq!(base.status_bar_band().1, (28.0 * 1.2 * 2.0_f64).round());
         assert_eq!(
             large.status_bar_band().1,
@@ -1277,7 +1314,7 @@ mod tests {
 
         // Every column must fit inside the usable width.
         let right_edge = l.column_x(l.cols - 1) + l.cell_w;
-        let limit = 2480.0 - PAD_RIGHT_POINTS * l.scale - 2.0 * l.cell_w;
+        let limit = 2480.0 - PAD_RIGHT_POINTS * l.ui_scale * l.scale;
         assert!(
             right_edge <= limit + 1e-6,
             "last column ends at {right_edge}, past {limit}"
@@ -1294,7 +1331,13 @@ mod tests {
         let l = GridLayout::new(&a, 2480.0, 1544.0);
         let chrome = (CHROME_TOP_POINTS * l.ui_scale * l.scale).round();
         assert_eq!(l.chrome_top, TITLEBAR_POINTS * l.ui_scale * l.scale);
-        assert_eq!(l.pad_x, PAD_X_POINTS * l.ui_scale * l.scale);
+        let designed = PAD_X_POINTS * l.ui_scale * l.scale;
+        assert!(
+            l.pad_x >= designed.floor() && l.pad_x < designed + l.cell_w,
+            "the left inset is the designed {designed} plus half the cell remainder, \
+             got {}",
+            l.pad_x
+        );
         assert!(l.pad_y >= chrome);
         assert!(l.pad_y - chrome < l.cell_h + PAD_BOTTOM_POINTS * l.ui_scale * l.scale);
         assert!(
