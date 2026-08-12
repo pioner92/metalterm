@@ -12,7 +12,9 @@ use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSBezierPath, NSEvent, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSTimer};
 
-use mt_core::settings::{Control, Field, Value, choices, control_of, format_value, max_value, range};
+use mt_core::settings::{
+    Control, Field, Value, choices, control_of, format_value, max_value, range,
+};
 
 use super::screen::Stub;
 
@@ -118,8 +120,7 @@ impl RowView {
             knob_target: Cell::new(0.0),
             knob_timer: RefCell::new(None),
         });
-        let this: Retained<Self> =
-            unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this
     }
 
@@ -153,7 +154,10 @@ impl RowView {
         let room = (width - x).max(0.0);
         // Chips take the rest so they can wrap; everything else keeps the design's own
         // width, because a slider given the whole window is what §4 never draws.
-        let needed = if self.wired().is_some_and(|f| control_of(f) == Control::Chips) {
+        let needed = if self
+            .wired()
+            .is_some_and(|f| control_of(f) == Control::Chips)
+        {
             room
         } else {
             self.control_width(width).min(room)
@@ -194,8 +198,12 @@ impl RowView {
     /// This row's height at a given width — chips wrap, so it is not a constant.
     pub(crate) fn height_for(&self, width: f64) -> f64 {
         // `min-height:30px` plus the two stacked label lines, whichever is taller.
-        let base = sc(super::ROW_H)
-            .max(sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + sc(8.0));
+        let base = sc(super::ROW_H).max(
+            sc(fonts::LABEL_PT * fonts::TEXT_SCALE)
+                + sc(LABEL_STACK_GAP)
+                + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)
+                + sc(8.0),
+        );
         let Some(field) = self.wired() else {
             return base;
         };
@@ -223,7 +231,11 @@ impl RowView {
         let mut count = 0usize;
         let mut used = 0.0;
         for w in widths {
-            let needed = if count == 0 { w } else { used + sc(CHIP_GAP) + w };
+            let needed = if count == 0 {
+                w
+            } else {
+                used + sc(CHIP_GAP) + w
+            };
             if count > 0 && needed > width {
                 lines.push(count);
                 count = 1;
@@ -256,8 +268,10 @@ impl RowView {
         let faint = palette.tier(0.38);
         let (control_x, _) = self.control_box(bounds.size.width);
         let top = (self.bounds().size.height
-            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
-            .max(0.0)
+            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE)
+                + sc(LABEL_STACK_GAP)
+                + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
+        .max(0.0)
             / 2.0;
         // Cropped to the label column: a sub-label is a sentence and would otherwise run
         // out under the control it describes.
@@ -274,7 +288,10 @@ impl RowView {
         super::draw_text_clipped(
             field.sublabel(),
             NSRect::new(
-                NSPoint::new(0.0, top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP)),
+                NSPoint::new(
+                    0.0,
+                    top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP),
+                ),
                 NSSize::new(column, sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0),
             ),
             &sub_font,
@@ -316,9 +333,17 @@ impl RowView {
         // when what is missing is the switching: `Keys` has a keymap, it just cannot be
         // changed. Saying it on the control, and on the title above it, is the one place
         // it is true.
+        //
+        // A binding is the exception, and drawn live. `⌘K` really does open the palette —
+        // the shortcut works, only re-recording it does not — so dimming the row said the
+        // wrong thing about eight keys that all fire.
         let keycap = matches!(stub, Stub::Keycap(_));
-        let ink = palette.tier(0.42);
-        let faint = palette.tier(0.24);
+        let ink = if keycap {
+            palette.fg.clone()
+        } else {
+            palette.tier(0.42)
+        };
+        let faint = palette.tier(if keycap { 0.38 } else { 0.24 });
         // A control nothing can move: a shade under the note, so it never reads as live.
         let off = palette.tier(0.24);
         let off_bg = palette.tier(0.03);
@@ -326,8 +351,10 @@ impl RowView {
         let (x, width) = self.control_box(bounds.size.width);
         let column = (x - sc(LABEL_GAP)).max(0.0);
         let top = (bounds.size.height
-            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
-            .max(0.0)
+            - (sc(fonts::LABEL_PT * fonts::TEXT_SCALE)
+                + sc(LABEL_STACK_GAP)
+                + sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE)))
+        .max(0.0)
             / 2.0;
         super::draw_text_clipped(
             label,
@@ -350,7 +377,10 @@ impl RowView {
         super::draw_text_clipped(
             &under,
             NSRect::new(
-                NSPoint::new(0.0, top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP)),
+                NSPoint::new(
+                    0.0,
+                    top + sc(fonts::LABEL_PT * fonts::TEXT_SCALE) + sc(LABEL_STACK_GAP),
+                ),
                 NSSize::new(column, sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0),
             ),
             &sub_font,
@@ -359,10 +389,16 @@ impl RowView {
 
         let centre = bounds.size.height / 2.0;
         let font = fonts::body(fonts::VALUE_PT);
+        // The fill is already set by the caller; `pill` sets its own inert one first.
+        let cap = |rect: NSRect, radius: f64| {
+            unsafe {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius)
+            }
+            .fill();
+        };
         let pill = |rect: NSRect, radius: f64| {
             off_bg.setFill();
-            unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius) }
-                .fill();
+            cap(rect, radius);
         };
         match stub {
             Stub::Chips(options, selected) => {
@@ -397,7 +433,8 @@ impl RowView {
                         label,
                         NSPoint::new(
                             cx + CHIP_PAD_X,
-                            rect.origin.y + (CHIP_H - fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0,
+                            rect.origin.y + (CHIP_H - fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0
+                                - 2.0,
                         ),
                         &font,
                         &ink,
@@ -483,20 +520,24 @@ impl RowView {
                 );
             }
             Stub::Keycap(keys) => {
-                let w = text_width(keys, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                let cap_font = fonts::medium(fonts::VALUE_PT);
+                let w = text_width(keys, &cap_font, &palette.fg) + 2.0 * CHIP_PAD_X;
                 let rect = NSRect::new(
                     NSPoint::new(x + width - w, centre - CHIP_H / 2.0),
                     NSSize::new(w, CHIP_H),
                 );
-                pill(rect, 6.0);
+                // The design's own `rgba(255,255,255,.05)` under `#c8bdae` — a live chip,
+                // because the shortcut it prints is live.
+                palette.tier(0.05).setFill();
+                cap(rect, 6.0);
                 draw_text(
                     keys,
                     NSPoint::new(
                         rect.origin.x + sc(CHIP_PAD_X),
                         centre - sc(fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0,
                     ),
-                    &font,
-                    &off,
+                    &cap_font,
+                    &palette.fg,
                 );
             }
             Stub::Info(value) => {
@@ -523,7 +564,12 @@ impl RowView {
         );
         // `rgba(255,180,110,.3)` over `rgba(255,255,255,.09)`, with a half-point border a
         // shade stronger than each. Both cross-fade with the knob's travel.
-        Palette::mix(&palette.tier(0.09), &Palette::wash(&palette.accent, 0.30), t).setFill();
+        Palette::mix(
+            &palette.tier(0.09),
+            &Palette::wash(&palette.accent, 0.30),
+            t,
+        )
+        .setFill();
         let path = unsafe {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 track,
@@ -532,7 +578,12 @@ impl RowView {
             )
         };
         path.fill();
-        Palette::mix(&palette.tier(0.12), &Palette::wash(&palette.accent, 0.40), t).setStroke();
+        Palette::mix(
+            &palette.tier(0.12),
+            &Palette::wash(&palette.accent, 0.40),
+            t,
+        )
+        .setStroke();
         path.setLineWidth(0.5);
         path.stroke();
 
@@ -549,9 +600,7 @@ impl RowView {
         }
         .fill();
         drop(palette);
-        self.ivars()
-            .hits
-            .replace(vec![(track, Value::Bool(!on))]);
+        self.ivars().hits.replace(vec![(track, Value::Bool(!on))]);
     }
 
     fn draw_chips(&self, x: f64, width: f64) {
@@ -635,7 +684,10 @@ impl RowView {
         palette.accent.setFill();
         unsafe {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                NSRect::new(track.origin, NSSize::new((track_w * t).max(SLIDER_TRACK), SLIDER_TRACK)),
+                NSRect::new(
+                    track.origin,
+                    NSSize::new((track_w * t).max(SLIDER_TRACK), SLIDER_TRACK),
+                ),
                 SLIDER_TRACK / 2.0,
                 SLIDER_TRACK / 2.0,
             )
@@ -645,7 +697,10 @@ impl RowView {
         palette.fg.setFill();
         unsafe {
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                NSPoint::new(x + track_w * t - SLIDER_KNOB / 2.0, centre - SLIDER_KNOB / 2.0),
+                NSPoint::new(
+                    x + track_w * t - SLIDER_KNOB / 2.0,
+                    centre - SLIDER_KNOB / 2.0,
+                ),
                 NSSize::new(SLIDER_KNOB, SLIDER_KNOB),
             ))
         }
