@@ -372,11 +372,12 @@ mod tests {
         drop(held);
     }
 
-    /// `Renderer` clones the inner `Rc` out of its handle a dozen times over, to borrow
-    /// the atlas without borrowing `self` twice. Such a clone can outlive the
-    /// `AtlasHandle` it came from, so the sweep counts `atlas` — the field those clones
-    /// land on — and not the private `needs_clear`, whose count only ever tracks whole
-    /// live handles. Counting the wrong one frees a texture still being drawn from.
+    /// Why the sweep counts `atlas` and not the private `needs_clear`: cloning a whole
+    /// `AtlasHandle` bumps both in lockstep, but a bare `Rc::clone(&handle.atlas)` — the
+    /// idiom `Renderer` uses to borrow the atlas without borrowing `self` twice — bumps
+    /// only `atlas`. Its count is therefore always the superset, so retaining on it errs
+    /// toward keeping an entry rather than freeing one still in use. No bare clone
+    /// outlives its handle in the tree today; this keeps the safer field wired in.
     #[test]
     fn a_bare_shared_atlas_clone_outliving_its_handle_still_blocks_eviction() {
         let Some(ctx) = context() else {
