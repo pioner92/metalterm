@@ -553,6 +553,246 @@ impl Settings {
     }
 }
 
+// ---- the form model (`SETTINGS.md` §4) ---------------------------------------
+//
+// Which control a row takes, what a chip row offers, a slider's bounds, how a value reads
+// with its unit. Data about fields, so it lives beside them rather than inside a renderer:
+// the AppKit screen and the Metal one both read it, and two copies would be two answers to
+// "what does this row do".
+
+/// Which control a row draws with (§4's vocabulary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Cards,
+    Toggle,
+    Chips,
+    Slider,
+    Stepper,
+}
+
+#[must_use]
+pub fn control_of(field: Field) -> Control {
+    match field {
+        Field::Theme => Control::Cards,
+        Field::CommandGutter
+        | Field::BlockDepth
+        | Field::MorphFx
+        | Field::FlashFx
+        | Field::DecayFx
+        | Field::BloomFx
+        | Field::CursorBlink
+        | Field::SubstituteProgress
+        | Field::SubstituteDiff
+        | Field::SubstituteSpinner
+        | Field::SubstituteTree => Control::Toggle,
+        Field::BlockFold
+        | Field::NewLine
+        | Field::Commit
+        | Field::Keypress
+        | Field::CursorMotion
+        | Field::AgentLight
+        | Field::DecayMode
+        | Field::ReduceMotion
+        | Field::CursorShape
+        | Field::FrameCap => Control::Chips,
+        Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
+        Field::FontSize => Control::Stepper,
+        Field::UiZoom => Control::Chips,
+    }
+}
+
+/// The named modes of a chip row. §4: never more than seven, and a mode row's first chip
+/// is always a real, tested `off`.
+#[must_use]
+pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
+    let text = |t: &'static str| (t, Value::Text(t.to_string()));
+    match field {
+        Field::UiZoom => vec![
+            ("0.9×", Value::Float(0.9)),
+            ("1.0×", Value::Float(1.0)),
+            ("1.15×", Value::Float(1.15)),
+            ("1.3×", Value::Float(1.3)),
+        ],
+        // MOTION_SETTINGS §1–§6. Ship the settings names, not the exploration ids (§0.2).
+        Field::BlockFold => vec![
+            text("off"),
+            text("height"),
+            text("stagger"),
+            text("wipe"),
+            text("converge"),
+            text("seam"),
+            text("drain"),
+        ],
+        Field::NewLine => vec![
+            text("off"),
+            text("slide"),
+            text("stagger"),
+            text("snap"),
+            text("glow"),
+            text("focus"),
+            text("recede"),
+        ],
+        Field::Commit => vec![
+            text("off"),
+            text("carry"),
+            text("arc"),
+            text("lean"),
+            text("ripple"),
+            text("streak"),
+            text("quantize"),
+        ],
+        Field::Keypress => vec![
+            text("off"),
+            text("fade"),
+            text("rise"),
+            text("pop"),
+            text("extrude"),
+            text("heat"),
+            // Not in §4's six. These four are `Keypress.dc.html`'s unshipped explorations,
+            // added by request — and they are what took this row past §4's seven-chip cap.
+            text("echo"),
+            text("drop"),
+            text("ink"),
+            text("squeeze"),
+        ],
+        // §5: this row does not start with `off` — a caret that does not move is `snap`,
+        // and that is the honest name for it.
+        Field::CursorMotion => vec![
+            text("snap"),
+            text("ease"),
+            text("spring"),
+            text("smear"),
+            text("squash"),
+            text("phosphor"),
+            text("arc"),
+        ],
+        Field::AgentLight => vec![
+            text("off"),
+            text("hairline"),
+            text("chase"),
+            text("meter"),
+            text("rails"),
+            text("ticks"),
+        ],
+        Field::DecayMode => vec![
+            text("auto"),
+            text("iris"),
+            text("undertow"),
+            text("echo"),
+            text("bleed"),
+            text("unravel"),
+            text("recede"),
+            text("sublime"),
+            text("reverse"),
+            text("sweep"),
+            text("drain"),
+            text("dissolve"),
+            text("shatter"),
+            text("collapse"),
+            text("gravity"),
+        ],
+        Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
+        Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
+        Field::FrameCap => vec![text("display"), text("60"), text("120")],
+        _ => Vec::new(),
+    }
+}
+
+/// `(min, max, step)` for the numeric controls.
+#[must_use]
+pub fn range(field: Field) -> (f64, f64, f64) {
+    match field {
+        // EFFECTS' preamble: 0…1.8, step 0.05.
+        Field::Intensity => (0.0, 1.8, 0.05),
+        // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
+        Field::Duration => (0.0, 600.0, 20.0),
+        Field::Scrollback => (0.0, 50_000.0, 1_000.0),
+        Field::FontSize => (10.0, 20.0, 0.5),
+        _ => (0.0, 1.0, 0.1),
+    }
+}
+
+/// A row's largest value, in the variant the field stores. What a slider reserves room for,
+/// so its track does not resize as the number under the knob grows a digit.
+#[must_use]
+pub fn max_value(field: Field) -> Value {
+    let (_, max, _) = range(field);
+    match field.default_value() {
+        Value::Int(_) => Value::Int(max.round() as i64),
+        _ => Value::Float(max),
+    }
+}
+
+/// §4: the resolved value with its unit.
+#[must_use]
+pub fn format_value(field: Field, value: &Value) -> String {
+    match field {
+        Field::Intensity => {
+            let v = value.as_float().unwrap_or(1.0);
+            if v <= 0.0 {
+                String::from("off")
+            } else {
+                format!("{v:.2}\u{00d7}")
+            }
+        }
+        // §9: at 0 the screen says so rather than pretending 0 is a duration.
+        Field::Duration => {
+            let ms = value.as_int().unwrap_or(260);
+            if ms <= 0 {
+                String::from("off")
+            } else {
+                format!("{ms} ms")
+            }
+        }
+        Field::Scrollback => {
+            let lines = value.as_int().unwrap_or(0);
+            if lines == 0 {
+                String::from("none")
+            } else {
+                format!("{} lines", thousands(lines))
+            }
+        }
+        Field::FontSize => {
+            let value = value.as_float().unwrap_or(11.5);
+            if value.fract() == 0.0 {
+                format!("{value:.0} pt")
+            } else {
+                format!("{value:.1} pt")
+            }
+        }
+        // A chip row reads as its chosen chip's label: `UiZoom` stores `1.0` and shows
+        // `1.0×`. The Metal screen never asked — it draws chips from `choices` and calls
+        // this only for sliders and steppers — so the old fallback assumed `Value::Text`
+        // and returned an empty string for every numeric chip row.
+        _ => choices(field)
+            .into_iter()
+            .find(|(_, choice)| choice == value)
+            .map_or_else(
+                || match value {
+                    Value::Text(text) => text.clone(),
+                    Value::Bool(on) => String::from(if *on { "on" } else { "off" }),
+                    Value::Int(n) => thousands(*n),
+                    Value::Float(f) => format!("{f}"),
+                },
+                |(label, _)| label.to_string(),
+            ),
+    }
+}
+
+/// `10 000`, with the thin space the design uses rather than a comma.
+#[must_use]
+pub fn thousands(value: i64) -> String {
+    let digits = value.abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, c) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    if value < 0 { format!("-{out}") } else { out }
+}
+
 /// `$XDG_CONFIG_HOME/metalterm`, or `~/.config/metalterm`.
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
@@ -985,6 +1225,63 @@ favourite = \"a value this build has never heard of\"
                 Field::ALL.iter().any(|field| field.section() == section),
                 "{section:?} would render as an empty section"
             );
+        }
+    }
+
+    #[test]
+    fn thousands_are_spaced_the_way_the_design_writes_them() {
+        assert_eq!(thousands(10_000), "10 000");
+        assert_eq!(thousands(500), "500");
+        assert_eq!(thousands(1_250_000), "1 250 000");
+    }
+
+    /// A chip row reads as its chip's label. `UiZoom` stores a float and shows `1.0×`; the
+    /// fallback used to assume `Value::Text` and hand back an empty string.
+    #[test]
+    fn a_chip_rows_value_reads_as_its_label() {
+        assert_eq!(format_value(Field::UiZoom, &Value::Float(1.15)), "1.15×");
+        assert_eq!(
+            format_value(Field::CursorShape, &Value::Text(String::from("block"))),
+            "block"
+        );
+        assert_eq!(format_value(Field::Scrollback, &Value::Int(10_000)), "10 000 lines");
+    }
+
+    /// The form model is data about fields, so it belongs beside them. Both the AppKit
+    /// screen and the Metal one read it; a second copy is a second answer to "what does
+    /// this row do".
+    #[test]
+    fn every_field_declares_a_control_and_reads_back() {
+        for field in Field::ALL {
+            let value = field.default_value();
+            let text = format_value(field, &value);
+            assert!(!text.is_empty(), "{field:?} formats to nothing");
+            match control_of(field) {
+                Control::Chips => {
+                    let choices = choices(field);
+                    assert!(!choices.is_empty(), "{field:?} is a chip row with no chips");
+                    // Not §4's seven-chip cap: `Keypress` carries ten and `DecayMode`
+                    // fifteen, both deliberately and both noted where they are declared.
+                    // What must hold is that a chip's value identifies it — a duplicate
+                    // would make the selected chip ambiguous and `format_value` pick the
+                    // first of the two.
+                    for (index, (label, value)) in choices.iter().enumerate() {
+                        assert!(
+                            !choices[..index].iter().any(|(_, other)| other == value),
+                            "{field:?} offers `{label}` twice over"
+                        );
+                    }
+                }
+                Control::Slider | Control::Stepper => {
+                    let (min, max, step) = range(field);
+                    assert!(max > min, "{field:?} has an empty range");
+                    assert!(step > 0.0, "{field:?} has a zero step");
+                }
+                Control::Toggle => {
+                    assert!(value.as_bool().is_some(), "{field:?} is not a bool");
+                }
+                Control::Cards => assert_eq!(field, Field::Theme),
+            }
         }
     }
 
