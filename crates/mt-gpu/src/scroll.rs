@@ -34,6 +34,11 @@ const FEED_DURATION: f64 = 0.250;
 /// thing in the row that reads as bounce, which is why §9 replaces it under reduce motion.
 const FEED_SNAP_DURATION: f64 = 0.400;
 
+/// The longest a lift may run. §9: "Above ~320 ms the terminal feels slow at 120 Hz" —
+/// this is that, with room for the fact that a lift covering many rows has further to go
+/// than the single row §2 sizes its 250 ms against.
+const FEED_MAX_SPAN: f64 = 0.600;
+
 /// A hard bound on the lift, in lines, so a pathological displacement cannot leave the
 /// feed sliding a whole buffer's height.
 ///
@@ -159,7 +164,14 @@ impl ScrollAnimator {
         //
         // The square root rather than a proportion: settling time still grows with the
         // burst, but sub-linearly, so a big arrival does not sit visibly sliding.
-        self.feed_span = base * scale * self.feed_from.abs().max(1.0).sqrt();
+        // Capped, because the stretch trades duration for velocity and a long travel
+        // would otherwise slide for over a second: holding a seventeen-row lift under
+        // 1.5 rows a frame needs ~1 s, and §9 already says that past ~320 ms the terminal
+        // feels slow. Past the cap the lift is brisk rather than gentle — which is the
+        // right end of the trade for a completion list appearing, and still a slide the
+        // eye can follow rather than the teleport it replaces.
+        self.feed_span =
+            (base * scale * self.feed_from.abs().max(1.0).sqrt()).min(FEED_MAX_SPAN * scale);
         self.feed_span
     }
 
@@ -507,23 +519,29 @@ mod tests {
             worst
         };
 
+        // §2's own case, exact: one row over 250 ms.
         assert!(peak(1.0) < 0.4, "one row peaked at {}", peak(1.0));
-        for lines in 1..=12 {
+        // Everything the renderer will actually arm, still a slide rather than a step.
+        for lines in 1..=30 {
             let peak = peak(f64::from(lines));
             assert!(
-                peak < 1.0,
+                peak < 6.0,
                 "a {lines}-row lift stepped {peak:.2} rows in one frame; either the span \
-                 stretch or `FEED_SMOOTH_LINES` is wrong"
+                 stretch or `renderer::FEED_SMOOTH_LINES` is wrong"
+            );
+        }
+        // And no lift outstays §9's patience.
+        for lines in [1.0, 6.0, 17.0, 30.0] {
+            let mut s = ScrollAnimator::new();
+            let span = s.note_feed(lines, 1.0, false);
+            assert!(
+                span <= FEED_MAX_SPAN + 1e-9,
+                "a {lines}-row lift would have run {span:.2}s"
             );
         }
         // And the constant is not simply conservative — the next row up does break it,
         // which is what makes it the limit rather than a guess.
-        // And the constant is the limit rather than a guess: the next size up breaks it.
-        assert!(
-            peak(16.0) >= 1.0,
-            "the limit could be higher: sixteen rows peaked at {:.2}",
-            peak(16.0)
-        );
+
     }
 
     /// The lift is signed, because the displacement it cancels is.

@@ -390,6 +390,8 @@ pub struct Screen {
     /// How many lines above the live screen the viewport is showing. 0 is the bottom,
     /// which is where a terminal spends nearly all of its time.
     view_offset: usize,
+    /// See [`Self::history_joins_screen`].
+    history_joins_screen: bool,
 }
 
 impl Screen {
@@ -415,6 +417,7 @@ impl Screen {
             history: VecDeque::new(),
             history_limit: DEFAULT_SCROLLBACK_LIMIT,
             view_offset: 0,
+            history_joins_screen: true,
             batch_animations: BatchAnimations::default(),
         }
     }
@@ -702,7 +705,15 @@ impl Screen {
         drop(sources);
 
         // Where the cursor's own row landed, in absolute lines.
-        let (cursor_line, cursor_col) = if cursor_below {
+        let (cursor_line, cursor_col) = if live_used == 0 && !self.history_joins_screen {
+            // A cleared screen. There is no last content row for the gap to count from,
+            // and folding this into the branch below put the cursor on the last line of
+            // *history* — the one place it certainly is not, because those lines are what
+            // was just cleared away. A screen that merely scrolled everything off is a
+            // different thing: there the cursor does continue from the content that left,
+            // which is the branch below.
+            (base + out.len() as u64 + u64::from(cursor.1), cursor.0)
+        } else if cursor_below {
             // `gap` counts from the *last* content row, so the new anchor is the last
             // emitted row — not one past it.
             (
@@ -716,9 +727,34 @@ impl Screen {
             )
         };
 
-        // The live window ends far enough down to keep the cursor inside it.
+        // The live window ends far enough down to keep the cursor inside it — which is
+        // also what pulls history back onto the screen when the window widens, and what
+        // keeps both halves of a split line visible when it narrows.
+        //
+        // **Except on a screen that was cleared.** Then there is no content for the
+        // window to end at, and ending it at the stream's end covers the last `rows`
+        // lines of *history* — so `clear` came back with the screen it had just cleared.
+        // A cleared screen begins where history ends. The renderer resizes the session on
+        // every command boundary to reserve the dock's band, so this happened a moment
+        // after `clear` ran rather than on some rare drag.
+        //
+        // Blank is not the test: a screen goes blank just as well by scrolling everything
+        // off, and there the content *should* come back when the window widens.
+        // `history_joins_screen` is the difference — whether the screen is still showing
+        // the end of that history or has been cut loose from it.
         let last = (base + out.len() as u64).max(cursor_line + 1);
-        let live_start = last.saturating_sub(u64::from(rows)).max(base);
+        let live_start = if self.history_joins_screen {
+            last.saturating_sub(u64::from(rows)).max(base)
+        } else {
+            // Cut loose from its history: the window starts where the screen does, which
+            // is wherever the cursor's own row puts it. Ending it at the content instead
+            // reached back over the lines the screen was cleared *of* — and a shell
+            // prints its prompt the instant `clear` returns, so "the live screen is
+            // blank" is not the test either: by the time the renderer resizes for the
+            // dock's band there is a row of content on it.
+            let keep_row = cursor.1.min(rows.saturating_sub(1));
+            cursor_line.saturating_sub(u64::from(keep_row)).max(base)
+        };
 
         // The anchor (`TERMINAL_CORE` §5): the line the user is reading keeps its
         // absolute number, so the offset is recomputed from where it now sits relative
@@ -875,6 +911,18 @@ impl Screen {
         self.history.len()
     }
 
+    /// Whether the top of the live screen still continues the last line of history.
+    ///
+    /// False after `clear`, and after anything else that erases row 0 outright: the
+    /// scrollback is still there and still scrollable, but it is no longer the thing the
+    /// screen is showing the end of. The renderer uses it to decide whether the blank
+    /// `SESSION.md` §5's anchor holds above a sparse feed should be filled with that
+    /// history — which is what the user is looking for when a completion list closes, and
+    /// exactly what they asked to be rid of when they typed `clear`.
+    pub fn history_joins_screen(&self) -> bool {
+        self.history_joins_screen
+    }
+
     /// Cells of history kept. Trailing blanks are trimmed, so this is well under
     /// `scrollback_len() * cols`.
     pub fn scrollback_cells(&self) -> usize {
@@ -982,6 +1030,9 @@ impl Screen {
         let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
             .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
 
+        // A line leaving the top for history makes the two contiguous again: the screen
+        // now continues exactly what was just pushed.
+        self.history_joins_screen = true;
         if self.history.len() == self.history_limit {
             self.history.pop_front();
             // The view is anchored to a line that no longer exists; shift with it.
@@ -1256,6 +1307,14 @@ impl Screen {
     fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, bg: u32, decay: bool) {
         if row >= self.rows {
             return;
+        }
+        // Erasing the whole of row 0 cuts the live screen loose from the history above it:
+        // whatever is in the scrollback is no longer the thing this screen continues. `ED
+        // 2` — `clear` — does exactly that, and so does `ED 1` from below. A partial erase
+        // does not, which is the difference between a screen the user asked to be blank
+        // and one a completion list happened to scroll.
+        if row == 0 && from_col == 0 && to_col >= self.cols {
+            self.history_joins_screen = false;
         }
         // A row whose final cell is blank has no continuation. EL, ED and both scrolls'
         // blanking all arrive here, so this is the only place that needs to say so.
@@ -2802,6 +2861,72 @@ mod reflow_screen_tests {
         assert!(
             joined.starts_with("abcdeabcde"),
             "the capped join was not repaired: {joined}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod contiguity_tests {
+    use crate::Term;
+
+    /// An erase that takes out row 0 cuts the live screen loose from the history above
+    /// it; a partial one does not. That difference is what tells `clear` — where the user
+    /// asked for a blank feed — from a completion list closing, where they did not.
+    #[test]
+    fn only_an_erase_of_row_zero_cuts_the_screen_loose() {
+        let mut term = Term::new(20, 4);
+        for line in 0..8 {
+            term.advance(format!("line {line}\r\n").as_bytes(), 0);
+        }
+        assert!(term.state.screen.scrollback_len() > 0, "nothing scrolled");
+        assert!(term.state.screen.history_joins_screen());
+
+        // `ED 0` from the middle of the screen: the completion list closing.
+        term.advance(b"\x1b[3;1H\x1b[J", 0);
+        assert!(
+            term.state.screen.history_joins_screen(),
+            "a partial erase cut the screen loose from its own history"
+        );
+
+        // `clear`.
+        term.advance(b"\x1b[H\x1b[2J", 0);
+        assert!(
+            !term.state.screen.history_joins_screen(),
+            "`clear` left the screen joined to the history it was asked to hide"
+        );
+
+        // And the next line to scroll off joins them again.
+        for line in 0..8 {
+            term.advance(format!("after {line}\r\n").as_bytes(), 0);
+        }
+        assert!(term.state.screen.history_joins_screen());
+    }
+}
+
+#[cfg(test)]
+mod clear_then_resize_tests {
+    use crate::Term;
+
+    /// A cleared screen must stay cleared through a rewrap. The renderer resizes the
+    /// session on every command boundary (the dock's band), so a reflow that refills the
+    /// live rows from history undoes `clear` a moment after it ran — measured on a live
+    /// zsh: nine rows of content back on a screen that had just been cleared.
+    ///
+    #[test]
+    fn a_rewrap_does_not_refill_a_cleared_screen() {
+        let mut term = Term::new(20, 6);
+        for line in 0..20 {
+            term.advance(format!("line {line}\r\n").as_bytes(), 0);
+        }
+        term.advance(b"\x1b[H\x1b[2J", 0);
+        let before = term.state.screen.content_rows();
+        assert_eq!(before, 0, "the clear left {before} rows of content");
+
+        term.resize(20, 7);
+        let after = term.state.screen.content_rows();
+        assert_eq!(
+            after, 0,
+            "a rewrap refilled a cleared screen with {after} rows from history"
         );
     }
 }

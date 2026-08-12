@@ -492,6 +492,10 @@ impl Session {
         self.term.state.screen.scrollback_len()
     }
 
+    pub fn history_joins_screen(&self) -> bool {
+        self.term.state.screen.history_joins_screen()
+    }
+
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
         self.term.state.screen.take_dirty_rows()
     }
