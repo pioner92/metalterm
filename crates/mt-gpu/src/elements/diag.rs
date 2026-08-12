@@ -95,6 +95,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Diag) {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     });
 
     let bar_h = BAR_PT * m.scale;
@@ -109,6 +110,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Diag) {
         birth_ms: 0,
         // The one moving part, and it breathes rather than blinks (§6).
         anim: shape_anim::SPAN,
+        square_corners: 0,
     });
 
     // ---- the `help:` line ----

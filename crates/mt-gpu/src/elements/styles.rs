@@ -88,6 +88,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Styles) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -110,6 +111,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Styles) {
             grad_to: to,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -131,6 +133,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Styles) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
     kit.body(model.widths, [left, lattice_top + baseline], fg);
@@ -151,6 +154,7 @@ fn rule(kit: &mut Kit, x: f64, y: f64, w: f64, color: u32) {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     });
 }
 

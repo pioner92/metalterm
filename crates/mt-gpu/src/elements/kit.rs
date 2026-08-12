@@ -401,6 +401,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
 
         // Centred, with the baseline half a point below the pill's centre (§3.1).
@@ -451,6 +452,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
 
         let pen = [
@@ -541,6 +543,7 @@ impl<'a> Kit<'a> {
                 RowStyle::Band { anim, .. } => anim,
                 _ => 0,
             },
+            square_corners: 0,
         });
     }
 
@@ -560,6 +563,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -917,6 +921,7 @@ impl<'a> Kit<'a> {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             });
         }
 
@@ -933,6 +938,7 @@ impl<'a> Kit<'a> {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             });
         }
     }
@@ -979,6 +985,7 @@ impl<'a> Kit<'a> {
                 grad_to: 0,
                 birth_ms: 0,
                 anim,
+                square_corners: 0,
             });
             return;
         }
@@ -994,6 +1001,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim,
+            square_corners: 0,
         });
     }
 
@@ -1020,6 +1028,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -1040,6 +1049,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -1151,6 +1161,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -1181,6 +1192,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
         self.body(title, [x, edge_y - m.cell_h * 0.5 + baseline], ink);
         width
@@ -1233,6 +1245,7 @@ impl<'a> Kit<'a> {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
         // `max(h, …)`: at zero the fill is still one round cap, so a bar that has not
         // started reads as a bar rather than as nothing.
@@ -1255,6 +1268,7 @@ impl<'a> Kit<'a> {
             grad_to,
             birth_ms: 0,
             anim,
+            square_corners: 0,
         });
     }
 }

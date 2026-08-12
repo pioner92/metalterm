@@ -14,7 +14,7 @@ use mt_gpu::renderer::{srgb_to_linear, theme_bg_srgb};
 use mt_gpu::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms};
 use mt_gpu::elements::fuzzy::{Fuzzy, FuzzyRow, draw as fuzzy_draw};
 use mt_gpu::elements::kit::{DrawList, Kit, Metrics, Rect, UiFaces};
-use mt_gpu::shape::{ShapeInstance, shape_anim};
+use mt_gpu::shape::{ShapeInstance, corners, shape_anim};
 
 const W: usize = 64;
 const H: usize = 64;
@@ -1613,6 +1613,7 @@ fn a_square_cornered_shape_fills_like_a_plain_quad() {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             },
             // Degenerate: must not rasterize, exactly as the quad pipeline collapses it.
             ShapeInstance {
@@ -1625,6 +1626,7 @@ fn a_square_cornered_shape_fills_like_a_plain_quad() {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             },
         ],
     );
@@ -1672,6 +1674,7 @@ fn a_radius_cuts_the_corner_and_leaves_the_edges_full() {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         }],
     );
 
@@ -1694,6 +1697,133 @@ fn a_radius_cuts_the_corner_and_leaves_the_edges_full() {
         target.pixel(&pixels, 32, 32),
         Rgba(255, 255, 255, 255),
         "the middle is filled"
+    );
+}
+
+/// The same rect with its two left corners masked square. One shape, so a mask that
+/// leaked past its own quadrant would show up on the right-hand samples — which is the
+/// failure mode a per-corner radius has and a single radius does not.
+#[test]
+fn a_masked_corner_is_square_while_its_neighbours_stay_round() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[ShapeInstance {
+            origin: [16.0, 16.0],
+            size: [32.0, 32.0],
+            radius: 8.0,
+            stroke_w: 0.0,
+            fill: 0xffff_ffff,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: corners::TOP_LEFT | corners::BOTTOM_LEFT,
+        }],
+    );
+
+    assert_eq!(
+        target.pixel(&pixels, 16, 16),
+        Rgba(255, 255, 255, 255),
+        "the masked top-left corner is filled to the corner"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 16, 47),
+        Rgba(255, 255, 255, 255),
+        "the masked bottom-left corner is filled to the corner"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 47, 16),
+        Rgba(0, 0, 0, 255),
+        "the unmasked top-right corner is still cut"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 47, 47),
+        Rgba(0, 0, 0, 255),
+        "the unmasked bottom-right corner is still cut"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 32, 32),
+        Rgba(255, 255, 255, 255),
+        "the middle is untouched by the mask"
+    );
+}
+
+/// The band as the renderer now builds it: an upper run sitting on a wider lower one,
+/// their facing corners squared, at the wash's own alpha. The seam must read as the
+/// band's own fill — a test that only asked "is the interior corner filled" would pass
+/// with a light rule drawn across the join, which is the failure this shape is most
+/// exposed to.
+#[test]
+fn a_two_row_band_has_no_seam_and_keeps_its_outer_corners() {
+    let Some((gpu, target)) = harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // 0xffffff at alpha 51 is the 0.20 selection wash over the black clear.
+    let wash = 0xffff_ff33;
+    let pixels = draw_shapes(
+        &gpu,
+        &target,
+        &[
+            ShapeInstance {
+                origin: [16.0, 12.0],
+                size: [32.0, 20.0],
+                radius: 8.0,
+                stroke_w: 0.0,
+                fill: wash,
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: corners::BOTTOM_LEFT | corners::BOTTOM_RIGHT,
+            },
+            ShapeInstance {
+                origin: [8.0, 32.0],
+                size: [40.0, 20.0],
+                radius: 8.0,
+                stroke_w: 0.0,
+                fill: wash,
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: corners::TOP_RIGHT,
+            },
+        ],
+    );
+
+    let interior = target.pixel(&pixels, 32, 24);
+    assert_eq!(
+        target.pixel(&pixels, 32, 31),
+        interior,
+        "the pixel row above the seam is the band's own wash"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 32, 32),
+        interior,
+        "and so is the row below it — no notch, no hairline"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 17, 32),
+        interior,
+        "the upper run's squared bottom-left corner is filled"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 16, 12),
+        Rgba(0, 0, 0, 255),
+        "the band's own top-left corner is still cut"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 9, 51),
+        Rgba(0, 0, 0, 255),
+        "and so is its bottom-left"
     );
 }
 
@@ -1723,6 +1853,7 @@ fn a_stroke_sits_inside_the_rect_and_leaves_the_interior_empty() {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         }],
     );
 
@@ -1762,6 +1893,7 @@ fn a_gradient_runs_left_to_right_across_the_shape() {
             grad_to: 0xffff_ffff,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         }],
     );
 
@@ -1805,6 +1937,7 @@ fn a_transparent_gradient_stop_leaves_the_fill_flat() {
             grad_to: 0x0000_0000,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         }],
     );
 
@@ -2032,6 +2165,7 @@ fn an_element_shape_draws_behind_the_glyph() {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     };
     let black_text = 0x0000_00ff;
 
@@ -2112,6 +2246,7 @@ fn an_overlay_shape_draws_over_the_glyph() {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     };
     let black_text = 0x0000_00ff;
 
@@ -2181,6 +2316,7 @@ fn a_sliding_shape_starts_displaced_and_settles_on_its_target() {
         grad_to: 0,
         birth_ms: 1_000,
         anim: mt_gpu::shape::shape_anim::slide(TRAVEL_PX),
+        square_corners: 0,
     };
 
     // At its birth the whole journey is still ahead, so the band sits `TRAVEL_PX` below.
@@ -3431,6 +3567,7 @@ fn a_pulsing_shape_animates_without_uploading_anything() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::pulse(),
+        square_corners: 0,
     };
 
     // One upload, then two frames at different points on the caret curve.
@@ -3499,6 +3636,7 @@ fn an_indeterminate_segment_traverses_without_uploading() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::indeterminate(travel),
+        square_corners: 0,
     };
 
     h.text.begin_frame();
@@ -3548,6 +3686,7 @@ fn a_specular_sweep_brightens_part_of_a_fill_and_stays_inside_it() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::SWEEP,
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[bar], 1).unwrap();
@@ -3605,6 +3744,7 @@ fn a_spinning_capsule_turns_without_uploading() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::SPIN,
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[capsule], 1).unwrap();
@@ -3652,6 +3792,7 @@ fn an_orbiting_dot_travels_a_circle_without_uploading() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::orbit(0, radius),
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[dot], 1).unwrap();
@@ -3716,6 +3857,7 @@ fn a_rotating_arc_has_a_gap_that_travels() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::ARC,
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[arc], 1).unwrap();
@@ -3771,6 +3913,7 @@ fn the_diagnostic_span_breathes_without_ever_going_dark() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::SPAN,
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[bar], 1).unwrap();
@@ -3813,6 +3956,7 @@ fn a_vertical_gradient_fades_down_and_a_rotate_holds_its_angle() {
         grad_to: 0x2020_20ff,
         birth_ms: 0,
         anim: shape_anim::VERTICAL,
+        square_corners: 0,
     };
     // A capsule turned a quarter turn: horizontal by construction, upright on screen.
     let bar = ShapeInstance {
@@ -3825,6 +3969,7 @@ fn a_vertical_gradient_fades_down_and_a_rotate_holds_its_angle() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::rotate(std::f64::consts::FRAC_PI_2),
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[column, bar], 1).unwrap();
@@ -3872,6 +4017,7 @@ fn a_transparent_second_stop_fades_out_rather_than_reading_as_flat() {
         grad_to: 0xffff_ff00,
         birth_ms: 0,
         anim: shape_anim::VERTICAL,
+        square_corners: 0,
     };
     let flat = ShapeInstance {
         origin: [120.0, 20.0],
@@ -3883,6 +4029,7 @@ fn a_transparent_second_stop_fades_out_rather_than_reading_as_flat() {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::VERTICAL,
+        square_corners: 0,
     };
     h.text.begin_frame();
     h.text.sync_shapes(&h.gpu, 0, &[fading, flat], 1).unwrap();

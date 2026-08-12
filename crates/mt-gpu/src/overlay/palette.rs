@@ -888,6 +888,7 @@ impl Palette {
             grad_to: 0,
             birth_ms: time_ms,
             anim: shape_anim::PULSE,
+            square_corners: 0,
         });
 
         let counter_w = kit.text_width(&self.counter, COUNTER_PT, WEIGHT_REGULAR);

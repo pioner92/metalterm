@@ -116,6 +116,7 @@ fn arc(kit: &mut Kit, cx: f64, cy: f64, color: u32) {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::ARC,
+        square_corners: 0,
     });
 }
 

@@ -142,6 +142,7 @@ pub fn braille(kit: &mut Kit, cx: f64, cy: f64, color: u32) {
             grad_to: 0,
             birth_ms: 0,
             anim: shape_anim::braille(index as u8),
+            square_corners: 0,
         });
     }
 }
@@ -162,6 +163,7 @@ fn line(kit: &mut Kit, cx: f64, cy: f64, color: u32) {
         grad_to: 0,
         birth_ms: 0,
         anim: shape_anim::SPIN,
+        square_corners: 0,
     });
 }
 
@@ -181,6 +183,7 @@ fn orbit(kit: &mut Kit, cx: f64, cy: f64, color: u32) {
             grad_to: 0,
             birth_ms: 0,
             anim: shape_anim::orbit(index, radius),
+            square_corners: 0,
         });
     }
 }

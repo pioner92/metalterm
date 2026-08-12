@@ -115,6 +115,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Cursor) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
 
         kit.caret(
@@ -159,6 +160,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Cursor) {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
     kit.body(model.sample, [left, sample_top + baseline], fg);

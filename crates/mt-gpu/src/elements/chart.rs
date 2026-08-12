@@ -67,6 +67,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Chart) {
                 grad_to: bottom,
                 birth_ms: 0,
                 anim: shape_anim::VERTICAL,
+                square_corners: 0,
             });
         }
 
@@ -97,6 +98,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Chart) {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: shape_anim::rotate(angle),
+                square_corners: 0,
             });
         }
     }
@@ -127,6 +129,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Chart) {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             });
         }
     }

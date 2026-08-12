@@ -181,6 +181,7 @@ fn fill(x: f64, y: f64, w: f64, h: f64, colour: u32) -> ShapeInstance {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     }
 }
 

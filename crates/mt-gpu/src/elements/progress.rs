@@ -88,6 +88,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Progress) {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             });
             let segment = width * SEGMENT_FRACTION;
             kit.push_shape(ShapeInstance {
@@ -100,6 +101,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Progress) {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: shape_anim::indeterminate(width - segment),
+                square_corners: 0,
             });
         }
     }

@@ -18,6 +18,9 @@ struct ShapeInstance {
     uint   gradTo;     // RGBA8 sRGB, second stop; alpha 0 = flat
     uint   birthMs;
     uint   anim;       // kind:8 | param:24
+    // Corners drawn square whatever `radius` says, quadrant order: TL, TR, BL, BR.
+    // Last, and it has to stay last — anywhere else it shifts every field after it.
+    uint   squareCorners;
 };
 
 struct ShapeUniforms {
@@ -246,6 +249,7 @@ struct ShapeOut {
     float2 halfSize;
     float  radius;
     float  strokeW;
+    uint   squareCorners;
 };
 
 /// Signed distance to a rounded box centred on the origin. Negative inside.
@@ -292,6 +296,7 @@ static inline ShapeOut offscreen() {
     out.halfSize = float2(0.0);
     out.radius = 0.0;
     out.strokeW = 0.0;
+    out.squareCorners = 0u;
     return out;
 }
 
@@ -345,6 +350,7 @@ vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
     // A radius past half the short side is a stadium, not an error: `pill` asks for
     // exactly that (§3.1, radius = height/2).
     out.radius = clamp(s.radius, 0.0, min(halfSize.x, halfSize.y));
+    out.squareCorners = s.squareCorners;
     out.anim = s.anim;
     out.timeMs = U.timeMs;
     return out;
@@ -361,7 +367,12 @@ fragment float4 shape_fragment(ShapeOut in [[stage_in]])
         const float aperture = ARC_SWEEP_RAD * 0.5;
         d = sdArc(in.local, float2(sin(aperture), cos(aperture)), ra, rb);
     } else {
-        d = sdRoundBox(in.local, in.halfSize, in.radius);
+        // The quadrant the fragment stands in *is* the corner bit (`mt-gpu::shape::
+        // corners`), so a per-corner radius costs one shift and no lookup. A select
+        // rather than a branch: the mask is uniform per instance, not per SIMD group.
+        const uint q = (in.local.x > 0.0 ? 1u : 0u) | (in.local.y > 0.0 ? 2u : 0u);
+        const float r = (in.squareCorners & (1u << q)) != 0u ? 0.0 : in.radius;
+        d = sdRoundBox(in.local, in.halfSize, r);
     }
 
     // 0 at one edge, 1 at the other. Derived from `local`, so the ramp costs no extra

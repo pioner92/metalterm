@@ -41,7 +41,7 @@ use crate::elements::place::{Placed, visible_objects};
 use crate::elements::samples::draw_sample;
 use crate::overlay::{self, Action, Key, KeyOutcome, Mods, Overlay, ShellAction};
 use crate::variants;
-use crate::shape::{ShapeInstance, ShapeUniforms};
+use crate::shape::{ShapeInstance, ShapeUniforms, corners};
 use crate::uitext::UiTextUniforms;
 use crate::grid::{
     CellInstance, Chrome, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
@@ -201,6 +201,38 @@ const ATLAS_RESET_COOLDOWN: f64 = 2.0;
 /// Selection wash. Unchanged from what shipped — the move onto the shape pipeline is
 /// about draw order and about sharing `matchRun`, not about restyling selection.
 const SELECTION_ALPHA: f32 = 0.20;
+/// How far two selection runs may drift and still count as touching. Half a device
+/// pixel: settled rows land within float noise of each other, and anything a fold or a
+/// scroll has genuinely pulled apart is further away than this.
+const SELECTION_SEAM_EPS: f32 = 0.5;
+
+/// Which corners of two vertically abutting selection runs face fill rather than air,
+/// as `(corners to square on the upper run, on the lower one)`.
+///
+/// Both spans are half-open `[first, end)` columns, and neither is empty — the caller
+/// drops empty runs before it gets here, which is what makes `end - 1` safe. A corner is
+/// covered when the other run spans the column it stands on, and that is what makes a
+/// stair step read as a step: the overhanging corner keeps its radius, the covered one
+/// loses it.
+fn facing_corners(upper: (u16, u16), lower: (u16, u16)) -> (u32, u32) {
+    let covers = |run: (u16, u16), x: u16| run.0 <= x && x < run.1;
+    let mut up = 0;
+    let mut down = 0;
+    if covers(lower, upper.0) {
+        up |= corners::BOTTOM_LEFT;
+    }
+    if covers(lower, upper.1 - 1) {
+        up |= corners::BOTTOM_RIGHT;
+    }
+    if covers(upper, lower.0) {
+        down |= corners::TOP_LEFT;
+    }
+    if covers(upper, lower.1 - 1) {
+        down |= corners::TOP_RIGHT;
+    }
+    (up, down)
+}
+
 /// A buffer search hit. `w` is the search-hit role by definition (THEMES §1); the
 /// matched glyph itself goes to `accent`, per §3.6.
 const SEARCH_ROLE: Role = Role::Warn;
@@ -3123,16 +3155,24 @@ impl Renderer {
                 grad_to: 0,
                 birth_ms: 0,
                 anim: 0,
+                square_corners: 0,
             });
         }
 
-        // Selection: one rounded quad per row-run, behind the glyphs.
+        // Selection: one rounded quad per *run* of rows, behind the glyphs. Rows that
+        // match and touch are merged, and every corner facing another run is squared —
+        // the band is one shape, not a stack of chips with notches between them.
         if let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) {
             let cols = self.layout.cols;
             let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
             let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
             let (start, end) = if a <= b { (anchor, head) } else { (head, anchor) };
             let color = Role::Accent.at(&self.theme, SELECTION_ALPHA);
+            let cell_h = self.layout.cell_h as f32;
+            // The run last pushed: where it sits in `overlays`, its span, and the y of
+            // its bottom row. Three words instead of a second buffer, because a rebuild
+            // is promised to allocate nothing.
+            let mut previous: Option<(usize, (u16, u16), f32)> = None;
             for row in start.1..=end.1.min(self.layout.rows.saturating_sub(1)) {
                 let first = if row == start.1 { start.0 } else { 0 };
                 let last = if row == end.1 {
@@ -3140,7 +3180,38 @@ impl Renderer {
                 } else {
                     cols
                 };
-                self.push_selection(&mut overlays, row, first, last, color, m);
+                // A row that draws nothing must not grow the run above it either, so the
+                // fold is tested here and not only inside `push_selection`. Skipping it
+                // leaves `previous` alone, which is what lets the next visible row read
+                // as adjacent — on screen it is, because a folded row takes no height.
+                let Some(info) = self.rows.get(usize::from(row)) else {
+                    continue;
+                };
+                if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
+                    continue;
+                }
+                // Adjacency is a question about pixels, not row numbers: a fold or a
+                // scroll in flight pulls apart rows whose numbers are consecutive.
+                let y = info.y;
+                let touching = previous
+                    .is_some_and(|(_, _, prev_y)| (y - prev_y - cell_h).abs() < SELECTION_SEAM_EPS);
+                if let (Some((index, span, _)), true) = (previous, touching)
+                    && span == (first, last)
+                {
+                    overlays[index].size[1] += cell_h;
+                    previous = Some((index, span, y));
+                    continue;
+                }
+                let Some(pushed) = self.push_selection(&mut overlays, row, first, last, color, m)
+                else {
+                    continue;
+                };
+                if let (Some((index, span, _)), true) = (previous, touching) {
+                    let (upper, lower) = facing_corners(span, (first, last));
+                    overlays[index].square_corners |= upper;
+                    overlays[pushed].square_corners |= lower;
+                }
+                previous = Some((pushed, (first, last), y));
             }
         }
 
@@ -3369,15 +3440,13 @@ impl Renderer {
         end_col: u16,
         color: u32,
         m: Metrics,
-    ) {
+    ) -> Option<usize> {
         if first_col >= end_col {
-            return;
+            return None;
         }
-        let Some(info) = self.rows.get(usize::from(row)) else {
-            return;
-        };
+        let info = self.rows.get(usize::from(row))?;
         if (info.packed & row_flags::FOLD_ALPHA_MASK) == 0 {
-            return;
+            return None;
         }
         overlays.push(ShapeInstance {
             origin: [self.layout.column_x(first_col) as f32, info.y],
@@ -3392,7 +3461,9 @@ impl Renderer {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
+        Some(overlays.len() - 1)
     }
 
     fn rebuild_grid(&mut self) {
@@ -3947,6 +4018,7 @@ impl Renderer {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
         let fill = crate::elements::kit::rule(kit.theme(), 1.0);
         kit.push_shape(crate::shape::ShapeInstance {
@@ -3959,6 +4031,7 @@ impl Renderer {
             grad_to: 0,
             birth_ms: 0,
             anim: 0,
+            square_corners: 0,
         });
     }
 
@@ -4743,7 +4816,192 @@ impl Renderer {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+    use crate::shape::corners;
     use mt_core::StaticGrid;
+
+    /// The three-row shape: a head that starts mid-line sitting on a full-width row.
+    /// The corners that face fill lose their radius; the step where the wider row
+    /// overhangs faces air and keeps it.
+    #[test]
+    fn a_step_squares_only_the_corners_that_face_fill() {
+        let (upper, lower) = facing_corners((10, 80), (0, 80));
+        assert_eq!(
+            upper,
+            corners::BOTTOM_LEFT | corners::BOTTOM_RIGHT,
+            "the short row sits entirely on the wide one"
+        );
+        assert_eq!(
+            lower,
+            corners::TOP_RIGHT,
+            "the wide row's left corner overhangs into air"
+        );
+    }
+
+    /// Identical spans face each other completely — this is the seam that used to read
+    /// as a concertina.
+    #[test]
+    fn identical_runs_square_every_facing_corner() {
+        let (upper, lower) = facing_corners((0, 80), (0, 80));
+        assert_eq!(upper, corners::BOTTOM_LEFT | corners::BOTTOM_RIGHT);
+        assert_eq!(lower, corners::TOP_LEFT | corners::TOP_RIGHT);
+    }
+
+    /// A selection that ends near the end of one line and picks up near the start of
+    /// the next: the runs share an edge but no column, so neither covers the other and
+    /// two separate rounded blocks is the honest picture.
+    #[test]
+    fn runs_that_do_not_overlap_keep_every_corner_round() {
+        let (upper, lower) = facing_corners((70, 80), (0, 10));
+        assert_eq!(upper, 0);
+        assert_eq!(lower, 0);
+    }
+
+    /// Touching is not covering: the spans are half-open, so column 40 belongs to the
+    /// lower run alone and the upper run's right edge still faces air.
+    #[test]
+    fn spans_that_only_touch_are_not_covered() {
+        let (upper, lower) = facing_corners((0, 40), (40, 80));
+        assert_eq!(upper, 0);
+        assert_eq!(lower, 0);
+    }
+
+    /// A renderer with a real layout and a selection set, returning the band's own
+    /// instances — the accent-coloured ones — in draw order, with the row height they
+    /// were measured against.
+    fn selection_band(
+        anchor: (u16, u16),
+        head: (u16, u16),
+    ) -> Option<(Vec<ShapeInstance>, f32)> {
+        selection_band_with(anchor, head, |_| {})
+    }
+
+    /// As `selection_band`, but the row table can be doctored first — which is the only
+    /// way to reach a folded row with no session attached, since the fold is derived
+    /// from block semantics the placeholder rows do not carry.
+    fn selection_band_with(
+        anchor: (u16, u16),
+        head: (u16, u16),
+        arrange: impl FnOnce(&mut Renderer),
+    ) -> Option<(Vec<ShapeInstance>, f32)> {
+        let ctx = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT).ok()?;
+        let mut renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).ok()?;
+        renderer.resize(1600.0, 1000.0, 2.0);
+        // The row table is what the band is measured against, and with no session
+        // attached nothing else fills it in.
+        renderer.refresh_row_infos();
+        arrange(&mut renderer);
+        let color = Role::Accent.at(&renderer.theme, SELECTION_ALPHA);
+        renderer.selection_anchor = Some(anchor);
+        renderer.selection_head = Some(head);
+        renderer.rebuild_overlays();
+        Some((
+            renderer
+                .overlays
+                .iter()
+                .filter(|s| s.fill == color)
+                .copied()
+                .collect(),
+            renderer.layout.cell_h as f32,
+        ))
+    }
+
+    /// Rows that match and touch are one quad, not one per row: the instance the GPU
+    /// never sees is the cheapest one, and a seam that does not exist cannot show.
+    #[test]
+    fn full_width_rows_coalesce_into_one_instance() {
+        let Some((band, cell_h)) = selection_band((0, 2), (u16::MAX, 6)) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        assert_eq!(band.len(), 1, "five identical rows are one quad");
+        assert_eq!(band[0].square_corners, 0, "and it rounds all four corners");
+        let expected = 5.0 * cell_h;
+        assert!(
+            (band[0].size[1] - expected).abs() < 1.0,
+            "the merged quad spans all five rows: {} vs {expected}",
+            band[0].size[1]
+        );
+    }
+
+    /// The three-row shape: rounded on the outline, square on both seams.
+    #[test]
+    fn a_three_row_selection_rounds_only_its_outline() {
+        let Some((band, _)) = selection_band((10, 2), (20, 4)) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        assert_eq!(band.len(), 3, "a partial head, a full middle, a partial tail");
+        assert_eq!(
+            band[0].square_corners,
+            corners::BOTTOM_LEFT | corners::BOTTOM_RIGHT,
+            "the head sits on the middle row"
+        );
+        assert_eq!(
+            band[1].square_corners,
+            corners::TOP_RIGHT | corners::BOTTOM_LEFT,
+            "the middle row is stepped: air to its left at the top, to its right below"
+        );
+        assert_eq!(
+            band[2].square_corners,
+            corners::TOP_LEFT | corners::TOP_RIGHT,
+            "the tail hangs under the middle row"
+        );
+    }
+
+    /// A folded row draws nothing and takes no height, so the rows either side of it
+    /// close up — and the band has to close up with them. Growing the run for a row
+    /// that never paints would leave the next visible row overlapping what the run
+    /// already covered, and two washes of 0.20 over the same pixels is a dark rule.
+    #[test]
+    fn a_folded_row_lets_the_band_close_over_it() {
+        let Some((band, cell_h)) = selection_band_with((0, 2), (u16::MAX, 4), |renderer| {
+            // Row 3 hidden, and the rows below it pulled up the way the row table does
+            // it — a folded row leaves no gap on screen.
+            renderer.rows[3].packed &= !row_flags::FOLD_ALPHA_MASK;
+            let cell_h = renderer.layout.cell_h as f32;
+            for row in renderer.rows.iter_mut().skip(4) {
+                row.y -= cell_h;
+            }
+        }) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        assert_eq!(band.len(), 1, "the two visible rows are one quad");
+        let expected = 2.0 * cell_h;
+        assert!(
+            (band[0].size[1] - expected).abs() < 1.0,
+            "the quad covers the two visible rows and not the folded one: {} vs {expected}",
+            band[0].size[1]
+        );
+    }
+
+    /// A fold that does leave a gap — rows that stay where they were — must not be
+    /// bridged: two blocks, each rounded on all four corners.
+    #[test]
+    fn a_gap_in_the_rows_splits_the_band() {
+        let Some((band, _)) = selection_band_with((0, 2), (u16::MAX, 4), |renderer| {
+            renderer.rows[3].packed &= !row_flags::FOLD_ALPHA_MASK;
+        }) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        assert_eq!(band.len(), 2, "nothing spans the gap");
+        assert!(
+            band.iter().all(|quad| quad.square_corners == 0),
+            "a block with air above and below keeps every corner round"
+        );
+    }
+
+    /// One row keeps the shape it always had.
+    #[test]
+    fn a_single_row_selection_is_unchanged() {
+        let Some((band, _)) = selection_band((4, 3), (12, 3)) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        assert_eq!(band.len(), 1);
+        assert_eq!(band[0].square_corners, 0, "nothing abuts it");
+    }
 
     fn grid(line: &str) -> StaticGrid {
         StaticGrid::new(&[line.to_string()], line.chars().count() as u16, 1, 0xFFFFFFFF)

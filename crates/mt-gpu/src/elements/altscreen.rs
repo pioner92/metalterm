@@ -115,6 +115,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &AltScreen) {
         grad_to: 0,
         birth_ms: 0,
         anim: 0,
+        square_corners: 0,
     });
 
     // Column starts, in cells from the inner left edge. The CPU column is the anchor:

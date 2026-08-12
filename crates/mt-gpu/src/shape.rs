@@ -201,11 +201,22 @@ pub mod shape_anim {
     }
 }
 
+/// The corner bits of [`ShapeInstance::square_corners`], in **quadrant** order — the
+/// fragment's quadrant index is the bit index, so the shader needs no lookup.
+pub mod corners {
+    pub const TOP_LEFT: u32 = 1;
+    pub const TOP_RIGHT: u32 = 1 << 1;
+    pub const BOTTOM_LEFT: u32 = 1 << 2;
+    pub const BOTTOM_RIGHT: u32 = 1 << 3;
+    /// Every corner square — a rectangle, whatever `radius` holds.
+    pub const ALL: u32 = TOP_LEFT | TOP_RIGHT | BOTTOM_LEFT | BOTTOM_RIGHT;
+}
+
 /// One shape. **48 bytes** — see `tests::layout_is_what_the_shader_expects`.
 ///
 /// `#[repr(C, align(8))]` is load-bearing: MSL gives a struct containing a `float2` an
-/// 8-byte alignment, so a 44-byte Rust struct would leave the shader striding past the
-/// end of the buffer. The alignment rounds the size up to 48 rather than a manual pad.
+/// 8-byte alignment, and the Rust struct has to match it or the shader strides past the
+/// end of the buffer. The fields come to 48 exactly.
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeInstance {
@@ -230,6 +241,12 @@ pub struct ShapeInstance {
     pub birth_ms: u32,
     /// Kind in bits 0..8, kind-specific parameter in bits 8..32.
     pub anim: u32,
+    /// Corners drawn square whatever `radius` says, as a bitmask — see [`corners`].
+    /// Zero rounds all four, so a caller that wants one radius passes zero.
+    ///
+    /// Free: the fields before it came to 44 bytes and `align(8)` was already rounding
+    /// them up to 48, so this lands in padding the buffer was paying for anyway.
+    pub square_corners: u32,
 }
 
 #[cfg(test)]
@@ -249,13 +266,17 @@ mod tests {
     /// The MSL struct must match byte for byte or every field after `origin` is read
     /// from the wrong offset — the same failure mode `CellInstance` is pinned against.
     ///
-    /// 48 bytes: 6 f32 + 5 u32 = 44, rounded up to 48 by the 16-byte alignment MSL
-    /// gives a struct containing a `float2`.
+    /// 48 bytes: 6 f32 + 6 u32, which is now exact rather than padded.
+    ///
+    /// The offset is pinned as well as the size, and that is the half that matters:
+    /// adding a field to the Rust struct alone keeps the size at 48 and leaves this
+    /// test green while the shader reads a field the buffer never carried.
     #[test]
     fn layout_is_what_the_shader_expects() {
         assert_eq!(size_of::<ShapeInstance>(), 48);
         assert_eq!(align_of::<ShapeInstance>(), 8);
         assert_eq!(size_of::<ShapeInstance>() % 8, 0);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, square_corners), 44);
     }
 
     /// `float2` aligns to 8 in MSL and to 4 in Rust, so the vector offsets are pinned
