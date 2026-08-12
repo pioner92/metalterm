@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod renderer;
 pub mod scroll;
 pub mod search;
+pub mod settings_store;
 pub mod shape;
 pub mod text;
 pub mod uitext;

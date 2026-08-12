@@ -686,6 +686,9 @@ pub struct Renderer {
     seen_atlas_generation: u32,
     /// `⌘⇧P` and `⌘,`: the panel over the session, and the models behind it.
     overlay: Overlay,
+    /// The process's settings — the same object `overlay.settings` reads. Held here as
+    /// well so the apply path does not reach through the overlay to find them.
+    settings: crate::settings_store::SharedSettings,
     /// The overlay's geometry, drawn **over** everything the session drew.
     ///
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
@@ -822,6 +825,9 @@ impl Renderer {
             eprintln!("mt-gpu: device exposes no timestamp counter set; GPU timings will read 0");
         }
 
+        // One object for the process, not one per terminal: `SETTINGS.md` §1 makes these
+        // the application's.
+        let settings = crate::settings_store::shared();
         let size = configured_font_size();
         let handle = ctx.atlas(size, scale)?;
         {
@@ -922,7 +928,8 @@ impl Renderer {
             applied_scroll_lines: 0,
             applied_anchor_shift: 0.0,
             seen_atlas_generation: 0,
-            overlay: Overlay::new(),
+            overlay: Overlay::new(Rc::clone(&settings)),
+            settings,
             cursor_blink: true,
             top: DrawList::default(),
             top_generation: 0,
@@ -1120,7 +1127,7 @@ impl Renderer {
                 self.arm_motion_replay(field, now);
             }
             Action::ResetSection(section) => {
-                self.overlay.settings.settings.reset_section(section);
+                self.settings.borrow_mut().reset_section(section);
                 self.apply_all_settings();
             }
         }
@@ -1216,7 +1223,7 @@ impl Renderer {
 
     /// Writes one setting through to the file. There is no Save button (§1.1).
     fn write_setting(&mut self, field: mt_core::Field, value: mt_core::Value) {
-        self.overlay.settings.settings.set(field, &value);
+        self.settings.borrow_mut().set(field, &value);
         self.overlay.touch();
     }
 
@@ -1226,7 +1233,7 @@ impl Renderer {
             if env_override(field) {
                 continue;
             }
-            let value = self.overlay.settings.settings.get(field);
+            let value = self.settings.borrow().get(field);
             self.apply_setting(field, &value);
         }
         self.overlay.touch();
@@ -1243,12 +1250,7 @@ impl Renderer {
     /// while ANSI colours and the default foreground stayed on the built-in one.
     fn adopt_session_settings(&mut self) {
         let theme = self.theme;
-        let scrollback = self
-            .overlay
-            .settings
-            .settings
-            .get(mt_core::Field::Scrollback)
-            .as_int();
+        let scrollback = self.settings.borrow().get(mt_core::Field::Scrollback).as_int();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -3835,7 +3837,8 @@ impl Renderer {
             return;
         }
         self.last_settings_poll = now;
-        if self.overlay.settings.settings.reload_if_changed() {
+        let changed = self.settings.borrow_mut().reload_if_changed();
+        if changed {
             self.apply_all_settings();
         }
     }
