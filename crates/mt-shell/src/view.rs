@@ -357,8 +357,10 @@ define_class!(
                 // without 1002 or 1003) the child asked for presses and releases but not
                 // motion, so `mouseDragged:` hands the drag back to local selection — and
                 // a selection needs somewhere to have started. Under 1002 or 1003 the
-                // drag report succeeds and this is never read; `mouseUp:` clears it
-                // either way.
+                // drag report normally succeeds and this is never read; the exception is a
+                // coordinate the legacy encoding cannot express — past column or row 222
+                // without 1006 — which `mouse::encode` refuses, and where the child was
+                // getting no drag report anyway. `mouseUp:` clears it either way.
                 if let Some(cell) = cell
                     && iv.renderer.borrow_mut().report_mouse(
                         MouseEvent::Press,
