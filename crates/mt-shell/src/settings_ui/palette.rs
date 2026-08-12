@@ -1,0 +1,156 @@
+//! `Theme` as AppKit sees it.
+//!
+//! `THEMES.md` §1 forbids colour literals, so every colour here is read from the theme and
+//! nothing is cached across a change: the screen holds one [`Palette`] and builds a new one
+//! when the theme moves.
+
+use objc2::rc::Retained;
+use objc2_app_kit::{NSColor, NSFont};
+use objc2_foundation::NSString;
+
+use mt_core::Theme;
+
+pub(crate) struct Palette {
+    pub bg: Retained<NSColor>,
+    pub bg_up: Retained<NSColor>,
+    pub fg: Retained<NSColor>,
+    pub dim: Retained<NSColor>,
+    pub accent: Retained<NSColor>,
+    pub line: Retained<NSColor>,
+    pub line2: Retained<NSColor>,
+}
+
+/// A packed `0xRRGGBBAA` as an `NSColor`.
+///
+/// Explicitly sRGB rather than `deviceRGB`: the Metal path tags its drawable sRGB for the
+/// same reason (RENDERER §1), and a colour read in the display's native space is a
+/// different colour on a P3 panel than on a sRGB one.
+fn colour(packed: u32) -> Retained<NSColor> {
+    let channel = |shift: u32| f64::from((packed >> shift) & 0xFF) / 255.0;
+    let alpha = f64::from(packed & 0xFF) / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(channel(24), channel(16), channel(8), alpha)
+}
+
+impl Palette {
+    #[must_use]
+    pub fn for_theme(theme: &Theme) -> Self {
+        Self {
+            bg: colour(theme.bg),
+            bg_up: colour(theme.bg_up()),
+            fg: colour(theme.fg),
+            dim: colour(theme.d3()),
+            accent: colour(theme.accent),
+            line: colour(theme.line()),
+            line2: colour(theme.line2()),
+        }
+    }
+
+    /// `THEMES.md` §2's text tiers, as a fraction of `fg`.
+    ///
+    /// The Metal screen holds the measured fractions in `overlay::controls::tier` and steps
+    /// them down the same way; these are the same numbers reached through alpha, which is
+    /// what an `NSColor` over a known background composites to.
+    #[must_use]
+    pub fn tier(&self, fraction: f64) -> Retained<NSColor> {
+        self.fg.colorWithAlphaComponent(fraction)
+    }
+
+    /// A colour at a fraction of its own alpha, for washes and fills.
+    #[must_use]
+    pub fn wash(colour: &NSColor, fraction: f64) -> Retained<NSColor> {
+        colour.colorWithAlphaComponent(fraction)
+    }
+}
+
+/// §2's type scale and the design face.
+pub(crate) mod fonts {
+    use super::{NSFont, NSString, Retained};
+
+    /// Points, from `SETTINGS.md` §2.
+    pub const LABEL_PT: f64 = 11.5;
+    pub const SUBLABEL_PT: f64 = 9.5;
+    pub const EYEBROW_PT: f64 = 9.0;
+    pub const VALUE_PT: f64 = 11.0;
+
+    /// The design face, falling back exactly the way the atlas does.
+    ///
+    /// One chain, not two: a settings screen in Menlo while the grid is in JetBrains Mono
+    /// is two different applications in one window.
+    #[must_use]
+    pub fn body(size: f64) -> Retained<NSFont> {
+        for family in mt_atlas::font::FALLBACK_CHAIN {
+            let name = NSString::from_str(family);
+            if let Some(font) = NSFont::fontWithName_size(&name, size) {
+                return font;
+            }
+        }
+        // Only if the machine has none of the four. Weight 0.0 is `NSFontWeightRegular`.
+        NSFont::monospacedSystemFontOfSize_weight(size, 0.0)
+    }
+
+    /// The medium cut, for labels and the selected chip.
+    #[must_use]
+    pub fn medium(size: f64) -> Retained<NSFont> {
+        for family in mt_atlas::font::FALLBACK_CHAIN {
+            let name = NSString::from_str(&format!("{family}-Medium"));
+            if let Some(font) = NSFont::fontWithName_size(&name, size) {
+                return font;
+            }
+        }
+        body(size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The design font, from the same chain the atlas uses.
+    #[test]
+    fn the_body_font_comes_from_the_design_chain() {
+        let font = fonts::body(fonts::LABEL_PT);
+        let family = font.familyName().expect("the font has no family").to_string();
+        let norm = |s: &str| s.replace(' ', "").to_lowercase();
+        assert!(
+            mt_atlas::font::FALLBACK_CHAIN
+                .iter()
+                .any(|name| norm(&family).starts_with(&norm(name))),
+            "settings drew in {family}, which is not in the design's chain"
+        );
+    }
+
+    /// Every colour comes out of the theme unchanged.
+    ///
+    /// Asserted against the theme's own bytes rather than by comparing two themes: the
+    /// first attempt did that and passed nothing, because the shipped default and Ember
+    /// happen to share an accent. This checks the thing that actually matters — that the
+    /// bridge moves the numbers rather than inventing them.
+    #[test]
+    fn the_palette_is_the_theme_s_own_numbers() {
+        let bytes = |packed: u32| {
+            [
+                (packed >> 24) as u8,
+                (packed >> 16) as u8,
+                (packed >> 8) as u8,
+            ]
+        };
+        let components = |c: &NSColor| {
+            [
+                (c.redComponent() * 255.0).round() as u8,
+                (c.greenComponent() * 255.0).round() as u8,
+                (c.blueComponent() * 255.0).round() as u8,
+            ]
+        };
+        for theme in mt_core::THEMES {
+            let p = Palette::for_theme(&theme);
+            assert_eq!(components(&p.bg), bytes(theme.bg), "{} bg", theme.key);
+            assert_eq!(components(&p.fg), bytes(theme.fg), "{} fg", theme.key);
+            assert_eq!(
+                components(&p.accent),
+                bytes(theme.accent),
+                "{} accent",
+                theme.key
+            );
+        }
+    }
+}
