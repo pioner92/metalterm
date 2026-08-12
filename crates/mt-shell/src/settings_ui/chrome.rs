@@ -12,7 +12,6 @@ use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
 };
 
-use mt_core::settings::Section;
 
 use super::document::SettingsDocument;
 use super::palette::{Palette, fonts};
@@ -190,15 +189,20 @@ impl RootView {
         let mods = crate::view::overlay_mods_of(event);
         // §9: `⌘⇧R` resets the visible section.
         if mods.command && mods.shift && key == Some(mt_gpu::Key::Char('r')) {
-            let section = self
+            // Every setting on the tab, whichever `Section` each belongs to — the design's
+            // tabs and `mt-core`'s sections are not the same partition any more.
+            let tab = self
                 .ivars()
-                .sidebar
+                .document
                 .borrow()
                 .as_ref()
-                .map_or(Section::Appearance, |s| s.section());
-            mt_gpu::settings_store::shared()
-                .borrow_mut()
-                .reset_section(section);
+                .map_or(0, |d| d.tab());
+            let store = mt_gpu::settings_store::shared();
+            for row in super::screen::TABS[tab].groups.iter().flat_map(|g| g.rows) {
+                if let super::screen::Row::Wired(field) = row {
+                    store.borrow_mut().reset_one(*field);
+                }
+            }
             crate::app::broadcast_settings();
             self.retheme();
             if let Some(document) = self.ivars().document.borrow().as_ref() {
@@ -217,7 +221,6 @@ impl RootView {
 pub struct SidebarIvars {
     document: Retained<SettingsDocument>,
     scroll: Retained<NSScrollView>,
-    selected: RefCell<Section>,
     palette: RefCell<Palette>,
 }
 
@@ -259,7 +262,6 @@ impl SidebarView {
         let this = Self::alloc(mtm).set_ivars(SidebarIvars {
             document: document.retain(),
             scroll: scroll.retain(),
-            selected: RefCell::new(Section::Appearance),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
         });
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
@@ -271,8 +273,8 @@ impl SidebarView {
     }
 
     #[must_use]
-    pub(crate) fn section(&self) -> Section {
-        *self.ivars().selected.borrow()
+    pub(crate) fn tab(&self) -> usize {
+        self.ivars().document.tab()
     }
 
     fn row_frame(index: usize, width: f64) -> NSRect {
@@ -288,7 +290,7 @@ impl SidebarView {
     fn draw(&self) {
         let width = self.bounds().size.width;
         let palette = self.ivars().palette.borrow();
-        let selected = *self.ivars().selected.borrow();
+        let selected = self.ivars().document.tab();
 
         let eyebrow = fonts::body(fonts::EYEBROW_PT);
         draw_text(
@@ -299,9 +301,9 @@ impl SidebarView {
         );
 
         let font = fonts::body(fonts::LABEL_PT);
-        for (index, section) in Section::ALL.into_iter().enumerate() {
+        for (index, tab) in super::screen::TABS.iter().enumerate() {
             let rect = Self::row_frame(index, width);
-            let on = section == selected;
+            let on = index == selected;
             if on {
                 Palette::wash(&palette.fg, 0.07).setFill();
                 unsafe {
@@ -328,7 +330,7 @@ impl SidebarView {
                 palette.tier(0.58)
             };
             draw_text(
-                section.title(),
+                tab.title,
                 NSPoint::new(
                     rect.origin.x + SIDEBAR_ROW_PAD_X + 8.0,
                     rect.origin.y + (SIDEBAR_ROW_H - fonts::LABEL_PT) / 2.0 - 2.0,
@@ -339,24 +341,22 @@ impl SidebarView {
         }
     }
 
-    /// §3: the sidebar is a filter over one document, so picking a section scrolls to it.
+    /// The design's own rule: one nav item, one panel. Picking a tab swaps the panel and
+    /// puts the scroll back at the top, rather than scrolling one long document.
     fn pick(&self, point: NSPoint) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
         let width = self.bounds().size.width;
-        for (index, section) in Section::ALL.into_iter().enumerate() {
+        for index in 0..super::screen::TABS.len() {
             let rect = Self::row_frame(index, width);
             if point.y >= rect.origin.y && point.y <= rect.origin.y + rect.size.height {
-                *self.ivars().selected.borrow_mut() = section;
+                self.ivars().document.show(mtm, index);
                 self.setNeedsDisplay(true);
-                if let Some(top) = self.ivars().document.top_of(section) {
-                    // Land the eyebrow at the top of the visible column, under the
-                    // titlebar's inset — not at the top of the document, which is what
-                    // "scroll to section" used to do.
-                    let target = NSPoint::new(0.0, (top - super::CONTENT_PAD_TOP).max(0.0));
-                    self.ivars().document.scrollPoint(target);
-                    self.ivars().scroll.reflectScrolledClipView(
-                        &self.ivars().scroll.contentView(),
-                    );
-                }
+                self.ivars().document.scrollPoint(NSPoint::ZERO);
+                self.ivars()
+                    .scroll
+                    .reflectScrolledClipView(&self.ivars().scroll.contentView());
                 return;
             }
         }

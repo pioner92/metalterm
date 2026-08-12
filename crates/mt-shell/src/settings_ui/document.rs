@@ -1,34 +1,43 @@
-//! The scrolling document: §3's one list in section order, laid out into §2's grid.
+//! The scrolling document — one tab at a time.
+//!
+//! The design is explicit: "sections follow the sidebar exactly — one nav item, one panel".
+//! So this is tabs, not §3's single list with a sidebar filter over it. Switching a tab
+//! rebuilds the subviews from [`screen::TABS`].
 //!
 //! This is the part `NSScrollView` took over. There is no cull, no scroll offset, no
-//! `row_extent` and no clamp — `layout()` sets frames and its own height, and the clip
-//! view does the rest. A row taller than the column is simply a taller subview.
+//! `row_extent` and no clamp — `layout()` sets frames and its own height, and the clip view
+//! does the rest. A row taller than the column is simply a taller subview.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSBezierPath, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
-use mt_core::settings::{Control, Section, control_of};
-
 use super::cards::CardsView;
 use super::palette::{Palette, fonts};
-use super::row::RowView;
+use super::row::{Kind, RowView};
+use super::screen::{self, Row};
 use super::{
     CELL_GAP_X, CONTENT_PAD_BOTTOM, CONTENT_PAD_TOP, HAIRLINE, ROW_GAP, SECTION_GAP,
     SECTION_HEAD_H, columns_for, draw_text,
 };
 use crate::view::guard;
 
+/// A group's heading and where it landed, so `drawRect:` can place it.
+struct Head {
+    title: &'static str,
+    note: &'static str,
+    y: f64,
+}
+
 pub struct DocumentIvars {
+    tab: Cell<usize>,
+    /// One entry per row of the current tab, in the order the tab declares them.
     rows: RefCell<Vec<Retained<RowView>>>,
     cards: RefCell<Option<Retained<CardsView>>>,
-    /// Where each section's eyebrow sits after the last layout, so the sidebar can scroll
-    /// to it and `drawRect:` can place it.
-    heads: RefCell<Vec<(Section, f64)>>,
-    /// Separator lines, in document coordinates.
+    heads: RefCell<Vec<Head>>,
     rules: RefCell<Vec<f64>>,
     palette: RefCell<Palette>,
 }
@@ -69,6 +78,7 @@ define_class!(
 impl SettingsDocument {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(DocumentIvars {
+            tab: Cell::new(0),
             rows: RefCell::new(Vec::new()),
             cards: RefCell::new(None),
             heads: RefCell::new(Vec::new()),
@@ -76,24 +86,62 @@ impl SettingsDocument {
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
-
-        let mut rows = Vec::new();
-        for field in super::rows_in_order() {
-            if control_of(field) == Control::Cards {
-                let cards = CardsView::new(mtm);
-                this.addSubview(&cards);
-                *this.ivars().cards.borrow_mut() = Some(cards);
-                continue;
-            }
-            // §2's one named exception: Motion keeps a fixed label gutter so its chip runs
-            // line up down the section.
-            let gutter = field.section() == Section::Motion;
-            let row = RowView::new(mtm, field, gutter);
-            this.addSubview(&row);
-            rows.push(row);
-        }
-        *this.ivars().rows.borrow_mut() = rows;
+        this.build(mtm);
         this
+    }
+
+    /// Which tab is showing.
+    #[must_use]
+    pub(crate) fn tab(&self) -> usize {
+        self.ivars().tab.get()
+    }
+
+    /// Shows a tab, rebuilding its rows. One nav item, one panel.
+    pub(crate) fn show(&self, mtm: MainThreadMarker, tab: usize) {
+        if tab >= screen::TABS.len() || tab == self.ivars().tab.get() {
+            return;
+        }
+        self.ivars().tab.set(tab);
+        self.build(mtm);
+        self.setNeedsLayout(true);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Tears the old tab's subviews down and makes the new tab's.
+    fn build(&self, mtm: MainThreadMarker) {
+        for view in self.subviews() {
+            view.removeFromSuperview();
+        }
+        self.ivars().rows.borrow_mut().clear();
+        *self.ivars().cards.borrow_mut() = None;
+
+        let tab = &screen::TABS[self.ivars().tab.get()];
+        let mut rows = Vec::new();
+        for group in tab.groups {
+            if group.cards {
+                let cards = CardsView::new(mtm);
+                self.addSubview(&cards);
+                *self.ivars().cards.borrow_mut() = Some(cards);
+            }
+            for row in group.rows {
+                let kind = match row {
+                    Row::Wired(field) => Kind::Wired(*field),
+                    Row::Stubbed {
+                        label,
+                        sublabel,
+                        stub,
+                    } => Kind::Stub {
+                        label,
+                        sublabel,
+                        stub: *stub,
+                    },
+                };
+                let view = RowView::new(mtm, kind, group.gutter);
+                self.addSubview(&view);
+                rows.push(view);
+            }
+        }
+        *self.ivars().rows.borrow_mut() = rows;
     }
 
     /// Rebuilds every palette under this document. A theme change moves all of them.
@@ -119,83 +167,56 @@ impl SettingsDocument {
         self.setNeedsDisplay(true);
     }
 
-    /// Where a section's eyebrow sits, for the sidebar to scroll to.
-    #[must_use]
-    pub(crate) fn top_of(&self, section: Section) -> Option<f64> {
-        self.ivars()
-            .heads
-            .borrow()
-            .iter()
-            .find(|(s, _)| *s == section)
-            .map(|(_, y)| *y)
-    }
-
-    /// Which section the top of the visible area is in.
-    #[must_use]
-    pub(crate) fn section_at(&self, y: f64) -> Section {
-        let heads = self.ivars().heads.borrow();
-        heads
-            .iter()
-            .rev()
-            .find(|(_, top)| *top <= y + 1.0)
-            .map_or(Section::Appearance, |(section, _)| *section)
-    }
-
     fn lay_out(&self) {
         // From the clip view, not from `self`. A document view keeps whatever width it was
-        // given and an `NSScrollView` never widens one for you — reading its own bounds
-        // meant laying out against the zero frame it was created with, so every cell came
-        // out one point wide and every chip run wrapped to one chip a line.
+        // given and an `NSScrollView` never widens one — reading its own bounds meant
+        // laying out against the zero frame it was created with, so every cell came out
+        // one point wide and every chip run wrapped to one chip a line.
         let width = unsafe { self.superview() }
             .map_or(self.bounds().size.width, |clip| clip.bounds().size.width);
 
+        let tab = &screen::TABS[self.ivars().tab.get()];
+        let rows = self.ivars().rows.borrow();
         let mut heads = Vec::new();
         let mut rules = Vec::new();
-        let rows = self.ivars().rows.borrow();
         let mut index = 0usize;
         let mut y = CONTENT_PAD_TOP;
 
-        for (ordinal, section) in Section::ALL.into_iter().enumerate() {
+        for (ordinal, group) in tab.groups.iter().enumerate() {
             if ordinal > 0 {
                 rules.push(y + SECTION_GAP / 2.0);
                 y += SECTION_GAP;
             }
-            heads.push((section, y));
-            y += SECTION_HEAD_H;
+            if !group.title.is_empty() {
+                heads.push(Head {
+                    title: group.title,
+                    note: group.note,
+                    y,
+                });
+                y += SECTION_HEAD_H;
+            }
 
-            // §2's one named exception: Motion is a single column with a fixed label
-            // gutter, so its chip runs line up down the whole section. Everywhere else
-            // flows into `auto-fit`.
-            let columns = if section == Section::Motion {
-                1
-            } else {
-                columns_for(width)
-            };
-            let cell_w = ((width - (columns - 1) as f64 * CELL_GAP_X) / columns as f64).max(1.0);
-
-            // The theme grid owns its row outright (§2) and is the only full-width one.
-            if section == Section::Appearance
+            if group.cards
                 && let Some(cards) = self.ivars().cards.borrow().as_ref()
             {
                 let height = CardsView::height_for(width);
-                cards.setFrame(NSRect::new(
-                    NSPoint::new(0.0, y),
-                    NSSize::new(width, height),
-                ));
+                cards.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(width, height)));
                 y += height + ROW_GAP;
             }
 
+            // §2's one named exception: a gutter group is one column, so its chip runs line
+            // up down the whole section. Everything else flows into `auto-fit`.
+            let columns = if group.gutter { 1 } else { columns_for(width) };
+            let cell_w = ((width - (columns - 1) as f64 * CELL_GAP_X) / columns as f64).max(1.0);
+
             let mut column = 0usize;
             let mut tallest: f64 = 0.0;
-            while index < rows.len() && rows[index].field().section() == section {
-                let row = &rows[index];
+            for _ in group.rows {
+                let Some(row) = rows.get(index) else { break };
                 index += 1;
                 let x = column as f64 * (cell_w + CELL_GAP_X);
                 let height = row.height_for(cell_w);
-                row.setFrame(NSRect::new(
-                    NSPoint::new(x, y),
-                    NSSize::new(cell_w, height),
-                ));
+                row.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(cell_w, height)));
                 tallest = tallest.max(height);
                 column += 1;
                 if column == columns {
@@ -236,23 +257,24 @@ impl SettingsDocument {
             ));
         }
 
-        // §3's eyebrow: the section, then the note that says what the section is for.
+        // The eyebrow: the group, then the note that says what the group is for.
         let head_font = fonts::medium(fonts::EYEBROW_PT);
         let note_font = fonts::body(fonts::EYEBROW_PT);
-        for (section, y) in self.ivars().heads.borrow().iter() {
-            let title = section.title().to_uppercase();
+        for head in self.ivars().heads.borrow().iter() {
             let w = draw_text(
-                &title,
-                NSPoint::new(0.0, *y),
+                head.title,
+                NSPoint::new(0.0, head.y),
                 &head_font,
                 &palette.tier(0.55),
             );
-            draw_text(
-                section.note(),
-                NSPoint::new(w + 10.0, *y),
-                &note_font,
-                &palette.tier(0.32),
-            );
+            if !head.note.is_empty() {
+                draw_text(
+                    head.note,
+                    NSPoint::new(w + 10.0, head.y),
+                    &note_font,
+                    &palette.tier(0.32),
+                );
+            }
         }
     }
 }

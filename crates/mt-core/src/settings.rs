@@ -494,6 +494,19 @@ impl Settings {
         self.save();
     }
 
+    /// Removes one key, so a caller that groups fields its own way can reset exactly the
+    /// set it shows. The AppKit screen's tabs and [`Section`] are no longer the same
+    /// partition — `Keys` and `Other` cut across it.
+    pub fn reset_one(&mut self, field: Field) {
+        let (table, key) = field.path();
+        self.document.remove(table, key);
+        if let Some((legacy_table, legacy_key)) = field.legacy_path() {
+            self.document.remove(legacy_table, legacy_key);
+        }
+        self.revalidate();
+        self.save();
+    }
+
     /// §7: `⌘⇧R` resets a section by **removing** its keys from the file, not by writing
     /// the defaults into it. A config that names no value inherits the next default we
     /// ship; a config full of written-out defaults never does.

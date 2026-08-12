@@ -14,6 +14,8 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
 use mt_core::settings::{Control, Field, Value, choices, control_of, format_value, max_value, range};
 
+use super::screen::Stub;
+
 use super::palette::{Palette, fonts};
 use super::{
     CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, SLIDER_KNOB,
@@ -22,8 +24,19 @@ use super::{
 };
 use crate::view::guard;
 
+/// What a row is: a real setting, or something the design draws that this build does not
+/// implement yet.
+pub enum Kind {
+    Wired(Field),
+    Stub {
+        label: &'static str,
+        sublabel: &'static str,
+        stub: Stub,
+    },
+}
+
 pub struct RowIvars {
-    field: Field,
+    kind: Kind,
     /// Whether the label column is the fixed gutter §2 gives Motion, or the label and its
     /// control at opposite ends of the cell.
     gutter: Cell<bool>,
@@ -79,9 +92,9 @@ define_class!(
 );
 
 impl RowView {
-    pub(crate) fn new(mtm: MainThreadMarker, field: Field, gutter: bool) -> Retained<Self> {
+    pub(crate) fn new(mtm: MainThreadMarker, kind: Kind, gutter: bool) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(RowIvars {
-            field,
+            kind,
             gutter: Cell::new(gutter),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
             hits: RefCell::new(Vec::new()),
@@ -93,8 +106,17 @@ impl RowView {
         this
     }
 
-    pub(crate) fn field(&self) -> Field {
-        self.ivars().field
+    /// The setting behind this row, if there is one.
+    pub(crate) fn field(&self) -> Option<Field> {
+        match self.ivars().kind {
+            Kind::Wired(field) => Some(field),
+            Kind::Stub { .. } => None,
+        }
+    }
+
+    /// A stub is drawn but never written to, so it takes no clicks either.
+    fn wired(&self) -> Option<Field> {
+        self.field()
     }
 
     /// Rebuilds the palette. Called after a theme change, which moves every colour at once.
@@ -111,7 +133,7 @@ impl RowView {
             // everything else keeps the design's own width — a slider given the whole
             // window is the one thing §4 never draws.
             let room = (width - x).max(0.0);
-            let needed = if control_of(self.ivars().field) == Control::Chips {
+            let needed = if self.wired().is_some_and(|f| control_of(f) == Control::Chips) {
                 room
             } else {
                 self.control_width(width).min(room)
@@ -126,7 +148,10 @@ impl RowView {
 
     /// How wide this row's control wants to be.
     fn control_width(&self, width: f64) -> f64 {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else {
+            // A stub's control is drawn at a fixed size, so it reserves one.
+            return super::STUB_W;
+        };
         let palette = self.ivars().palette.borrow();
         match control_of(field) {
             Control::Toggle => TOGGLE_W,
@@ -155,7 +180,10 @@ impl RowView {
     /// This row's height at a given width — chips wrap, so it is not a constant.
     pub(crate) fn height_for(&self, width: f64) -> f64 {
         let base = super::ROW_H;
-        if control_of(self.ivars().field) != Control::Chips {
+        let Some(field) = self.wired() else {
+            return base;
+        };
+        if control_of(field) != Control::Chips {
             return base;
         }
         let (_, avail) = self.control_box(width);
@@ -166,7 +194,9 @@ impl RowView {
     /// How many chips fit on each line. Never an empty line: a chip wider than the run
     /// gets a line to itself rather than being dropped.
     fn chip_lines(&self, width: f64) -> Vec<usize> {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else {
+            return Vec::new();
+        };
         let palette = self.ivars().palette.borrow();
         let font = fonts::body(fonts::VALUE_PT);
         let widths: Vec<f64> = choices(field)
@@ -195,7 +225,10 @@ impl RowView {
 
     fn draw(&self) {
         let bounds = self.bounds();
-        let field = self.ivars().field;
+        let Kind::Wired(field) = self.ivars().kind else {
+            self.draw_stub();
+            return;
+        };
         let palette = self.ivars().palette.borrow();
 
         // §2's label column: the name, and under it the sub-label that says what it does.
@@ -235,8 +268,201 @@ impl RowView {
         }
     }
 
+    /// A row the design draws and this build does not implement.
+    ///
+    /// Dimmed, and its sub-label replaced with `not wired yet`. `SETTINGS.md` §1.3 wants
+    /// the row absent instead; drawing it was asked for, so the compromise is that it
+    /// never pretends to work — it takes no clicks and writes nothing.
+    fn draw_stub(&self) {
+        let Kind::Stub {
+            label,
+            sublabel,
+            stub,
+        } = self.ivars().kind
+        else {
+            return;
+        };
+        let bounds = self.bounds();
+        let palette = self.ivars().palette.borrow();
+        let label_font = fonts::medium(fonts::LABEL_PT);
+        let sub_font = fonts::body(fonts::SUBLABEL_PT);
+        // Half the strength of a live row's, so the difference reads at a glance.
+        let ink = palette.tier(0.46);
+        let faint = palette.tier(0.24);
+
+        let (x, width) = self.control_box(bounds.size.width);
+        let column = (x - LABEL_GAP).max(0.0);
+        super::draw_text_clipped(
+            label,
+            NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(column, fonts::LABEL_PT + 4.0)),
+            &label_font,
+            &ink,
+        );
+        let under = if sublabel.is_empty() {
+            "not wired yet".to_string()
+        } else {
+            format!("{sublabel} \u{00b7} not wired yet")
+        };
+        super::draw_text_clipped(
+            &under,
+            NSRect::new(
+                NSPoint::new(0.0, 2.0 + fonts::LABEL_PT + LABEL_STACK_GAP + 2.0),
+                NSSize::new(column, fonts::SUBLABEL_PT + 4.0),
+            ),
+            &sub_font,
+            &faint,
+        );
+
+        let centre = super::ROW_H / 2.0;
+        let font = fonts::body(fonts::VALUE_PT);
+        let pill = |rect: NSRect, radius: f64, palette: &Palette| {
+            palette.tier(0.05).setFill();
+            unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius) }
+                .fill();
+        };
+        match stub {
+            Stub::Chips(options, selected) => {
+                let mut cx = x;
+                for (index, label) in options.iter().enumerate() {
+                    let w = text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                    let rect = NSRect::new(
+                        NSPoint::new(cx, (super::ROW_H - CHIP_H) / 2.0),
+                        NSSize::new(w, CHIP_H),
+                    );
+                    if index == selected {
+                        Palette::wash(&palette.accent, 0.10).setFill();
+                        unsafe {
+                            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                rect,
+                                CHIP_RADIUS,
+                                CHIP_RADIUS,
+                            )
+                        }
+                        .fill();
+                    } else {
+                        pill(rect, CHIP_RADIUS, &palette);
+                    }
+                    let ink = if index == selected {
+                        palette.tier(0.55)
+                    } else {
+                        palette.tier(0.24)
+                    };
+                    draw_text(
+                        label,
+                        NSPoint::new(
+                            cx + CHIP_PAD_X,
+                            rect.origin.y + (CHIP_H - fonts::VALUE_PT) / 2.0 - 2.0,
+                        ),
+                        &font,
+                        &ink,
+                    );
+                    cx += w + CHIP_GAP;
+                }
+            }
+            Stub::Toggle(on) => {
+                let rect = NSRect::new(
+                    NSPoint::new(x, centre - TOGGLE_H / 2.0),
+                    NSSize::new(TOGGLE_W, TOGGLE_H),
+                );
+                if on {
+                    Palette::wash(&palette.accent, 0.14).setFill();
+                } else {
+                    palette.tier(0.07).setFill();
+                }
+                unsafe {
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        rect,
+                        TOGGLE_H / 2.0,
+                        TOGGLE_H / 2.0,
+                    )
+                }
+                .fill();
+                let inset = 2.0;
+                let d = TOGGLE_H - 2.0 * inset;
+                let knob_x = if on { TOGGLE_W - d - inset } else { inset };
+                palette.tier(0.22).setFill();
+                unsafe {
+                    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                        NSPoint::new(rect.origin.x + knob_x, rect.origin.y + inset),
+                        NSSize::new(d, d),
+                    ))
+                }
+                .fill();
+            }
+            Stub::Slider(value) => {
+                let w = text_width(value, &font, &palette.fg);
+                let track_w = (width - w - SLIDER_VALUE_GAP).max(SLIDER_TRACK);
+                pill(
+                    NSRect::new(
+                        NSPoint::new(x, centre - SLIDER_TRACK / 2.0),
+                        NSSize::new(track_w, SLIDER_TRACK),
+                    ),
+                    SLIDER_TRACK / 2.0,
+                    &palette,
+                );
+                draw_text(
+                    value,
+                    NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    &font,
+                    &faint,
+                );
+            }
+            Stub::Dropdown(value) => {
+                let text = format!("{value}  \u{25be}");
+                let w = text_width(&text, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                let rect = NSRect::new(
+                    NSPoint::new(x, centre - CHIP_H / 2.0),
+                    NSSize::new(w, CHIP_H),
+                );
+                pill(rect, 6.0, &palette);
+                draw_text(
+                    &text,
+                    NSPoint::new(x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    &font,
+                    &faint,
+                );
+            }
+            Stub::Text(value) => {
+                let rect = NSRect::new(
+                    NSPoint::new(x, centre - CHIP_H / 2.0),
+                    NSSize::new(width.max(CHIP_H), CHIP_H),
+                );
+                pill(rect, 6.0, &palette);
+                draw_text(
+                    value,
+                    NSPoint::new(x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    &font,
+                    &faint,
+                );
+            }
+            Stub::Keycap(keys) => {
+                let w = text_width(keys, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                let rect = NSRect::new(
+                    NSPoint::new(x + width - w, centre - CHIP_H / 2.0),
+                    NSSize::new(w, CHIP_H),
+                );
+                pill(rect, 6.0, &palette);
+                draw_text(
+                    keys,
+                    NSPoint::new(rect.origin.x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    &font,
+                    &faint,
+                );
+            }
+            Stub::Info(value) => {
+                let w = text_width(value, &font, &palette.fg);
+                draw_text(
+                    value,
+                    NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
+                    &font,
+                    &faint,
+                );
+            }
+        }
+    }
+
     fn draw_toggle(&self, x: f64, centre: f64) {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         let on = read(field).as_bool().unwrap_or(false);
         let palette = self.ivars().palette.borrow();
         let track = NSRect::new(
@@ -274,7 +500,7 @@ impl RowView {
     }
 
     fn draw_chips(&self, x: f64, width: f64) {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         let current = read(field);
         let palette = self.ivars().palette.borrow();
         let font = fonts::body(fonts::VALUE_PT);
@@ -324,7 +550,7 @@ impl RowView {
     }
 
     fn draw_slider(&self, x: f64, centre: f64, width: f64) {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         let value = read(field);
         let (min, max, _) = range(field);
         let now = value.as_float().unwrap_or(min);
@@ -383,7 +609,7 @@ impl RowView {
     }
 
     fn draw_stepper(&self, x: f64, centre: f64, width: f64) {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         let value = read(field);
         let (_, _, step) = range(field);
         let palette = self.ivars().palette.borrow();
@@ -435,7 +661,9 @@ impl RowView {
 
     /// A click. Returns whether it landed on anything.
     fn hit(&self, point: NSPoint, commit: bool) -> bool {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else {
+            return false;
+        };
         let inside = |rect: &NSRect| {
             point.x >= rect.origin.x
                 && point.x <= rect.origin.x + rect.size.width
@@ -493,7 +721,7 @@ impl RowView {
     /// the change was one the whole screen is drawn in.
     fn changed(&self) {
         self.setNeedsDisplay(true);
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         if matches!(field, Field::Theme | Field::UiZoom) {
             super::rebuild_open_window();
         } else {
@@ -508,7 +736,7 @@ impl RowView {
     }
 
     fn set_slider(&self, x: f64, track: NSRect) {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         let (min, max, step) = range(field);
         let t = ((x - track.origin.x) / track.size.width.max(1.0)).clamp(0.0, 1.0);
         let raw = min + t * (max - min);
@@ -522,7 +750,7 @@ impl RowView {
     }
 
     fn nudge(&self, delta: f64) {
-        let field = self.ivars().field;
+        let Some(field) = self.wired() else { return };
         let (min, max, _) = range(field);
         let now = read(field).as_float().unwrap_or(min);
         let next = (now + delta).clamp(min, max);
