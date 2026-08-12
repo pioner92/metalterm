@@ -267,6 +267,53 @@ pub struct Reflowed {
     pub cursor: (u16, u16),
     /// The absolute display line live row 0 now sits on.
     pub viewport_line: u64,
+    /// Where the live grid's cells were before the rewrap (`EFFECTS` §9).
+    pub settle: Settle,
+}
+
+/// The live grid's previous layout, for the 420 ms settle.
+///
+/// Split into a column per cell and a row per *row* because that is the shape the GPU
+/// reserves: `CellInstance::prev_col` and `RowInfo::prev_y`. A row that a widening
+/// assembled from two source rows therefore reports one of them — see [`Self::prev_row`].
+#[derive(Debug, Default, Clone)]
+pub struct Settle {
+    /// Row-major, `cols * rows`. [`NO_PREV`] where nothing landed, or where the cell
+    /// came from history rather than from somewhere on screen.
+    pub prev_col: Vec<u16>,
+    /// One per live row: the live row its **column 0** came from.
+    ///
+    /// A row assembled from more than one source row — what widening does when it joins
+    /// a line's tail to the next line's head — has two answers and one slot. Column 0
+    /// wins, which is the source the row mostly came from.
+    pub prev_row: Vec<u16>,
+}
+
+/// No previous position: this cell or row was not on screen before the rewrap.
+pub const NO_PREV: u16 = 0xFFFF;
+
+/// Translates one rewrapped row's `from` entries into old *live-grid* coordinates.
+///
+/// A source that was history is left as [`NO_PREV`]: the cell was not on screen before,
+/// so there is nowhere to travel from and it just arrives.
+fn record_settle(settle: &mut Settle, live: u16, cols: u16, from: &[u32], first_live: usize) {
+    let base = usize::from(live) * usize::from(cols);
+    for (col, &packed) in from.iter().take(usize::from(cols)).enumerate() {
+        if packed == crate::reflow::NO_SOURCE {
+            continue;
+        }
+        let source = usize::from(crate::reflow::source_row(packed));
+        let Some(old_row) = source.checked_sub(first_live) else {
+            continue;
+        };
+        let Ok(old_row) = u16::try_from(old_row) else {
+            continue;
+        };
+        settle.prev_col[base + col] = crate::reflow::source_col(packed);
+        if col == 0 {
+            settle.prev_row[usize::from(live)] = old_row;
+        }
+    }
 }
 
 /// A history line keeps no blank tail — 10 000 lines at 200 columns would be 40 MB of
@@ -686,6 +733,16 @@ impl Screen {
         self.row_content = vec![0; usize::from(rows)];
         self.wrapped = vec![false; usize::from(rows)];
 
+        // The settle needs where each live cell *was*, in the old live grid's own
+        // coordinates. `from` indexes the input rows, whose first `history_len - head`
+        // entries were history: those cells were off screen, so they have no previous
+        // position and simply appear.
+        let first_live_source = history_len - head;
+        let mut settle = Settle {
+            prev_col: vec![NO_PREV; usize::from(cols) * usize::from(rows)],
+            prev_row: vec![NO_PREV; usize::from(rows)],
+        };
+
         self.history.truncate(head);
         for (index, row) in out.into_iter().enumerate() {
             let at = base + index as u64;
@@ -699,6 +756,7 @@ impl Screen {
                 && live < rows
             {
                 self.write_reflowed_row(live, &row);
+                record_settle(&mut settle, live, cols, &row.from, first_live_source);
             }
         }
         let dropped = self.history.len().saturating_sub(self.history_limit);
@@ -726,6 +784,7 @@ impl Screen {
             map,
             cursor: (cursor_col.min(cols - 1), row),
             viewport_line: live_start,
+            settle,
         }
     }
 
@@ -2669,6 +2728,36 @@ mod reflow_screen_tests {
         let anchored = line(&s, 0);
         s.reflow(10, 2, (0, 0), None, 0);
         assert_eq!(line(&s, 0), anchored, "the view jumped instead of holding");
+    }
+
+    /// `EFFECTS` §9 needs where each cell *was*, in the old live grid's coordinates.
+    #[test]
+    fn the_settle_says_where_a_split_line_came_from() {
+        let mut s = Screen::new(10, 4, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        let out = s.reflow(5, 4, (0, 1), None, 0);
+
+        // 'a' did not move: old row 0 column 0.
+        assert_eq!(out.settle.prev_col[0], 0);
+        assert_eq!(out.settle.prev_row[0], 0);
+        // 'f' was column 5 of old row 0, and is now column 0 of new row 1.
+        assert_eq!(out.settle.prev_col[5], 5);
+        assert_eq!(out.settle.prev_row[1], 0, "the second row came from the first");
+        // 'j' was column 9, now column 4 of row 1.
+        assert_eq!(out.settle.prev_col[5 + 4], 9);
+    }
+
+    /// Content pulled down out of history was not on screen, so it has nowhere to travel
+    /// from and must not be animated into place from a made-up position.
+    #[test]
+    fn the_settle_leaves_cells_that_came_from_history_alone() {
+        let mut s = wrapped_history();
+        let out = s.reflow(15, 2, (0, 0), None, 0);
+        assert!(
+            out.settle.prev_col.iter().all(|&c| c == NO_PREV),
+            "a cell that was in history was given a previous on-screen position"
+        );
     }
 
     /// A window that opens mid-logical-line would re-emit that line's tail as though it

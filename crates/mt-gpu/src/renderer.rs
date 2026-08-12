@@ -23,6 +23,7 @@ use mt_atlas::{Atlas, FontError, Style};
 use mt_core::{
     BatchAnimations, Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase,
     Session, Theme, WinSize, default_theme, mouse,
+    screen::Settle,
 };
 
 use crate::cadence::Pacer;
@@ -138,6 +139,19 @@ fn linear_rgba(c: u32) -> [f32; 4] {
         srgb_to_linear((c >> 8) as u8) as f32,
         1.0,
     ]
+}
+
+/// `EFFECTS` §9: how long a rewrapped grid takes to reach its new layout.
+const SETTLE_SECONDS: f64 = 0.420;
+
+/// The settle's eased progress, or 1.0 — settled — when nothing is animating.
+///
+/// Cubic ease-out, the curve §9 specifies. Returning 1.0 for the idle case is what lets
+/// the shader lerp unconditionally instead of branching per cell.
+fn settle_progress(start: Option<f64>, now: f64) -> f32 {
+    let Some(start) = start else { return 1.0 };
+    let p = ((now - start) / SETTLE_SECONDS).clamp(0.0, 1.0);
+    (1.0 - (1.0 - p).powi(3)) as f32
 }
 
 /// Who presents the drawable.
@@ -699,6 +713,13 @@ pub struct Renderer {
     /// reflow lands (TERMINAL_CORE §5) the fix is to ask the shell once, at the end.
     live_resizing: bool,
     pty_resize_pending: bool,
+    /// `EFFECTS` §9. The layout the last rewrap moved away from, and when it started.
+    ///
+    /// Held here rather than in the model because a write during the 420 ms rebuilds its
+    /// row, and the rebuild has to be able to see the old position again. Cleared when
+    /// the settle ends, so the steady-state cost is an empty `Vec` and one compare.
+    settle: Settle,
+    settle_start: Option<f64>,
     clock: Clock,
     cursor: Cursor,
     /// False only during the gap between spawning the PTY and receiving its first
@@ -967,6 +988,8 @@ impl Renderer {
             batches: 0,
             live_resizing: false,
             pty_resize_pending: true,
+            settle: Settle::default(),
+            settle_start: None,
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             cursor_source_ready: false,
@@ -1731,6 +1754,35 @@ impl Renderer {
         &self.layout
     }
 
+    /// Takes the layout the rewrap moved away from and starts the settle (`EFFECTS` §9).
+    ///
+    /// **Not armed during a drag.** A drag rewraps at every column count, so the stamp
+    /// would reset twenty times a second and the grid would sit at the animation's start
+    /// — offset and dim — for as long as the mouse was down, snapping into place only on
+    /// release. The effect wants a discrete resize: mouse-up, an interface-zoom step, a
+    /// font-size change, the window's zoom button.
+    fn arm_settle(&mut self, live_resizing: bool) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let settle = session.term_mut().take_settle();
+        if live_resizing || !self.motion_enabled {
+            // `EFFECTS` §11: under Reduce Motion the grid is simply in its new shape.
+            // The table is still drained, or the next discrete resize would animate
+            // against a layout from several resizes ago.
+            return;
+        }
+        let Some(settle) = settle else { return };
+        self.settle = settle;
+        self.settle_start = Some(self.clock.now());
+        self.pacer.note_animation(self.clock.now(), SETTLE_SECONDS);
+        // The row buffer is what carries `prev_y`, and it is built from state that only
+        // now says a settle is running — so it has to be rebuilt here rather than left
+        // for whatever would have rebuilt it later in the frame.
+        self.refresh_row_infos();
+        self.slot_dirty.mark_row_info();
+    }
+
     /// Recomputes the grid for a new drawable size.
     pub fn resize(&mut self, width_px: f64, height_px: f64, scale: f64) {
         // A window dragged to a display with a different backing scale needs glyphs
@@ -1783,6 +1835,7 @@ impl Renderer {
             // on mouse-up takes the rest (TERMINAL_CORE §5).
             session.resize(size, live);
             self.pty_resize_pending = false;
+            self.arm_settle(live);
         }
     }
 
@@ -2775,6 +2828,7 @@ impl Renderer {
                         session,
                         &changed_rows,
                         &self.column_buckets,
+                        &self.settle.prev_col,
                         &mut self.cells,
                     );
                     for &row in &changed_rows {
@@ -3008,6 +3062,30 @@ impl Renderer {
                 (row.packed & !row_flags::FOLD_ALPHA_MASK) | (alpha << row_flags::FOLD_ALPHA_SHIFT);
             if hidden {
                 hidden_before = hidden_before.saturating_add(1);
+            }
+        }
+
+        // `EFFECTS` §9: where each row was before the rewrap. A row's y is a pure
+        // function of its index, so the y that index `p` carries *now* is exactly where
+        // old row `p` sat — no second layout to keep around.
+        //
+        // Rows are left reporting their own y when nothing is settling and when the row
+        // came from history, so the shader's lerp moves them nowhere.
+        if self.settle_start.is_some() {
+            let ys: Vec<f32> = rows.iter().map(|row| row.y).collect();
+            for (index, row) in rows.iter_mut().enumerate() {
+                let previous = self
+                    .settle
+                    .prev_row
+                    .get(index)
+                    .copied()
+                    .filter(|&p| p != mt_core::screen::NO_PREV)
+                    .and_then(|p| ys.get(usize::from(p)).copied());
+                row.prev_y = previous.unwrap_or(row.y);
+            }
+        } else {
+            for row in rows.iter_mut() {
+                row.prev_y = row.y;
             }
         }
 
@@ -3618,6 +3696,7 @@ impl Renderer {
             // on mouse-up takes the rest (TERMINAL_CORE §5).
             session.resize(size, live);
             self.pty_resize_pending = false;
+            self.arm_settle(live);
         }
         if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
@@ -3626,6 +3705,7 @@ impl Renderer {
                 &self.layout,
                 session,
                 &self.column_buckets,
+                &self.settle.prev_col,
                 &mut self.cells,
             );
         } else {
@@ -3799,6 +3879,7 @@ impl Renderer {
         u.commit_from = self.commit_from;
         u.commit_ms = self.commit_ms;
         u.commit_block = self.commit_block;
+        u.reflow_p = settle_progress(self.settle_start, self.clock.now());
         u
     }
 
@@ -3885,6 +3966,20 @@ impl Renderer {
         // `commit_ms` is a wrapping `u32` of milliseconds: left set, it comes back around
         // after ~49 days and flies the newest prompt row in unprompted. The same trap
         // `birth_ms` is documented against in `motion.rs`.
+        // §9's settle is over. The tables go with it: they are `cols * rows` entries and
+        // there is no reason to carry them through a session that has stopped resizing.
+        if let Some(start) = self.settle_start
+            && now - start >= SETTLE_SECONDS
+        {
+            self.settle_start = None;
+            self.settle = Settle::default();
+            // The rows still carry the old `prev_y`, and the cells the old `prev_col`.
+            // Neither matters once `reflow_p` is 1, but the row buffer is rebuilt anyway
+            // so the settled state is what gets uploaded rather than a stale midpoint.
+            self.refresh_row_infos();
+            self.slot_dirty.mark_row_info();
+            self.mark_dirty();
+        }
         if self.commit_active {
             let elapsed = f64::from(self.clock.time_ms().wrapping_sub(self.commit_ms)) * 0.001;
             let span = (COMMIT_DURATION + COMMIT_RIPPLE_CAP) * f64::from(self.motion.scale);
@@ -6788,6 +6883,173 @@ mod tests {
             seen <= settled,
             "the drag left {seen} copies of the output on screen, up from {settled}"
         );
+    }
+
+    #[test]
+    fn the_settle_eases_out_and_reports_settled_when_idle() {
+        assert_eq!(settle_progress(None, 12.0), 1.0, "nothing settling is settled");
+        assert_eq!(settle_progress(Some(1.0), 1.0), 0.0, "starts at the old layout");
+        assert_eq!(settle_progress(Some(1.0), 1.0 + SETTLE_SECONDS), 1.0);
+        assert_eq!(settle_progress(Some(1.0), 99.0), 1.0, "clamped past the end");
+        // Cubic ease-out: half the time is well past half the distance.
+        let half = settle_progress(Some(0.0), SETTLE_SECONDS / 2.0);
+        assert!((0.8..0.9).contains(&half), "not an ease-out: {half}");
+    }
+
+    /// A drag rewraps at every column count, so stamping there would reset the animation
+    /// twenty times a second and leave the grid parked at the start of it — offset and
+    /// dim — until the mouse came up.
+    #[test]
+    fn a_drag_does_not_arm_the_settle_but_the_release_does() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        renderer.start_clock(0.0);
+
+        renderer.set_live_resizing(true);
+        renderer.resize(900.0, 700.0, 2.0);
+        assert!(
+            renderer.settle_start.is_none(),
+            "a drag step armed the settle"
+        );
+
+        renderer.set_live_resizing(false);
+        renderer.resize(600.0, 700.0, 2.0);
+        assert!(
+            renderer.settle_start.is_some(),
+            "the release did not arm the settle"
+        );
+    }
+
+    /// The animation is only worth anything if the old layout actually reaches the GPU:
+    /// a row that moved must report a different `prev_y`, and a cell that slid along its
+    /// line a different `prev_col`.
+    #[test]
+    fn the_old_layout_reaches_the_row_and_cell_buffers() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        renderer.start_clock(0.0);
+
+        let width = usize::from(renderer.layout.cols).saturating_sub(12);
+        let body = "=".repeat(width.saturating_sub(11));
+        renderer.send_input(format!("printf 'HEAD{body}TAIL\\n'\r").as_bytes(), 0.0, false);
+        let mut now = 0.0;
+        for _ in 0..600 {
+            now += 0.01;
+            renderer.poll_session(now);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if renderer.session.as_ref().is_some_and(|s| s.term().cursor_line() > 1) {
+                break;
+            }
+        }
+
+        // Halving the width wraps that line, so its tail moves down and left.
+        renderer.resize(600.0, 700.0, 2.0);
+        assert!(renderer.settle_start.is_some(), "no settle was armed");
+        assert!(
+            renderer.rows.iter().any(|row| row.prev_y != row.y),
+            "every row claims it did not move"
+        );
+        assert!(
+            renderer
+                .settle
+                .prev_col
+                .iter()
+                .enumerate()
+                .any(|(at, &prev)| {
+                    prev != mt_core::screen::NO_PREV
+                        && usize::from(prev) != at % usize::from(renderer.layout.cols)
+                }),
+            "no cell reports having changed column"
+        );
+        assert_eq!(renderer.uniforms().reflow_p, 0.0, "the settle starts at the old layout");
+    }
+
+    /// What a real drag actually delivers: the steps move the geometry, and mouse-up
+    /// arrives at a size the model already has.
+    ///
+    /// Recorded because it decides what this effect is worth. The settle animates the
+    /// distance between two layouts, and by the time the drag ends there is none left —
+    /// the live rewrap already spent it, one step at a time.
+    #[test]
+    fn a_real_drag_leaves_the_settle_nothing_to_travel() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        renderer.start_clock(0.0);
+
+        renderer.set_live_resizing(true);
+        for step in 0..10 {
+            renderer.resize(1200.0 - f64::from(step) * 60.0, 700.0, 2.0);
+        }
+        renderer.set_live_resizing(false);
+        // Mouse-up. AppKit sends the size the drag already ended on.
+        renderer.resize(1200.0 - 9.0 * 60.0, 700.0, 2.0);
+
+        let moved = renderer.rows.iter().any(|row| row.prev_y != row.y);
+        assert!(
+            !moved,
+            "the release still had distance to animate — the drag no longer keeps up"
+        );
+    }
+
+    /// `EFFECTS` §11: the whole grid changing position is exactly the class of motion
+    /// Reduce Motion exists to switch off.
+    #[test]
+    fn reduce_motion_settles_the_rewrap_instantly() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        renderer.start_clock(0.0);
+        renderer.motion_enabled = false;
+        renderer.resize(600.0, 700.0, 2.0);
+        assert!(renderer.settle_start.is_none());
     }
 
     /// The child is told whenever the window's shape actually changed — mid-drag as much

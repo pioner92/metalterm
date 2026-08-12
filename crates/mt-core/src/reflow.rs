@@ -23,6 +23,34 @@ pub(crate) struct OutRow {
     pub cells: Vec<Cell>,
     pub marks: Option<Vec<Marks>>,
     pub wrapped: bool,
+    /// Where each cell of this row sat before the rewrap, as an index into the input
+    /// rows and a column, packed. [`NO_SOURCE`] for a column nothing landed in.
+    ///
+    /// The rewrap is the only thing that ever knows this, and `EFFECTS` §9's settle is
+    /// the only consumer — so it is recorded here rather than reconstructed later from
+    /// an inverted [`ReflowMap`], which would cost a search per cell.
+    pub from: Vec<u32>,
+}
+
+/// A cell that came from nowhere: a column the rewrap left blank.
+pub const NO_SOURCE: u32 = u32::MAX;
+
+/// Packs an input row index and column into one `u32`.
+#[inline]
+pub(crate) const fn pack_source(row: usize, col: usize) -> u32 {
+    ((row as u32) << 16) | (col as u32 & 0xFFFF)
+}
+
+/// The input row index a [`NO_SOURCE`]-free entry came from.
+#[inline]
+pub const fn source_row(packed: u32) -> u16 {
+    (packed >> 16) as u16
+}
+
+/// The input column a [`NO_SOURCE`]-free entry came from.
+#[inline]
+pub const fn source_col(packed: u32) -> u16 {
+    (packed & 0xFFFF) as u16
 }
 
 /// Where every old display position went.
@@ -118,6 +146,7 @@ pub(crate) fn rewrap(
             cells: vec![Cell::blank(default_fg); width],
             marks: any_marks.then(|| vec![NO_MARKS; width]),
             wrapped: false,
+            from: vec![NO_SOURCE; width],
         });
         col = 0;
 
@@ -142,11 +171,13 @@ pub(crate) fn rewrap(
                         cells: vec![Cell::blank(default_fg); width],
                         marks: any_marks.then(|| vec![NO_MARKS; width]),
                         wrapped: false,
+                        from: vec![NO_SOURCE; width],
                     });
                     col = 0;
                 }
                 let target = out.last_mut().expect("a row is always open");
                 target.cells[col] = cell;
+                target.from[col] = pack_source(start + n, i);
                 if let (Some(dst), Some(src)) = (target.marks.as_mut(), source.marks) {
                     dst[col] = src.get(i).copied().unwrap_or(NO_MARKS);
                 }
@@ -155,6 +186,7 @@ pub(crate) fn rewrap(
                 // The trail rides with its lead, always into the next column.
                 if wide && i < source.cells.len() {
                     target.cells[col] = source.cells[i];
+                    target.from[col] = pack_source(start + n, i);
                     if let (Some(dst), Some(src)) = (target.marks.as_mut(), source.marks) {
                         dst[col] = src.get(i).copied().unwrap_or(NO_MARKS);
                     }

@@ -67,6 +67,7 @@ struct Uniforms {
     uint   newRowsFrom;     // first visible row of the run that arrived; ~0u for none
     uint   newRowsMs;       // the batch that brought them
     uint   commitBlock;     // C event's block; semanticBlock may already be the next prompt
+    float  reflowP;         // EFFECTS §9 settle, eased; 1.0 when nothing is settling
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -326,6 +327,22 @@ static inline float4 unpackSrgb(uint packed) {
 static inline float penX(constant Uniforms& U, uint col) {
     float x = U.padX + float(col) * U.cellW;
     return floor(round(x * 3.0) / 3.0);
+}
+
+/// `EFFECTS` §9: the pen, walked back towards where this cell sat before the rewrap.
+///
+/// `U.reflowP` is 1.0 whenever nothing is settling, and `prevCol`/`prevY` then report
+/// this cell's own position — so this is a `mix` against zero distance rather than a
+/// branch, on every cell of every frame.
+///
+/// The subpixel quantisation in `penX` is deliberately applied to the *interpolated*
+/// column rather than to each end: rounding both ends first and then mixing would make
+/// the glyph jitter between subpixel buckets as it travels.
+static inline float2 settlePen(constant Uniforms& U, RowInfo ri, CellInstance ci, uint col) {
+    float toX = U.padX + float(col) * U.cellW;
+    float fromX = ci.prevCol == 0xFFFF ? toX : U.padX + float(ci.prevCol) * U.cellW;
+    float x = mix(fromX, toX, U.reflowP);
+    return float2(floor(round(x * 3.0) / 3.0), mix(ri.prevY, ri.y, U.reflowP));
 }
 
 static inline float4 offscreen() {
@@ -763,11 +780,15 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     // Backgrounds tile, so they use the unsnapped cell edges — snapping each one
-    // independently would open seams between neighbours.
-    float x0 = U.padX + float(col) * U.cellW + ri.dx;
-    float2 p = float2(x0, ri.y) + corner * float2(U.cellW, U.cellH);
-    float2 pivot = float2(x0 + U.cellW * 0.5, ri.y + U.cellH * 0.5);
-    p = entrancePoint(p, pivot, ri.y + U.baseline, entrance, shear);
+    // independently would open seams between neighbours. §9's settle therefore
+    // interpolates the raw edge rather than going through `settlePen`.
+    float toX0 = U.padX + float(col) * U.cellW;
+    float fromX0 = ci.prevCol == 0xFFFF ? toX0 : U.padX + float(ci.prevCol) * U.cellW;
+    float x0 = mix(fromX0, toX0, U.reflowP) + ri.dx;
+    float y0 = mix(ri.prevY, ri.y, U.reflowP);
+    float2 p = float2(x0, y0) + corner * float2(U.cellW, U.cellH);
+    float2 pivot = float2(x0 + U.cellW * 0.5, y0 + U.cellH * 0.5);
+    p = entrancePoint(p, pivot, y0 + U.baseline, entrance, shear);
 
     out.position = toClip(U, p);
     out.uv = 0.0;
@@ -860,17 +881,22 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
 
     // Rules tile with their neighbours, so they use the unsnapped cell edges for the
     // same reason backgrounds do: snapping each independently opens gaps mid-word.
-    float x0 = U.padX + float(col) * U.cellW;
+    float toX0 = U.padX + float(col) * U.cellW;
+    float fromX0 = ci.prevCol == 0xFFFF ? toX0 : U.padX + float(ci.prevCol) * U.cellW;
+    float x0 = mix(fromX0, toX0, U.reflowP);
+    // §9's settle carries the rule with the glyph it belongs to; a decoration left
+    // behind would detach from its own word for the length of the animation.
+    float rowY = mix(ri.prevY, ri.y, U.reflowP);
     // The overline sits a rule's thickness below the row top, which is where the ascent
     // ends — not on the row boundary, where it would touch the line above.
-    float y0 = which == 1u ? ri.y + U.strikeY
-             : which == 2u ? ri.y + U.ruleThickness
-                           : ri.y + U.underlineY;
+    float y0 = which == 1u ? rowY + U.strikeY
+             : which == 2u ? rowY + U.ruleThickness
+                           : rowY + U.underlineY;
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     float2 p = float2(x0, y0) + corner * float2(U.cellW, height);
     float2 pivot = float2(x0 + U.cellW * 0.5, y0 + height * 0.5);
-    p = entrancePoint(p, pivot, ri.y + U.baseline, entrance, shear);
+    p = entrancePoint(p, pivot, rowY + U.baseline, entrance, shear);
     out.position = toClip(U, p);
     // The fragment needs where it is within the quad, and where the quad is on the line:
     // dots and dashes have to keep their phase across cell boundaries, or a dotted rule
@@ -1100,7 +1126,8 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     }
 
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
-    float2 pen = float2(penX(U, col) + ri.dx, ri.y + U.baseline);
+    float2 settled = settlePen(U, ri, ci, col);
+    float2 pen = float2(settled.x + ri.dx, settled.y + U.baseline);
     // §4 `Pop` scales about the quad's own centre, so the glyph grows out of where it
     // sits rather than out of the pen.
     float2 pivot = quadOffset + quadSize * e.anchor;
@@ -1112,7 +1139,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // Applied last, on the final position, because a skew composed before the translate
     // would scale with the flight distance instead of staying a constant angle.
     if (shear != 0.0) {
-        p.x += (p.y - (ri.y + U.baseline)) * shear;
+        p.x += (p.y - (settled.y + U.baseline)) * shear;
     }
 
     out.position = toClip(U, p);

@@ -168,6 +168,12 @@ pub struct TermState {
     /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
     /// character arrives, which is what stops a full-width line from scrolling early.
     wrap_pending: bool,
+    /// Where the visible grid's cells were before the last rewrap (`EFFECTS` §9).
+    ///
+    /// Drained by the renderer on the frame after a resize. Held as an `Option` rather
+    /// than a permanently-sized table because it is empty for the whole life of a
+    /// session that is never resized.
+    settle: Option<crate::screen::Settle>,
     autowrap: bool,
     pub cursor_visible: bool,
     /// Which pointer events the child has asked to see. Inactive almost always, and
@@ -246,6 +252,7 @@ impl TermState {
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             wrap_pending: false,
+            settle: None,
             autowrap: true,
             cursor_visible: true,
             mouse: Tracking::default(),
@@ -338,6 +345,10 @@ impl TermState {
             self.objects.remap(&out.map);
             self.semantic.remap(&out.map);
             (self.col, self.row) = out.cursor;
+            // Only the screen on display is worth animating (`EFFECTS` §9). The parked
+            // primary's own rewrap above is not: by the time it is visible again the
+            // settle would be describing a layout nobody saw.
+            self.settle = Some(out.settle);
         }
 
         self.scroll_top = 0;
@@ -1243,6 +1254,14 @@ impl Term {
     /// the terminal.
     pub fn screen(&self) -> &Screen {
         &self.state.screen
+    }
+
+    /// Takes the layout the last rewrap moved away from, if one is waiting.
+    ///
+    /// Drained rather than read: it describes one transition, and a second frame reading
+    /// it would restart an animation that is already half over.
+    pub fn take_settle(&mut self) -> Option<crate::screen::Settle> {
+        self.state.settle.take()
     }
 
     /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it

@@ -297,6 +297,12 @@ pub struct Uniforms {
     /// The block whose input actually crossed OSC 133 C. Separate from
     /// `semantic_block`, which may already name the next prompt after a fast command.
     pub commit_block: u32,
+    /// `EFFECTS` §9's settle, eased: 0 is the pre-rewrap layout, 1 the settled one.
+    ///
+    /// Held at 1 whenever nothing is settling, so the shader's lerp is a no-op rather
+    /// than a branch. Appended, like `commit_from`, so every offset above keeps the
+    /// place the shader's struct already gives it.
+    pub reflow_p: f32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -776,7 +782,7 @@ pub fn build_instances(
 ) {
     let mut buckets = Vec::new();
     write_column_buckets(layout, &mut buckets);
-    build_instances_with_buckets(atlas, layout, source, &buckets, out);
+    build_instances_with_buckets(atlas, layout, source, &buckets, &[], out);
 }
 
 /// Writes the subpixel bucket for every column, retaining `out` for later layouts.
@@ -788,11 +794,14 @@ pub(crate) fn write_column_buckets(layout: &GridLayout, out: &mut Vec<u8>) {
     );
 }
 
+/// `prev_cols` is `EFFECTS` §9's pre-rewrap column per cell, and is empty — the usual
+/// case — whenever nothing is settling.
 pub(crate) fn build_instances_with_buckets(
     atlas: &mut Atlas,
     layout: &GridLayout,
     source: &dyn GridSource,
     buckets: &[u8],
+    prev_cols: &[u16],
     out: &mut Vec<CellInstance>,
 ) {
     debug_assert_eq!(buckets.len(), usize::from(layout.cols));
@@ -800,7 +809,7 @@ pub(crate) fn build_instances_with_buckets(
     out.resize(layout.cell_count(), CellInstance::blank());
 
     for row in 0..layout.render_rows() {
-        fill_row(atlas, layout, source, buckets, row, out);
+        fill_row(atlas, layout, source, buckets, prev_cols, row, out);
     }
 }
 
@@ -817,7 +826,7 @@ pub fn build_instance_rows(
 ) {
     let mut buckets = Vec::new();
     write_column_buckets(layout, &mut buckets);
-    build_instance_rows_with_buckets(atlas, layout, source, rows, &buckets, out);
+    build_instance_rows_with_buckets(atlas, layout, source, rows, &buckets, &[], out);
 }
 
 pub(crate) fn build_instance_rows_with_buckets(
@@ -826,6 +835,7 @@ pub(crate) fn build_instance_rows_with_buckets(
     source: &dyn GridSource,
     rows: &[u16],
     buckets: &[u8],
+    prev_cols: &[u16],
     out: &mut Vec<CellInstance>,
 ) {
     debug_assert_eq!(buckets.len(), usize::from(layout.cols));
@@ -839,7 +849,7 @@ pub(crate) fn build_instance_rows_with_buckets(
         }
         let start = usize::from(row) * usize::from(layout.cols);
         out[start..start + usize::from(layout.cols)].fill(CellInstance::blank());
-        fill_row(atlas, layout, source, buckets, row, out);
+        fill_row(atlas, layout, source, buckets, prev_cols, row, out);
     }
 }
 
@@ -848,6 +858,7 @@ fn fill_row(
     layout: &GridLayout,
     source: &dyn GridSource,
     buckets: &[u8],
+    prev_cols: &[u16],
     row: u16,
     out: &mut [CellInstance],
 ) {
@@ -872,13 +883,16 @@ fn fill_row(
         if glyph == BLANK_INDEX && cell.bg == 0 && cell.flags & RULE_FLAGS == 0 {
             continue;
         }
-        out[usize::from(row) * usize::from(layout.cols) + usize::from(col)] = CellInstance {
+        let at = usize::from(row) * usize::from(layout.cols) + usize::from(col);
+        out[at] = CellInstance {
             glyph,
             fg: cell.fg,
             bg: cell.bg,
             birth_ms: cell.birth_ms,
             flags: cell.flags,
-            prev_col: NO_PREV_COL,
+            // Empty whenever nothing is settling, which is almost always — one bounds
+            // check per cell rather than a second code path.
+            prev_col: prev_cols.get(at).copied().unwrap_or(NO_PREV_COL),
         };
     }
 }
@@ -1217,8 +1231,9 @@ mod tests {
         // and a shorter Rust struct would leave the shader reading past the binding.
         // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields,
         // 184 with the echo divider, 192 once §2's New line got the run of rows that
-        // actually arrived. Still inside the ≤ 256 byte budget the doc claims.
-        assert_eq!(size_of::<Uniforms>(), 192);
+        // actually arrived, 200 with §9's settle progress. Still inside the ≤ 256 byte
+        // budget the doc claims.
+        assert_eq!(size_of::<Uniforms>(), 200);
         assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
