@@ -20,8 +20,8 @@ use super::palette::{Palette, fonts};
 use super::row::{Kind, RowView};
 use super::screen::{self, Row};
 use super::{
-    CONTENT_PAD_BOTTOM, CONTENT_PAD_TOP, HAIRLINE, ROW_GAP, SECTION_GAP, SECTION_HEAD_H,
-    draw_text, sc,
+    CONTENT_PAD_BOTTOM, CONTENT_PAD_TOP, HAIRLINE, ROW_GAP, SECTION_GAP, SECTION_HEAD_H, draw_text,
+    sc,
 };
 use crate::view::guard;
 
@@ -38,7 +38,10 @@ pub struct DocumentIvars {
     rows: RefCell<Vec<Retained<RowView>>>,
     cards: RefCell<Option<Retained<CardsView>>>,
     heads: RefCell<Vec<Head>>,
+    /// The rules between one group and the next.
     rules: RefCell<Vec<f64>>,
+    /// The fainter rules under each row of a ruled group — `BINDINGS`, and only it.
+    seams: RefCell<Vec<f64>>,
     palette: RefCell<Palette>,
 }
 
@@ -83,6 +86,7 @@ impl SettingsDocument {
             cards: RefCell::new(None),
             heads: RefCell::new(Vec::new()),
             rules: RefCell::new(Vec::new()),
+            seams: RefCell::new(Vec::new()),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -179,6 +183,7 @@ impl SettingsDocument {
         let rows = self.ivars().rows.borrow();
         let mut heads = Vec::new();
         let mut rules = Vec::new();
+        let mut seams = Vec::new();
         let mut index = 0usize;
         let mut y = sc(CONTENT_PAD_TOP);
 
@@ -200,7 +205,10 @@ impl SettingsDocument {
                 && let Some(cards) = self.ivars().cards.borrow().as_ref()
             {
                 let height = CardsView::height_for(width);
-                cards.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(width, height)));
+                cards.setFrame(NSRect::new(
+                    NSPoint::new(0.0, y),
+                    NSSize::new(width, height),
+                ));
                 y += height + sc(ROW_GAP);
             }
 
@@ -208,11 +216,19 @@ impl SettingsDocument {
             // 216 pt label column and its control beside it — and only the theme grid is a
             // grid. `auto-fit` was this implementation's invention, and it put two rows
             // side by side where the design has one.
-            for _ in group.rows {
+            for (ordinal, _) in group.rows.iter().enumerate() {
                 let Some(row) = rows.get(index) else { break };
                 index += 1;
                 let height = row.height_for(width);
-                row.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(width, height)));
+                row.setFrame(NSRect::new(
+                    NSPoint::new(0.0, y),
+                    NSSize::new(width, height),
+                ));
+                // Between the rows, never after the last: the design's own `border-bottom`
+                // stops one row short, so the group ends on the list rather than on a line.
+                if group.ruled && ordinal + 1 < group.rows.len() {
+                    seams.push(y + height);
+                }
                 y += height + sc(ROW_GAP);
             }
         }
@@ -220,6 +236,7 @@ impl SettingsDocument {
         drop(rows);
         *self.ivars().heads.borrow_mut() = heads;
         *self.ivars().rules.borrow_mut() = rules;
+        *self.ivars().seams.borrow_mut() = seams;
 
         // The document's own size is what makes the scroll view scroll. No clamp, no
         // `content_pt`: the clip view compares this against its own bounds.
@@ -238,6 +255,15 @@ impl SettingsDocument {
         let width = self.bounds().size.width;
         for y in self.ivars().rules.borrow().iter() {
             palette.line.setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(0.0, *y),
+                NSSize::new(width, HAIRLINE),
+            ));
+        }
+        // A shade under the section rules — `.04` against their `.06`, which is what keeps
+        // eight of them in a row from reading as a table.
+        for y in self.ivars().seams.borrow().iter() {
+            palette.line2.setFill();
             NSBezierPath::fillRect(NSRect::new(
                 NSPoint::new(0.0, *y),
                 NSSize::new(width, HAIRLINE),

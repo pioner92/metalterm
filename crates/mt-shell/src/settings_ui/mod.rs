@@ -43,7 +43,10 @@ pub(crate) const SIDEBAR_PAD_X: f64 = 8.0;
 pub(crate) const SIDEBAR_ROW_H: f64 = 30.0;
 pub(crate) const SIDEBAR_ROW_GAP: f64 = 4.0;
 pub(crate) const SIDEBAR_ROW_RADIUS: f64 = 7.0;
-pub(crate) const SIDEBAR_ROW_PAD_X: f64 = 8.0;
+/// `padding:0 9px` inside a nav row, then the dot, then `gap:9px` before the label.
+pub(crate) const SIDEBAR_DOT_X: f64 = 9.0;
+pub(crate) const SIDEBAR_DOT: f64 = 4.0;
+pub(crate) const SIDEBAR_LABEL_X: f64 = SIDEBAR_DOT_X + SIDEBAR_DOT + 9.0;
 pub(crate) const CONTENT_PAD_X: f64 = 24.0;
 pub(crate) const CONTENT_PAD_TOP: f64 = 28.0;
 pub(crate) const CONTENT_PAD_BOTTOM: f64 = 34.0;

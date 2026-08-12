@@ -12,13 +12,13 @@ use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
 };
 
-
 use super::document::SettingsDocument;
 use super::palette::{Palette, fonts};
 use super::{
-    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, SCROLLER_W, SIDEBAR_PAD_X, SIDEBAR_PAD_Y,
-    SIDEBAR_ROW_GAP, SIDEBAR_ROW_H, SIDEBAR_ROW_PAD_X, SIDEBAR_ROW_RADIUS, SIDEBAR_W, TITLEBAR_H,
-    TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text, sc, text_width,
+    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, SCROLLER_W, SIDEBAR_DOT, SIDEBAR_DOT_X,
+    SIDEBAR_LABEL_X, SIDEBAR_PAD_X, SIDEBAR_PAD_Y, SIDEBAR_ROW_GAP, SIDEBAR_ROW_H,
+    SIDEBAR_ROW_RADIUS, SIDEBAR_W, TITLEBAR_H, TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text,
+    sc, text_width,
 };
 use crate::view::guard;
 
@@ -108,9 +108,9 @@ impl RootView {
         });
         scroll.setDocumentView(Some(&document));
 
-        let sidebar = SidebarView::new(mtm, &document, &scroll);
-        let titlebar = BandView::new(mtm, true);
-        let footer = BandView::new(mtm, false);
+        let titlebar = BandView::new(mtm, true, None);
+        let footer = BandView::new(mtm, false, Some(&document));
+        let sidebar = SidebarView::new(mtm, &document, &scroll, &footer);
 
         // Order is z-order. The scroll view goes in first so the two bands cover it: the
         // document scrolls *under* them, which is what the content insets set up and what
@@ -228,6 +228,8 @@ impl RootView {
 pub struct SidebarIvars {
     document: Retained<SettingsDocument>,
     scroll: Retained<NSScrollView>,
+    /// Repainted with the tab, because its `⌘⇧R` hint names the tab.
+    footer: Retained<BandView>,
     palette: RefCell<Palette>,
 }
 
@@ -265,10 +267,12 @@ impl SidebarView {
         mtm: MainThreadMarker,
         document: &SettingsDocument,
         scroll: &NSScrollView,
+        footer: &BandView,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SidebarIvars {
             document: document.retain(),
             scroll: scroll.retain(),
+            footer: footer.retain(),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
         });
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
@@ -290,7 +294,10 @@ impl SidebarView {
                 sc(SIDEBAR_PAD_X),
                 sc(SIDEBAR_PAD_Y) + index as f64 * (sc(SIDEBAR_ROW_H) + sc(SIDEBAR_ROW_GAP)),
             ),
-            NSSize::new((width - 2.0 * sc(SIDEBAR_PAD_X)).max(1.0), sc(SIDEBAR_ROW_H)),
+            NSSize::new(
+                (width - 2.0 * sc(SIDEBAR_PAD_X)).max(1.0),
+                sc(SIDEBAR_ROW_H),
+            ),
         )
     }
 
@@ -313,34 +320,78 @@ impl SidebarView {
                     )
                 }
                 .fill();
-                // §3's dot: the selected row is named by its accent, not only by its fill.
-                palette.accent.setFill();
-                unsafe {
-                    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-                        NSPoint::new(
-                            rect.origin.x + sc(6.0),
-                            rect.origin.y + rect.size.height / 2.0 - sc(2.0),
-                        ),
-                        NSSize::new(sc(4.0), sc(4.0)),
-                    ))
-                }
-                .fill();
             }
-            // A tab with nothing wired on it is the one thing that reads as unavailable.
-            let ink = match (on, tab.wired()) {
-                (_, false) => palette.tier(0.30),
-                (true, _) => palette.tier(0.95),
-                (false, _) => palette.tier(0.58),
+            // Every row carries the dot; the accent is what says *which* row. Lighting it
+            // only on the active row left the labels hanging in space, which the design
+            // never does — it dims a dot rather than dropping one.
+            if on {
+                palette.accent.setFill();
+            } else {
+                Palette::wash(&palette.fg, 0.12).setFill();
+            }
+            unsafe {
+                NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(
+                        rect.origin.x + sc(SIDEBAR_DOT_X),
+                        rect.origin.y + rect.size.height / 2.0 - sc(SIDEBAR_DOT) / 2.0,
+                    ),
+                    NSSize::new(sc(SIDEBAR_DOT), sc(SIDEBAR_DOT)),
+                ))
+            }
+            .fill();
+            // No tab is drawn unavailable, whatever is inside it. "Not yet" is a fact about
+            // one setting, so it is said on that setting's own row — dimming `Keys` here
+            // said the whole section was missing, which it is not.
+            let ink = if on {
+                palette.tier(0.95)
+            } else {
+                palette.tier(0.58)
             };
             draw_text(
                 tab.title,
                 NSPoint::new(
-                    rect.origin.x + sc(SIDEBAR_ROW_PAD_X) + sc(8.0),
+                    rect.origin.x + sc(SIDEBAR_LABEL_X),
                     rect.origin.y + (rect.size.height - sc(fonts::LABEL_PT)) / 2.0 - 2.0,
                 ),
                 &font,
                 &ink,
             );
+        }
+        drop(palette);
+        self.draw_build();
+    }
+
+    /// The design's own sidebar footer: what this build is, under a hairline.
+    fn draw_build(&self) {
+        let bounds = self.bounds();
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::SUBLABEL_PT);
+        let line_h = sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE);
+        let gap = sc(6.0);
+        // Aligned with the dots, not the labels — the design pads this block by the same
+        // 9 pt it pads a nav row by.
+        let left = sc(SIDEBAR_PAD_X) + sc(SIDEBAR_DOT_X);
+        let right = bounds.size.width - left;
+        let renderer_y = bounds.size.height - sc(SIDEBAR_PAD_Y) - line_h;
+        let version_y = renderer_y - gap - line_h;
+
+        palette.line.setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(left, version_y - gap),
+            NSSize::new((right - left).max(0.0), HAIRLINE),
+        ));
+
+        // The real one. The design prints `0.4.1`; printing that rather than the version
+        // this binary was built at would make the line decoration.
+        let rows = [
+            ("version", env!("CARGO_PKG_VERSION"), palette.tier(0.58)),
+            ("renderer", "metal 3", palette.accent.clone()),
+        ];
+        for (index, (label, value, ink)) in rows.into_iter().enumerate() {
+            let y = if index == 0 { version_y } else { renderer_y };
+            draw_text(label, NSPoint::new(left, y), &font, &palette.tier(0.38));
+            let w = text_width(value, &font, &palette.fg);
+            draw_text(value, NSPoint::new(right - w, y), &font, &ink);
         }
     }
 
@@ -356,6 +407,7 @@ impl SidebarView {
             if point.y >= rect.origin.y && point.y <= rect.origin.y + rect.size.height {
                 self.ivars().document.show(mtm, index);
                 self.setNeedsDisplay(true);
+                self.ivars().footer.setNeedsDisplay(true);
                 self.ivars().document.scrollPoint(NSPoint::ZERO);
                 self.ivars()
                     .scroll
@@ -369,6 +421,8 @@ impl SidebarView {
 pub struct BandIvars {
     /// True for the titlebar, false for the footer.
     top: bool,
+    /// The footer's, so its `⌘⇧R` hint can name the tab that `⌘⇧R` would reset.
+    document: Option<Retained<SettingsDocument>>,
     palette: RefCell<Palette>,
 }
 
@@ -394,9 +448,14 @@ define_class!(
 );
 
 impl BandView {
-    fn new(mtm: MainThreadMarker, top: bool) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        top: bool,
+        document: Option<&SettingsDocument>,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(BandIvars {
             top,
+            document: document.map(Message::retain),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
         });
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
@@ -455,18 +514,33 @@ impl BandView {
             NSSize::new(bounds.size.width, HAIRLINE),
         ));
         let y = (bounds.size.height - fonts::SUBLABEL_PT) / 2.0 - 2.0;
-        // §7: the file is the source of truth, so the footer says which file.
+        // `⌘⇧R` resets the tab that is showing, so it says which one rather than
+        // "section" — the tabs and `mt-core`'s sections are not the same partition.
+        let tab = self
+            .ivars()
+            .document
+            .as_ref()
+            .map_or("section", |d| super::screen::TABS[d.tab()].title);
+        let note = format!("\u{2318}\u{21e7}R reset {tab} \u{00b7} \u{2318}, close");
+        let w = text_width(&note, &note_font, &palette.fg);
         draw_text(
-            &path,
-            NSPoint::new(sc(FOOTER_PAD_X), y),
+            &note,
+            NSPoint::new(bounds.size.width - sc(FOOTER_PAD_X) - w, y),
             &note_font,
             &palette.tier(0.34),
         );
-        let note = "\u{2318}\u{21e7}R reset section \u{00b7} \u{2318}, close";
-        let w = text_width(note, &note_font, &palette.fg);
-        draw_text(
-            note,
-            NSPoint::new(bounds.size.width - sc(FOOTER_PAD_X) - w, y),
+        // §7: the file is the source of truth, so the footer says which file — clipped to
+        // whatever the note leaves it. A long path and a long tab name would otherwise
+        // overprint each other, and neither would be readable.
+        super::draw_text_clipped(
+            &path,
+            NSRect::new(
+                NSPoint::new(sc(FOOTER_PAD_X), y),
+                NSSize::new(
+                    (bounds.size.width - 2.0 * sc(FOOTER_PAD_X) - w - sc(16.0)).max(0.0),
+                    sc(fonts::SUBLABEL_PT * fonts::TEXT_SCALE) + 4.0,
+                ),
+            ),
             &note_font,
             &palette.tier(0.34),
         );

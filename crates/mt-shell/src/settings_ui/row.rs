@@ -311,13 +311,17 @@ impl RowView {
         let palette = self.ivars().palette.borrow();
         let label_font = fonts::medium(fonts::LABEL_PT);
         let sub_font = fonts::body(fonts::SUBLABEL_PT);
-        // Full strength, like a live row. Dimming moved to the sidebar: a *tab* reads as
-        // unavailable when nothing on it is wired, and content inside a tab that has any
-        // working setting reads as available. Half-lit rows scattered through a working
-        // panel said "broken" about the panel rather than "unimplemented" about the row.
+        // The whole row reads as unavailable — title, note and control together. The
+        // signal used to live on the sidebar instead, which said the *section* was missing
+        // when what is missing is the switching: `Keys` has a keymap, it just cannot be
+        // changed. Saying it on the control, and on the title above it, is the one place
+        // it is true.
         let keycap = matches!(stub, Stub::Keycap(_));
-        let ink = palette.fg.clone();
-        let faint = palette.tier(0.38);
+        let ink = palette.tier(0.42);
+        let faint = palette.tier(0.24);
+        // A control nothing can move: a shade under the note, so it never reads as live.
+        let off = palette.tier(0.24);
+        let off_bg = palette.tier(0.03);
 
         let (x, width) = self.control_box(bounds.size.width);
         let column = (x - sc(LABEL_GAP)).max(0.0);
@@ -355,8 +359,8 @@ impl RowView {
 
         let centre = bounds.size.height / 2.0;
         let font = fonts::body(fonts::VALUE_PT);
-        let pill = |rect: NSRect, radius: f64, palette: &Palette| {
-            palette.tier(0.05).setFill();
+        let pill = |rect: NSRect, radius: f64| {
+            off_bg.setFill();
             unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius) }
                 .fill();
         };
@@ -370,7 +374,9 @@ impl RowView {
                         NSSize::new(w, CHIP_H),
                     );
                     if index == selected {
-                        Palette::wash(&palette.accent, 0.22).setFill();
+                        // Still the accent, at the strength the rest of the row is drawn
+                        // at: which one is chosen is real, and only the choosing is not.
+                        Palette::wash(&palette.accent, 0.10).setFill();
                         unsafe {
                             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                                 rect,
@@ -380,12 +386,12 @@ impl RowView {
                         }
                         .fill();
                     } else {
-                        pill(rect, CHIP_RADIUS, &palette);
+                        pill(rect, CHIP_RADIUS);
                     }
                     let ink = if index == selected {
-                        palette.accent.clone()
+                        Palette::wash(&palette.accent, 0.45)
                     } else {
-                        palette.tier(0.62)
+                        off.clone()
                     };
                     draw_text(
                         label,
@@ -405,9 +411,9 @@ impl RowView {
                     NSSize::new(TOGGLE_W, TOGGLE_H),
                 );
                 if on {
-                    Palette::wash(&palette.accent, 0.14).setFill();
+                    Palette::wash(&palette.accent, 0.10).setFill();
                 } else {
-                    palette.tier(0.07).setFill();
+                    off_bg.setFill();
                 }
                 unsafe {
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -420,7 +426,9 @@ impl RowView {
                 let inset = 2.0;
                 let d = TOGGLE_H - 2.0 * inset;
                 let knob_x = if on { TOGGLE_W - d - inset } else { inset };
-                palette.tier(0.22).setFill();
+                // The knob carries no accent even when the switch reads on: a switch that
+                // cannot be thrown should not look like the live one two rows above it.
+                off.setFill();
                 unsafe {
                     NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                         NSPoint::new(rect.origin.x + knob_x, rect.origin.y + inset),
@@ -438,13 +446,12 @@ impl RowView {
                         NSSize::new(track_w, SLIDER_TRACK),
                     ),
                     SLIDER_TRACK / 2.0,
-                    &palette,
                 );
                 draw_text(
                     value,
                     NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
-                    &faint,
+                    &off,
                 );
             }
             Stub::Dropdown(value) => {
@@ -454,12 +461,12 @@ impl RowView {
                     NSPoint::new(x, centre - CHIP_H / 2.0),
                     NSSize::new(w, CHIP_H),
                 );
-                pill(rect, 6.0, &palette);
+                pill(rect, 6.0);
                 draw_text(
                     &text,
                     NSPoint::new(x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
-                    &faint,
+                    &off,
                 );
             }
             Stub::Text(value) => {
@@ -467,12 +474,12 @@ impl RowView {
                     NSPoint::new(x, centre - CHIP_H / 2.0),
                     NSSize::new(width.max(CHIP_H), CHIP_H),
                 );
-                pill(rect, 6.0, &palette);
+                pill(rect, 6.0);
                 draw_text(
                     value,
                     NSPoint::new(x + CHIP_PAD_X, centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
-                    &faint,
+                    &off,
                 );
             }
             Stub::Keycap(keys) => {
@@ -481,7 +488,7 @@ impl RowView {
                     NSPoint::new(x + width - w, centre - CHIP_H / 2.0),
                     NSSize::new(w, CHIP_H),
                 );
-                pill(rect, 6.0, &palette);
+                pill(rect, 6.0);
                 draw_text(
                     keys,
                     NSPoint::new(
@@ -489,7 +496,7 @@ impl RowView {
                         centre - sc(fonts::VALUE_PT * fonts::TEXT_SCALE) / 2.0 - 2.0,
                     ),
                     &font,
-                    &faint,
+                    &off,
                 );
             }
             Stub::Info(value) => {
@@ -498,7 +505,7 @@ impl RowView {
                     value,
                     NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
-                    &faint,
+                    &off,
                 );
             }
         }

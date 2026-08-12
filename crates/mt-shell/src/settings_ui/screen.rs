@@ -63,25 +63,14 @@ pub struct Group {
     pub cards: bool,
     /// True for Motion's, which §2 lays out in one column with a fixed label gutter.
     pub gutter: bool,
+    /// True for `BINDINGS`, whose rows the design separates with a hairline — a list of
+    /// shortcuts rather than a list of settings, and it reads as one.
+    pub ruled: bool,
 }
 
 pub struct Tab {
     pub title: &'static str,
     pub groups: &'static [Group],
-}
-
-impl Tab {
-    /// Whether anything on this tab is a real setting.
-    ///
-    /// False for `Keys`, which the design draws in full and this build implements none of.
-    /// The sidebar dims such a tab — that is where "unavailable" is said, once, instead of
-    /// on every row inside it.
-    #[must_use]
-    pub fn wired(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.cards || group.rows.iter().any(|row| matches!(row, Row::Wired(_))))
-    }
 }
 
 const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) -> Group {
@@ -91,6 +80,7 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
         rows,
         cards: false,
         gutter: false,
+        ruled: false,
     }
 }
 
@@ -104,6 +94,7 @@ pub static TABS: &[Tab] = &[
                 rows: &[],
                 cards: true,
                 gutter: false,
+                ruled: false,
             },
             group(
                 "SIZE",
@@ -155,6 +146,7 @@ pub static TABS: &[Tab] = &[
                 ],
                 cards: false,
                 gutter: true,
+                ruled: false,
             },
             Group {
                 title: "TIMING",
@@ -162,6 +154,7 @@ pub static TABS: &[Tab] = &[
                 rows: &[Row::Wired(Field::Duration), Row::Wired(Field::ReduceMotion)],
                 cards: false,
                 gutter: true,
+                ruled: false,
             },
         ],
     },
@@ -221,20 +214,31 @@ pub static TABS: &[Tab] = &[
                     Stub::Chips(&["Default", "Vim", "Emacs"], 0),
                 )],
             ),
-            group(
-                "BINDINGS",
-                "click a shortcut to record a new one",
-                &[
+            Group {
+                title: "BINDINGS",
+                note: "click a shortcut to record a new one",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                rows: &[
                     Row::stub("Command palette", "", Stub::Keycap("\u{2318}K")),
                     Row::stub("Find in session", "", Stub::Keycap("\u{2318}F")),
                     Row::stub("Fold / unfold block", "", Stub::Keycap("\u{2318}.")),
-                    Row::stub("Approve agent request", "", Stub::Keycap("\u{2325}\u{23ce}")),
-                    Row::stub("Rewind one checkpoint", "", Stub::Keycap("\u{2325}\u{2190}")),
+                    Row::stub(
+                        "Approve agent request",
+                        "",
+                        Stub::Keycap("\u{2325}\u{23ce}"),
+                    ),
+                    Row::stub(
+                        "Rewind one checkpoint",
+                        "",
+                        Stub::Keycap("\u{2325}\u{2190}"),
+                    ),
                     Row::stub("Next / previous tab", "", Stub::Keycap("\u{2303}\u{21e5}")),
                     Row::stub("Split pane right", "", Stub::Keycap("\u{2318}D")),
                     Row::stub("Clear scrollback", "", Stub::Keycap("\u{2318}\u{21e7}K")),
                 ],
-            ),
+            },
         ],
     },
     Tab {
