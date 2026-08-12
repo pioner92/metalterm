@@ -929,6 +929,11 @@ impl SettingsUi {
                 let (min, max, _) = range(field);
                 let now = value.as_float().unwrap_or(min);
                 let text = format_value(field, &value);
+                // Measured against the row's largest value, not its current one: reserving
+                // for `10 000 lines` while showing `1 000 lines` keeps the track still
+                // under a drag instead of breathing by a glyph per step.
+                let widest = format_value(field, &max_value(field));
+                let reserve = kit.text_width(&widest, controls::VALUE_PT, controls::WEIGHT_REGULAR);
                 let track = controls::slider(
                     kit,
                     control_x,
@@ -936,6 +941,7 @@ impl SettingsUi {
                     control_w,
                     (now - min) / (max - min),
                     &text,
+                    reserve,
                     scale,
                     opacity,
                 );
@@ -1095,6 +1101,16 @@ impl SettingsUi {
             controls::WEIGHT_REGULAR,
             with_alpha(kit.theme().f2(), opacity as f32),
         );
+    }
+}
+
+/// A row's largest value, in the variant the field stores. What the slider reserves room
+/// for, so its track does not resize as the number under the knob grows a digit.
+fn max_value(field: Field) -> Value {
+    let (_, max, _) = range(field);
+    match field.default_value() {
+        Value::Int(_) => Value::Int(max.round() as i64),
+        _ => Value::Float(max),
     }
 }
 
