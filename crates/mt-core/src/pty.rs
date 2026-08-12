@@ -105,19 +105,19 @@ impl Pty {
             child => {
                 // SAFETY: forkpty just produced this fd and nothing else owns it.
                 let master = unsafe { OwnedFd::from_raw_fd(master) };
-                // SAFETY: master is a valid, owned fd just created by forkpty.
-                // FD_CLOEXEC stops a later spawn in *this* process (opening another
-                // tab) from inheriting it into the new child's fd table.
-                unsafe {
-                    let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFD);
-                    libc::fcntl(master.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
-                }
-                Ok(Self {
+                let pty = Self {
                     master: Some(master),
                     child,
                     theme_file: exec.theme_file,
                     reaped: false,
-                })
+                };
+                // FD_CLOEXEC stops a later spawn in *this* process (opening another
+                // tab) from inheriting it into the new child's fd table. A failure
+                // here drops `pty` on the way out — `Drop for Pty` signals, reaps,
+                // and removes the theme file, the same cleanup `forkpty` failing
+                // above gets, so the live child this constructed is never orphaned.
+                set_cloexec(pty.raw_fd())?;
+                Ok(pty)
             }
         }
     }
@@ -153,12 +153,13 @@ impl Pty {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `fd` is valid and owned by this call until it is wrapped below.
         // Close-on-exec for the same reason as the master: a tab opened after this
         // reader thread starts must not inherit its private duplicate.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        if let Err(err) = set_cloexec(fd) {
+            // SAFETY: `fd` is ours to close — CLOEXEC failed before it was wrapped in
+            // an `OwnedFd` below, so nothing else can own or close it.
+            unsafe { libc::close(fd) };
+            return Err(err);
         }
         // SAFETY: `dup` just produced this fd and nothing else owns it.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -842,6 +843,22 @@ fn zsh_interactive_wrapper() -> String {
         "RPROMPT=''\n",
     )
     .to_owned()
+}
+
+/// Sets `FD_CLOEXEC` on `fd`. The return value is checked — unlike `F_GETFD`, whose
+/// failure is self-healing here (a -1 result has every bit set, `FD_CLOEXEC` included,
+/// so it survives the OR into the following `F_SETFD` unharmed) — because a silent
+/// `F_SETFD` failure would defeat the whole point of calling this: the fd would leak
+/// into every future spawn in this process with nothing anywhere to say so.
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: the caller owns `fd` and it is open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    // SAFETY: as above.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Defaults `LANG` to a UTF-8 locale when the parent environment has none. A GUI-launched
