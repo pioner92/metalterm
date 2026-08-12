@@ -105,6 +105,13 @@ impl Pty {
             child => {
                 // SAFETY: forkpty just produced this fd and nothing else owns it.
                 let master = unsafe { OwnedFd::from_raw_fd(master) };
+                // SAFETY: master is a valid, owned fd just created by forkpty.
+                // FD_CLOEXEC stops a later spawn in *this* process (opening another
+                // tab) from inheriting it into the new child's fd table.
+                unsafe {
+                    let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFD);
+                    libc::fcntl(master.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
                 Ok(Self {
                     master: Some(master),
                     child,
@@ -145,6 +152,13 @@ impl Pty {
         let fd = unsafe { libc::dup(master.as_raw_fd()) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is valid and owned by this call until it is wrapped below.
+        // Close-on-exec for the same reason as the master: a tab opened after this
+        // reader thread starts must not inherit its private duplicate.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
         }
         // SAFETY: `dup` just produced this fd and nothing else owns it.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -523,6 +537,8 @@ impl ShellExec {
             push_env(&mut env, "XDG_DATA_DIRS", &value)?;
         }
 
+        ensure_lang(&mut env);
+
         Ok(Self {
             path,
             argv0,
@@ -826,6 +842,16 @@ fn zsh_interactive_wrapper() -> String {
         "RPROMPT=''\n",
     )
     .to_owned()
+}
+
+/// Defaults `LANG` to a UTF-8 locale when the parent environment has none. A GUI-launched
+/// app gets no `LANG` from launchd — without one, the shell and anything it spawns fall
+/// back to the C locale and mojibake non-ASCII output. Never overwrites an existing value:
+/// a user's own locale choice, whatever it is, is exactly what forwarding is for.
+fn ensure_lang(env: &mut Vec<CString>) {
+    if !env.iter().any(|v| v.as_bytes().starts_with(b"LANG=")) {
+        env.push(CString::new("LANG=en_US.UTF-8").expect("static string has no NUL"));
+    }
 }
 
 fn push_env(env: &mut Vec<CString>, key: &str, value: &[u8]) -> io::Result<()> {
@@ -1415,5 +1441,55 @@ mod tests {
             }
         }
         panic!("child never exited");
+    }
+
+    #[test]
+    fn the_pty_master_fd_is_close_on_exec() {
+        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        let flags = unsafe { libc::fcntl(pty.raw_fd(), libc::F_GETFD) };
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            libc::FD_CLOEXEC,
+            "pty master must be FD_CLOEXEC so a second tab's exec doesn't inherit it"
+        );
+    }
+
+    #[test]
+    fn the_readers_duplicate_fd_is_close_on_exec() {
+        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        let reader_fd = pty.dup_reader().expect("dup_reader");
+        let flags = unsafe { libc::fcntl(reader_fd.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(
+            flags & libc::FD_CLOEXEC,
+            libc::FD_CLOEXEC,
+            "the reader thread's duplicate fd must also be FD_CLOEXEC"
+        );
+    }
+
+    #[test]
+    fn lang_defaults_to_utf8_when_absent_from_the_environment() {
+        let mut env = Vec::new();
+        ensure_lang(&mut env);
+        let lang = env.iter().find(|v| v.as_bytes().starts_with(b"LANG="));
+        assert_eq!(lang.map(|v| v.as_bytes()), Some(&b"LANG=en_US.UTF-8"[..]));
+    }
+
+    #[test]
+    fn an_existing_lang_is_left_untouched() {
+        let mut env = vec![CString::new("LANG=de_DE.UTF-8").unwrap()];
+        ensure_lang(&mut env);
+        assert_eq!(env.len(), 1, "an existing LANG must not gain a duplicate entry");
+        assert_eq!(env[0].as_bytes(), b"LANG=de_DE.UTF-8");
+    }
+
+    #[test]
+    fn the_child_environment_carries_exactly_one_lang_entry() {
+        let exec = ShellExec::from_environment(default_theme()).expect("shell exec");
+        let count = exec
+            .env
+            .iter()
+            .filter(|v| v.as_bytes().starts_with(b"LANG="))
+            .count();
+        assert_eq!(count, 1, "expected exactly one LANG in the child's environment");
     }
 }

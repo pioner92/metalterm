@@ -334,6 +334,20 @@ impl Session {
         }
     }
 
+    /// Ends the session for a deliberate user action (closing a tab), without making
+    /// the caller wait out `shutdown`'s grace period.
+    ///
+    /// `shutdown` itself stays synchronous for `Drop` — process-exit and app-quit paths
+    /// must not return, let alone unwind further, while a child could still be alive.
+    /// An explicit close has no such constraint, so the up-to-200ms SIGHUP→SIGKILL
+    /// escalation moves to a detached thread instead of blocking the UI action that
+    /// triggered it.
+    pub fn close(mut self) {
+        std::thread::spawn(move || {
+            self.shutdown();
+        });
+    }
+
     pub fn write(&self, bytes: &[u8]) {
         // A dead child is not an error worth surfacing on every keystroke.
         let _ = self.pty.write(bytes);
@@ -624,6 +638,28 @@ mod tests {
         assert!(s.pty.is_reaped(), "the child was never reaped");
         std::thread::sleep(Duration::from_millis(100));
         assert!(!is_alive(pid), "the shell outlived its session");
+    }
+
+    /// The trap makes SIGHUP alone insufficient, so `shutdown`'s up-to-200ms
+    /// SIGHUP-then-SIGKILL escalation actually runs its course — a shell that dies
+    /// promptly on SIGHUP would make this pass even from a synchronous `close`.
+    #[test]
+    fn explicit_close_backgrounds_the_shutdown_wait() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"trap '' HUP; echo mt-trap-ready-3312\r");
+        assert!(
+            pump_until(&mut s, "mt-trap-ready-3312", Duration::from_secs(15)),
+            "shell never became ready"
+        );
+        s.write(b"sleep 5\r");
+        std::thread::sleep(Duration::from_millis(200));
+
+        let start = Instant::now();
+        s.close();
+        assert!(
+            start.elapsed() < Duration::from_millis(20),
+            "explicit close must not block the caller on the shutdown grace period"
+        );
     }
 
     #[test]
