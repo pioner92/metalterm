@@ -12,7 +12,7 @@ const APP_NAME: &str = "Metalterm";
 const BUNDLE_ID: &str = "dev.metalterm.Metalterm";
 /// Base name of the icon: `assets/icon/<ICON_NAME>.iconset` in, `<ICON_NAME>.icns` out,
 /// and the extensionless value `CFBundleIconFile` wants.
-const ICON_NAME: &str = "Filament";
+const ICON_NAME: &str = "Metalterm";
 
 fn main() -> ExitCode {
     let task = env::args().nth(1).unwrap_or_default();
