@@ -53,18 +53,22 @@ impl StatusBarCache {
         modified_colour: u32,
         dim2: u32,
     ) -> &[(String, u32)] {
-        let key: CacheKey = (
-            model.branch.to_string(),
-            model.added,
-            model.modified,
-            model.untracked,
-            model.ahead,
-            sep_colour,
-            ok,
-            modified_colour,
-            dim2,
-        );
-        if self.key.as_ref() != Some(&key) {
+        // Compared field-by-field against the *stored* key first, so the common
+        // "nothing changed" path never pays for `model.branch.to_string()` — building a
+        // fresh `CacheKey` up front to compare against would allocate on every call,
+        // cache hit or not, which is exactly the cost this cache exists to remove.
+        let unchanged = self.key.as_ref().is_some_and(|k| {
+            k.0 == model.branch
+                && k.1 == model.added
+                && k.2 == model.modified
+                && k.3 == model.untracked
+                && k.4 == model.ahead
+                && k.5 == sep_colour
+                && k.6 == ok
+                && k.7 == modified_colour
+                && k.8 == dim2
+        });
+        if !unchanged {
             self.run.clear();
             if !model.branch.is_empty() {
                 self.run.push(("\u{2502}".to_owned(), sep_colour));
@@ -80,6 +84,17 @@ impl StatusBarCache {
                     }
                 }
             }
+            let key: CacheKey = (
+                model.branch.to_string(),
+                model.added,
+                model.modified,
+                model.untracked,
+                model.ahead,
+                sep_colour,
+                ok,
+                modified_colour,
+                dim2,
+            );
             self.key = Some(key);
             self.generation += 1;
         }
