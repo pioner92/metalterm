@@ -1766,6 +1766,16 @@ impl Renderer {
             self.selection_anchor = None;
             self.selection_head = None;
         }
+        self.flush_pty_resize();
+    }
+
+    /// Reshapes the session to the layout when the two have drifted apart.
+    ///
+    /// Two callers, and they are not redundant: the resize event itself, and the frame
+    /// rebuild — which is where a drag's final unbounded pass lands when mouse-up
+    /// carried no new size, because `set_live_resizing(false)` arms
+    /// `pty_resize_pending` without a size to go with it.
+    fn flush_pty_resize(&mut self) {
         let size = self.win_size();
         // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
         // than the column count moves, and each change here is an ioctl and a redraw.
@@ -1781,8 +1791,9 @@ impl Renderer {
                 session.resize(size, live);
             }
             self.pty_resize_pending = false;
-            // Before the settle: `arm_settle` rebuilds the row buffer, and that buffer
-            // carries the sub-line shift this may have changed.
+            // The rewrap moved `view_offset` on its own. Before the settle:
+            // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
+            // shift this may have changed.
             self.sync_scroll_to_view();
             self.arm_settle(live);
         }
@@ -3667,26 +3678,7 @@ impl Renderer {
             self.needs_warm = false;
         }
 
-        let size = self.win_size();
-        // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
-        // than the column count moves, and each change here is an ioctl and a redraw.
-        let stale = self
-            .session
-            .as_ref()
-            .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
-        let live = self.live_resizing;
-        if should_resize_pty(self.pty_resize_pending, stale) && self.session.is_some() {
-            if let Some(session) = &mut self.session {
-                // Mid-drag the history rewrap is bounded to what fills the screen; the
-                // pass on mouse-up takes the rest (TERMINAL_CORE §5).
-                session.resize(size, live);
-            }
-            self.pty_resize_pending = false;
-            // This is where a drag's final unbounded pass lands when mouse-up carried no
-            // new size, and it moves the offset by the most of any of them.
-            self.sync_scroll_to_view();
-            self.arm_settle(live);
-        }
+        self.flush_pty_resize();
         if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
             build_instances_with_buckets(
@@ -7085,6 +7077,74 @@ mod tests {
             renderer.scroll.position(),
             fractional,
             "the sync ate a legitimate sub-line remainder"
+        );
+    }
+
+    /// The wiring, not the helper: `resize` is not the only path that reflows.
+    ///
+    /// Mouse-up does not always arrive as a resize event — `set_live_resizing(false)`
+    /// arms `pty_resize_pending` with no size to go with it, and the unbounded rewrap
+    /// then happens inside the frame rebuild. A font-size step reflows too, from a third
+    /// place. Both move `view_offset` exactly as a window resize does, so both have to
+    /// hand it to the animator.
+    #[test]
+    fn the_other_reflow_paths_keep_the_scroll_animator_in_sync() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        let body = "=".repeat(usize::from(renderer.layout.cols) * 3 / 4);
+        let mut setup = String::new();
+        for line in 0..200 {
+            setup.push_str(&format!("line {line} {body}\r\n"));
+        }
+        session.term_mut().advance(setup.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+
+        // Deep enough that the anchor sits outside the drag's bounded window, which is
+        // what leaves the unbounded pass something left to move.
+        let back = renderer.scrollback_lines() - 8.0;
+        assert!(back > 0.0, "the setup produced no history to scroll into");
+        renderer.scroll_drag(back, 0.0);
+
+        // A drag, then mouse-up at the size the drag ended on — so no resize event
+        // follows and the unbounded pass falls to the frame rebuild.
+        renderer.set_live_resizing(true);
+        renderer.resize(600.0, 700.0, 2.0);
+        renderer.set_live_resizing(false);
+        let before = renderer.session.as_ref().expect("no session").view_offset();
+        renderer.rebuild_grid();
+        let after = renderer.session.as_ref().expect("no session").view_offset();
+        assert_ne!(
+            after, before,
+            "the unbounded pass moved nothing, so this proves nothing"
+        );
+        assert_eq!(
+            renderer.scroll.placement(renderer.layout.cell_h).lines,
+            after,
+            "the frame rebuild's rewrap left the animator behind"
+        );
+
+        // And the same again through a font-size step, which reflows from a third place.
+        let before = renderer.session.as_ref().expect("no session").view_offset();
+        renderer.set_font_size(18.0);
+        let after = renderer.session.as_ref().expect("no session").view_offset();
+        assert_ne!(after, before, "the font change moved nothing");
+        assert_eq!(
+            renderer.scroll.placement(renderer.layout.cell_h).lines,
+            after,
+            "the font change left the animator behind"
         );
     }
 

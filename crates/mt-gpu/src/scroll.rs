@@ -78,7 +78,12 @@ impl ScrollAnimator {
     }
 
     /// Where the position is heading. Equal to `position` once it has arrived.
-    pub fn target(&self) -> f64 {
+    ///
+    /// Test-only, and scoped that way rather than `#[doc(hidden)] pub`: the only caller
+    /// is the renderer's own in-crate test, so this needs neither public API surface nor
+    /// a place in the shipping binary. `position` is what a caller draws from.
+    #[cfg(test)]
+    pub(crate) fn target(&self) -> f64 {
         self.target
     }
 
