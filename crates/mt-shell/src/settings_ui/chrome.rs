@@ -299,14 +299,6 @@ impl SidebarView {
         let palette = self.ivars().palette.borrow();
         let selected = self.ivars().document.tab();
 
-        let eyebrow = fonts::body(fonts::EYEBROW_PT);
-        draw_text(
-            "SETTINGS",
-            NSPoint::new(sc(SIDEBAR_PAD_X) + sc(SIDEBAR_ROW_PAD_X), 0.0),
-            &eyebrow,
-            &palette.tier(0.30),
-        );
-
         let font = fonts::body(fonts::LABEL_PT);
         for (index, tab) in super::screen::TABS.iter().enumerate() {
             let rect = Self::row_frame(index, width);
@@ -334,10 +326,11 @@ impl SidebarView {
                 }
                 .fill();
             }
-            let ink = if on {
-                palette.tier(0.95)
-            } else {
-                palette.tier(0.58)
+            // A tab with nothing wired on it is the one thing that reads as unavailable.
+            let ink = match (on, tab.wired()) {
+                (_, false) => palette.tier(0.30),
+                (true, _) => palette.tier(0.95),
+                (false, _) => palette.tier(0.58),
             };
             draw_text(
                 tab.title,

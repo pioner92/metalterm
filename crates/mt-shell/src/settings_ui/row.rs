@@ -311,9 +311,13 @@ impl RowView {
         let palette = self.ivars().palette.borrow();
         let label_font = fonts::medium(fonts::LABEL_PT);
         let sub_font = fonts::body(fonts::SUBLABEL_PT);
-        // Half the strength of a live row's, so the difference reads at a glance.
-        let ink = palette.tier(0.46);
-        let faint = palette.tier(0.24);
+        // Full strength, like a live row. Dimming moved to the sidebar: a *tab* reads as
+        // unavailable when nothing on it is wired, and content inside a tab that has any
+        // working setting reads as available. Half-lit rows scattered through a working
+        // panel said "broken" about the panel rather than "unimplemented" about the row.
+        let keycap = matches!(stub, Stub::Keycap(_));
+        let ink = palette.fg.clone();
+        let faint = palette.tier(0.38);
 
         let (x, width) = self.control_box(bounds.size.width);
         let column = (x - sc(LABEL_GAP)).max(0.0);
@@ -330,7 +334,11 @@ impl RowView {
             &label_font,
             &ink,
         );
-        let under = if sublabel.is_empty() {
+        // No note under a binding: the design gives it none, and marking eight of them
+        // said the same thing eight times over a tab that is unwired end to end.
+        let under = if keycap {
+            String::new()
+        } else if sublabel.is_empty() {
             "not wired yet".to_string()
         } else {
             format!("{sublabel} \u{00b7} not wired yet")
@@ -362,7 +370,7 @@ impl RowView {
                         NSSize::new(w, CHIP_H),
                     );
                     if index == selected {
-                        Palette::wash(&palette.accent, 0.10).setFill();
+                        Palette::wash(&palette.accent, 0.22).setFill();
                         unsafe {
                             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                                 rect,
@@ -375,9 +383,9 @@ impl RowView {
                         pill(rect, CHIP_RADIUS, &palette);
                     }
                     let ink = if index == selected {
-                        palette.tier(0.55)
+                        palette.accent.clone()
                     } else {
-                        palette.tier(0.24)
+                        palette.tier(0.62)
                     };
                     draw_text(
                         label,

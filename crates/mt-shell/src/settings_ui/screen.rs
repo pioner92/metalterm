@@ -70,6 +70,20 @@ pub struct Tab {
     pub groups: &'static [Group],
 }
 
+impl Tab {
+    /// Whether anything on this tab is a real setting.
+    ///
+    /// False for `Keys`, which the design draws in full and this build implements none of.
+    /// The sidebar dims such a tab — that is where "unavailable" is said, once, instead of
+    /// on every row inside it.
+    #[must_use]
+    pub fn wired(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.cards || group.rows.iter().any(|row| matches!(row, Row::Wired(_))))
+    }
+}
+
 const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) -> Group {
     Group {
         title,
