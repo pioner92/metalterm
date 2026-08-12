@@ -179,10 +179,23 @@ pub struct TermState {
     /// which point `next_tab_stop`/`prev_tab_stop` prefer an explicit stop past the
     /// cursor over the implicit every-8 default plain `Tab` still falls back to.
     tab_stops: Vec<u16>,
-    /// SCS `ESC ( 0` names G0 the DEC special-graphics set; `SO`/`SI` (`^N`/`^O`)
-    /// choose whether it or plain ASCII is what `print()` places. Only G0 is
-    /// tracked — this terminal has no use for a separate G1 slot.
+    /// Set by `TBC 3` ("clear every stop"), which — unlike a lone `HTS` — has to
+    /// mean *no stops at all*, not "back to the implicit every-8 grid": without this
+    /// bit, an emptied `tab_stops` is indistinguishable from a virgin one, and
+    /// `next_tab_stop`/`prev_tab_stop` would quietly fall back to the exact grid
+    /// `TBC 3` was sent to erase. Scoped to `TBC 3` alone, not any table edit — a
+    /// plain `HTS` only adds one stop, and the rest of the implicit grid (both ahead
+    /// of and behind it) stays live, the same as `HTS` on real hardware.
+    tab_defaults_cleared: bool,
+    /// SCS `ESC ( 0` / `ESC ) 0` name G0/G1 the DEC special-graphics set (`ESC ( B` /
+    /// `ESC ) B` name them back to ASCII). GL — which of the two `print()` actually
+    /// draws through — is G0 already at power-on, so a program that only ever
+    /// redesignates G0 (`xterm-256color`'s `smacs=\E(0`) needs no `SO`/`SI` at all;
+    /// `SO`/`SI` (`^N`/`^O`) exist for programs that keep G0 as ASCII and toggle onto
+    /// a separately-designated G1 instead (`screen`/`tmux`'s `enacs=\E(B\E)0` +
+    /// `smacs=^N`). `shifted_out` is which of the two is currently invoked.
     g0_is_dec_graphics: bool,
+    g1_is_dec_graphics: bool,
     shifted_out: bool,
     /// The last character `print()` placed, for `REP` (`CSI Ps b`) to repeat.
     last_printed: Option<char>,
@@ -266,7 +279,9 @@ impl TermState {
             settle: None,
             autowrap: true,
             tab_stops: Vec::new(),
+            tab_defaults_cleared: false,
             g0_is_dec_graphics: false,
+            g1_is_dec_graphics: false,
             shifted_out: false,
             last_printed: None,
             cursor_visible: true,
@@ -495,14 +510,19 @@ impl TermState {
     }
 
     /// The next tab stop after `col` — an explicit `HTS` stop past it if one exists,
-    /// otherwise the implicit every-8 default plain `Tab` (`execute()`) already uses.
-    /// An explicit stop wins outright rather than merging by distance: once a program
-    /// starts placing its own stops it owns the ground ahead of the cursor, and the
-    /// default grid is only a fallback for the columns it never touched.
+    /// otherwise the implicit every-8 default plain `Tab` (`execute()`) already uses,
+    /// *unless* `tab_defaults_cleared` (`TBC 3`) says that grid was explicitly erased:
+    /// at that point "no explicit stop ahead" means the right margin, not "consult
+    /// the grid this session was just told to forget." An explicit stop wins outright
+    /// over a closer implicit one rather than merging by distance — once a program
+    /// starts placing its own stops it owns the ground ahead of the cursor.
     fn next_tab_stop(&self, col: u16) -> u16 {
         let max = self.cols().saturating_sub(1);
         if let Some(&stop) = self.tab_stops.iter().find(|&&s| s > col) {
             return stop.min(max);
+        }
+        if self.tab_defaults_cleared {
+            return max;
         }
         let implicit = ((u32::from(col) / 8) + 1) * 8;
         implicit.min(u32::from(max)) as u16
@@ -512,6 +532,9 @@ impl TermState {
     fn prev_tab_stop(&self, col: u16) -> u16 {
         if let Some(&stop) = self.tab_stops.iter().rev().find(|&&s| s < col) {
             return stop;
+        }
+        if self.tab_defaults_cleared {
+            return 0;
         }
         if col == 0 {
             0
@@ -529,10 +552,14 @@ impl TermState {
         self.flush_wrap();
         let wide = char_width(c) == 2;
 
+        // A double-width character cannot straddle the right margin. Wrap first, or —
+        // with autowrap off — refuse it, exactly as the cursor would refuse to advance.
         if wide && self.col + 1 >= self.cols() {
             if !self.autowrap {
                 return;
             }
+            // Blank the odd column left over, so the row does not keep whatever the
+            // shell last drew there.
             let (fg, bg) = self.pen.resolved(&self.theme);
             let (col, row, now) = (self.col, self.row, self.now_ms);
             self.screen.put(col, row, ' ', fg, bg, 0, now);
@@ -552,6 +579,7 @@ impl TermState {
         if self.col + advance < self.cols() {
             self.col += advance;
         } else {
+            // Defer: the cursor stays put until the next character actually arrives.
             self.col = self.cols().saturating_sub(1);
             self.wrap_pending = self.autowrap;
         }
@@ -638,7 +666,7 @@ impl TermState {
                     self.pen.attrs &= !flags::DEFAULT_FG;
                 }
                 38 => {
-                    if let Some(c) = extended_colour(p, &mut iter, &self.theme) {
+                    if let Some(c) = extended_colour(p, &mut iter, &self.ansi, &self.theme) {
                         self.pen.fg = c;
                         self.pen.attrs &= !flags::DEFAULT_FG;
                     }
@@ -649,7 +677,7 @@ impl TermState {
                 }
                 n @ 40..=47 => self.pen.bg = self.ansi[(n - 40) as usize],
                 48 => {
-                    if let Some(c) = extended_colour(p, &mut iter, &self.theme) {
+                    if let Some(c) = extended_colour(p, &mut iter, &self.ansi, &self.theme) {
                         self.pen.bg = c;
                     }
                 }
@@ -669,7 +697,12 @@ impl TermState {
 ///
 /// Both the colon form (`38:2::r:g:b`, all in one parameter) and the legacy semicolon
 /// form (`38;2;r;g;b`, spread across parameters) appear in the wild.
-fn extended_colour(param: &[u16], iter: &mut vte::ParamsIter<'_>, theme: &Theme) -> Option<u32> {
+fn extended_colour(
+    param: &[u16],
+    iter: &mut vte::ParamsIter<'_>,
+    ansi: &[u32; 16],
+    theme: &Theme,
+) -> Option<u32> {
     let mut sub = param.iter().skip(1).copied();
     let mut next = || {
         sub.next()
@@ -689,7 +722,20 @@ fn extended_colour(param: &[u16], iter: &mut vte::ParamsIter<'_>, theme: &Theme)
             }
             Some(pack(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8))
         }
-        5 => Some(theme.xterm256(next()?.min(255) as u8)),
+        // `38;5;n` for n < 16 names an ANSI slot — the same one `30..=37`/`90..=97`
+        // read from `ansi`, which `OSC 4` can retint per session — not the theme's
+        // own fixed table, or the two would silently disagree the moment a program
+        // customizes the palette (`\e[38;5;1m` would still draw the old red after
+        // `OSC 4;1;#ff0000` changed what `\e[31m` draws). The cube and greyscale ramp
+        // (16-255) stay theme-derived: THEMES §6 calls tinting them a bug.
+        5 => {
+            let n = next()?.min(255) as u8;
+            Some(if n < 16 {
+                ansi[n as usize]
+            } else {
+                theme.xterm256(n)
+            })
+        }
         _ => None,
     }
 }
@@ -698,10 +744,13 @@ const fn pack(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff
 }
 
-/// The 31 VT100 "DEC Special Graphics" glyphs SCS `ESC ( 0` designates onto G0 — what
-/// tmux and vim reach for through `SO` (`^N`) to draw pane borders. Only the printable
-/// ASCII range `` ` ``–`~` (0x60–0x7e) is remapped; anything else, digits included,
-/// passes through unchanged, matching real DEC terminals.
+/// The 31 VT100 "DEC Special Graphics" glyphs SCS designates onto G0 or G1 (`ESC ( 0`
+/// / `ESC ) 0`) — what most curses programs actually draw pane borders with is `SCS`
+/// alone on G0 (`xterm-256color`'s `smacs=\E(0`/`rmacs=\E(B`, no shift at all, since
+/// G0 is already invoked), with `screen`/`tmux`'s G1 + `SO`/`SI` idiom as the less
+/// common alternative. Only the printable ASCII range `` ` ``–`~` (0x60–0x7e) is
+/// remapped; anything else, digits included, passes through unchanged, matching real
+/// DEC terminals.
 fn dec_special_graphics(c: char) -> Option<char> {
     Some(match c {
         '`' => '\u{25c6}', // ◆
@@ -804,10 +853,17 @@ impl Perform for Performer<'_> {
             return;
         }
 
-        // SCS `ESC ( 0` + `SO` (`^N`): G0 names the DEC line-drawing set and it is
-        // currently invoked, so an ASCII byte in its range draws a box-drawing glyph
-        // instead of the letter — what tmux and vim panes use for borders.
-        let c = if t.shifted_out && t.g0_is_dec_graphics {
+        // Whichever of G0/G1 `shifted_out` currently has GL pointed at (G0 unless an
+        // `SO` has shifted it), if SCS named *that* one the DEC line-drawing set, an
+        // ASCII byte in its range draws a box-drawing glyph instead of the letter.
+        // GL is G0 with no shift needed — the reason `smacs=\E(0` alone works without
+        // ever sending `SO` — so this cannot just gate on `shifted_out` being true.
+        let active_is_dec_graphics = if t.shifted_out {
+            t.g1_is_dec_graphics
+        } else {
+            t.g0_is_dec_graphics
+        };
+        let c = if active_is_dec_graphics {
             dec_special_graphics(c).unwrap_or(c)
         } else {
             c
@@ -841,9 +897,10 @@ impl Perform for Performer<'_> {
                 t.col = t.next_tab_stop(t.col);
             }
             0x07 => t.bell = true,
-            // SO/SI: invoke G0 or fall back to ASCII. See SCS (`ESC ( 0`/`ESC ( B`)
-            // in `esc_dispatch` for what G0 can be named, and `print()` for where the
-            // translation actually happens.
+            // SO/SI: shift GL onto G1 or back onto G0. See SCS
+            // (`ESC ( 0`/`ESC ( B`/`ESC ) 0`/`ESC ) B`) in `esc_dispatch` for what G0
+            // and G1 can each be named, and `print()` for where the translation
+            // actually happens.
             0x0e => t.shifted_out = true,
             0x0f => t.shifted_out = false,
             _ => {}
@@ -1050,9 +1107,12 @@ impl Perform for Performer<'_> {
                 }
             }
             'm' => t.apply_sgr(params),
-            // REP: repeats the last character `print()` placed. `None` — nothing has
-            // been printed since the terminal opened, or the last thing to happen was
-            // a control byte or cursor move — is a no-op, not a fallback to space.
+            // REP: repeats the last character `print()` placed. `last_printed` is only
+            // ever set by a print, never cleared by anything else — a cursor move or
+            // control byte in between does not reset it, matching real xterm, where
+            // `x`, move, `REP` still repeats `x`. `None` — nothing has been printed
+            // since the terminal opened — is the one case that's a no-op rather than a
+            // fallback to space.
             'b' => {
                 if let Some(ch) = t.last_printed {
                     for _ in 0..arg(0, 1) {
@@ -1060,12 +1120,18 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
-            // TBC: Ps 0 clears the stop at the cursor, Ps 3 clears every stop. Unknown
-            // Ps (1, 2 — line/all tabs in an unsupported vertical-tab sense) are
-            // ignored, matching how an unknown ED/EL mode is dropped above.
+            // TBC: Ps 0 clears the stop at the cursor — the rest of the implicit
+            // every-8 grid stays live, same as a plain `HTS`. Ps 3 clears every stop,
+            // including that grid — see `tab_defaults_cleared`'s doc comment for why
+            // that one needs its own bit. Unknown Ps (1, 2 — line/all tabs in an
+            // unsupported vertical-tab sense) are ignored, matching how an unknown
+            // ED/EL mode is dropped above.
             'g' => match arg(0, 0) {
                 0 => t.tab_stops.retain(|&c| c != t.col),
-                3 => t.tab_stops.clear(),
+                3 => {
+                    t.tab_stops.clear();
+                    t.tab_defaults_cleared = true;
+                }
                 _ => {}
             },
             'I' => {
@@ -1153,6 +1219,7 @@ impl Perform for Performer<'_> {
                 t.cursor_blink = None;
                 t.shifted_out = false;
                 t.g0_is_dec_graphics = false;
+                t.g1_is_dec_graphics = false;
                 t.pen = Pen::new(&t.theme);
                 // DECSC/DECRC state resets too — otherwise a `\x1b8` after DECSTR could
                 // restore a cursor position or pen from before the reset, which is the
@@ -1192,19 +1259,26 @@ impl Perform for Performer<'_> {
                 t.col = 0;
                 t.line_feed_wrapping(false);
             }
-            // HTS: sets a tab stop at the cursor's current column.
+            // HTS: adds one tab stop at the cursor's current column — it never clears
+            // anything, so it doesn't touch `tab_defaults_cleared`. The implicit
+            // every-8 grid stays the fallback for every column this hasn't put an
+            // explicit stop on (an explicit stop still wins outright over a *closer*
+            // implicit one when both exist — see `next_tab_stop`'s doc comment for
+            // that deliberate, separate simplification).
             b'H' if intermediates.is_empty() => {
                 if !t.tab_stops.contains(&t.col) {
                     t.tab_stops.push(t.col);
                     t.tab_stops.sort_unstable();
                 }
             }
-            // SCS: names G0. Only the DEC special-graphics set and plain ASCII are
-            // distinguished — every other designation this terminal will ever see
-            // (UK, multinational, …) prints its bytes literally either way, so there
-            // is nothing to track for them.
+            // SCS: names G0 (`(`) or G1 (`)`). Only the DEC special-graphics set and
+            // plain ASCII are distinguished — every other designation this terminal
+            // will ever see (UK, multinational, …) prints its bytes literally either
+            // way, so there is nothing to track for them.
             b'0' if intermediates == b"(" => t.g0_is_dec_graphics = true,
             b'B' if intermediates == b"(" => t.g0_is_dec_graphics = false,
+            b'0' if intermediates == b")" => t.g1_is_dec_graphics = true,
+            b'B' if intermediates == b")" => t.g1_is_dec_graphics = false,
             // RIS: what `reset` sends when a wedged program has left the terminal
             // stuck. Every mode a program can leave behind clears, the screen goes
             // blank and the cursor homes — but scrollback and the user's chosen
@@ -1224,10 +1298,12 @@ impl Perform for Performer<'_> {
                 t.scroll_top = 0;
                 t.scroll_bottom = t.rows().saturating_sub(1);
                 t.tab_stops.clear();
+                t.tab_defaults_cleared = false;
                 t.cursor_shape = None;
                 t.cursor_blink = None;
                 t.shifted_out = false;
                 t.g0_is_dec_graphics = false;
+                t.g1_is_dec_graphics = false;
                 t.pen = Pen::new(&t.theme);
                 // Any OSC 4 customization resets to the current theme's own palette —
                 // the same granularity real RIS resets, without touching the theme
@@ -1317,10 +1393,20 @@ impl Perform for Performer<'_> {
                 }
             }
             // OSC 10/11/12: default foreground / background / cursor colour, set or
-            // query. This model has no separate cursor-colour slot — the cursor reads
-            // the foreground the same way DECSCUSR's `None` shape reads the user's own
-            // setting — so OSC 12 answers with the foreground and does not accept a
-            // set.
+            // query. Only OSC 10 accepts a set — it has somewhere real to go
+            // (`t.theme.fg`, repainted into every default-coloured cell below). OSC 11
+            // and OSC 12 are query-only:
+            //
+            // * OSC 11's `t.theme.bg` is the *model's* idea of the background, but
+            //   what's actually on screen is the renderer's own separately-owned clear
+            //   colour (`Renderer::set_theme`, driven by the user's theme choice, not
+            //   by anything the model does) — nothing here reaches it. Accepting the
+            //   set would make a subsequent `OSC 11;?` (what neovim polls to
+            //   auto-detect light/dark) report a colour that was never actually
+            //   painted, which is worse than just not honouring the set.
+            // * OSC 12 (cursor colour) has no slot in this model at all — the cursor
+            //   reads the foreground the same way DECSCUSR's `None` shape reads the
+            //   user's own setting.
             b"10" | b"11" | b"12" => {
                 let Some(spec) = params.get(1).copied() else { return };
                 let current = if *kind == b"11" { t.theme.bg } else { t.theme.fg };
@@ -1330,18 +1416,14 @@ impl Perform for Performer<'_> {
                         current,
                         bell_terminated,
                     ));
-                } else if *kind != b"12"
+                } else if *kind == b"10"
                     && let Some(colour) = parse_colour_spec(spec)
                 {
-                    if *kind == b"10" {
-                        t.theme.fg = colour;
-                        if t.pen.attrs & flags::DEFAULT_FG != 0 {
-                            t.pen.fg = colour;
-                        }
-                        t.screen.retint_default_fg(colour);
-                    } else {
-                        t.theme.bg = colour;
+                    t.theme.fg = colour;
+                    if t.pen.attrs & flags::DEFAULT_FG != 0 {
+                        t.pen.fg = colour;
                     }
+                    t.screen.retint_default_fg(colour);
                 }
             }
             b"52" => {
@@ -3051,6 +3133,17 @@ mod tests {
         assert_eq!(t.cell(0, 0).map_or(' ', |c| c.ch), ' ');
     }
 
+    /// `last_printed` is not cleared by a cursor move or any other control byte in
+    /// between — matching real xterm, where `x`, then move, then `REP` still repeats
+    /// `x`. Locks in the corrected doc comment on the `'b'` arm.
+    #[test]
+    fn rep_survives_a_cursor_move_in_between() {
+        let mut t = term(20, 5);
+        feed(&mut t, "x\x1b[3;3H\x1b[2b"); // print 'x', move away, then REP twice
+        assert_eq!(t.cell(2, 2).unwrap().ch, 'x', "col 2");
+        assert_eq!(t.cell(3, 2).unwrap().ch, 'x', "col 3");
+    }
+
     // --- Tab stops ---
 
     #[test]
@@ -3061,15 +3154,39 @@ mod tests {
         assert_eq!(t.state.col, 9, "0-based col 9 == 1-based col 10, the custom stop");
     }
 
+    /// A single `HTS` adds one stop; it must not disable the implicit every-8 grid
+    /// everywhere else the way `TBC 3` does — plain `Tab` past the explicit stop
+    /// still has to land on the next implicit multiple of 8, not the right margin.
+    #[test]
+    fn hts_does_not_erase_the_implicit_grid_elsewhere() {
+        let mut t = term(40, 5);
+        feed(&mut t, "\x1b[5G\x1bH"); // HTS at col 5 (1-based) = 0-based index 4
+        feed(&mut t, "\x1b[11G\t"); // col 11 (1-based) = index 10, plain Tab
+        assert_eq!(t.state.col, 16, "the implicit grid must still apply past the HTS stop");
+    }
+
     #[test]
     fn tbc_clears_the_stop_at_the_cursor() {
         let mut t = term(40, 5);
         feed(&mut t, "\x1b[10G\x1bH\x1b[0g"); // set a stop at col 10, then clear it (TBC Ps=0)
         feed(&mut t, "\x1b[5G\x1b[I");
-        // With tab_stops empty again, this falls through to the same implicit
-        // every-8 grid `tabs_advance_to_eight_column_stops` already pins: from col 4
+        // `TBC 0` only ever removes the one stop at the cursor — it does not erase
+        // the implicit every-8 grid the way `TBC 3` does, so this falls through to
+        // the same grid `tabs_advance_to_eight_column_stops` already pins: from col 4
         // (0-based) the next stop is 0-based col 8, not col 9's neighbour.
         assert_eq!(t.state.col, 8, "falls through to the default every-8 stop at col 9 (0-based 8)");
+    }
+
+    /// `TBC 3` — unlike `TBC 0` above — clears the implicit every-8 grid too, not
+    /// just whatever `HTS` had added: this is the case the old (pre-fix) fallback
+    /// used to swallow, since an empty `tab_stops` looked identical whether it was
+    /// virgin or deliberately cleared, and `CSI 3 g` silently did nothing observable.
+    #[test]
+    fn tbc_3_clears_every_stop_including_the_implicit_grid() {
+        let mut t = term(40, 5);
+        feed(&mut t, "\x1b[3g"); // TBC Ps=3: clear every stop, no HTS ever run
+        feed(&mut t, "\x1b[5G\x1b[I"); // col 5 (1-based) = index 4, CHT once
+        assert_eq!(t.state.col, 39, "TBC 3 must leave no stops — straight to the right margin");
     }
 
     #[test]
@@ -3081,28 +3198,51 @@ mod tests {
 
     // --- SCS / SO-SI (DEC special graphics charset) ---
 
+    /// The common real-world idiom (`xterm-256color`'s `smacs=\E(0`/`rmacs=\E(B`, the
+    /// terminfo this app's own `TERM=metalterm` inherits `use=`s): GL is G0 already at
+    /// power-on, so redesignating G0 alone — no `SO`/`SI` at all — must switch drawing
+    /// immediately.
     #[test]
-    fn shift_out_switches_to_dec_line_drawing_and_shift_in_switches_back() {
+    fn g0_dec_graphics_translates_immediately_with_no_shift_out() {
         let mut t = term(20, 5);
         feed(&mut t, "\x1b(0"); // SCS G0 = DEC special graphics
-        feed(&mut t, "\x0e"); // SO: invoke G0
         feed(&mut t, "q"); // 'q' in DEC special graphics is a horizontal line
-        feed(&mut t, "\x0f"); // SI: back to ASCII
+        assert_eq!(
+            t.cell(0, 0).unwrap().ch,
+            '\u{2500}',
+            "ESC(0 alone must draw a line — no SO needed, GL is G0 by default"
+        );
+        feed(&mut t, "\x1b(B"); // SCS G0 back to ASCII
+        feed(&mut t, "q");
+        assert_eq!(t.cell(1, 0).unwrap().ch, 'q', "ESC(B must restore literal ASCII");
+    }
+
+    /// The `screen`/`tmux` idiom (`enacs=\E(B\E)0`, `smacs=^N`, `rmacs=^O`): G0 stays
+    /// ASCII throughout, G1 is the one designated DEC-graphics, and `SO`/`SI` pick
+    /// which of the two GL currently points at.
+    #[test]
+    fn so_si_switch_between_g0_and_a_separately_designated_g1() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b(B\x1b)0"); // enacs: G0 = ASCII, G1 = DEC special graphics
+        feed(&mut t, "\x0e"); // SO: shift GL onto G1
+        feed(&mut t, "q");
+        feed(&mut t, "\x0f"); // SI: shift GL back onto G0
         feed(&mut t, "q");
         assert_eq!(
             t.cell(0, 0).unwrap().ch,
             '\u{2500}',
-            "SO + DEC-graphics 'q' must draw a line, not the letter q"
+            "SO must invoke G1, which enacs designated DEC special graphics"
         );
-        assert_eq!(t.cell(1, 0).unwrap().ch, 'q', "after SI, 'q' must print literally again");
+        assert_eq!(t.cell(1, 0).unwrap().ch, 'q', "SI must invoke G0, which is still ASCII");
     }
 
     /// Beyond the horizontal line: the corner and tee glyphs tmux/vim box-drawing
     /// actually leans on, so the table isn't a one-character demo that happens to work.
+    /// Uses the G0-only idiom (no `SO`) since that's the one that needs no shift.
     #[test]
     fn dec_special_graphics_covers_the_box_drawing_set() {
         let mut t = term(20, 5);
-        feed(&mut t, "\x1b(0\x0elkmjtuvwn\x0f");
+        feed(&mut t, "\x1b(0lkmjtuvwn");
         for (col, ch) in "┌┐└┘├┤┴┬┼".chars().enumerate() {
             assert_eq!(t.cell(col as u16, 0).unwrap().ch, ch, "col {col}");
         }
@@ -3118,6 +3258,18 @@ mod tests {
         assert!(reply.starts_with("\x1b]11;rgb:"), "got {reply:?}");
     }
 
+    /// OSC 11's set has nowhere real to land — the actual window background is the
+    /// renderer's own separately-owned clear colour, which nothing here can reach —
+    /// so a set must be refused rather than accepted-and-then-lied-about on the next
+    /// query (the query neovim uses to auto-detect light/dark).
+    #[test]
+    fn osc_11_set_is_refused_so_a_later_query_does_not_lie() {
+        let mut t = term(20, 5);
+        let before = t.state.theme.bg;
+        feed(&mut t, "\x1b]11;#000000\x07");
+        assert_eq!(t.state.theme.bg, before, "OSC 11 must not accept a set");
+    }
+
     #[test]
     fn osc_4_sets_a_palette_entry() {
         let mut t = term(20, 5);
@@ -3127,6 +3279,21 @@ mod tests {
             t.cell(0, 0).unwrap().fg,
             pack(0xff, 0x00, 0x00),
             "palette index 1 must now resolve to the OSC 4 colour"
+        );
+    }
+
+    /// `\e[31m` and `\e[38;5;1m` name the same ANSI slot two different ways — an
+    /// `OSC 4` customization has to reach both, or a program that happens to use the
+    /// extended form draws the old colour forever.
+    #[test]
+    fn osc_4_customization_reaches_sgr_38_5_n_too() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]4;1;#ff0000\x07");
+        feed(&mut t, "\x1b[38;5;1mX");
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            pack(0xff, 0x00, 0x00),
+            "38;5;1 must resolve through the same OSC-4-customized table as SGR 31"
         );
     }
 
