@@ -154,16 +154,21 @@ pub enum Present {
 
 /// Whether the child should be told about the window's new geometry now.
 ///
-/// Held back during a live drag on the **primary** screen: each distinct column count
-/// would otherwise be its own `TIOCSWINSZ`, its own `SIGWINCH` and its own prompt
-/// redraw, and a wide drag stacked twenty prompts. The rewrap (TERMINAL_CORE §5) keeps
-/// the text correct across the wait.
+/// Every distinct `(cols, rows)` — during a drag as much as after one, and for a shell as
+/// much as for a full-screen program. The child sees the window it is actually in, which
+/// is what a terminal owes it.
 ///
-/// The alternate screen is the opposite case. There is no prompt to stack — a full-screen
-/// program clears and repaints its whole canvas, which is idempotent — and holding it at
-/// the old geometry leaves the window's new area as a dead band for the whole drag.
-fn should_resize_pty(live_resizing: bool, alt_screen: bool, pending: bool, stale: bool) -> bool {
-    (!live_resizing || alt_screen) && (pending || stale)
+/// This used to hold the shell back for the length of a drag, because each `SIGWINCH` is
+/// a prompt redraw and a wide drag stacked twenty prompts. That was never really about
+/// the signal: the grid was **truncated** rather than rewrapped, so the redraw lost the
+/// cursor's line and the shell drew a fresh prompt below the copy still on screen. With
+/// the rewrap in place (TERMINAL_CORE §5) the redraw lands where it should, and the
+/// coalescing only bought a drag in which nothing moved.
+///
+/// The pixel size is deliberately not part of this. `stale` compares `(cols, rows)`, and
+/// `setFrameSize:` arrives far more often than the column count changes.
+fn should_resize_pty(pending: bool, stale: bool) -> bool {
+    pending || stale
 }
 
 /// Where the cursor's live-screen row lands in the viewport, or `None` when it has been
@@ -1764,26 +1769,20 @@ impl Renderer {
             self.selection_head = None;
         }
         let size = self.win_size();
-        // Hold the shell at its old geometry until the drag ends; a full-screen program
-        // is told at once (`should_resize_pty`).
+        // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
+        // than the column count moves, and each change here is an ioctl and a redraw.
         let stale = self
             .session
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
-        let (alt, live) = (self.alt_screen(), self.live_resizing);
-        if should_resize_pty(live, alt, self.pty_resize_pending, stale) {
-            if let Some(session) = &mut self.session {
-                session.resize(size, live);
-                self.pty_resize_pending = false;
-            }
-        } else if stale
+        let live = self.live_resizing;
+        if should_resize_pty(self.pty_resize_pending, stale)
             && let Some(session) = &mut self.session
         {
-            // Mid-drag on the primary screen. The grid follows the window every step so
-            // the text visibly flows, while the child stays at its old geometry until
-            // mouse-up — the two are separable, and coupling them is what made a drag
-            // look like nothing was happening until it ended.
-            session.resize_grid(size, true);
+            // Mid-drag the history rewrap is bounded to what fills the screen; the pass
+            // on mouse-up takes the rest (TERMINAL_CORE §5).
+            session.resize(size, live);
+            self.pty_resize_pending = false;
         }
     }
 
@@ -3605,25 +3604,20 @@ impl Renderer {
         }
 
         let size = self.win_size();
-        // Hold the child at its old geometry until the drag ends.
+        // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
+        // than the column count moves, and each change here is an ioctl and a redraw.
         let stale = self
             .session
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
-        let (alt, live) = (self.alt_screen(), self.live_resizing);
-        if should_resize_pty(live, alt, self.pty_resize_pending, stale) {
-            if let Some(session) = &mut self.session {
-                session.resize(size, live);
-                self.pty_resize_pending = false;
-            }
-        } else if stale
+        let live = self.live_resizing;
+        if should_resize_pty(self.pty_resize_pending, stale)
             && let Some(session) = &mut self.session
         {
-            // Mid-drag on the primary screen. The grid follows the window every step so
-            // the text visibly flows, while the child stays at its old geometry until
-            // mouse-up — the two are separable, and coupling them is what made a drag
-            // look like nothing was happening until it ended.
-            session.resize_grid(size, true);
+            // Mid-drag the history rewrap is bounded to what fills the screen; the pass
+            // on mouse-up takes the rest (TERMINAL_CORE §5).
+            session.resize(size, live);
+            self.pty_resize_pending = false;
         }
         if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
@@ -6708,35 +6702,107 @@ mod tests {
         );
     }
 
+    /// The regression the coalescing gate used to exist for.
+    ///
+    /// Telling the shell about every distinct column count during a drag is one
+    /// `SIGWINCH` and one prompt redraw each. That used to stack twenty prompts: the grid
+    /// was truncated rather than rewrapped, which threw away the cursor's line, and the
+    /// shell then redrew below the copy still on screen. The rewrap is what actually
+    /// fixes it — this asserts so, because the gate is no longer there to hide it.
     #[test]
-    fn the_shell_is_not_told_about_the_window_mid_drag() {
-        // Dragging a shell: never, however stale the geometry gets.
-        assert!(!should_resize_pty(true, false, true, true));
-        assert!(!should_resize_pty(true, false, false, true));
+    fn a_wide_drag_does_not_duplicate_the_output_behind_it() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
 
-        // Released with a pending flush, or simply out of date: exactly once.
+        fn occurrences(renderer: &Renderer, needle: &str) -> usize {
+            let term = renderer.session.as_ref().expect("no session").term();
+            let (cols, rows) = (term.cols(), term.rows());
+            (0..rows)
+                .map(|row| {
+                    (0..cols)
+                        .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .matches(needle)
+                .count()
+        }
+
+        renderer.send_input(b"printf 'ONLYONCE\\n'\r", 0.0, false);
+        let mut now = 0.0;
+        for _ in 0..600 {
+            now += 0.01;
+            renderer.poll_session(now);
+            if occurrences(&renderer, "ONLYONCE") > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if occurrences(&renderer, "ONLYONCE") == 0 {
+            eprintln!("the shell produced no output in time; skipping");
+            return;
+        }
+        // Keep polling past the first sighting: the command's echo lands before the line
+        // it prints, and a count taken between the two is not the settled one.
+        for _ in 0..60 {
+            now += 0.01;
+            renderer.poll_session(now);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // The echo of the command plus the line it printed. Anything past this is the
+        // drag having duplicated something.
+        let settled = occurrences(&renderer, "ONLYONCE");
+
+        // A drag as the window actually delivers one: a distinct width every step.
+        renderer.set_live_resizing(true);
+        for step in 0..20 {
+            renderer.resize(1200.0 - f64::from(step) * 24.0, 700.0, 2.0);
+            now += 0.01;
+            renderer.poll_session(now);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        renderer.set_live_resizing(false);
+        renderer.resize(1200.0 - 19.0 * 24.0, 700.0, 2.0);
+        for _ in 0..60 {
+            now += 0.01;
+            renderer.poll_session(now);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let seen = occurrences(&renderer, "ONLYONCE");
         assert!(
-            should_resize_pty(false, false, true, false),
-            "the deferred resize never fired"
+            seen <= settled,
+            "the drag left {seen} copies of the output on screen, up from {settled}"
         );
-        assert!(should_resize_pty(false, false, false, true));
-
-        // Nothing to do.
-        assert!(!should_resize_pty(false, false, false, false));
     }
 
-    /// Coalescing exists because a shell redraws its prompt at the cursor on every
-    /// SIGWINCH and that redraw is not idempotent. A full-screen program repaints its
-    /// whole canvas, which is idempotent — so holding it at the old geometry buys
-    /// nothing and leaves the window's new area dead for the length of the drag.
+    /// The child is told whenever the window's shape actually changed — mid-drag as much
+    /// as after one. The old gate held the shell back for the length of a drag, which
+    /// was a workaround for the grid being truncated rather than rewrapped;
+    /// `a_wide_drag_does_not_duplicate_the_output_behind_it` is what guards the change.
     #[test]
-    fn a_full_screen_program_is_told_while_the_drag_is_still_going() {
-        assert!(should_resize_pty(true, true, false, true), "nvim, mid-drag");
-        assert!(should_resize_pty(true, true, true, false), "a pending flush");
-        assert!(
-            !should_resize_pty(true, true, false, false),
-            "nothing changed shape, so nothing is sent"
-        );
+    fn the_child_is_told_whenever_the_shape_actually_changed() {
+        assert!(should_resize_pty(false, true), "out of date");
+        assert!(should_resize_pty(true, false), "a pending flush");
+        assert!(should_resize_pty(true, true));
+
+        // The one case that sends nothing: `setFrameSize:` arrives far more often than
+        // the column count moves, and each of these is an ioctl and a prompt redraw.
+        assert!(!should_resize_pty(false, false), "nothing changed shape");
     }
 
     /// The renderer's own view of `search::find`, with the switches at their defaults —

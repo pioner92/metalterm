@@ -527,6 +527,8 @@ impl SettingsView {
             return;
         };
         let drawable = update.drawable();
-        renderer.encode_frame(now, cpu_start, &drawable);
+        // The link owns this drawable, so the command buffer presents it. The settings
+        // window has no grid to reflow and never stands its link down.
+        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
     }
 }
