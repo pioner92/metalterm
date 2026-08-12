@@ -348,6 +348,9 @@ struct TextHarness {
     /// `Uniforms::new_rows_from` — 0 while a harness draws first appearances.
     new_rows_from: u32,
     keypress: Keypress,
+    /// `Uniforms::typed_row` / `typed_col` / `typed_ms` — §4's Keypress on the one cell a
+    /// program echoed a keystroke into. `None` while a harness draws ordinary output.
+    typed: Option<(u32, u32, u32)>,
     commit: Commit,
     duration_scale: f32,
 }
@@ -379,6 +382,7 @@ fn text_harness_at(size: f64) -> Option<TextHarness> {
         new_line: NewLine::default(),
         new_rows_from: 0,
         keypress: Keypress::default(),
+        typed: None,
         commit: Commit::default(),
         duration_scale: 1.0,
     })
@@ -496,6 +500,12 @@ impl TextHarness {
         uniforms.time_ms = time_ms;
         uniforms.new_line_variant = self.new_line.code();
         uniforms.keypress_variant = self.keypress.code();
+        if let Some((row, col, ms)) = self.typed {
+            uniforms.typed_row = row;
+            uniforms.typed_col_from = col;
+            uniforms.typed_col_to = col;
+            uniforms.typed_ms = ms;
+        }
         uniforms.duration_scale = self.duration_scale;
         uniforms.cell_count = cells.len() as u32;
         uniforms.new_rows_from = self.new_rows_from;
@@ -1034,6 +1044,105 @@ fn every_keypress_variant_animates_the_typed_glyph_and_settles() {
     // lands in the same frame as the key, and the duplicate is a separate instance.
     let px = h.draw_ui_keypress(0, "M", pen, fg, Keypress::Echo, 4);
     assert_eq!(h.total_ink(&px), settled, "`echo` animated the glyph itself");
+}
+
+/// §4 also runs on the **grid**, for the one case that is typed input and lives in cells:
+/// a program drawing its own prompt.
+///
+/// `claude`, a REPL, `fzf` — the character the user typed comes back as PTY output, so
+/// the dock is not involved and its cells look exactly like program output. The renderer
+/// tells them apart from the physical key (`renderer::note_typed_cells`) and hands the
+/// shader the row and the batch clock; this is that pair arriving.
+///
+/// The asymmetry it closes: `DECAY.md`'s removal is authorized the same way, so inside
+/// those programs backspace animated and typing did not.
+#[test]
+fn a_keystroke_a_program_echoed_animates_in_the_grid() {
+    use mt_gpu::variants::Keypress;
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+
+    // §2's New line off, so the only entrance in play is §4's: the harness births every
+    // cell in one batch, which is an arrival as far as the New line row is concerned.
+    h.new_line = NewLine::Off;
+    // The settled render, with no keystroke claimed.
+    h.keypress = Keypress::Extrude;
+    let px = h.draw(&["> hello"], fg);
+    let settled = h.total_ink(&px);
+    assert!(settled > 0, "the row drew nothing");
+    let px = h.draw_at(&["> hello"], fg, 4);
+    let repaint = h.total_ink(&px);
+    assert_eq!(
+        repaint, settled,
+        "a program repaint animated without a keystroke behind it"
+    );
+
+    // The same row, now claimed by a keystroke on the `h` of `hello`: `StaticGrid` births
+    // every cell at 0, so matching `typed_ms` to 0 is the batch the renderer would have
+    // handed over.
+    h.typed = Some((0, 2, 0));
+    for variant in [
+        Keypress::Fade,
+        Keypress::Rise,
+        Keypress::Pop,
+        Keypress::Extrude,
+        Keypress::Drop,
+        Keypress::Ink,
+        Keypress::Squeeze,
+    ] {
+        h.keypress = variant;
+        let px = h.draw_at(&["> hello"], fg, 4);
+        let at_birth = h.total_ink(&px);
+        assert_ne!(at_birth, settled, "{variant:?} did not animate at 4 ms");
+        let px = h.draw_at(&["> hello"], fg, SETTLED_MS);
+        assert_eq!(
+            h.total_ink(&px),
+            settled,
+            "{variant:?} did not settle on the static render"
+        );
+    }
+
+    // `Heat` moves no geometry and no alpha — it is colour alone, so `total_ink` is the
+    // wrong instrument for it. The glyph arrives at `#ffd0a2`, which is warm: less blue
+    // than the white it cools to. `Entrance::warm` had in fact been left unconsumed in
+    // this pass when §4 moved out of it, so Heat drew nothing at all here.
+    h.keypress = Keypress::Heat;
+    let warm = h.draw_at(&["> hello"], fg, 4);
+    let cool = h.draw_at(&["> hello"], fg, SETTLED_MS);
+    let blue_ratio = |h: &TextHarness, px: &[u8]| {
+        let (mut red, mut blue) = (0u64, 0u64);
+        for y in 0..TEXT_H {
+            for x in 0..TEXT_W {
+                let p = h.target.pixel(px, x, y);
+                red += u64::from(p.0);
+                blue += u64::from(p.2);
+            }
+        }
+        blue as f64 / red.max(1) as f64
+    };
+    let hot = blue_ratio(&h, &warm);
+    let settled_ratio = blue_ratio(&h, &cool);
+    assert!(
+        hot < settled_ratio * 0.95,
+        "`heat` did not arrive warm: blue/red was {hot} at 4 ms and {settled_ratio} settled"
+    );
+    assert_eq!(
+        h.total_ink(&cool),
+        settled,
+        "`heat` did not cool to exactly the static render"
+    );
+
+    // §0.6: `off` is a real path and must be indistinguishable from no motion at all.
+    h.keypress = Keypress::Off;
+    let px = h.draw_at(&["> hello"], fg, 4);
+    assert_eq!(
+        h.total_ink(&px),
+        settled,
+        "`off` animated a typed cell"
+    );
 }
 
 /// §2's New line is an event — the output gained a line — and a program repainting rows
@@ -2007,7 +2116,7 @@ impl TextHarness {
             self.layout.uniforms().gamma_boost,
             age_ms,
         )
-        .with_keypress(variant.code(), 1.0, self.layout.cell_w);
+        .with_keypress(variant.code(), 1.0, self.layout.cell_w, self.layout.cell_h);
         let count = run.len();
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_ui_text(enc, 0, count, &uniforms);

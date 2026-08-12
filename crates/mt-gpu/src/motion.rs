@@ -19,8 +19,27 @@ const BREATH_PERIOD: f64 = std::f64::consts::TAU * 0.300;
 /// EFFECTS §8: blink is suppressed for this long after the last keystroke, so the
 /// cursor is solid while typing.
 const BLINK_SUPPRESS: f64 = 0.500;
+/// INPUT_MOTION §5.4: "Stop the blink entirely … after ~10 s idle. It is a wake-up cost
+/// on every frame for a caret nobody is watching."
+///
+/// This is the one thing that lets an unattended terminal reach **zero** wakeups:
+/// `next_blink_transition` is the pacer's only unbounded schedule, so until it returns
+/// `None` the app wakes ~2x/second forever.
+const BLINK_IDLE_STOP: f64 = 10.0;
 /// EFFECTS §8: `cursor.pos += (target - pos) * min(1, dt * 26)`, ~40 ms to settle.
 const CURSOR_EASE_RATE: f64 = 26.0;
+/// INPUT_MOTION §4: "Cap total travel at ~180 ms regardless of distance, or a wrap
+/// across a 200-column window feels like lag."
+///
+/// A fixed-rate chase cannot honour that: its settle time grows with `ln(distance)`, so
+/// a 200-column wrap takes ~440 ms to come within half a cell. The rate is therefore
+/// derived from the distance at retarget — short hops keep the design's 26/s exactly,
+/// long ones are sped up just enough to land inside the cap.
+const CURSOR_TRAVEL_CAP: f64 = 0.180;
+/// How close counts as arrived when sizing the rate above. Half a caret width: past this
+/// the remaining error is invisible, and demanding more would speed up every long move
+/// for nothing.
+const CURSOR_ARRIVED: f64 = 0.05;
 
 pub struct Clock {
     epoch: f64,
@@ -55,10 +74,6 @@ impl Clock {
     /// a 40 ms window.
     pub fn scramble_time(&self) -> f32 {
         ((self.now - self.epoch) % 1024.0) as f32
-    }
-
-    pub fn blink_phase(&self) -> f32 {
-        (((self.now - self.epoch) / BLINK_PERIOD).fract()) as f32
     }
 
     pub fn breath_phase(&self) -> f32 {
@@ -129,12 +144,14 @@ pub const CURSOR_THICKNESS_POINTS: f64 = 2.0;
 pub struct Cursor {
     /// Current position in cells, fractional.
     pos: [f64; 2],
-    /// The clock epoch the blink phase is measured from.
-    epoch: f64,
     /// False when the terminal has hidden the caret (DECTCEM) — nothing to wake for.
     blinks: bool,
     target: [u16; 2],
     last_keystroke: f64,
+    /// When the blink waveform last restarted. §5.4 makes this required, not cosmetic:
+    /// "Reset the phase on every keystroke and every retarget. A caret that blinks off
+    /// mid-type reads as dropped input." It is also what the ~10 s idle stop measures.
+    blink_origin: f64,
     visible: bool,
     /// Which of `MOTION_SETTINGS.md` §5's seven paths the caret takes.
     variant: CursorMotion,
@@ -149,11 +166,24 @@ pub struct Cursor {
     /// Where the caret was when the current move began, for `Arc`'s bow and for the
     /// column-distance tests §5 makes on `Spring` and `Arc`.
     origin: [f64; 2],
-    /// `Phosphor`'s decaying trail: position and alpha, newest last.
+    /// The trail quads handed to the renderer: position and alpha, newest last.
     trail: Vec<([f64; 2], f32)>,
+    /// Where the caret has been, newest last, with the instant it was there.
+    ///
+    /// Time-stamped rather than one entry per frame, which is what the prototype's
+    /// `hist.unshift(x)` does: at 120 Hz a per-frame ring covers half the wall time it
+    /// covers at 60, so `Smear`'s trail was literally half as long on a ProMotion
+    /// display — the same defect §4.6 calls out for `Phosphor` and forbids.
+    history: Vec<([f64; 2], f64)>,
+    /// The exponential chase's rate for the move in flight, sized so travel lands inside
+    /// §4's ~180 ms cap however far it is.
+    chase_rate: f64,
     /// Seconds since the current move began. `Warp` and `Beam` are keyframed rather than
     /// chased, so they need a clock the exponential variants do not.
     elapsed: f64,
+    /// Set by [`Self::move_to`], consumed by the next [`Self::update`], which is the
+    /// first place with a clock to restart the blink from.
+    retargeted: bool,
     /// `Arc`'s visual displacement from the straight eased path.
     ///
     /// Kept separate from `pos`: feeding last frame's bow back into the next chase makes
@@ -193,6 +223,15 @@ const ARC_MIN_COLS: f64 = 6.0;
 /// §5: `Squash` stretches with velocity, clamped at 1.9x for a block caret.
 const SQUASH_MAX: f64 = 1.9;
 
+/// §4.5's stretch law, `sx = min(1.9, 1 + |v| / 900)`, converted to this module's units.
+///
+/// The design's `v` is **points per second**; the caret is integrated in **cells**. §1.1
+/// pins the reference cell at `cw = 8.4 pt`, so a cell/s is `8.4 pt/s` and the divisor
+/// becomes `900 / 8.4`. The literal `0.05` this replaced was 5.4x too strong: an ordinary
+/// one-column keystroke move peaks near 25 cells/s, which pinned every variant at its
+/// clamp — the caret was permanently at full stretch instead of stretching with speed.
+const SQUASH_PER_CELL: f64 = 8.4 / 900.0;
+
 /// §5: a 1.9x stretched 2.5 pt bar is a line across the row, so thin carets clamp lower.
 const SQUASH_MAX_THIN: f64 = 1.3;
 
@@ -200,10 +239,25 @@ const SQUASH_MAX_THIN: f64 = 1.3;
 /// frame — otherwise the trail is half as long at 120 Hz as at 60 Hz.
 const PHOSPHOR_DECAY: f32 = 0.86;
 const PHOSPHOR_REFERENCE_MS: f64 = 16.7;
+const PHOSPHOR_STEP: f64 = PHOSPHOR_REFERENCE_MS / 1000.0;
 
-/// Trail instances for `Smear` (§5 reuses the velocity-smear pass, 8 quads) and the cap
-/// on `Phosphor`'s retained history.
-const TRAIL_MAX: usize = 8;
+/// Cap on retained trail quads. §5 says eight; §4.4's transcription of the prototype
+/// draws six for `Smear`, which is the one that wins where the two disagree.
+pub(crate) const TRAIL_MAX: usize = 8;
+
+/// §4.4: `ghost i (i = 0…5): x_i = history[floor((i+1) · 1.4)]` over a ring pushed once
+/// per frame — so ghost `i` lags the caret by `1.4 · (i+1)` frames of the prototype's
+/// 16.7 ms clock. Expressed as time, the lag is frame-rate independent.
+const SMEAR_GHOSTS: usize = 6;
+const SMEAR_LAG_STEP: f64 = 1.4 * PHOSPHOR_STEP;
+/// §4.4: `alpha_i = min(1, |v| / 260) · (1 − i/6) · 0.55`. `260` is points per second,
+/// converted to cells the same way [`SQUASH_PER_CELL`] is.
+const SMEAR_FULL_SPEED_CELLS: f64 = 260.0 / 8.4;
+const SMEAR_ALPHA: f32 = 0.55;
+
+/// How much history the two trailing variants can ask for. `Smear`'s oldest ghost sits
+/// `1.4 · 6` steps back and `Phosphor`'s alpha reaches 0.02 after ~24 steps.
+const HISTORY_SPAN: f64 = 26.0 * PHOSPHOR_STEP;
 
 impl Default for Cursor {
     fn default() -> Self {
@@ -215,10 +269,10 @@ impl Cursor {
     pub fn new() -> Self {
         Self {
             pos: [0.0, 0.0],
-            epoch: 0.0,
             blinks: true,
             target: [0, 0],
             last_keystroke: f64::NEG_INFINITY,
+            blink_origin: 0.0,
             visible: true,
             variant: CursorMotion::Ease,
             scale: 1.0,
@@ -226,6 +280,9 @@ impl Cursor {
             spring_vel: [0.0, 0.0],
             origin: [0.0, 0.0],
             trail: Vec::new(),
+            history: Vec::new(),
+            chase_rate: CURSOR_EASE_RATE,
+            retargeted: false,
             elapsed: 0.0,
             arc_offset_y: 0.0,
         }
@@ -239,6 +296,7 @@ impl Cursor {
             self.arc_offset_y = 0.0;
             self.spring_vel = [0.0, 0.0];
             self.trail.clear();
+            self.history.clear();
         }
         self.variant = variant;
         self.scale = scale;
@@ -250,6 +308,7 @@ impl Cursor {
             self.spring_vel = [0.0, 0.0];
             self.velocity = [0.0, 0.0];
             self.trail.clear();
+            self.history.clear();
         }
     }
 
@@ -343,13 +402,18 @@ impl Cursor {
         }
         let speed = self.velocity[0].abs().max(self.velocity[1].abs());
         let cap = if thin_caret { SQUASH_MAX_THIN } else { SQUASH_MAX };
-        let along = (1.0 + speed * 0.05).clamp(1.0, cap);
+        let along = (1.0 + speed * SQUASH_PER_CELL).clamp(1.0, cap);
         (along, 1.0 / along)
     }
 
     /// The clock epoch, so blink transitions can be predicted rather than polled.
+    ///
+    /// The waveform is measured from the last keystroke or retarget (§5.4); with neither
+    /// yet, it starts here — a caret that came up on the process clock would spend its
+    /// first frames in whatever phase that happened to be in, and could hand the user a
+    /// terminal whose caret is already invisible.
     pub fn set_epoch(&mut self, epoch: f64) {
-        self.epoch = epoch;
+        self.blink_origin = epoch;
     }
 
     /// Whether the terminal wants a caret at all.
@@ -369,6 +433,19 @@ impl Cursor {
             self.arc_offset_y = 0.0;
             self.origin = self.pos;
             self.elapsed = 0.0;
+            self.retargeted = true;
+            // §4's travel cap. `k = ln(distance / arrived) / cap` is the rate that brings
+            // an exponential chase within `arrived` of its target in exactly `cap`
+            // seconds; anything shorter than the design's own 26/s keeps 26/s, so
+            // ordinary typing is bit-identical to what shipped.
+            let distance = (f64::from(col) - self.pos[0])
+                .abs()
+                .max((f64::from(row) - self.pos[1]).abs());
+            self.chase_rate = if distance > CURSOR_ARRIVED {
+                ((distance / CURSOR_ARRIVED).ln() / CURSOR_TRAVEL_CAP).max(CURSOR_EASE_RATE)
+            } else {
+                CURSOR_EASE_RATE
+            };
         }
         self.target = [col, row];
     }
@@ -380,10 +457,16 @@ impl Cursor {
 
     pub fn note_keystroke(&mut self, now: f64) {
         self.last_keystroke = now;
+        // §5.4, and it is listed as required: the waveform restarts on every keystroke,
+        // so the caret can never be caught mid-off-phase when suppression lifts.
+        self.blink_origin = now;
     }
 
     /// Advances the caret path and the blink. `dt` is clamped by the caller.
-    pub fn update(&mut self, now: f64, dt: f64, blink_phase: f32, blink_enabled: bool) {
+    pub fn update(&mut self, now: f64, dt: f64, blink_enabled: bool) {
+        if std::mem::take(&mut self.retargeted) {
+            self.blink_origin = now;
+        }
         let before = self.position();
         self.elapsed += dt;
         self.advance(dt);
@@ -393,15 +476,18 @@ impl Cursor {
                 self.velocity[axis] = (after[axis] - before[axis]) / dt;
             }
         }
-        self.advance_trail(before, dt);
+        self.advance_trail(now);
 
         self.visible = if !blink_enabled {
             true
         } else if now - self.last_keystroke < BLINK_SUPPRESS {
             // Solid while typing.
             true
+        } else if now - self.blink_origin >= BLINK_IDLE_STOP {
+            // §5.4's idle stop. Solid, and `next_blink_transition` stops scheduling.
+            true
         } else {
-            (f64::from(blink_phase) * std::f64::consts::TAU).sin() > -0.35
+            ((now - self.blink_origin) / BLINK_PERIOD * std::f64::consts::TAU).sin() > -0.35
         };
     }
 
@@ -450,7 +536,7 @@ impl Cursor {
         }
 
         // A longer Duration is a slower chase, not a different curve.
-        let rate = CURSOR_EASE_RATE / self.scale.max(0.05);
+        let rate = self.chase_rate / self.scale.max(0.05);
         let k = (dt * rate).min(1.0);
         for axis in 0..2 {
             let target = f64::from(self.target[axis]);
@@ -499,50 +585,102 @@ impl Cursor {
         }
     }
 
-    /// `Smear`'s fixed trail along the path and `Phosphor`'s time-decayed one.
-    fn advance_trail(&mut self, before: [f64; 2], dt: f64) {
-        if self.scale <= 0.0 {
+    /// `Smear`'s trail along the path travelled and `Phosphor`'s time-decayed one.
+    ///
+    /// Both read the same time-stamped history, so both are the same length in *seconds*
+    /// at any refresh rate — §4.6 requires that of `Phosphor` explicitly, and `Smear` has
+    /// exactly the same failure mode.
+    fn advance_trail(&mut self, now: f64) {
+        if self.scale <= 0.0 || !matches!(self.variant, CursorMotion::Smear | CursorMotion::Phosphor)
+        {
             self.trail.clear();
+            self.history.clear();
             return;
         }
         let position = self.position();
+        // One entry per frame in, everything older than the longest lag any variant asks
+        // for out. The window is fixed, so the buffer settles at ~26 entries at 60 Hz and
+        // ~52 at 120 and never grows again — no allocation on the caret path.
+        self.history.push((position, now));
+        let cutoff = now - HISTORY_SPAN * self.scale;
+        let live = self.history.partition_point(|(_, at)| *at < cutoff);
+        if live > 0 {
+            self.history.drain(..live);
+        }
+
+        self.trail.clear();
         match self.variant {
             CursorMotion::Smear => {
-                // §5: eight instances along the path, alpha falling toward the tail. It is
-                // the existing velocity-smear pass applied to one quad, so it is rebuilt
-                // from the current segment each frame rather than accumulated.
-                self.trail.clear();
-                let moved = (position[0] - before[0]).abs() + (position[1] - before[1]).abs();
-                if moved < 0.01 {
+                // §4.4: six ghosts, each lagging the caret by `1.4 · (i+1)` of the
+                // prototype's frames, with alpha gated on speed so a parked caret has no
+                // trail at all.
+                let speed = self.velocity[0].hypot(self.velocity[1]);
+                let gate = (speed / SMEAR_FULL_SPEED_CELLS).clamp(0.0, 1.0) as f32;
+                if gate <= 0.01 {
                     return;
                 }
-                for i in 1..=TRAIL_MAX {
-                    let t = i as f64 / (TRAIL_MAX + 1) as f64;
-                    let pos = [
-                        position[0] + (before[0] - position[0]) * t,
-                        position[1] + (before[1] - position[1]) * t,
-                    ];
-                    self.trail.push((pos, (1.0 - t as f32) * 0.55));
+                for i in 0..SMEAR_GHOSTS {
+                    let lag = SMEAR_LAG_STEP * (i + 1) as f64 * self.scale;
+                    let alpha =
+                        gate * (1.0 - i as f32 / SMEAR_GHOSTS as f32) * SMEAR_ALPHA;
+                    if alpha <= 0.01 {
+                        continue;
+                    }
+                    self.trail.push((self.sample(now - lag), alpha));
                 }
+                // Oldest first, so the caller draws the faintest ghost furthest back.
+                self.trail.reverse();
             }
             CursorMotion::Phosphor => {
-                // §5 and §10: decay on time, not on frames, or the trail is half as long
-                // at 120 Hz as at 60 Hz.
-                let decay = PHOSPHOR_DECAY.powf((dt * 1000.0 / PHOSPHOR_REFERENCE_MS) as f32);
-                for (_, alpha) in &mut self.trail {
-                    *alpha *= decay;
+                // §4.6: the vacated position is retained and multiplied by 0.86 **per
+                // 16.7 ms**. Sampling the history on that same fixed step is what keeps
+                // the trail the same length in points at 60 and at 120 Hz — a per-frame
+                // ring capped at eight entries covered half the wall time on ProMotion.
+                for i in 1..=TRAIL_MAX {
+                    let lag = PHOSPHOR_STEP * i as f64 * self.scale;
+                    let alpha = PHOSPHOR_DECAY.powi(i as i32) * 0.7;
+                    if alpha <= 0.02 {
+                        break;
+                    }
+                    let at = self.sample(now - lag);
+                    // A caret that has been parked longer than the lag samples its own
+                    // position; drawing eight ghosts on top of the caret is a brightness
+                    // step, not a trail.
+                    if (at[0] - position[0]).abs() + (at[1] - position[1]).abs() < 0.01 {
+                        break;
+                    }
+                    self.trail.push((at, alpha));
                 }
-                self.trail.retain(|(_, alpha)| *alpha > 0.02);
-                if (position[0] - before[0]).abs() + (position[1] - before[1]).abs() > 0.01 {
-                    self.trail.push((before, 0.7));
-                }
-                if self.trail.len() > TRAIL_MAX {
-                    let excess = self.trail.len() - TRAIL_MAX;
-                    self.trail.drain(..excess);
-                }
+                self.trail.reverse();
             }
-            _ => self.trail.clear(),
+            _ => {}
         }
+    }
+
+    /// Where the caret was at `at`, interpolated between the two history entries either
+    /// side of it. Clamps to the oldest entry, which is what makes a trail shorter than
+    /// its nominal length while the caret is still filling its history.
+    fn sample(&self, at: f64) -> [f64; 2] {
+        let Some((oldest, oldest_at)) = self.history.first().copied() else {
+            return self.position();
+        };
+        if at <= oldest_at {
+            return oldest;
+        }
+        let index = self.history.partition_point(|(_, stamp)| *stamp < at);
+        let Some(&(next, next_at)) = self.history.get(index) else {
+            return self.position();
+        };
+        let (previous, previous_at) = self.history[index - 1];
+        let span = next_at - previous_at;
+        if span <= f64::EPSILON {
+            return next;
+        }
+        let t = (at - previous_at) / span;
+        [
+            previous[0] + (next[0] - previous[0]) * t,
+            previous[1] + (next[1] - previous[1]) * t,
+        ]
     }
 
     pub fn position(&self) -> [f64; 2] {
@@ -586,6 +724,12 @@ impl Cursor {
         if !blink_enabled || !self.blinks {
             return None;
         }
+        // §5.4's idle stop: past it the caret is solid forever, so there is nothing left
+        // to wake for. Returning `None` here is what lets the pacer reach zero frames.
+        let stop_at = self.blink_origin + BLINK_IDLE_STOP;
+        if now >= stop_at {
+            return None;
+        }
         if now - self.last_keystroke < BLINK_SUPPRESS {
             // Solid while typing; the next possible flip is when suppression lifts.
             return Some(self.last_keystroke + BLINK_SUPPRESS);
@@ -596,7 +740,9 @@ impl Cursor {
         let a = (std::f64::consts::PI + (0.35f64).asin()) / std::f64::consts::TAU;
         let b = (std::f64::consts::TAU - (0.35f64).asin()) / std::f64::consts::TAU;
 
-        let elapsed = now - self.epoch;
+        // Measured from the same origin the waveform is, so a keystroke or a retarget
+        // moves the schedule with the phase it just reset.
+        let elapsed = now - self.blink_origin;
         let periods = elapsed / BLINK_PERIOD;
         let whole = periods.floor();
         let phase = periods - whole;
@@ -608,7 +754,10 @@ impl Cursor {
         } else {
             1.0 + a
         };
-        Some(self.epoch + (whole + next_phase) * BLINK_PERIOD)
+        let next = self.blink_origin + (whole + next_phase) * BLINK_PERIOD;
+        // The stop is itself a transition — the caret has to be drawn solid once when the
+        // blink gives up, or it can freeze in an off phase.
+        Some(next.min(stop_at))
     }
 }
 
@@ -657,9 +806,7 @@ mod tests {
         let mut c = Clock::new(0.0);
         for t in [0.0, 1.0, 3600.0, 86_400.0, 172_800.0] {
             c.tick(t);
-            let b = c.blink_phase();
             let r = c.breath_phase();
-            assert!((0.0..1.0).contains(&b), "blink phase {b} at t={t}");
             assert!((0.0..1.0).contains(&r), "breath phase {r} at t={t}");
         }
     }
@@ -670,7 +817,7 @@ mod tests {
         c.move_to(10, 5);
         // ~40 ms to settle at 26/s; step 60 Hz frames.
         for i in 0..30 {
-            c.update(f64::from(i) / 60.0, 1.0 / 60.0, 0.0, false);
+            c.update(f64::from(i) / 60.0, 1.0 / 60.0, false);
         }
         assert_eq!(c.position(), [10.0, 5.0], "cursor did not settle exactly");
     }
@@ -679,7 +826,7 @@ mod tests {
     fn the_cursor_is_still_moving_one_frame_in() {
         let mut c = Cursor::new();
         c.move_to(10, 0);
-        c.update(0.0, 1.0 / 60.0, 0.0, false);
+        c.update(0.0, 1.0 / 60.0, false);
         let x = c.position()[0];
         assert!(x > 0.0 && x < 10.0, "expected mid-flight, got {x}");
     }
@@ -691,7 +838,7 @@ mod tests {
         let mut c = Cursor::new();
         c.set_variant(CursorMotion::Snap, 1.0);
         c.move_to(10, 5);
-        c.update(0.0, 1.0 / 60.0, 0.0, false);
+        c.update(0.0, 1.0 / 60.0, false);
         assert_eq!(c.position(), [10.0, 5.0]);
     }
 
@@ -715,7 +862,7 @@ mod tests {
             let mut c = Cursor::new();
             c.set_variant(variant, 1.0);
             c.move_to(1, 0);
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
             let x = c.position()[0];
             assert!(
                 x > 0.0 && x < 1.0,
@@ -728,8 +875,57 @@ mod tests {
         let mut snap = Cursor::new();
         snap.set_variant(CursorMotion::Snap, 1.0);
         snap.move_to(1, 0);
-        snap.update(0.0, 1.0 / 60.0, 0.0, false);
+        snap.update(0.0, 1.0 / 60.0, false);
         assert_eq!(snap.position()[0], 1.0);
+    }
+
+    /// §4 and §10: "Travel never exceeds ~180 ms, even wrapping across 200 columns."
+    ///
+    /// A fixed-rate chase cannot satisfy that — its settle time grows with the log of the
+    /// distance — so the rate is sized from the distance at retarget. Short hops must keep
+    /// the design's own 26/s, which the neighbouring tests pin.
+    #[test]
+    fn a_long_wrap_still_lands_inside_the_travel_cap() {
+        for distance in [40u16, 200, 500] {
+            let mut c = Cursor::new();
+            c.set_variant(CursorMotion::Ease, 1.0);
+            c.move_to(distance, 0);
+            let dt = 1.0 / 120.0;
+            let mut now = 0.0;
+            while now < CURSOR_TRAVEL_CAP {
+                now += dt;
+                c.update(now, dt, false);
+            }
+            let remaining = f64::from(distance) - c.position()[0];
+            assert!(
+                remaining <= CURSOR_ARRIVED * 1.5,
+                "a {distance}-column jump was still {remaining} cells short after 180 ms"
+            );
+        }
+    }
+
+    /// §4.5's law is `1 + |v| / 900` on **points** per second. Integrating in cells and
+    /// keeping the 900 makes the stretch 5.4x too strong, which pins every ordinary
+    /// keystroke move at the clamp — the caret is then permanently stretched rather than
+    /// stretching with speed.
+    #[test]
+    fn squash_follows_the_design_law_rather_than_pinning_at_the_clamp() {
+        let mut c = Cursor::new();
+        c.set_variant(CursorMotion::Squash, 1.0);
+        c.move_to(1, 0);
+        let dt = 1.0 / 60.0;
+        let mut peak = 1.0_f64;
+        let mut now = 0.0;
+        for _ in 0..12 {
+            now += dt;
+            c.update(now, dt, false);
+            peak = peak.max(c.squash(true).0);
+        }
+        assert!(peak > 1.0, "a one-column move did not stretch the caret at all");
+        assert!(
+            peak < SQUASH_MAX_THIN,
+            "an ordinary keystroke pinned the caret at its {SQUASH_MAX_THIN} clamp ({peak})"
+        );
     }
 
     /// §9: at Duration 0 every row is `off`, so even an easing variant must land at once.
@@ -746,17 +942,38 @@ mod tests {
             let mut c = Cursor::new();
             c.set_variant(variant, 0.0);
             c.move_to(10, 5);
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
             assert_eq!(c.position(), [10.0, 5.0], "{variant:?} did not honour Duration 0");
         }
     }
 
+    /// Drives a caret along a straight line at a fixed **cells per second**, on a real
+    /// clock. The trailing variants are functions of wall time, so a test that holds
+    /// `now` at zero hands them no history and measures nothing.
+    fn sweep(variant: CursorMotion, dt: f64, seconds: f64) -> Cursor {
+        const CELLS_PER_SECOND: f64 = 240.0;
+        let mut c = Cursor::new();
+        c.set_variant(variant, 1.0);
+        c.set_epoch(0.0);
+        let mut now = 0.0;
+        while now < seconds {
+            now += dt;
+            c.move_to((now * CELLS_PER_SECOND) as u16, 0);
+            c.update(now, dt, false);
+        }
+        c
+    }
+
+    /// The span the trail covers, in cells behind the caret.
+    fn trail_span(c: &Cursor) -> f64 {
+        c.trail()
+            .first()
+            .map_or(0.0, |(oldest, _)| c.position()[0] - oldest[0])
+    }
+
     #[test]
     fn duration_zero_clears_cursor_body_and_trail_effects() {
-        let mut phosphor = Cursor::new();
-        phosphor.set_variant(CursorMotion::Phosphor, 1.0);
-        phosphor.move_to(20, 0);
-        phosphor.update(0.0, 1.0 / 60.0, 0.0, false);
+        let mut phosphor = sweep(CursorMotion::Phosphor, 1.0 / 60.0, 0.2);
         assert!(!phosphor.trail().is_empty(), "the test did not create a trail");
         phosphor.set_variant(CursorMotion::Phosphor, 0.0);
         assert!(phosphor.trail().is_empty(), "Duration 0 left phosphor ghosts");
@@ -765,7 +982,7 @@ mod tests {
         let mut squash = Cursor::new();
         squash.set_variant(CursorMotion::Squash, 1.0);
         squash.move_to(200, 0);
-        squash.update(0.0, 1.0 / 60.0, 0.0, false);
+        squash.update(0.0, 1.0 / 60.0, false);
         assert!(squash.squash(false).0 > 1.0);
         squash.set_variant(CursorMotion::Squash, 0.0);
         assert_eq!(squash.squash(false), (1.0, 1.0));
@@ -779,7 +996,7 @@ mod tests {
         c.set_variant(CursorMotion::Spring, 1.0);
         c.move_to(1, 0);
         for _ in 0..240 {
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
             assert!(
                 c.position()[0] <= 1.0 + 1e-9,
                 "a one-column move overshot to {}",
@@ -793,7 +1010,7 @@ mod tests {
         c.move_to(40, 0);
         let mut overshot = false;
         for _ in 0..240 {
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
             overshot |= c.position()[0] > 40.0;
         }
         assert!(overshot, "a forty-column spring never overshot");
@@ -807,7 +1024,7 @@ mod tests {
             c.set_variant(CursorMotion::Spring, scale);
             c.move_to(40, 0);
             for _ in 0..6 {
-                c.update(0.0, 1.0 / 60.0, 0.0, false);
+                c.update(0.0, 1.0 / 60.0, false);
             }
             c.position()[0]
         };
@@ -827,8 +1044,8 @@ mod tests {
         ease.set_variant(CursorMotion::Ease, 1.0);
         ease.move_to(4, 3);
         for _ in 0..10 {
-            short.update(0.0, 1.0 / 60.0, 0.0, false);
-            ease.update(0.0, 1.0 / 60.0, 0.0, false);
+            short.update(0.0, 1.0 / 60.0, false);
+            ease.update(0.0, 1.0 / 60.0, false);
         }
         assert_eq!(short.position(), ease.position(), "short Arc diverged from Ease");
 
@@ -837,7 +1054,7 @@ mod tests {
         long.move_to(60, 3);
         let mut bowed = false;
         for _ in 0..240 {
-            long.update(0.0, 1.0 / 60.0, 0.0, false);
+            long.update(0.0, 1.0 / 60.0, false);
             bowed |= long.position()[1] < 3.0 - 0.05;
         }
         assert!(bowed, "a sixty-column Arc never left the straight line");
@@ -854,8 +1071,8 @@ mod tests {
         ease.move_to(60, 3);
 
         for _ in 0..120 {
-            arc.update(0.0, 1.0 / 120.0, 0.0, false);
-            ease.update(0.0, 1.0 / 120.0, 0.0, false);
+            arc.update(0.0, 1.0 / 120.0, false);
+            ease.update(0.0, 1.0 / 120.0, false);
             let bow = ease.position()[1] - arc.position()[1];
             assert!(
                 (-1e-9..=0.350_001).contains(&bow),
@@ -865,24 +1082,48 @@ mod tests {
     }
 
     /// §5 and §10: `Phosphor` decays on time, not on frames — the trail must be the same
-    /// length after the same elapsed time at 60 Hz and at 120 Hz.
+    /// **length** after the same elapsed time at 60 Hz and at 120 Hz.
+    ///
+    /// Counting instances is not that test: an eight-entry per-frame ring holds eight
+    /// either way while covering half the wall time on a 120 Hz display, which is exactly
+    /// the defect §4.6 forbids. The measurement is how far behind the caret the oldest
+    /// ghost sits.
     #[test]
     fn phosphor_decays_on_time_not_on_frames() {
-        let tail_after = |steps: u32, dt: f64| {
-            let mut c = Cursor::new();
-            c.set_variant(CursorMotion::Phosphor, 1.0);
-            c.move_to(40, 0);
-            for _ in 0..steps {
-                c.update(0.0, dt, 0.0, false);
-            }
-            c.trail().len()
-        };
-        let at_60 = tail_after(30, 1.0 / 60.0);
-        let at_120 = tail_after(60, 1.0 / 120.0);
+        let at_60 = trail_span(&sweep(CursorMotion::Phosphor, 1.0 / 60.0, 0.5));
+        let at_120 = trail_span(&sweep(CursorMotion::Phosphor, 1.0 / 120.0, 0.5));
+        assert!(at_60 > 1.0, "the trail was empty at 60 Hz");
         assert!(
-            at_60.abs_diff(at_120) <= 1,
-            "the trail was {at_60} at 60 Hz but {at_120} at 120 Hz over the same half second"
+            (at_60 - at_120).abs() / at_60 < 0.1,
+            "the trail spanned {at_60} cells at 60 Hz but {at_120} at 120 Hz"
         );
+    }
+
+    /// §4.4's `Smear` has the same failure mode, and had it: its ghosts were spread over
+    /// the distance covered since the **previous frame**, so the whole trail was one
+    /// frame long — half as long at 120 Hz, and a smudge rather than a smear at any rate.
+    #[test]
+    fn smear_spans_the_path_travelled_not_one_frame() {
+        let at_60 = sweep(CursorMotion::Smear, 1.0 / 60.0, 0.5);
+        let at_120 = sweep(CursorMotion::Smear, 1.0 / 120.0, 0.5);
+        let span_60 = trail_span(&at_60);
+        let span_120 = trail_span(&at_120);
+
+        assert_eq!(at_60.trail().len(), SMEAR_GHOSTS, "§4.4 draws six ghosts");
+        // §4.4's oldest ghost lags `1.4 · 6` prototype frames — ~140 ms, which at this
+        // sweep's 240 cells/s is ~34 cells. One frame of travel is four.
+        assert!(span_60 > 20.0, "the trail spanned only {span_60} cells");
+        assert!(
+            (span_60 - span_120).abs() / span_60 < 0.1,
+            "the trail spanned {span_60} cells at 60 Hz but {span_120} at 120 Hz"
+        );
+
+        // §4.4: "Alpha is gated on velocity, so a stationary caret has no trail at all."
+        let mut parked = at_60;
+        for i in 0..30 {
+            parked.update(0.5 + f64::from(i) / 60.0, 1.0 / 60.0, false);
+        }
+        assert!(parked.trail().is_empty(), "a parked caret kept its smear");
     }
 
     /// §5: a 1.9x stretched 2.5 pt bar is a line across the row, so thin carets clamp to
@@ -892,7 +1133,7 @@ mod tests {
         let mut c = Cursor::new();
         c.set_variant(CursorMotion::Squash, 1.0);
         c.move_to(200, 0);
-        c.update(0.0, 1.0 / 60.0, 0.0, false);
+        c.update(0.0, 1.0 / 60.0, false);
 
         let (along_block, across_block) = c.squash(false);
         let (along_thin, across_thin) = c.squash(true);
@@ -907,7 +1148,7 @@ mod tests {
         let mut ease = Cursor::new();
         ease.set_variant(CursorMotion::Ease, 1.0);
         ease.move_to(200, 0);
-        ease.update(0.0, 1.0 / 60.0, 0.0, false);
+        ease.update(0.0, 1.0 / 60.0, false);
         assert_eq!(ease.squash(false), (1.0, 1.0));
     }
 
@@ -921,7 +1162,7 @@ mod tests {
 
         let mut widest = 0.0_f64;
         for _ in 0..60 {
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
             if let Some((left, width)) = c.warp_span() {
                 widest = widest.max(width);
                 assert!(left >= -1e-9 && left <= 20.0 + 1e-9, "span left at {left}");
@@ -935,7 +1176,7 @@ mod tests {
         let mut ease = Cursor::new();
         ease.set_variant(CursorMotion::Ease, 1.0);
         ease.move_to(20, 0);
-        ease.update(0.0, 1.0 / 60.0, 0.0, false);
+        ease.update(0.0, 1.0 / 60.0, false);
         assert_eq!(ease.warp_span(), None);
     }
 
@@ -951,7 +1192,7 @@ mod tests {
         let mut seen_old = false;
         let mut seen_new = false;
         for _ in 0..30 {
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
             if let Some((left, width, alpha)) = c.beam() {
                 peak = peak.max(alpha);
                 assert!((left - 0.0).abs() < 1e-9, "the beam did not start at the origin");
@@ -972,7 +1213,7 @@ mod tests {
         let mut ease = Cursor::new();
         ease.set_variant(CursorMotion::Ease, 1.0);
         ease.move_to(30, 0);
-        ease.update(0.0, 1.0 / 60.0, 0.0, false);
+        ease.update(0.0, 1.0 / 60.0, false);
         assert_eq!(ease.beam(), None);
         assert_eq!(ease.caret_alpha(), 1.0);
     }
@@ -985,11 +1226,11 @@ mod tests {
         c.set_variant(CursorMotion::Spring, 1.0);
         c.move_to(40, 0);
         for _ in 0..6 {
-            c.update(0.0, 1.0 / 60.0, 0.0, false);
+            c.update(0.0, 1.0 / 60.0, false);
         }
         let mid = c.position();
         c.set_variant(CursorMotion::Ease, 1.0);
-        c.update(0.0, 1.0 / 60.0, 0.0, false);
+        c.update(0.0, 1.0 / 60.0, false);
         let after = c.position();
         assert!(
             (after[0] - mid[0]).abs() < 4.0,
@@ -1001,18 +1242,63 @@ mod tests {
     fn the_cursor_stays_solid_while_typing() {
         let mut c = Cursor::new();
         c.note_keystroke(100.0);
-        // A blink phase that would otherwise hide the caret.
-        let hidden_phase = 0.75_f32;
-        c.update(100.1, 0.016, hidden_phase, true);
+        c.update(100.1, 0.016, true);
         assert!(c.visible(), "caret blinked within 500 ms of a keystroke");
-        c.update(100.9, 0.016, hidden_phase, true);
+        // `sin(t / 0.290) > -0.35` first goes false just past a second, measured from the
+        // keystroke — which is the point of §5.4's reset.
+        c.update(101.2, 0.016, true);
         assert!(!c.visible(), "caret should resume blinking after 500 ms");
+    }
+
+    /// §5.4: "Reset the phase on every keystroke and every retarget. A caret that blinks
+    /// off mid-type reads as dropped input." A free-running phase could be anywhere when
+    /// suppression lifts, so the first thing the user sees after typing stops has to be
+    /// a solid caret, not whatever the global clock is doing.
+    #[test]
+    fn a_keystroke_restarts_the_blink_waveform() {
+        let mut c = Cursor::new();
+        c.set_epoch(0.0);
+        // Park at a moment the free-running waveform has the caret hidden.
+        let hidden = 1.2;
+        c.update(hidden, 0.016, true);
+        assert!(!c.visible(), "the test did not pick a hidden phase");
+
+        c.note_keystroke(hidden);
+        // Just past suppression: the waveform restarted at the keystroke, so this is the
+        // on-phase however far into the old cycle the keystroke landed.
+        c.update(hidden + BLINK_SUPPRESS + 0.01, 0.016, true);
+        assert!(c.visible(), "the blink phase did not restart on the keystroke");
+    }
+
+    /// §5.4: "Stop the blink entirely … after ~10 s idle." Until it does, the pacer has
+    /// an unbounded schedule and an unattended terminal never reaches zero frames.
+    #[test]
+    fn the_blink_stops_after_ten_idle_seconds() {
+        let mut c = Cursor::new();
+        c.set_epoch(0.0);
+        c.note_keystroke(1.0);
+        assert!(
+            c.next_blink_transition(2.0, true).is_some(),
+            "the blink stopped while the caret was still fresh"
+        );
+
+        c.update(1.0 + BLINK_IDLE_STOP + 0.1, 0.016, true);
+        assert!(c.visible(), "the idle caret was left in an off phase");
+        assert_eq!(
+            c.next_blink_transition(1.0 + BLINK_IDLE_STOP + 0.1, true),
+            None,
+            "an idle caret kept scheduling wakeups"
+        );
+
+        // And typing brings it back.
+        c.note_keystroke(100.0);
+        assert!(c.next_blink_transition(100.0, true).is_some());
     }
 
     #[test]
     fn disabling_blink_keeps_the_caret_solid() {
         let mut c = Cursor::new();
-        c.update(1000.0, 0.016, 0.75, false);
+        c.update(1000.0, 0.016, false);
         assert!(c.visible());
     }
 }

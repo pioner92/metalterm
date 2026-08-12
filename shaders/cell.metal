@@ -9,6 +9,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// §4's table, shared with `uitext.metal` — see the header for why it is not in either.
+#include "keypress.h"
+
 struct Uniforms {
     float2 viewport;     // device pixels
     float  padX;         // device pixels, left grid inset
@@ -68,6 +71,17 @@ struct Uniforms {
     uint   newRowsMs;       // the batch that brought them
     uint   commitBlock;     // C event's block; semanticBlock may already be the next prompt
     float  reflowP;         // EFFECTS §9 settle, eased; 1.0 when nothing is settling
+    // §4's Keypress, for input a *program* draws — a TUI's own prompt is bytes from the
+    // PTY, so its characters live in grid cells and nowhere else. The renderer decides
+    // which batch was a keystroke echo, exactly as `DECAY.md`'s removal is decided by the
+    // physical key rather than by the surface; the shader only matches the pair.
+    uint   typedRow;        // ~0u when no batch is a keystroke echo
+    // The run of cells the caret has stepped off, at most §1.2's eight. Each animates on
+    // its own `birthMs`, which is what makes `Heat` carry a gradient along the line and
+    // `Extrude` stack into one motion instead of eight independent ones.
+    uint   typedColFrom;
+    uint   typedColTo;
+    uint   typedMs;         // the oldest batch in the run; younger cells are in it too
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -135,21 +149,6 @@ constant uint NL_GLOW    = 4u;
 constant uint NL_FOCUS   = 5u;
 constant uint NL_RECEDE  = 6u;
 
-// MOTION_SETTINGS §4, Keypress. Matches `variants::Keypress`.
-constant uint KP_OFF     = 0u;
-constant uint KP_FADE    = 1u;
-constant uint KP_RISE    = 2u;
-constant uint KP_POP     = 3u;
-constant uint KP_EXTRUDE = 4u;
-constant uint KP_HEAT    = 5u;
-// Not one of §4's six. `Keypress.dc.html`'s `echo`, added by request: the glyph appears
-// instantly and a warm copy of itself expands and fades off it.
-constant uint KP_ECHO    = 6u;
-// The remaining three unshipped `Keypress.dc.html` explorations, added by request.
-constant uint KP_DROP    = 7u;
-constant uint KP_INK     = 8u;
-constant uint KP_SQUEEZE = 9u;
-
 // §2's per-variant numbers, at s = 1.
 constant float NL_SLIDE_DURATION   = 0.230;
 constant float NL_SLIDE_RISE       = 14.0;   // device px, before the cell-height clamp
@@ -162,18 +161,6 @@ constant float NL_FOCUS_DURATION   = 0.290;
 constant float NL_RECEDE_DURATION  = 0.220;
 constant float NL_RECEDE_DIP       = 0.32;   // §2: other rows dip 1 → .32 → 1
 constant float NL_RECEDE_WINDOW    = 0.460;
-
-// §4's per-variant numbers, at s = 1.
-// §4: `#ffd0a2`, the link/approval warm. Linearised at use.
-
-// `echo`, verbatim from the exploration: opacity .85 -> 0, scale 1 -> 2.3, over 220 ms,
-// in `#ffb46e`.
-
-// `drop`, `ink`, `squeeze` — the exploration's remaining three, verbatim.
-// The exploration's own `E`, which is a hair off §0.1's `EASE` — kept distinct rather
-// than rounded to it, because these three were authored against this curve.
-constant float4 CURVE_EXPLORATION  = float4(0.2, 0.85, 0.25, 1.0);
-constant float4 CURVE_DROP         = float4(0.3, 1.2, 0.5, 1.0);
 
 // MOTION_SETTINGS §3, Commit. Matches `variants::Commit`.
 constant uint CM_OFF      = 0u;
@@ -405,15 +392,6 @@ static inline Entrance entranceIdentity() {
     e.warm = 0.0;
     e.glow = 0.0;
     return e;
-}
-
-// `cubic-bezier(.3,1.3,.5,1)` in closed form: overshoots, then settles on exactly 1 at
-// p = 1, which is what keeps §0.3's "ends on the lattice" true for `Pop`.
-static inline float easeOutBack(float p) {
-    const float c1 = 1.70158;
-    const float c3 = c1 + 1.0;
-    float q = saturate(p) - 1.0;
-    return 1.0 + c3 * q * q * q + c1 * q * q;
 }
 
 /// §2: the feed translate is the scroll animator's and runs in every variant including
@@ -1010,8 +988,10 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     float revealScale = (ri.packed & RF_OUTPUT) ? clamp(U.revealScale, 0.24, 1.0) : 1.0;
 
-    // Which Motion row owns this cell's arrival, and there is only one left that can:
-    // §2's New line. §4's Keypress belongs to typed input, which is drawn by the dock.
+    // Which Motion row owns this cell's arrival. Two can: §2's New line for a row the
+    // output gained, and §4's Keypress for a character the user typed into a screen a
+    // *program* is drawing — a TUI's own prompt is PTY bytes, so its input has no cells
+    // but these. Which is which is decided on the CPU and arrives as a matched pair.
     //
     // `arrived` is an *event*, not a diff. It used to be `MORPH_SHORT` — "this cell
     // position held content before" — which reads as typed input only by accident: on
@@ -1036,6 +1016,21 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float commitAge = ageSeconds(U, U.commitMs);
     bool committing = commitOwnsRow(U, ri, commitAge, s);
 
+    // §4: this cell holds a character the user just typed into a screen the program is
+    // drawing itself. The renderer matches the physical key to the batch it echoed and
+    // hands over the exact cells the caret stepped off — an Ink-style app re-renders its
+    // whole frame per keystroke, so "the batch was small" is not a usable test, while
+    // "the cells the caret just left, no older than the run" is the typed characters by
+    // construction.
+    //
+    // The age test rather than an equality on `birthMs`: the run holds up to eight
+    // characters with eight different births, and a cell that was already there when the
+    // run started is *older* than its floor. Both sides are wrapping subtractions, so
+    // this stays exact across the 49-day clock wrap.
+    bool typed = row == U.typedRow
+        && col >= U.typedColFrom && col <= U.typedColTo
+        && (U.timeMs - ci.birthMs) <= (U.timeMs - U.typedMs);
+
     float shear = 0.0;
     Entrance e = entranceIdentity();
 
@@ -1043,6 +1038,22 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         // Commit owns every row already present in this block for the length of the
         // flight, so New line cannot compose a second transform onto the result.
         e = commitEntrance(U, commitAge, col, s, shear);
+    } else if (typed && s > 0.0) {
+        // §8: Keypress and New line never compose — a character that both arrives with
+        // its row and lands under the caret tells two stories about where it came from.
+        // Typed wins, because it is the one the user caused.
+        //
+        // `Echo` is the one chip that does nothing here: its ghost is a *second instance*
+        // of the glyph (§2.2), the dock draws it as one extra `UiGlyphInstance`, and this
+        // pass has no per-cell extra-instance path — the doubled draw that used to
+        // provide one was removed with the rest of §4. Echo therefore stays a dock
+        // effect; every other variant runs on both surfaces.
+        KeypressEntrance k = keypressEntrance(U.keypressVariant, age, s, U.cellW, U.cellH);
+        e.alpha = k.alpha;
+        e.offset = k.offset;
+        e.scale = k.scale;
+        e.anchor = k.anchor;
+        e.warm = k.warm;
     } else if (arrived && s > 0.0) {
         e = newLineEntrance(U, age, col, s, revealScale);
     }
@@ -1070,6 +1081,10 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         && (U.flagsMask & FX_MORPH)
         && rowAnimates
         && !committing   // a row in flight is being carried, not re-resolved
+        // §2.3: "Pick one per surface and do not stack them: a typed character that both
+        // scrambles and pops reads as a glitch." `morph` is the *output* arrival; a cell
+        // the user typed has the input one.
+        && !typed
         && s > 0.0
         && age < morphEnd * s;
 
@@ -1157,8 +1172,12 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (ci.flags & CF_DIM) {
         fg.a *= DIM_ALPHA;
     }
-    // No `warm` here any more: §4 `Heat` was the only thing that set it, and §4 now runs
-    // in the UI text pass where the input is drawn. Nothing in this file writes it.
+    // §4 `Heat`: `#ffd0a2` → the cell's own colour, held for the first 20 % and eased
+    // out over 460 ms. Mixed in linear, like the UI pass does, so the two surfaces reach
+    // the same hue at the same age. Only a typed cell ever sets it.
+    if (e.warm > 0.0) {
+        fg.rgb = mix(fg.rgb, srgbToLinear(KP_HEAT_COLOR), e.warm);
+    }
     float depth = semanticDepth(U, ri);
     if (depth > 0.0) {
         alpha *= max(0.58, 1.0 - depth * 0.14);

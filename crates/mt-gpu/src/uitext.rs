@@ -62,6 +62,14 @@ pub struct UiTextUniforms {
     pub duration_scale: f32,
     /// One character's advance in the surface being drawn, for `Extrude`.
     pub cell_w: f32,
+    /// The surface's row height, for the vertical variants.
+    ///
+    /// `Rise` and `Drop` are authored as `+5 px` and `−7 px` against the prototype's
+    /// 24 px row (`INPUT_MOTION.md` §1.1). Sending them to the shader as literal device
+    /// pixels made them half the designed height on a 2x display and a different height
+    /// again at every font size; as a fraction of the row they are the same gesture
+    /// everywhere.
+    pub row_h: f32,
 }
 
 impl UiTextUniforms {
@@ -73,15 +81,23 @@ impl UiTextUniforms {
             keypress_variant: 0,
             duration_scale: 1.0,
             cell_w: 0.0,
+            row_h: 0.0,
         }
     }
 
     /// §4's chip and the surface's own cell, for the run carrying [`ui_anim::KEYPRESS`].
     #[must_use]
-    pub fn with_keypress(mut self, variant: u32, duration_scale: f32, cell_w: f64) -> Self {
+    pub fn with_keypress(
+        mut self,
+        variant: u32,
+        duration_scale: f32,
+        cell_w: f64,
+        row_h: f64,
+    ) -> Self {
         self.keypress_variant = variant;
         self.duration_scale = duration_scale;
         self.cell_w = cell_w as f32;
+        self.row_h = row_h as f32;
         self
     }
 }

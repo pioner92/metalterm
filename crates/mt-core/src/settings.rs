@@ -367,7 +367,9 @@ impl Field {
             Self::Keypress => "per-glyph arrival while you type",
             Self::CursorMotion => "caret between cells",
             Self::AgentLight => "thinking \u{b7} approval \u{b7} running",
-            Self::DecayMode => "deleting a glyph \u{b7} clearing a line",
+            // Not "clearing a line" any more: the row lists the character-scale modes,
+            // and a line leaving the buffer is the application's removal, not the user's.
+            Self::DecayMode => "the glyph you delete with Backspace",
             // §9 wants the cost said once: past ~320 ms it reads as slow at 120 Hz.
             Self::Duration => "multiplier on every duration",
             Self::ReduceMotion => "follow the system setting",
@@ -679,6 +681,15 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("rails"),
             text("ticks"),
         ],
+        // `DECAY.md` §1.1's character-scale modes, and only those: this row governs the
+        // glyph a **user** deletes with Backspace. The six grid-scale modes — `reverse`,
+        // `sweep`, `drain`, `dissolve`, `collapse`, `gravity` — answer a different
+        // question, the *application* removing a row or a screen (`CSI M`, `del`,
+        // `clear`), and §1.1 is explicit that the two halves are not alternatives to each
+        // other: a per-column front or a height collapse run on one cell is "a light show
+        // on every Backspace". The six are still parsed and still in the shader, but this
+        // build has no line-scale removal pass to trigger them — they are reserved for
+        // §3's, not hidden behind another row.
         Field::DecayMode => vec![
             text("auto"),
             text("iris"),
@@ -688,13 +699,7 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("unravel"),
             text("recede"),
             text("sublime"),
-            text("reverse"),
-            text("sweep"),
-            text("drain"),
-            text("dissolve"),
             text("shatter"),
-            text("collapse"),
-            text("gravity"),
         ],
         Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
         Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
@@ -1301,7 +1306,7 @@ favourite = \"a value this build has never heard of\"
                     let choices = choices(field);
                     assert!(!choices.is_empty(), "{field:?} is a chip row with no chips");
                     // Not §4's seven-chip cap: `Keypress` carries ten and `DecayMode`
-                    // fifteen, both deliberately and both noted where they are declared.
+                    // nine, both deliberately and both noted where they are declared.
                     // What must hold is that a chip's value identifies it — a duplicate
                     // would make the selected chip ambiguous and `format_value` pick the
                     // first of the two.

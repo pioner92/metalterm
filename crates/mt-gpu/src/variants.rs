@@ -134,6 +134,55 @@ variant!(Decay, Auto, {
 });
 
 impl Decay {
+    /// Whether this mode removes **one glyph**, which is the only thing a user's
+    /// Backspace ever removes (`DECAY.md` §1.1).
+    ///
+    /// The list splits in two and the halves are not stylistic alternatives: the
+    /// character modes answer "the user deleted a character", the grid modes answer "the
+    /// application deleted a row or a screen" — `CSI M`, `del`, `clear`. A grid mode
+    /// applied to a single Backspace is a per-column front, stagger or noise threshold
+    /// with `n = 1` to run across, so it degenerates into a light show on one cell, and
+    /// `collapse`/`gravity` additionally want to take a row's *height* away, which §1.1
+    /// forbids at character scale outright.
+    ///
+    /// The Erase row therefore offers these and only these. The six grid modes are still
+    /// in the enum, in the shader and in `DecayPool`, but **nothing triggers them**: this
+    /// build has no line-scale removal pass, so `CSI M`, `del` and `clear` do not spawn
+    /// decay at all. They are parsed and kept so a settings file naming one survives a
+    /// round trip, and they are ready for the pass `DECAY.md` §3 describes — they are not
+    /// reachable today.
+    #[must_use]
+    pub const fn is_character_scale(self) -> bool {
+        matches!(
+            self,
+            Self::Auto
+                | Self::Iris
+                | Self::Undertow
+                | Self::Echo
+                | Self::Bleed
+                | Self::Unravel
+                | Self::Recede
+                | Self::Sublime
+                // §5: the one mode in both scales, and the only one with a particle pool.
+                | Self::Shatter
+        )
+    }
+
+    /// This mode if it can remove a single glyph, and the row's default if it cannot.
+    ///
+    /// A settings file written before the Erase row was narrowed can still name a grid
+    /// mode, and so can one edited by hand (`SETTINGS.md` §7 keeps unknown values rather
+    /// than rejecting the file). Resolving here means the *input* path cannot run one
+    /// whatever the file says.
+    #[must_use]
+    pub const fn for_one_glyph(self) -> Self {
+        if self.is_character_scale() {
+            self
+        } else {
+            Self::Auto
+        }
+    }
+
     #[must_use]
     pub const fn duration_seconds(self) -> f32 {
         match self {
@@ -162,6 +211,65 @@ impl Decay {
             Self::Sublime => 11,
             Self::Shatter => 15,
             _ => 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod decay_scale_tests {
+    use super::Decay;
+
+    /// `DECAY.md` §1.1: the six grid-scale modes answer the *application* removing a row
+    /// or a screen. Offering them for a Backspace put a per-column front, a noise
+    /// threshold or a height collapse on one cell — "a light show on every Backspace",
+    /// and in `collapse`'s and `gravity`'s case a row-layout change the character scale
+    /// is not allowed to make at all.
+    #[test]
+    fn a_single_glyph_never_takes_a_grid_scale_mode() {
+        for mode in [
+            Decay::Reverse,
+            Decay::Sweep,
+            Decay::Drain,
+            Decay::Dissolve,
+            Decay::Collapse,
+            Decay::Gravity,
+        ] {
+            assert!(!mode.is_character_scale(), "{mode:?} is a grid-scale mode");
+            assert_eq!(
+                mode.for_one_glyph(),
+                Decay::Auto,
+                "{mode:?} reached a one-glyph deletion"
+            );
+        }
+
+        // §4's seven, and §5's `shatter` which is in both scales, are left alone.
+        for mode in [
+            Decay::Auto,
+            Decay::Iris,
+            Decay::Undertow,
+            Decay::Echo,
+            Decay::Bleed,
+            Decay::Unravel,
+            Decay::Recede,
+            Decay::Sublime,
+            Decay::Shatter,
+        ] {
+            assert!(mode.is_character_scale(), "{mode:?} is a character-scale mode");
+            assert_eq!(mode.for_one_glyph(), mode);
+        }
+    }
+
+    /// And the Erase row offers exactly those — a chip the input path would silently
+    /// refuse is worse than no chip.
+    #[test]
+    fn the_erase_row_lists_only_what_a_backspace_can_run() {
+        for (_, value) in mt_core::settings::choices(mt_core::Field::DecayMode) {
+            let chip = value.as_text().expect("a chip that is not text");
+            let mode = Decay::parse(chip);
+            assert!(
+                mode.is_character_scale(),
+                "the Erase row offers {chip}, which no Backspace can run"
+            );
         }
     }
 }
