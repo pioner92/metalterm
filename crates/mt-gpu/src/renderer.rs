@@ -720,6 +720,10 @@ pub struct Renderer {
     /// the settle ends, so the steady-state cost is an empty `Vec` and one compare.
     settle: Settle,
     settle_start: Option<f64>,
+    /// `EFFECTS` §9's "where each row was before the rewrap" ys, reused every
+    /// `build_row_infos_into` call during the settle window rather than allocated fresh —
+    /// same idiom as `changed_rows_scratch`/`deletions_scratch` below.
+    settle_ys_scratch: Vec<f32>,
     clock: Clock,
     cursor: Cursor,
     /// False only during the gap between spawning the PTY and receiving its first
@@ -791,6 +795,9 @@ pub struct Renderer {
     /// sides — still repaints the path text; `git_status`'s own equality check alone
     /// cannot see that.
     status_bar_cwd: String,
+    /// Caches the git branch/counts run `draw_status_bar` draws — see
+    /// `elements::statusbar::StatusBarCache`.
+    status_bar_cache: crate::elements::statusbar::StatusBarCache,
     /// Set whenever something the always-on chrome draws has changed — a new git status,
     /// a new `cwd`, a new line-editor buffer, a resize, or a theme change — and cleared
     /// once `rebuild_overlay_layer` has redrawn it. Kept separate from `top_generation`
@@ -990,6 +997,7 @@ impl Renderer {
             pty_resize_pending: true,
             settle: Settle::default(),
             settle_start: None,
+            settle_ys_scratch: Vec::new(),
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             cursor_source_ready: false,
@@ -1020,6 +1028,7 @@ impl Renderer {
             git_watcher: mt_core::GitStatusWatcher::new(),
             git_status: mt_core::GitStatus::default(),
             status_bar_cwd: String::new(),
+            status_bar_cache: crate::elements::statusbar::StatusBarCache::default(),
             chrome_dirty: true,
             dock_revision: 0,
             dock_geometry: None,
@@ -2978,7 +2987,7 @@ impl Renderer {
         self.chrome_dirty = true;
     }
 
-    fn build_row_infos(&self) -> Vec<RowInfo> {
+    fn build_row_infos(&mut self) -> Vec<RowInfo> {
         let mut rows = Vec::new();
         self.build_row_infos_into(&mut rows);
         rows
@@ -3016,7 +3025,7 @@ impl Renderer {
     /// On the smooth-scroll path this is the whole per-event cost, so it allocates
     /// nothing: the buffer is lent by the caller and the fold bookkeeping reuses a
     /// scratch set rather than building one each time.
-    fn build_row_infos_into(&self, rows: &mut Vec<RowInfo>) {
+    fn build_row_infos_into(&mut self, rows: &mut Vec<RowInfo>) {
         match self.session.as_ref() {
             Some(session) => self.layout.write_row_infos_from(session, rows),
             None => {
@@ -3072,7 +3081,9 @@ impl Renderer {
         // Rows are left reporting their own y when nothing is settling and when the row
         // came from history, so the shader's lerp moves them nowhere.
         if self.settle_start.is_some() {
-            let ys: Vec<f32> = rows.iter().map(|row| row.y).collect();
+            let mut ys = std::mem::take(&mut self.settle_ys_scratch);
+            ys.clear();
+            ys.extend(rows.iter().map(|row| row.y));
             for (index, row) in rows.iter_mut().enumerate() {
                 let previous = self
                     .settle
@@ -3083,6 +3094,7 @@ impl Renderer {
                     .and_then(|p| ys.get(usize::from(p)).copied());
                 row.prev_y = previous.unwrap_or(row.y);
             }
+            self.settle_ys_scratch = ys;
         } else {
             for row in rows.iter_mut() {
                 row.prev_y = row.y;
@@ -4319,7 +4331,7 @@ impl Renderer {
         .with_device_scale(self.layout.scale)
         .with_zoom(self.layout.ui_scale);
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        crate::elements::statusbar::draw(&mut kit, rect, &model);
+        crate::elements::statusbar::draw(&mut kit, rect, &model, &mut self.status_bar_cache);
     }
 
     /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the settings
@@ -7067,6 +7079,55 @@ mod tests {
         renderer.motion_enabled = false;
         renderer.resize(600.0, 700.0, 2.0);
         assert!(renderer.settle_start.is_none());
+    }
+
+    /// `EFFECTS` §9's settle branch used to `collect()` a fresh `Vec<f32>` on every
+    /// `build_row_infos_into` call during the ~420 ms settle window. It should instead
+    /// reuse `settle_ys_scratch`, the same `take`/`clear`/refill idiom
+    /// `changed_rows_scratch` and `deletions_scratch` already use in this file.
+    ///
+    /// A plain before/after `capacity()` comparison would not catch a regression back to
+    /// `collect()`: a fresh Vec sized to the same row count reports the same capacity
+    /// number every call. Seeding the scratch field with a capacity no row count would
+    /// ever reach, and asserting it survives two rebuilds, only holds if the field is the
+    /// actual buffer being written into — not a same-sized stand-in allocated beside it.
+    #[test]
+    fn settle_row_rebuild_does_not_grow_the_scratch_buffer_across_calls() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        // Arms the settle branch directly — the scratch buffer's reuse behaviour does not
+        // depend on how the settle started, only on `settle_start` being armed.
+        renderer.settle_start = Some(0.0);
+
+        const SEEDED_CAPACITY: usize = 100_000;
+        renderer.settle_ys_scratch = Vec::with_capacity(SEEDED_CAPACITY);
+
+        let mut rows = Vec::new();
+        renderer.build_row_infos_into(&mut rows);
+        assert!(!rows.is_empty(), "resize produced no rows to settle");
+        assert_eq!(
+            renderer.settle_ys_scratch.len(),
+            rows.len(),
+            "the scratch field was not actually written — is it still read from?"
+        );
+        assert!(
+            renderer.settle_ys_scratch.capacity() >= SEEDED_CAPACITY,
+            "the seeded buffer was replaced rather than reused"
+        );
+
+        renderer.build_row_infos_into(&mut rows);
+        assert_eq!(renderer.settle_ys_scratch.len(), rows.len());
+        assert!(
+            renderer.settle_ys_scratch.capacity() >= SEEDED_CAPACITY,
+            "capacity must not keep growing (or shrink via reallocation) call to call"
+        );
     }
 
     /// The child is told whenever the window's shape actually changed — mid-drag as much

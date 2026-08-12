@@ -1689,7 +1689,11 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     // no independent `nextDrawable()` call may compete with it on the main thread.
 }
 
-fn is_window_visible(window: &NSWindow) -> bool {
+/// `pub(crate)`: `settings_window.rs`'s occlusion gate mirrors this same check rather
+/// than duplicating it — that window has no PTY feed to keep a pacer's dirty bit
+/// honest, so it never adopts `Pacer::set_occluded`, but the raw AppKit question
+/// ("is anything covering this window") is the same question either window is asking.
+pub(crate) fn is_window_visible(window: &NSWindow) -> bool {
     use objc2_app_kit::NSWindowOcclusionState;
     window
         .occlusionState()

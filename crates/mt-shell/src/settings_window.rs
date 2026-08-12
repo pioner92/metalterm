@@ -32,7 +32,7 @@ use objc2_quartz_core::{
 use mt_gpu::Renderer;
 use mt_gpu::grid::UI_BASE_SCALE;
 
-use crate::view::{configure_layer, current_time, display_frame_delta, guard};
+use crate::view::{configure_layer, current_time, display_frame_delta, guard, is_window_visible};
 
 /// §2's frame — 1180 × 800, the cap `PANEL_MAX_W_PT` and `PANEL_MAX_H_PT` used to hold.
 ///
@@ -161,6 +161,19 @@ fn open_metal(mtm: MainThreadMarker) {
 /// Called from the view's `windowWillClose:`, so `⌘,` opens a fresh one afterwards.
 fn forget() {
     WINDOW.with_borrow_mut(|slot| *slot = None);
+}
+
+/// Whether `on_frame` should skip its work entirely because another window fully
+/// covers this one — `SESSION.md`'s "an idle terminal uploads nothing" applies just as
+/// much to a window nobody can see.
+///
+/// This asks the same AppKit question `view.rs`'s occlusion gate does
+/// (`is_window_visible`), but not through `Pacer::set_occluded`: this window's module
+/// doc explains why it carries no pacer at all — there is no PTY feed to keep one
+/// honest. No window yet (`None`, e.g. before the first `viewDidMoveToWindow`) is not
+/// occluded — `on_frame`'s own `iv.sized` gate already covers that case.
+fn skip_frame_for_occlusion(window: Option<&NSWindow>) -> bool {
+    window.is_some_and(|window| !is_window_visible(window))
 }
 
 pub struct Ivars {
@@ -490,6 +503,7 @@ impl SettingsView {
         for name in [
             "NSWindowDidBecomeKeyNotification",
             "NSWindowDidChangeScreenNotification",
+            "NSWindowDidChangeOcclusionStateNotification",
             "NSWindowWillCloseNotification",
         ] {
             unsafe {
@@ -512,6 +526,12 @@ impl SettingsView {
         if !iv.sized.get() {
             return;
         }
+        // Occlusion beats moving/dirty, checked first and on its own: a window another
+        // window fully covers has nowhere to put the frame, so nothing else this tick —
+        // not even advancing the overlay's own animation clock — is worth computing.
+        if skip_frame_for_occlusion(self.window().as_deref()) {
+            return;
+        }
         let now = update.targetPresentationTimestamp();
         let previous = iv.last_timestamp.replace(now);
         let frame_dt = display_frame_delta(previous, now, 1.0 / 60.0);
@@ -530,5 +550,22 @@ impl SettingsView {
         // The link owns this drawable, so the command buffer presents it. The settings
         // window has no grid to reflow and never stands its link down.
         renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one branch of `skip_frame_for_occlusion` testable without a live `NSWindow`
+    /// (constructing one needs `MainThreadMarker`, which the `cargo test` harness cannot
+    /// provide — it runs every test on a worker thread, never the process's actual main
+    /// thread; `view.rs`'s own `is_window_visible` gate has the same gap and no test of
+    /// its own). Before `viewDidMoveToWindow` first runs, `self.window()` is `None`, and
+    /// that must not read as occluded — `iv.sized` is what gates an unattached view, not
+    /// this check.
+    #[test]
+    fn no_window_yet_is_not_treated_as_occluded() {
+        assert!(!skip_frame_for_occlusion(None));
     }
 }

@@ -23,10 +23,74 @@ pub struct SessionStatus<'a> {
     pub ahead: u32,
 }
 
+/// Caches the `│ branch +n ~n ?n ↑n` run `draw()` used to rebuild from scratch — five
+/// heap allocations — on every single call, including the many redraws per second that
+/// change nothing about the branch or its counts (`chrome_dirty` is shared with the row
+/// buffer and the input dock, so it flips on scroll and PTY output alike).
+///
+/// The four colours are part of the cache key alongside the branch/counts: a theme
+/// switch changes them without touching the model, and a key that ignored them would
+/// hand back correctly-shaped but stale-coloured text until the next branch change.
+/// (branch, added, modified, untracked, ahead, sep_colour, ok, modified_colour, dim2).
+type CacheKey = (String, u32, u32, u32, u32, u32, u32, u32, u32);
+
+#[derive(Default)]
+pub struct StatusBarCache {
+    key: Option<CacheKey>,
+    run: Vec<(String, u32)>,
+    /// Bumped only on an actual rebuild — `Vec::clear` reuses its allocation, so
+    /// `run.as_ptr()` alone cannot tell a skipped rebuild from one that happened to
+    /// reuse the same buffer. This is what the cache tests assert on instead.
+    generation: u64,
+}
+
+impl StatusBarCache {
+    fn git_run(
+        &mut self,
+        model: &SessionStatus,
+        sep_colour: u32,
+        ok: u32,
+        modified_colour: u32,
+        dim2: u32,
+    ) -> &[(String, u32)] {
+        let key: CacheKey = (
+            model.branch.to_string(),
+            model.added,
+            model.modified,
+            model.untracked,
+            model.ahead,
+            sep_colour,
+            ok,
+            modified_colour,
+            dim2,
+        );
+        if self.key.as_ref() != Some(&key) {
+            self.run.clear();
+            if !model.branch.is_empty() {
+                self.run.push(("\u{2502}".to_owned(), sep_colour));
+                self.run.push((model.branch.to_owned(), ok));
+                for (count, prefix, colour) in [
+                    (model.added, '+', ok),
+                    (model.modified, '~', modified_colour),
+                    (model.untracked, '?', dim2),
+                    (model.ahead, '\u{2191}', dim2),
+                ] {
+                    if count > 0 {
+                        self.run.push((format!("{prefix}{count}"), colour));
+                    }
+                }
+            }
+            self.key = Some(key);
+            self.generation += 1;
+        }
+        &self.run
+    }
+}
+
 /// Draws the bar. §7: `path (--f4, leaf --f2) · │ --d5 · branch --ok · +n --ok ~n --l
 /// ?n --d2 · ↑n --d2`. No pills — the anatomy diagram shows plain text runs separated by
 /// two spaces, unlike `Status`/`Shell`'s pill segments.
-pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
+pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut StatusBarCache) {
     let m = kit.metrics();
     let scale = m.scale;
     let pad = PAD_X_PT * scale;
@@ -89,25 +153,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
     // §7 reads left to right as one run — `path │ branch +3 ~1 ?9 ↑2` — so it is laid out
     // that way. The path is the only variable-width part, and it is measured first so the
     // run behind it starts at a known pen rather than being right-aligned away from it.
-    let mut git = Vec::new();
-    if !model.branch.is_empty() {
-        git.push(("\u{2502}".to_owned(), sep_colour));
-        git.push((model.branch.to_owned(), ok));
-        for (count, prefix, colour) in [
-            (model.added, '+', ok),
-            (model.modified, '~', modified_colour),
-            (model.untracked, '?', dim2),
-            (model.ahead, '\u{2191}', dim2),
-        ] {
-            if count > 0 {
-                git.push((format!("{prefix}{count}"), colour));
-            }
-        }
-    }
-    let git_width: f64 = git
-        .iter()
-        .map(|(s, _)| text_w(kit, s) + gap)
-        .sum();
+    let git = cache.git_run(model, sep_colour, ok, modified_colour, dim2);
+    let git_width: f64 = git.iter().map(|(s, _)| text_w(kit, s) + gap).sum();
 
     // The path loses its head first — the leaf identifies the location, the head does
     // not — and the leaf is a tier brighter than the rest of it (§7).
@@ -134,7 +181,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus) {
         x += draw_text(kit, leaf, x, leaf_colour);
     }
 
-    for (text, colour) in &git {
+    for (text, colour) in git {
         x += gap;
         x += draw_text(kit, text, x, *colour);
     }
@@ -167,7 +214,13 @@ mod tests {
         let m = Metrics::new(SCALE, 6.0 * SCALE, 16.0 * SCALE);
         {
             let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-            draw(&mut kit, Rect { x: 0.0, y: 0.0, w: width, h: 28.0 * SCALE }, model);
+            let mut cache = StatusBarCache::default();
+            draw(
+                &mut kit,
+                Rect { x: 0.0, y: 0.0, w: width, h: 28.0 * SCALE },
+                model,
+                &mut cache,
+            );
         }
         (list, theme)
     }
@@ -255,5 +308,87 @@ mod tests {
             .map(|g| g.origin[0])
             .fold(f32::MIN, f32::max);
         assert!(rightmost < 420.0, "the path ran past the bar's own width: {rightmost}");
+    }
+
+    const COLOURS: (u32, u32, u32, u32) = (1, 2, 3, 4); // (sep, ok, modified, dim2)
+
+    #[test]
+    fn drawing_the_same_model_twice_does_not_reallocate_the_git_run() {
+        let mut cache = StatusBarCache::default();
+        let model = SessionStatus { branch: "main", added: 3, ..Default::default() };
+        let (sep, ok, modified, dim2) = COLOURS;
+        cache.git_run(&model, sep, ok, modified, dim2);
+        let first_ptr = cache.run.as_ptr();
+        let generation_before = cache.generation;
+        // Same model, same colours: the second call must be a cache hit — not merely a
+        // rebuild that happens to land on the same allocation. `Vec::clear` reuses its
+        // buffer, so the pointer alone cannot tell the two apart; `generation` can, since
+        // it is only bumped on an actual rebuild.
+        cache.git_run(&model, sep, ok, modified, dim2);
+        assert_eq!(cache.generation, generation_before, "unchanged model must not rebuild");
+        assert_eq!(
+            cache.run.as_ptr(),
+            first_ptr,
+            "unchanged model must reuse the cached buffer"
+        );
+    }
+
+    #[test]
+    fn a_changed_branch_rebuilds_the_cached_run() {
+        let mut cache = StatusBarCache::default();
+        let (sep, ok, modified, dim2) = COLOURS;
+        let a = SessionStatus { branch: "main", ..Default::default() };
+        let b = SessionStatus { branch: "feature", ..Default::default() };
+        cache.git_run(&a, sep, ok, modified, dim2);
+        let run = cache.git_run(&b, sep, ok, modified, dim2);
+        assert!(run.iter().any(|(s, _)| s.contains("feature")));
+    }
+
+    #[test]
+    fn a_changed_colour_rebuilds_the_cached_run_even_with_the_same_model() {
+        // A theme switch changes the resolved colours without touching the branch or
+        // counts — the cache must not keep serving the old palette.
+        let mut cache = StatusBarCache::default();
+        let model = SessionStatus { branch: "main", ..Default::default() };
+        cache.git_run(&model, 1, 2, 3, 4);
+        let run = cache.git_run(&model, 10, 20, 30, 40);
+        assert!(
+            run.iter().any(|(s, colour)| s.contains("main") && *colour == 20),
+            "the branch kept the stale colour after the palette changed"
+        );
+    }
+
+    /// The tests above only prove `git_run` short-circuits on the second call — not that
+    /// `draw()` still reads the cached slice correctly. Iterating a borrowed slice
+    /// (`for (text, colour) in git`, where `git` used to be an owned `Vec`) is exactly
+    /// the kind of change that can silently draw a stale or truncated run, so this draws
+    /// through a cold cache and then a warm one and checks the two pictures agree.
+    #[test]
+    fn a_warm_cache_draws_the_same_glyphs_as_a_cold_one() {
+        let mut atlas = Atlas::new(FontSet::new(15.0, SCALE).expect("no usable monospace font"));
+        let mut faces = UiFaces::default();
+        let theme = default_theme();
+        let m = Metrics::new(SCALE, 6.0 * SCALE, 16.0 * SCALE);
+        let mut cache = StatusBarCache::default();
+        let rect = Rect { x: 0.0, y: 0.0, w: 900.0, h: 28.0 * SCALE };
+        let model = model();
+
+        let mut cold = DrawList::default();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut cold, &theme, m);
+            draw(&mut kit, rect, &model, &mut cache);
+        }
+        let mut warm = DrawList::default();
+        {
+            let mut kit = Kit::new(&mut atlas, &mut faces, &mut warm, &theme, m);
+            // Same cache as above, same model: this call is the cache hit.
+            draw(&mut kit, rect, &model, &mut cache);
+        }
+        assert_eq!(cold.glyphs, warm.glyphs, "a warm cache drew different glyphs");
+        assert_eq!(
+            cold.shapes.len(),
+            warm.shapes.len(),
+            "a warm cache drew a different shape count"
+        );
     }
 }
