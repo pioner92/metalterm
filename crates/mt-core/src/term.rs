@@ -303,6 +303,33 @@ impl TermState {
         self.screen.rows()
     }
 
+    /// Moves every absolute-line watermark to where the rewrap put it.
+    ///
+    /// One list, called from both branches of `resize`, because absolute lines are the
+    /// terminal's only stable identity and a rewrap renumbers all of them. Forgetting
+    /// one does not fail loudly — it leaves a signal quietly describing the wrong rows.
+    /// `high_line` is the whole of `MOTION_SETTINGS` §2: left behind by a widening it
+    /// suppresses every arrival until the output climbs past it again, and left behind
+    /// by a narrowing the next batch claims every row in between as newly arrived.
+    ///
+    /// `high_line` is carried by its distance from the cursor rather than through the
+    /// map. It is a high-water mark *of* `cursor_line`, so it commonly sits on the blank
+    /// row past the last line of content — a row the rewrap never saw and the map has no
+    /// entry for, which would leave it exactly where it was. Its offset from the cursor
+    /// is invariant across a rewrap and needs no lookup.
+    fn remap_absolute_lines(
+        &mut self,
+        map: &crate::ReflowMap,
+        old_cursor_line: u64,
+        new_cursor_line: u64,
+    ) {
+        self.objects.remap(map);
+        self.semantic.remap(map);
+        let ahead = self.high_line.saturating_sub(old_cursor_line);
+        self.high_line = new_cursor_line.saturating_add(ahead);
+        self.objects_trimmed_to = map.point(self.objects_trimmed_to, 0).0;
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16, window: Option<usize>) {
         let (cols, rows) = (cols.max(1), rows.max(1));
 
@@ -326,24 +353,29 @@ impl TermState {
                 .viewport_line
                 .saturating_sub(saved.scrollback_len() as u64);
             let cursor = self.alternate_cursor.unwrap_or((0, 0));
+            // While the alternate screen is up neither `viewport_line` nor `high_line`
+            // advances, so both still describe the parked primary — whose cursor is the
+            // one saved on the way in, not the one on screen.
+            let old_cursor_line = self.viewport_line + u64::from(cursor.1);
             let out = saved.reflow(cols, rows, cursor, None, first_line);
             self.saved_primary = Some(saved);
             self.viewport_line = out.viewport_line;
             self.alternate_cursor = Some(out.cursor);
-            self.objects.remap(&out.map);
-            self.semantic.remap(&out.map);
+            let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
+            self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
         } else {
             // The oldest history row's absolute line — the one thing `Screen` cannot
             // work out for itself.
             let first_line = self
                 .viewport_line
                 .saturating_sub(self.screen.scrollback_len() as u64);
+            let old_cursor_line = self.viewport_line + u64::from(self.row);
             let out = self
                 .screen
                 .reflow(cols, rows, (self.col, self.row), window, first_line);
             self.viewport_line = out.viewport_line;
-            self.objects.remap(&out.map);
-            self.semantic.remap(&out.map);
+            let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
+            self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             (self.col, self.row) = out.cursor;
             // Only the screen on display is worth animating (`EFFECTS` §9). The parked
             // primary's own rewrap above is not: by the time it is visible again the
@@ -2732,6 +2764,57 @@ mod resize_tests {
     }
 
     /// A screen parked behind a full-screen program is still the shell's own buffer, and
+    /// `high_line` is the high-water mark of `cursor_line`, and the whole of
+    /// `MOTION_SETTINGS` §2 is "a line past this mark is a line arriving". A rewrap
+    /// renumbers absolute lines, so a mark left behind describes a place that no longer
+    /// means what it meant — and §2 then reads the wrong rows, or none.
+    ///
+    /// Measured before the fix: printing six wrapped lines and halving the width left
+    /// `high_line` at 10 with the cursor at 20.
+    #[test]
+    fn the_high_water_mark_follows_the_rewrap() {
+        let long = "=".repeat(70);
+        let build = || {
+            let mut t = Term::new(80, 8);
+            for i in 0..6 {
+                t.advance(format!("{i}{long}\r\n").as_bytes(), 1000);
+            }
+            t
+        };
+
+        // Narrowing stretches the numbering: the mark has to stretch with it, or the
+        // next batch claims every row between the two as newly arrived.
+        let mut narrow = build();
+        let cursor_before = narrow.cursor_line();
+        assert_eq!(narrow.high_line(), cursor_before);
+        narrow.resize(40, 8);
+        assert_eq!(
+            narrow.high_line(),
+            narrow.cursor_line(),
+            "the mark did not follow the content down"
+        );
+
+        // Widening shrinks it. A mark left in the future suppresses every arrival until
+        // the output climbs back past it — measured at seven silent lines.
+        let mut wide = build();
+        wide.resize(40, 8);
+        for i in 0..4 {
+            wide.advance(format!("mid {i}\r\n").as_bytes(), 1500);
+        }
+        wide.resize(80, 8);
+        assert!(
+            wide.high_line() <= wide.cursor_line(),
+            "the mark was left ahead of the cursor: {} > {}",
+            wide.high_line(),
+            wide.cursor_line()
+        );
+
+        // And the next line printed is still detected as an arrival.
+        let before = wide.high_line();
+        wide.advance(b"after\r\n", 2000);
+        assert!(wide.high_line() > before, "the very next line was not an arrival");
+    }
+
     /// its absolute lines are what `objects` and `semantic` are keyed on. Rewrapping it
     /// from a made-up origin leaves every one of them off by however much the rewrap
     /// changed the row count — invisible in the cells, wrong in every anchor.

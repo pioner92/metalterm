@@ -11,7 +11,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
-    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow,
+    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -700,6 +700,7 @@ define_class!(
             guard("viewDidMoveToWindow", || {
                 let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
                 self.resize_drawable();
+                self.sync_resize_increments();
                 self.observe_window();
                 // On the broadcast list for as long as it is on screen, so a settings
                 // change made in another window reaches this terminal at once.
@@ -824,6 +825,33 @@ impl TerminalView {
         self.ivars().renderer.borrow().hud.summary()
     }
 
+    /// Snaps the window's resize lattice to whole cells.
+    ///
+    /// A terminal can only ever show a whole number of columns and rows, so any width
+    /// the lattice does not land on is a strip the grid cannot use. Squaring the two
+    /// side insets in the layout instead would mean deriving column zero from the
+    /// window's width, and that is what made the text shudder through a drag — the
+    /// remainder moves with the width. Removing the remainder is the fix that has no
+    /// such cost, and it is what every terminal that resizes in cells is doing.
+    ///
+    /// It also takes work off the drag: a step that changes no column now changes no
+    /// geometry either, so there is no layout, no rewrap and no `TIOCSWINSZ` for it.
+    ///
+    /// AppKit ignores the increments in full screen and in a tiled split. The layout
+    /// stays correct there — the unused strip simply reappears on the right.
+    fn sync_resize_increments(&self) {
+        let Some(window) = self.window() else { return };
+        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return;
+        }
+        let scale = window.backingScaleFactor().max(1.0);
+        let layout = *self.ivars().renderer.borrow().layout();
+        let (w, h) = (layout.cell_w / scale, layout.cell_h / scale);
+        if w >= 1.0 && h >= 1.0 {
+            window.setContentResizeIncrements(NSSize::new(w, h));
+        }
+    }
+
     fn resize_drawable(&self) {
         let iv = self.ivars();
         let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
@@ -937,6 +965,10 @@ impl TerminalView {
         // being changed, so every terminal here is unfocused and `Suspended` — it would
         // note the change, render nothing, and hold the old theme until clicked.
         renderer.pacer.wake_once(current_time());
+        drop(renderer);
+        // Font size and interface scale both move the cell, and the window's resize
+        // lattice is measured in cells.
+        self.sync_resize_increments();
     }
 
     /// Tells the other terminals to re-read, if this one just wrote.

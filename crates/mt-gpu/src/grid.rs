@@ -560,13 +560,24 @@ impl GridLayout {
         let chrome_bottom = chrome_bottom_pt * scale;
         let usable_w = (width_px - pad_left - pad_right).max(0.0);
         let cols = (usable_w / cell_w).floor().max(1.0) as u16;
-        // Whatever the division leaves over is split between the sides, on both screens:
-        // anchored left it would pile onto the right inset, and a window whose text sits
-        // nearer one edge than the other reads as misaligned however small the difference.
-        // Floored, so column zero starts on a whole device pixel, which is what `row_y`
-        // does for the other axis; the odd pixel then falls on the right.
-        let slack = (width_px - pad_left - pad_right - f64::from(cols) * cell_w).max(0.0);
-        let pad_x = (pad_left + slack / 2.0).floor().max(0.0);
+        // Column zero sits at the designed inset and **nowhere else**. This is the one
+        // thing this line must not do: depend on the window's width.
+        //
+        // Splitting the division remainder between the sides looks like the way to keep
+        // the insets equal, and it is — at rest. But the remainder is a function of the
+        // width, so during a drag it walks: measured at 11.5 pt, `pad_x` moved 32 times
+        // over 60 device pixels of width, creeping a pixel right every second pixel and
+        // snapping 7 back — half a cell — each time a column appeared. The whole text
+        // block shuddered several times a second for the length of every drag.
+        //
+        // So the remainder falls on the right, and the sides are squared off where the
+        // window is sized instead: `mt-shell` snaps the frame to whole cells, which
+        // leaves no remainder to place. Where that cannot apply — full screen, tiled,
+        // a programmatic frame — the right inset is up to one cell wider than the left,
+        // which is a resting asymmetry of at most half a character. That is the correct
+        // trade against motion: an eye reads movement long before it reads 7 px of
+        // padding, and only one of the two can be had at a time.
+        let pad_x = pad_left.floor().max(0.0);
         // A PTY can expose only whole rows. Anchor that integer-height lattice to the
         // dock, where a gap is conspicuous, and put the unavoidable division remainder
         // plus the designed padding above row zero. Both scroll clip edges can then land
@@ -968,20 +979,20 @@ mod tests {
         }
     }
 
-    /// A program that draws a full-width frame would otherwise sit against one edge with
-    /// `bg0` outside the other.
+    /// The alternate screen's canvas starts at the window's edge, and the cell remainder
+    /// falls beyond its last column.
+    ///
+    /// Centring it would square the two sides, and did — but the remainder moves with
+    /// the window's width, so centring made a full-screen program's whole canvas walk
+    /// sideways for the length of every drag. A dead strip of at most one cell on the
+    /// right is the smaller fault, and a cell-snapped window frame leaves none of it.
     #[test]
-    fn the_alternate_screens_cell_remainder_is_split_between_the_sides() {
+    fn the_alternate_screens_canvas_starts_at_the_edge() {
         let a = atlas();
         let alt = GridLayout::session(&a, 1601.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
-        let right = 1601.0 - alt.pad_x - f64::from(alt.cols) * alt.cell_w;
-        assert!(alt.pad_x < alt.cell_w, "pad_x {} is a whole cell or more", alt.pad_x);
-        assert!(
-            (right - alt.pad_x).abs() <= 1.0,
-            "the sides differ by more than a device pixel: left {} right {right}",
-            alt.pad_x
-        );
-        assert_eq!(alt.pad_x, alt.pad_x.floor(), "column zero must start on a whole pixel");
+        assert_eq!(alt.pad_x, 0.0);
+        let right = 1601.0 - f64::from(alt.cols) * alt.cell_w;
+        assert!(right < alt.cell_w, "a whole column went unused: {right}");
     }
 
     /// The window's own padding is symmetric by design, and only stays symmetric if the
@@ -994,13 +1005,14 @@ mod tests {
             for width in [1280.0, 1600.0, 1601.0, 2480.0, 3024.0] {
                 let l = GridLayout::session(&a, width, 1000.0, Chrome::SESSION, 1.0);
                 let right = width - l.pad_x - f64::from(l.cols) * l.cell_w;
-                // Two pixels, not one: the designed inset is a fractional 38.4 device
-                // pixels at U's 1.2, and flooring column zero onto a whole pixel pushes
-                // whatever that drops onto the right — 1.2 px at T=9 on a 1280 window.
+                // The remainder falls on the right rather than being split, because a
+                // split moves with the width and the text shudders through a drag — see
+                // `dragging_the_window_never_moves_column_zero`. So the bound here is one
+                // cell, and the cell-snapped window frame is what closes it in practice.
                 assert!(
-                    (right - l.pad_x).abs() <= 2.0,
+                    right - l.pad_x <= l.cell_w + 2.0,
                     "T={size} w={width}: left {} and right {right} differ by more than a \
-                     rounding pixel",
+                     cell",
                     l.pad_x
                 );
                 assert!(
@@ -1009,6 +1021,43 @@ mod tests {
                 );
                 assert_eq!(l.pad_x, l.pad_x.floor(), "column zero must start on a pixel");
             }
+        }
+    }
+
+    /// A window dragged across a range of widths must not move the text it holds.
+    ///
+    /// The invariant the symmetric split broke: the remainder it shared between the
+    /// sides is a function of the width, so every pixel of a drag walked column zero and
+    /// the whole grid shuddered — 32 moves over 60 px at 11.5 pt, snapping half a cell
+    /// back on each new column. Nothing about the horizontal origin may depend on the
+    /// width; only the column *count* may.
+    #[test]
+    fn dragging_the_window_never_moves_column_zero() {
+        for size in [9.0, 11.5, 15.0, 32.0] {
+            let a = Atlas::new(FontSet::new(size, 2.0).expect("no usable monospace font"));
+            for ui in [1.0, 1.2] {
+                let first = GridLayout::session(&a, 900.0, 1000.0, Chrome::SESSION, ui);
+                for w in 900..1400 {
+                    let l = GridLayout::session(&a, f64::from(w), 1000.0, Chrome::SESSION, ui);
+                    assert_eq!(
+                        l.pad_x, first.pad_x,
+                        "T={size} U={ui} w={w}: column zero moved to {} from {}",
+                        l.pad_x, first.pad_x
+                    );
+                }
+            }
+        }
+    }
+
+    /// A full-screen program's canvas starts at the window's edge, and must be just as
+    /// still under a drag as the session's grid.
+    #[test]
+    fn the_alternate_screen_origin_is_also_fixed() {
+        let a = Atlas::new(FontSet::new(11.5, 2.0).expect("no usable monospace font"));
+        for w in 900..1200 {
+            let alt = Chrome { dock: false, alt: true };
+            let l = GridLayout::session(&a, f64::from(w), 1000.0, alt, 1.0);
+            assert_eq!(l.pad_x, 0.0, "w={w}: a canvas starts at the window's edge");
         }
     }
 
@@ -1123,14 +1172,13 @@ mod tests {
         close(large.ui_scale, 1.3 * 1.2);
         close(base.chrome_top, 48.0 * 1.2 * 2.0);
         close(large.chrome_top, 48.0 * 1.3 * 1.2 * 2.0);
-        // `pad_x` carries half the cell remainder on top of the designed inset, so the
-        // claim is that U moved the inset — not that `pad_x` is an exact multiple of it.
+        // `pad_x` is the designed inset and nothing else — no share of the cell
+        // remainder, which is what kept it still through a drag.
         let inset = |l: &GridLayout, pt: f64| {
-            let designed = pt * l.ui_scale * l.scale;
-            let slack = 1600.0 - 2.0 * designed - f64::from(l.cols) * l.cell_w;
-            assert!(
-                (l.pad_x - (designed + slack / 2.0)).abs() < 1.0,
-                "pad_x {} is not the designed {designed} plus half the {slack} remainder",
+            let designed = (pt * l.ui_scale * l.scale).floor();
+            assert_eq!(
+                l.pad_x, designed,
+                "pad_x {} is not the designed inset {designed}",
                 l.pad_x
             );
         };
