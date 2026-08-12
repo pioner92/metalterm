@@ -31,6 +31,12 @@ fn colour(packed: u32) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(channel(24), channel(16), channel(8), alpha)
 }
 
+/// One packed colour, for a swatch. The cards need colours the palette does not name.
+#[must_use]
+pub(crate) fn swatch_colour(packed: u32) -> Retained<NSColor> {
+    colour(packed)
+}
+
 impl Palette {
     #[must_use]
     pub fn for_theme(theme: &Theme) -> Self {

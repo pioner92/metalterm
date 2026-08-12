@@ -1,7 +1,311 @@
 //! `⌘,` — the settings screen on AppKit (`SETTINGS.md`).
 //!
 //! An `NSScrollView` over a flipped document. The framework owns the scrolling, the
-//! clipping and the reflow on resize; what this module owns is the layout arithmetic and
-//! five controls that have no themeable native equivalent.
+//! clipping and the reflow on resize; what this module owns is §2's layout arithmetic and
+//! the controls, which have no themeable native equivalent — `NSSwitch` takes the system
+//! accent rather than one of fourteen themes, and `NSSegmentedControl` cannot wrap a chip
+//! run onto a second line.
 
+pub(crate) mod cards;
+pub(crate) mod chrome;
+pub(crate) mod document;
 pub(crate) mod palette;
+pub(crate) mod row;
+
+use std::cell::RefCell;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{MainThreadOnly, sel};
+use objc2_app_kit::{
+    NSBackingStoreType, NSColor, NSFont, NSStringDrawing, NSView, NSWindow, NSWindowStyleMask,
+    NSWindowTabbingMode,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSDictionary, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
+};
+
+use mt_core::settings::{Field, Section, Value};
+
+use palette::Palette;
+
+/// §2's metrics, in points. The design's numbers, not this implementation's — the Metal
+/// screen holds the same list.
+pub(crate) const TITLEBAR_H: f64 = 48.0;
+pub(crate) const TITLEBAR_PAD_X: f64 = 16.0;
+/// Measured against the real close/minimise/zoom buttons: they end ~62 pt from the
+/// window's left edge. §2 drew a panel with no buttons in it.
+pub(crate) const TITLEBAR_TRAFFIC_INSET: f64 = 78.0;
+pub(crate) const FOOTER_H: f64 = 28.0;
+pub(crate) const FOOTER_PAD_X: f64 = 16.0;
+pub(crate) const SIDEBAR_W: f64 = 196.0;
+pub(crate) const SIDEBAR_PAD_Y: f64 = 14.0;
+pub(crate) const SIDEBAR_PAD_X: f64 = 8.0;
+pub(crate) const SIDEBAR_ROW_H: f64 = 30.0;
+pub(crate) const SIDEBAR_ROW_GAP: f64 = 4.0;
+pub(crate) const SIDEBAR_ROW_RADIUS: f64 = 7.0;
+pub(crate) const SIDEBAR_ROW_PAD_X: f64 = 8.0;
+pub(crate) const CONTENT_PAD_X: f64 = 24.0;
+pub(crate) const CONTENT_PAD_TOP: f64 = 28.0;
+pub(crate) const CONTENT_PAD_BOTTOM: f64 = 34.0;
+pub(crate) const SECTION_GAP: f64 = 28.0;
+/// The eyebrow line, plus the 14 pt that separates it from the first row.
+pub(crate) const SECTION_HEAD_H: f64 = 30.0;
+pub(crate) const ROW_GAP: f64 = 14.0;
+/// §2's content grid: `repeat(auto-fit, minmax(300px, 1fr))`.
+pub(crate) const CELL_MIN_W: f64 = 300.0;
+pub(crate) const CELL_GAP_X: f64 = 28.0;
+/// §2: the label column is a fixed gutter **in Motion**, so its chip runs line up down the
+/// section. Everywhere else the label and its control sit at opposite ends of the cell.
+pub(crate) const LABEL_COL_W: f64 = 196.0;
+pub(crate) const LABEL_GAP: f64 = 16.0;
+pub(crate) const LABEL_STACK_GAP: f64 = 2.0;
+pub(crate) const ROW_H: f64 = 44.0;
+pub(crate) const HAIRLINE: f64 = 1.0;
+
+/// §4's control geometry, copied from the design rather than re-derived — these are the
+/// same numbers `mt-gpu::overlay::controls` holds.
+pub(crate) const TOGGLE_W: f64 = 32.0;
+pub(crate) const TOGGLE_H: f64 = 18.0;
+pub(crate) const CHIP_H: f64 = 22.0;
+pub(crate) const CHIP_PAD_X: f64 = 10.0;
+pub(crate) const CHIP_RADIUS: f64 = 7.0;
+pub(crate) const CHIP_GAP: f64 = 8.0;
+pub(crate) const SLIDER_W: f64 = 190.0;
+pub(crate) const SLIDER_TRACK: f64 = 3.0;
+pub(crate) const SLIDER_KNOB: f64 = 14.0;
+pub(crate) const SLIDER_VALUE_GAP: f64 = 12.0;
+pub(crate) const STEPPER_BUTTON: f64 = 22.0;
+pub(crate) const STEPPER_GAP: f64 = 8.0;
+/// §2's theme grid.
+pub(crate) const CARD_W: f64 = 168.0;
+pub(crate) const CARD_H: f64 = 92.0;
+pub(crate) const CARD_GAP: f64 = 10.0;
+
+/// The content column's width for a window width.
+#[must_use]
+pub(crate) fn content_width(window: f64) -> f64 {
+    (window - SIDEBAR_W - 2.0 * CONTENT_PAD_X).max(0.0)
+}
+
+/// §2's `repeat(auto-fit, minmax(300px, 1fr))`, on the content column.
+#[must_use]
+pub(crate) fn columns_for(content: f64) -> usize {
+    (((content + CELL_GAP_X) / (CELL_MIN_W + CELL_GAP_X)).floor() as usize).max(1)
+}
+
+/// Every field, in section order — §3's one scrolling document rather than five pages.
+#[must_use]
+pub(crate) fn rows_in_order() -> Vec<Field> {
+    Section::ALL
+        .iter()
+        .flat_map(|section| {
+            Field::ALL
+                .iter()
+                .copied()
+                .filter(move |field| field.section() == *section)
+        })
+        .collect()
+}
+
+/// Text attributes for one run. Built per draw rather than cached: a theme change has to
+/// move every colour, and a cached attribute dictionary is exactly what would survive one.
+#[must_use]
+pub(crate) fn attributes(
+    font: &NSFont,
+    colour: &NSColor,
+) -> Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> {
+    unsafe {
+        NSDictionary::from_slices(
+            &[
+                objc2_app_kit::NSFontAttributeName,
+                objc2_app_kit::NSForegroundColorAttributeName,
+            ],
+            &[
+                &*(font as *const NSFont as *const objc2::runtime::AnyObject),
+                &*(colour as *const NSColor as *const objc2::runtime::AnyObject),
+            ],
+        )
+    }
+}
+
+/// Draws one run at a point, and reports how wide it was.
+pub(crate) fn draw_text(text: &str, at: NSPoint, font: &NSFont, colour: &NSColor) -> f64 {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.drawAtPoint_withAttributes(at, Some(&attrs)) };
+    unsafe { string.sizeWithAttributes(Some(&attrs)).width }
+}
+
+/// Draws one run inside a rect, letting AppKit crop it. Used for the label column, whose
+/// sub-labels are long enough to run under the control if nothing stops them.
+pub(crate) fn draw_text_clipped(text: &str, rect: NSRect, font: &NSFont, colour: &NSColor) {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.drawInRect_withAttributes(rect, Some(&attrs)) };
+}
+
+/// How wide a run would be.
+#[must_use]
+pub(crate) fn text_width(text: &str, font: &NSFont, colour: &NSColor) -> f64 {
+    let string = NSString::from_str(text);
+    let attrs = attributes(font, colour);
+    unsafe { string.sizeWithAttributes(Some(&attrs)).width }
+}
+
+/// The store, read and written in one place so §1.1's "no Save button" stays true.
+pub(crate) fn read(field: Field) -> Value {
+    mt_gpu::settings_store::shared().borrow().get(field)
+}
+
+/// Writes one setting and pushes it to every terminal. This *is* the commit (§1.1).
+pub(crate) fn write(field: Field, value: &Value) {
+    mt_gpu::settings_store::shared()
+        .borrow_mut()
+        .set(field, value);
+    crate::app::broadcast_settings();
+}
+
+/// The theme the screen is drawn in — the file's, not any terminal's.
+#[must_use]
+pub(crate) fn current_theme() -> mt_core::Theme {
+    let key = read(Field::Theme);
+    let key = key.as_text().unwrap_or_default().to_string();
+    mt_core::THEMES
+        .iter()
+        .find(|theme| theme.key == key)
+        .copied()
+        .unwrap_or_else(mt_core::default_theme)
+}
+
+/// §2's frame, in the design's own units.
+const DESIGN_SIZE: NSSize = NSSize::new(1180.0, 800.0);
+const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
+
+thread_local! {
+    /// One settings window for the process: a screen that edits one file must not be
+    /// openable twice.
+    static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+}
+
+/// Opens the settings window, or brings the open one forward.
+pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
+        window.makeKeyAndOrderFront(None);
+        return;
+    }
+
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DESIGN_SIZE);
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // Empty on purpose: §2's titlebar is drawn — the word and the file path — and a native
+    // title on top of it is the window saying its name twice.
+    window.setTitle(&NSString::from_str(""));
+    window.setTitlebarAppearsTransparent(true);
+    window.setContentMinSize(DESIGN_MIN);
+    // No maximum. The layout is `auto-fit`, so a wider window adds a column instead of
+    // stretching one — which is what the cap existed to prevent when the panel could not
+    // reflow. AppKit reflows.
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    unsafe { window.setReleasedWhenClosed(false) };
+    let name = NSString::from_str("metalterm-settings-appkit");
+    let restored = window.setFrameAutosaveName(&name) && window.setFrameUsingName(&name);
+    window.setRestorable(true);
+
+    let root = chrome::RootView::new(mtm, frame);
+    window.setContentView(Some(&root));
+    window.makeFirstResponder(Some(&root));
+    if !restored {
+        window.center();
+    }
+    window.makeKeyAndOrderFront(None);
+
+    let center = NSNotificationCenter::defaultCenter();
+    unsafe {
+        center.addObserver_selector_name_object(
+            &root,
+            sel!(windowWillClose:),
+            Some(&NSString::from_str("NSWindowWillCloseNotification")),
+            Some(&window),
+        );
+    }
+
+    WINDOW.with_borrow_mut(|slot| *slot = Some(window));
+}
+
+/// Called from the root view's `windowWillClose:`, so `⌘,` opens a fresh one afterwards.
+pub(crate) fn forget() {
+    WINDOW.with_borrow_mut(|slot| *slot = None);
+}
+
+/// Whether the settings window is open, so a theme change can repaint it.
+pub(crate) fn repaint_open_window() {
+    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone())
+        && let Some(view) = window.contentView()
+    {
+        mark_tree_dirty(&view);
+    }
+}
+
+/// Marks a view and everything under it for display. Used after a theme change, which
+/// moves every colour in the tree at once.
+pub(crate) fn mark_tree_dirty(view: &NSView) {
+    view.setNeedsDisplay(true);
+    for child in view.subviews() {
+        mark_tree_dirty(&child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §2's content grid. This is the number that decides whether a resize reflows or just
+    /// stretches, and it is the whole reason the window has no maximum any more.
+    #[test]
+    fn the_content_grid_is_auto_fit_at_300_points() {
+        assert_eq!(columns_for(0.0), 1, "never zero columns");
+        assert_eq!(columns_for(299.0), 1);
+        assert_eq!(columns_for(328.0), 1, "one cell plus its gap is still one");
+        assert_eq!(columns_for(656.0), 2);
+        assert_eq!(columns_for(984.0), 3);
+    }
+
+    /// The sidebar and the content padding come off before the grid sees the width.
+    #[test]
+    fn the_grid_measures_the_content_column_not_the_window() {
+        assert_eq!(content_width(1180.0), 1180.0 - SIDEBAR_W - 2.0 * CONTENT_PAD_X);
+        assert_eq!(content_width(100.0), 0.0, "a narrow window has no column, not a negative one");
+    }
+
+    /// §3: one document in section order, every field once.
+    #[test]
+    fn the_document_holds_every_field_in_section_order() {
+        let rows = rows_in_order();
+        assert_eq!(rows.len(), Field::ALL.len());
+        let mut seen = Vec::new();
+        for field in &rows {
+            let section = field.section();
+            if !seen.contains(&section) {
+                seen.push(section);
+            }
+            assert_eq!(
+                seen.last(),
+                Some(&section),
+                "{field:?} breaks the run of its section"
+            );
+        }
+        assert_eq!(seen.len(), Section::ALL.len(), "a section drew no rows");
+    }
+}

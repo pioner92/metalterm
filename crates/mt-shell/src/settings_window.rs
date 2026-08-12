@@ -80,7 +80,19 @@ thread_local! {
 }
 
 /// Opens the settings window, or brings the open one forward.
+/// Opens the settings window.
+///
+/// `MT_SETTINGS_UI=metal` picks the Metal screen instead, so the two can be compared
+/// side by side while the AppKit one is being judged. Both are wired; only one opens.
 pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
+    if std::env::var_os("MT_SETTINGS_UI").is_some_and(|v| v == "metal") {
+        open_metal(mtm);
+    } else {
+        crate::settings_ui::open_or_focus(mtm);
+    }
+}
+
+fn open_metal(mtm: MainThreadMarker) {
     if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
         window.makeKeyAndOrderFront(None);
         return;

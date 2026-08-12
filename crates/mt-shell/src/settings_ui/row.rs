@@ -1,0 +1,505 @@
+//! One settings row: a label, its sub-label, and whichever control §4 gives the field.
+//!
+//! One view class rather than one per control. The five controls differ by about twenty
+//! lines of drawing each and share every other thing a row does — measuring its own
+//! height, placing its label gutter, reporting a change — so five classes would be four
+//! copies of the same view.
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSBezierPath, NSColor, NSEvent, NSView};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+
+use mt_core::settings::{Control, Field, Value, choices, control_of, format_value, max_value, range};
+
+use super::palette::{Palette, fonts};
+use super::{
+    CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, SLIDER_KNOB,
+    SLIDER_TRACK, SLIDER_VALUE_GAP, SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, TOGGLE_H, TOGGLE_W,
+    draw_text, read, text_width, write,
+};
+use crate::view::guard;
+
+pub struct RowIvars {
+    field: Field,
+    /// Whether the label column is the fixed gutter §2 gives Motion, or the label and its
+    /// control at opposite ends of the cell.
+    gutter: Cell<bool>,
+    palette: RefCell<Palette>,
+    /// Chip rects from the last draw, in this view's coordinates — a click reads them
+    /// rather than re-deriving a layout that depended on measured text.
+    hits: RefCell<Vec<(NSRect, Value)>>,
+    /// The slider's track from the last draw, for the same reason.
+    track: Cell<Option<NSRect>>,
+    /// The stepper's two buttons: minus, then plus.
+    steps: RefCell<Vec<(NSRect, f64)>>,
+}
+
+define_class!(
+    // SAFETY: NSView imposes no subclassing requirements we violate; no Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTSettingsRow"]
+    #[ivars = RowIvars]
+    pub struct RowView;
+
+    impl RowView {
+        /// Origin at the top-left, like every view in this screen — the document builds
+        /// downward and mixing conventions is how a row ends up drawn upside down.
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            guard("row drawRect:", || self.draw());
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            guard("row mouseDown:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.hit(point, true);
+            });
+        }
+
+        /// A slider follows the pointer. The chips and the toggle do not — a drag across
+        /// them would set every value it passed over.
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            guard("row mouseDragged:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.drag_slider(point);
+            });
+        }
+    }
+);
+
+impl RowView {
+    pub(crate) fn new(mtm: MainThreadMarker, field: Field, gutter: bool) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(RowIvars {
+            field,
+            gutter: Cell::new(gutter),
+            palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+            hits: RefCell::new(Vec::new()),
+            track: Cell::new(None),
+            steps: RefCell::new(Vec::new()),
+        });
+        let this: Retained<Self> =
+            unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        this
+    }
+
+    pub(crate) fn field(&self) -> Field {
+        self.ivars().field
+    }
+
+    /// Rebuilds the palette. Called after a theme change, which moves every colour at once.
+    pub(crate) fn retheme(&self) {
+        *self.ivars().palette.borrow_mut() = Palette::for_theme(&super::current_theme());
+        self.setNeedsDisplay(true);
+    }
+
+    /// Where the control starts, and how wide it may be.
+    fn control_box(&self, width: f64) -> (f64, f64) {
+        if self.ivars().gutter.get() {
+            let x = super::LABEL_COL_W + LABEL_GAP;
+            (x, (width - x).max(0.0))
+        } else {
+            // Flush right, sized to what the control actually needs.
+            let needed = self.control_width(width);
+            ((width - needed).max(0.0), needed)
+        }
+    }
+
+    /// How wide this row's control wants to be.
+    fn control_width(&self, width: f64) -> f64 {
+        let field = self.ivars().field;
+        let palette = self.ivars().palette.borrow();
+        match control_of(field) {
+            Control::Toggle => TOGGLE_W,
+            Control::Slider => SLIDER_W,
+            Control::Stepper => {
+                let value = format_value(field, &read(field));
+                let font = fonts::body(fonts::VALUE_PT);
+                2.0 * STEPPER_BUTTON
+                    + 2.0 * STEPPER_GAP
+                    + text_width(&value, &font, &palette.fg).max(48.0)
+            }
+            Control::Chips => {
+                let font = fonts::body(fonts::VALUE_PT);
+                let total: f64 = choices(field)
+                    .iter()
+                    .map(|(label, _)| {
+                        text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X + CHIP_GAP
+                    })
+                    .sum();
+                (total - CHIP_GAP).max(0.0).min(width)
+            }
+            Control::Cards => 0.0,
+        }
+    }
+
+    /// This row's height at a given width — chips wrap, so it is not a constant.
+    pub(crate) fn height_for(&self, width: f64) -> f64 {
+        let base = super::ROW_H;
+        if control_of(self.ivars().field) != Control::Chips {
+            return base;
+        }
+        let (_, avail) = self.control_box(width);
+        let lines = self.chip_lines(avail.max(1.0)).len() as f64;
+        base + (lines - 1.0).max(0.0) * (CHIP_H + CHIP_GAP)
+    }
+
+    /// How many chips fit on each line. Never an empty line: a chip wider than the run
+    /// gets a line to itself rather than being dropped.
+    fn chip_lines(&self, width: f64) -> Vec<usize> {
+        let field = self.ivars().field;
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+        let widths: Vec<f64> = choices(field)
+            .iter()
+            .map(|(label, _)| text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X)
+            .collect();
+        let mut lines = Vec::new();
+        let mut count = 0usize;
+        let mut used = 0.0;
+        for w in widths {
+            let needed = if count == 0 { w } else { used + CHIP_GAP + w };
+            if count > 0 && needed > width {
+                lines.push(count);
+                count = 1;
+                used = w;
+            } else {
+                count += 1;
+                used = needed;
+            }
+        }
+        if count > 0 {
+            lines.push(count);
+        }
+        lines
+    }
+
+    fn draw(&self) {
+        let bounds = self.bounds();
+        let field = self.ivars().field;
+        let palette = self.ivars().palette.borrow();
+
+        // §2's label column: the name, and under it the sub-label that says what it does.
+        let label_font = fonts::medium(fonts::LABEL_PT);
+        let sub_font = fonts::body(fonts::SUBLABEL_PT);
+        let strong = palette.tier(0.92);
+        let faint = palette.tier(0.42);
+        let (control_x, _) = self.control_box(bounds.size.width);
+        // Cropped to the label column: a sub-label is a sentence and would otherwise run
+        // out under the control it describes.
+        let column = (control_x - LABEL_GAP).max(0.0);
+        super::draw_text_clipped(
+            field.label(),
+            NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(column, fonts::LABEL_PT + 4.0)),
+            &label_font,
+            &strong,
+        );
+        super::draw_text_clipped(
+            field.sublabel(),
+            NSRect::new(
+                NSPoint::new(0.0, 2.0 + fonts::LABEL_PT + LABEL_STACK_GAP + 2.0),
+                NSSize::new(column, fonts::SUBLABEL_PT + 4.0),
+            ),
+            &sub_font,
+            &faint,
+        );
+
+        let (x, avail) = (control_x, self.control_box(bounds.size.width).1);
+        let centre = super::ROW_H / 2.0;
+        drop(palette);
+        match control_of(field) {
+            Control::Toggle => self.draw_toggle(x, centre),
+            Control::Chips => self.draw_chips(x, avail),
+            Control::Slider => self.draw_slider(x, centre, avail),
+            Control::Stepper => self.draw_stepper(x, centre, avail),
+            Control::Cards => {}
+        }
+    }
+
+    fn draw_toggle(&self, x: f64, centre: f64) {
+        let field = self.ivars().field;
+        let on = read(field).as_bool().unwrap_or(false);
+        let palette = self.ivars().palette.borrow();
+        let track = NSRect::new(
+            NSPoint::new(x, centre - TOGGLE_H / 2.0),
+            NSSize::new(TOGGLE_W, TOGGLE_H),
+        );
+        if on {
+            palette.accent.setFill();
+        } else {
+            palette.tier(0.14).setFill();
+        }
+        unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                track,
+                TOGGLE_H / 2.0,
+                TOGGLE_H / 2.0,
+            )
+        }
+        .fill();
+        let inset = 2.0;
+        let d = TOGGLE_H - 2.0 * inset;
+        let knob_x = if on { TOGGLE_W - d - inset } else { inset };
+        palette.bg.setFill();
+        unsafe {
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(track.origin.x + knob_x, track.origin.y + inset),
+                NSSize::new(d, d),
+            ))
+        }
+        .fill();
+        drop(palette);
+        self.ivars()
+            .hits
+            .replace(vec![(track, Value::Bool(!on))]);
+    }
+
+    fn draw_chips(&self, x: f64, width: f64) {
+        let field = self.ivars().field;
+        let current = read(field);
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+        let lines = self.chip_lines(width.max(1.0));
+        let all = choices(field);
+        let mut hits = Vec::with_capacity(all.len());
+
+        let mut index = 0usize;
+        let mut y = (super::ROW_H - CHIP_H) / 2.0;
+        for count in lines {
+            let mut cx = x;
+            for _ in 0..count {
+                let Some((label, value)) = all.get(index) else {
+                    break;
+                };
+                index += 1;
+                let w = text_width(label, &font, &palette.fg) + 2.0 * CHIP_PAD_X;
+                let rect = NSRect::new(NSPoint::new(cx, y), NSSize::new(w, CHIP_H));
+                let selected = *value == current;
+                if selected {
+                    Palette::wash(&palette.accent, 0.22).setFill();
+                } else {
+                    palette.tier(0.06).setFill();
+                }
+                unsafe {
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        rect,
+                        CHIP_RADIUS,
+                        CHIP_RADIUS,
+                    )
+                }
+                .fill();
+                let ink = if selected {
+                    palette.accent.clone()
+                } else {
+                    palette.tier(0.62)
+                };
+                let text_y = y + (CHIP_H - fonts::VALUE_PT) / 2.0 - 2.0;
+                draw_text(label, NSPoint::new(cx + CHIP_PAD_X, text_y), &font, &ink);
+                hits.push((rect, value.clone()));
+                cx += w + CHIP_GAP;
+            }
+            y += CHIP_H + CHIP_GAP;
+        }
+        drop(palette);
+        self.ivars().hits.replace(hits);
+    }
+
+    fn draw_slider(&self, x: f64, centre: f64, width: f64) {
+        let field = self.ivars().field;
+        let value = read(field);
+        let (min, max, _) = range(field);
+        let now = value.as_float().unwrap_or(min);
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+
+        // Reserved against the row's widest value, not its current one, so the track keeps
+        // its length while the number under the knob gains a digit.
+        let widest = format_value(field, &max_value(field));
+        let reserve = text_width(&widest, &font, &palette.fg);
+        let track_w = (width - reserve - SLIDER_VALUE_GAP).max(SLIDER_TRACK);
+        let track = NSRect::new(
+            NSPoint::new(x, centre - SLIDER_TRACK / 2.0),
+            NSSize::new(track_w, SLIDER_TRACK),
+        );
+        palette.tier(0.12).setFill();
+        unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                track,
+                SLIDER_TRACK / 2.0,
+                SLIDER_TRACK / 2.0,
+            )
+        }
+        .fill();
+
+        let t = ((now - min) / (max - min)).clamp(0.0, 1.0);
+        palette.accent.setFill();
+        unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                NSRect::new(track.origin, NSSize::new((track_w * t).max(SLIDER_TRACK), SLIDER_TRACK)),
+                SLIDER_TRACK / 2.0,
+                SLIDER_TRACK / 2.0,
+            )
+        }
+        .fill();
+
+        palette.fg.setFill();
+        unsafe {
+            NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                NSPoint::new(x + track_w * t - SLIDER_KNOB / 2.0, centre - SLIDER_KNOB / 2.0),
+                NSSize::new(SLIDER_KNOB, SLIDER_KNOB),
+            ))
+        }
+        .fill();
+
+        let text = format_value(field, &value);
+        let w = text_width(&text, &font, &palette.fg);
+        draw_text(
+            &text,
+            NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
+            &font,
+            &palette.tier(0.92),
+        );
+        drop(palette);
+        self.ivars().track.set(Some(track));
+    }
+
+    fn draw_stepper(&self, x: f64, centre: f64, width: f64) {
+        let field = self.ivars().field;
+        let value = read(field);
+        let (_, _, step) = range(field);
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+        let text = format_value(field, &value);
+
+        let mut steps = Vec::with_capacity(2);
+        let button = |rect: NSRect, glyph: &str, palette: &Palette| {
+            palette.tier(0.06).setFill();
+            unsafe { NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 6.0, 6.0) }
+                .fill();
+            let font = fonts::body(fonts::VALUE_PT);
+            let w = text_width(glyph, &font, &palette.fg);
+            draw_text(
+                glyph,
+                NSPoint::new(
+                    rect.origin.x + (rect.size.width - w) / 2.0,
+                    rect.origin.y + (rect.size.height - fonts::VALUE_PT) / 2.0 - 2.0,
+                ),
+                &font,
+                &palette.tier(0.72),
+            );
+        };
+
+        let minus = NSRect::new(
+            NSPoint::new(x, centre - STEPPER_BUTTON / 2.0),
+            NSSize::new(STEPPER_BUTTON, STEPPER_BUTTON),
+        );
+        button(minus, "\u{2212}", &palette);
+        steps.push((minus, -step));
+
+        let plus = NSRect::new(
+            NSPoint::new(x + width - STEPPER_BUTTON, centre - STEPPER_BUTTON / 2.0),
+            NSSize::new(STEPPER_BUTTON, STEPPER_BUTTON),
+        );
+        button(plus, "+", &palette);
+        steps.push((plus, step));
+
+        let w = text_width(&text, &font, &palette.fg);
+        draw_text(
+            &text,
+            NSPoint::new(x + (width - w) / 2.0, centre - fonts::VALUE_PT / 2.0 - 2.0),
+            &font,
+            &palette.tier(0.92),
+        );
+        drop(palette);
+        self.ivars().steps.replace(steps);
+    }
+
+    /// A click. Returns whether it landed on anything.
+    fn hit(&self, point: NSPoint, commit: bool) -> bool {
+        let field = self.ivars().field;
+        let inside = |rect: &NSRect| {
+            point.x >= rect.origin.x
+                && point.x <= rect.origin.x + rect.size.width
+                // §9's 24 pt minimum target, applied to controls drawn shorter than one.
+                && point.y >= rect.origin.y - (24.0 - rect.size.height).max(0.0) / 2.0
+                && point.y <= rect.origin.y + rect.size.height
+                    + (24.0 - rect.size.height).max(0.0) / 2.0
+        };
+
+        for (rect, value) in self.ivars().hits.borrow().iter() {
+            if inside(rect) {
+                if commit {
+                    write(field, value);
+                }
+                return true;
+            }
+        }
+        for (rect, delta) in self.ivars().steps.borrow().iter() {
+            if inside(rect) {
+                if commit {
+                    self.nudge(*delta);
+                }
+                return true;
+            }
+        }
+        if let Some(track) = self.ivars().track.get() {
+            let widened = NSRect::new(
+                NSPoint::new(track.origin.x, track.origin.y - 12.0),
+                NSSize::new(track.size.width, track.size.height + 24.0),
+            );
+            if inside(&widened) {
+                if commit {
+                    self.set_slider(point.x, track);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drag_slider(&self, point: NSPoint) {
+        if let Some(track) = self.ivars().track.get() {
+            self.set_slider(point.x, track);
+        }
+    }
+
+    fn set_slider(&self, x: f64, track: NSRect) {
+        let field = self.ivars().field;
+        let (min, max, step) = range(field);
+        let t = ((x - track.origin.x) / track.size.width.max(1.0)).clamp(0.0, 1.0);
+        let raw = min + t * (max - min);
+        let snapped = (raw / step).round() * step;
+        let value = match field.default_value() {
+            Value::Int(_) => Value::Int(snapped.round() as i64),
+            _ => Value::Float((snapped * 100.0).round() / 100.0),
+        };
+        write(field, &value);
+        self.setNeedsDisplay(true);
+        super::repaint_open_window();
+    }
+
+    fn nudge(&self, delta: f64) {
+        let field = self.ivars().field;
+        let (min, max, _) = range(field);
+        let now = read(field).as_float().unwrap_or(min);
+        let next = (now + delta).clamp(min, max);
+        let value = match field.default_value() {
+            Value::Int(_) => Value::Int(next.round() as i64),
+            _ => Value::Float((next * 100.0).round() / 100.0),
+        };
+        write(field, &value);
+        self.setNeedsDisplay(true);
+        super::repaint_open_window();
+    }
+}
