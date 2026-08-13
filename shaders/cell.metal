@@ -82,6 +82,10 @@ struct Uniforms {
     uint   typedColFrom;
     uint   typedColTo;
     uint   typedMs;         // the oldest batch in the run; younger cells are in it too
+    // §8's blink, resolved on the CPU rather than from `timeMs`: the pacer wakes the
+    // window for each transition, so both sides have to read the same clock. 1 whenever
+    // nothing is blinking, and under Reduce Motion.
+    float  blinkAlpha;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -93,6 +97,8 @@ constant ushort CF_STRIKE      = 1 << 6;
 constant ushort CF_DIM         = 1 << 10;
 constant ushort CF_OVERLINE    = 1 << 14;
 constant ushort CF_ULSTYLE     = 0x7 << 11;
+// SGR 5. The model carries it in the cell's spare byte; `fill_row` puts it here.
+constant ushort CF_BLINK       = 1 << 15;
 
 // SGR 4:x. The numbers are the sub-parameter itself.
 constant ushort UL_SINGLE = 1;
@@ -903,6 +909,10 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     if (ci.flags & CF_DIM) {
         fg.a *= DIM_ALPHA;
     }
+    // And a blinking one blinks with it, for the same reason.
+    if (ci.flags & CF_BLINK) {
+        fg.a *= U.blinkAlpha;
+    }
     out.color = float4(fg.rgb, fg.a * foldAlpha * entrance.alpha);
     return out;
 }
@@ -1185,6 +1195,12 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float4 fg = unpackSrgb(semanticForeground(U, ri, col, ci.fg));
     if (ci.flags & CF_DIM) {
         fg.a *= DIM_ALPHA;
+    }
+    // SGR 5, on the ink and not on the background quad: a blinking cell keeps its fill
+    // and loses its character, which is what a program asking for attention wants and
+    // what leaves the row's shape still standing.
+    if (ci.flags & CF_BLINK) {
+        fg.a *= U.blinkAlpha;
     }
     // §4 `Heat`: `#ffd0a2` → the cell's own colour, held for the first 20 % and eased
     // out over 460 ms. Mixed in linear, like the UI pass does, so the two surfaces reach

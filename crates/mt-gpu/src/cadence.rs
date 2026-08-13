@@ -35,6 +35,11 @@ pub struct Pacer {
     /// animator, so on an otherwise idle terminal we wake for its two transition
     /// instants rather than rendering continuously.
     next_blink: Option<f64>,
+    /// Next scheduled SGR 5 transition, kept apart from the caret's because the two
+    /// stop for different reasons: the caret gives up after ten idle seconds
+    /// (`BLINK_IDLE_STOP`), while blinking text blinks for as long as it is on screen.
+    /// Sharing one slot let whichever was written second silence the other.
+    next_cell_blink: Option<f64>,
     occluded: bool,
     key: bool,
     /// One frame owed to a window that is not key: it has something new to show and no
@@ -59,6 +64,7 @@ impl Pacer {
             last_activity: 0.0,
             animations_live_until: 0.0,
             next_blink: None,
+            next_cell_blink: None,
             occluded: false,
             key: true,
             owed: false,
@@ -80,6 +86,15 @@ impl Pacer {
 
     pub fn set_next_blink(&mut self, at: Option<f64>) {
         self.next_blink = at;
+    }
+
+    /// When SGR 5 next flips, or `None` while no blinking cell is on screen.
+    ///
+    /// Set from the visible grid, not from the model: a program that left blinking text
+    /// in the scrollback and moved on must not keep the window awake, and the answer
+    /// costs one counter comparison (`FlagRows::any_blink`).
+    pub fn set_next_cell_blink(&mut self, at: Option<f64>) {
+        self.next_cell_blink = at;
     }
 
     pub fn set_occluded(&mut self, occluded: bool) {
@@ -142,6 +157,7 @@ impl Pacer {
             || now < self.animations_live_until
             || now - self.last_activity < IDLE_AFTER
             || self.next_blink.is_some_and(|t| now >= t)
+            || self.next_cell_blink.is_some_and(|t| now >= t)
         {
             Cadence::Active
         } else {
@@ -830,5 +846,49 @@ mod idle_regression {
                 "woke at t={t} with no blink due"
             );
         }
+    }
+
+    /// SGR 5 is the second unbounded schedule, and it has to buy frames on the same terms
+    /// as the caret's: a terminal with no blinking cell on screen still reaches zero.
+    #[test]
+    fn a_blinking_cell_buys_frames_only_while_it_is_on_screen() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(2.0), Cadence::Idle, "no blinking cell, no frames");
+
+        p.set_next_cell_blink(Some(2.5));
+        assert_eq!(p.cadence(2.4), Cadence::Idle, "woke early");
+        assert_eq!(p.cadence(2.5), Cadence::Active, "missed the transition");
+        p.should_render(2.5);
+
+        // The blinking cell scrolls off: the schedule goes with it, rather than keeping
+        // the window awake for text nobody can see.
+        p.set_next_cell_blink(None);
+        for t in [2.6, 10.0, 10_000.0] {
+            assert_eq!(p.cadence(t), Cadence::Idle, "woke at t={t} for nothing");
+        }
+    }
+
+    /// The caret stops blinking after ten idle seconds and SGR 5 does not. One slot for
+    /// both meant whichever was written second silenced the other — the caret's `None`
+    /// would have taken the blinking text with it.
+    #[test]
+    fn the_caret_and_a_blinking_cell_keep_separate_schedules() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_next_cell_blink(Some(3.0));
+        p.set_next_blink(None);
+        assert_eq!(
+            p.cadence(3.0),
+            Cadence::Active,
+            "the caret giving up took the blinking cell's frames with it"
+        );
+
+        p.should_render(3.0);
+        p.set_next_cell_blink(None);
+        p.set_next_blink(Some(4.0));
+        assert_eq!(p.cadence(4.0), Cadence::Active, "and the reverse");
     }
 }

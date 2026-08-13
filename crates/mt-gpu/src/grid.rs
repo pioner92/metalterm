@@ -67,7 +67,18 @@ pub mod flags {
     pub const UNDERLINE_STYLE_MASK: u16 = 0b111 << 11;
     /// SGR 53. Mirrors `mt_core::screen::flags::OVERLINE`.
     pub const OVERLINE: u16 = 1 << 14;
+    /// SGR 5, blinking. Mirrors `mt_core::screen::ext_flags::BLINK`, which lives in the
+    /// cell's spare byte rather than in its flags — the model ran out of bits first.
+    ///
+    /// Bit 15 was **not** free: `fill_row` used to copy `mt_core::screen::flags::DEFAULT_FG`
+    /// straight through into this word, where it has no meaning and nothing reads it. The
+    /// write path masks it off now, which is what makes the last bit available.
+    pub const BLINK: u16 = 1 << 15;
 }
+
+/// Flags that mean something to mt-core and nothing to the shader, dropped on the way
+/// into an instance so the bits they occupy can be spent on something that draws.
+const CORE_ONLY_FLAGS: u16 = mt_core::screen::flags::DEFAULT_FG;
 
 /// Attributes drawn as a rule rather than as part of a glyph.
 pub const RULE_FLAGS: u16 = flags::UNDERLINE | flags::STRIKE | flags::OVERLINE;
@@ -75,44 +86,54 @@ pub const RULE_FLAGS: u16 = flags::UNDERLINE | flags::STRIKE | flags::OVERLINE;
 /// Quads the decoration pass dispatches per cell: underline, strike, overline.
 pub const RULE_INSTANCES_PER_CELL: usize = 3;
 
-/// Which rows carry an underline or strike, so the decoration pass can be skipped
-/// entirely on the frames — almost all of them — where nothing is decorated.
+/// Which rows carry a rule — an underline, strike or overline — and which carry a
+/// blinking cell. The two questions a frame asks about a row's *flags*, answered from one
+/// pass over it.
+///
+/// The first skips the decoration pass entirely on the frames — almost all of them —
+/// where nothing is decorated. The second is what lets the pacer schedule a wake for
+/// SGR 5 only while a blinking cell is actually on screen, rather than for as long as a
+/// program has ever asked for one.
 ///
 /// Tracked per row rather than recomputed per frame: the dirty-row path already knows
 /// which rows it rebuilt, so keeping this current costs nothing over the work being
 /// done anyway, while a full scan would touch every cell in the grid every frame.
 #[derive(Debug, Default)]
-pub struct RuleRows {
+pub struct FlagRows {
     decorated: Vec<bool>,
     count: usize,
+    blinking: Vec<bool>,
+    blink_count: usize,
 }
 
-impl RuleRows {
+impl FlagRows {
     /// Forgets everything. Call when the grid is resized or rebuilt wholesale.
     pub fn reset(&mut self, rows: u16) {
         self.decorated.clear();
         self.decorated.resize(usize::from(rows), false);
         self.count = 0;
+        self.blinking.clear();
+        self.blinking.resize(usize::from(rows), false);
+        self.blink_count = 0;
     }
 
     /// Re-examines one row of the instance buffer.
     pub fn update(&mut self, cells: &[CellInstance], cols: u16, row: u16) {
-        let Some(slot) = self.decorated.get_mut(usize::from(row)) else {
+        if usize::from(row) >= self.decorated.len() {
             return;
-        };
+        }
         let start = usize::from(row) * usize::from(cols);
         let end = (start + usize::from(cols)).min(cells.len());
-        let now = cells[start..end]
-            .iter()
-            .any(|cell| cell.flags & RULE_FLAGS != 0);
-        if now != *slot {
-            *slot = now;
-            if now {
-                self.count += 1;
-            } else {
-                self.count -= 1;
+        let (mut rule, mut blink) = (false, false);
+        for cell in &cells[start..end] {
+            rule |= cell.flags & RULE_FLAGS != 0;
+            blink |= cell.flags & flags::BLINK != 0;
+            if rule && blink {
+                break;
             }
         }
+        set_row(&mut self.decorated, &mut self.count, row, rule);
+        set_row(&mut self.blinking, &mut self.blink_count, row, blink);
     }
 
     pub fn update_all(&mut self, cells: &[CellInstance], cols: u16, rows: u16) {
@@ -124,6 +145,11 @@ impl RuleRows {
 
     pub fn any(&self) -> bool {
         self.count > 0
+    }
+
+    /// Whether any row on screen carries a cell the program asked to blink.
+    pub fn any_blink(&self) -> bool {
+        self.blink_count > 0
     }
 
     /// The inclusive span of decorated rows, or `None` when nothing is decorated.
@@ -140,6 +166,21 @@ impl RuleRows {
         let first = self.decorated.iter().position(|d| *d)?;
         let last = self.decorated.iter().rposition(|d| *d)?;
         Some((first as u16, last as u16))
+    }
+}
+
+/// One row's bit, with the count that makes "is any row like this?" `O(1)`.
+fn set_row(rows: &mut [bool], count: &mut usize, row: u16, now: bool) {
+    let Some(slot) = rows.get_mut(usize::from(row)) else {
+        return;
+    };
+    if now != *slot {
+        *slot = now;
+        if now {
+            *count += 1;
+        } else {
+            *count -= 1;
+        }
     }
 }
 
@@ -325,6 +366,20 @@ pub struct Uniforms {
     pub typed_col_from: u32,
     pub typed_col_to: u32,
     pub typed_ms: u32,
+
+    /// What SGR 5's ink is worth this frame: 1 while the blink is on, 0 while it is off,
+    /// and 1 for everything else — the shader multiplies unconditionally on cells that
+    /// carry [`flags::BLINK`] and never looks at it on any other cell.
+    ///
+    /// Resolved on the CPU rather than derived from `time_ms` in the shader, though §4.5
+    /// specifies the phase. The pacer schedules the wake for each transition, so the two
+    /// have to agree about *when* it is: computing the waveform once, in `f64`, is what
+    /// makes the frame we woke for the frame that shows the new phase. It also lets
+    /// Reduce Motion hold the ink at 1 without the shader knowing anything about it.
+    ///
+    /// Free: `typed_ms` ends at 212 and the struct is padded to 216 for its `float2`
+    /// alignment either way, so this costs 0 bytes of the ≤ 256 B upload budget.
+    pub blink_alpha: f32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -775,6 +830,9 @@ impl GridLayout {
             // No batch is a keystroke echo until the renderer says one is. Zero is a
             // valid row, so the absent value has to be the impossible one.
             typed_row: NO_TYPED_ROW,
+            // Full ink until a clock says otherwise: the derived `Default` would be 0,
+            // and a caller that never runs the blink would hide the cells instead.
+            blink_alpha: 1.0,
             ..Default::default()
         }
     }
@@ -920,6 +978,14 @@ fn fill_row(
             cell.flags & flags::ITALIC != 0,
         );
         let bucket = buckets[usize::from(col)];
+        // SGR 5 rides in the model's spare byte and has to reach the shader in the flag
+        // word. One `&` and one `|` on a value already in a register — the `ext` byte is
+        // loaded for the conceal test on the line below either way.
+        let blink = if cell.ext & mt_core::screen::ext_flags::BLINK != 0 {
+            flags::BLINK
+        } else {
+            0
+        };
         // SGR 8: the cell keeps its character, so a ⌘C of what was typed at a password
         // prompt still copies it — this only declines to draw it. Resolved before the
         // atlas, not after: a concealed glyph should never be rasterised at all.
@@ -943,7 +1009,7 @@ fn fill_row(
             fg: cell.fg,
             bg: cell.bg,
             birth_ms: cell.birth_ms,
-            flags: cell.flags,
+            flags: (cell.flags & !CORE_ONLY_FLAGS) | blink,
             // Empty whenever nothing is settling, which is almost always — one bounds
             // check per cell rather than a second code path.
             prev_col: prev_cols.get(at).copied().unwrap_or(NO_PREV_COL),
@@ -1356,6 +1422,86 @@ mod tests {
         assert!(!row_object::is_object(0));
     }
 
+    /// SGR 5 lives in the model's spare byte and has to arrive in the flag word the
+    /// shader reads — and bit 15 was not free until `fill_row` stopped copying
+    /// `DEFAULT_FG` into it. The plain cell is the half of this that matters: it carries
+    /// `DEFAULT_FG` in the model, so before the mask it arrived looking like a blink.
+    #[test]
+    fn sgr_5_reaches_the_flag_word_and_the_theme_bit_does_not() {
+        use mt_core::Term;
+
+        let mut term = Term::new(20, 6);
+        term.advance(b"ab\x1b[5mcd\x1b[25mef", 0);
+        assert_ne!(
+            mt_core::GridSource::cell(&term, 0, 0).expect("no cell").flags
+                & mt_core::screen::flags::DEFAULT_FG,
+            0,
+            "the fixture's plain cell does not carry the bit this guards against"
+        );
+
+        let mut atlas = atlas();
+        let layout = GridLayout::bare(&atlas, 400.0, 400.0);
+        let mut cells = Vec::new();
+        build_instances(&mut atlas, &layout, &term, &mut cells);
+
+        let blinking = |col: usize| cells[col].flags & flags::BLINK != 0;
+        assert!(!blinking(0), "a plain cell arrived marked as blinking");
+        assert!(blinking(2) && blinking(3), "SGR 5 never reached the shader");
+        assert!(!blinking(4), "SGR 25 left the run blinking");
+
+        let mut rows = FlagRows::default();
+        rows.update_all(&cells, layout.cols, layout.render_rows());
+        assert!(rows.any_blink(), "the row carrying the run was not counted");
+
+        // And the cell goes away: the row is rebuilt without it, and the count with it —
+        // this is what stops a blink that scrolled off from waking the window forever.
+        let mut term = Term::new(20, 6);
+        term.advance(b"abcdef", 0);
+        build_instances(&mut atlas, &layout, &term, &mut cells);
+        rows.update(&cells, layout.cols, 0);
+        assert!(!rows.any_blink(), "the count outlived the blinking cell");
+    }
+
+    /// What the two halves of a rebuilt row cost, against a 16.7 ms frame: the instance
+    /// build that mirrors SGR 5 into the flag word, and the scan that counts the rows
+    /// carrying it. Min-of-N — the mean measures the machine's other work.
+    #[test]
+    #[ignore = "diagnostic; prints timings"]
+    fn probe_row_rebuild_cost() {
+        use mt_core::Term;
+
+        let mut term = Term::new(200, 50);
+        for row in 0..50 {
+            term.advance(format!("row {row} ").repeat(20).as_bytes(), 0);
+            term.advance(b"\r\n", 0);
+        }
+        let mut atlas = atlas();
+        let layout = GridLayout::bare(&atlas, 1400.0, 1000.0);
+        let mut cells = Vec::new();
+        let mut rows = FlagRows::default();
+
+        let mut best_build = f64::MAX;
+        let mut best_scan = f64::MAX;
+        for _ in 0..50 {
+            let at = std::time::Instant::now();
+            build_instances(&mut atlas, &layout, &term, &mut cells);
+            best_build = best_build.min(at.elapsed().as_secs_f64());
+            let at = std::time::Instant::now();
+            rows.update_all(&cells, layout.cols, layout.render_rows());
+            best_scan = best_scan.min(at.elapsed().as_secs_f64());
+        }
+        let n = f64::from(layout.render_rows());
+        println!(
+            "{}x{} grid: build {:.1} µs ({:.0} ns/row), flag scan {:.1} µs ({:.0} ns/row)",
+            layout.cols,
+            layout.render_rows(),
+            best_build * 1e6,
+            best_build / n * 1e9,
+            best_scan * 1e6,
+            best_scan / n * 1e9,
+        );
+    }
+
     #[test]
     fn layout_is_what_the_shader_expects() {
         // 4 u32 + 2 u16 = 20, not the 24 the first draft of the spec claimed. The
@@ -1384,7 +1530,9 @@ mod tests {
         // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields,
         // 184 with the echo divider, 192 once §2's New line got the run of rows that
         // actually arrived, 200 with §9's settle progress, 216 once §4's Keypress reached
-        // the cells a TUI echoes into. Still inside the ≤ 256 byte budget the doc claims.
+        // the cells a TUI echoes into. Still inside the ≤ 256 byte budget the doc claims,
+        // and still 216 with SGR 5's alpha: it took the padding the struct's `float2`
+        // alignment was already spending.
         assert_eq!(size_of::<Uniforms>(), 216);
         assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
@@ -1433,6 +1581,8 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, typed_col_from), 200);
         assert_eq!(offset_of!(Uniforms, typed_col_to), 204);
         assert_eq!(offset_of!(Uniforms, typed_ms), 208);
+        // SGR 5's ink, appended into the tail padding.
+        assert_eq!(offset_of!(Uniforms, blink_alpha), 212);
         assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
     }
 

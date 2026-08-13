@@ -321,7 +321,7 @@ fn full_screen_quad(
 
 use mt_atlas::{Atlas, FontSet};
 use mt_core::{GridSource, StaticGrid, Term};
-use mt_gpu::grid::{GridLayout, RuleRows, build_instances, rgba8};
+use mt_gpu::grid::{FlagRows, GridLayout, build_instances, rgba8};
 use mt_gpu::text::TextResources;
 use mt_gpu::variants::{Commit, Decay, Keypress, NewLine};
 
@@ -528,9 +528,9 @@ impl TextHarness {
         // The renderer's own span, not "the whole grid": the decoration pass is dispatched
         // with a `baseInstance`, and only a real span exercises that. Every golden test
         // that draws an underline or a strike goes through here, so they all check it.
-        let mut rule_rows = RuleRows::default();
-        rule_rows.update_all(&cells, self.layout.cols, self.layout.render_rows());
-        let rules = rule_rows.span();
+        let mut flag_rows = FlagRows::default();
+        flag_rows.update_all(&cells, self.layout.cols, self.layout.render_rows());
+        let rules = flag_rows.span();
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_below_text(enc, 0, count, &uniforms);
             self.text.encode_text(enc, 0, count, &uniforms, rules);

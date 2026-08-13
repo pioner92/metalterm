@@ -41,7 +41,7 @@ use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
 use crate::grid::{
-    CellInstance, Chrome, GridLayout, RowInfo, RuleRows, build_instance_rows_with_buckets,
+    CellInstance, Chrome, FlagRows, GridLayout, RowInfo, build_instance_rows_with_buckets,
     build_instances_with_buckets, fx, rgba8, row_flags, write_column_buckets,
 };
 use crate::hud::{FrameStats, Hud};
@@ -608,6 +608,13 @@ struct ReflowBase {
     rows: u16,
     /// The alternate screen is a canvas with no history, not a stream of logical lines.
     alternate: bool,
+    /// The absolute line of the last row holding content.
+    ///
+    /// Everything below it is blank rows the rewrap never saw, and [`ReflowMap::point`]
+    /// has no entry for one — it answers with the line it was given. That is fine for the
+    /// history *above* a bounded pass, which really did keep its numbering, and wrong
+    /// below the content, which a narrowing then grows straight past.
+    content_end: u64,
 }
 
 /// What a rewrap leaves the anchors pointing at.
@@ -625,15 +632,21 @@ struct ReflowBase {
 ///   the width it already had, so absolute lines keep their numbers and there is nothing
 ///   to do. This is the vertical window drag, and the whole payoff of absolute anchors:
 ///   it used to clear.
-/// * **The primary rewrapped.** Every absolute line is renumbered. Following an anchor
-///   through that is `ReflowMap::point`, and `Term::resize` builds that map, uses it for
-///   `objects`/`semantic`, and drops it — there is no accessor. Until there is, dropping
-///   the selection is the honest answer; keeping it would wash text the user never chose.
+/// * **The primary rewrapped.** Every absolute line is renumbered, and `ReflowMap::point`
+///   is the only thing that knows where each one went — `Term::take_reflow_map` hands it
+///   over, per-waste anchors and all, so a wide character mid-line does not shift the
+///   answer. A column resize used to drop the selection outright for want of it.
+///
+/// The map is the authority whenever there is one. `before.cols == after.cols` stays as
+/// the fallback for the rewrap that leaves none: `Term::resize` withholds the map while
+/// the alternate screen is up, and the identity is what an unrewrapped primary would have
+/// answered anyway.
 fn selection_after_reflow(
     anchor: SelectionPoint,
     head: SelectionPoint,
     before: ReflowBase,
     after: ReflowBase,
+    map: Option<&mt_core::ReflowMap>,
 ) -> Option<(SelectionPoint, SelectionPoint)> {
     if before.alternate || after.alternate {
         // Only a rebase while it stays a canvas. Entering or leaving the alternate screen
@@ -649,6 +662,31 @@ fn selection_after_reflow(
             })
         };
         return Some((rebase(anchor)?, rebase(head)?));
+    }
+    if let Some(map) = map {
+        let clamp = |col: u16| col.min(after.cols.saturating_sub(1));
+        let moved = |point: SelectionPoint| {
+            // A drag that ended on the blank rows under the content — "select to the
+            // end" — names a row the rewrap never saw, and the map answers with the line
+            // it was given. A narrowing grows the content past a head left there and the
+            // copy comes back cut short. So it is carried by its distance from the
+            // content instead, which is what that position means; the same treatment
+            // `TermState::remap_absolute_lines` gives `high_line`, for the same reason.
+            if point.line > before.content_end {
+                return SelectionPoint {
+                    line: after.content_end + (point.line - before.content_end),
+                    col: clamp(point.col),
+                };
+            }
+            let (line, col) = map.point(point.line, point.col);
+            SelectionPoint {
+                // A line above a bounded pass answers with itself, at a column the
+                // narrower grid may no longer have.
+                col: clamp(col),
+                line,
+            }
+        };
+        return Some((moved(anchor), moved(head)));
     }
     (before.cols == after.cols).then_some((anchor, head))
 }
@@ -957,9 +995,10 @@ pub struct Renderer {
     allowed: detect::Allowed,
     /// Set when the grid content changed and the instance data must be rebuilt.
     grid_dirty: bool,
-    /// Which rows carry an underline or strike. Empty for almost every frame of almost
-    /// every session, and that skips the decoration pass entirely.
-    rule_rows: RuleRows,
+    /// Which rows carry an underline or strike, and which carry a blinking cell. Both
+    /// empty for almost every frame of almost every session: the first skips the
+    /// decoration pass entirely, the second schedules no wakeups at all.
+    flag_rows: FlagRows,
     /// Which slot still owes which upload. Bounded: a slot that never renders collapses
     /// to a full upload rather than queueing rows forever (`dirty::SlotDirty`).
     slot_dirty: SlotDirty,
@@ -1164,6 +1203,10 @@ pub struct Renderer {
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
     cursor_blink: bool,
+    /// Whether this pane holds the window's keyboard focus. `true` until something says
+    /// otherwise, so a renderer nobody tells anything — every unsplit window — draws
+    /// exactly what it drew before this existed.
+    pane_focused: bool,
     /// What the display link should be asked for, in Hz. `None` follows the display,
     /// which is §8's default.
     pub frame_cap: Option<f32>,
@@ -1307,7 +1350,7 @@ impl Renderer {
             link_scan: Vec::new(),
             allowed: detect::Allowed::none(),
             grid_dirty: true,
-            rule_rows: RuleRows::default(),
+            flag_rows: FlagRows::default(),
             slot_dirty: SlotDirty::new(),
             changed_rows_scratch: Vec::new(),
             deletions_scratch: Vec::new(),
@@ -1348,6 +1391,7 @@ impl Renderer {
             settings,
             settings_changed: false,
             cursor_blink: true,
+            pane_focused: true,
             top: DrawList::default(),
             top_generation: 0,
             cached_overlay_revision: 0,
@@ -2068,17 +2112,32 @@ impl Renderer {
             cols: session.cols(),
             rows: session.rows(),
             alternate: session.term().is_alternate_screen(),
+            // `line_at_row(0) + view_offset` is live row 0 whatever the view is doing, and
+            // `feed_used_rows` is the live rows that hold anything — `O(1)`, the same
+            // counter the feed anchor reads. History is above the live screen by
+            // definition, so this is the last content line of the whole buffer.
+            content_end: session.term().line_at_row(0)
+                + session.view_offset() as u64
+                + u64::from(feed_used_rows(session.term()).saturating_sub(1)),
         };
         let before = describe(session);
         session.resize(size, bounded);
         let after = describe(session);
+        // Claimed here and nowhere else, and before the early return below: it is
+        // drain-once (`Term::take_reflow_map`), so a second reader would move the anchors
+        // by a map of a different rewrap — and a map left parked would outlive the
+        // transition it describes. The search does not compete for it; it restarts its
+        // cached sweep instead (w2-12).
+        let map = session.term_mut().take_reflow_map();
         if before == after {
             return;
         }
         let kept = self
             .selection_anchor
             .zip(self.selection_head)
-            .and_then(|(anchor, head)| selection_after_reflow(anchor, head, before, after));
+            .and_then(|(anchor, head)| {
+                selection_after_reflow(anchor, head, before, after, map.as_ref())
+            });
         match kept {
             Some((anchor, head)) => {
                 self.selection_anchor = Some(anchor);
@@ -2143,11 +2202,29 @@ impl Renderer {
 
     /// Spawns the shell. Called once the grid has a real size, so the child is told the
     /// truth in its first `TIOCGWINSZ`.
+    ///
+    /// The first pane of a window has no pane to inherit a directory from; a split does,
+    /// and reaches [`Self::start_session_in`] instead.
     pub fn start_session(&mut self) {
+        self.start_session_in(None);
+    }
+
+    /// As [`Self::start_session`], starting the shell in `cwd`.
+    ///
+    /// This is what makes a split, a tab or a window open where the pane it came from
+    /// was: the splitting pane's own [`Self::session_cwd`], which OSC 7 reported. Without
+    /// it every new shell starts in the *app process's* directory — `/` for a bundle
+    /// launched from Finder.
+    ///
+    /// `None` is today's behaviour exactly. A directory that has since gone is not
+    /// checked for here on purpose: `Pty::spawn_in` already treats a failed `chdir` as
+    /// non-fatal — the child keeps the app's directory and the shell still starts — and a
+    /// `Path::exists` ahead of the fork would only add a race between the two.
+    pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
         if self.session.is_some() {
             return;
         }
-        match Session::spawn_with_theme(self.win_size(), self.theme) {
+        match Session::spawn_in(self.win_size(), self.theme, cwd) {
             Ok(session) => {
                 self.cursor_source_ready = false;
                 // `MT_INPUT` types a command at startup. Bring-up only: it is how the
@@ -2206,6 +2283,16 @@ impl Renderer {
                 self.startup_error = Some(msg);
             }
         }
+    }
+
+    /// The directory this pane's shell last reported through OSC 7, for a split to open
+    /// in. `None` before the first report, and from a pane with no session at all.
+    ///
+    /// A borrow rather than a `PathBuf`: the caller turns it into a `Path` and hands it
+    /// straight to [`Self::start_session_in`], so nothing needs to own it.
+    #[must_use]
+    pub fn session_cwd(&self) -> Option<&str> {
+        self.session.as_ref()?.term().state.cwd.as_deref()
     }
 
     /// Ends this terminal's session, for a close the user asked for.
@@ -2657,7 +2744,7 @@ impl Renderer {
         let mut count = 0;
         for row in [previous_row, next_row].into_iter().flatten() {
             // Without this the decoration pass skips the row and the mark draws nothing.
-            self.rule_rows.update(&self.cells, cols, row);
+            self.flag_rows.update(&self.cells, cols, row);
             rows[count] = row;
             count += 1;
         }
@@ -2742,17 +2829,23 @@ impl Renderer {
 
     /// The whole selection as text — not the part of it that happens to be on screen.
     ///
-    /// Takes `&mut self` for one reason: a selection can be taller than the viewport, which
-    /// is exactly what autoscrolling a drag produces, and `GridSource::cell` only ever
-    /// answers for the rows on display. So the view is walked across the selection a
-    /// screenful at a time and put back where it was. Reading only the visible rows would
-    /// hand the user a silent third of what they chose, which is worse than refusing.
+    /// Read straight out of the model, by the absolute line numbers the anchors already
+    /// speak: `Term::line_range` says which of them still exist and `Term::absolute_line`
+    /// hands back any one of them whether it is on screen or ten thousand lines above it.
     ///
-    /// The cost is one full-grid repaint per copy — `Screen::set_view_offset` marks every
-    /// row dirty — paid on `⌘C` and nowhere else. **What the model is missing is a way to
-    /// read a line by its absolute number**; given one, this becomes a straight read and
-    /// the walk goes away.
-    pub fn selected_text(&mut self) -> Option<String> {
+    /// It used to walk the *viewport* across the selection a screenful at a time and put
+    /// it back — `GridSource::cell` only answers for the rows on display, so a selection
+    /// taller than the window came back truncated until that walk was added. Correct, but
+    /// it read the model through a window for no reason and cost a full-grid repaint per
+    /// step: `Screen::set_view_offset` marks every row dirty. Measured on a 50 000-line
+    /// selection at 62 columns, release, best of five: **9.69 ms the old way, 0.70 ms
+    /// this way** — 14 ns a line, and no viewport left to put back.
+    ///
+    /// One `'\n'` per **display** row, deliberately: `LineRef::wrapped` could join a
+    /// wrapped logical line back into one, but that is a different feature from "stop
+    /// truncating", and the band the user drew is per row.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
         let (anchor, head) = (self.selection_anchor?, self.selection_head?);
         let (start, end) = if anchor.key() <= head.key() {
             (anchor, head)
@@ -2760,68 +2853,42 @@ impl Renderer {
             (head, anchor)
         };
         let cols = self.layout.cols;
-        let session = self.session.as_mut()?;
-        let rows = session.rows();
-        let restore = session.view_offset();
-        // The absolute line of live row 0, which no amount of scrolling moves.
-        let viewport_line = session.term().line_at_row(0) + restore as u64;
+        let term = self.session.as_ref()?.term();
+        // Clamped to what the buffer still holds rather than left to `absolute_line`'s
+        // `None`: a selection whose top has fallen out of history would otherwise spin
+        // once per line that no longer exists.
+        let range = term.line_range();
+        let first = start.line.max(range.start);
+        let last = end.line.min(range.end.saturating_sub(1));
+        if last < first {
+            // Every line it named has scrolled off the far end. Empty, not `None`: the
+            // selection is still a selection, it just has nothing left to say.
+            return Some(String::new());
+        }
 
         let mut text = String::new();
         // Whether a row has been emitted yet, rather than `text.is_empty()`: a selection
         // that opens on blank rows produces no characters for them and would otherwise
         // lose every one of its leading newlines.
         let mut emitted = false;
-        let mut line = start.line;
-        while line <= end.line {
-            // Put `line` on the first row, as nearly as the kept history allows.
-            let reached = session.set_view_lines(viewport_line.saturating_sub(line) as usize);
-            let top = viewport_line - reached as u64;
-            if line < top {
-                // Older than the scrollback still holds: those lines are gone, and no
-                // walk brings them back. Take up from the oldest one that survives.
-                line = top;
-                continue;
-            }
-            let Ok(first_row) = u16::try_from(line - top) else {
+        for line in first..=last {
+            let Some(row) = term.absolute_line(line) else {
                 break;
             };
-            if first_row >= rows {
-                break;
+            if emitted {
+                text.push('\n');
             }
-            let span = (end.line - line + 1).min(u64::from(rows - first_row)) as u16;
-            for row in first_row..first_row + span {
-                let at = line + u64::from(row - first_row);
-                if emitted {
-                    text.push('\n');
-                }
-                emitted = true;
-                let first = if at == start.line { start.col } else { 0 };
-                let last = if at == end.line {
-                    end.col.saturating_add(1).min(cols)
-                } else {
-                    cols
-                };
-                let row_start = text.len();
-                for col in first..last {
-                    // A continuation column is not a character. Copying its placeholder
-                    // space would put a gap after every CJK glyph in the pasted text.
-                    let Some(cell) = session.cell(col, row) else {
-                        text.push(' ');
-                        continue;
-                    };
-                    if cell.is_wide_trail() {
-                        continue;
-                    }
-                    text.push(cell.ch);
-                    text.extend(cell.marks.iter().take_while(|c| **c != '\0'));
-                }
-                while text.len() > row_start && text.ends_with(' ') {
-                    text.pop();
-                }
-            }
-            line += u64::from(span);
+            emitted = true;
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line {
+                end.col.saturating_add(1).min(cols)
+            } else {
+                cols
+            };
+            // Appends into the buffer the loop keeps: no allocation per line, and the
+            // continuation columns and combining marks are the model's business.
+            row.write_text(from, to, &mut text);
         }
-        session.set_view_lines(restore);
         Some(text)
     }
 
@@ -3593,7 +3660,7 @@ impl Renderer {
                         &mut self.cells,
                     );
                     for &row in &changed_rows {
-                        self.rule_rows.update(&self.cells, self.layout.cols, row);
+                        self.flag_rows.update(&self.cells, self.layout.cols, row);
                     }
                 }
                 self.mark_rows_dirty(&changed_rows);
@@ -4625,7 +4692,7 @@ impl Renderer {
                 Role::Accent.color(&self.theme),
             );
         }
-        self.rule_rows
+        self.flag_rows
             .update_all(&self.cells, self.layout.cols, self.layout.render_rows());
         self.refresh_row_infos();
         self.grid_dirty = false;
@@ -4758,6 +4825,21 @@ impl Renderer {
             0.0
         };
         u.newest_birth_ms = self.newest_birth_ms;
+        // SGR 5. Held solid under Reduce Motion — EFFECTS §11, and blinking body text is
+        // the hazard that preference exists for. **Deliberately not the caret's rule**:
+        // the caret's blink is gated on the Typography setting and stays independent of
+        // Reduce Motion (see the note beside `cursor.update`), because a caret is a
+        // location indicator a user may need whatever their motion preference. Text that
+        // flashes on and off underneath the reading is a different question.
+        //
+        // Computed unconditionally: it costs a sine whether or not a cell carries the
+        // flag, and gating it on `any_blink` would put the phase and the pacer's schedule
+        // on two different tests.
+        u.blink_alpha = if self.motion_enabled && !crate::motion::cell_blink_on(self.clock.now()) {
+            0.0
+        } else {
+            1.0
+        };
         // Activity is explicit rather than encoded as `commit_ms != 0`: zero is a valid
         // wrapping-clock timestamp at startup (and every 49 days).
         u.commit_variant = if !self.commit_active {
@@ -4996,12 +5078,17 @@ impl Renderer {
         let grid_caret_on_screen =
             cursor_view_row(f64::from(crow), self.applied_scroll_lines, self.layout.rows).is_some();
         let terminal_cursor_visible = self.session.as_ref().is_none_or(Session::cursor_visible);
-        let blink_active = cursor_blink_active(
-            self.resolved_cursor_blink(),
-            dock_is_input,
-            grid_caret_on_screen,
-            terminal_cursor_visible,
-        );
+        // An unfocused pane's caret does not blink: the blink is the strongest "type here"
+        // signal on the screen, so exactly one pane of a split may have it. Only the pane
+        // test, not `caret_is_parked` — an open modal has always parked the caret's colour
+        // while leaving it blinking, and that is not this change's business.
+        let blink_active = self.pane_focused
+            && cursor_blink_active(
+                self.resolved_cursor_blink(),
+                dock_is_input,
+                grid_caret_on_screen,
+                terminal_cursor_visible,
+            );
         self.cursor.set_blinks(blink_active);
         // Cursor blink is a Typography setting, independent of Reduce Motion. Passing
         // `motion_enabled` here made every caret solid when the system preference was
@@ -5025,6 +5112,14 @@ impl Renderer {
         // hidden or scrolled-off grid caret while retaining the visible dock caret.
         let next_blink = self.cursor.next_blink_transition(now, blink_active);
         self.pacer.set_next_blink(next_blink);
+        // SGR 5's own schedule, and the only thing that makes blinking text a moving
+        // picture rather than a flag nobody reads. Gated on a visible blinking cell, so a
+        // terminal with none — every terminal, nearly always — schedules nothing and
+        // still reaches zero frames. Two wakes per 1.82 s period while one is on screen.
+        self.pacer.set_next_cell_blink(
+            (self.flag_rows.any_blink() && self.motion_enabled)
+                .then(|| crate::motion::next_cell_blink_transition(now)),
+        );
         // Again, because the rebuild above is what rasterised this layer's glyphs. The
         // earlier sync ran before them and left the slot's table short, so the chrome drew
         // its shapes and none of its text — the caret sat where the command should start.
@@ -5485,6 +5580,39 @@ impl Renderer {
         self.session.as_ref().is_some_and(|s| s.child_exited)
     }
 
+    /// Whether the caret is present but not where typing goes — drawn at `--d3` instead of
+    /// the accent, and not blinking.
+    ///
+    /// Two ways to be in that state and they are the same state: a modal surface holds
+    /// keyboard focus over this pane, or another pane of the split holds it. The second is
+    /// what a split needed: every pane draws a caret, and three accented blinking carets
+    /// say typing goes to all three.
+    fn caret_is_parked(&self) -> bool {
+        self.overlay.is_visible() || !self.pane_focused
+    }
+
+    /// Tells this pane whether it holds the window's keyboard focus, and answers whether
+    /// that was news.
+    ///
+    /// The caller wakes the pacer on `true` and nothing on `false`: the caret changes over
+    /// cells that are already uploaded, so no other part of the frame would ask for the
+    /// repaint that shows it — and a pane told what it already knew must not buy a frame,
+    /// or an unfocused split holds frames open for a caret that is not even blinking.
+    ///
+    /// `true` by default. A window that was never split never calls this, and looks
+    /// exactly as it did before it existed.
+    pub fn set_pane_focused(&mut self, focused: bool, now: f64) -> bool {
+        if self.pane_focused == focused {
+            return false;
+        }
+        self.pane_focused = focused;
+        // `wake_once` rather than `note_activity`: the pane that just lost focus is
+        // typically the one about to sit in `Suspended`, which `note_activity` does not
+        // buy a frame out of.
+        self.pacer.wake_once(now);
+        true
+    }
+
     /// The chrome the current session state calls for.
     ///
     /// What the window reserves, which is **not** the same question as who owns input.
@@ -5616,7 +5744,7 @@ impl Renderer {
         draw_calls += self.text.encode_shapes(&enc, slot, &shape_uniforms);
         draw_calls += self
             .text
-            .encode_text(&enc, slot, cells, &uniforms, self.rule_rows.span());
+            .encode_text(&enc, slot, cells, &uniforms, self.flag_rows.span());
         // Element labels and captions sit over their own geometry, and over the blank
         // grid rows the object reserved — there is no cell text under them to fight.
         if !self.elements.glyphs.is_empty() {
@@ -6183,7 +6311,7 @@ impl Renderer {
             size[0] = width * geometry.cell + size[0];
         }
 
-        let fg = cursor_colour(&self.theme, self.overlay.is_visible());
+        let fg = cursor_colour(&self.theme, self.caret_is_parked());
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, (geometry.row_top + offset[1]) as f32],
@@ -6295,7 +6423,7 @@ impl Renderer {
             size[0] = width * l.cell_w + size[0];
         }
 
-        let fg = cursor_colour(&self.theme, self.overlay.is_visible());
+        let fg = cursor_colour(&self.theme, self.caret_is_parked());
         let lin = |b: u8| srgb_to_linear(b) as f32;
         Some(CursorQuad {
             origin: [x as f32, y as f32],
@@ -6339,12 +6467,15 @@ mod selection_tests {
         SelectionPoint { line, col }
     }
 
+    /// A screen whose rows are all content, which is the case the map governs end to end.
+    /// The blank rows below the content are their own case and have their own test.
     const fn base(top_line: u64, cols: u16, rows: u16) -> ReflowBase {
         ReflowBase {
             top_line,
             cols,
             rows,
             alternate: false,
+            content_end: top_line + rows as u64 - 1,
         }
     }
 
@@ -6358,6 +6489,11 @@ mod selection_tests {
         let mut renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).ok()?;
         renderer.resize(1200.0, 700.0, 2.0);
         let mut session = mt_core::Session::spawn(renderer.win_size()).ok()?;
+        // Raised only for a fixture that asks for more than the default holds; every
+        // other test keeps the limit the app ships with.
+        session.term_mut().set_history_limit(
+            lines.max(mt_core::screen::DEFAULT_SCROLLBACK_LIMIT),
+        );
         let mut feed = String::new();
         for line in 0..lines {
             feed.push_str(&format!("line-{line:04}\r\n"));
@@ -6471,21 +6607,133 @@ mod selection_tests {
     /// And a horizontal one does rewrap. Every absolute line is renumbered, the renderer
     /// has no `ReflowMap` to follow them with, so the selection goes rather than washing
     /// text nobody chose.
+    /// A renderer holding one logical line long enough that a narrowing has to re-split
+    /// it, and the display row that line starts on.
+    ///
+    /// The plain fixture's lines are nine characters wide: narrowing the window moves
+    /// them but never re-splits one, so nothing is renumbered and a selection would
+    /// survive whether the map was consulted or not.
+    fn renderer_with_a_long_line() -> Option<(Renderer, u16)> {
+        let mut renderer = renderer_with_history(40)?;
+        let long: String = ('a'..='z').cycle().take(400).collect();
+        renderer
+            .session
+            .as_mut()?
+            .term_mut()
+            .advance(format!("{long}\r\n").as_bytes(), 0);
+        renderer.refresh_row_infos();
+        let start = (0..renderer.layout.rows)
+            .find(|row| row_text(&renderer, *row).starts_with("abcdefghij"))?;
+        Some((renderer, start))
+    }
+
+    /// A column change rewraps and renumbers the lines it re-splits, and the selection
+    /// comes through it holding the same characters. It used to be dropped outright.
+    ///
+    /// Compared with the newlines taken out: a rewrap re-splits a logical line across a
+    /// different number of display rows by definition, and the selection is a run of
+    /// characters rather than a rectangle.
     #[test]
-    fn a_resize_that_rewraps_drops_the_selection_rather_than_moving_it() {
-        let Some(mut renderer) = renderer_with_history(300) else {
+    fn a_resize_that_rewraps_keeps_the_selection_on_its_own_text() {
+        let Some((mut renderer, start)) = renderer_with_a_long_line() else {
             eprintln!("no Metal device or no shell; skipping");
             return;
         };
-        assert!(renderer.select_line((0, 4), 0.0), "nothing was selected");
+        let chosen = row_text(&renderer, start);
+        assert!(renderer.select_line((0, start), 0.0), "nothing was selected");
         let cols_before = renderer.layout.cols;
+        let head_before = renderer.selection_head.expect("no head");
+
+        // Narrower window: `GridLayout` gives back fewer columns, so the long line is
+        // re-split and every line after it is renumbered.
         renderer.resize(800.0, 700.0, 2.0);
-        assert_ne!(renderer.layout.cols, cols_before, "the width did not move");
-        assert_eq!(
-            renderer.selection_anchor, None,
-            "a rewrap left the anchors pointing at renumbered lines"
+        assert!(
+            renderer.layout.cols < cols_before,
+            "the width did not narrow: {} against {cols_before}",
+            renderer.layout.cols
         );
-        assert_eq!(renderer.selected_text(), None);
+        let head = renderer.selection_head.expect("the rewrap cleared the selection");
+        assert_ne!(
+            (head.line, head.col),
+            (head_before.line, head_before.col),
+            "a rewrap that moved nothing is not the case under test"
+        );
+        assert_eq!(
+            renderer.selected_text().map(|text| text.replace('\n', "")),
+            Some(chosen.clone()),
+            "the selection came out of the rewrap on different text"
+        );
+    }
+
+    /// A drag that ended on the blank rows under the content — "select to the end", which
+    /// is what a drag off the bottom of a short buffer produces.
+    ///
+    /// The rewrap never saw those rows, so the map has no entry for them and answers with
+    /// the line it was given: a narrowing then grows the content *past* a head that did
+    /// not move, and the copy comes back cut short.
+    #[test]
+    fn a_selection_ending_below_the_content_keeps_its_text_through_a_rewrap() {
+        let Some(mut renderer) = renderer_with_history(0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        // One logical line, several display rows of it, and blank rows underneath.
+        let long: String = ('a'..='z').cycle().take(300).collect();
+        renderer
+            .session
+            .as_mut()
+            .expect("no session")
+            .term_mut()
+            .advance(long.as_bytes(), 0);
+        renderer.refresh_row_infos();
+        let last_content = (0..renderer.layout.rows)
+            .rfind(|row| !row_text(&renderer, *row).is_empty())
+            .expect("the fixture wrote nothing");
+        assert!(
+            last_content + 2 < renderer.layout.rows,
+            "the fixture left no blank rows to drag onto"
+        );
+
+        renderer.begin_selection((0, 1), 0.0);
+        renderer.update_selection((0, last_content + 2), 0.0);
+        let before = renderer.selected_text().expect("nothing selected");
+        assert!(
+            before.replace('\n', "").len() > 100,
+            "the fixture selected almost nothing: {before:?}"
+        );
+
+        renderer.resize(800.0, 700.0, 2.0);
+        assert_eq!(
+            renderer.selected_text().map(|text| text.replace('\n', "")),
+            Some(before.replace('\n', "")),
+            "the rewrap grew the content past a head that stayed where it was"
+        );
+    }
+
+    /// The drag: mid-drag passes rewrap only enough history to fill the screen, and the
+    /// pass on mouse-up takes the rest. Each hands over its own map, so the anchors are
+    /// moved once per pass and the composition has to land where the text did.
+    #[test]
+    fn a_selection_survives_a_drag_across_several_widths() {
+        let Some((mut renderer, start)) = renderer_with_a_long_line() else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let chosen = row_text(&renderer, start);
+        assert!(renderer.select_line((0, start), 0.0), "nothing was selected");
+
+        renderer.set_live_resizing(true);
+        for width in [1100.0, 1000.0, 900.0, 820.0] {
+            renderer.resize(width, 700.0, 2.0);
+        }
+        // Mouse-up: the unbounded pass over the rest of the history.
+        renderer.set_live_resizing(false);
+        renderer.resize(820.0, 700.0, 2.0);
+        assert_eq!(
+            renderer.selected_text().map(|text| text.replace('\n', "")),
+            Some(chosen.clone()),
+            "the anchors drifted across the drag's four rewraps"
+        );
     }
 
     /// Autoscroll: the view moves and the selection grows with it, without a single
@@ -6606,6 +6854,90 @@ mod selection_tests {
         );
     }
 
+    /// A selection nowhere near the viewport copies its own text.
+    ///
+    /// The sharpest form of the same bug: these rows are not on screen at all, so
+    /// `GridSource::cell` has no answer for any of them and the old walk had to move the
+    /// viewport onto them to read them. Nothing here scrolls.
+    #[test]
+    fn a_selection_above_the_view_copies_without_moving_the_viewport() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let (top_of_view, oldest) = {
+            let term = renderer.session.as_ref().expect("no session").term();
+            (term.line_at_row(0), term.line_range().start)
+        };
+        let first = oldest + 2;
+        assert!(
+            first + 3 < top_of_view,
+            "the fixture left no history above the view: {first} against {top_of_view}"
+        );
+        renderer.selection_anchor = Some(point(first, 0));
+        renderer.selection_head = Some(point(first + 3, renderer.layout.cols - 1));
+
+        let offset_before = renderer.session.as_ref().expect("no session").view_offset();
+        let text = renderer.selected_text().expect("nothing copied");
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 4, "wanted four lines, got {text:?}");
+        let numbered: Vec<u32> = lines
+            .iter()
+            .map(|line| {
+                line.strip_prefix("line-")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| panic!("not a fixture line: {line:?}"))
+            })
+            .collect();
+        assert_eq!(
+            numbered,
+            (numbered[0]..numbered[0] + 4).collect::<Vec<_>>(),
+            "the copy skipped or repeated a line: {text:?}"
+        );
+        assert_eq!(
+            renderer.session.as_ref().expect("no session").view_offset(),
+            offset_before,
+            "reading history moved the viewport"
+        );
+    }
+
+    /// What a `⌘C` of a selection far taller than any window costs.
+    ///
+    /// 50 000 lines is five times the shipping scrollback, so it is the ceiling rather
+    /// than a case anyone meets: the number to compare against is a frame, 16.7 ms.
+    #[test]
+    #[ignore = "diagnostic; prints timings"]
+    fn probe_copy_of_a_tall_selection() {
+        const LINES: usize = 50_000;
+        let Some(mut renderer) = renderer_with_history(LINES) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let range = renderer
+            .session
+            .as_ref()
+            .expect("no session")
+            .term()
+            .line_range();
+        renderer.selection_anchor = Some(point(range.start, 0));
+        renderer.selection_head = Some(point(range.end - 1, renderer.layout.cols - 1));
+
+        let mut best = f64::MAX;
+        let mut bytes = 0;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let text = renderer.selected_text().expect("nothing copied");
+            best = best.min(start.elapsed().as_secs_f64());
+            bytes = text.len();
+        }
+        println!(
+            "copy of {} lines at {} cols: {:.2} ms, {bytes} bytes",
+            range.end - range.start,
+            renderer.layout.cols,
+            best * 1e3,
+        );
+    }
+
     /// Nothing selected, nothing to scroll for: a stray call must not move the viewport
     /// out from under the user.
     #[test]
@@ -6697,6 +7029,21 @@ mod selection_tests {
 
     // ---- what a rewrap leaves behind ---------------------------------------------
 
+    /// A rewrap's own map, from a bare `Term`: no Metal device, no pty, and the same
+    /// `ReflowMap` a resize hands the renderer.
+    ///
+    /// `ReflowMap`'s fields are private and `rewrap` is `pub(crate)` to mt-core, so the
+    /// map cannot be synthesized here — which is as it should be. A map built by hand
+    /// would test the renderer against a fiction of the rewrap rather than against the
+    /// rewrap.
+    fn map_of_a_rewrap(text: &str, cols: u16, to_cols: u16) -> mt_core::ReflowMap {
+        let mut term = mt_core::Term::new(cols, 6);
+        term.advance(text.as_bytes(), 0);
+        term.resize(to_cols, 6);
+        term.take_reflow_map()
+            .expect("a primary resize produced no map")
+    }
+
     /// A vertical window drag changes rows and not columns, so `rewrap` re-emits every
     /// logical line at the width it already had and the absolute lines stand. This is
     /// what used to clear.
@@ -6704,21 +7051,72 @@ mod selection_tests {
     fn a_row_only_resize_leaves_the_anchors_alone() {
         let (anchor, head) = (point(1_004, 3), point(1_006, 9));
         assert_eq!(
-            selection_after_reflow(anchor, head, base(1_000, 80, 24), base(990, 80, 34)),
+            selection_after_reflow(anchor, head, base(1_000, 80, 24), base(990, 80, 34), None),
             Some((anchor, head))
         );
     }
 
-    /// A column change renumbers every absolute line. Without `ReflowMap::point` the
-    /// renderer cannot follow, and a wash left on renumbered text is worse than none.
+    /// The hole this closes. A narrowing splits one logical line across two display
+    /// lines, and an anchor past the split has to land on the second of them — where its
+    /// own character now is, not where the line used to start.
     #[test]
-    fn a_column_change_drops_the_selection() {
+    fn a_narrowing_moves_the_anchors_onto_the_lines_the_rewrap_made() {
+        // 20 characters: one display line at 20 columns, two at 10.
+        let map = map_of_a_rewrap("0123456789ABCDEFGHIJ", 20, 10);
+        let before = base(0, 20, 6);
+        let after = base(0, 10, 6);
+        assert_eq!(
+            selection_after_reflow(point(0, 2), point(0, 13), before, after, Some(&map)),
+            Some((point(0, 2), point(1, 3))),
+            "`C` at column 13 of one wide row is column 3 of the second narrow row"
+        );
+    }
+
+    /// And back the other way: a widening joins the two rows, so an anchor on the second
+    /// of them moves up a line and along.
+    #[test]
+    fn a_widening_pulls_the_anchors_back_onto_one_line() {
+        let map = map_of_a_rewrap("0123456789ABCDEFGHIJ", 10, 20);
+        let before = base(0, 10, 6);
+        let after = base(0, 20, 6);
+        assert_eq!(
+            selection_after_reflow(point(0, 2), point(1, 3), before, after, Some(&map)),
+            Some((point(0, 2), point(0, 13)))
+        );
+    }
+
+    /// A wide character mid-line is why the map carries anchors per waste rather than one
+    /// per row: the pair either fits or leaves a column empty, and every column after it
+    /// shifts by an amount no single per-row offset can express.
+    #[test]
+    fn a_wide_character_does_not_throw_the_anchors_off() {
+        // Seven narrow, then a pair, then seven more: 16 columns of content. At 9 the
+        // pair does not fit the tail of the first row, so a column goes to waste.
+        let map = map_of_a_rewrap("abcdefg漢hijklmn", 16, 9);
+        let after = base(0, 9, 6);
+        let moved = selection_after_reflow(point(0, 0), point(0, 11), base(0, 16, 6), after, Some(&map))
+            .expect("a rewrap with a map dropped the selection");
+        // Column 11 is `j`: 7 narrow + 2 for the pair + `h` + `i` puts it eleventh, and
+        // the wasted column moves the second row's contents along by one.
+        assert_eq!(moved.0, point(0, 0));
+        assert_eq!(
+            moved.1,
+            point(1, 2),
+            "the anchor drifted by the width the pair wasted"
+        );
+    }
+
+    /// Without a map there is nothing to follow, and a wash left on renumbered text is
+    /// worse than none. This is the alternate screen's resize, which withholds one.
+    #[test]
+    fn a_column_change_without_a_map_drops_the_selection() {
         assert_eq!(
             selection_after_reflow(
                 point(1_004, 3),
                 point(1_006, 9),
                 base(1_000, 80, 24),
-                base(1_000, 100, 24)
+                base(1_000, 100, 24),
+                None
             ),
             None
         );
@@ -6729,18 +7127,20 @@ mod selection_tests {
     /// are rebased onto the new origin at the rows they were already on.
     #[test]
     fn the_alternate_screen_rebases_onto_its_new_origin() {
-        let alt = |top_line, cols, rows| ReflowBase {
+        let alt = |top_line: u64, cols, rows: u16| ReflowBase {
             top_line,
             cols,
             rows,
             alternate: true,
+            content_end: top_line + u64::from(rows) - 1,
         };
         assert_eq!(
             selection_after_reflow(
                 point(1_004, 3),
                 point(1_006, 9),
                 alt(1_000, 80, 24),
-                alt(1_200, 100, 24)
+                alt(1_200, 100, 24),
+                None
             ),
             Some((point(1_204, 3), point(1_206, 9))),
             "rows 4 and 6 kept, origin followed"
@@ -6751,14 +7151,15 @@ mod selection_tests {
     /// the anchor onto whatever ended up on the last row.
     #[test]
     fn the_alternate_screen_drops_an_anchor_it_no_longer_has_a_row_for() {
-        let alt = |rows| ReflowBase {
+        let alt = |rows: u16| ReflowBase {
             top_line: 1_000,
             cols: 80,
             rows,
             alternate: true,
+            content_end: 1_000 + u64::from(rows) - 1,
         };
         assert_eq!(
-            selection_after_reflow(point(1_004, 3), point(1_020, 9), alt(24), alt(10)),
+            selection_after_reflow(point(1_004, 3), point(1_020, 9), alt(24), alt(10), None),
             None
         );
     }
@@ -6769,7 +7170,13 @@ mod selection_tests {
         let mut after = base(1_000, 80, 24);
         after.alternate = true;
         assert_eq!(
-            selection_after_reflow(point(1_004, 3), point(1_006, 9), base(1_000, 80, 24), after),
+            selection_after_reflow(
+                point(1_004, 3),
+                point(1_006, 9),
+                base(1_000, 80, 24),
+                after,
+                None
+            ),
             None
         );
     }
@@ -7337,6 +7744,93 @@ mod tests {
         let theme = default_theme();
         assert_eq!(cursor_colour(&theme, false), theme.accent);
         assert_eq!(cursor_colour(&theme, true), theme.d3());
+    }
+
+    /// A split draws one caret per pane, and the panes nobody is typing into have to say
+    /// so: parked colour, and no blink.
+    ///
+    /// The half that matters as much as the feature is the default. A window that was
+    /// never split never calls the setter, so it must be indistinguishable from the code
+    /// before the setter existed — asserted here rather than assumed, because it is the
+    /// state every single-pane window in the world is in.
+    #[test]
+    fn an_unfocused_pane_parks_its_caret_and_a_lone_pane_never_notices() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        assert!(
+            renderer.pane_focused,
+            "a renderer nobody has told anything must own its caret"
+        );
+        assert!(!renderer.caret_is_parked(), "and draw it active");
+        assert!(
+            !renderer.set_pane_focused(true, 0.0),
+            "being told what it already knew must not buy a frame"
+        );
+
+        assert!(
+            renderer.set_pane_focused(false, 0.0),
+            "losing focus is news, and the frame that shows it has to be asked for"
+        );
+        assert!(renderer.caret_is_parked(), "the caret is still the accent");
+        assert_eq!(
+            cursor_colour(&renderer.theme, renderer.caret_is_parked()),
+            renderer.theme.d3(),
+            "an unfocused pane drew the accent caret of the pane being typed into"
+        );
+        assert!(
+            !renderer.set_pane_focused(false, 1.0),
+            "a repeated answer must not wake the pacer again"
+        );
+        assert!(
+            renderer.set_pane_focused(true, 1.0),
+            "and focus coming back is news too"
+        );
+        assert_eq!(
+            cursor_colour(&renderer.theme, renderer.caret_is_parked()),
+            renderer.theme.accent
+        );
+    }
+
+    /// The wake is the whole reason the setter returns a bool: a pane that lost focus is
+    /// on its way to `Suspended`, and the caret it has to redraw sits over cells that are
+    /// already uploaded, so nothing else in the frame would ask for that repaint.
+    #[test]
+    fn losing_focus_buys_exactly_one_frame() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.pacer.should_render(0.0);
+        renderer.pacer.set_key(false);
+        assert_eq!(
+            renderer.pacer.cadence(1.0),
+            crate::cadence::Cadence::Suspended,
+            "an unfocused window with nothing to show should not be drawing"
+        );
+
+        assert!(renderer.set_pane_focused(false, 1.0));
+        assert_eq!(
+            renderer.pacer.cadence(1.0),
+            crate::cadence::Cadence::Active,
+            "the parked caret was never presented"
+        );
+        renderer.pacer.should_render(1.0);
+        assert_eq!(
+            renderer.pacer.cadence(2.0),
+            crate::cadence::Cadence::Suspended,
+            "one frame, not a stream of them"
+        );
     }
 
     #[test]
@@ -11056,7 +11550,7 @@ line {line}"));
     }
 
     /// `TERMINAL_CORE.md` §10: a link is in the design "only as the ⌘-hover link
-    /// underline". End to end through the wiring the unit tests cannot see — `RuleRows`,
+    /// underline". End to end through the wiring the unit tests cannot see — `FlagRows`,
     /// which decides whether the decoration pass runs at all, and the rebuild, which
     /// writes fresh flags over the mark.
     #[test]
@@ -11094,7 +11588,7 @@ line {line}"));
             "a link nobody is pointing at was underlined"
         );
         assert_eq!(
-            renderer.rule_rows.span(),
+            renderer.flag_rows.span(),
             None,
             "the decoration pass runs for a screen with nothing decorated on it"
         );
@@ -11105,7 +11599,7 @@ line {line}"));
         );
         assert_eq!(underlined(&renderer), span, "the hover marked the wrong cells");
         assert_eq!(
-            renderer.rule_rows.span(),
+            renderer.flag_rows.span(),
             Some((0, 0)),
             "the marked row never reaches the decoration pass"
         );
@@ -11127,7 +11621,7 @@ line {line}"));
             underlined(&renderer).is_empty(),
             "the underline outlived the hover"
         );
-        assert_eq!(renderer.rule_rows.span(), None);
+        assert_eq!(renderer.flag_rows.span(), None);
 
         // And the click still resolves, now that it scans the row itself.
         assert_eq!(renderer.link_target((6, 0)).as_deref(), Some(URL));
@@ -11214,5 +11708,161 @@ line {line}"));
         // escalation thread, no panic.
         renderer.close_session();
         assert!(renderer.session.is_none());
+    }
+
+    /// SGR 5, end to end: the parser's `ext` bit, through the instance builder and the
+    /// row counter, to a uniform that turns the ink off and a pacer that wakes the window
+    /// to show it — and to nothing at all on a terminal with no blinking cell.
+    #[test]
+    fn a_blinking_run_draws_on_a_clock_and_costs_nothing_without_one() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(b"ok:\x1b[5malert\x1b[25m.", 0);
+        renderer.session = Some(session);
+        renderer.rebuild_grid();
+
+        let blinking = |r: &Renderer, col: usize| r.cells[col].flags & crate::grid::flags::BLINK != 0;
+        assert!(!blinking(&renderer, 0), "`o` is not blinking");
+        for col in 3..8 {
+            assert!(blinking(&renderer, col), "column {col} of the run is not marked");
+        }
+        assert!(!blinking(&renderer, 8), "SGR 25 left the rest of the row blinking");
+        assert!(renderer.flag_rows.any_blink(), "no row was counted as blinking");
+
+        // The waveform, through the uniform the shader multiplies by. Both phases are
+        // reachable inside one period, so this cannot pass by the value never moving.
+        let alpha_at = |renderer: &mut Renderer, t: f64| {
+            renderer.clock.tick(t);
+            renderer.uniforms().blink_alpha
+        };
+        let period = std::f64::consts::TAU * 0.290;
+        let phases: Vec<f32> = (0..24)
+            .map(|step| alpha_at(&mut renderer, f64::from(step) * period / 24.0))
+            .collect();
+        assert!(phases.contains(&1.0), "the ink never came on");
+        assert!(phases.contains(&0.0), "the ink never went off");
+
+        // Reduce Motion holds it solid: a blink is the effect that preference is for.
+        renderer.motion_enabled = false;
+        let solid: Vec<f32> = (0..24)
+            .map(|step| alpha_at(&mut renderer, f64::from(step) * period / 24.0))
+            .collect();
+        assert!(
+            solid.iter().all(|a| *a == 1.0),
+            "Reduce Motion left the text blinking: {solid:?}"
+        );
+
+        // And a terminal with nothing blinking counts nothing, so it schedules nothing.
+        renderer
+            .session
+            .as_mut()
+            .expect("no session")
+            .term_mut()
+            .advance(b"\x1b[2J\x1b[H", 0);
+        renderer.rebuild_grid();
+        assert!(
+            !renderer.flag_rows.any_blink(),
+            "the count outlived the run that was cleared away"
+        );
+    }
+
+    /// A split opens where the pane it came from was.
+    ///
+    /// Asserted against the child's own `getcwd` — `/bin/pwd`, not the inherited `$PWD` —
+    /// because a `start_session_in` that quietly dropped the directory would leave a
+    /// perfectly good session behind too.
+    #[test]
+    fn a_session_started_in_a_directory_opens_there() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+
+        let dir = std::env::temp_dir().join(format!("mt-gpu-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("could not make a directory to open in");
+        // `/var` is a symlink to `/private/var`, and `getcwd` answers with the resolved
+        // path — so the needle has to be resolved too.
+        let want = std::fs::canonicalize(&dir)
+            .expect("could not resolve the directory")
+            .to_string_lossy()
+            .into_owned();
+
+        renderer.start_session_in(Some(dir.as_path()));
+        let Some(session) = renderer.session.as_mut() else {
+            eprintln!("no shell; skipping");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        session.write(b"/bin/pwd\r");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // The rows joined without separators: a path this long wraps at any ordinary
+        // window width, and the join is what puts it back together.
+        let screen = |session: &mt_core::Session| {
+            (0..session.rows())
+                .flat_map(|row| {
+                    (0..session.cols()).map(move |col| (col, row))
+                })
+                .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+        };
+        let mut found = false;
+        while std::time::Instant::now() < deadline && !found {
+            session.pump(0);
+            found = screen(session).contains(&want);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let shown = screen(session);
+        renderer.close_session();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            found,
+            "the shell started somewhere other than {want}; the screen read:\n{shown}"
+        );
+    }
+
+    /// The other half of the same signature: no directory is today's behaviour, and a
+    /// session that never reported one has nothing to hand the next split.
+    #[test]
+    fn a_session_started_without_a_directory_still_starts() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        assert_eq!(renderer.session_cwd(), None, "no session, no directory");
+        renderer.start_session_in(None);
+        if renderer.session.is_none() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        // OSC 7 arrives with the first prompt, so the only thing that can be asserted
+        // synchronously is that asking costs nothing and answers honestly.
+        assert_eq!(
+            renderer.session_cwd(),
+            None,
+            "a shell that has not reported yet claimed a directory"
+        );
+        renderer.close_session();
     }
 }

@@ -1844,7 +1844,7 @@ mod tests {
             );
         }
 
-        /// The mark is what `RuleRows` reads to decide whether the decoration pass runs at
+        /// The mark is what `FlagRows` reads to decide whether the decoration pass runs at
         /// all, so a hover that never reaches it draws nothing however right its flags are.
         #[test]
         fn the_hover_puts_its_row_in_the_decoration_pass() {
@@ -1853,17 +1853,17 @@ mod tests {
             let mut found = Vec::new();
             links(&source, &mut found);
             let mut cells = vec![CellInstance::blank(); usize::from(cols) * usize::from(rows)];
-            let mut rule_rows = crate::grid::RuleRows::default();
-            rule_rows.update_all(&cells, cols, rows);
-            assert_eq!(rule_rows.span(), None, "nothing is decorated before a hover");
+            let mut flag_rows = crate::grid::FlagRows::default();
+            flag_rows.update_all(&cells, cols, rows);
+            assert_eq!(flag_rows.span(), None, "nothing is decorated before a hover");
 
             mark_hover_link(&mut cells, cols, &found[0], &source, true);
-            rule_rows.update(&cells, cols, found[0].row);
-            assert_eq!(rule_rows.span(), Some((1, 1)), "the hovered row must draw");
+            flag_rows.update(&cells, cols, found[0].row);
+            assert_eq!(flag_rows.span(), Some((1, 1)), "the hovered row must draw");
 
             mark_hover_link(&mut cells, cols, &found[0], &source, false);
-            rule_rows.update(&cells, cols, found[0].row);
-            assert_eq!(rule_rows.span(), None, "the row is still in the pass");
+            flag_rows.update(&cells, cols, found[0].row);
+            assert_eq!(flag_rows.span(), None, "the row is still in the pass");
         }
 
         #[test]

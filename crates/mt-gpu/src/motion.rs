@@ -16,6 +16,51 @@ use crate::variants::CursorMotion;
 const BLINK_PERIOD: f64 = std::f64::consts::TAU * 0.290;
 /// EFFECTS §5: the running-block gutter breath, ~3.3 s.
 const BREATH_PERIOD: f64 = std::f64::consts::TAU * 0.300;
+/// The phase at which `sin(t / 0.290)` falls to -0.35, and the phase at which it comes
+/// back — the two instants the blink flips, once per period each.
+fn blink_edges() -> (f64, f64) {
+    (
+        (std::f64::consts::PI + (0.35f64).asin()) / std::f64::consts::TAU,
+        (std::f64::consts::TAU - (0.35f64).asin()) / std::f64::consts::TAU,
+    )
+}
+
+/// Whether SGR 5 text is drawing its ink at `now`, seconds since the renderer epoch.
+///
+/// The caret's waveform and the caret's period (§4.5's `fract(t / 1.82)`), free-running
+/// from the epoch rather than from an origin of its own. Two unbounded blinks at
+/// different rates on one screen beat against each other, and a cell has no keystroke to
+/// restart its phase on the way the caret does (§5.4).
+///
+/// Hard on/off, like the caret: an eased edge would need frames for the length of the
+/// ramp — ~36 a second on a 120 Hz display for two 150 ms fades — where the toggle needs
+/// two per period. A blink is a program shouting; it is not a place to spend a battery.
+#[must_use]
+pub fn cell_blink_on(now: f64) -> bool {
+    (now / BLINK_PERIOD * std::f64::consts::TAU).sin() > -0.35
+}
+
+/// The next instant [`cell_blink_on`] changes its answer.
+///
+/// Unbounded, unlike the caret's: a program that asked for SGR 5 gets a blink until it
+/// says otherwise, and §5.4's idle stop is about a caret nobody is watching. What bounds
+/// it instead is the cell — the pacer is only ever told about this while a blinking cell
+/// is actually on screen.
+#[must_use]
+pub fn next_cell_blink_transition(now: f64) -> f64 {
+    let (a, b) = blink_edges();
+    let periods = now / BLINK_PERIOD;
+    let whole = periods.floor();
+    let phase = periods - whole;
+    let next_phase = if phase < a {
+        a
+    } else if phase < b {
+        b
+    } else {
+        1.0 + a
+    };
+    (whole + next_phase) * BLINK_PERIOD
+}
 /// EFFECTS §8: blink is suppressed for this long after the last keystroke, so the
 /// cursor is solid while typing.
 const BLINK_SUPPRESS: f64 = 0.500;
@@ -737,8 +782,7 @@ impl Cursor {
 
         // `visible = sin(t / 0.290) > -0.35`, so the state flips where the sine crosses
         // -0.35 — twice per period, at these two phases.
-        let a = (std::f64::consts::PI + (0.35f64).asin()) / std::f64::consts::TAU;
-        let b = (std::f64::consts::TAU - (0.35f64).asin()) / std::f64::consts::TAU;
+        let (a, b) = blink_edges();
 
         // Measured from the same origin the waveform is, so a keystroke or a retarget
         // moves the schedule with the phase it just reset.
@@ -1300,6 +1344,55 @@ mod tests {
         let mut c = Cursor::new();
         c.update(1000.0, 0.016, false);
         assert!(c.visible());
+    }
+
+    /// The schedule and the waveform have to be the same statement, or the pacer wakes
+    /// the window on a frame that shows the phase it was already showing — and the cell
+    /// changes state on some later frame that happened for another reason.
+    #[test]
+    fn a_cell_blink_flips_exactly_at_the_instant_it_schedules() {
+        const EPS: f64 = 1e-6;
+        for start in [0.0, 0.4, 1.3, 5.7, 987.65, 1_000_000.0] {
+            let at = next_cell_blink_transition(start);
+            assert!(at > start, "the schedule looked backwards from {start}");
+            assert_eq!(
+                cell_blink_on(start),
+                cell_blink_on(at - EPS),
+                "the phase changed before the instant it was scheduled for, from {start}"
+            );
+            assert_ne!(
+                cell_blink_on(at - EPS),
+                cell_blink_on(at + EPS),
+                "nothing happened at the scheduled instant, from {start}"
+            );
+        }
+    }
+
+    /// Two wakes per period, and the period is the caret's. A blink at some other rate
+    /// beats visibly against the caret sitting on the same screen — and costs whatever
+    /// its own rate costs, for nothing.
+    #[test]
+    fn a_cell_blink_wakes_twice_per_caret_period() {
+        let mut at = 0.0;
+        let mut wakes = 0;
+        loop {
+            let next = next_cell_blink_transition(at);
+            if next >= BLINK_PERIOD {
+                break;
+            }
+            at = next;
+            wakes += 1;
+        }
+        assert_eq!(wakes, 2, "SGR 5 asked for {wakes} frames per 1.82 s");
+    }
+
+    /// Unlike the caret's, which gives up after ten idle seconds: a program that asked
+    /// for SGR 5 has not stopped asking just because nobody typed.
+    #[test]
+    fn a_cell_blink_never_stops_scheduling() {
+        let late = 3_600.0;
+        assert!(next_cell_blink_transition(late) > late);
+        assert!(next_cell_blink_transition(late) < late + BLINK_PERIOD);
     }
 }
 
