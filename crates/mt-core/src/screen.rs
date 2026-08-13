@@ -1353,10 +1353,33 @@ impl Screen {
         if row >= self.rows || col >= self.cols || n == 0 {
             return;
         }
+        let n = n.min(self.cols - col);
         let base = usize::from(row) * usize::from(self.cols);
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
-        let n = usize::from(n).min(end - start);
+        // A shift splits at most two pairs, and only ever on a continuation column: the
+        // pair straddling `col`, whose lead stays behind while its continuation slides
+        // right, and the pair at `cols - n`, whose continuation drops off the right edge.
+        // Half a pair is not a character. Both are read here, before the copy, while the
+        // two halves are still adjacent — afterwards `break_pair`'s partner sits a column
+        // away from where it looks. A pair whose *lead* is at `col` moves as a unit and
+        // must be left alone, which is what the `WIDE_TRAIL` test buys.
+        if self.cells[start].flags & flags::WIDE_TRAIL != 0 {
+            self.break_pair(col, row);
+            // This half survives the shift, so retire it before the copy carries it —
+            // and its marks with it, which `clear_marks_range` below would then miss.
+            let kept_bg = self.cells[start].bg;
+            self.cells[start] = Cell::erased(self.default_fg, kept_bg);
+            self.clear_marks(start);
+        }
+        // The lead of this one is the cell that would otherwise land in the last column
+        // alone; the continuation anchoring the call is discarded by the shift, exactly
+        // as `put` discards the cell it is about to overwrite.
+        let edge = self.cols - n;
+        if self.cells[base + usize::from(edge)].flags & flags::WIDE_TRAIL != 0 {
+            self.break_pair(edge, row);
+        }
+        let n = usize::from(n);
         self.cells.copy_within(start..end - n, start + n);
         self.marks_copy_within(start..end - n, start + n);
         for i in start..start + n {
@@ -1372,13 +1395,32 @@ impl Screen {
         if row >= self.rows || col >= self.cols || n == 0 {
             return;
         }
+        let n = n.min(self.cols - col);
         let base = usize::from(row) * usize::from(self.cols);
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
-        let n = usize::from(n).min(end - start);
-        for offset in 0..n {
-            self.note_deletion(col + offset as u16, row, true);
+        // The same two splits as `insert_cells`, mirrored. The pair straddling `col`
+        // loses its continuation to the deletion, so break it from that continuation
+        // while they are still adjacent.
+        if self.cells[start].flags & flags::WIDE_TRAIL != 0 {
+            self.break_pair(col, row);
         }
+        // The pair straddling `col + n` loses its lead instead — always, since the lead
+        // sits inside the deleted range. There is no partner left for `break_pair` to
+        // blank, only this continuation, which the shift would carry down to `col` and
+        // leave continuing nothing. `col + n` is one past the row when `n` clamps.
+        if let Some(tail) = self
+            .index(col + n, row)
+            .filter(|&i| self.cells[i].flags & flags::WIDE_TRAIL != 0)
+        {
+            let kept_bg = self.cells[tail].bg;
+            self.cells[tail] = Cell::erased(self.default_fg, kept_bg);
+            self.clear_marks(tail);
+        }
+        for offset in 0..n {
+            self.note_deletion(col + offset, row, true);
+        }
+        let n = usize::from(n);
         self.cells.copy_within(start + n..end, start);
         self.marks_copy_within(start + n..end, start);
         for i in end - n..end {
@@ -1855,6 +1897,170 @@ mod wide_tests {
         s.put(6, 0, 'z', FG, 0, 0, 100);
         s.erase_cells(0, 4, 5, 0);
         assert_eq!(s.cell(6, 0).unwrap().ch, 'z', "an innocent neighbour was hit");
+    }
+
+    /// One line per column: the glyph, plus `W` for a lead and `T` for a continuation.
+    fn dump(s: &Screen, row: u16, label: &str) {
+        let mut out = String::new();
+        for col in 0..s.cols {
+            match s.cell(col, row) {
+                None => out.push_str("[  ]"),
+                Some(c) => {
+                    let kind = if c.flags & flags::WIDE != 0 {
+                        'W'
+                    } else if c.flags & flags::WIDE_TRAIL != 0 {
+                        'T'
+                    } else {
+                        ' '
+                    };
+                    out.push_str(&format!("[{}{}]", c.ch, kind));
+                }
+            }
+        }
+        println!("{label}: {out}");
+    }
+
+    /// A shift splits the pair straddling the insertion column: the lead stays put and
+    /// the continuation slides right. Insert mode (`CSI 4 h`) reaches this on every
+    /// character printed onto a continuation column, so it is not a rare path.
+    #[test]
+    fn inserting_on_the_continuation_of_a_pair_retires_the_whole_pair() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put(2, 0, 'a', FG, 0, 0, 100);
+        dump(&s, 0, "insert mid-pair  before");
+
+        s.insert_cells(0, 1, 1, 0);
+        dump(&s, 0, "insert mid-pair  after ");
+
+        assert_eq!(s.cell(0, 0), None, "the lead lost its continuation");
+        assert_eq!(s.cell(1, 0), None, "the opened column is blank");
+        assert_eq!(
+            s.cell(2, 0),
+            None,
+            "the continuation must not ride the shift away from its lead"
+        );
+        assert_eq!(s.cell(3, 0).unwrap().ch, 'a', "the tail still moved one column");
+    }
+
+    /// The other half of the split: the pair whose continuation is pushed off the right
+    /// edge. `put_wide` refuses to place a lead in the last column, so a shift must not
+    /// manufacture one either.
+    #[test]
+    fn inserting_retires_a_lead_whose_continuation_is_pushed_off_the_edge() {
+        let mut s = Screen::new(6, 3, FG);
+        for (col, ch) in "abcd".chars().enumerate() {
+            s.put(col as u16, 0, ch, FG, 0, 0, 100);
+        }
+        s.put_wide(4, 0, '中', FG, 0, 0, 100);
+        dump(&s, 0, "insert at edge   before");
+
+        s.insert_cells(0, 0, 1, 0);
+        dump(&s, 0, "insert at edge   after ");
+
+        assert_eq!(s.cell(0, 0), None, "the opened column is blank");
+        assert_eq!(s.cell(4, 0).unwrap().ch, 'd', "the narrow tail still shifted");
+        assert_eq!(
+            s.cell(5, 0),
+            None,
+            "a lead in the last column has no room for its continuation"
+        );
+    }
+
+    /// Retiring the edge pair leaves the last column blank, which `delete_cells` treats as
+    /// "nothing continues" — but there the whole row shifted *left* and its tail really is
+    /// empty. Here content was pushed off the right edge, so the logical line does still
+    /// run onto the next row; the blank is a hole where a wide character was, not the end
+    /// of the line. Clearing the flag would sever a line the rewrap has to keep together.
+    #[test]
+    fn retiring_the_edge_pair_does_not_end_the_logical_line() {
+        let mut s = Screen::new(6, 3, FG);
+        for (col, ch) in "abcd".chars().enumerate() {
+            s.put(col as u16, 0, ch, FG, 0, 0, 100);
+        }
+        s.put_wide(4, 0, '中', FG, 0, 0, 100);
+        s.set_wrapped(0, true);
+
+        s.insert_cells(0, 0, 1, 0);
+
+        assert_eq!(s.cell(5, 0), None, "the retired lead left the last column blank");
+        assert!(
+            s.is_wrapped(0),
+            "the next row still continues this logical line"
+        );
+    }
+
+    /// The guard on the insertion-point break: a pair whose *lead* sits at the insertion
+    /// column moves as a unit and must survive untouched. `n` is 2 when insert mode opens
+    /// both columns of a wide character.
+    #[test]
+    fn inserting_at_the_lead_of_a_pair_shifts_it_intact() {
+        for n in 1..=2u16 {
+            let mut s = screen();
+            s.put_wide(2, 0, '中', FG, 0, 0, 100);
+            s.insert_cells(0, 2, n, 0);
+            dump(&s, 0, "insert at lead   after ");
+
+            let lead = s.cell(2 + n, 0).expect("the pair moved as a unit");
+            assert_eq!(lead.ch, '中', "n = {n}");
+            assert_ne!(lead.flags & flags::WIDE, 0, "the lead lost its flag, n = {n}");
+            assert_ne!(
+                s.cell(3 + n, 0).expect("continuation").flags & flags::WIDE_TRAIL,
+                0,
+                "the pair was broken though nothing split it, n = {n}"
+            );
+        }
+    }
+
+    /// `DCH` shifts left, and splits pairs at both of its own boundaries.
+    #[test]
+    fn deleting_from_the_continuation_of_a_pair_retires_its_lead() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put(2, 0, 'a', FG, 0, 0, 100);
+        dump(&s, 0, "delete trail     before");
+
+        s.delete_cells(0, 1, 1, 0);
+        dump(&s, 0, "delete trail     after ");
+
+        assert_eq!(s.cell(0, 0), None, "the lead lost its continuation");
+        assert_eq!(s.cell(1, 0).unwrap().ch, 'a');
+    }
+
+    /// The forbidden state from the other direction: deleting the lead shifts a bare
+    /// continuation into column 0, where it continues nothing.
+    #[test]
+    fn deleting_the_lead_of_a_pair_retires_its_continuation() {
+        let mut s = screen();
+        s.put_wide(0, 0, '中', FG, 0, 0, 100);
+        s.put(2, 0, 'a', FG, 0, 0, 100);
+        dump(&s, 0, "delete lead      before");
+
+        s.delete_cells(0, 0, 1, 0);
+        dump(&s, 0, "delete lead      after ");
+
+        assert_eq!(
+            s.cell(0, 0),
+            None,
+            "a continuation in column 0 continues nothing"
+        );
+        assert_eq!(s.cell(1, 0).unwrap().ch, 'a');
+    }
+
+    /// `n` clamps to the rest of the row, so the boundary the shift reads sits at `cols`.
+    /// Reading it as a cell would run off the end of the last row.
+    #[test]
+    fn deleting_to_the_end_of_the_row_does_not_index_past_it() {
+        let mut s = screen();
+        s.put_wide(8, 0, '中', FG, 0, 0, 100);
+        s.delete_cells(0, 8, 4, 0);
+        assert_eq!(s.cell(8, 0), None);
+        assert_eq!(s.cell(9, 0), None);
+
+        let mut s = screen();
+        s.put_wide(8, 2, '中', FG, 0, 0, 100);
+        s.delete_cells(2, 9, 1, 0);
+        assert_eq!(s.cell(8, 2), None, "the lead lost its continuation");
     }
 }
 
