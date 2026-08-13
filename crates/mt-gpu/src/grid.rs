@@ -914,9 +914,14 @@ fn fill_row(
             cell.flags & flags::ITALIC != 0,
         );
         let bucket = buckets[usize::from(col)];
-        // The mark check is one comparison, and it is false for every cell of an
-        // ordinary session — the cluster path never gets walked there.
-        let glyph = if cell.marks[0] == '\0' {
+        // SGR 8: the cell keeps its character, so a ⌘C of what was typed at a password
+        // prompt still copies it — this only declines to draw it. Resolved before the
+        // atlas, not after: a concealed glyph should never be rasterised at all.
+        let glyph = if cell.ext & mt_core::screen::ext_flags::HIDDEN != 0 {
+            BLANK_INDEX
+        } else if cell.marks[0] == '\0' {
+            // The mark check is one comparison, and it is false for every cell of an
+            // ordinary session — the cluster path never gets walked there.
             atlas.index_for(cell.ch, style, bucket)
         } else {
             atlas.index_for_cluster(cell.ch, &cell.marks, style, bucket)

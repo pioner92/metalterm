@@ -582,17 +582,24 @@ fn in_link(c: char) -> bool {
 /// for the click, not for the scan.
 pub fn links(source: &dyn GridSource, out: &mut Vec<Link>) {
     out.clear();
-    let (cols, rows) = (source.cols(), source.rows());
-
     // One buffer for the whole scan. The row has to be materialised — the scan looks both
     // ways from a candidate — but once per screen, not once per row and certainly not
     // once per column.
-    let mut chars: Vec<char> = Vec::with_capacity(usize::from(cols));
-    for row in 0..rows {
-        chars.clear();
-        chars.extend((0..cols).map(|col| source.cell(col, row).map_or(' ', |cell| cell.ch)));
-        scan_cells(&chars, row, out);
+    let mut chars: Vec<char> = Vec::with_capacity(usize::from(source.cols()));
+    for row in 0..source.rows() {
+        links_in_row(source, row, &mut chars, out);
     }
+}
+
+/// One row's links, appended to `out`.
+///
+/// What the hover and the click both use. The pointer is on exactly one row, so scanning
+/// the other forty-nine answers a question nobody asked. `chars` is the caller's scratch,
+/// so a pointer crossing the screen allocates nothing.
+pub fn links_in_row(source: &dyn GridSource, row: u16, chars: &mut Vec<char>, out: &mut Vec<Link>) {
+    chars.clear();
+    chars.extend((0..source.cols()).map(|col| source.cell(col, row).map_or(' ', |cell| cell.ch)));
+    scan_cells(chars, row, out);
 }
 
 /// One row's worth, from text — the tests' way in, so the whole of the behaviour can be
@@ -672,32 +679,62 @@ fn is_path_start(rest: &[char]) -> bool {
     }
 }
 
-/// Underlines the recognised links in the instance buffer.
+/// Puts the ⌘-hover underline under one link, or takes it away again.
 ///
-/// Solid for a URL, dotted for a path — the distinction the design draws, and now free:
-/// the underline styles landed earlier today, so this is a flag on cells that already
-/// exist rather than any new geometry.
+/// Solid for a URL, dotted for a path — the distinction the design draws. Only the link
+/// under the pointer is ever marked: `TERMINAL_CORE.md` §10 puts links in the design "only
+/// as the ⌘-hover link underline", and everything else on screen has to draw exactly as
+/// the program sent it.
 ///
-/// Like every other post-pass here it has to re-run after any rebuild of a row, because
-/// rebuilding writes fresh flags over these.
-pub fn mark_links(cells: &mut [CellInstance], cols: u16, links: &[Link]) {
+/// **A cell the program underlined itself is left alone, in both directions.** The style
+/// field is shared with SGR 4:x, so writing ours over a compiler's curly underline would
+/// replace the program's output rather than decorate it. The affordance on such a cell is
+/// the pointing-hand cursor instead, which is what `Renderer::set_link_hover` reports for.
+///
+/// Which cells to touch is decided from the **model**, never from the flags already in
+/// `cells`: an instance may carry a mark this function wrote, and only the model can still
+/// say whether the *program* asked for an underline there. That makes both directions
+/// idempotent, so a rebuild landing between the mark and the clear can neither leave a
+/// stray underline behind nor strip one the program owns.
+///
+/// Like every other post-pass here it re-runs after a rebuild of the row, because
+/// rebuilding writes fresh flags over this.
+pub fn mark_hover_link(
+    cells: &mut [CellInstance],
+    cols: u16,
+    link: &Link,
+    source: &dyn GridSource,
+    on: bool,
+) {
     let stride = usize::from(cols);
     if stride == 0 {
         return;
     }
-    for link in links {
-        let style = match link.kind {
-            LinkKind::Url => 1u16,  // 4:1 single
-            LinkKind::Path => 4u16, // 4:4 dotted
+    let style = match link.kind {
+        LinkKind::Url => 1u16,  // 4:1 single
+        LinkKind::Path => 4u16, // 4:4 dotted
+    };
+    let bits = crate::grid::flags::UNDERLINE
+        | (style << mt_core::screen::flags::UNDERLINE_STYLE_SHIFT);
+    let base = usize::from(link.row) * stride;
+    for col in link.first_col..=link.last_col.min(cols.saturating_sub(1)) {
+        let Some(cell) = cells.get_mut(base + usize::from(col)) else {
+            return;
         };
-        let bits = crate::grid::flags::UNDERLINE
-            | (style << mt_core::screen::flags::UNDERLINE_STYLE_SHIFT);
-        let base = usize::from(link.row) * stride;
-        let first = base + usize::from(link.first_col);
-        let end = (base + usize::from(link.last_col) + 1).min(cells.len());
-        for cell in &mut cells[first.min(end)..end] {
-            cell.flags = (cell.flags & !crate::grid::flags::UNDERLINE_STYLE_MASK) | bits;
+        let programs_own = source
+            .cell(col, link.row)
+            .is_some_and(|c| c.flags & mt_core::screen::flags::UNDERLINE != 0);
+        if programs_own {
+            continue;
         }
+        // Safe to clobber the style field here and only here: the model has just said this
+        // cell carries no underline of the program's, so the bits are ours to spend.
+        cell.flags = if on {
+            (cell.flags & !crate::grid::flags::UNDERLINE_STYLE_MASK) | bits
+        } else {
+            cell.flags
+                & !(crate::grid::flags::UNDERLINE | crate::grid::flags::UNDERLINE_STYLE_MASK)
+        };
     }
 }
 
@@ -1662,24 +1699,171 @@ mod tests {
             assert_eq!(got[1].1, LinkKind::Url);
         }
 
-        /// Solid under a URL, dotted under a path — the distinction the design draws, and
-        /// free now that the underline styles exist.
+        /// A screen with styled cells behind it, so a test can say "the program underlined
+        /// *these* columns" — the one thing the hover has to leave alone, and the one thing
+        /// `StaticGrid` alone cannot express.
+        struct Styled {
+            text: StaticGrid,
+            underlined: std::ops::Range<u16>,
+            style: u16,
+        }
+
+        impl GridSource for Styled {
+            fn cols(&self) -> u16 {
+                self.text.cols()
+            }
+            fn rows(&self) -> u16 {
+                self.text.rows()
+            }
+            fn cell(&self, col: u16, row: u16) -> Option<mt_core::SourceCell> {
+                let mut cell = self.text.cell(col, row)?;
+                if self.underlined.contains(&col) {
+                    cell.flags |= mt_core::screen::flags::UNDERLINE
+                        | (self.style << mt_core::screen::flags::UNDERLINE_STYLE_SHIFT);
+                }
+                Some(cell)
+            }
+        }
+
+        fn styled(line: &str, underlined: std::ops::Range<u16>, style: u16) -> Styled {
+            Styled { text: grid(&[line]), underlined, style }
+        }
+
+        fn underline(cells: &[CellInstance], col: usize) -> u16 {
+            cells[col].flags & crate::grid::flags::UNDERLINE
+        }
+
+        fn style_of(cells: &[CellInstance], col: usize) -> u16 {
+            (cells[col].flags & crate::grid::flags::UNDERLINE_STYLE_MASK)
+                >> mt_core::screen::flags::UNDERLINE_STYLE_SHIFT
+        }
+
+        /// The finding this round exists for: detection is not decoration. A link the
+        /// pointer is nowhere near draws exactly as the program printed it.
         #[test]
-        fn a_url_and_a_path_are_underlined_differently() {
-            let line = "/a/b.rs https://x.dev/y";
-            let source = grid(&[line]);
+        fn a_detected_link_marks_nothing_on_its_own() {
+            let source = grid(&["see https://x.dev/y and /a/b.rs"]);
+            let mut found = Vec::new();
+            links(&source, &mut found);
+            assert_eq!(found.len(), 2, "the detector still finds both");
+
+            let cells = vec![CellInstance::blank(); usize::from(source.cols())];
+            assert!(
+                cells.iter().all(|c| c.flags & crate::grid::flags::UNDERLINE == 0),
+                "detection alone underlined something"
+            );
+        }
+
+        /// Solid under a URL, dotted under a path — the distinction the design draws, now
+        /// only under the pointer.
+        #[test]
+        fn the_hovered_link_is_underlined_for_its_kind() {
+            let source = grid(&["/a/b.rs https://x.dev/y"]);
             let mut found = Vec::new();
             links(&source, &mut found);
             assert_eq!(found.len(), 2);
 
             let cols = source.cols();
             let mut cells = vec![CellInstance::blank(); usize::from(cols)];
-            mark_links(&mut cells, cols, &found);
-            let style = |c: usize| (cells[c].flags & crate::grid::flags::UNDERLINE_STYLE_MASK) >> 11;
-            assert_ne!(cells[0].flags & crate::grid::flags::UNDERLINE, 0);
-            assert_eq!(style(0), 4, "a path is dotted");
-            assert_eq!(style(10), 1, "a URL is solid");
-            assert_eq!(cells[7].flags & crate::grid::flags::UNDERLINE, 0, "the space between is not a link");
+            mark_hover_link(&mut cells, cols, &found[0], &source, true);
+            assert_ne!(underline(&cells, 0), 0);
+            assert_eq!(style_of(&cells, 0), 4, "a path is dotted");
+            assert_eq!(underline(&cells, 10), 0, "the URL is not under the pointer");
+
+            let mut cells = vec![CellInstance::blank(); usize::from(cols)];
+            mark_hover_link(&mut cells, cols, &found[1], &source, true);
+            assert_eq!(style_of(&cells, 10), 1, "a URL is solid");
+            assert_eq!(underline(&cells, 0), 0, "the path is not under the pointer");
+        }
+
+        /// The hover marks its own span and stops: the columns either side of `/a/b.rs`
+        /// belong to the text around it.
+        #[test]
+        fn the_hover_stops_at_the_links_own_cells() {
+            let source = grid(&["ab /a/b.rs cd"]);
+            let mut found = Vec::new();
+            links(&source, &mut found);
+            let cols = source.cols();
+            let mut cells = vec![CellInstance::blank(); usize::from(cols)];
+            mark_hover_link(&mut cells, cols, &found[0], &source, true);
+
+            let marked: Vec<usize> =
+                (0..usize::from(cols)).filter(|&c| underline(&cells, c) != 0).collect();
+            assert_eq!(marked, (3..=9).collect::<Vec<_>>(), "not exactly `/a/b.rs`");
+        }
+
+        /// The audit's line: `cell.flags = (cell.flags & !MASK) | bits` clobbered the style
+        /// the program itself asked for. A compiler's curly underline (4:3) has to come out
+        /// of the hover exactly as it went in.
+        #[test]
+        fn a_program_set_underline_survives_the_hover() {
+            let curly = 3u16;
+            let source = styled("--> /src/render.rs:42", 4..21, curly);
+            let mut found = Vec::new();
+            links(&source, &mut found);
+            assert_eq!(found.len(), 1, "the path is still detected");
+
+            let cols = source.cols();
+            let mut cells = vec![CellInstance::blank(); usize::from(cols)];
+            // What the instance builder would have written: the program's own flags.
+            for col in 0..cols {
+                if let Some(cell) = source.cell(col, 0) {
+                    cells[usize::from(col)].flags = cell.flags;
+                }
+            }
+            mark_hover_link(&mut cells, cols, &found[0], &source, true);
+            assert_eq!(style_of(&cells, 5), curly, "the hover overwrote SGR 4:3");
+            assert_ne!(underline(&cells, 5), 0, "and it must still be underlined");
+
+            // And the clear must not take the program's underline off with it.
+            mark_hover_link(&mut cells, cols, &found[0], &source, false);
+            assert_eq!(style_of(&cells, 5), curly, "the clear overwrote SGR 4:3");
+            assert_ne!(underline(&cells, 5), 0, "the clear stripped the program's rule");
+        }
+
+        /// Off leaves the cell as the program sent it, so a pointer crossing a screen full
+        /// of paths cannot leave a trail of underlines behind it.
+        #[test]
+        fn the_hover_clears_back_to_plain_text() {
+            let source = grid(&["cd ~/Documents"]);
+            let mut found = Vec::new();
+            links(&source, &mut found);
+            let cols = source.cols();
+            let mut cells = vec![CellInstance::blank(); usize::from(cols)];
+
+            mark_hover_link(&mut cells, cols, &found[0], &source, true);
+            assert!((3..cols).any(|c| underline(&cells, usize::from(c)) != 0));
+            mark_hover_link(&mut cells, cols, &found[0], &source, false);
+            assert!(
+                cells.iter().all(|c| c.flags & crate::grid::flags::UNDERLINE == 0),
+                "an underline outlived the hover"
+            );
+            assert!(
+                cells.iter().all(|c| c.flags & crate::grid::flags::UNDERLINE_STYLE_MASK == 0),
+                "the style field outlived the hover"
+            );
+        }
+
+        /// The mark is what `RuleRows` reads to decide whether the decoration pass runs at
+        /// all, so a hover that never reaches it draws nothing however right its flags are.
+        #[test]
+        fn the_hover_puts_its_row_in_the_decoration_pass() {
+            let source = grid(&["x", "see /a/b.rs", "y"]);
+            let (cols, rows) = (source.cols(), source.rows());
+            let mut found = Vec::new();
+            links(&source, &mut found);
+            let mut cells = vec![CellInstance::blank(); usize::from(cols) * usize::from(rows)];
+            let mut rule_rows = crate::grid::RuleRows::default();
+            rule_rows.update_all(&cells, cols, rows);
+            assert_eq!(rule_rows.span(), None, "nothing is decorated before a hover");
+
+            mark_hover_link(&mut cells, cols, &found[0], &source, true);
+            rule_rows.update(&cells, cols, found[0].row);
+            assert_eq!(rule_rows.span(), Some((1, 1)), "the hovered row must draw");
+
+            mark_hover_link(&mut cells, cols, &found[0], &source, false);
+            rule_rows.update(&cells, cols, found[0].row);
+            assert_eq!(rule_rows.span(), None, "the row is still in the pass");
         }
 
         #[test]

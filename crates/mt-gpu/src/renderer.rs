@@ -875,8 +875,16 @@ pub struct Renderer {
     /// §3.5 run-merge: runs of identical meter cells drawn as one bar. Tag `glyph`, so
     /// ungated like the frames.
     meters: Vec<detect::Meter>,
-    /// URLs and file paths recognised in the output, underlined and clickable.
-    links: Vec<detect::Link>,
+    /// Where the pointer is while ⌘ is held, or `None` whenever either stops being true.
+    /// The only thing that makes a link visible — nothing is scanned for links without it.
+    hover_cell: Option<(u16, u16)>,
+    /// The link currently wearing the hover underline, so the mark can be taken off again
+    /// without re-scanning to find out where it was.
+    hover_link: Option<detect::Link>,
+    /// Scratch for the one row a hover scans. Reused: a pointer crossing the screen
+    /// samples up to 120 times a second and must not allocate for any of them.
+    link_chars: Vec<char>,
+    link_scan: Vec<detect::Link>,
     /// Which `parse`-tagged substitutions are switched on. Empty by default —
     /// SUBSTITUTION.md §4.4, and §10's "no `data` primitive can be triggered by
     /// third-party stdout in a default config".
@@ -1220,7 +1228,10 @@ impl Renderer {
             spinners: Vec::new(),
             branches: Vec::new(),
             meters: Vec::new(),
-            links: Vec::new(),
+            hover_cell: None,
+            hover_link: None,
+            link_chars: Vec::new(),
+            link_scan: Vec::new(),
             allowed: detect::Allowed::none(),
             grid_dirty: true,
             rule_rows: RuleRows::default(),
@@ -2429,14 +2440,19 @@ impl Renderer {
 
     /// The URL or path under a cell, resolved to something openable.
     ///
-    /// A path is checked against the filesystem **here**, not during detection: the scan
-    /// runs on every rebuild and a rebuild happens whenever output arrives, so touching
-    /// the disk there would put I/O on the output path. A path that does not exist simply
-    /// is not a link, and the click falls through.
+    /// A path is checked against the filesystem **here**, not during detection: touching
+    /// the disk on a scan would put I/O on the output path. A path that does not exist
+    /// simply is not a link, and the click falls through.
+    ///
+    /// Scans the clicked row on the spot rather than reading a table the rebuild filled.
+    /// It costs the two scratch buffers this `&self` cannot borrow — once per ⌘-click,
+    /// against a screen scan that used to run on every rebuild.
     #[must_use]
     pub fn link_target(&self, cell: (u16, u16)) -> Option<String> {
-        let link = detect::link_at(&self.links, cell.0, cell.1)?;
         let session = self.session.as_ref()?;
+        let (mut chars, mut found) = (Vec::new(), Vec::new());
+        detect::links_in_row(session, cell.1, &mut chars, &mut found);
+        let link = detect::link_at(&found, cell.0, cell.1)?;
         let text: String = (link.first_col..=link.last_col)
             .filter_map(|col| session.cell(col, link.row).map(|c| c.ch))
             .collect();
@@ -2462,6 +2478,78 @@ impl Renderer {
                     .then(|| expanded.to_string_lossy().into_owned())
             }
         }
+    }
+
+    /// Where the ⌘-hover is, and the only thing that ever underlines a link.
+    ///
+    /// `cell` is `Some` only while ⌘ is held **and** the pointer is over a grid cell;
+    /// `None` the moment either stops being true — a released ⌘ has to arrive here, or the
+    /// underline stays lit under a pointer that no longer means anything by it.
+    ///
+    /// Returns whether a link is under the pointer, which is the caller's cue for the
+    /// pointing-hand cursor. That return is load-bearing, not a convenience: on a cell the
+    /// program underlined itself the mark is deliberately left alone (see
+    /// [`detect::mark_hover_link`]), so the cursor is the whole affordance there.
+    pub fn set_link_hover(&mut self, cell: Option<(u16, u16)>, now: f64) -> bool {
+        // A pointer sitting still still samples, and most samples that do move land on the
+        // cell the last one did. The row scan is for the samples that actually changed
+        // cell; whether the row's *content* changed under a still pointer is
+        // `refresh_frames`'s question, not this one's.
+        if cell == self.hover_cell {
+            return self.hover_link.is_some();
+        }
+        self.hover_cell = cell;
+        let found = cell.and_then(|cell| self.link_under(cell));
+        if found != self.hover_link {
+            self.paint_hover_link(found);
+            // The mark lands on cells that are already uploaded; without this the pacer can
+            // stay idle and the underline appears whenever something else asks for a frame.
+            self.pacer.note_activity(now);
+        }
+        found.is_some()
+    }
+
+    /// The link under a cell, scanning that row and no other.
+    fn link_under(&mut self, cell: (u16, u16)) -> Option<detect::Link> {
+        let session = self.session.as_ref()?;
+        detect::links_in_row(session, cell.1, &mut self.link_chars, &mut self.link_scan);
+        detect::link_at(&self.link_scan, cell.0, cell.1)
+    }
+
+    /// Moves the hover underline from wherever it is to `next`, unconditionally.
+    ///
+    /// Both halves are idempotent — `mark_hover_link` decides from the model, not from the
+    /// flags it finds — so this is also the repair after a rebuild wrote fresh flags over
+    /// the mark, and it does not need to know whether that happened.
+    fn paint_hover_link(&mut self, next: Option<detect::Link>) {
+        let previous = self.hover_link.take();
+        if previous.is_none() && next.is_none() {
+            return;
+        }
+        let cols = self.layout.cols;
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if let Some(link) = previous {
+            detect::mark_hover_link(&mut self.cells, cols, &link, session, false);
+        }
+        if let Some(link) = next {
+            detect::mark_hover_link(&mut self.cells, cols, &link, session, true);
+        }
+        self.hover_link = next;
+        // Two rows at most, and usually the same row twice — a duplicate would spend
+        // `SlotDirty`'s budget towards collapsing the frame into a full upload.
+        let previous_row = previous.map(|link| link.row);
+        let next_row = next.map(|link| link.row).filter(|row| Some(*row) != previous_row);
+        let mut rows = [0u16; 2];
+        let mut count = 0;
+        for row in [previous_row, next_row].into_iter().flatten() {
+            // Without this the decoration pass skips the row and the mark draws nothing.
+            self.rule_rows.update(&self.cells, cols, row);
+            rows[count] = row;
+            count += 1;
+        }
+        self.mark_rows_dirty(&rows[..count]);
     }
 
     pub fn scroll_to_bottom(&mut self, now: f64) {
@@ -4045,7 +4133,6 @@ impl Renderer {
         self.diff_rows.clear();
         self.spinners.clear();
         self.meters.clear();
-        self.links.clear();
         self.branches.clear();
         let Some(session) = &self.session else {
             return !self.frames_previous.is_empty();
@@ -4056,14 +4143,6 @@ impl Renderer {
         detect::meters(session, &mut self.meters);
         if !self.meters.is_empty() {
             detect::suppress_meters(&mut self.cells, self.layout.cols, &self.meters);
-        }
-        detect::links(session, &mut self.links);
-        if !self.links.is_empty() {
-            detect::mark_links(&mut self.cells, self.layout.cols, &self.links);
-            // The underline is drawn by the decoration pass, which is skipped entirely
-            // unless a row is known to carry one.
-            self.rule_rows
-                .update_all(&self.cells, self.layout.cols, self.layout.render_rows());
         }
         if self.allowed.contains(detect::Allowed::PROGRESS) {
             detect::bars(session, &mut self.bars);
@@ -4097,6 +4176,13 @@ impl Renderer {
                 &self.branches,
                 &self.theme,
             );
+        }
+        // Last, because the rebuild that brought us here wrote fresh flags over the mark —
+        // and because what is under the pointer may have scrolled away since. One row's
+        // scan, and only while ⌘ is down over the grid; nothing at all otherwise.
+        if let Some(cell) = self.hover_cell {
+            let found = self.link_under(cell);
+            self.paint_hover_link(found);
         }
         self.frames != self.frames_previous
     }
@@ -10343,6 +10429,130 @@ line {line}"));
             renderer.resolved_cursor_blink(),
             "the program's DECSCUSR must override the user's own solid setting"
         );
+    }
+
+    /// `TERMINAL_CORE.md` §10: a link is in the design "only as the ⌘-hover link
+    /// underline". End to end through the wiring the unit tests cannot see — `RuleRows`,
+    /// which decides whether the decoration pass runs at all, and the rebuild, which
+    /// writes fresh flags over the mark.
+    #[test]
+    fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        const URL: &str = "https://example.dev/x";
+        session.term_mut().advance(b"see https://example.dev/x here", 0);
+        renderer.session = Some(session);
+        renderer.rebuild_grid();
+
+        let underlined = |r: &Renderer| -> Vec<u16> {
+            (0..r.layout.cols)
+                .filter(|&col| {
+                    r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
+                })
+                .collect()
+        };
+        let span: Vec<u16> = (4..4 + URL.len() as u16).collect();
+
+        assert!(
+            underlined(&renderer).is_empty(),
+            "a link nobody is pointing at was underlined"
+        );
+        assert_eq!(
+            renderer.rule_rows.span(),
+            None,
+            "the decoration pass runs for a screen with nothing decorated on it"
+        );
+
+        assert!(
+            renderer.set_link_hover(Some((6, 0)), 0.0),
+            "the pointer is on the URL, so the cursor has to be told"
+        );
+        assert_eq!(underlined(&renderer), span, "the hover marked the wrong cells");
+        assert_eq!(
+            renderer.rule_rows.span(),
+            Some((0, 0)),
+            "the marked row never reaches the decoration pass"
+        );
+
+        // Output arriving under a held ⌘ rebuilds the row and writes fresh flags over the
+        // mark; the post-pass has to put it back.
+        renderer.rebuild_grid();
+        assert_eq!(
+            underlined(&renderer),
+            span,
+            "the rebuild took the hover underline away"
+        );
+
+        assert!(
+            !renderer.set_link_hover(None, 0.0),
+            "nothing is under the pointer once ⌘ is released"
+        );
+        assert!(
+            underlined(&renderer).is_empty(),
+            "the underline outlived the hover"
+        );
+        assert_eq!(renderer.rule_rows.span(), None);
+
+        // And the click still resolves, now that it scans the row itself.
+        assert_eq!(renderer.link_target((6, 0)).as_deref(), Some(URL));
+        assert_eq!(
+            renderer.link_target((1, 0)),
+            None,
+            "`see` is not a link, whatever the row also holds"
+        );
+    }
+
+    /// SGR 8, end to end: the parser's `ext` bit, through the instance builder, to a cell
+    /// that draws nothing. The character stays in the model on purpose — that is what lets
+    /// a ⌘C of what was typed at a password prompt still copy it.
+    #[test]
+    fn a_concealed_run_draws_no_glyph_but_keeps_its_text() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // `pw:` visible, `secret` concealed, `!` visible again once SGR 28 closes it.
+        session.term_mut().advance(b"pw:\x1b[8msecret\x1b[28m!", 0);
+        renderer.session = Some(session);
+        renderer.rebuild_grid();
+
+        let glyph = |col: usize| renderer.cells[col].glyph;
+        assert_ne!(glyph(0), mt_atlas::BLANK_INDEX, "`p` is not concealed");
+        for col in 3..9 {
+            assert_eq!(
+                glyph(col),
+                mt_atlas::BLANK_INDEX,
+                "column {col} of the concealed run drew its glyph"
+            );
+        }
+        assert_ne!(glyph(9), mt_atlas::BLANK_INDEX, "SGR 28 reopened the run");
+
+        let session = renderer.session.as_ref().expect("no session");
+        let text: String =
+            (3..9).filter_map(|col| session.cell(col, 0).map(|c| c.ch)).collect();
+        assert_eq!(text, "secret", "the model dropped what was concealed");
     }
 
     /// Closing has to survive being asked twice. Both close paths funnel through
