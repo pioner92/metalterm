@@ -686,6 +686,19 @@ impl Session {
         self.term.state.bracketed_paste
     }
 
+    /// Whether the child is inside a synchronized-output block (`?2026`) and this pane
+    /// must not present. Read once per frame by the renderer's gate.
+    pub fn synchronized_output(&self) -> bool {
+        self.term.state.synchronized_output()
+    }
+
+    /// Give up on a block that outlived the renderer's deadline. See
+    /// [`TermState::end_synchronized_output`] — the pane has already presented, so the
+    /// mode bit must stop claiming otherwise.
+    pub fn end_synchronized_output(&mut self) {
+        self.term.state.end_synchronized_output();
+    }
+
     pub fn semantic_phase(&self) -> SemanticPhase {
         self.term.semantic_phase()
     }

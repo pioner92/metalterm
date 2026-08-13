@@ -266,6 +266,13 @@ pub struct TermState {
     /// `?1007`: the wheel over the alternate screen becomes arrow keys. See
     /// [`Self::alternate_scroll_keys`], which owns the whole predicate.
     alternate_scroll: bool,
+    /// `?2026`: the child is assembling a screen and no frame may be presented until it
+    /// says otherwise. Purely a mode bit here — the model keeps applying every byte, and
+    /// must, since a program can read back the screen it just drew. What the mode does
+    /// happens one layer up, where frames are: see [`Self::synchronized_output`] and
+    /// `mt_gpu::SyncGate`, which also owns the deadline that stops a program dying
+    /// mid-block from freezing the pane.
+    synchronized_output: bool,
     /// DECKPAM (`ESC =`) / DECKPNM (`ESC >`), also spelled DECNKM (`?66`). See
     /// [`Self::application_keypad`] for the model's whole side of it.
     application_keypad: bool,
@@ -328,6 +335,7 @@ impl TermState {
             newline_mode: false,
             focus_events: false,
             alternate_scroll: false,
+            synchronized_output: false,
             application_keypad: false,
             title: String::new(),
             title_revision: 0,
@@ -640,6 +648,27 @@ impl TermState {
             return None;
         }
         Some(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] })
+    }
+
+    /// Whether a synchronized-output block (`?2026`) is open, i.e. whether the child is
+    /// mid-redraw and no frame may be presented.
+    ///
+    /// Read once per frame by the renderer and by nothing else. Like `focus_report` this
+    /// is the whole model side of a mode whose effect lives a layer up — the model has no
+    /// frames to withhold.
+    pub fn synchronized_output(&self) -> bool {
+        self.synchronized_output
+    }
+
+    /// Give up on an open block.
+    ///
+    /// The renderer calls this when a block outlives its deadline: the pane has already
+    /// presented, so the bit must stop saying otherwise or DECRQM would answer "still
+    /// holding" to the next program that asks. A block closed this way is closed for
+    /// good — the child's eventual `l` lands on an already-clear bit, and a child that
+    /// wants another block is free to open one.
+    pub fn end_synchronized_output(&mut self) {
+        self.synchronized_output = false;
     }
 
     /// What one wheel notch becomes when alternate scroll (`?1007`) claims it, or `None`
@@ -1393,6 +1422,11 @@ impl Perform for Performer<'_> {
                         // `alternate_scroll_keys`.
                         1004 => t.focus_events = set,
                         1007 => t.alternate_scroll = set,
+                        // Synchronized output. `h` opens a redraw, `l` closes it; the
+                        // renderer withholds frames in between. Deliberately not
+                        // idempotence-checked — a program that sends `h` twice means the
+                        // second one too, and the renderer's deadline is what bounds it.
+                        2026 => t.synchronized_output = set,
                         code if t.mouse.set_mode(code, set) => {}
                         // `?1048` is the cursor half of `1049` on its own: xterm splits
                         // `1047` (switch the screen), `1048` (save/restore the cursor)
@@ -1475,6 +1509,10 @@ impl Perform for Performer<'_> {
                     1004 => Some(t.focus_events),
                     1006 => Some(t.mouse.sgr),
                     1007 => Some(t.alternate_scroll),
+                    // tmux and neovim both probe for `?2026` before they use it, and read
+                    // `0` as "not supported" — so this arm is what actually turns the
+                    // mode on in the wild.
+                    2026 => Some(t.synchronized_output),
                     2004 => Some(t.bracketed_paste),
                     _ => None,
                 };
@@ -1521,6 +1559,10 @@ impl Perform for Performer<'_> {
                 t.newline_mode = false;
                 t.focus_events = false;
                 t.alternate_scroll = false;
+                // A block left open is the definitive wedged mode: the pane shows nothing
+                // until the renderer's deadline fires. Both resets exist to unstick
+                // exactly this, so neither may leave it holding.
+                t.synchronized_output = false;
                 t.autowrap = true;
                 t.cursor_visible = true;
                 t.scroll_top = 0;
@@ -1619,6 +1661,10 @@ impl Perform for Performer<'_> {
                 t.newline_mode = false;
                 t.focus_events = false;
                 t.alternate_scroll = false;
+                // A block left open is the definitive wedged mode: the pane shows nothing
+                // until the renderer's deadline fires. Both resets exist to unstick
+                // exactly this, so neither may leave it holding.
+                t.synchronized_output = false;
                 t.autowrap = true;
                 t.cursor_visible = true;
                 t.scroll_top = 0;
@@ -3905,16 +3951,77 @@ mod tests {
         );
     }
 
+    // --- synchronized output (?2026) ---
+
+    /// The bit a program brackets its redraw with. Nothing in the model changes while it
+    /// is set — the whole effect is on the *renderer*, which stops presenting — so the
+    /// only thing to assert here is that the bracket is tracked exactly.
+    #[test]
+    fn a_synchronized_block_is_tracked_from_open_to_close() {
+        let mut t = term(20, 5);
+        assert!(!t.state.synchronized_output(), "off until asked for");
+
+        feed(&mut t, "\x1b[?2026h");
+        assert!(t.state.synchronized_output());
+        // The point of the mode: the writes inside it still land in the model. Holding
+        // *bytes* back would break every program that reads the screen it just drew.
+        feed(&mut t, "half");
+        assert_eq!(line(&t, 0), "half");
+        assert!(t.state.synchronized_output(), "still assembling");
+
+        feed(&mut t, "\x1b[?2026l");
+        assert!(!t.state.synchronized_output());
+    }
+
+    /// The renderer force-closes a block that outlived its deadline, and the mode bit is
+    /// the terminal's own answer to "am I still holding frames?" — so it has to be
+    /// clearable from outside the parser, and the later `l` has to be a harmless no-op.
+    #[test]
+    fn a_block_can_be_closed_from_outside_the_parser() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2026h");
+        t.state.end_synchronized_output();
+        assert!(!t.state.synchronized_output());
+
+        feed(&mut t, "\x1b[?2026l");
+        assert!(!t.state.synchronized_output(), "the late `l` changes nothing");
+    }
+
+    /// tmux and neovim both probe before they use it: a terminal that answers `0` gets
+    /// the unsynchronized path, so an unreported mode is a mode nobody sends.
+    #[test]
+    fn decrqm_reports_synchronized_output() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2026h\x1b[?2026$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2026;1$y"
+        );
+
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2026l\x1b[?2026$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2026;2$y",
+            "reset must read back as reset, not as unrecognized"
+        );
+    }
+
     // --- resets cover the modes added above ---
 
     #[test]
     fn a_soft_reset_clears_insert_focus_and_alternate_scroll() {
         let mut t = term(20, 5);
-        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h");
+        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h\x1b[?2026h");
         feed(&mut t, "\x1b[!p"); // DECSTR
         feed(&mut t, "abcd\rX");
         assert_eq!(line(&t, 0), "Xbcd", "DECSTR must leave insert mode");
         assert_eq!(t.state.focus_report(true), None);
+        assert!(
+            !t.state.synchronized_output(),
+            "DECSTR is what a wedged program's successor sends; a block left open is \
+             exactly the wedge it must clear"
+        );
         feed(&mut t, "\x1b[?1049h");
         assert_eq!(t.state.alternate_scroll_keys(true), None);
     }
@@ -3922,9 +4029,10 @@ mod tests {
     #[test]
     fn ris_clears_insert_focus_and_newline_mode() {
         let mut t = term(20, 5);
-        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h");
+        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h\x1b[?2026h");
         feed(&mut t, "\x1bc"); // RIS
         assert_eq!(t.state.focus_report(true), None);
+        assert!(!t.state.synchronized_output(), "RIS must release the screen");
         feed(&mut t, "abcd\rX");
         assert_eq!(line(&t, 0), "Xbcd", "RIS must leave insert mode");
         feed(&mut t, "\r\nq\nz");

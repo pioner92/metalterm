@@ -26,7 +26,7 @@ pub mod text;
 pub mod uitext;
 pub mod variants;
 
-pub use cadence::{Cadence, Pacer};
+pub use cadence::{Cadence, Pacer, SYNC_TIMEOUT, SyncDecision, SyncGate};
 pub use context::{AtlasHandle, GpuContext, Pipelines, SharedAtlas};
 pub use gpu::{DRAWABLE_FORMAT, Gpu, GpuError, metallib_path};
 pub use dirty::{SlotDirty, SlotWork};

@@ -26,7 +26,7 @@ use mt_core::{
     screen::Settle,
 };
 
-use crate::cadence::Pacer;
+use crate::cadence::{Pacer, SyncGate};
 use crate::context::{AtlasHandle, GpuContext};
 use crate::counters::GpuTimer;
 use crate::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms, InputDecayGate};
@@ -603,6 +603,10 @@ pub struct Renderer {
     /// size and backing scale, which is why it is behind a `RefCell`.
     atlas_handle: AtlasHandle,
     pub pacer: Pacer,
+    /// DECSET `?2026`: withholds this pane's frames while the child assembles a screen.
+    /// Per-pane, like the pacer and the session it reads — a block in one split must not
+    /// stall the terminal beside it.
+    sync_gate: SyncGate,
     pub hud: Hud,
     text: TextResources,
     layout: GridLayout,
@@ -952,6 +956,7 @@ impl Renderer {
             ctx,
             atlas_handle: handle,
             pacer: Pacer::new(),
+            sync_gate: SyncGate::default(),
             hud: Hud::new(),
             text,
             layout,
@@ -2576,6 +2581,35 @@ impl Renderer {
             self.queue_high_water = session.queue_high_water().min(u32::MAX as usize) as u32;
             self.parse_ms = session.last_parse_ms;
             committed_blocks = update.committed_blocks;
+        }
+
+        // DECSET `?2026`, after the parser pump and before anything decides to draw: the
+        // bytes that open, fill and close a block all arrive through `pump` above, so
+        // this is the first moment the gate can see the block the child means *this*
+        // frame, and the caller's `should_render` is still ahead of us.
+        //
+        // Outside the `if let` on purpose. A pane with no session has no block, and
+        // reading the mode as clear is what releases the gate — leaving `sync_block` at
+        // its last value would strand a pane whose session went away mid-block.
+        //
+        // The pane may mark itself dirty as much as it likes inside a block: the gate is
+        // read in `Pacer::cadence` ahead of every dirty test, and that dirt is exactly
+        // what gets presented the instant the block lifts.
+        let sync = self
+            .sync_gate
+            .update(now, self.session.as_ref().is_some_and(Session::synchronized_output));
+        self.pacer.set_sync_block(sync.suppress);
+        if let Some(timeout) = sync.arm {
+            // A wake, not a check. The block may be the last thing this child ever does —
+            // it can be killed holding it — and nothing else would then arrive to make
+            // the pane look at the deadline again.
+            self.pacer.note_animation(now, timeout);
+        }
+        if sync.expired && let Some(session) = &mut self.session {
+            // The pane is presenting again, so the mode bit must stop saying it is not.
+            // Force-closing here, rather than leaving a spent block open, is what keeps
+            // DECRQM honest and stops the gate re-suppressing on the next tick.
+            session.end_synchronized_output();
         }
 
         self.sync_exit_footer(now);

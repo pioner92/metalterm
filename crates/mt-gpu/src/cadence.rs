@@ -13,6 +13,11 @@ pub enum Cadence {
     Idle,
     /// Window occluded or not key. No frames submitted.
     Suspended,
+    /// A synchronized-output block (DECSET `?2026`) is assembling. No frames submitted —
+    /// not because there is nothing to draw, but because what there is to draw is half a
+    /// screen. Distinct from `Idle` so a held pane is legible in the frame report and
+    /// cannot be mistaken for a pane with nothing to say.
+    Held,
 }
 
 /// Idle threshold: how long after the last activity we stop submitting frames.
@@ -35,6 +40,10 @@ pub struct Pacer {
     /// One frame owed to a window that is not key: it has something new to show and no
     /// cadence of its own to show it with.
     owed: bool,
+    /// A synchronized-output block is holding this pane's presentation. Owned by
+    /// [`SyncGate`], which is where the deadline and the mode bit are reconciled; the
+    /// pacer only reads the verdict.
+    sync_block: bool,
 }
 
 impl Default for Pacer {
@@ -53,6 +62,7 @@ impl Pacer {
             occluded: false,
             key: true,
             owed: false,
+            sync_block: false,
         }
     }
 
@@ -100,10 +110,26 @@ impl Pacer {
         self.owed = true;
     }
 
+    /// Whether a synchronized-output block is holding this pane. One bool store per
+    /// frame from [`SyncGate`]'s verdict; the pane pays nothing else for the mode.
+    pub fn set_sync_block(&mut self, held: bool) {
+        self.sync_block = held;
+    }
+
     pub fn cadence(&self, now: f64) -> Cadence {
         // Occlusion is not negotiable: an invisible window has nowhere to put the frame.
         if self.occluded {
             return Cadence::Suspended;
+        }
+        // Ahead of the key check and of every dirty test, because a half-drawn screen is
+        // worse than a stale one and this is the one state that outranks *having
+        // something to show*. Being here rather than at the `should_render` call site is
+        // load-bearing: `should_render` clears `dirty` and `owed` when it returns true,
+        // so a gate downstream of that decision would mark the block's own rows drawn
+        // and the pane would never present them. See
+        // `a_block_holds_the_dirty_flag_rather_than_eating_it`.
+        if self.sync_block {
+            return Cadence::Held;
         }
         if !self.key {
             return if self.owed {
@@ -131,6 +157,115 @@ impl Pacer {
             self.owed = false;
         }
         render
+    }
+}
+
+/// How long a synchronized-output block may hold the screen before the terminal stops
+/// believing it.
+///
+/// The mode is a promise — "I am mid-redraw, do not present" — and a promise from a
+/// program that can die holding it. Without a deadline, `CSI ? 2026 h` followed by a
+/// `SIGKILL` freezes the pane permanently, which is a far worse failure than the tearing
+/// the mode prevents. Other terminals land in the low hundreds of milliseconds; 150 ms is
+/// picked here for two reasons this repo can check:
+///
+/// * **It is enormous next to a real redraw.** A full-screen neovim repaint is a handful
+///   of pty reads that this terminal drains in well under one display interval, so 150 ms
+///   is ~18 frames of headroom at 120 Hz — a writer would have to be stalled on the
+///   kernel, not merely slow, to trip it.
+/// * **It is smaller than [`IDLE_AFTER`], which makes arming the wake free.** The write
+///   that carried the `h` already called `note_activity` and bought 400 ms of Active
+///   cadence; a 150 ms wake fits entirely inside that, so a mode that is off almost
+///   always adds exactly zero frames to an idle terminal. A timeout above 400 ms would
+///   have to extend the wake window and would start costing power to a feature nobody
+///   asked for. See `the_timeout_costs_no_wakefulness_the_pty_write_had_not_already_bought`.
+///
+/// The upper bound on user-visible harm is one timeout: a dead program freezes the pane
+/// for 150 ms, which is under the threshold at which a stall reads as a hang.
+pub const SYNC_TIMEOUT: f64 = 0.150;
+
+// The second bullet above, as a build error rather than a comment. Raising the timeout
+// past the idle threshold would make the armed wake outlive the activity window the pty
+// write already paid for, and a mode that is off almost always would start costing an
+// idle terminal frames.
+const _: () = assert!(SYNC_TIMEOUT < IDLE_AFTER);
+
+/// What the gate decided this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyncDecision {
+    /// Withhold presentation: a block is assembling.
+    pub suppress: bool,
+    /// Arm a wake this far ahead. `Some` only on the frame a block opens, so the pane is
+    /// awake *at* the deadline rather than only if something else happens to wake it.
+    pub arm: Option<f64>,
+    /// The block outlived [`SYNC_TIMEOUT`]. The mode bit in the model must be cleared.
+    pub expired: bool,
+}
+
+/// The whole of DECSET `?2026`'s renderer side, as arithmetic over one deadline.
+///
+/// Kept apart from both the pacer and the model so it can be tested without a GPU, a pty
+/// or a clock: everything the mode does is a function of (now, is the mode bit set), and
+/// this is that function. The renderer owns one per pane and feeds it the model's bit
+/// once per frame, after the parser pump and before the pane decides to render.
+///
+/// # A block swapped inside one tick
+///
+/// `l` then `h` inside a single pty read leaves the bit set, and this gate judges the new
+/// block against the old block's deadline. The staleness is bounded by one display
+/// interval — a deadline that had already passed would have expired and cleared itself on
+/// the tick it passed — so the new block gets a slightly *shorter* budget, never a longer
+/// one. It fails toward presenting, never toward freezing, and a block shorter than the
+/// tick it lives in was never going to withhold a frame anyway. An epoch counter in the
+/// model would close the gap and buys nothing for the cost.
+#[derive(Debug, Default)]
+pub struct SyncGate {
+    /// When the block currently held gives up its claim, or `None` when nothing is held.
+    until: Option<f64>,
+}
+
+impl SyncGate {
+    /// Reconcile the model's mode bit with the clock. Two branches and at most one `f64`
+    /// compare per frame; the common case — no block, bit clear — is a single test.
+    pub fn update(&mut self, now: f64, mode_set: bool) -> SyncDecision {
+        if !mode_set {
+            // Covers the ordinary close, and also a session that went away mid-block.
+            self.until = None;
+            return SyncDecision {
+                suppress: false,
+                arm: None,
+                expired: false,
+            };
+        }
+        match self.until {
+            // A block already running and still inside its deadline.
+            Some(deadline) if now < deadline => SyncDecision {
+                suppress: true,
+                arm: None,
+                expired: false,
+            },
+            // Expired. Present what is assembled and tell the caller to close the mode:
+            // leaving the bit set would make DECRQM answer "still holding" while frames
+            // go out, and would leave this gate ready to re-suppress on the next tick.
+            Some(_) => {
+                self.until = None;
+                SyncDecision {
+                    suppress: false,
+                    arm: None,
+                    expired: true,
+                }
+            }
+            // The opening edge. Arming here is the difference between a timeout that is
+            // *scheduled* and one that is merely *checked when a frame is attempted*.
+            None => {
+                self.until = Some(now + SYNC_TIMEOUT);
+                SyncDecision {
+                    suppress: true,
+                    arm: Some(SYNC_TIMEOUT),
+                    expired: false,
+                }
+            }
+        }
     }
 }
 
@@ -252,6 +387,391 @@ mod tests {
         p.set_next_blink(Some(2.5));
         assert_eq!(p.cadence(2.4), Cadence::Idle, "not yet");
         assert_eq!(p.cadence(2.6), Cadence::Active, "blink transition due");
+    }
+}
+
+#[cfg(test)]
+mod synchronized_output {
+    use super::*;
+
+    /// The mode's whole job: a program mid-redraw gets no frames.
+    #[test]
+    fn a_held_pane_submits_nothing_however_dirty_it_is() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.set_sync_block(true);
+        assert_eq!(p.cadence(1.0), Cadence::Held);
+        assert!(!p.should_render(1.0));
+    }
+
+    /// **Trap 1.** `should_render` clears `dirty` and `owed` as a side effect of
+    /// returning true. A gate that ran after that clearing would eat the very rows the
+    /// block was assembling: they would be marked drawn without ever being drawn, and
+    /// closing the block would present nothing. Holding the gate inside `cadence` puts
+    /// it strictly before the clearing, so the dirt survives the block.
+    #[test]
+    fn a_block_holds_the_dirty_flag_rather_than_eating_it() {
+        let mut p = Pacer::new();
+        p.set_sync_block(true);
+        p.note_activity(1.0);
+        for tick in 0..8 {
+            assert!(
+                !p.should_render(1.0 + f64::from(tick) * 0.008),
+                "presented inside the block"
+            );
+        }
+
+        p.set_sync_block(false);
+        assert!(
+            p.should_render(1.1),
+            "the rows assembled during the block were never presented"
+        );
+    }
+
+    /// **Trap 3.** Closing the block presents on the spot rather than waiting for the
+    /// next thing to mark the pane dirty — the assembled frame is the one the mode
+    /// exists to deliver, and making it wait adds latency to exactly that redraw.
+    #[test]
+    fn closing_a_block_presents_immediately_even_long_past_the_idle_window() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.set_sync_block(true);
+        p.should_render(1.0);
+
+        // Far beyond IDLE_AFTER: without the surviving dirty flag this pane would be
+        // Idle and the redraw would sit unseen until the next keystroke.
+        p.set_sync_block(false);
+        assert_eq!(p.cadence(9.0), Cadence::Active);
+        assert!(p.should_render(9.0));
+        assert_eq!(p.cadence(9.0), Cadence::Idle, "and only the one frame");
+    }
+
+    /// Occlusion still beats the mode. A held pane and an invisible one both submit
+    /// nothing; what matters is that leaving the block does not resurrect a frame for a
+    /// window with nowhere to put it.
+    #[test]
+    fn occlusion_outranks_a_block_in_both_directions() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.set_occluded(true);
+        p.set_sync_block(true);
+        assert_eq!(p.cadence(1.0), Cadence::Suspended);
+        p.set_sync_block(false);
+        assert_eq!(p.cadence(1.0), Cadence::Suspended);
+    }
+
+    /// A block opens, and the pane must still be *awake* at the deadline to notice the
+    /// block went stale — see `SyncGate` for why the wake is armed rather than merely
+    /// tested. `note_animation` is the primitive that does it.
+    #[test]
+    fn arming_the_timeout_keeps_the_pane_awake_to_the_deadline() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.note_animation(1.0, SYNC_TIMEOUT);
+        p.set_sync_block(true);
+        assert!(!p.should_render(1.0 + SYNC_TIMEOUT / 2.0));
+
+        // The gate expires and stands down; the pane is still Active, so the withheld
+        // content reaches the glass on this tick rather than at the next keystroke.
+        p.set_sync_block(false);
+        assert_eq!(p.cadence(1.0 + SYNC_TIMEOUT), Cadence::Active);
+    }
+
+    // --- the gate's arithmetic, which is all of the timeout logic ---
+
+    #[test]
+    fn no_mode_no_gate() {
+        let mut g = SyncGate::default();
+        for t in [0.0, 1.0, 500.0] {
+            let d = g.update(t, false);
+            assert!(!d.suppress && d.arm.is_none() && !d.expired);
+        }
+    }
+
+    #[test]
+    fn opening_a_block_suppresses_and_arms_exactly_once() {
+        let mut g = SyncGate::default();
+        let open = g.update(10.0, true);
+        assert!(open.suppress);
+        assert_eq!(open.arm, Some(SYNC_TIMEOUT), "the wake is armed on the edge");
+
+        let holding = g.update(10.008, true);
+        assert!(holding.suppress);
+        assert_eq!(holding.arm, None, "re-arming every tick would never expire");
+    }
+
+    #[test]
+    fn closing_a_block_releases_the_gate() {
+        let mut g = SyncGate::default();
+        g.update(10.0, true);
+        let closed = g.update(10.05, false);
+        assert!(!closed.suppress);
+        assert!(!closed.expired, "closed on request is not a timeout");
+
+        // A second block is a second deadline, not a continuation of the first.
+        assert_eq!(g.update(10.06, true).arm, Some(SYNC_TIMEOUT));
+        assert!(g.update(10.06 + SYNC_TIMEOUT - 0.001, true).suppress);
+    }
+
+    /// The timeout, and the reason it is not optional: a program that opens a block and
+    /// dies holds the screen with no one left to release it. Presenting whatever is
+    /// assembled is strictly better than a terminal frozen forever.
+    #[test]
+    fn a_block_nobody_closes_expires_and_presents() {
+        let mut g = SyncGate::default();
+        g.update(10.0, true);
+        assert!(g.update(10.0 + SYNC_TIMEOUT - 0.001, true).suppress);
+
+        let out = g.update(10.0 + SYNC_TIMEOUT, true);
+        assert!(!out.suppress, "the frame must reach the glass");
+        assert!(out.expired, "and the mode bit must be told it lost");
+    }
+
+    /// A timed-out block is *closed*, not merely overridden. The mode bit is the
+    /// terminal's answer to DECRQM, and answering "set" while presenting normally would
+    /// be a lie; it also means the gate cannot re-suppress on the next tick.
+    #[test]
+    fn an_expired_block_does_not_re_arm_itself() {
+        let mut g = SyncGate::default();
+        g.update(10.0, true);
+        assert!(g.update(10.0 + SYNC_TIMEOUT, true).expired);
+
+        // The renderer clears the model bit, so the next tick sees it reset. Even if it
+        // did not — a session dropped mid-block, say — a fresh deadline must not start.
+        let after = g.update(10.0 + SYNC_TIMEOUT + 0.008, false);
+        assert!(!after.suppress && after.arm.is_none());
+    }
+
+    /// A program that re-opens after a timeout gets a genuinely new block: the timeout
+    /// is a giving-up, not a permanent ban on the mode.
+    #[test]
+    fn a_program_that_reopens_after_a_timeout_is_believed_again() {
+        let mut g = SyncGate::default();
+        g.update(10.0, true);
+        g.update(10.0 + SYNC_TIMEOUT, true);
+        g.update(10.2, false); // the renderer's force-close lands
+        let reopened = g.update(10.3, true);
+        assert!(reopened.suppress);
+        assert_eq!(reopened.arm, Some(SYNC_TIMEOUT));
+    }
+
+    /// The timeout has to sit under the pacer's own idle threshold, or arming the wake
+    /// would itself keep an idle terminal rendering. The invariant is a `const` assertion
+    /// beside [`SYNC_TIMEOUT`]; what this checks is the *consequence* — that a block
+    /// leaves the pane's wakefulness exactly where the opening write had already put it.
+    #[test]
+    fn the_timeout_costs_no_wakefulness_the_pty_write_had_not_already_bought() {
+        let mut armed = Pacer::new();
+        let mut plain = Pacer::new();
+        armed.note_activity(1.0);
+        plain.note_activity(1.0);
+        armed.note_animation(1.0, SYNC_TIMEOUT);
+
+        // Past the block, out to the far side of the idle window: the pane that held a
+        // block goes to sleep at the same instant as the pane that did not.
+        for t in [1.0 + SYNC_TIMEOUT, 1.3, IDLE_AFTER + 1.0, 2.0] {
+            assert_eq!(
+                armed.cadence(t),
+                plain.cadence(t),
+                "the armed wake outlived the write's own activity window at t={t}"
+            );
+        }
+    }
+}
+
+/// The whole `?2026` path, from escape bytes to the present decision, with no GPU.
+///
+/// `Renderer::poll_session` is three lines of glue over these three types — parse, gate,
+/// pace — and every one of them is reachable without a Metal device or a pty. Composing
+/// the real `Term` here rather than a bool means the tests below break if the parser and
+/// the gate ever disagree about what an open block is.
+#[cfg(test)]
+mod end_to_end {
+    use super::*;
+    use mt_core::Term;
+
+    /// One display-link tick, in the order `poll_session` runs it: feed the parser, read
+    /// the mode, gate, pace. Returns whether the pane presented.
+    fn tick(term: &mut Term, gate: &mut SyncGate, pacer: &mut Pacer, now: f64, bytes: &str) -> bool {
+        if !bytes.is_empty() {
+            term.advance(bytes.as_bytes(), (now * 1000.0) as u32);
+            pacer.note_activity(now);
+        }
+        let decision = gate.update(now, term.state.synchronized_output());
+        pacer.set_sync_block(decision.suppress);
+        if let Some(timeout) = decision.arm {
+            pacer.note_animation(now, timeout);
+        }
+        if decision.expired {
+            term.state.end_synchronized_output();
+        }
+        pacer.should_render(now)
+    }
+
+    const TICK: f64 = 1.0 / 120.0;
+
+    /// The redraw the mode exists for: neovim writes a screen over several pty reads and
+    /// the user sees one frame, not five half-drawn ones.
+    #[test]
+    fn a_bracketed_redraw_presents_once_at_the_close() {
+        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let mut t = 1.0;
+        assert!(tick(&mut term, &mut gate, &mut pacer, t, ""), "clean start");
+
+        t += TICK;
+        assert!(!tick(&mut term, &mut gate, &mut pacer, t, "\x1b[?2026h"));
+        for chunk in ["row one", "\r\nrow two", "\r\nrow three", "\r\nrow four"] {
+            t += TICK;
+            assert!(
+                !tick(&mut term, &mut gate, &mut pacer, t, chunk),
+                "presented a half-drawn screen at t={t}"
+            );
+        }
+
+        t += TICK;
+        assert!(
+            tick(&mut term, &mut gate, &mut pacer, t, "\x1b[?2026l"),
+            "the assembled frame must go out on the closing tick, not the next one"
+        );
+    }
+
+    /// The saving, counted: the same five writes, bracketed and not.
+    ///
+    /// This is the mode's entire purpose expressed as a number — five presents of a
+    /// screen in mid-assembly become one of the finished screen. It is also the shape of
+    /// the evidence a real run produces, where the counter is `submitted`.
+    #[test]
+    fn bracketing_a_redraw_turns_five_torn_frames_into_one_whole_one() {
+        let writes = ["row one", "\r\nrow two", "\r\nrow three", "\r\nrow four", "\r\nrow five"];
+        let count = |bracket: bool| {
+            let (mut term, mut gate, mut pacer) =
+                (Term::new(80, 24), SyncGate::default(), Pacer::new());
+            let mut t = 1.0;
+            let mut presented = 0;
+            if bracket {
+                t += TICK;
+                tick(&mut term, &mut gate, &mut pacer, t, "\x1b[?2026h");
+            }
+            for chunk in writes {
+                t += TICK;
+                presented += u32::from(tick(&mut term, &mut gate, &mut pacer, t, chunk));
+            }
+            if bracket {
+                t += TICK;
+                presented += u32::from(tick(&mut term, &mut gate, &mut pacer, t, "\x1b[?2026l"));
+            }
+            presented
+        };
+        assert_eq!(count(false), 5, "unbracketed, every write is its own frame");
+        assert_eq!(count(true), 1, "bracketed, the user sees the finished screen");
+    }
+
+    /// A pane outside a block must pay nothing for the mode existing.
+    ///
+    /// Not a micro-benchmark — the claim is structural. `SyncGate::update` on a clear bit
+    /// takes one branch and returns the same verdict forever, so the pacer's decisions are
+    /// bit-identical to a build without the gate. Anything that leaked state across ticks
+    /// would show up here as a diverging present pattern.
+    #[test]
+    fn a_pane_that_never_uses_the_mode_paces_exactly_as_it_did_before() {
+        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let mut plain = Pacer::new();
+        let mut t = 1.0;
+        for step in 0..200 {
+            t += TICK;
+            let bytes = if step % 7 == 0 { "output\r\n" } else { "" };
+            if !bytes.is_empty() {
+                plain.note_activity(t);
+            }
+            assert_eq!(
+                tick(&mut term, &mut gate, &mut pacer, t, bytes),
+                plain.should_render(t),
+                "the gate changed a decision for a pane with no block, at t={t}"
+            );
+        }
+    }
+
+    /// **Trap 2.** A child that opens a block and dies holds the screen. The deadline is
+    /// what breaks the grip — and the pane has to be awake to notice, which is why the
+    /// open arms a wake rather than trusting something else to arrive.
+    #[test]
+    fn a_child_that_dies_mid_block_gets_its_screen_back_at_the_deadline() {
+        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let open = 1.0;
+        assert!(!tick(&mut term, &mut gate, &mut pacer, open, "\x1b[?2026h half a screen"));
+
+        // Nothing more ever arrives: no bytes, no input, no animation of our own.
+        let mut t = open;
+        let mut presented = 0;
+        while t < open + SYNC_TIMEOUT - TICK {
+            t += TICK;
+            if tick(&mut term, &mut gate, &mut pacer, t, "") {
+                presented += 1;
+            }
+        }
+        assert_eq!(presented, 0, "the dead block was released early");
+        assert_eq!(pacer.cadence(t), Cadence::Held, "still holding, correctly");
+
+        t += TICK * 2.0;
+        assert!(
+            tick(&mut term, &mut gate, &mut pacer, t, ""),
+            "a terminal frozen by a dead program is worse than the tear it avoided"
+        );
+        assert!(
+            !term.state.synchronized_output(),
+            "a spent block must read as closed — DECRQM answers off this bit"
+        );
+        assert_ne!(pacer.cadence(t), Cadence::Held, "and the pane is free");
+    }
+
+    /// The late `l` from a program that was merely slow, not dead, must not wedge
+    /// anything: the block it names is long gone.
+    #[test]
+    fn a_close_arriving_after_the_timeout_is_harmless() {
+        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        tick(&mut term, &mut gate, &mut pacer, 1.0, "\x1b[?2026h rows");
+        let t = 1.0 + SYNC_TIMEOUT + TICK;
+        assert!(tick(&mut term, &mut gate, &mut pacer, t, ""), "timeout presents");
+
+        // The `l` lands on an already-clear bit and the writes beside it draw normally:
+        // the pane is back under ordinary pacing, with no second block invented for it.
+        assert!(
+            tick(&mut term, &mut gate, &mut pacer, t + TICK, "\x1b[?2026l more"),
+            "the late close left the pane stuck"
+        );
+        assert_ne!(pacer.cadence(t + TICK), Cadence::Held);
+    }
+
+    /// RIS is what `reset` sends at a wedged terminal, and a block left open is the
+    /// wedge. It must release the pane on the spot rather than after the timeout.
+    #[test]
+    fn a_reset_releases_the_pane_without_waiting_for_the_deadline() {
+        let (mut term, mut gate, mut pacer) = (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        assert!(!tick(&mut term, &mut gate, &mut pacer, 1.0, "\x1b[?2026h junk"));
+        assert!(
+            tick(&mut term, &mut gate, &mut pacer, 1.0 + TICK, "\x1bc"),
+            "RIS must present immediately"
+        );
+    }
+
+    /// Per-pane isolation: the gate and the pacer are both per-pane, and the mode bit
+    /// lives in the pane's own `Term`. A split holding a block cannot stall its
+    /// neighbour, which shares only the GPU context.
+    #[test]
+    fn a_block_in_one_pane_does_not_stall_the_pane_beside_it() {
+        let (mut held, mut held_gate, mut held_pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let (mut free, mut free_gate, mut free_pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
+
+        assert!(!tick(&mut held, &mut held_gate, &mut held_pacer, 1.0, "\x1b[?2026h vim"));
+        assert!(
+            tick(&mut free, &mut free_gate, &mut free_pacer, 1.0, "tail -f"),
+            "the neighbour pane is drawing its own output"
+        );
+        assert_eq!(held_pacer.cadence(1.0), Cadence::Held);
+        assert_ne!(free_pacer.cadence(1.0), Cadence::Held);
     }
 }
 
