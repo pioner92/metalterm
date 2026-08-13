@@ -395,11 +395,35 @@ fn text_harness_sized(size: f64, height: usize) -> Option<TextHarness> {
     let gpu = Gpu::new().ok()?;
     let target = Offscreen::new(&gpu, TEXT_W, height, DRAWABLE_FORMAT)?;
     let atlas = Atlas::new(FontSet::new(size, 2.0).ok()?);
+    text_harness_from(gpu, target, atlas)
+}
+
+/// A harness whose grid has the exact PTY dimensions a recorded stream was captured at.
+///
+/// The fixture bytes are meaningful only at their original dimensions: cursor-addressing
+/// sequences carry absolute rows and columns, and replaying them into a merely "large
+/// enough" target quietly changes the picture. Search for the first drawable size that
+/// produces the requested integer lattice rather than reverse-engineering GridLayout's
+/// padding constants here and creating a second, drifting copy of them.
+fn text_harness_for_grid(size: f64, cols: u16, rows: u16) -> Option<TextHarness> {
+    let gpu = Gpu::new().ok()?;
+    let atlas = Atlas::new(FontSet::new(size, 2.0).ok()?);
+    let width =
+        (1..=4096).find(|&width| GridLayout::bare(&atlas, width as f64, 1.0).cols == cols)?;
+    let height = (1..=4096)
+        .find(|&height| GridLayout::bare(&atlas, width as f64, height as f64).rows == rows)?;
+    let target = Offscreen::new(&gpu, width, height, DRAWABLE_FORMAT)?;
+    text_harness_from(gpu, target, atlas)
+}
+
+fn text_harness_from(gpu: Gpu, target: Offscreen, atlas: Atlas) -> Option<TextHarness> {
+    let width = target.width;
+    let height = target.height;
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).ok()?;
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).ok()?;
     let text = TextResources::new(&gpu, &pipelines, texture).ok()?;
-    // No chrome: this target is 320x96, smaller than the real titlebar band.
-    let layout = GridLayout::bare(&atlas, TEXT_W as f64, height as f64);
+    // No chrome: an offscreen target is the terminal surface itself.
+    let layout = GridLayout::bare(&atlas, width as f64, height as f64);
     Some(TextHarness {
         gpu,
         target,
@@ -613,7 +637,8 @@ impl TextHarness {
 
     fn cell_ink(&self, pixels: &[u8], col: u16, row: u16) -> u64 {
         let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
-        let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
+        let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize)
+            .min(self.target.width);
         let y0 = self.layout.row_y(row).max(0.0) as usize;
         let y1 = ((self.layout.row_y(row) + self.layout.cell_h) as usize).min(self.height);
         let mut sum = 0u64;
@@ -4645,6 +4670,178 @@ fn a_rule_has_no_background_pixel_at_any_cell_seam() {
          dimmest pixel along the rule {low}",
         h.layout.cell_w,
         x1 - x0
+    );
+}
+
+/// Replays Claude Code's captured PTY stream through the parser, atlas and cell pass,
+/// then checks the pixels of the rounded welcome frame it actually emitted (#62, P0.1).
+///
+/// This is deliberately not another hand-written `"╭────╮"`: the recording contains
+/// the real cursor addressing, SGR state and redraw order from Claude Code at 120x40.
+/// Without this test the repository had a documented 6263-byte fixture that no test read,
+/// so a parser or replay regression could erase the product's most visible frame while
+/// every synthetic box-drawing assertion stayed green.
+///
+/// A/B, both red sides run: rounding hard-edged bitmaps down opened **3** background
+/// pixels in the first three-cell run, at x 58, 72 and 86; disabling U+256D–U+2570
+/// rasterisation reported the top-right corner as blank. Restored, the replay covers
+/// **1848** horizontal pixels plus both sides with no gap and all four corners with ink.
+#[test]
+fn claude_welcome_replay_has_a_continuous_rounded_frame() {
+    const COLS: u16 = 120;
+    const ROWS: u16 = 40;
+    const BYTES: &[u8] = include_bytes!("../../mt-shell/tests/fixtures/claude-welcome.bytes");
+
+    let Some(mut h) = text_harness_for_grid(11.5, COLS, ROWS) else {
+        eprintln!("no Metal device; skipping the Claude byte-stream replay");
+        return;
+    };
+    assert_eq!((h.layout.cols, h.layout.rows), (COLS, ROWS));
+
+    let mut term = Term::new(COLS, ROWS);
+    // The stream lands at epoch zero and the frame is read at SETTLED_MS. Feeding and
+    // drawing at the same timestamp would sample the glyph entrance at age zero and
+    // mistake an animation's first frame for missing box-drawing ink.
+    term.advance(BYTES, 0);
+    let at = |col, row| term.cell(col, row).map_or(' ', |cell| cell.ch);
+
+    // Locate the corners from the replayed model rather than pinning coordinates copied
+    // from today's fixture. Claude writes its title *through* the top rule, so this is a
+    // real rounded frame but intentionally not a `detect::frames` closed outline.
+    let mut rounded = Vec::new();
+    for top in 0..ROWS {
+        for left in 0..COLS {
+            if at(left, top) != '╭' {
+                continue;
+            }
+            for right in left + 2..COLS {
+                if at(right, top) != '╮' {
+                    continue;
+                }
+                for bottom in top + 2..ROWS {
+                    if at(left, bottom) == '╰' && at(right, bottom) == '╯' {
+                        rounded.push((left, top, right, bottom));
+                    }
+                }
+            }
+        }
+    }
+    let (left, top, right, bottom) = rounded
+        .into_iter()
+        .max_by_key(|(left, top, right, bottom)| {
+            u32::from(right - left) * u32::from(bottom - top)
+        })
+        .expect("the replay produced no four-corner rounded frame");
+    assert_eq!(
+        (
+            at(left, top),
+            at(right, top),
+            at(left, bottom),
+            at(right, bottom),
+        ),
+        ('╭', '╮', '╰', '╯'),
+        "the recorded welcome frame no longer reaches the model as rounded corners"
+    );
+
+    let pixels = h.draw_source(&term, SETTLED_MS);
+    let luminance = |x: usize, y: usize| {
+        let p = h.target.pixel(&pixels, x, y);
+        u32::from(p.0) + u32::from(p.1) + u32::from(p.2)
+    };
+    let background = luminance(0, 0);
+    let threshold = background + 24;
+
+    // Walk every multi-cell horizontal run on the top and bottom. The title deliberately
+    // interrupts the top line; treating that as a gap would test our fixture parser, not
+    // the raster seams between adjacent `─` cells.
+    let mut horizontal_pixels = 0usize;
+    for row in [top, bottom] {
+        let mut col = left + 1;
+        while col < right {
+            while col < right && at(col, row) != '─' {
+                col += 1;
+            }
+            let first = col;
+            while col < right && at(col, row) == '─' {
+                col += 1;
+            }
+            if col - first < 2 {
+                continue;
+            }
+            let x0 = h.layout.column_x(first).ceil() as usize;
+            let x1 = (h.layout.column_x(col).floor() as usize).min(h.target.width);
+            let y0 = h.layout.row_y(row).max(0.0) as usize;
+            let y1 = ((h.layout.row_y(row) + h.layout.cell_h).ceil() as usize)
+                .min(h.target.height);
+            assert!(x0 < x1 && y0 < y1, "a replayed horizontal run is offscreen");
+            let rule_y = (y0..y1)
+                .max_by_key(|&y| (x0..x1).map(|x| luminance(x, y)).sum::<u32>())
+                .expect("the horizontal run has a raster row");
+            let gaps: Vec<usize> = (x0..x1)
+                .filter(|&x| luminance(x, rule_y) <= threshold)
+                .collect();
+            let source_cell = term.cell(first, row).expect("rule cell");
+            assert!(
+                gaps.is_empty(),
+                "{} background pixels in Claude's row {row} rule at y={rule_y}, source fg \
+                 {:#010x}, flags {:#06x}, ext {:#04x}; first at {:?}",
+                gaps.len(),
+                source_cell.fg,
+                source_cell.flags,
+                source_cell.ext,
+                &gaps[..gaps.len().min(8)]
+            );
+            horizontal_pixels += x1 - x0;
+        }
+    }
+    assert!(
+        horizontal_pixels > 500,
+        "the replay exercised only {horizontal_pixels} horizontal pixels"
+    );
+
+    // Do the same along both verticals. This catches the other fractional boundary: a
+    // bitmap that stops before its bottom edge turns a side into one dash per terminal row.
+    let vy0 = h.layout.row_y(top + 1).ceil() as usize;
+    let vy1 = (h.layout.row_y(bottom).floor() as usize).min(h.target.height);
+    assert!(vy0 < vy1, "the replayed side rules are offscreen");
+    for (name, col) in [("left", left), ("right", right)] {
+        let cx0 = h.layout.column_x(col).max(0.0) as usize;
+        let cx1 = ((h.layout.column_x(col) + h.layout.cell_w).ceil() as usize)
+            .min(h.target.width);
+        let rule_x = (cx0..cx1)
+            .max_by_key(|&x| (vy0..vy1).map(|y| luminance(x, y)).sum::<u32>())
+            .expect("the side has a raster column");
+        let gaps: Vec<usize> = (vy0..vy1)
+            .filter(|&y| luminance(rule_x, y) <= threshold)
+            .collect();
+        assert!(
+            gaps.is_empty(),
+            "{} background pixels in Claude's {name} side at x={rule_x}; first at {:?}",
+            gaps.len(),
+            &gaps[..gaps.len().min(8)]
+        );
+    }
+
+    // A claimed-but-blank synthesised corner has no font fallback: it disappears. Check
+    // all four cells after the GPU pass, not merely their codepoints in the model.
+    for (name, col, row) in [
+        ("top-left", left, top),
+        ("top-right", right, top),
+        ("bottom-left", left, bottom),
+        ("bottom-right", right, bottom),
+    ] {
+        assert!(
+            h.cell_ink(&pixels, col, row) > 0,
+            "Claude's {name} rounded corner reached the model but rendered blank"
+        );
+    }
+
+    eprintln!(
+        "Claude replay: {} bytes, frame ({left}, {top})..({right}, {bottom}), {}x{} px, \
+         {horizontal_pixels} horizontal pixels and both sides have no seams",
+        BYTES.len(),
+        h.target.width,
+        h.target.height,
     );
 }
 
