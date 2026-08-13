@@ -5,3 +5,8 @@
 
 # MCP server logs, not part of the project
 /logs
+
+# Handoff media: screenshots and screen recordings of a reported bug. The notes
+# beside them are versioned; the megabytes are not.
+/docs/handoff/*/media/*
+!/docs/handoff/*/media/README.md
