@@ -146,6 +146,22 @@ fn record_guard_failure(what: &'static str, kind: &'static str, message: String)
 /// The payload is logged, not just the callback name: swallowing the message is what
 /// turns "a bug" into "an unexplainable bug". The default panic hook has already
 /// printed the location and, when `RUST_BACKTRACE` is set, the trace.
+/// [`guard`], but with the fallback spelled out instead of taken from `Default`.
+///
+/// `Default` is the right answer for most returns — `false` for "did not handle it",
+/// `None` for "nothing here" — and the wrong one wherever zero is a meaningful value. An
+/// `NSSplitView` constraint callback is the case that forced this: `f64::default()` is
+/// 0.0, and answering 0.0 to `constrainMaxCoordinate:` collapses the pane the user is
+/// dragging. The honest fallback there is AppKit's own proposal, which only the caller
+/// knows.
+///
+/// Implemented through `guard` rather than beside it so there is one catch, one log and
+/// one counter: `Option<T>` defaults to `None`, and `None` is exactly "the closure did not
+/// return".
+pub(crate) fn guard_with<T>(what: &'static str, fallback: T, f: impl FnOnce() -> T) -> T {
+    guard(what, || Some(f())).unwrap_or(fallback)
+}
+
 pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         objc2::exception::catch(std::panic::AssertUnwindSafe(f))
@@ -303,11 +319,16 @@ define_class!(
     pub struct TerminalView;
 
     impl TerminalView {
+        /// Deliberately not wrapped in `guard` (#59). There is no fallback: the only
+        /// value that could be returned is the layer this line produces, so a catch would
+        /// have nothing to return but the call that just failed. The body is a clone of an
+        /// ivar and cannot fail on its own.
         #[unsafe(method_id(makeBackingLayer))]
         fn make_backing_layer(&self) -> Retained<CALayer> {
             self.ivars().layer.clone().into_super()
         }
 
+        /// A constant, so `guard` would only add a catch around `true` (#59).
         #[unsafe(method(wantsUpdateLayer))]
         fn wants_update_layer(&self) -> bool {
             true
@@ -369,19 +390,32 @@ define_class!(
     /// `firstRectForCharacterRange:` is what puts the candidate window under the caret
     /// instead of in the corner of the screen.
     unsafe impl NSTextInputClient for TerminalView {
+        /// Wrapped because it borrows (#59): a `RefCell` already borrowed elsewhere on
+        /// this callback's stack panics, and this one is called by AppKit at times the
+        /// input path does not choose. `false` — "nothing is being composed" — is the safe
+        /// answer: it ends a composition rather than leaving the input method waiting on
+        /// preedit text this view can no longer describe.
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text(&self) -> bool {
-            !self.ivars().marked_text.borrow().is_empty()
+            guard_with("hasMarkedText", false, || {
+                !self.ivars().marked_text.borrow().is_empty()
+            })
         }
 
+        /// Same borrow, same reasoning as `hasMarkedText`. The fallback is the range this
+        /// method itself uses for "there is no marked text" — `NSNotFound`, which is what
+        /// `NSTextInputClient` documents for it. `NSRange::default()` would be `{0, 0}`,
+        /// a *valid* empty range at the start, and that is a different claim (#59).
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
-            let len = self.ivars().marked_text.borrow().chars().count();
-            if len == 0 {
-                NSRange::new(NSNotFound as usize, 0)
-            } else {
-                NSRange::new(0, len)
-            }
+            guard_with("markedRange", NSRange::new(NSNotFound as usize, 0), || {
+                let len = self.ivars().marked_text.borrow().chars().count();
+                if len == 0 {
+                    NSRange::new(NSNotFound as usize, 0)
+                } else {
+                    NSRange::new(0, len)
+                }
+            })
         }
 
         #[unsafe(method(selectedRange))]
@@ -424,6 +458,7 @@ define_class!(
             });
         }
 
+        /// A constant empty array, so there is nothing for `guard` to catch (#59).
         #[unsafe(method_id(validAttributesForMarkedText))]
         fn valid_attributes(&self) -> Retained<NSArray<NSString>> {
             // No styled preedit: the composition is shown by the input method's own
@@ -431,6 +466,7 @@ define_class!(
             NSArray::new()
         }
 
+        /// Returns `None` unconditionally, so `guard` would wrap a constant (#59).
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         fn attributed_substring(
             &self,
@@ -828,6 +864,18 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            // The whole body, not just `on_key` (#59). Deciding whether this pane claims
+            // the chord borrows the renderer, and a panic in *that* half unwound straight
+            // across the Objective-C boundary — the inner guard below only ever covered
+            // the half that runs once the answer is already `true`.
+            //
+            // The fallback is the load-bearing part of this wrap: `guard` returns
+            // `bool::default()`, which is `false`, and `false` is the only safe answer. It
+            // means "this pane did not take the key", so AppKit carries the event on up the
+            // responder chain. Returning `true` on a swallowed failure would claim a
+            // keystroke that was then never acted on, and the key would silently do
+            // nothing — a far worse failure than the chord falling through to the menu.
+            guard("performKeyEquivalent:", || {
             let flags = event.modifierFlags();
             let mods = Modifiers {
                 control: flags.contains(NSEventModifierFlags::Control),
@@ -863,9 +911,10 @@ define_class!(
                 // leftmost one claiming it is the right answer as well.
                 || tab_step(key_code, mods).is_some();
             if handled {
-                guard("performKeyEquivalent:", || self.on_key(event));
+                guard("performKeyEquivalent:on_key", || self.on_key(event));
             }
             handled
+            })
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]

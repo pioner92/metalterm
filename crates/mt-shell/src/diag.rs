@@ -79,14 +79,29 @@ pub fn init() {
 
 /// Which build this is, so a report names a binary.
 ///
-/// `MT_BUILD` is stamped by the bundling script; a `cargo run` has no such stamp and says
-/// so rather than claiming a version it cannot back up. Matching a report to a binary by
-/// hand across four candidate `target/` directories already cost a session once.
+/// `cargo xtask bundle` writes the short commit hash into the bundle's `MTBuildCommit`,
+/// which is where a real `.app` carries it; `MT_BUILD` overrides that for a `cargo run`,
+/// which has no bundle at all. A build with neither says so rather than claiming a version
+/// it cannot back up — matching a report to a binary by hand across four candidate
+/// `target/` directories already cost a session once.
 fn build_id() -> String {
-    match std::env::var("MT_BUILD") {
-        Ok(build) if !build.is_empty() => format!("{} ({build})", env!("CARGO_PKG_VERSION")),
-        _ => format!("{} (unstamped build)", env!("CARGO_PKG_VERSION")),
-    }
+    let stamp = std::env::var("MT_BUILD")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(bundle_commit)
+        .unwrap_or_else(|| "unstamped build".to_owned());
+    format!("{} ({stamp})", env!("CARGO_PKG_VERSION"))
+}
+
+/// `MTBuildCommit` from the running bundle's `Info.plist`, when there is a bundle.
+fn bundle_commit() -> Option<String> {
+    let bundle = objc2_foundation::NSBundle::mainBundle();
+    let key = objc2_foundation::NSString::from_str("MTBuildCommit");
+    // SAFETY: reading an Info.plist value; the key is a plain string and the result is
+    // either an `NSString` or nil.
+    let value = unsafe { bundle.objectForInfoDictionaryKey(&key) }?;
+    let text = value.downcast::<objc2_foundation::NSString>().ok()?.to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Appends one timestamped line to the log and to stderr.
@@ -253,13 +268,18 @@ mod tests {
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().starts_with("crash-"))
             .collect();
-        assert_eq!(reports.len(), 1, "expected exactly one crash report in {dir:?}");
-        let body = fs::read_to_string(reports[0].path()).expect("a readable report");
+        // *A* report carrying this panic, not *the only* report: the hook is process-wide
+        // while it is installed, and the other tests in this binary run in parallel — a
+        // `#[should_panic]` firing in that window writes its own report here. Asserting a
+        // count made this test fail on `cargo test --workspace` and pass under
+        // `--test-threads=1`, which is a flake, not a finding.
+        assert!(!reports.is_empty(), "no crash report written in {dir:?}");
+        let body = reports
+            .iter()
+            .map(|entry| fs::read_to_string(entry.path()).unwrap_or_default())
+            .find(|body| body.contains("a deliberate panic for the report"))
+            .unwrap_or_else(|| panic!("no report carries this panic; {} written", reports.len()));
         assert!(body.contains("deadbee"), "report does not name the build:\n{body}");
-        assert!(
-            body.contains("a deliberate panic for the report"),
-            "report does not carry the message:\n{body}"
-        );
         assert!(body.contains("diag.rs"), "report does not carry the location:\n{body}");
 
         let log = fs::read_to_string(dir.join("metalterm.log")).expect("a readable log");

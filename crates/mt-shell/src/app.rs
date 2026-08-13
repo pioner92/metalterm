@@ -15,7 +15,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 
-use crate::view::TerminalView;
+use crate::view::{TerminalView, guard_with};
 
 /// Default window size. The handoff's prototype frame is 1240×772 (README, "The two
 /// surfaces"); in the real app this is just the initial size of a normal resizable
@@ -43,7 +43,11 @@ define_class!(
         /// is false for every window here — does not count as still open.
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
-            true
+            // Wrapped for completeness (#59) rather than because this can fail: it is a
+            // constant. `guard`'s `bool::default()` would be `false` — "keep running with
+            // no windows" — so the fallback is spelled out instead, matching the answer
+            // the body gives.
+            guard_with("applicationShouldTerminateAfterLastWindowClosed:", true, || true)
         }
     }
 );

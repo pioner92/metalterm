@@ -17,6 +17,8 @@ use objc2::{MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString};
 
+use crate::view::{guard, guard_with};
+
 define_class!(
     // SAFETY: NSObject imposes no subclassing requirements, and this type has no Drop.
     #[unsafe(super(NSObject))]
@@ -33,9 +35,13 @@ define_class!(
         /// no terminal on screen.
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            if let Some(mtm) = MainThreadMarker::new() {
-                crate::settings_window::open_or_focus(mtm);
-            }
+            // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
+            // which is what the user already gets when a panic aborts, minus the abort (#59).
+            guard("openSettings:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::settings_window::open_or_focus(mtm);
+                }
+            });
         }
 
         /// `⌘N` and New Window. Same reason as `openSettings:`: the responder chain is
@@ -43,9 +49,13 @@ define_class!(
         /// which is the one state this item most needs to survive.
         #[unsafe(method(newWindow:))]
         fn new_window(&self, _sender: Option<&AnyObject>) {
-            if let Some(mtm) = MainThreadMarker::new() {
-                crate::app::open_window(mtm);
-            }
+            // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
+            // which is what the user already gets when a panic aborts, minus the abort (#59).
+            guard("newWindow:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::app::open_window(mtm);
+                }
+            });
         }
 
         /// `⌘T` and New Tab. Also targeted explicitly: the responder-chain copy in
@@ -53,9 +63,13 @@ define_class!(
         /// has no equivalent of, so this goes through `app::open_tab_in_frontmost` instead.
         #[unsafe(method(newTab:))]
         fn new_tab(&self, _sender: Option<&AnyObject>) {
-            if let Some(mtm) = MainThreadMarker::new() {
-                crate::app::open_tab_in_frontmost(mtm);
-            }
+            // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
+            // which is what the user already gets when a panic aborts, minus the abort (#59).
+            guard("newTab:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::app::open_tab_in_frontmost(mtm);
+                }
+            });
         }
 
         /// `⌥⇧⌘W` and Close All Windows. Targeted rather than left to the chain for the
@@ -63,9 +77,13 @@ define_class!(
         /// keyboard happens to be in.
         #[unsafe(method(closeAllWindows:))]
         fn close_all_windows(&self, _sender: Option<&AnyObject>) {
-            if let Some(mtm) = MainThreadMarker::new() {
-                crate::app::close_all_windows(mtm);
-            }
+            // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
+            // which is what the user already gets when a panic aborts, minus the abort (#59).
+            guard("closeAllWindows:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::app::close_all_windows(mtm);
+                }
+            });
         }
 
         /// Greys out New Tab when there is no terminal window left for a tab to join, and
@@ -78,13 +96,20 @@ define_class!(
         /// settings window is key.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> Bool {
-            let enabled = match item.action() {
-                Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
-                    crate::app::has_terminal_window()
-                }
-                _ => true,
-            };
-            Bool::new(enabled)
+            // `Bool::YES`, not `Default` (#59). `Bool` is not `Default` anyway, and the
+            // choice matters: greying an item out on a swallowed failure hides the only
+            // way the user has to act, while leaving it enabled costs at most one click
+            // that does nothing. This method only ever *disables* two items, so "enabled"
+            // is also the answer it gives for everything else.
+            guard_with("validateMenuItem:", Bool::YES, || {
+                let enabled = match item.action() {
+                    Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
+                        crate::app::has_terminal_window()
+                    }
+                    _ => true,
+                };
+                Bool::new(enabled)
+            })
         }
     }
 );

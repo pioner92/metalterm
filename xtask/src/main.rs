@@ -74,7 +74,8 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(&resources).map_err(|e| format!("creating {}: {e}", resources.display()))?;
 
     fs::copy(&exe, macos.join(APP_NAME)).map_err(|e| format!("copying the binary: {e}"))?;
-    fs::write(app.join("Contents/Info.plist"), info_plist())
+    let build = build_stamp(&root);
+    fs::write(app.join("Contents/Info.plist"), info_plist(&build))
         .map_err(|e| format!("writing Info.plist: {e}"))?;
 
     let metallib = find_metallib(&root, profile)?;
@@ -83,19 +84,70 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
 
     build_icon(&root, &resources)?;
 
-    // Ad-hoc signature. Real signing and notarization are a release concern, but an
-    // unsigned bundle gets killed on some configurations, so sign now and cheaply.
-    let status = Command::new("codesign")
-        .args(["--force", "--sign", "-", "--timestamp=none"])
-        .arg(&app)
+    sign(&app)?;
+
+    println!("xtask: bundled {} ({build})", app.display());
+    Ok(app)
+}
+
+/// Signs the bundle: with a Developer ID when one is named, ad-hoc otherwise.
+///
+/// Ad-hoc is not a release signature — Gatekeeper refuses an ad-hoc bundle on any machine
+/// but the one that built it — but an unsigned bundle gets killed outright on some
+/// configurations, so it is the right default for a local build. Set
+/// `MT_SIGN_IDENTITY="Developer ID Application: ..."` for a real one; the hardened runtime
+/// goes on with it, because notarization requires it and a bundle signed without it has to
+/// be signed again.
+fn sign(app: &Path) -> Result<(), String> {
+    let identity = std::env::var("MT_SIGN_IDENTITY").unwrap_or_default();
+    let mut command = Command::new("codesign");
+    command.args(["--force", "--sign"]);
+    if identity.is_empty() {
+        command.args(["-", "--timestamp=none"]);
+    } else {
+        command.arg(&identity).args(["--options", "runtime", "--timestamp"]);
+    }
+    let status = command
+        .arg(app)
         .status()
         .map_err(|e| format!("codesign: {e}"))?;
     if !status.success() {
         return Err(format!("codesign failed with {status}"));
     }
+    if identity.is_empty() {
+        println!(
+            "xtask: ad-hoc signed — runs here only. Set MT_SIGN_IDENTITY to sign for release."
+        );
+    } else {
+        println!("xtask: signed with {identity}, hardened runtime on");
+    }
+    Ok(())
+}
 
-    println!("xtask: bundled {}", app.display());
-    Ok(app)
+/// Short commit hash, with `-dirty` when the tree has uncommitted changes.
+///
+/// This is what makes a crash report name a build. Without it, matching a report to the
+/// binary that produced it means running `xcrun dwarfdump --uuid` over every candidate in
+/// `target/` and guessing — which is exactly what a ⌘D crash report cost one session.
+/// `unknown` rather than a failure: a build outside a git checkout is still a build.
+fn build_stamp(root: &Path) -> String {
+    let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(root)
+        .output()
+    else {
+        return "unknown".to_owned();
+    };
+    if !out.status.success() {
+        return "unknown".to_owned();
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| !o.stdout.is_empty());
+    if dirty { format!("{hash}-dirty") } else { hash }
 }
 
 /// `build.rs` writes the metallib into `mt-gpu`'s `OUT_DIR`, whose hash we do not know
@@ -171,7 +223,7 @@ fn launch(app: &Path) -> Result<(), String> {
     }
 }
 
-fn info_plist() -> String {
+fn info_plist(build: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -185,12 +237,14 @@ fn info_plist() -> String {
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>{version}</string>
     <key>CFBundleVersion</key><string>{version}</string>
+    <key>MTBuildCommit</key><string>{build}</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
 </plist>
 "#,
-        version = env!("CARGO_PKG_VERSION")
+        version = env!("CARGO_PKG_VERSION"),
+        build = build
     )
 }

@@ -26,7 +26,7 @@ use objc2_foundation::{MainThreadMarker, NSInteger, NSObjectProtocol, NSPoint, N
 use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::rgb_bytes;
 
-use crate::view::{PaneChrome, TerminalView};
+use crate::view::{PaneChrome, TerminalView, guard, guard_with};
 
 /// How far either side of the drawn divider still counts as "on the divider" for a drag.
 /// The strip AppKit draws is one point wide, which is a target you hunt for; every other
@@ -141,9 +141,13 @@ define_class!(
         /// — see the module note.
         #[unsafe(method(drawDividerInRect:))]
         fn draw_divider_in_rect(&self, rect: NSRect) {
-            let chrome = self.chrome();
-            fill(band_slice(rect, chrome.band_points), chrome.theme.bg_up());
-            fill(below_band(rect, chrome.band_points), chrome.theme.line());
+            // Fallback is "paint nothing": an unpainted strip is a cosmetic defect, and it
+            // is the whole cost of a failure here (#59).
+            guard("drawDividerInRect:", || {
+                let chrome = self.chrome();
+                fill(band_slice(rect, chrome.band_points), chrome.theme.bg_up());
+                fill(below_band(rect, chrome.band_points), chrome.theme.line());
+            });
         }
 
         /// In the band, every point belongs to a pane.
@@ -155,6 +159,10 @@ define_class!(
         /// Measured: without this, `+0` in the band reads `DIVIDER` (`divider_probe`).
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            // `Option` defaults to `None`, which is the safe answer: "no view here" sends
+            // the click to the window, where it does nothing. Naming a view that then
+            // cannot handle the event would be worse (#59).
+            guard("hitTest:", || {
             let hit: Option<Retained<NSView>> = unsafe { msg_send![super(self), hitTest: point] };
             let me: &NSView = self;
             let claimed_here = hit.as_deref().is_some_and(|view| std::ptr::eq(view, me));
@@ -167,6 +175,7 @@ define_class!(
             } else {
                 hit
             }
+            })
         }
     }
 
@@ -180,17 +189,30 @@ define_class!(
             drawn: NSRect,
             _index: NSInteger,
         ) -> NSRect {
-            grab_rect(drawn, self.chrome().band_points)
+            // Fallback is the drawn rect: the grab area stops being widened, which costs
+            // precision on the drag and nothing else. A zero rect would make the divider
+            // undraggable, so `Default` is not the answer here (#59).
+            guard_with("splitView:effectiveRect:", drawn, || {
+                grab_rect(drawn, self.chrome().band_points)
+            })
         }
 
         #[unsafe(method(splitView:constrainMinCoordinate:ofSubviewAt:))]
         fn constrain_min(&self, _split: &NSSplitView, proposed: f64, index: NSInteger) -> f64 {
-            self.limits(index).map_or(proposed, |(min, _)| min)
+            // `proposed`, never `f64::default()`: 0.0 is a *meaningful* coordinate here and
+            // answering it collapses the pane being dragged. AppKit's own proposal means
+            // "no constraint", which is the right thing to fall back to (#59).
+            guard_with("splitView:constrainMinCoordinate:", proposed, || {
+                self.limits(index).map_or(proposed, |(min, _)| min)
+            })
         }
 
         #[unsafe(method(splitView:constrainMaxCoordinate:ofSubviewAt:))]
         fn constrain_max(&self, _split: &NSSplitView, proposed: f64, index: NSInteger) -> f64 {
-            self.limits(index).map_or(proposed, |(_, max)| max)
+            // See `constrain_min`: 0.0 would collapse the pane.
+            guard_with("splitView:constrainMaxCoordinate:", proposed, || {
+                self.limits(index).map_or(proposed, |(_, max)| max)
+            })
         }
     }
 );
