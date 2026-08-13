@@ -165,6 +165,18 @@ pub struct TermState {
     /// DECSTBM scroll region, inclusive.
     scroll_top: u16,
     scroll_bottom: u16,
+    /// DECOM (`?6`). While set, a row coordinate is an offset from `scroll_top` rather
+    /// than from row 0, and the cursor may not leave the region at all — see
+    /// [`Self::row_origin`] and [`Self::row_limit`], which every addressing arm reads
+    /// instead of `0` and `rows() - 1`.
+    ///
+    /// Deliberately *not* part of the DECSC/DECRC save slot, which real DEC hardware
+    /// and xterm both include it in: the slot here holds an absolute position, so a
+    /// restore is coherent without it, and threading the bit through
+    /// `primary_dec_saved` would reshape the alternate-screen swap for a case nothing
+    /// exercises. [`Self::restore_cursor`] still clamps into the region, which is the
+    /// half of the interaction that can actually put the cursor somewhere illegal.
+    origin_mode: bool,
     /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
     /// character arrives, which is what stops a full-width line from scrolling early.
     wrap_pending: bool,
@@ -254,6 +266,9 @@ pub struct TermState {
     /// `?1007`: the wheel over the alternate screen becomes arrow keys. See
     /// [`Self::alternate_scroll_keys`], which owns the whole predicate.
     alternate_scroll: bool,
+    /// DECKPAM (`ESC =`) / DECKPNM (`ESC >`), also spelled DECNKM (`?66`). See
+    /// [`Self::application_keypad`] for the model's whole side of it.
+    application_keypad: bool,
     pub title: String,
     title_revision: u64,
     semantic: SemanticTracker,
@@ -287,6 +302,7 @@ impl TermState {
             saved_pen: Pen::new(&theme),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
+            origin_mode: false,
             wrap_pending: false,
             settle: None,
             autowrap: true,
@@ -312,6 +328,7 @@ impl TermState {
             newline_mode: false,
             focus_events: false,
             alternate_scroll: false,
+            application_keypad: false,
             title: String::new(),
             title_revision: 0,
             semantic: SemanticTracker::default(),
@@ -347,6 +364,61 @@ impl TermState {
 
     fn rows(&self) -> u16 {
         self.screen.rows()
+    }
+
+    /// The row a `CUP`/`HVP`/`VPA` argument of 1 names, and the highest row the cursor
+    /// may climb to: the top margin under DECOM, the top of the page without it.
+    ///
+    /// Held at or below [`Self::row_limit`] so the `clamp` its callers do cannot panic
+    /// on an inverted pair. `DECSTBM` already refuses a region that is not `top <
+    /// bottom < rows`, and `resize` puts the margins back to the whole screen, so this
+    /// is belt and braces rather than a case anything reaches today.
+    fn row_origin(&self) -> u16 {
+        if self.origin_mode {
+            self.scroll_top.min(self.row_limit())
+        } else {
+            0
+        }
+    }
+
+    /// The lowest row the cursor may reach — the bottom margin under DECOM.
+    ///
+    /// `scroll_bottom` is clamped to the grid rather than trusted, for the reason
+    /// above: this is the one function standing between a stale margin and a cursor
+    /// addressed off the end of the grid.
+    fn row_limit(&self) -> u16 {
+        let last = self.rows().saturating_sub(1);
+        if self.origin_mode {
+            self.scroll_bottom.min(last)
+        } else {
+            last
+        }
+    }
+
+    /// Moves the cursor to a row the mode allows, cancelling any deferred wrap. The
+    /// body every addressing arm shares, so DECOM's two rules — offset and cage — are
+    /// stated once instead of at each call site.
+    fn set_row(&mut self, row: u16) {
+        self.row = row.clamp(self.row_origin(), self.row_limit());
+        self.wrap_pending = false;
+    }
+
+    /// DECSC's save slot. Shared by `ESC 7`, SCOSC (`CSI s`) and `?1048`, the way
+    /// xterm shares one: a program may save with one spelling and restore with another,
+    /// and two slots would hand it back a cursor it never saved.
+    fn save_cursor(&mut self) {
+        self.saved_cursor = (self.col, self.row);
+        self.saved_pen = self.pen;
+    }
+
+    /// The other half. The saved position is absolute, so under DECOM it can name a row
+    /// outside the region — the cage applies to the restore too, or a save taken before
+    /// the region was set would smuggle the cursor out of it.
+    fn restore_cursor(&mut self) {
+        (self.col, self.row) = self.saved_cursor;
+        self.pen = self.saved_pen;
+        self.col = self.col.min(self.cols().saturating_sub(1));
+        self.row = self.row.clamp(self.row_origin(), self.row_limit());
     }
 
     /// Moves every absolute-line watermark to where the rewrap put it.
@@ -532,6 +604,24 @@ impl TermState {
     /// LNM today gets correct output and an unchanged Return key.
     pub fn newline_mode(&self) -> bool {
         self.newline_mode
+    }
+
+    /// DECKPAM (`ESC =`) / DECKPNM (`ESC >`), also reachable as DECNKM (`?66`).
+    ///
+    /// The whole model side of the mode, and the twin of [`Self::newline_mode`]: what
+    /// application keypad mode *does* is change how the numeric keypad encodes, which
+    /// lives in the shell's key encoder and is **not wired** — this accessor is what it
+    /// will read. In application mode a keypad key sends SS3 (`ESC O` + a letter)
+    /// instead of the digit or operator on its face; in numeric mode it sends the
+    /// character itself.
+    ///
+    /// Two things the encoder must get right. It has to key off the *physical* keypad
+    /// (the `NumericPad` modifier / the keypad virtual keycodes) and never the main-row
+    /// digits, or typing `1` at a prompt inside `emacs` sends `ESC O q`. And it has to
+    /// stay independent of DECCKM: the two arrive together in `smkx` but a program may
+    /// set either alone, so the keypad branch cannot hang off `application_cursor`.
+    pub fn application_keypad(&self) -> bool {
+        self.application_keypad
     }
 
     /// Bytes owed to the child when the window takes or loses key status, or `None`
@@ -1071,16 +1161,18 @@ impl Perform for Performer<'_> {
                 t.cursor_shape = shape;
                 t.cursor_blink = blink;
             }
+            // CUU/CUD. Under DECOM the margins are a cage the cursor cannot step out
+            // of, which `set_row` applies. With DECOM off they are not: xterm still
+            // stops a `CUU` at the top margin when the cursor starts inside the region,
+            // and this deliberately does not — that rule is independent of DECOM and
+            // belongs with a `CUP` that can also start outside, not smuggled in here.
             'A' => {
-                t.row = t.row.saturating_sub(arg(0, 1));
-                t.wrap_pending = false;
+                let row = t.row.saturating_sub(arg(0, 1));
+                t.set_row(row);
             }
             'B' | 'e' => {
-                t.row = t
-                    .row
-                    .saturating_add(arg(0, 1))
-                    .min(t.rows().saturating_sub(1));
-                t.wrap_pending = false;
+                let row = t.row.saturating_add(arg(0, 1));
+                t.set_row(row);
             }
             'C' | 'a' => {
                 t.col = t
@@ -1097,14 +1189,17 @@ impl Perform for Performer<'_> {
                 t.col = (arg(0, 1) - 1).min(t.cols().saturating_sub(1));
                 t.wrap_pending = false;
             }
+            // VPA, and CUP/HVP below: the row argument counts from the origin, which
+            // DECOM moves to the top margin. `row_origin` is 0 without it, so the
+            // absolute case is the same arithmetic rather than a second branch.
             'd' => {
-                t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1));
-                t.wrap_pending = false;
+                let row = t.row_origin().saturating_add(arg(0, 1) - 1);
+                t.set_row(row);
             }
             'H' | 'f' => {
-                t.row = (arg(0, 1) - 1).min(t.rows().saturating_sub(1));
+                let row = t.row_origin().saturating_add(arg(0, 1) - 1);
+                t.set_row(row);
                 t.col = (arg(1, 1) - 1).min(t.cols().saturating_sub(1));
-                t.wrap_pending = false;
             }
             'J' => {
                 let (cols, rows, row, col) = (t.cols(), t.rows(), t.row, t.col);
@@ -1187,7 +1282,13 @@ impl Perform for Performer<'_> {
                 let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
                 t.screen.scroll_down(top, bottom, n, bg);
             }
-            'r' => {
+            // DECSTBM. The `?` guard is what keeps XTRESTORE (`CSI ? Pm r`, "put these
+            // private modes back") out of here: without it `CSI ? 1 r` parsed as a
+            // scroll region of `1 .. rows`, passed the sanity check below, and homed the
+            // cursor — a visible jump in answer to a sequence that asked for nothing of
+            // the sort. The mode stack XTSAVE/XTRESTORE want is not implemented, so both
+            // are ignored; `CSI ? Pm s` misses SCOSC below for the same reason.
+            'r' if intermediates.is_empty() => {
                 let rows = t.rows();
                 let top = arg(0, 1) - 1;
                 let bottom = params
@@ -1199,11 +1300,28 @@ impl Perform for Performer<'_> {
                 if top < bottom && bottom < rows {
                     t.scroll_top = top;
                     t.scroll_bottom = bottom;
-                    // DECSTBM homes the cursor.
+                    // DECSTBM homes the cursor, and *where* home is is what DECOM
+                    // decides: the region's top-left with it, the page's without it.
+                    // This used to home to the margin unconditionally, which put the
+                    // cursor at an address a program with DECOM off had not asked for
+                    // — its next `CUP 1;1` and this landed on different rows.
                     t.col = 0;
-                    t.row = top;
+                    t.row = t.row_origin();
+                    t.wrap_pending = false;
                 }
             }
+            // SCOSC / SCORC: the ANSI spelling of DECSC/DECRC, sharing its one slot the
+            // way xterm shares it — a program that saves with `CSI s` and restores with
+            // `ESC 8` (or the reverse, which `tput sc`/`rc` and hand-rolled prompts do
+            // freely) must not be handed a cursor it never saved.
+            //
+            // `CSI s` is unambiguous here **only because this terminal implements no
+            // left/right margins**: with DECSLRM (`?69`) enabled — which nothing here
+            // sets, and there is no `69` arm above — the same sequence means "set the
+            // left and right margins" instead, and a terminal that supports both has to
+            // fork on the mode. If margins are ever added, this arm forks with them.
+            's' if intermediates.is_empty() => t.save_cursor(),
+            'u' if intermediates.is_empty() => t.restore_cursor(),
             'm' => t.apply_sgr(params),
             // REP: repeats the last character `print()` placed. `last_printed` is only
             // ever set by a print, never cleared by anything else — a cursor move or
@@ -1249,8 +1367,24 @@ impl Perform for Performer<'_> {
                 for p in params.iter() {
                     match p.first().copied().unwrap_or(0) {
                         1 => t.application_cursor = set,
+                        // DECOM. Switching it either way homes the cursor, because the
+                        // coordinates it is sitting on mean something different the
+                        // instant the mode changes — leaving it put would strand it at
+                        // an address neither side meant. See `row_origin`/`row_limit`
+                        // for what the mode actually does to every addressing arm.
+                        6 => {
+                            t.origin_mode = set;
+                            t.col = 0;
+                            t.row = t.row_origin();
+                            t.wrap_pending = false;
+                        }
                         7 => t.autowrap = set,
                         25 => t.cursor_visible = set,
+                        // DECNKM: the private-mode spelling of DECKPAM/DECKPNM
+                        // (`ESC =` / `ESC >` in `esc_dispatch`). One bit, so the two
+                        // spellings cannot drift — a program may set with one and
+                        // clear with the other.
+                        66 => t.application_keypad = set,
                         2004 => t.bracketed_paste = set,
                         // Focus reporting and alternate scroll. Both are pure mode bits
                         // here: what they *do* happens on an event the model never sees
@@ -1260,10 +1394,32 @@ impl Perform for Performer<'_> {
                         1004 => t.focus_events = set,
                         1007 => t.alternate_scroll = set,
                         code if t.mouse.set_mode(code, set) => {}
+                        // `?1048` is the cursor half of `1049` on its own: xterm splits
+                        // `1047` (switch the screen), `1048` (save/restore the cursor)
+                        // and `1049` (both). It takes the DECSC slot, which is the slot
+                        // xterm's own `1048` saves into — so `ESC 7` … `CSI ?1048l`
+                        // round-trips, and it must be listed before the screen-switch
+                        // arm below rather than folded into it.
+                        1048 => {
+                            if set {
+                                t.save_cursor();
+                            } else {
+                                t.restore_cursor();
+                            }
+                        }
                         // `47` is the legacy, xterm-only alternate-screen switch —
                         // no cursor save/restore, unlike 1047, but this terminal has
                         // never distinguished the two, and nested tmux/screen still
                         // rely on the bare form to swap buffers.
+                        //
+                        // `1049` is "save the cursor *and* switch", and it is: the
+                        // cursor goes into `alternate_cursor` on the way in and comes
+                        // back on the way out (`enter_alternate`/`leave_alternate`).
+                        // That slot is deliberately not the DECSC one `1048` above
+                        // takes — xterm shares them, we keep them apart so an `ESC 7`
+                        // *inside* a full-screen program cannot clobber the shell's
+                        // saved cursor. See
+                        // `alternate_screen_cursor_does_not_clobber_dec_saved_cursor`.
                         1047 | 1049 | 47 => {
                             if set {
                                 t.enter_alternate();
@@ -1297,13 +1453,22 @@ impl Perform for Performer<'_> {
             // terminal recognizes is currently set — the very list `'h'|'l'` above
             // owns, read back rather than kept as a second table that could drift
             // from it. `1` set / `2` reset / `0` not recognized, per the standard.
+            //
+            // `1048` is the one code handled above that is missing here on purpose: it
+            // is an action, not a mode with a state to read back. The only thing xterm
+            // answers for it is whether anything has ever been saved, which would need
+            // a flag this model does not keep — and inventing set/reset for it would
+            // report a mode that does not exist.
             'p' if intermediates == b"?$" => {
                 let mode = arg(0, 0);
                 let owned = match mode {
                     1 => Some(t.application_cursor),
+                    6 => Some(t.origin_mode),
                     7 => Some(t.autowrap),
+                    9 => Some(t.mouse.x10),
                     25 => Some(t.cursor_visible),
                     47 | 1047 | 1049 => Some(t.alternate_active()),
+                    66 => Some(t.application_keypad),
                     1000 => Some(t.mouse.buttons),
                     1002 => Some(t.mouse.drag),
                     1003 => Some(t.mouse.any_motion),
@@ -1360,6 +1525,11 @@ impl Perform for Performer<'_> {
                 t.cursor_visible = true;
                 t.scroll_top = 0;
                 t.scroll_bottom = t.rows().saturating_sub(1);
+                // Both are named in DECSTR's own list: origin mode back to absolute,
+                // the keypad back to numeric. Origin mode especially — left set, every
+                // later `CUP` in the session is silently offset.
+                t.origin_mode = false;
+                t.application_keypad = false;
                 t.cursor_shape = None;
                 t.cursor_blink = None;
                 t.shifted_out = false;
@@ -1388,16 +1558,23 @@ impl Perform for Performer<'_> {
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         let t = &mut *self.0;
         match byte {
-            b'7' => {
-                t.saved_cursor = (t.col, t.row);
-                t.saved_pen = t.pen;
-            }
-            b'8' => {
-                (t.col, t.row) = t.saved_cursor;
-                t.pen = t.saved_pen;
-                t.col = t.col.min(t.cols().saturating_sub(1));
-                t.row = t.row.min(t.rows().saturating_sub(1));
-            }
+            // DECSC/DECRC. The slot itself, and SCOSC/SCORC (`CSI s`/`CSI u`) and
+            // `?1048` with it — see `save_cursor`.
+            b'7' => t.save_cursor(),
+            b'8' => t.restore_cursor(),
+            // DECKPAM / DECKPNM: the keypad in application or numeric mode. `smkx` is
+            // `\E[?1h\E=` and `rmkx` is `\E[?1l\E>`, so every curses program on the
+            // machine sends one of these on the way in and the other on the way out —
+            // and they arrive *paired with DECCKM but independent of it*, which is why
+            // this is its own bit and not a second reader of `application_cursor`.
+            //
+            // Model side only. What the mode does is change how the numeric keypad
+            // encodes, which belongs to the shell's key encoder; `application_keypad()`
+            // is what it will read. Nothing else consults it, so a program that sets it
+            // today gets a correctly-tracked mode and an unchanged keypad — the same
+            // shape `newline_mode` and `focus_report` already have.
+            b'=' if intermediates.is_empty() => t.application_keypad = true,
+            b'>' if intermediates.is_empty() => t.application_keypad = false,
             b'M' => t.reverse_index(),
             b'D' => t.line_feed_wrapping(false),
             b'E' => {
@@ -1446,6 +1623,8 @@ impl Perform for Performer<'_> {
                 t.cursor_visible = true;
                 t.scroll_top = 0;
                 t.scroll_bottom = t.rows().saturating_sub(1);
+                t.origin_mode = false;
+                t.application_keypad = false;
                 t.tab_stops.clear();
                 t.tab_defaults_cleared = false;
                 t.cursor_shape = None;
@@ -3750,6 +3929,277 @@ mod tests {
         assert_eq!(line(&t, 0), "Xbcd", "RIS must leave insert mode");
         feed(&mut t, "\r\nq\nz");
         assert_eq!(line(&t, 2), " z", "RIS must leave newline mode");
+    }
+
+    // --- DECOM: origin mode (`?6`) ---
+
+    /// The mode's whole point. A program that reserves a header row, sets a scroll
+    /// region under it and then addresses row 1 means *the region's* first row — that
+    /// is how a full-screen program keeps its header still while the body scrolls.
+    /// Without DECOM every one of those `CUP`s lands on the header instead.
+    #[test]
+    fn origin_mode_addresses_rows_from_the_top_margin() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;5r"); // region rows 3..5 (1-based) = index 2..=4
+        feed(&mut t, "\x1b[?6h");
+        feed(&mut t, "\x1b[1;1HX");
+        assert_eq!(line(&t, 2), "X", "row 1 under DECOM is the region's first row");
+        feed(&mut t, "\x1b[2;1HY");
+        assert_eq!(line(&t, 3), "Y");
+        // VPA addresses through the same origin. It moves the row alone, so the
+        // carriage return is the test's, not the mode's.
+        feed(&mut t, "\r\x1b[3dZ");
+        assert_eq!(line(&t, 4), "Z", "VPA must travel through the origin too");
+    }
+
+    /// The other half of the mode: the region is a cage, not just an offset. A program
+    /// that miscounts its own rows must not be able to scribble on the header it went
+    /// to the trouble of reserving.
+    #[test]
+    fn origin_mode_confines_the_cursor_to_the_region() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;5r\x1b[?6h");
+        feed(&mut t, "\x1b[99;1H");
+        assert_eq!(t.cursor(), (0, 4), "CUP past the region stops at its bottom");
+        feed(&mut t, "\x1b[99B");
+        assert_eq!(t.cursor(), (0, 4), "CUD cannot fall out of the region");
+        feed(&mut t, "\x1b[99A");
+        assert_eq!(t.cursor(), (0, 2), "CUU cannot climb out of the region");
+    }
+
+    /// With DECOM off a scroll region is only a scrolling boundary: addressing is the
+    /// page's, and the cursor is free to sit outside the region entirely.
+    #[test]
+    fn addressing_is_absolute_again_once_origin_mode_is_off() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;5r\x1b[?6h\x1b[?6l");
+        feed(&mut t, "\x1b[1;1HX");
+        assert_eq!(line(&t, 0), "X");
+        feed(&mut t, "\x1b[6;1HY");
+        assert_eq!(line(&t, 5), "Y", "the cursor may sit below the region");
+    }
+
+    /// DECSTBM homes the cursor, and *where* home is is exactly what DECOM decides.
+    #[test]
+    fn decstbm_homes_to_the_page_without_origin_mode_and_to_the_region_with_it() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[4;6H\x1b[3;5r");
+        assert_eq!(t.cursor(), (0, 0), "without DECOM home is the page's top-left");
+        feed(&mut t, "\x1b[?6h\x1b[4;6H\x1b[2;4r");
+        assert_eq!(t.cursor(), (0, 1), "under DECOM home is the region's top-left");
+    }
+
+    /// Switching the mode either way homes the cursor: the coordinates it was sitting
+    /// on mean something different the instant the mode changes, so leaving it where
+    /// it was would put it at an address neither the program nor the terminal meant.
+    #[test]
+    fn switching_origin_mode_homes_the_cursor() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;5r\x1b[6;1H");
+        feed(&mut t, "\x1b[?6h");
+        assert_eq!(t.cursor(), (0, 2));
+        feed(&mut t, "\x1b[4;1H\x1b[?6l");
+        assert_eq!(t.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn decrqm_reports_origin_mode() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?6h\x1b[?6$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?6;1$y"
+        );
+    }
+
+    /// A program that died holding DECOM must not leave every later `CUP` offset.
+    #[test]
+    fn a_reset_returns_addressing_to_absolute() {
+        for reset in ["\x1bc", "\x1b[!p"] {
+            let mut t = term(10, 6);
+            feed(&mut t, "\x1b[3;5r\x1b[?6h");
+            feed(&mut t, reset);
+            // A fresh region after the reset: without it both resets clear the region
+            // and absolute and relative addressing would agree by accident.
+            feed(&mut t, "\x1b[3;5r\x1b[1;1HX");
+            assert_eq!(line(&t, 0), "X", "{reset:?} left origin mode on");
+        }
+    }
+
+    /// `CSI ? Pm r` is XTRESTORE — "put these private modes back" — not DECSTBM. It
+    /// used to reach the scroll-region arm, where `?1r` looked like a legal region and
+    /// homed the cursor. Same story for `CSI ? Pm s` (XTSAVE) against SCOSC below.
+    #[test]
+    fn the_private_forms_of_r_and_s_are_not_decstbm_and_scosc() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[4;5H");
+        feed(&mut t, "\x1b[?1r\x1b[?1049s");
+        assert_eq!(t.cursor(), (4, 3), "XTRESTORE/XTSAVE moved the cursor");
+        // The region is still the whole page: a line feed on the last row scrolls it.
+        feed(&mut t, "\x1b[6;1HL5\n");
+        assert_eq!(line(&t, 5), "", "the scroll region was quietly changed");
+    }
+
+    // --- SCOSC / SCORC (`CSI s` / `CSI u`) ---
+
+    /// The ANSI spelling of the save/restore every prompt and progress bar uses. Only
+    /// `ESC 7`/`ESC 8` were handled, so a `CSI s` was dropped and the matching `CSI u`
+    /// walked the cursor back to wherever the last `ESC 7` had been — or to the origin.
+    #[test]
+    fn csi_s_and_csi_u_save_and_restore_the_cursor() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[3;7H\x1b[s\x1b[1;1HX\x1b[uY");
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'X');
+        assert_eq!(
+            t.cell(6, 2).unwrap().ch,
+            'Y',
+            "CSI u did not return to the cell CSI s saved"
+        );
+    }
+
+    /// One slot, shared with DECSC, the way xterm shares it — a program that saves with
+    /// one spelling and restores with the other must not find the slot empty.
+    #[test]
+    fn the_ansi_and_dec_save_slots_are_the_same_one() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[2;3H\x1b7\x1b[1;1H\x1b[uX");
+        assert_eq!(
+            t.cell(2, 1).unwrap().ch,
+            'X',
+            "CSI u must see what ESC 7 saved"
+        );
+        feed(&mut t, "\x1b[4;5H\x1b[s\x1b[1;1H\x1b8Y");
+        assert_eq!(
+            t.cell(4, 3).unwrap().ch,
+            'Y',
+            "ESC 8 must see what CSI s saved"
+        );
+    }
+
+    /// The pen rides along, the same as DECSC's.
+    #[test]
+    fn csi_u_restores_the_pen_as_well_as_the_position() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[31m\x1b[s\x1b[0m\x1b[uX");
+        assert_ne!(
+            t.cell(0, 0).unwrap().fg,
+            t.state.theme.fg,
+            "CSI u must restore the saved pen"
+        );
+    }
+
+    // --- `?1048`: save/restore the cursor as a private mode ---
+
+    /// xterm splits the three: `1047` switches the screen, `1048` saves the cursor,
+    /// `1049` is both. Only the screen switch was handled, so a program that used the
+    /// cursor half alone got nothing at all.
+    #[test]
+    fn private_1048_saves_and_restores_the_cursor_without_switching_screens() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[3;7H\x1b[?1048h\x1b[1;1HX\x1b[?1048lY");
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'X');
+        assert_eq!(t.cell(6, 2).unwrap().ch, 'Y');
+        assert!(
+            !t.state.alternate_active(),
+            "1048 is the cursor half alone — it must not switch the screen"
+        );
+    }
+
+    /// `1049` is "save the cursor *and* switch", and the cursor it restores on the way
+    /// back is the one from before the switch — which is what a program relies on when
+    /// it exits and expects the shell prompt to still be where it left it.
+    #[test]
+    fn private_1049_restores_the_cursor_it_switched_away_from() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[3;7H\x1b[?1049h");
+        assert_eq!(t.cursor(), (0, 0), "the alternate screen starts at its home");
+        feed(&mut t, "\x1b[5;5H\x1b[?1049l");
+        assert_eq!(t.cursor(), (6, 2), "1049 must put the cursor back");
+    }
+
+    // --- application keypad: DECKPAM / DECKPNM and `?66` ---
+
+    /// `xterm-256color`'s `smkx` is `\E[?1h\E=` and `rmkx` is `\E[?1l\E>`, so every
+    /// curses program on the machine sends `ESC =` on the way in. Half of it was being
+    /// dropped on the floor.
+    #[test]
+    fn smkx_sets_both_the_cursor_key_mode_and_the_keypad_mode() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1h\x1b=");
+        assert!(t.state.application_cursor);
+        assert!(t.state.application_keypad());
+        feed(&mut t, "\x1b[?1l\x1b>");
+        assert!(!t.state.application_cursor);
+        assert!(!t.state.application_keypad());
+    }
+
+    /// DECNKM (`?66`) is the private-mode spelling of the same bit, and the two must
+    /// not drift: a program may set with one and clear with the other.
+    #[test]
+    fn decnkm_is_the_private_mode_spelling_of_the_keypad_bit() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?66h");
+        assert!(t.state.application_keypad());
+        feed(&mut t, "\x1b[?66$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?66;1$y"
+        );
+        feed(&mut t, "\x1b>");
+        assert!(!t.state.application_keypad(), "ESC > clears what ?66 set");
+    }
+
+    /// A program that died in application keypad mode must not leave the user's keypad
+    /// sending `ESC O q` instead of `1`.
+    #[test]
+    fn a_reset_leaves_the_keypad_numeric() {
+        for reset in ["\x1bc", "\x1b[!p"] {
+            let mut t = term(20, 5);
+            feed(&mut t, "\x1b=");
+            feed(&mut t, reset);
+            assert!(
+                !t.state.application_keypad(),
+                "{reset:?} left the keypad in application mode"
+            );
+        }
+    }
+
+    // --- X10 mouse reporting (`?9`) ---
+
+    /// X10 is press-only. It still has to make `active()` true — a program running it
+    /// owns the pointer, and the terminal must not start a selection under it — while
+    /// `wants(Release)` goes false, which is the shape change `wants` needed.
+    #[test]
+    fn mode_9_is_x10_press_only_reporting() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?9h");
+        assert!(
+            t.state.mouse.active(),
+            "the child owns the pointer under X10"
+        );
+        assert!(t.state.mouse.wants(MouseEvent::Press));
+        assert!(
+            !t.state.mouse.wants(MouseEvent::Release),
+            "X10 sends no release report at all"
+        );
+        feed(&mut t, "\x1b[?9$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?9;1$y"
+        );
+        feed(&mut t, "\x1b[?9l");
+        assert!(!t.state.mouse.active());
+    }
+
+    /// The resets already clear the whole `Tracking`, and X10 must ride along with it.
+    #[test]
+    fn a_reset_stops_x10_reporting() {
+        for reset in ["\x1bc", "\x1b[!p"] {
+            let mut t = term(20, 5);
+            feed(&mut t, "\x1b[?9h");
+            feed(&mut t, reset);
+            assert!(!t.state.mouse.active(), "{reset:?} left X10 reporting on");
+        }
     }
 }
 

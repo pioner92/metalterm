@@ -1,8 +1,12 @@
 //! Mouse reporting: what the terminal sends the child when a program asks to see the
 //! pointer.
 //!
-//! Three private modes matter, and they are independent of each other:
+//! Four private modes matter, and they are independent of each other:
 //!
+//! * **9** — X10, the original protocol: a press, and nothing else. No release, no
+//!   motion, no modifier bits. Still asked for by `mc` and other programs written
+//!   against the 1980s protocol, and it is the one mode that makes `wants` more than a
+//!   restatement of `active`.
 //! * **1000** — report presses and releases.
 //! * **1002** — the above plus motion, but only while a button is held. This is what
 //!   `vim`'s visual drag and `tmux`'s pane resize use.
@@ -16,6 +20,8 @@
 /// Which pointer events the child has asked to see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Tracking {
+    /// DECSET 9: X10, presses only. See [`Self::x10_only`] for what it suppresses.
+    pub x10: bool,
     /// DECSET 1000: presses and releases.
     pub buttons: bool,
     /// DECSET 1002: motion while a button is down.
@@ -29,22 +35,48 @@ pub struct Tracking {
 impl Tracking {
     /// Whether the child wants pointer events at all. False is the overwhelmingly
     /// common case, and it is what leaves selection and wheel-scrolling to the terminal.
+    ///
+    /// X10 counts. A program running mode 9 owns the pointer as fully as one running
+    /// 1000 does — it will never see a release, but the terminal must still not start a
+    /// selection under it — which is why this is the wrong question to ask about any
+    /// *particular* event. That is [`Self::wants`], and the two stopped being the same
+    /// function the moment X10 existed.
     pub const fn active(self) -> bool {
-        self.buttons || self.drag || self.any_motion
+        self.x10 || self.buttons || self.drag || self.any_motion
     }
 
     /// Whether this particular event is wanted.
     pub const fn wants(self, kind: MouseEvent) -> bool {
         match kind {
-            MouseEvent::Press | MouseEvent::Release | MouseEvent::Wheel => self.active(),
+            // A wheel notch is a press, and X10 reports presses. Judgment, not
+            // spec — X10 predates the wheel entirely — but the alternative leaves a
+            // program that asked for mode 9 with a dead wheel, and `?1007`'s
+            // alternate-scroll path already yields to whatever `wants(Wheel)` says.
+            MouseEvent::Press | MouseEvent::Wheel => self.active(),
+            // The one event X10 does not have. `active()` would answer true here and
+            // send a report the child never asked for, which lands in its input as
+            // garbage rather than as a release it can ignore.
+            MouseEvent::Release => self.buttons || self.drag || self.any_motion,
             MouseEvent::Drag => self.drag || self.any_motion,
             MouseEvent::Motion => self.any_motion,
         }
     }
 
+    /// Whether X10 is the only reporting the child asked for — the case whose button
+    /// byte carries no modifier bits.
+    ///
+    /// X10's byte is `32 + button`, full stop: there is nowhere to put shift or control,
+    /// and setting those bits anyway makes the child decode a shift-click as button 3.
+    /// A child that also asked for 1000 or above is not in this case and gets the
+    /// modern encoding, modifiers and all.
+    const fn x10_only(self) -> bool {
+        self.x10 && !self.buttons && !self.drag && !self.any_motion
+    }
+
     /// Applies a DECSET/DECRST. Returns false for a code this does not own.
     pub fn set_mode(&mut self, code: u16, on: bool) -> bool {
         match code {
+            9 => self.x10 = on,
             1000 => self.buttons = on,
             1002 => self.drag = on,
             1003 => self.any_motion = on,
@@ -126,6 +158,12 @@ pub fn encode(
         return false;
     }
 
+    // X10 alone has no modifier bits to set — see `Tracking::x10_only`.
+    let modifiers = if tracking.x10_only() {
+        MouseModifiers::default()
+    } else {
+        modifiers
+    };
     let mut code = button.code() + modifiers.bits();
     if matches!(kind, MouseEvent::Drag | MouseEvent::Motion) {
         // Bit 5 marks a motion report.
@@ -322,6 +360,80 @@ mod tests {
             report(sgr(), MouseEvent::Press, Button::Left, 300, 0),
             "\x1b[<0;301;1M"
         );
+    }
+
+    /// X10 (`?9`) is the original protocol and the only one that reports a press and
+    /// nothing else. A release it never asked for arrives in its input as garbage —
+    /// which is why `wants` cannot keep answering `active()` for every button event.
+    #[test]
+    fn x10_reports_a_press_and_never_a_release() {
+        let mut x10 = Tracking::default();
+        assert!(x10.set_mode(9, true), "9 is a mouse mode");
+        assert!(x10.active(), "a child running X10 owns the pointer");
+        assert_eq!(
+            bytes(x10, MouseEvent::Press, Button::Left, 0, 0),
+            vec![0x1b, b'[', b'M', 32, 33, 33]
+        );
+        assert!(bytes(x10, MouseEvent::Release, Button::Left, 0, 0).is_empty());
+        assert!(bytes(x10, MouseEvent::Drag, Button::Left, 0, 0).is_empty());
+        assert!(bytes(x10, MouseEvent::Motion, Button::Left, 0, 0).is_empty());
+    }
+
+    /// X10's button byte has no modifier bits. Sending them anyway would have the child
+    /// decode a shift-click as button 3 — a different button, not a modified one.
+    #[test]
+    fn x10_does_not_encode_modifiers() {
+        let mut x10 = Tracking::default();
+        x10.set_mode(9, true);
+        let mut plain = Vec::new();
+        encode(
+            x10,
+            MouseEvent::Press,
+            Button::Left,
+            2,
+            3,
+            MouseModifiers::default(),
+            &mut plain,
+        );
+        let mut shifted = Vec::new();
+        encode(
+            x10,
+            MouseEvent::Press,
+            Button::Left,
+            2,
+            3,
+            MouseModifiers {
+                shift: true,
+                control: true,
+                alt: true,
+            },
+            &mut shifted,
+        );
+        assert_eq!(plain, shifted, "X10 has nowhere to put a modifier");
+    }
+
+    /// 1000 on top of 9 is a superset, not a conflict: the child asked for releases, so
+    /// it gets them, modifiers and all.
+    #[test]
+    fn adding_1000_to_x10_brings_the_release_and_its_modifiers_back() {
+        let mut both = Tracking::default();
+        both.set_mode(9, true);
+        both.set_mode(1000, true);
+        assert!(both.wants(MouseEvent::Release));
+        let mut out = Vec::new();
+        encode(
+            both,
+            MouseEvent::Press,
+            Button::Left,
+            0,
+            0,
+            MouseModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            &mut out,
+        );
+        assert_eq!(out[3], 32 + 4, "the shift bit is back");
     }
 
     #[test]
