@@ -280,7 +280,10 @@ pub const WINDOW: &[Item] = &[
     },
 ];
 
-fn selector_of(name: &str) -> Option<Sel> {
+/// The one place a menu item's selector name becomes a `Sel`. `tests/e2e.rs` sweeps the
+/// tables above through it rather than keeping a second copy of this mapping, so an item
+/// added here is exercised by that suite without anyone remembering to add it there.
+pub fn selector_of(name: &str) -> Option<Sel> {
     Some(match name {
         "orderFrontStandardAboutPanel:" => sel!(orderFrontStandardAboutPanel:),
         "openSettings:" => sel!(openSettings:),

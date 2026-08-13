@@ -79,6 +79,49 @@ pub fn guard_failures() -> u64 {
     GUARD_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// One thing [`guard`] swallowed.
+#[derive(Clone, Debug)]
+pub struct GuardFailure {
+    /// The callback name `guard` was given, e.g. `"viewDidMoveToWindow"`.
+    pub what: &'static str,
+    /// `"panic"`, or `"objc"` for an Objective-C exception.
+    pub kind: &'static str,
+    /// The panic payload, or the exception's class, name and reason.
+    pub message: String,
+}
+
+/// Detail for the failures [`GUARD_FAILURES`] counts, up to a cap.
+///
+/// The count stays the authority and this is only the detail: recording stops at the cap,
+/// so a callback raising once a frame cannot grow this without bound. A reader that watches
+/// the count rise by more than it drained is looking at a capped buffer, not at fewer
+/// failures, and has to say so rather than report the smaller number.
+const GUARD_LOG_CAP: usize = 64;
+static GUARD_LOG: std::sync::Mutex<Vec<GuardFailure>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes the recorded detail and leaves the count alone, so [`guard_failures`] still reads
+/// the true total afterwards.
+pub fn drain_guard_failures() -> Vec<GuardFailure> {
+    match GUARD_LOG.lock() {
+        Ok(mut log) => std::mem::take(&mut log),
+        // A panic while the log was held must not hide what else went wrong.
+        Err(poisoned) => std::mem::take(&mut poisoned.into_inner()),
+    }
+}
+
+fn record_guard_failure(what: &'static str, kind: &'static str, message: String) {
+    GUARD_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut log) = GUARD_LOG.lock()
+        && log.len() < GUARD_LOG_CAP
+    {
+        log.push(GuardFailure {
+            what,
+            kind,
+            message,
+        });
+    }
+}
+
 /// Wraps a closure so nothing can unwind across the Objective-C boundary (spec §6).
 /// A panic here is a bug, but tearing down the ObjC runtime mid-callback turns a bug
 /// into an unexplainable crash.
@@ -107,23 +150,18 @@ pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T 
         Ok(Ok(v)) => v,
         // `None` is `@throw nil`, which AppKit does not do — but it is representable.
         Ok(Err(exception)) => {
-            GUARD_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match exception {
-                Some(exception) => eprintln!(
-                    "mt-shell: Objective-C {exception:?}, raised in {what}, swallowed at the boundary"
-                ),
-                None => eprintln!(
-                    "mt-shell: nil Objective-C exception in {what}, swallowed at the boundary"
-                ),
-            }
+            let message = match &exception {
+                Some(exception) => format!("{exception:?}"),
+                None => "@throw nil".to_owned(),
+            };
+            eprintln!("mt-shell: Objective-C exception in {what}: {message}");
+            record_guard_failure(what, "objc", message);
             T::default()
         }
         Err(payload) => {
-            GUARD_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!(
-                "mt-shell: panic in {what}, swallowed at the ObjC boundary: {}",
-                panic_message(payload.as_ref())
-            );
+            let message = panic_message(payload.as_ref()).to_owned();
+            eprintln!("mt-shell: panic in {what}, swallowed at the ObjC boundary: {message}");
+            record_guard_failure(what, "panic", message);
             T::default()
         }
     }
