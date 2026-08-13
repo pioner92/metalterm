@@ -592,7 +592,11 @@ impl GridLayout {
             width_px,
             height_px,
             CHROME_TOP_POINTS * ui_scale,
-            CHROME_BOTTOM_POINTS * ui_scale + band,
+            if chrome.alt {
+                0.0
+            } else {
+                CHROME_BOTTOM_POINTS * ui_scale + band
+            },
             ui_scale,
             chrome,
         )
@@ -1185,11 +1189,11 @@ mod tests {
     fn the_alternate_screen_keeps_the_grid_anchored_to_the_bottom() {
         let a = atlas();
         let alt = GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
-        let feed_bottom = 1000.0 - alt.chrome_bottom;
+        let feed_bottom = 1000.0;
         let last_row_bottom = alt.pad_y + f64::from(alt.rows) * alt.cell_h;
         assert!(
             (last_row_bottom - feed_bottom).abs() < 1.0,
-            "the last row must still meet the status bar: {last_row_bottom} vs {feed_bottom}"
+            "the last row must meet the bottom of the TUI surface: {last_row_bottom} vs {feed_bottom}"
         );
         assert!(alt.pad_y >= alt.chrome_top, "row zero must stay under the titlebar band");
     }
@@ -1198,13 +1202,14 @@ mod tests {
     /// a dockless layout, because `Chrome::SESSION` folds the dock's 48 pt into
     /// `chrome_bottom` and that band is the dock axis, not this one.
     #[test]
-    fn the_alternate_screen_does_not_touch_the_titlebar_or_the_status_bar() {
+    fn the_alternate_screen_keeps_titlebar_clear_but_reclaims_the_status_bar() {
         let a = atlas();
         let dockless =
             GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: false }, 1.0);
         let alt = GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
         assert_eq!(alt.chrome_top, dockless.chrome_top, "the titlebar band is not padding");
-        assert_eq!(alt.chrome_bottom, dockless.chrome_bottom, "nor is the status bar");
+        assert_eq!(alt.chrome_bottom, 0.0, "the TUI owns the full bottom edge");
+        assert!(dockless.chrome_bottom > 0.0, "the primary screen retains its status bar");
     }
 
     #[test]
@@ -1906,4 +1911,3 @@ mod dirty_row_tests {
         );
     }
 }
-

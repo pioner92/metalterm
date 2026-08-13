@@ -41,11 +41,6 @@ const QUEUE_CAP: usize = 8 * 1024 * 1024;
 /// holding more is a service to nobody.
 const WRITE_QUEUE_CAP: usize = 1024 * 1024;
 
-/// How long a write waits on a full queue before giving those bytes up: long enough for a
-/// child that is merely slow to catch up, short enough not to become the freeze the queue
-/// exists to prevent.
-const WRITE_STALL: Duration = Duration::from_millis(50);
-
 /// How the child ended, decoded from `waitpid`'s status word.
 ///
 /// The status `Pty::try_wait` hands back is the raw `int` `waitpid` filled in, **not** an
@@ -405,13 +400,16 @@ impl Session {
         // a program that queries the cursor position in a loop would otherwise turn one
         // read into one write each time round. Failure is dropped on purpose — the child
         // going away is not this function's error to report, and the next read reports
-        // it properly.
+        // it properly. Backpressure is different: keep the reply for the next pump so a
+        // saturated input queue cannot make a terminal query time out permanently.
         if !self.term.state.reply.is_empty() {
             let reply = std::mem::take(&mut self.term.state.reply);
-            self.write(&reply);
+            let accepted = self.write(&reply);
             // Hand the buffer back so a steady stream of queries allocates once.
             self.term.state.reply = reply;
-            self.term.state.reply.clear();
+            if accepted || self.child_exited {
+                self.term.state.reply.clear();
+            }
         }
 
         if !parsed {
@@ -620,7 +618,7 @@ impl Session {
     /// read. That wait now belongs to the writer thread. What is left is a lock, a copy
     /// into the queue, and a wakeup: no syscall, and no allocation once the queue has
     /// grown to a session's usual burst.
-    pub fn write(&self, bytes: &[u8]) {
+    pub fn write(&self, bytes: &[u8]) -> bool {
         // Past `stopping` the writer has gone and the child is being signalled; bytes
         // handed over now would have nowhere to go. A keystroke that races a closing tab
         // is lost either way, and losing it here costs nothing.
@@ -631,29 +629,22 @@ impl Session {
         // dead session (`TERMINAL_CORE` §1 keeps the window open to be scrolled, and
         // people do type into it) would pile into a queue nothing drains — and once that
         // queue hit its cap, each further keystroke would stall the UI thread for the
-        // full `WRITE_STALL` waiting on a child that is not coming back.
+        // input behind a child that is not coming back.
         if bytes.is_empty() || self.child_exited || self.stopping.load(Ordering::Acquire) {
-            return;
+            return bytes.is_empty();
         }
         let (lock, cv) = &*self.write_queue;
-        let Ok(mut q) = lock.lock() else { return };
-        // A full queue means the child has taken nothing while a megabyte piled up. Wait
-        // briefly, in case it is merely slow, then drop these bytes rather than become
-        // the freeze this queue exists to prevent. Note what is *not* done: a write is
-        // never split to fit, so a paste reaches the child whole or not at all — half of
-        // one is a command nobody typed.
-        let deadline = Instant::now() + WRITE_STALL;
-        while q.len() >= WRITE_QUEUE_CAP {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return;
-            };
-            let Ok((next, _)) = cv.wait_timeout(q, left) else {
-                return;
-            };
-            q = next;
+        let Ok(mut q) = lock.lock() else { return false };
+        // Never block the UI and never accept only a prefix. Capacity is checked against
+        // the complete write, so the bound is real rather than "cap plus the last
+        // paste". Rejection is returned to the caller, which can make the loss visible
+        // instead of silently pretending the child received bytes it did not.
+        if bytes.len() > WRITE_QUEUE_CAP.saturating_sub(q.len()) {
+            return false;
         }
         q.extend(bytes);
         cv.notify_all();
+        true
     }
 
     /// Queues `bytes` as if the child had written them.
@@ -1157,33 +1148,33 @@ mod tests {
 
         let chunk = lines_a_stopped_shell_cannot_swallow(64 * 1024);
         let started = Instant::now();
+        let mut rejected = 0;
         for _ in 0..40 {
-            s.write(&chunk);
+            rejected += usize::from(!s.write(&chunk));
         }
         let elapsed = started.elapsed();
         let queued = s.write_queue.0.lock().map(|q| q.len()).unwrap_or(usize::MAX);
         unsafe { libc::kill(pid, libc::SIGCONT) };
 
-        // A write is never split to fit, so the queue may overshoot by the last one.
         assert!(
-            queued <= WRITE_QUEUE_CAP + chunk.len(),
+            queued <= WRITE_QUEUE_CAP,
             "2.5 MB into a stopped child left {queued} bytes queued, past the \
              {WRITE_QUEUE_CAP}-byte cap"
         );
-        // Every write past the cap waits out `WRITE_STALL` and then gives those bytes up,
-        // which is the whole bargain: the caller stalls briefly, it does not freeze and
-        // the queue does not grow. Forty of them is therefore slow, but bounded.
+        assert!(rejected > 0, "a saturated queue never reported backpressure");
+        // Rejection is immediate and explicit; AppKit can signal it without freezing.
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_millis(200),
             "writing into a stopped child took {elapsed:?}"
         );
-        eprintln!("write queue held {queued} bytes of 2.5 MB offered, in {elapsed:?}");
+        eprintln!(
+            "write queue held {queued} bytes of 2.5 MB offered, rejected {rejected}, in {elapsed:?}"
+        );
         s.close();
     }
 
     /// Typing into a dead session must not queue bytes for a writer thread that has
-    /// already broken out on `EIO` — past the cap that would stall the UI thread for
-    /// `WRITE_STALL` per keystroke.
+    /// already broken out on `EIO`, and rejection must remain immediate.
     #[test]
     fn typing_into_a_dead_session_queues_nothing() {
         let mut s = Session::spawn(size()).expect("could not spawn a session");

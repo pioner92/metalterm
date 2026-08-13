@@ -164,7 +164,10 @@ pub fn encode(
     } else {
         modifiers
     };
-    let mut code = button.code() + modifiers.bits();
+    // Xterm uses button 3 for motion with no button held. Treating the placeholder
+    // `Button::Left` as real would turn every DECSET 1003 hover into a button-1 drag.
+    let base = if kind == MouseEvent::Motion { 3 } else { button.code() };
+    let mut code = base + modifiers.bits();
     if matches!(kind, MouseEvent::Drag | MouseEvent::Motion) {
         // Bit 5 marks a motion report.
         code += 32;
@@ -301,7 +304,11 @@ mod tests {
 
         let mut any = sgr();
         any.any_motion = true;
-        assert!(!report(any, MouseEvent::Motion, Button::Left, 1, 1).is_empty());
+        assert_eq!(
+            report(any, MouseEvent::Motion, Button::Left, 1, 1),
+            "\x1b[<35;2;2M",
+            "no-button motion must not masquerade as a left-button drag"
+        );
     }
 
     #[test]

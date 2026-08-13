@@ -397,7 +397,14 @@ fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, 
 ///   does not: a `read` prompt, an ssh password, `fzf --height`, a REPL. The program is
 ///   reading, so the caret on screen is its own.
 fn dock_owns_input(term: &mt_core::Term, phase: SemanticPhase) -> bool {
-    term.edit_line().is_some() && !term.is_alternate_screen() && phase != SemanticPhase::Output
+    dock_can_render(term) && !term.is_alternate_screen() && phase != SemanticPhase::Output
+}
+
+/// The dock is intentionally a single-row input surface. A multiline report must stay
+/// on the terminal grid; flattening it changes both layout and cursor coordinates.
+fn dock_can_render(term: &mt_core::Term) -> bool {
+    term.edit_line()
+        .is_some_and(|line| !line.text().contains('\n') && !line.text().contains('\r'))
 }
 
 /// What the dock draws: the reported buffer and the caret's character offset into it.
@@ -1070,6 +1077,11 @@ pub struct Renderer {
     scroll: ScrollAnimator,
     scroll_shift: f64,
     applied_scroll_lines: usize,
+    /// Fractional primary-screen scroll position parked while an alternate-screen
+    /// application owns the surface. The model preserves the primary buffer and its
+    /// whole-line offset; this preserves the visual half of the same coordinate without
+    /// ever applying it to the alternate screen.
+    primary_scroll_fraction: Option<f64>,
     /// The bottom anchor's offset as the rows currently on hand were built with it. The
     /// sub-line scroll path moves those rows by a delta rather than rebuilding them, and
     /// the anchor now shrinks as that same gesture spends it — so the delta has to carry
@@ -1095,6 +1107,9 @@ pub struct Renderer {
     /// Its own list, not `elements`: that one is cleared on every row change, so an open
     /// panel drawn into it would be erased by the next line of output.
     top: DrawList,
+    /// Input-method preedit is a visual overlay only. It never enters terminal cells or
+    /// cursor state until AppKit commits it through `insertText:`.
+    preedit: String,
     /// The GPU generation `self.top`'s content was last rebuilt at — bumped every time
     /// `rebuild_overlay_layer` actually redraws, so `InstanceRing::sync` (keyed on this
     /// value per frame slot) knows to re-upload. Distinct from `cached_overlay_revision`:
@@ -1207,6 +1222,9 @@ pub struct Renderer {
     /// otherwise, so a renderer nobody tells anything — every unsplit window — draws
     /// exactly what it drew before this existed.
     pane_focused: bool,
+    /// Last focus state successfully reported under DECSET 1004. Cleared while the mode
+    /// is disabled so enabling it while already focused still emits the required edge.
+    reported_focus: Option<bool>,
     /// What the display link should be asked for, in Hz. `None` follows the display,
     /// which is §8's default.
     pub frame_cap: Option<f32>,
@@ -1385,6 +1403,7 @@ impl Renderer {
             scroll: ScrollAnimator::new(),
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
+            primary_scroll_fraction: None,
             applied_anchor_shift: 0.0,
             seen_atlas_generation: 0,
             overlay: Overlay::new(),
@@ -1392,7 +1411,9 @@ impl Renderer {
             settings_changed: false,
             cursor_blink: true,
             pane_focused: true,
+            reported_focus: None,
             top: DrawList::default(),
+            preedit: String::new(),
             top_generation: 0,
             cached_overlay_revision: 0,
             git_watcher: None,
@@ -2034,8 +2055,9 @@ impl Renderer {
         let Some(session) = &mut self.session else {
             return;
         };
+        let alternate = session.term().is_alternate_screen();
         let settle = session.term_mut().take_settle();
-        if live_resizing || !self.motion_enabled {
+        if live_resizing || !self.motion_enabled || alternate {
             // `EFFECTS` §11: under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
             // against a layout from several resizes ago.
@@ -2239,7 +2261,9 @@ impl Renderer {
                 // input → shell → grid → pixels loop gets verified without driving the
                 // GUI. `\n` in the value becomes a newline.
                 if let Ok(script) = std::env::var("MT_INPUT") {
-                    session.write(script.replace("\\n", "\r").as_bytes());
+                    if !session.write(script.replace("\\n", "\r").as_bytes()) {
+                        eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
+                    }
                 }
                 self.session = Some(session);
                 self.session_started = Some(std::time::Instant::now());
@@ -2375,7 +2399,14 @@ impl Renderer {
         Element::ALL.iter().map(|e| (e.name(), e.group()))
     }
 
-    pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) {
+    pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let accepted = self.session.as_ref().is_some_and(|s| s.write(bytes));
+        if !accepted {
+            return false;
+        }
         if self.focused_block.take().is_some() {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
@@ -2392,11 +2423,9 @@ impl Renderer {
             // evidence `DECAY.md` requires before a removal may come apart.
             self.input_typed.arm(now);
         }
-        if let Some(s) = &self.session {
-            s.write(bytes);
-        }
         self.cursor.note_keystroke(now);
         self.pacer.note_activity(now);
+        true
     }
 
     /// Reports a pointer event to the child, if it asked to see them.
@@ -2422,12 +2451,70 @@ impl Renderer {
         let mut out = std::mem::take(&mut self.mouse_scratch);
         out.clear();
         let sent = mouse::encode(tracking, kind, button, cell.0, cell.1, modifiers, &mut out);
+        let accepted = !sent || session.write(&out);
         if sent {
-            session.write(&out);
-            self.pacer.note_activity(now);
+            if accepted {
+                self.pacer.note_activity(now);
+            } else {
+                eprintln!("mt-gpu: input queue rejected a mouse report");
+            }
         }
         self.mouse_scratch = out;
         sent
+    }
+
+    /// Whether DECSET 1003 currently requires ordinary pointer-motion events.
+    pub fn tracks_mouse_motion(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.mouse_tracking().wants(MouseEvent::Motion))
+    }
+
+    /// Sends the DECSET 1004 focus edge, if requested and not already acknowledged.
+    pub fn report_focus(&mut self, focused: bool, now: f64) -> bool {
+        let Some(session) = &self.session else {
+            self.reported_focus = None;
+            return false;
+        };
+        let Some(bytes) = session.term().state.focus_report(focused) else {
+            self.reported_focus = None;
+            return false;
+        };
+        if self.reported_focus == Some(focused) {
+            return false;
+        }
+        if session.write(bytes) {
+            self.reported_focus = Some(focused);
+            self.pacer.note_activity(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Converts wheel lines to cursor keys under DECSET 1007. `None` means the mode did
+    /// not claim the wheel; `Some` says it did and whether all bytes entered the queue.
+    pub fn alternate_scroll(&mut self, up: bool, lines: usize, now: f64) -> Option<bool> {
+        let session = self.session.as_ref()?;
+        let keys = session.term().state.alternate_scroll_keys(up)?;
+        let mut out = std::mem::take(&mut self.mouse_scratch);
+        out.clear();
+        out.reserve(keys.len().saturating_mul(lines));
+        for _ in 0..lines {
+            out.extend_from_slice(keys);
+        }
+        let accepted = session.write(&out);
+        if accepted {
+            self.pacer.note_activity(now);
+        }
+        self.mouse_scratch = out;
+        Some(accepted)
+    }
+
+    pub fn alternate_scroll_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.term().state.alternate_scroll_keys(true).is_some())
     }
 
     /// The terminal model's grid cursor. UI that needs the caret's visual position must
@@ -2477,6 +2564,17 @@ impl Renderer {
             |row| f64::from(row.y),
         );
         [layout.column_x(col), y, layout.cell_w, layout.cell_h]
+    }
+
+    /// Updates the uncommitted input-method composition shown at the active caret.
+    pub fn set_preedit(&mut self, text: &str, now: f64) {
+        if self.preedit == text {
+            return;
+        }
+        self.preedit.clear();
+        self.preedit.push_str(text);
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
     }
 
     /// Whether the child is currently running the mouse.
@@ -2625,21 +2723,48 @@ impl Renderer {
     /// and the animator is already there, so this is a `placement` and a comparison and
     /// nothing else runs.
     fn sync_scroll_to_view(&mut self) {
+        self.sync_scroll_to_view_with_fraction(None);
+    }
+
+    /// Adopts the model's whole-line offset while retaining a known sub-line position.
+    ///
+    /// `Screen::view_offset` includes the sparse-feed fill applied in `apply_scroll`;
+    /// `ScrollAnimator` deliberately does not. Keeping those coordinate spaces separate
+    /// avoids adding the fill a second time after reflow or an alternate-screen round
+    /// trip. `fraction` is supplied when the primary screen was parked behind a TUI;
+    /// otherwise the animator's current remainder is retained.
+    fn sync_scroll_to_view_with_fraction(&mut self, fraction: Option<f64>) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let offset = session.view_offset();
+        let fill = self.anchor_gap().1;
+        let animator_lines = offset.saturating_sub(fill);
+        let fraction = fraction
+            .unwrap_or_else(|| self.scroll.position().fract())
+            .clamp(0.0, 0.999_999);
+        // A fractional placement names the next whole model line. For example 3.25 is
+        // handed to the model as four lines plus a negative pixel shift, so rebuilding
+        // it from a model offset of four requires `(4 - 1) + .25`.
+        let target = if fraction > f64::EPSILON && animator_lines > 0 {
+            animator_lines as f64 - 1.0 + fraction
+        } else {
+            animator_lines as f64
+        };
         // Compared through `placement`, which is what the model is actually handed: a
         // fractional position agrees with an offset one line further back, by design.
         // Comparing the raw position would call that a desync and snap the remainder
         // away on every resize — including one that only changed the row count — which
         // is the sub-line fidelity this whole path exists for.
-        if self.scroll.placement(self.layout.cell_h).lines == offset && !self.scroll.is_animating()
+        let placement = self.scroll.placement(self.layout.cell_h);
+        if placement.lines + fill == offset
+            && (self.scroll.position() - target).abs() < f64::EPSILON
+            && !self.scroll.is_animating()
         {
             return;
         }
-        let max = self.scrollback_lines();
-        self.scroll.snap_to(offset as f64, max);
+        let max = self.max_scroll();
+        self.scroll.snap_to(target, max);
         // The same follow-up `poll_session` does after `follow_history`: the animator's
         // position is only real once it has been pushed into the model and the row shift.
         self.apply_scroll(self.clock.now());
@@ -2829,6 +2954,18 @@ impl Renderer {
         self.session
             .as_ref()
             .is_some_and(Session::application_cursor)
+    }
+
+    pub fn application_keypad(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.term().state.application_keypad())
+    }
+
+    pub fn newline_mode(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.term().state.newline_mode())
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -3351,7 +3488,7 @@ impl Renderer {
         // may already have produced the next prompt by the time `pump` returns.
         let dock_input_block = (self.semantic_event_phase == SemanticPhase::Input)
             .then_some(self.semantic_event_block);
-        let history_before = self.scrollback_lines();
+        let alternate_before = self.on_alternate_screen();
         // Row y positions cache sparse-feed anchoring. Content can grow below a cursor
         // ZLE later restores, so cell damage alone is insufficient: remember the O(1)
         // geometry key around the parser pump and rebuild metadata if it changes.
@@ -3509,7 +3646,26 @@ impl Renderer {
         {
             self.clear_selection(now);
         }
+        let alternate_now = self.on_alternate_screen();
+        if !alternate_before && alternate_now {
+            self.primary_scroll_fraction = Some(self.scroll.position().fract());
+        }
         self.rewrapped |= self.sync_chrome();
+        if alternate_before != alternate_now {
+            if alternate_now {
+                // The alternate buffer has no scrollback. Do not let the primary
+                // animator's offset leak into its terminal coordinates.
+                self.scroll.jump_to_bottom();
+                self.scroll.cancel_feed();
+                self.apply_scroll(now);
+            } else {
+                // `Screen` restored the primary buffer and its whole-line viewport.
+                // Rejoin the parked visual remainder without manufacturing another
+                // sparse-feed fill or a one-frame jump through the live bottom.
+                let fraction = self.primary_scroll_fraction.take();
+                self.sync_scroll_to_view_with_fraction(fraction);
+            }
+        }
         let feed_anchor_now = self
             .session
             .as_ref()
@@ -3536,17 +3692,17 @@ impl Renderer {
         // anchored to. The model shifts its own offset to hold that content still; the
         // animator is the authority here, so it has to be told, or the next frame would
         // write the stale position back and the view would snap.
-        let history_now = self.scrollback_lines();
         // The ceiling can now fall while history only ever grows: dismissing a completion
         // list leaves the live screen sparse, §5's gap opens, and the fill takes rows the
         // viewport was standing on. So the clamp is unconditional rather than a branch of
         // "history shrank" — and it is a content displacement like any other, which the
         // frame's own lift covers.
         let max_now = self.max_scroll();
-        if history_now > history_before && !self.scroll.is_at_bottom() {
-            self.scroll
-                .follow_history(history_now - history_before, max_now);
-            self.apply_scroll(now);
+        if !alternate_now && !self.scroll.is_at_bottom() && content_changed {
+            // `Screen` is the authority on the absolute line being watched. Adopting its
+            // offset on every content batch also covers a full history ring, where the
+            // history length no longer grows even though the viewport must keep moving.
+            self.sync_scroll_to_view();
         } else if self.scroll.position() > max_now {
             self.scroll.clamp(max_now);
             self.apply_scroll(now);
@@ -5227,6 +5383,7 @@ impl Renderer {
         self.draw_header_rule(&mut atlas);
         self.draw_status_bar(&mut atlas);
         self.draw_input_dock(&mut atlas, now);
+        self.draw_preedit(&mut atlas);
         self.chrome_dirty = false;
 
         if self.overlay.is_visible() {
@@ -5291,6 +5448,9 @@ impl Renderer {
     }
 
     fn draw_status_bar(&mut self, atlas: &mut mt_atlas::Atlas) {
+        if self.alt_screen() {
+            return;
+        }
         let (top, height) = self.layout.status_bar_band();
         let rect = crate::elements::kit::Rect {
             x: 0.0,
@@ -5316,6 +5476,40 @@ impl Renderer {
         .with_zoom(self.layout.ui_scale);
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::statusbar::draw(&mut kit, rect, &model, &mut self.status_bar_cache);
+    }
+
+    /// Draws uncommitted IME text at the same caret rectangle AppKit uses for its
+    /// candidate window. This is deliberately chrome-layer geometry: committing it is
+    /// the only operation allowed to mutate terminal input or cursor coordinates.
+    fn draw_preedit(&mut self, atlas: &mut mt_atlas::Atlas) {
+        if self.preedit.is_empty() {
+            return;
+        }
+        let caret = self.input_method_rect();
+        let metrics = Metrics::new(
+            self.layout.scale,
+            self.layout.cell_w,
+            self.layout.cell_h,
+        )
+        .with_device_scale(self.layout.scale);
+        let baseline = caret[1] + self.layout.baseline;
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, metrics);
+        let width = kit.body(&self.preedit, [caret[0], baseline], Role::Fg.color(&self.theme));
+        drop(kit);
+        if width > 0.0 {
+            self.top.shapes.push(ShapeInstance {
+                origin: [caret[0] as f32, (caret[1] + caret[3] - self.layout.rule_thickness) as f32],
+                size: [width as f32, self.layout.rule_thickness.max(1.0) as f32],
+                radius: 0.0,
+                stroke_w: 0.0,
+                fill: Role::Accent.color(&self.theme),
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 1,
+            });
+        }
     }
 
     /// Keeps `TERMINAL_CORE.md` §1's footer text in step with the session, and does
@@ -5649,7 +5843,7 @@ impl Renderer {
         let has_dock = self
             .session
             .as_ref()
-            .is_some_and(|session| session.term().edit_line().is_some());
+            .is_some_and(|session| dock_can_render(session.term()));
         Chrome {
             dock: (has_dock && !alt) || self.session_dead(),
             alt,
@@ -6073,6 +6267,11 @@ impl Renderer {
         let Some(previous) = self.last_content_origin.replace(origin) else {
             return;
         };
+        if self.alt_screen() {
+            self.scroll.cancel_feed();
+            self.rewrapped = false;
+            return;
+        }
         let rewrapped = std::mem::take(&mut self.rewrapped);
         let displacement = (origin - previous) / self.layout.cell_h;
         // §2's degradation, sized by what the lift can smooth rather than by a row count.
@@ -7512,6 +7711,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ime_preedit_is_a_reversible_visual_overlay() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.rebuild_overlay_layer(0.0);
+        let baseline = renderer.top.glyphs.len();
+
+        renderer.set_preedit("かな", 1.0);
+        renderer.rebuild_overlay_layer(1.0);
+        assert!(renderer.top.glyphs.len() > baseline, "preedit drew no visible glyphs");
+        assert!(!renderer.preedit.is_empty());
+
+        renderer.set_preedit("", 2.0);
+        renderer.rebuild_overlay_layer(2.0);
+        assert_eq!(renderer.top.glyphs.len(), baseline, "clearing preedit left stale glyphs");
+    }
+
     /// Every stop `UI scale` offers has to move the terminal's chrome.
     ///
     /// `set_ui_scale` used to snap to a private list of four — the chips the row was once
@@ -8231,6 +8454,18 @@ mod tests {
         term.advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
         assert!(dock_owns_input(&term, term.semantic_phase()));
         assert_eq!(dock_command(&term), ("echo second", 11, ""));
+    }
+
+    #[test]
+    fn a_multiline_report_never_flattens_into_the_single_row_dock() {
+        let mut term = Term::new(80, 6);
+        term.advance(
+            b"\x1b]133;A\x07\x1b]7784;buf;8;for x in 1\\ndo echo $x\x07",
+            0,
+        );
+        assert!(term.edit_line().unwrap().text().contains('\n'));
+        assert!(!dock_can_render(&term));
+        assert!(!dock_owns_input(&term, term.semantic_phase()));
     }
 
     /// A full-screen program owns the terminal — its layout, its scrolling, and its
@@ -11137,6 +11372,81 @@ line {line}"));
             fractional,
             "the sync ate a legitimate sub-line remainder"
         );
+    }
+
+    #[test]
+    fn sparse_fill_and_alternate_screen_cycles_do_not_accumulate_viewport_offset() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        let mut setup = String::new();
+        for line in 0..200 {
+            setup.push_str(&format!("line-{line}\r\n"));
+        }
+        // Leave only three live rows occupied without erasing row zero. History remains
+        // contiguous, so the sparse-feed anchor fills the resulting gap from it.
+        setup.push_str("\x1b[3;1H\x1b[J");
+        session.term_mut().advance(setup.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+        let fill = renderer.anchor_gap().1;
+        assert!(fill > 0, "the setup produced no sparse history fill");
+
+        renderer.scroll_drag(7.4, 0.0);
+        let fractional = renderer.scroll.position().fract();
+        let model_offset = renderer.session.as_ref().unwrap().view_offset();
+        assert_eq!(
+            model_offset,
+            renderer.scroll.placement(renderer.layout.cell_h).lines + fill
+        );
+        renderer.sync_scroll_to_view();
+        assert_eq!(renderer.session.as_ref().unwrap().view_offset(), model_offset);
+        assert!(
+            (renderer.scroll.position().fract() - fractional).abs() < 1e-9,
+            "sync double-counted sparse fill or discarded the sub-line remainder"
+        );
+
+        for cycle in 0..12 {
+            renderer
+                .session
+                .as_mut()
+                .unwrap()
+                .feed_bytes(b"\x1b[?1049h");
+            renderer.poll_session(1.0 + f64::from(cycle) * 0.1);
+            assert!(renderer.alt_screen());
+            assert!(renderer.scroll.is_at_bottom(), "primary scroll leaked into alt");
+            assert_eq!(renderer.layout.chrome_bottom, 0.0, "alt kept primary bottom chrome");
+
+            renderer
+                .session
+                .as_mut()
+                .unwrap()
+                .feed_bytes(b"\x1b[?1049l");
+            renderer.poll_session(1.05 + f64::from(cycle) * 0.1);
+            assert!(!renderer.alt_screen());
+            assert!(
+                (renderer.scroll.position().fract() - fractional).abs() < 1e-9,
+                "alternate-screen cycle {cycle} accumulated fractional drift"
+            );
+            let expected = renderer.scroll.placement(renderer.layout.cell_h).lines
+                + renderer.anchor_gap().1;
+            assert_eq!(
+                renderer.session.as_ref().unwrap().view_offset(),
+                expected,
+                "alternate-screen cycle {cycle} left model and animator desynchronised"
+            );
+        }
     }
 
     /// The wiring, not the helper: `resize` is not the only path that reflows.

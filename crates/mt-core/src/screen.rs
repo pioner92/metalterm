@@ -229,7 +229,7 @@ impl Cell {
     ///
     /// `written` is deliberately absent: an erased cell remembers that it was written
     /// for morph classification, but it must not keep an otherwise empty row occupied.
-    const fn occupies_row(self) -> bool {
+    pub(crate) const fn occupies_row(self) -> bool {
         // `WIDE_TRAIL` is here because a continuation cell is a blank that belongs to the
         // glyph beside it: trimmed off the end of a line on the way into history, its
         // lead comes back from a rewrap with nowhere to put its second column.
@@ -245,8 +245,8 @@ impl Cell {
 /// How the alternate screen buffer changes morph behaviour (spec §9.7).
 ///
 /// The handoff states no rule here, and without one a full redraw in `vim` or `tmux`
-/// re-births every cell and scrambles the whole screen. In the alternate screen, morph
-/// fires only on cells whose content actually changed.
+/// re-births every cell and scrambles the whole screen. Alternate-screen applications
+/// own presentation, so application-specific morphing is disabled there entirely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenMode {
     Primary,
@@ -819,11 +819,12 @@ impl Screen {
             None => 0,
             Some(lines) => {
                 let mut start = history_len.saturating_sub(lines);
-                // One logical line can be a program printing 100 KB without a newline,
-                // so the walk is capped. Hitting the cap is one wrong join, repaired by
-                // the next unbounded pass — which walks from the front.
-                let floor = start.saturating_sub(lines.saturating_mul(2));
-                while start > floor && self.history[start - 1].wrapped {
+                // A logical line is indivisible terminal state. Even a program printing
+                // hundreds of kilobytes without a newline must not be split into two
+                // invented lines during a live resize: the bounded pass limits how much
+                // *unrelated* history is rewrapped, not how much of the one affected
+                // logical line is allowed to participate.
+                while start > 0 && self.history[start - 1].wrapped {
                     start -= 1;
                 }
                 start
@@ -1223,8 +1224,6 @@ impl Screen {
         self.history_joins_screen = true;
         if self.history.len() == self.history_limit {
             self.history.pop_front();
-            // The view is anchored to a line that no longer exists; shift with it.
-            self.view_offset = self.view_offset.saturating_sub(1);
         }
         self.history.push_back(HistoryLine {
             cells: full[..keep].to_vec().into_boxed_slice(),
@@ -1540,13 +1539,7 @@ impl Screen {
     /// Which animation a write earns, given what was there before.
     fn morph_flags(&self, old: &Cell, ch: char) -> u16 {
         if self.mode == ScreenMode::Alternate {
-            // Spec §9.7: in the alternate screen a full redraw rewrites everything, so
-            // only genuine content changes animate.
-            if old.written && old.ch != ch {
-                flags::MORPH_SHORT
-            } else {
-                0
-            }
+            0
         } else if !old.written && ch != ' ' {
             // First appearance only means *never written*. A cell holding a space that
             // was written before is still a rewrite: in a space-padded table redraw the
@@ -1827,8 +1820,7 @@ impl GridSource for Screen {
         // * a continuation cell is reported even though it draws no glyph, because
         //   selection and hit-testing have to know the column is spoken for — the
         //   instance builder skips it on the blank-glyph test it already applies.
-        const OCCUPIED: u16 = flags::WIDE_TRAIL | flags::UNDERLINE | flags::STRIKE;
-        if cell.ch == ' ' && cell.bg == 0 && cell.flags & OCCUPIED == 0 {
+        if !cell.occupies_row() {
             return None;
         }
         Some(SourceCell {
@@ -1998,6 +1990,26 @@ mod scrollback_tests {
     }
 
     #[test]
+    fn new_output_holds_a_scrolled_view_after_the_history_ring_is_full() {
+        let mut s = Screen::new(12, 3, FG);
+        s.set_scrollback_limit(4);
+        for i in 0..12 {
+            s.write_row(2, &format!("line-{i}"), 100);
+            s.scroll_up(0, 2, 1, 0);
+        }
+        assert_eq!(s.scrollback_len(), 4, "the ring never reached its cap");
+        s.set_view_lines(1);
+        let anchored = line(&s, 0);
+
+        s.write_row(2, "new-output", 200);
+        s.scroll_up(0, 2, 1, 0);
+
+        assert_eq!(s.scrollback_len(), 4, "the ring length should stay constant");
+        assert_eq!(line(&s, 0), anchored, "a full ring made the viewport drift");
+        assert_eq!(s.view_offset(), 2, "the offset did not follow the anchored line");
+    }
+
+    #[test]
     fn returning_to_the_bottom_is_one_call() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
@@ -2048,6 +2060,17 @@ mod scrollback_tests {
         wide.write_row(0, "hi", 100);
         wide.scroll_up(0, 2, 1, 0);
         assert_eq!(wide.scrollback_cells(), 2, "the blank tail was stored");
+    }
+
+    #[test]
+    fn a_decorated_trailing_space_survives_history_and_grid_source() {
+        let mut s = Screen::new(10, 3, FG);
+        s.put(9, 0, ' ', FG, 0, flags::OVERLINE, 100);
+        s.scroll_up(0, 2, 1, 0);
+        s.set_view_lines(1);
+
+        let cell = GridSource::cell(&s, 9, 0).expect("overlined space was trimmed");
+        assert_ne!(cell.flags & flags::OVERLINE, 0);
     }
 
     #[test]
@@ -2671,10 +2694,10 @@ mod tests {
         s.write_row(0, "NORMAL", 2000);
         assert_eq!(s.cell(0, 0).unwrap().flags, 0);
 
-        // A genuine content change does animate, on the short curve.
+        // A genuine content change is still owned by the TUI and does not animate.
         s.write_row(0, "INSERT", 3000);
         let c = s.cell(0, 0).unwrap();
-        assert_eq!(c.flags & flags::MORPH_SHORT, flags::MORPH_SHORT);
+        assert_eq!(c.flags & (flags::MORPH | flags::MORPH_SHORT), 0);
         assert_eq!(c.birth_ms, 3000);
     }
 
@@ -3374,31 +3397,28 @@ mod reflow_screen_tests {
     }
 
     #[test]
-    fn an_unbounded_pass_repairs_what_the_cap_got_wrong() {
-        let mut s = Screen::new(5, 2, FG);
-        for _ in 0..12 {
-            s.write_row(0, "abcde", 100);
-            s.set_wrapped(0, true);
-            s.scroll_up(0, 1, 1, 0);
+    fn a_bounded_pass_does_not_cut_a_long_logical_line() {
+        let build = || {
+            let mut screen = Screen::new(5, 2, FG);
+            for _ in 0..12 {
+                screen.write_row(0, "abcde", 100);
+                screen.set_wrapped(0, true);
+                screen.scroll_up(0, 1, 1, 0);
+            }
+            screen.write_row(0, "end", 100);
+            screen.scroll_up(0, 1, 1, 0);
+            screen
+        };
+        let mut bounded = build();
+        let mut full = build();
+
+        bounded.reflow(10, 2, (0, 0), Some(1), 0);
+        full.reflow(10, 2, (0, 0), None, 0);
+
+        assert_eq!(bounded.scrollback_len(), full.scrollback_len());
+        for row in 0..bounded.rows() {
+            assert_eq!(line(&bounded, row), line(&full, row), "row {row} diverged");
         }
-        s.write_row(0, "end", 100);
-        s.scroll_up(0, 1, 1, 0);
-
-        // Small enough that the backward walk hits its cap mid-line.
-        s.reflow(10, 2, (0, 0), Some(1), 0);
-        // The release pass walks the whole buffer from the front and reconstructs it.
-        s.reflow(10, 2, (0, 0), None, 0);
-
-        let joined: String = s
-            .history
-            .iter()
-            .flat_map(|l| l.cells.iter().map(|c| c.ch))
-            .chain((0..s.cols()).map(|c| s.cell(c, 0).map_or(' ', |x| x.ch)))
-            .collect();
-        assert!(
-            joined.starts_with("abcdeabcde"),
-            "the capped join was not repaired: {joined}"
-        );
     }
 }
 

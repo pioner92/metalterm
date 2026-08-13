@@ -17,6 +17,15 @@ pub fn is_editing_key(key_code: u16) -> bool {
         key_code,
         RETURN
             | KEYPAD_ENTER
+            | KEYPAD_DECIMAL
+            | KEYPAD_MULTIPLY
+            | KEYPAD_PLUS
+            | KEYPAD_CLEAR
+            | KEYPAD_DIVIDE
+            | KEYPAD_MINUS
+            | KEYPAD_EQUALS
+            | KEYPAD_0 | KEYPAD_1 | KEYPAD_2 | KEYPAD_3 | KEYPAD_4
+            | KEYPAD_5 | KEYPAD_6 | KEYPAD_7 | KEYPAD_8 | KEYPAD_9
             | TAB
             | DELETE
             | ESCAPE
@@ -37,6 +46,23 @@ pub fn is_editing_key(key_code: u16) -> bool {
 pub mod vk {
     pub const RETURN: u16 = 0x24;
     pub const KEYPAD_ENTER: u16 = 0x4C;
+    pub const KEYPAD_DECIMAL: u16 = 0x41;
+    pub const KEYPAD_MULTIPLY: u16 = 0x43;
+    pub const KEYPAD_PLUS: u16 = 0x45;
+    pub const KEYPAD_CLEAR: u16 = 0x47;
+    pub const KEYPAD_DIVIDE: u16 = 0x4B;
+    pub const KEYPAD_MINUS: u16 = 0x4E;
+    pub const KEYPAD_EQUALS: u16 = 0x51;
+    pub const KEYPAD_0: u16 = 0x52;
+    pub const KEYPAD_1: u16 = 0x53;
+    pub const KEYPAD_2: u16 = 0x54;
+    pub const KEYPAD_3: u16 = 0x55;
+    pub const KEYPAD_4: u16 = 0x56;
+    pub const KEYPAD_5: u16 = 0x57;
+    pub const KEYPAD_6: u16 = 0x58;
+    pub const KEYPAD_7: u16 = 0x59;
+    pub const KEYPAD_8: u16 = 0x5B;
+    pub const KEYPAD_9: u16 = 0x5C;
     pub const TAB: u16 = 0x30;
     pub const DELETE: u16 = 0x33; // Backspace
     pub const ESCAPE: u16 = 0x35;
@@ -129,6 +155,19 @@ pub fn encode_with_cursor_mode(
     mods: Modifiers,
     application_cursor: bool,
 ) -> Option<Vec<u8>> {
+    encode_with_modes(key_code, chars, mods, application_cursor, false, false)
+}
+
+/// Complete VT keyboard-mode translation. The three bits are independent: programs
+/// routinely enable DECCKM, DECKPAM and LNM in different combinations.
+pub fn encode_with_modes(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    application_cursor: bool,
+    application_keypad: bool,
+    newline_mode: bool,
+) -> Option<Vec<u8>> {
     if let Some(sequence) = command_editing_sequence(key_code, mods) {
         return Some(sequence);
     }
@@ -136,7 +175,13 @@ pub fn encode_with_cursor_mode(
         return None;
     }
 
-    if let Some(sequence) = named_key_sequence(key_code, mods, application_cursor) {
+    if let Some(sequence) = named_key_sequence(
+        key_code,
+        mods,
+        application_cursor,
+        application_keypad,
+        newline_mode,
+    ) {
         return Some(sequence);
     }
 
@@ -176,7 +221,19 @@ fn command_editing_sequence(key_code: u16, mods: Modifiers) -> Option<Vec<u8>> {
     Some(vec![byte])
 }
 
-fn named_key_sequence(key_code: u16, mods: Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
+fn named_key_sequence(
+    key_code: u16,
+    mods: Modifiers,
+    application_cursor: bool,
+    application_keypad: bool,
+    newline_mode: bool,
+) -> Option<Vec<u8>> {
+    if application_keypad
+        && xterm_modifier(mods).is_none()
+        && let Some(final_byte) = application_keypad_final(key_code)
+    {
+        return Some(vec![0x1b, b'O', final_byte]);
+    }
     let sequence = match key_code {
         vk::UP => cursor_key(b'A', mods, application_cursor),
         vk::DOWN => cursor_key(b'B', mods, application_cursor),
@@ -192,7 +249,10 @@ fn named_key_sequence(key_code: u16, mods: Modifiers, application_cursor: bool) 
         vk::FORWARD_DELETE if option_only(mods) => b"\x1bd".to_vec(),
         vk::FORWARD_DELETE => tilde_key(3, mods),
         vk::DELETE => backspace_key(mods),
-        vk::RETURN | vk::KEYPAD_ENTER => meta_prefix(b"\r", mods.option),
+        vk::RETURN | vk::KEYPAD_ENTER => meta_prefix(
+            if newline_mode { b"\r\n" } else { b"\r" },
+            mods.option,
+        ),
         vk::TAB if mods.shift && (mods.option || mods.control) => {
             csi_key(1, b'Z', mods).expect("modified tab has a modifier")
         }
@@ -222,6 +282,30 @@ fn named_key_sequence(key_code: u16, mods: Modifiers, application_cursor: bool) 
         _ => return None,
     };
     Some(sequence)
+}
+
+fn application_keypad_final(key_code: u16) -> Option<u8> {
+    Some(match key_code {
+        vk::KEYPAD_0 => b'p',
+        vk::KEYPAD_1 => b'q',
+        vk::KEYPAD_2 => b'r',
+        vk::KEYPAD_3 => b's',
+        vk::KEYPAD_4 => b't',
+        vk::KEYPAD_5 => b'u',
+        vk::KEYPAD_6 => b'v',
+        vk::KEYPAD_7 => b'w',
+        vk::KEYPAD_8 => b'x',
+        vk::KEYPAD_9 => b'y',
+        vk::KEYPAD_DECIMAL => b'n',
+        vk::KEYPAD_MULTIPLY => b'j',
+        vk::KEYPAD_PLUS => b'k',
+        vk::KEYPAD_CLEAR => b'l',
+        vk::KEYPAD_DIVIDE => b'o',
+        vk::KEYPAD_MINUS => b'm',
+        vk::KEYPAD_EQUALS => b'X',
+        vk::KEYPAD_ENTER => b'M',
+        _ => return None,
+    })
 }
 
 fn option_only(mods: Modifiers) -> bool {
@@ -402,6 +486,46 @@ mod tests {
                 .unwrap(),
             b"\x1b[1;2A",
             "modified cursor keys use CSI even in DECCKM mode"
+        );
+    }
+
+    #[test]
+    fn application_keypad_mode_uses_physical_keypad_ss3_sequences() {
+        let modes = |key, chars| {
+            encode_with_modes(key, chars, plain(), false, true, false).unwrap()
+        };
+        assert_eq!(modes(vk::KEYPAD_0, "0"), b"\x1bOp");
+        assert_eq!(modes(vk::KEYPAD_7, "7"), b"\x1bOw");
+        assert_eq!(modes(vk::KEYPAD_PLUS, "+"), b"\x1bOk");
+        assert_eq!(modes(vk::KEYPAD_ENTER, "\r"), b"\x1bOM");
+        // The main number row never becomes a keypad key.
+        assert_eq!(
+            encode_with_modes(0x12, "1", plain(), false, true, false).unwrap(),
+            b"1"
+        );
+    }
+
+    #[test]
+    fn numeric_keypad_mode_keeps_the_keycap_characters() {
+        assert_eq!(
+            encode_with_modes(vk::KEYPAD_2, "2", plain(), false, false, false).unwrap(),
+            b"2"
+        );
+        assert_eq!(
+            encode_with_modes(vk::KEYPAD_DECIMAL, ".", plain(), false, false, false).unwrap(),
+            b"."
+        );
+    }
+
+    #[test]
+    fn newline_mode_makes_return_send_crlf() {
+        assert_eq!(
+            encode_with_modes(vk::RETURN, "\r", plain(), false, false, true).unwrap(),
+            b"\r\n"
+        );
+        assert_eq!(
+            encode_with_modes(vk::RETURN, "\r", plain(), false, false, false).unwrap(),
+            b"\r"
         );
     }
 

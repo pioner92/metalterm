@@ -9,8 +9,9 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -gi _metalterm_reported_cursor=-1
   typeset -g _metalterm_reported_buffer=
   typeset -g _metalterm_reported_suggestion=
-  # A buffer longer than this is reported truncated. The pinned input is one line, so
-  # nothing past it can be shown, and this write happens on every keystroke.
+  typeset -gi _metalterm_reported_plain=0
+  # Beyond this size the real terminal grid keeps ownership. Publishing a truncated
+  # prefix would make the visible command disagree with what Enter submits.
   typeset -gri _metalterm_buffer_max=1024
   typeset -gri _metalterm_suggestion_max=512
   typeset -gi _metalterm_owns_suggestion=0
@@ -278,6 +279,20 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   #
   # See `crates/mt-core/src/editline.rs` for the wire format.
   _metalterm_report_buffer() {
+    if (( ${#BUFFER} > _metalterm_buffer_max )) || [[ $BUFFER == *$'\n'* ]]; then
+      if (( ! _metalterm_reported_plain )); then
+        printf '\e]7784;off\a'
+      fi
+      _metalterm_reported_plain=1
+      _metalterm_reported_cursor=-1
+      _metalterm_reported_buffer=
+      _metalterm_reported_suggestion=
+      return 0
+    fi
+    if (( _metalterm_reported_plain )); then
+      _metalterm_reported_plain=0
+      _metalterm_reported_cursor=-1
+    fi
     local text=${BUFFER[1,$_metalterm_buffer_max]}
     integer cursor=$(( CURSOR < _metalterm_buffer_max ? CURSOR : _metalterm_buffer_max ))
     local suggestion=
@@ -310,6 +325,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # `accept-line` leaves the buffer behind; nothing else would say it is gone until the
   # next prompt, and the input would hold the command that is already running.
   _metalterm_report_done() {
+    _metalterm_reported_plain=0
     _metalterm_reported_cursor=-1
     _metalterm_reported_buffer=
     _metalterm_reported_suggestion=

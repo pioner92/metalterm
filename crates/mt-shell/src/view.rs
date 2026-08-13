@@ -274,13 +274,21 @@ pub struct Ivars {
     /// Sub-line remainder of a scroll gesture. A trackpad delivers fractions of a line
     /// at a time; dropping them would make slow scrolling do nothing at all.
     scroll_carry: Cell<f64>,
+    /// Owner of the fractional carry: 0 terminal history, 1 mouse protocol, 2 alternate
+    /// scroll. Remainders never cross a mode transition and become another consumer's
+    /// first event.
+    scroll_carry_owner: Cell<u8>,
+    /// Last policy applied to `NSWindow.acceptsMouseMovedEvents`. DECSET 1003 can toggle
+    /// it from PTY output, so it is checked by the model pump but written to AppKit only
+    /// on an edge.
+    mouse_moved_enabled: Cell<Option<bool>>,
     /// Last rate asked of the display link, so a move between screens is reported once
     /// rather than on every focus and occlusion change.
     last_refresh: Cell<f32>,
-    /// The composition in progress, if an input method has one open. Not drawn into the
-    /// grid — the input method shows it in its own window, positioned by
-    /// `firstRectForCharacterRange:`.
+    /// The composition in progress, if an input method has one open. The renderer shows
+    /// it as a transient overlay at the same caret used by the candidate window.
     marked_text: RefCell<String>,
+    marked_selection: Cell<NSRange>,
     /// The title this pane last handed to `setTitle:`, so an unchanged one costs a string
     /// compare instead of an AppKit call. `None` while another pane holds the keyboard:
     /// the window is then wearing *its* title, and a cache kept across that would skip the
@@ -420,18 +428,28 @@ define_class!(
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            NSRange::new(NSNotFound as usize, 0)
+            self.ivars().marked_selection.get()
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(
             &self,
             string: &AnyObject,
-            _selected: NSRange,
+            selected: NSRange,
             _replacement: NSRange,
         ) {
             guard("setMarkedText:", || {
-                *self.ivars().marked_text.borrow_mut() = text_of(string);
+                let text = text_of(string);
+                *self.ivars().marked_text.borrow_mut() = text.clone();
+                self.ivars().marked_selection.set(if text.is_empty() {
+                    NSRange::new(NSNotFound as usize, 0)
+                } else {
+                    selected
+                });
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .set_preedit(&text, current_time());
             });
         }
 
@@ -439,6 +457,13 @@ define_class!(
         fn unmark_text(&self) {
             guard("unmarkText", || {
                 self.ivars().marked_text.borrow_mut().clear();
+                self.ivars()
+                    .marked_selection
+                    .set(NSRange::new(NSNotFound as usize, 0));
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .set_preedit("", current_time());
             });
         }
 
@@ -446,23 +471,33 @@ define_class!(
         fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
             guard("insertText:", || {
                 self.ivars().marked_text.borrow_mut().clear();
+                self.ivars()
+                    .marked_selection
+                    .set(NSRange::new(NSNotFound as usize, 0));
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .set_preedit("", current_time());
                 let text = text_of(string);
                 if text.is_empty() {
                     return;
                 }
                 let now = current_time();
-                self.ivars()
+                let accepted = self.ivars()
                     .renderer
                     .borrow_mut()
                     .send_input(text.as_bytes(), now, false);
+                if !accepted {
+                    objc2_app_kit::NSBeep();
+                }
             });
         }
 
         /// A constant empty array, so there is nothing for `guard` to catch (#59).
         #[unsafe(method_id(validAttributesForMarkedText))]
         fn valid_attributes(&self) -> Retained<NSArray<NSString>> {
-            // No styled preedit: the composition is shown by the input method's own
-            // window, not drawn into the grid.
+            // The terminal draws one plain, underlined preedit run; attributed variants
+            // are intentionally not advertised.
             NSArray::new()
         }
 
@@ -693,6 +728,8 @@ define_class!(
                         && renderer.overlay_kind() != mt_gpu::OverlayKind::Find
                 };
                 if panel_owns_wheel {
+                    iv.scroll_carry.set(0.0);
+                    iv.scroll_carry_owner.set(0);
                     let lines = if event.hasPreciseScrollingDeltas() {
                         raw / 16.0
                     } else {
@@ -725,6 +762,9 @@ define_class!(
                 // path that needs whole lines, so it is the only one that accumulates:
                 // gating the smooth path on a whole line is what made it step.
                 if iv.renderer.borrow().mouse_tracking_active() {
+                    if iv.scroll_carry_owner.replace(1) != 1 {
+                        iv.scroll_carry.set(0.0);
+                    }
                     let carried = iv.scroll_carry.get() + lines_delta;
                     let lines = carried.trunc();
                     iv.scroll_carry.set(carried - lines);
@@ -748,7 +788,33 @@ define_class!(
                     return;
                 }
 
+                // DECSET 1007 gives a non-mouse-tracking alternate-screen application
+                // cursor keys for wheel lines. Keep the same fractional carry as mouse
+                // reports; a slow trackpad gesture must not vanish just because it has
+                // not reached a whole row in one event.
+                if iv.renderer.borrow().alternate_scroll_active() {
+                    if iv.scroll_carry_owner.replace(2) != 2 {
+                        iv.scroll_carry.set(0.0);
+                    }
+                    let carried = iv.scroll_carry.get() + lines_delta;
+                    let lines = carried.trunc();
+                    iv.scroll_carry.set(carried - lines);
+                    if lines == 0.0 {
+                        return;
+                    }
+                    let accepted = iv
+                        .renderer
+                        .borrow_mut()
+                        .alternate_scroll(lines > 0.0, lines.abs() as usize, current_time())
+                        .unwrap_or(true);
+                    if !accepted {
+                        objc2_app_kit::NSBeep();
+                    }
+                    return;
+                }
+
                 iv.scroll_carry.set(0.0);
+                iv.scroll_carry_owner.set(0);
                 let now = current_time();
                 let mut renderer = iv.renderer.borrow_mut();
                 // Positive deltaY is a push away from the user, which walks back through
@@ -781,6 +847,17 @@ define_class!(
                     link_hover_armed(event.modifierFlags()),
                     Some(event.locationInWindow()),
                 );
+                if self.ivars().renderer.borrow().tracks_mouse_motion()
+                    && let Some(cell) = self.event_grid_location(event).1
+                {
+                    self.ivars().renderer.borrow_mut().report_mouse(
+                        MouseEvent::Motion,
+                        Button::Left,
+                        cell,
+                        modifiers_of(event),
+                        current_time(),
+                    );
+                }
             });
         }
 
@@ -1185,8 +1262,11 @@ impl TerminalView {
             selection_dragging: Cell::new(false),
             autoscroll_from: Cell::new(None),
             scroll_carry: Cell::new(0.0),
+            scroll_carry_owner: Cell::new(0),
+            mouse_moved_enabled: Cell::new(None),
             last_refresh: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
+            marked_selection: Cell::new(NSRange::new(NSNotFound as usize, 0)),
             last_title: RefCell::new(None),
             link_cursor: Cell::new(false),
             maximized: RefCell::new(None),
@@ -2185,10 +2265,13 @@ impl TerminalView {
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();
         let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
-        renderer.send_input(&bytes, now, false);
+        if !renderer.send_input(&bytes, now, false) {
+            objc2_app_kit::NSBeep();
+        }
     }
 
-    /// Asks the window for `mouseMoved:` while a panel is open **or** ⌘ is held.
+    /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, or the child
+    /// enabled DECSET 1003.
     ///
     /// A window posts them to nobody by default, and for good reason: it is one event per
     /// pointer sample, on the main thread, for the whole life of the window. Two things
@@ -2207,7 +2290,11 @@ impl TerminalView {
         // Asked of the system rather than tracked in an ivar: `flagsChanged:` reaches only
         // the pane holding the keyboard, and every pane in the window needs the answer.
         let armed = link_hover_armed(NSEvent::modifierFlags_class()) && window.isKeyWindow();
-        window.setAcceptsMouseMovedEvents(wants_mouse_moved(panel, armed));
+        let terminal_motion = self.ivars().renderer.borrow().tracks_mouse_motion();
+        let wanted = wants_mouse_moved(panel, armed, terminal_motion);
+        if self.ivars().mouse_moved_enabled.replace(Some(wanted)) != Some(wanted) {
+            window.setAcceptsMouseMovedEvents(wanted);
+        }
         if !panel {
             // The panel's own hover, dropped on the way out, or it would still be lit the
             // next time the panel appears. Independent of the stream: ⌘ can be holding the
@@ -2634,18 +2721,34 @@ impl TerminalView {
             return;
         }
 
-        let application_cursor = self.ivars().renderer.borrow().application_cursor();
-        let Some(bytes) = keys::encode_with_cursor_mode(key_code, &chars, mods, application_cursor)
-        else {
+        let (application_cursor, application_keypad, newline_mode) = {
+            let renderer = self.ivars().renderer.borrow();
+            (
+                renderer.application_cursor(),
+                renderer.application_keypad(),
+                renderer.newline_mode(),
+            )
+        };
+        let Some(bytes) = keys::encode_with_modes(
+            key_code,
+            &chars,
+            mods,
+            application_cursor,
+            application_keypad,
+            newline_mode,
+        ) else {
             return;
         };
 
         let now = current_time();
         let text_deletion = keys::is_text_deletion(key_code, mods);
-        self.ivars()
+        let accepted = self.ivars()
             .renderer
             .borrow_mut()
             .send_input(&bytes, now, text_deletion);
+        if !accepted {
+            objc2_app_kit::NSBeep();
+        }
     }
 
     /// Starts the animation clock, so the epoch is the first visible frame rather than
@@ -2712,6 +2815,7 @@ impl TerminalView {
         // and doing that with the renderer borrowed is how this file has re-entered itself
         // before.
         let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
+        let terminal_focused = owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
         {
             let now = current_time();
             let mut renderer = self.ivars().renderer.borrow_mut();
@@ -2721,8 +2825,11 @@ impl TerminalView {
             if renderer.set_pane_focused(owns_caret, now) {
                 renderer.pacer.wake_once(now);
             }
+            renderer.report_focus(terminal_focused, now);
             self.close_if_child_exited(&renderer);
         }
+        // PTY output may have toggled DECSET 1003 in this pump.
+        self.sync_mouse_moved_events();
         self.sync_window_title();
         self.schedule_model_pump();
     }
@@ -2870,13 +2977,16 @@ impl TerminalView {
     fn sync_window_state(&self) {
         let Some(window) = self.window() else { return };
         let iv = self.ivars();
+        let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
+        let now = current_time();
         let mut renderer = iv.renderer.borrow_mut();
         renderer.pacer.set_key(window.isKeyWindow());
         renderer.pacer.set_occluded(!is_window_visible(&window));
         // One frame owed, not merely noted. A window uncovered while another app or the
         // settings panel holds focus is visible and not key, which is `Suspended` — it
         // would come back on screen showing whatever it was showing when it went away.
-        renderer.pacer.wake_once(current_time());
+        renderer.pacer.wake_once(now);
+        renderer.report_focus(window.isKeyWindow() && owns_caret, now);
         drop(renderer);
         // `⌘⇥` away holds ⌘ down across the switch, so no `flagsChanged:` ever arrives to
         // take the pointer stream back down. Resigning key is the edge that does.
@@ -3346,8 +3456,8 @@ fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
 ///
 /// This is a per-motion cost on the main thread, so the answer has to be `false` the
 /// instant nothing is listening — see `sync_mouse_moved_events` for what asks.
-fn wants_mouse_moved(panel_open: bool, hover_armed: bool) -> bool {
-    panel_open || hover_armed
+fn wants_mouse_moved(panel_open: bool, hover_armed: bool, terminal_motion: bool) -> bool {
+    panel_open || hover_armed || terminal_motion
 }
 
 /// Whether this pane draws the window's *live* caret, as opposed to a parked one.
@@ -5520,16 +5630,17 @@ mod tests {
     /// The per-motion cost: nothing listening, no stream.
     #[test]
     fn an_idle_window_is_posted_no_mouse_moved_events() {
-        assert!(!wants_mouse_moved(false, false));
+        assert!(!wants_mouse_moved(false, false, false));
     }
 
     /// Both clauses, separately — the ⌘ one was added on top of the panel's, not instead
     /// of it, and a panel open with ⌘ up still wants its row highlight.
     #[test]
     fn either_the_panel_or_command_turns_the_stream_on() {
-        assert!(wants_mouse_moved(true, false), "an open panel wants them");
-        assert!(wants_mouse_moved(false, true), "a held ⌘ wants them");
-        assert!(wants_mouse_moved(true, true));
+        assert!(wants_mouse_moved(true, false, false), "an open panel wants them");
+        assert!(wants_mouse_moved(false, true, false), "a held ⌘ wants them");
+        assert!(wants_mouse_moved(false, false, true), "DECSET 1003 wants them");
+        assert!(wants_mouse_moved(true, true, true));
     }
 
     /// The whole of the second job: in a split, exactly one pane draws a live caret.

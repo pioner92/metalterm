@@ -37,6 +37,11 @@ pub const OSC: &[u8] = b"7784";
 /// The one subcommand: a line-buffer report.
 pub const SUB_BUFFER: &[u8] = b"buf";
 
+/// The line editor cannot be represented by the single-row dock (for example a
+/// multiline or deliberately bounded report). The terminal must give input ownership
+/// back to the real grid instead of displaying a lossy prefix as if it were complete.
+pub const SUB_OFF: &[u8] = b"off";
+
 /// What the shell's line editor currently holds.
 ///
 /// The caret is carried with the text because it is the same report: a caret drawn at the

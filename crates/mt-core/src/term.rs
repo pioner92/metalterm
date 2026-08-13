@@ -155,12 +155,18 @@ pub struct TermState {
     ansi: [u32; 16],
     /// Saved primary-screen contents while the alternate screen is active.
     saved_primary: Option<Screen>,
+    /// The legacy `?47` alternate buffer while the primary is active. Unlike 1047/1049,
+    /// 47 does not clear it on exit.
+    inactive_alternate: Option<Screen>,
     col: u16,
     row: u16,
     saved_cursor: (u16, u16),
     /// Cursor restored when leaving the alternate screen. Kept separate from DECSC /
     /// DECRC: an application may use ESC 7/8 while the alternate screen is active.
     alternate_cursor: Option<(u16, u16)>,
+    /// Active rendition saved by `?1049`; bare `47`/`1047` switch buffers without the
+    /// DECSC save/restore half.
+    alternate_pen: Option<Pen>,
     /// DECSC/DECRC state belonging to the primary screen while the alternate one has
     /// its own save slot.
     primary_dec_saved: Option<((u16, u16), Pen)>,
@@ -321,10 +327,12 @@ impl TermState {
             theme,
             ansi: theme.ansi(),
             saved_primary: None,
+            inactive_alternate: None,
             col: 0,
             row: 0,
             saved_cursor: (0, 0),
             alternate_cursor: None,
+            alternate_pen: None,
             primary_dec_saved: None,
             pen: Pen::new(&theme),
             saved_pen: Pen::new(&theme),
@@ -519,6 +527,9 @@ impl TermState {
             // which only costs it the anchors.
             self.reflow_map = None;
         } else {
+            if let Some(alternate) = self.inactive_alternate.as_mut() {
+                alternate.resize_dropping(cols, rows, 0);
+            }
             // The oldest history row's absolute line — the one thing `Screen` cannot
             // work out for itself.
             let first_line = self
@@ -637,9 +648,8 @@ impl TermState {
 
     /// LNM (`CSI 20 h`). The *output* half is applied by `execute` — a line feed also
     /// returns the carriage. The input half (the Return key sending `CR LF` rather than
-    /// `CR`) belongs to the shell's key encoder and is **not wired**: this accessor is
-    /// what it will read when it is. Nothing else consults it, so a program that sets
-    /// LNM today gets correct output and an unchanged Return key.
+    /// `CR`) belongs to the shell's key encoder, which reads this accessor for every
+    /// Return key.
     pub fn newline_mode(&self) -> bool {
         self.newline_mode
     }
@@ -648,8 +658,8 @@ impl TermState {
     ///
     /// The whole model side of the mode, and the twin of [`Self::newline_mode`]: what
     /// application keypad mode *does* is change how the numeric keypad encodes, which
-    /// lives in the shell's key encoder and is **not wired** — this accessor is what it
-    /// will read. In application mode a keypad key sends SS3 (`ESC O` + a letter)
+    /// lives in the shell's key encoder through this accessor. In application mode a
+    /// keypad key sends SS3 (`ESC O` + a letter)
     /// instead of the digit or operator on its face; in numeric mode it sends the
     /// character itself.
     ///
@@ -826,29 +836,53 @@ impl TermState {
         self.last_printed = Some(c);
     }
 
-    fn enter_alternate(&mut self) {
+    fn enter_alternate(&mut self, mode: u16) {
         if self.saved_primary.is_some() {
             return;
         }
-        let mut fresh = Screen::new(self.cols(), self.rows(), self.theme.fg);
-        fresh.set_mode(ScreenMode::Alternate);
-        self.saved_primary = Some(std::mem::replace(&mut self.screen, fresh));
+        let mut alternate = if mode == 1049 {
+            Screen::new(self.cols(), self.rows(), self.theme.fg)
+        } else {
+            self.inactive_alternate
+                .take()
+                .unwrap_or_else(|| Screen::new(self.cols(), self.rows(), self.theme.fg))
+        };
+        alternate.resize_dropping(self.cols(), self.rows(), 0);
+        alternate.set_mode(ScreenMode::Alternate);
+        self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
         self.alternate_cursor = Some((self.col, self.row));
+        self.alternate_pen = (mode == 1049).then_some(self.pen);
         self.primary_dec_saved = Some((self.saved_cursor, self.saved_pen));
         self.saved_cursor = (0, 0);
         self.saved_pen = self.pen;
-        self.col = 0;
-        self.row = 0;
+        if mode == 1049 {
+            self.col = 0;
+            self.row = 0;
+        }
         self.wrap_pending = false;
     }
 
-    fn leave_alternate(&mut self) {
+    fn leave_alternate(&mut self, mode: u16) {
         let Some(mut primary) = self.saved_primary.take() else {
             return;
         };
         primary.mark_all_dirty();
-        self.screen = primary;
-        (self.col, self.row) = self.alternate_cursor.take().unwrap_or((0, 0));
+        let mut alternate = std::mem::replace(&mut self.screen, primary);
+        if mode == 47 {
+            alternate.mark_all_dirty();
+            self.inactive_alternate = Some(alternate);
+        } else {
+            self.inactive_alternate = None;
+        }
+        let primary_cursor = self.alternate_cursor.take().unwrap_or((0, 0));
+        if mode == 1049 {
+            (self.col, self.row) = primary_cursor;
+            if let Some(pen) = self.alternate_pen.take() {
+                self.pen = pen;
+            }
+        } else {
+            self.alternate_pen = None;
+        }
         if let Some((cursor, pen)) = self.primary_dec_saved.take() {
             self.saved_cursor = cursor;
             self.saved_pen = pen;
@@ -1821,24 +1855,21 @@ impl Perform for Performer<'_> {
                                 t.restore_cursor();
                             }
                         }
-                        // `47` is the legacy, xterm-only alternate-screen switch —
-                        // no cursor save/restore, unlike 1047, but this terminal has
-                        // never distinguished the two, and nested tmux/screen still
-                        // rely on the bare form to swap buffers.
+                        // `47`/`1047` are screen-buffer switches without the DECSC half.
                         //
                         // `1049` is "save the cursor *and* switch", and it is: the
-                        // cursor goes into `alternate_cursor` on the way in and comes
-                        // back on the way out (`enter_alternate`/`leave_alternate`).
+                        // parked primary cursor goes into `alternate_cursor` for reflow;
+                        // only 1049 restores it and its active rendition on the way out.
                         // That slot is deliberately not the DECSC one `1048` above
                         // takes — xterm shares them, we keep them apart so an `ESC 7`
                         // *inside* a full-screen program cannot clobber the shell's
                         // saved cursor. See
                         // `alternate_screen_cursor_does_not_clobber_dec_saved_cursor`.
-                        1047 | 1049 | 47 => {
+                        code @ (1047 | 1049 | 47) => {
                             if set {
-                                t.enter_alternate();
+                                t.enter_alternate(code);
                             } else {
-                                t.leave_alternate();
+                                t.leave_alternate(code);
                             }
                         }
                         _ => {}
@@ -2031,7 +2062,7 @@ impl Perform for Performer<'_> {
             // of command.
             b'c' => {
                 if t.alternate_active() {
-                    t.leave_alternate();
+                    t.leave_alternate(1047);
                 }
                 t.bracketed_paste = false;
                 t.mouse = Tracking::default();
@@ -2217,6 +2248,10 @@ impl Perform for Performer<'_> {
             // The shell's line-editor buffer. See `crate::editline` for why the pinned
             // input is drawn from this rather than from the cells on screen.
             b"7784" => {
+                if params.get(1).copied() == Some(editline::SUB_OFF) {
+                    t.forget_edit_line();
+                    return;
+                }
                 if params.get(1).copied() != Some(editline::SUB_BUFFER) {
                     return;
                 }
@@ -2954,6 +2989,20 @@ mod osc_and_mouse_tests {
         assert_eq!(line.text(), "cargo build");
         assert_eq!(line.cursor(), 5);
         assert_eq!(t.edit_line_revision(), 1);
+    }
+
+    #[test]
+    fn osc_7784_off_returns_input_ownership_to_the_terminal_grid() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b]7784;buf;5;cargo build\x07");
+        let revision = t.edit_line_revision();
+        feed(&mut t, "\x1b]7784;off\x07");
+        assert!(t.edit_line().is_none());
+        assert_eq!(t.edit_line_revision(), revision + 1);
+        // Repeated redraw hooks while the same oversized buffer remains plain are
+        // idempotent and cannot churn layout revisions.
+        feed(&mut t, "\x1b]7784;off\x07");
+        assert_eq!(t.edit_line_revision(), revision + 1);
     }
 
     #[test]
@@ -4211,13 +4260,50 @@ mod tests {
     // --- bare ?47 ---
 
     #[test]
-    fn bare_47_enters_and_leaves_the_alternate_screen_like_1049() {
+    fn bare_47_enters_and_restores_the_primary_buffer() {
         let mut t = term(20, 5);
         feed(&mut t, "hello");
         feed(&mut t, "\x1b[?47h");
         assert!(t.state.alternate_active(), "?47 alone must enter the alt screen");
         feed(&mut t, "\x1b[?47l");
         assert_eq!(t.cell(0, 0).unwrap().ch, 'h', "leaving ?47 must restore the primary screen");
+    }
+
+    #[test]
+    fn bare_47_does_not_apply_1049_cursor_restore_semantics() {
+        let mut t = term(20, 5);
+        feed(&mut t, "primary\x1b[3;4H\x1b[?47h\x1b[2;7H\x1b[?47lX");
+        assert_eq!(
+            t.cell(6, 1).unwrap().ch,
+            'X',
+            "47 is only a buffer switch; the alternate cursor remains active"
+        );
+    }
+
+    #[test]
+    fn bare_47_preserves_its_alternate_buffer_but_1047_clears_it_on_exit() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?47hlegacy\x1b[?47l\x1b[?47h");
+        assert_eq!(line(&t, 0), "legacy", "47 discarded its persistent buffer");
+
+        feed(&mut t, "\x1b[?1047l\x1b[?47h");
+        assert_eq!(line(&t, 0), "", "1047 reset did not clear the alternate buffer");
+    }
+
+    #[test]
+    fn mode_1049_clears_a_legacy_alternate_buffer_on_entry() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?47hlegacy\x1b[?47l\x1b[?1049h");
+        assert_eq!(line(&t, 0), "", "1049 reused uncleared legacy alternate content");
+    }
+
+    #[test]
+    fn mode_1049_restores_cursor_and_rendition() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[31m\x1b[3;4H\x1b[?1049h\x1b[32m\x1b[2;7H\x1b[?1049lX");
+        let cell = t.cell(3, 2).expect("1049 did not restore the primary cursor");
+        assert_eq!(cell.ch, 'X');
+        assert_eq!(cell.fg, t.state.ansi[1], "1049 did not restore the saved SGR pen");
     }
 
     // --- DECRQM ---

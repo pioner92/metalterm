@@ -127,6 +127,14 @@ impl ScrollAnimator {
         self.target = 0.0;
     }
 
+    /// Drops the renderer-only feed translation without changing viewport state.
+    pub fn cancel_feed(&mut self) {
+        self.feed_from = 0.0;
+        self.feed_elapsed = 0.0;
+        self.feed_span = 0.0;
+        self.feed_overshoot = false;
+    }
+
     /// Adopts a position outright, with no journey to it.
     ///
     /// A rewrap recomputes the viewport's offset in one step to hold the anchored line
