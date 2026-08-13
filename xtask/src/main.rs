@@ -412,6 +412,7 @@ fn appcast() -> Result<(), String> {
     // machine it lands on. Cheaper to catch here than in a tester's bug report.
     run("xcrun", &["stapler".as_ref(), "validate".as_ref(), dmg.as_os_str()])
         .map_err(|e| format!("the dmg carries no notarization ticket: {e}"))?;
+    reject_dirty_build(&root)?;
 
     require_ignored(&archives, "old_updates/")?;
 
@@ -447,6 +448,34 @@ fn appcast() -> Result<(), String> {
     println!("xtask: appcast updated in {}", archives.display());
     println!("  1. upload {} to the `downloads` release on metalterm-site", ready.display());
     println!("  2. commit appcast.xml — the dmg is no longer in the checkout");
+    Ok(())
+}
+
+/// Refuses to publish a build that cannot be traced back to a commit.
+///
+/// `MTBuildCommit` is read from the bundle the dmg was built from rather than recomputed,
+/// because the dmg may have been cut hours ago from a tree that has moved since. A `-dirty`
+/// stamp means the binary corresponds to no commit anyone can check out, so a crash report
+/// from it names nothing — which is the entire reason the stamp exists. An unpublishable
+/// build in the feed is worse than an absent one: entries are permanent, and this one would
+/// point at a dmg that never gets uploaded.
+fn reject_dirty_build(root: &Path) -> Result<(), String> {
+    let plist = root.join("dist").join(format!("{APP_NAME}.app/Contents/Info.plist"));
+    let out = Command::new("plutil")
+        .args(["-extract", "MTBuildCommit", "raw", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .map_err(|e| format!("plutil: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("no MTBuildCommit in {}", plist.display()));
+    }
+    let stamp = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if stamp.ends_with("-dirty") || stamp == "unknown" {
+        return Err(format!(
+            "the release is stamped {stamp}, so nothing it produces can be traced to a \
+             commit. Commit, re-run `cargo xtask release`, then publish"
+        ));
+    }
     Ok(())
 }
 
