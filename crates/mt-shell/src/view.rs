@@ -1135,6 +1135,19 @@ impl TerminalView {
                 renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
                 iv.submitted.set(iv.submitted.get() + 1);
             }
+        } else if let Some(cpu_start) = renderer.prepare_frame(now, 0.0)
+            && let Some(drawable) = iv.layer.nextDrawable()
+        {
+            // A geometry change outside a drag — a split opening, a pane closing, a
+            // programmatic frame — leaves the layer at its new size with the *old* frame
+            // still in it, and Core Animation fits that texture to the new bounds until
+            // something presents a new one. Measured off a screen recording of ⌘D and ⌘W:
+            // for exactly two frames the surviving pane drew 30 rows at 13.0 px instead of
+            // 25 at 15.7 — its own content at 0.83 scale — squeezed when the split opened
+            // and stretched when it closed. Drawing one frame here, in the same runloop
+            // turn as the resize, is what removes the wrong-sized flash.
+            renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
+            iv.submitted.set(iv.submitted.get() + 1);
         }
         drop(renderer);
 
