@@ -165,6 +165,11 @@ pub struct Ivars {
     /// grid — the input method shows it in its own window, positioned by
     /// `firstRectForCharacterRange:`.
     marked_text: RefCell<String>,
+    /// The title this pane last handed to `setTitle:`, so an unchanged one costs a string
+    /// compare instead of an AppKit call. `None` while another pane holds the keyboard:
+    /// the window is then wearing *its* title, and a cache kept across that would skip the
+    /// call that takes the title back.
+    last_title: RefCell<Option<String>>,
 }
 
 define_class!(
@@ -948,6 +953,7 @@ impl TerminalView {
             scroll_carry: Cell::new(0.0),
             last_refresh: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
+            last_title: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -1985,6 +1991,7 @@ impl TerminalView {
             renderer.poll_session(current_time());
             self.close_if_child_exited(&renderer);
         }
+        self.sync_window_title();
         self.schedule_model_pump();
     }
 
@@ -2138,6 +2145,50 @@ impl TerminalView {
         // settings panel holds focus is visible and not key, which is `Suspended` — it
         // would come back on screen showing whatever it was showing when it went away.
         renderer.pacer.wake_once(current_time());
+    }
+
+    /// Puts the focused pane's title on the window — which is also its tab's label, so one
+    /// call answers both (`TERMINAL_CORE.md` §9).
+    ///
+    /// Driven from the 20 Hz model pump, not the frame path: the pump is the one tick that
+    /// runs whatever the window's presentation state is, so a background window's tab is
+    /// labelled correctly for `⌘\``, and 50 ms after a program sets a title reads as
+    /// instant. A pane-focus change needs no trigger of its own for the same reason.
+    ///
+    /// The unchanged path is one `str` compare and no allocation; only a title that
+    /// actually differs allocates, and only then does AppKit hear about it.
+    ///
+    /// The foreground-process tier of `window_title` is `None` here for now:
+    /// `mt_core::pty::foreground_process_name` needs the pty master fd, and neither
+    /// `Renderer` nor `Session` exposes one. When it can be asked, it must be asked on a
+    /// *change of foreground process*, never per pump — the OSC 133 phase edge the session
+    /// already parses (Input → Output is a command starting) is that event, with a coarse
+    /// timer only as the backstop for a shell with no integration; two syscalls per command
+    /// against 20 a second is the whole of the difference.
+    fn sync_window_title(&self) {
+        let iv = self.ivars();
+        let Some(window) = self.window() else { return };
+        // The renderer borrow ends before AppKit is touched: `setTitle:` on a tabbed window
+        // lays out the tab bar, and that path comes back through `resize_drawable`, which
+        // borrows the renderer again.
+        let wanted = {
+            let renderer = iv.renderer.borrow();
+            let last = iv.last_title.borrow();
+            match title_update(self.is_key_pane(), renderer.title(), None, last.as_deref()) {
+                TitleUpdate::Unchanged => return,
+                TitleUpdate::Forget => None,
+                TitleUpdate::Set(title) => Some(title.to_owned()),
+            }
+        };
+        let Some(wanted) = wanted else {
+            iv.last_title.borrow_mut().take();
+            return;
+        };
+        let next = NSString::from_str(&wanted);
+        // Cached before the call, not after: should `setTitle:` ever come back through here,
+        // a cache still holding the old title would agree to set it again.
+        *iv.last_title.borrow_mut() = Some(wanted);
+        window.setTitle(&next);
     }
 
     fn on_frame(&self, update: &CAMetalDisplayLinkUpdate) {
@@ -2852,6 +2903,59 @@ fn scroll_page_lines(grid_rows: u16) -> f64 {
     f64::from(grid_rows.saturating_sub(1).max(1))
 }
 
+/// The name a window falls back to when nothing else has one.
+pub(crate) const DEFAULT_TITLE: &str = "metalterm";
+
+/// The title a window wears, in the order `TERMINAL_CORE.md` §9 gives it: what the program
+/// set, then the foreground process's name, then the app's own.
+///
+/// Trimmed before it is judged, and whitespace counts as nothing: a program *clears* its
+/// title by sending an empty or blank OSC 0/2, and honouring that literally would leave the
+/// tab strip showing a blank label rather than falling through to a name.
+fn window_title<'a>(osc: Option<&'a str>, foreground: Option<&'a str>) -> &'a str {
+    let named = |s: Option<&'a str>| s.map(str::trim).filter(|t| !t.is_empty());
+    named(osc)
+        .or_else(|| named(foreground))
+        .unwrap_or(DEFAULT_TITLE)
+}
+
+/// What a pane does about the window's title on one pump.
+///
+/// Split out of the AppKit call because that call cannot be tested — an `NSWindow` needs a
+/// `MainThreadMarker` and the harness runs on worker threads — and because `Unchanged` is
+/// the whole performance argument: `setTitle:` is an ObjC message that can lay out a tab
+/// bar, and it must not run on a pump that has nothing new to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleUpdate<'a> {
+    /// Another pane holds the keyboard, so the window's title is not this pane's to keep
+    /// track of. Forgetting it is what makes taking focus back set the title again.
+    Forget,
+    /// Already what this pane last set. No AppKit call, no allocation.
+    Unchanged,
+    /// Hand this to `setTitle:`.
+    Set(&'a str),
+}
+
+/// `last_set` is what this pane put on the window, not what the window currently reads:
+/// only the focused pane writes, so those agree for as long as focus does not move, and
+/// `Forget` is how they are made to agree again when it does.
+fn title_update<'a>(
+    key_pane: bool,
+    osc: Option<&'a str>,
+    foreground: Option<&'a str>,
+    last_set: Option<&str>,
+) -> TitleUpdate<'a> {
+    if !key_pane {
+        return TitleUpdate::Forget;
+    }
+    let wanted = window_title(osc, foreground);
+    if last_set == Some(wanted) {
+        TitleUpdate::Unchanged
+    } else {
+        TitleUpdate::Set(wanted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2863,6 +2967,7 @@ mod tests {
         scroll_page_lines, selection_drag_started, selection_origin_at, split_placement,
         titlebar_contains_y,
     };
+    use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
     use crate::keys::{Modifiers, vk};
     use mt_core::ChildExit;
     use mt_core::mouse::Tracking;
@@ -3456,5 +3561,93 @@ mod tests {
     fn a_one_row_grid_still_pages_by_something() {
         assert_eq!(scroll_page_lines(1), 1.0);
         assert_eq!(scroll_page_lines(0), 1.0);
+    }
+
+    /// `⌘\`` picks a window by its tab's label, so the three tiers below are the whole of
+    /// whether that label means anything.
+    #[test]
+    fn a_title_the_program_set_is_the_one_the_window_wears() {
+        assert_eq!(
+            window_title(Some("vim README.md"), Some("vim")),
+            "vim README.md"
+        );
+    }
+
+    #[test]
+    fn without_a_title_the_window_takes_the_foreground_process_name() {
+        assert_eq!(window_title(None, Some("zsh")), "zsh");
+    }
+
+    /// The state a bare `zsh` is in: no OSC 0/2 ever arrives and nothing has answered for
+    /// the process either.
+    #[test]
+    fn with_neither_the_window_keeps_the_apps_own_name() {
+        assert_eq!(window_title(None, None), DEFAULT_TITLE);
+    }
+
+    /// Programs clear a title by sending an empty one, so this is the ordinary case and not
+    /// a malformed sequence.
+    #[test]
+    fn an_empty_title_falls_through_to_the_process_name() {
+        assert_eq!(window_title(Some(""), Some("zsh")), "zsh");
+    }
+
+    /// The one `Renderer::title`'s own emptiness filter does not catch: a blank label is
+    /// indistinguishable from no label in a tab strip.
+    #[test]
+    fn a_blank_title_is_no_title_either() {
+        assert_eq!(window_title(Some("   \t "), Some("zsh")), "zsh");
+        assert_eq!(window_title(Some(" \n"), None), DEFAULT_TITLE);
+    }
+
+    #[test]
+    fn surrounding_space_is_trimmed_off_a_title_that_has_one() {
+        assert_eq!(window_title(Some("  vim  "), None), "vim");
+    }
+
+    /// The performance argument in one assertion: a pump that finds the same title asks
+    /// AppKit for nothing.
+    #[test]
+    fn a_title_that_has_not_changed_is_not_set_again() {
+        assert_eq!(
+            title_update(true, Some("vim"), None, Some("vim")),
+            TitleUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_title_that_changed_is_handed_on() {
+        assert_eq!(
+            title_update(true, Some("less"), None, Some("vim")),
+            TitleUpdate::Set("less")
+        );
+    }
+
+    #[test]
+    fn the_first_pump_sets_the_title_it_finds() {
+        assert_eq!(
+            title_update(true, None, Some("zsh"), None),
+            TitleUpdate::Set("zsh")
+        );
+    }
+
+    /// Only the focused pane names the window; the others drop what they remember.
+    #[test]
+    fn an_unfocused_pane_neither_sets_nor_remembers_a_title() {
+        assert_eq!(
+            title_update(false, Some("vim"), None, Some("vim")),
+            TitleUpdate::Forget
+        );
+    }
+
+    /// Why `Forget` exists. Pane A sets "vim", focus moves to B which sets "zsh", focus
+    /// comes back to A — whose title never changed. Without the forget, A would compare
+    /// equal and leave the window reading "zsh".
+    #[test]
+    fn focus_coming_back_re_sets_a_title_that_never_changed() {
+        assert_eq!(
+            title_update(true, Some("vim"), None, None),
+            TitleUpdate::Set("vim")
+        );
     }
 }

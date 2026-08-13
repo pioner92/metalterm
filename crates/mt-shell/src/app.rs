@@ -312,7 +312,9 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
             false,
         )
     };
-    window.setTitle(&NSString::from_str("metalterm"));
+    // The fallback, and only until the first pump: `sync_window_title` takes it over from
+    // the focused pane's session within 50 ms of the window existing.
+    window.setTitle(&NSString::from_str(crate::view::DEFAULT_TITLE));
     // The 48 pt titlebar keeps native traffic lights while Metal paints its themed fill;
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
