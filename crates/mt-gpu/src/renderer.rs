@@ -217,6 +217,19 @@ fn shell_name() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
 
+/// `TERMINAL_CORE.md` §1's footer text, built once when the child goes.
+///
+/// `status` is kept beside the strings because the two facts it is built from do not
+/// arrive together: the reader's EOF makes the session dead, and `waitpid` supplies the
+/// code on a later pump. Storing what the strings were built from is what lets the
+/// footer pick the number up when it lands, instead of settling for the first thing it
+/// saw and reading "zsh exited" forever after an `exit 1`.
+struct ExitFooterText {
+    lead: String,
+    failure: String,
+    status: Option<mt_core::ChildExit>,
+}
+
 /// How long the GPU↔CPU clock correlation stays good enough.
 /// How often the settings file is checked for an outside edit (`SETTINGS.md` §7).
 const SETTINGS_POLL_INTERVAL: f64 = 1.0;
@@ -792,6 +805,15 @@ pub struct Renderer {
     /// Caches the git branch/counts run `draw_status_bar` draws — see
     /// `elements::statusbar::StatusBarCache`.
     status_bar_cache: crate::elements::statusbar::StatusBarCache,
+    /// `TERMINAL_CORE.md` §1's dim footer, once there is a dead child to describe, with
+    /// its runs already formatted.
+    ///
+    /// `None` for the whole of a living session, which is what makes the footer free: the
+    /// only per-frame cost while the child is alive is the check that leaves this `None`.
+    /// Formatted here rather than in the draw path because `chrome_dirty` flips on every
+    /// scroll and on every byte of output, so a `format!` down there would allocate twice
+    /// per scrolled frame for a string that changes once in the life of a window.
+    exit_footer: Option<ExitFooterText>,
     /// Set whenever something the always-on chrome draws has changed — a new git status,
     /// a new `cwd`, a new line-editor buffer, a resize, or a theme change — and cleared
     /// once `rebuild_overlay_layer` has redrawn it. Kept separate from `top_generation`
@@ -1020,6 +1042,7 @@ impl Renderer {
             git_watcher: mt_core::GitStatusWatcher::new(),
             git_status: mt_core::GitStatus::default(),
             status_bar_cwd: String::new(),
+            exit_footer: None,
             status_bar_cache: crate::elements::statusbar::StatusBarCache::default(),
             chrome_dirty: true,
             dock_revision: 0,
@@ -2554,6 +2577,8 @@ impl Renderer {
             self.parse_ms = session.last_parse_ms;
             committed_blocks = update.committed_blocks;
         }
+
+        self.sync_exit_footer(now);
 
         // Do not expose `Term`'s initial visible cursor at `(0, 0)` before the child has
         // supplied a real frame. A reported input buffer is equally conclusive: it makes
@@ -4200,9 +4225,86 @@ impl Renderer {
         crate::elements::statusbar::draw(&mut kit, rect, &model, &mut self.status_bar_cache);
     }
 
+    /// Keeps `TERMINAL_CORE.md` §1's footer text in step with the session, and does
+    /// nothing at all the rest of the time.
+    ///
+    /// Alive: one `is_some_and` over a `bool` field and one `Option::is_some`, both on
+    /// values already in cache, and no allocation — this is the cost the footer imposes
+    /// on every ordinary frame for the whole life of a session.
+    ///
+    /// It runs at all rather than being a one-shot on the transition because the two
+    /// facts arrive apart: `child_exited` latches on the reader's EOF, which usually
+    /// beats `waitpid`, so the status turns up a pump or two later and the strings have
+    /// to be rebuilt around it. That is at most twice per session.
+    fn sync_exit_footer(&mut self, now: f64) {
+        if !self.session_dead() {
+            // Not an `else`: this is also how a restarted session drops the footer, and
+            // it must run before anything can read a stale one.
+            if self.exit_footer.is_some() {
+                self.exit_footer = None;
+                self.chrome_dirty = true;
+            }
+            return;
+        }
+        let status = self.session.as_ref().and_then(mt_core::Session::child_exit);
+        if self.exit_footer.as_ref().is_some_and(|f| f.status == status) {
+            return;
+        }
+        let shell = shell_name();
+        let (lead, failure) = crate::elements::exit_footer::label(
+            crate::elements::exit_footer::shell_leaf(&shell),
+            status,
+        );
+        self.exit_footer = Some(ExitFooterText { lead, failure, status });
+        self.chrome_dirty = true;
+        // The child dying is the last thing that will ever happen in this window, and
+        // nothing else will wake the pacer afterwards — without this the footer would
+        // wait for a mouse move to be drawn.
+        self.pacer.note_activity(now);
+    }
+
+    /// `TERMINAL_CORE.md` §1. Draws into the band the dock has vacated, from strings
+    /// `sync_exit_footer` built when the child went: no formatting and no allocation
+    /// here, however often `chrome_dirty` brings the layer round.
+    fn draw_exit_footer(&mut self, atlas: &mut mt_atlas::Atlas) {
+        // Computed before the borrows below take `self`'s fields apart, exactly as
+        // `draw_input_dock` does with the same two.
+        let (top, height) = self.layout.card_band();
+        let m = self.dock_metrics();
+        let Some(footer) = &self.exit_footer else {
+            return;
+        };
+        let rect = crate::elements::kit::Rect {
+            x: 0.0,
+            y: top,
+            w: self.layout.viewport[0],
+            h: height,
+        };
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        crate::elements::exit_footer::draw(
+            &mut kit,
+            rect,
+            &crate::elements::exit_footer::ExitFooter {
+                lead: &footer.lead,
+                failure: &footer.failure,
+            },
+        );
+    }
+
     /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the overlay
     /// panels — the arbitrary-x chrome layer needs no second GPU sync path per element.
     fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
+        // §1's footer takes the band the moment the dock's meaning expires. Checked
+        // before `dock_is_input`, not after: the shell's last reported edit line outlives
+        // the shell, so the dock would happily go on drawing a chevron and a caret
+        // inviting input into a process that is not there.
+        if self.exit_footer.is_some() {
+            // No geometry, so the shared caret has nothing to travel to — the same reason
+            // the branch below clears it.
+            self.dock_geometry = None;
+            self.draw_exit_footer(atlas);
+            return;
+        }
         // Not drawn at all when it is not the input surface — `nvim` gets the window and
         // the cursor, and the band it would have occupied has already gone back to the
         // grid. An empty prompt still draws it: at a prompt the dock *is* the input, and
@@ -4372,10 +4474,21 @@ impl Renderer {
             .is_some_and(|s| s.term().is_alternate_screen())
     }
 
+    /// Whether the child is gone. `TERMINAL_CORE.md` §1: the window stays, the buffer
+    /// stays, and a dim footer says so.
+    fn session_dead(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.child_exited)
+    }
+
     /// The chrome the current session state calls for.
+    ///
+    /// A dead session holds the dock's band whether or not the dock would have had it:
+    /// §1's footer draws there, and a band the layout has handed back to the grid is one
+    /// the footer would overdraw rows in. Reserving it also means the geometry does not
+    /// move when the child dies — no regrid, no rewrap of the buffer §1 is keeping.
     fn chrome_wanted(&self) -> Chrome {
         Chrome {
-            dock: self.dock_is_input(),
+            dock: self.dock_is_input() || self.session_dead(),
             alt: self.alt_screen(),
         }
     }
@@ -4870,6 +4983,14 @@ impl Renderer {
 
     fn cursor_quad(&self) -> Option<CursorQuad> {
         if !self.cursor.visible() {
+            return None;
+        }
+        // A dead session has no input surface, so it has no caret. `TERMINAL_CORE.md` §1
+        // keeps the window open to be *read*, and a caret still blinking under the last
+        // prompt is the same lie the dock would have told: it invites typing into a
+        // process that is gone. The shell leaves its cursor visible on the way out, so
+        // nothing else here would take it away.
+        if self.session_dead() {
             return None;
         }
         if self.session.as_ref().is_some_and(|s| !s.cursor_visible()) {
@@ -5608,6 +5729,119 @@ mod tests {
         });
 
         assert_eq!(renderer.input_method_rect(), [136.0, 220.0, 12.0, 28.0]);
+    }
+
+    /// `TERMINAL_CORE.md` §1, end to end against a shell that really exits: the footer
+    /// draws with the real code in it, the band it draws in is still reserved, the caret
+    /// goes, and the buffer is still there to be scrolled, selected and copied.
+    #[test]
+    fn a_dead_session_keeps_its_buffer_and_gains_a_footer() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+
+        // A real shell, a real command to leave on screen, and a real non-zero exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        session.write(b"echo mt-dead-7741\r");
+        let mut printed = false;
+        while std::time::Instant::now() < deadline && !printed {
+            session.pump(0);
+            printed = (0..session.rows()).any(|row| {
+                (0..session.cols())
+                    .map(|c| session.cell(c, row).map_or(' ', |x| x.ch))
+                    .collect::<String>()
+                    .contains("mt-dead-7741")
+            });
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(printed, "the shell never reached a prompt");
+        session.write(b"exit 7\r");
+        while std::time::Instant::now() < deadline {
+            session.pump(0);
+            if session.child_exited && session.child_exit().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            session.child_exit(),
+            Some(mt_core::ChildExit::Exited(7)),
+            "the session did not keep the code the shell exited with"
+        );
+
+        renderer.session = Some(session);
+        renderer.cursor_source_ready = true;
+        renderer.sync_exit_footer(0.0);
+
+        assert!(renderer.exit_footer.is_some(), "no footer for a dead session");
+        assert!(
+            renderer.chrome_wanted().dock,
+            "the footer's band was handed back to the grid, so it would overdraw rows"
+        );
+        assert!(
+            renderer.cursor_quad().is_none(),
+            "a caret still blinks over a session nothing can be typed into"
+        );
+
+        renderer.chrome_dirty = true;
+        renderer.rebuild_overlay_layer(0.0);
+        // `Role::Err` is the discriminating colour: nothing else in this layer — not the
+        // status bar, not the header rule — draws a glyph in it.
+        let failed = crate::elements::kit::Role::Err.color(&renderer.theme);
+        assert!(
+            renderer.top.glyphs.iter().any(|g| g.color == failed),
+            "the exit code did not draw in THEMES.md §1's error role"
+        );
+        assert!(
+            renderer.dock_geometry.is_none(),
+            "the dock left geometry behind for a caret to travel to"
+        );
+
+        // The two-phase rebuild, forced rather than waited for. `child_exited` latches on
+        // the reader's EOF and the status lands a pump or two later, so the footer is
+        // normally built once with `status: None` and rebuilt when `waitpid` answers.
+        // Driven straight to that first state here: a footer that did not rebuild would
+        // read "zsh exited" for the rest of the window's life after an `exit 7`.
+        renderer.exit_footer = Some(ExitFooterText {
+            lead: "zsh exited".into(),
+            failure: String::new(),
+            status: None,
+        });
+        renderer.chrome_dirty = false;
+        renderer.sync_exit_footer(0.0);
+        let rebuilt = renderer.exit_footer.as_ref().expect("the footer was dropped");
+        assert_eq!(
+            rebuilt.failure, "7",
+            "the footer did not pick the exit code up when waitpid finally answered"
+        );
+        assert!(
+            renderer.chrome_dirty,
+            "the rebuilt footer did not ask to be redrawn"
+        );
+
+        // §1's actual promise. The buffer is still readable, still selectable, and still
+        // copyable — the footer is worthless if the thing it sits under has gone.
+        assert!(
+            renderer.scrollback_lines() >= 0.0,
+            "the scrollback model broke on a dead session"
+        );
+        renderer.begin_selection((0, 0), 0.0);
+        renderer.update_selection((40, 6), 0.0);
+        let copied = renderer.selected_text();
+        assert!(
+            copied.is_some_and(|t| !t.is_empty()),
+            "nothing could be selected and copied out of the dead session's buffer"
+        );
     }
 
     /// The renderer exists and the display link is active before the shell has had a

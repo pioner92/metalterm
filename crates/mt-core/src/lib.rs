@@ -27,7 +27,7 @@ pub use pty::{Pty, WinSize};
 pub use reflow::ReflowMap;
 pub use screen::{BatchAnimations, Deletion, Reflowed, Screen, ScreenMode, flags};
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
-pub use session::Session;
+pub use session::{ChildExit, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};
 pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};
 pub use term::{CursorShape, Term};

@@ -15,6 +15,7 @@ pub mod cursor;
 pub mod diag;
 pub mod diff;
 pub mod dock;
+pub mod exit_footer;
 pub mod fuzzy;
 pub mod help;
 pub mod json;

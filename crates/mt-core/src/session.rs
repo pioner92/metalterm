@@ -45,6 +45,64 @@ const WRITE_QUEUE_CAP: usize = 1024 * 1024;
 /// exists to prevent.
 const WRITE_STALL: Duration = Duration::from_millis(50);
 
+/// How the child ended, decoded from `waitpid`'s status word.
+///
+/// The status `Pty::try_wait` hands back is the raw `int` `waitpid` filled in, **not** an
+/// exit code: a shell that ran `exit 1` reports `0x0100`. Anything that shows the user a
+/// number has to decode it, and decoding is also the only place the signal case is
+/// visible — a shell killed by `SIGSEGV` reads nothing like `exit 1`, and the two must
+/// not render the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildExit {
+    /// Ordinary termination. `waitpid` only carries the low 8 bits of the code.
+    Exited(u8),
+    /// Killed by a signal.
+    Signalled(i32),
+}
+
+impl ChildExit {
+    /// Decodes `waitpid`'s status word. Pure, so the whole table is testable without a
+    /// child: POSIX fixes the encoding, and `libc`'s macros are `const fn`s over it.
+    #[must_use]
+    pub fn from_wait_status(status: i32) -> Self {
+        if libc::WIFSIGNALED(status) {
+            Self::Signalled(libc::WTERMSIG(status))
+        } else {
+            // `WEXITSTATUS` masks to the low byte itself; the cast cannot lose anything.
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            Self::Exited(libc::WEXITSTATUS(status) as u8)
+        }
+    }
+
+    /// The signal's name, when it has one worth spelling out.
+    ///
+    /// Lives here rather than beside the footer that renders it because it is the same
+    /// knowledge as the decode above — and because it keeps `libc` out of the render
+    /// crate, which has no other use for it. A number tells the user nothing; `SIGSEGV`
+    /// tells them the shell crashed, which is the whole reason §1's footer beats a
+    /// window that has closed.
+    #[must_use]
+    pub fn signal_name(self) -> Option<&'static str> {
+        let Self::Signalled(sig) = self else {
+            return None;
+        };
+        Some(match sig {
+            libc::SIGHUP => "SIGHUP",
+            libc::SIGINT => "SIGINT",
+            libc::SIGQUIT => "SIGQUIT",
+            libc::SIGILL => "SIGILL",
+            libc::SIGABRT => "SIGABRT",
+            libc::SIGFPE => "SIGFPE",
+            libc::SIGKILL => "SIGKILL",
+            libc::SIGBUS => "SIGBUS",
+            libc::SIGSEGV => "SIGSEGV",
+            libc::SIGPIPE => "SIGPIPE",
+            libc::SIGTERM => "SIGTERM",
+            _ => return None,
+        })
+    }
+}
+
 /// What one `pump` actually did.
 ///
 /// A bare `bool` reported "something arrived" for a title change, a no-op escape
@@ -103,6 +161,12 @@ pub struct Session {
     semantic_revision: u64,
     /// Set once the child is gone; the buffer stays visible (TERMINAL_CORE §1).
     pub child_exited: bool,
+    /// How it ended, once `waitpid` has said. Separate from `child_exited` because the
+    /// two become true at different moments and for different reasons: the reader's EOF
+    /// latches the flag first on nearly every ordinary `exit`, while the status arrives
+    /// on a later poll — and it may never arrive at all (`ECHILD`), so the footer has to
+    /// read as well with `None` as with a number.
+    child_status: Option<ChildExit>,
     /// Rewrites in the last update, and how many updates were judged repaints.
     pub last_batch_rewrites: usize,
     pub max_batch_rewrites: usize,
@@ -263,6 +327,7 @@ impl Session {
             title_revision: 0,
             semantic_revision: 0,
             child_exited: false,
+            child_status: None,
             last_batch_rewrites: 0,
             max_batch_rewrites: 0,
             batches: 0,
@@ -277,13 +342,22 @@ impl Session {
     /// Returns true when the screen changed. The lock is held only long enough to move
     /// the bytes out — parsing happens outside it.
     pub fn pump(&mut self, now_ms: u32) -> Update {
+        let was_exited = self.child_exited;
         // Reap a child that exited on its own, so it does not sit as a zombie until the
-        // window closes.
-        if !self.child_exited && self.pty.try_wait().is_some() {
+        // window closes — and keep what it said on the way out.
+        //
+        // Guarded on the *status* rather than on `child_exited`: the EOF latch below
+        // usually wins the race on an ordinary `exit`, and a guard on the flag would
+        // then never call `try_wait` again and orphan the status forever. Polling on
+        // past that is self-limiting — `try_wait` returns on a bool once it has reaped.
+        if self.child_status.is_none()
+            && let Some(status) = self.pty.try_wait()
+        {
+            self.child_status = Some(ChildExit::from_wait_status(status));
             self.child_exited = true;
         }
         if !self.pending.load(Ordering::Acquire) {
-            return Update::default();
+            return self.exit_update(was_exited, now_ms);
         }
 
         let cursor_before = self.term.cursor();
@@ -333,8 +407,9 @@ impl Session {
         }
 
         if !parsed {
-            return Update::default();
+            return self.exit_update(was_exited, now_ms);
         }
+        let died = self.note_child_exit(was_exited, now_ms);
 
         self.last_batch_rewrites = self.term.state.screen.batch_rewrite_count();
         self.max_batch_rewrites = self.max_batch_rewrites.max(self.last_batch_rewrites);
@@ -356,7 +431,8 @@ impl Session {
         self.max_parse_ms = self.max_parse_ms.max(self.last_parse_ms);
 
         Update {
-            changed: self.term.state.screen.has_dirty_rows()
+            changed: died
+                || self.term.state.screen.has_dirty_rows()
                 || self.term.cursor() != cursor_before
                 || self.term.state.cursor_visible != cursor_visible_before,
             animations,
@@ -365,6 +441,51 @@ impl Session {
             semantic_changed,
             committed_blocks,
             bell: std::mem::take(&mut self.term.state.bell),
+        }
+    }
+
+    /// How the child ended, or `None` while it is alive — and also `None` when it is
+    /// gone but `waitpid` could never say (`ECHILD`, a status someone else reaped).
+    #[must_use]
+    pub fn child_exit(&self) -> Option<ChildExit> {
+        self.child_status
+    }
+
+    /// Whether this pump is the one that first saw the child go, and the moment to put
+    /// the screen back into a state the footer can honestly sit over.
+    fn note_child_exit(&mut self, was_exited: bool, now_ms: u32) -> bool {
+        if was_exited || !self.child_exited {
+            return false;
+        }
+        // TERMINAL_CORE §1 keeps the *buffer* visible, and on the alternate screen there
+        // is no buffer to see: a program killed mid-screen never sent `DECRST ?1049`, so
+        // its frozen corpse would sit there with the session's scrollback hidden behind
+        // it — the one thing §1 promises would be the one thing missing. Putting the
+        // primary screen back is what makes that promise true, and it is sent as the
+        // bytes a program leaving cleanly would have sent rather than reaching for a
+        // private entry point in `term.rs`.
+        if self.term.is_alternate_screen() {
+            self.term.advance(b"\x1b[?1049l", now_ms);
+        }
+        true
+    }
+
+    /// The pump that first sees the child go has to report a change even though no bytes
+    /// arrived: on that frame the footer is the only thing on screen that is different,
+    /// and this `Update` is the renderer's only news of it.
+    ///
+    /// Costs two already-loaded bool comparisons on every other pump, which is what the
+    /// idle path is: no batch is opened unless something actually happened.
+    fn exit_update(&mut self, was_exited: bool, now_ms: u32) -> Update {
+        if was_exited || !self.child_exited {
+            return Update::default();
+        }
+        self.term.state.screen.begin_batch();
+        self.note_child_exit(was_exited, now_ms);
+        self.term.state.screen.finish_batch();
+        Update {
+            changed: true,
+            ..Update::default()
         }
     }
 
@@ -460,7 +581,15 @@ impl Session {
         // Past `stopping` the writer has gone and the child is being signalled; bytes
         // handed over now would have nowhere to go. A keystroke that races a closing tab
         // is lost either way, and losing it here costs nothing.
-        if bytes.is_empty() || self.stopping.load(Ordering::Acquire) {
+        //
+        // `child_exited` is the same condition arrived at from the other side, and it is
+        // not covered by `stopping`: a child that exits on its own leaves the writer to
+        // break out on `EIO` while `stopping` stays false, so every keystroke into the
+        // dead session (`TERMINAL_CORE` §1 keeps the window open to be scrolled, and
+        // people do type into it) would pile into a queue nothing drains — and once that
+        // queue hit its cap, each further keystroke would stall the UI thread for the
+        // full `WRITE_STALL` waiting on a child that is not coming back.
+        if bytes.is_empty() || self.child_exited || self.stopping.load(Ordering::Acquire) {
             return;
         }
         let (lock, cv) = &*self.write_queue;
@@ -683,6 +812,167 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    /// The whole reason `child_status` is not the `i32` `waitpid` handed back: stored
+    /// raw and printed, `exit 1` reads "exit 256".
+    #[test]
+    fn a_wait_status_decodes_to_the_code_the_shell_actually_passed_to_exit() {
+        for code in [0u8, 1, 2, 42, 127, 255] {
+            let status = i32::from(code) << 8;
+            assert_eq!(
+                ChildExit::from_wait_status(status),
+                ChildExit::Exited(code),
+                "status {status:#06x} should decode to exit {code}"
+            );
+        }
+    }
+
+    /// A shell killed by a signal must not read as an exit code — `SIGSEGV` is 11, and
+    /// `exit 11` is a different thing that happened.
+    #[test]
+    fn a_signalled_child_decodes_to_its_signal_and_not_to_an_exit_code() {
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGSEGV] {
+            assert_eq!(
+                ChildExit::from_wait_status(sig),
+                ChildExit::Signalled(sig),
+                "signal {sig} should decode as a signal"
+            );
+            // The core-dump bit rides in `0x80` and is not part of the signal number.
+            assert_eq!(
+                ChildExit::from_wait_status(sig | 0x80),
+                ChildExit::Signalled(sig),
+                "signal {sig} with a core dump should still decode as signal {sig}"
+            );
+        }
+    }
+
+    /// Pumps until the child is seen to be gone, or the deadline passes.
+    fn pump_until_dead(s: &mut Session, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            s.pump(1000);
+            if s.child_exited && s.child_exit().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// The regression this whole change exists for. The reader's EOF latches
+    /// `child_exited` before `waitpid(WNOHANG)` has anything to report on nearly every
+    /// ordinary `exit`, so a poll guarded on that flag runs exactly zero times after the
+    /// child is known dead and the status is lost — leaving a footer with nothing to say.
+    #[test]
+    fn the_exit_code_survives_the_readers_eof_winning_the_race() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-exit-8812\r");
+        assert!(
+            pump_until(&mut s, "mt-exit-8812", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        s.write(b"exit 3\r");
+        assert!(
+            pump_until_dead(&mut s, Duration::from_secs(15)),
+            "the child never registered as gone with a status: \
+             child_exited={} status={:?}",
+            s.child_exited,
+            s.child_exit()
+        );
+        assert_eq!(
+            s.child_exit(),
+            Some(ChildExit::Exited(3)),
+            "the shell exited 3 and the session should have kept the 3"
+        );
+    }
+
+    /// A shell killed outright must read as a signal, not as an exit code — and the
+    /// buffer it was showing has to survive it.
+    #[test]
+    fn a_killed_shell_reports_its_signal_and_keeps_the_buffer() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-kill-2207\r");
+        assert!(
+            pump_until(&mut s, "mt-kill-2207", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        s.pty.signal_group(libc::SIGKILL);
+        assert!(
+            pump_until_dead(&mut s, Duration::from_secs(15)),
+            "the killed child never registered as gone with a status"
+        );
+        assert_eq!(
+            s.child_exit(),
+            Some(ChildExit::Signalled(libc::SIGKILL)),
+            "a SIGKILLed shell should read as a signal"
+        );
+        // §1's actual promise: the buffer is still there to be read and copied.
+        let found = (0..s.rows()).any(|row| line(&s, row).contains("mt-kill-2207"));
+        assert!(found, "the buffer did not survive the child being killed");
+    }
+
+    /// §1 keeps the *buffer* visible. A full-screen program killed before it could
+    /// restore the primary screen would otherwise leave its own corpse in the way.
+    #[test]
+    fn a_child_killed_on_the_alternate_screen_leaves_it_on_the_way_out() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-alt-5530\r");
+        assert!(
+            pump_until(&mut s, "mt-alt-5530", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        // Straight into the alternate screen, as `nvim` would, and stay there.
+        // Waited on by the mode rather than by a marker string: the shell echoes the
+        // command line first, so any marker matches before the screen has switched.
+        s.write(b"printf '\\033[?1049h'; printf 'mt-corpse-5530'; sleep 300\r");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !s.term().is_alternate_screen() {
+            s.pump(1000);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            s.term().is_alternate_screen(),
+            "this test proves nothing unless the alternate screen is actually up"
+        );
+        s.pty.signal_group(libc::SIGKILL);
+        assert!(
+            pump_until_dead(&mut s, Duration::from_secs(15)),
+            "the killed child never registered as gone with a status"
+        );
+        assert!(
+            !s.term().is_alternate_screen(),
+            "the alternate screen outlived the child that raised it"
+        );
+        let found = (0..s.rows()).any(|row| line(&s, row).contains("mt-alt-5530"));
+        assert!(
+            found,
+            "leaving the alternate screen did not bring the session's own buffer back"
+        );
+    }
+
+    /// Typing into a dead session must not queue bytes for a writer thread that has
+    /// already broken out on `EIO` — past the cap that would stall the UI thread for
+    /// `WRITE_STALL` per keystroke.
+    #[test]
+    fn typing_into_a_dead_session_queues_nothing() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"exit 0\r");
+        assert!(
+            pump_until_dead(&mut s, Duration::from_secs(15)),
+            "the child never registered as gone with a status"
+        );
+        let started = Instant::now();
+        for _ in 0..4096 {
+            s.write(b"hello there\r");
+        }
+        let elapsed = started.elapsed();
+        let queued = s.write_queue.0.lock().map(|q| q.len()).unwrap_or(usize::MAX);
+        assert_eq!(queued, 0, "keystrokes piled up behind a child that is gone");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "writing to a dead session took {elapsed:?}"
+        );
     }
 
     #[test]
