@@ -5,28 +5,40 @@ or animation libraries.
 
 Design: [`docs/superpowers/specs/2026-08-08-metalterm-design.md`](docs/superpowers/specs/2026-08-08-metalterm-design.md).
 Look and motion are specified by the handoff in
-`~/Downloads/Metal Terminal App Design2/design_handoff_metalterm/`.
+`~/Downloads/Metal Terminal App Design 2/design_handoff_metalterm/`.
 
 ## Status
 
 **S4 (partial) — a real terminal.** Runs your `$SHELL` over a pty with a `vte`-based VT
-parser, keyboard input, and live resize. `vim` runs without corruption. On top of S3's
-shader-side motion, S2's CoreText atlas, and S1's display-link frame loop.
+parser, keyboard input, and live resize. `vim` runs without corruption. Scrollback (a
+10,000-line ring by default), reflow on resize, selection and clipboard, mouse
+reporting (DECSET 1000/1002/1003/1006), IME/CJK input, and tabs (native macOS window
+tabs) are all in. On top of S3's shader-side motion, S2's CoreText atlas, and S1's
+display-link frame loop.
 
 All fourteen palettes from `THEMES.md` are in — Metalterm's own included — with the ANSI
 table derived per theme and the 256-colour cube left untinted. Metalterm ships selected,
 as THEMES §2 asks.
 
-`⌘⇧P` opens the command palette, `⌘,` the settings screen, and `⌘K` clears the screen
-and the scrollback while keeping the prompt row. Both are drawn by the same
-renderer over the running session — same atlas, same pipelines, two extra draw calls —
-and settings are a view onto `~/.config/metalterm/settings.toml`, which is the source of
+`⌘⇧P` opens the command palette and `⌘K` clears the screen and the scrollback while
+keeping the prompt row. The palette is a second grid drawn by the same renderer as the
+running session — same atlas, same pipelines, two draw calls while open, none while
+closed. `⌘,` opens Settings in its own window instead: until 2026-08-12 that screen was
+a third such surface, but settings belong to the application rather than to a session,
+so it is drawn on plain AppKit (`drawRect:`/`setNeedsDisplay:`) now, not through this
+renderer. It is a view onto `~/.config/metalterm/settings.toml`, which is the source of
 truth and is re-read when an editor writes it. Plan:
 [`docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`](docs/superpowers/plans/2026-08-10-command-palette-and-settings.md).
 
-Not yet built: scrollback, reflow on resize, selection and clipboard, mouse reporting,
-IME/CJK input, tabs, and the chrome that goes in the reserved titlebar / tab strip /
-status bar bands. See §9d and §9e of the spec.
+Not yet built: DCS (so XTGETTCAP, DECRQSS, and tmux control-mode passthrough are
+dropped), SGR blink and hidden, clickable per-cell hyperlinks (OSC 8 is parsed but
+never reaches a cell, so nothing is clickable from it — a separate plain-text
+URL/path scanner is what you can click today), `?2026` synchronized output, the Kitty
+keyboard protocol, splitting a window any way but side by side (no pane sits above or
+below another), and most of the settings surface — no font family, background
+opacity, key rebinding, default shell, startup command, or working directory. The
+reserved titlebar and tab-strip chrome are still bare; the status bar band now draws
+live git status.
 
 ## Requirements
 
@@ -60,7 +72,7 @@ one pipeline.
 
 ## Bring-up flags
 
-All three are read from the environment and unreachable from the UI.
+All of these are read from the environment and unreachable from the UI.
 
 | Variable | Effect |
 |---|---|
@@ -79,9 +91,10 @@ MT_RUN_SECONDS=4 caffeinate -d -u ./dist/Metalterm.app/Contents/MacOS/Metalterm
 `caffeinate -d -u` matters: `CADisplayLink` stops delivering callbacks when the display
 sleeps, so a run from an idle session measures zero frames and looks like a bug.
 
-`cargo xtask run` forwards these three through `open --env`, but the app's stdout goes
-to the system log rather than back to the shell, so run the binary directly when you
-want to read the frame report.
+`cargo xtask run` forwards five of these seven through `open --env` — not `MT_OVERLAY`
+or `MT_SETTINGS_WINDOW` — and the app's stdout goes to the system log rather than back
+to the shell, so run the binary directly when you want to read the frame report or
+reach either of those two.
 
 ## Layout
 
