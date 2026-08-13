@@ -180,6 +180,10 @@ pub struct Ivars {
     /// did I set" to ask, and this sits on the pointer-motion path: without the cache every
     /// sample under a held ⌘ would be another `NSCursor` call.
     link_cursor: Cell<bool>,
+    /// What `⌘⇧↩` took away to give this pane the whole tab: every divider position on the
+    /// way up to the content view, innermost split first. `Some` *is* "this pane is
+    /// maximized" — a separate flag is what falls out of step with the positions.
+    maximized: RefCell<Option<Vec<SavedSplit>>>,
 }
 
 /// A pane's chrome as [`crate::split::PaneSplitView`] needs it: the divider it draws has
@@ -799,7 +803,13 @@ define_class!(
                 // `⌘⌥` and an arrow, outside `plain_command` because Option is what makes
                 // the chord. Pane-gated for the reason `⌘[`/`⌘]` are, and claimed at all
                 // so no menu the system adds to the Window menu can take the chord first.
-                || focus_direction(key_code, mods).is_some() && self.is_key_pane();
+                || focus_direction(key_code, mods).is_some() && self.is_key_pane()
+                // `⌃⇥`/`⌃⇧⇥`, outside `plain_command` because Control is what makes these.
+                // Claimed so AppKit's own Show Next Tab item — which it adds to the menu
+                // set by `setWindowsMenu:` with this very chord — cannot take it first.
+                // Not pane-gated: every pane in a window answers this identically, so the
+                // leftmost one claiming it is the right answer as well.
+                || tab_step(key_code, mods).is_some();
             if handled {
                 guard("performKeyEquivalent:", || self.on_key(event));
             }
@@ -955,6 +965,50 @@ define_class!(
             });
         }
 
+        /// The File menu's Split Right and Split Left.
+        ///
+        /// Both items carry no target, so the responder chain brings them here — to the
+        /// pane that has the keyboard. A menu item holding a particular view would split
+        /// whichever pane happened to exist when the menu was built, and go on splitting
+        /// that one after focus moved.
+        #[unsafe(method(splitRight:))]
+        fn menu_split_right(&self, _sender: Option<&AnyObject>) {
+            guard("splitRight:", || self.split_terminal(SplitSide::Right));
+        }
+
+        #[unsafe(method(splitLeft:))]
+        fn menu_split_left(&self, _sender: Option<&AnyObject>) {
+            guard("splitLeft:", || self.split_terminal(SplitSide::Left));
+        }
+
+        /// `⌘⇧↩` and the Window menu's item, which is the same call the chord makes.
+        #[unsafe(method(toggleMaximizePane:))]
+        fn menu_toggle_maximize(&self, _sender: Option<&AnyObject>) {
+            guard("toggleMaximizePane:", || self.toggle_maximized());
+        }
+
+        /// `⌥⌘W`: the whole tab, however many panes are in it.
+        ///
+        /// A tab *is* a window in AppKit, so this is the window's own close — and every
+        /// pane in it observes `NSWindowWillCloseNotification`, so each one hangs up on
+        /// its child through `teardown_window_runtime` on the way out. Nothing asks first:
+        /// this can end several running shells at once, and the confirmation both Ghostty
+        /// and Warp show before that is not this task's to invent.
+        #[unsafe(method(closeTab:))]
+        fn menu_close_tab(&self, _sender: Option<&AnyObject>) {
+            guard("closeTab:", || {
+                if let Some(window) = self.window() {
+                    window.performClose(None);
+                }
+            });
+        }
+
+        /// `⇧⌘W`: this window and every tab in its group.
+        #[unsafe(method(closeWindow:))]
+        fn menu_close_window(&self, _sender: Option<&AnyObject>) {
+            guard("closeWindow:", || self.close_window_group());
+        }
+
         /// The close `close_if_child_exited` handed to the run loop.
         #[unsafe(method(closeAfterChildExit))]
         fn close_after_child_exit(&self) {
@@ -1026,6 +1080,7 @@ impl TerminalView {
             marked_text: RefCell::new(String::new()),
             last_title: RefCell::new(None),
             link_cursor: Cell::new(false),
+            maximized: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -1146,7 +1201,7 @@ impl TerminalView {
     /// splits is the whole assertion; the bug this was written for printed `panes 2`.
     pub(crate) fn split_for_bring_up(&self, count: usize) {
         for _ in 0..count {
-            self.split_terminal();
+            self.split_terminal(SplitSide::Right);
         }
         // SAFETY: main thread, and reading the view tree mutates nothing.
         let panes = unsafe { self.superview() }
@@ -1193,11 +1248,20 @@ impl TerminalView {
     /// The pane moves between two superviews that are both in the window, so its `window`
     /// never becomes nil and none of its per-window runtime (observers, model pump, display
     /// link) is torn down and rebuilt underneath it.
-    fn split_terminal(&self) {
+    ///
+    /// `side` decides which of the new split's two slots the new pane takes, and nothing
+    /// else: both slots are inside the rectangle this pane already held, so neither the
+    /// parent's dividers nor its other panes can tell the two apart.
+    fn split_terminal(&self, side: SplitSide) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
         let Some(window) = self.window() else { return };
+        // A split changes the tree the maximized pane's saved dividers were measured
+        // against, so the layout goes back first and the split happens in it. The
+        // alternative — dropping the saved positions and splitting the collapsed layout —
+        // loses the arrangement the user had and leaves panes at zero width in it.
+        self.restore_maximized_in_window();
 
         let me: &NSView = self;
         let is_content_view = window
@@ -1250,8 +1314,9 @@ impl TerminalView {
 
         match placement {
             SplitPlacement::ContentView => {
-                split.addSubview(self);
-                split.addSubview(&second);
+                for view in in_order(side, self, &second) {
+                    split.addSubview(view);
+                }
                 window.setContentView(Some(&split));
             }
             SplitPlacement::InParentSplit { index } => {
@@ -1267,8 +1332,12 @@ impl TerminalView {
                     NSWindowOrderingMode::Above,
                     Some(pane_view),
                 );
-                split.addSubview(pane_view);
-                split.addSubview(&second);
+                // The pane leaves the parent on whichever of these two moves carries it,
+                // and the split slides into its slot then — the order inside the new split
+                // does not change that.
+                for view in in_order(side, pane_view, &second) {
+                    split.addSubview(view);
+                }
                 // The pane's slot is the split's slot now. A mismatch would mean a sibling
                 // moved, and this is the one place that would ever be true.
                 let landed = parent
@@ -1348,6 +1417,11 @@ impl TerminalView {
         let Some(window) = self.window() else {
             return false;
         };
+        // Before the tree changes, for `split_terminal`'s reason: the saved dividers belong
+        // to the layout as it stands. Restoring first also means a pane closed while
+        // another is maximized gives the window back the arrangement it had, rather than
+        // leaving panes collapsed to nothing with no chord left to un-collapse them.
+        self.restore_maximized_in_window();
 
         let me: &NSView = self;
         let is_content_view = window
@@ -1565,6 +1639,26 @@ impl TerminalView {
         }
     }
 
+    /// Closes this window and every tab sharing its group — `⇧⌘W`.
+    ///
+    /// The group is copied out before the first close: closing a tab takes it out of the
+    /// group, and walking a collection that is being emptied underneath skips half of it.
+    /// A window with no group is just itself, which is the one-window case.
+    fn close_window_group(&self) {
+        let Some(window) = self.window() else { return };
+        let group: Vec<Retained<NSWindow>> = window
+            .tabGroup()
+            .map(|group| group.windows().iter().collect())
+            .unwrap_or_default();
+        if group.is_empty() {
+            window.performClose(None);
+            return;
+        }
+        for tab in group {
+            tab.performClose(None);
+        }
+    }
+
     /// Every terminal in this pane's window, left to right.
     fn panes_in_window(&self) -> Vec<Retained<TerminalView>> {
         let mut panes = Vec::new();
@@ -1624,6 +1718,166 @@ impl TerminalView {
             return;
         };
         window.makeFirstResponder(Some(&panes[target]));
+    }
+
+    /// The splits between this pane and the window's content view, innermost first, each
+    /// with the index of the child the walk came up through.
+    ///
+    /// Empty for an unsplit window: its pane is the content view and has nothing to take
+    /// space from. The walk stops at the first superview that is not a split — for the
+    /// content view that is the window's private frame view, which is exactly where it
+    /// should stop.
+    fn split_chain(&self) -> Vec<(Retained<NSSplitView>, usize)> {
+        let mut chain = Vec::new();
+        let mut child: Retained<NSView> = Retained::into_super(self.retain());
+        // SAFETY: main thread, and reading the view tree mutates nothing.
+        while let Some(parent) = unsafe { child.superview() } {
+            let Ok(split) = parent.downcast::<NSSplitView>() else {
+                break;
+            };
+            let Some(index) = split
+                .subviews()
+                .iter()
+                .position(|sub| std::ptr::eq(&*sub, &*child))
+            else {
+                break;
+            };
+            chain.push((split.clone(), index));
+            child = Retained::into_super(split);
+        }
+        chain
+    }
+
+    /// `⌘⇧↩`: this pane fills the tab, or goes back to where it was.
+    ///
+    /// One toggle is a resize, so the child gets a `SIGWINCH` and a full-screen program
+    /// reflows — out and back again. That is what Warp does and is the point of the
+    /// feature; the collapsed panes are the ones that cost nothing, because a zero-width
+    /// pane never reaches `resize_drawable`'s one-pixel floor and is never told anything.
+    fn toggle_maximized(&self) {
+        if self.restore_maximized() {
+            return;
+        }
+        // Whichever pane holds the tab gives it back first. `⌘]` still reaches a pane
+        // collapsed to nothing, so without this a second `⌘⇧↩` saved the *collapsed*
+        // layout as its own restore state — two panes then holding positions, one of them
+        // for a layout that no longer exists. The one-maximized-pane invariant
+        // `restore_maximized_in_window` leans on is enforced here or nowhere.
+        self.restore_maximized_in_window();
+        self.maximize_pane();
+    }
+
+    /// Every split in this pane's window, outermost first.
+    ///
+    /// The chain on its own is not enough to restore from. Maximizing collapses a
+    /// *sibling* subtree to nothing, and a split inside one loses its proportions on the
+    /// way: AppKit cannot scale `[0, 0]` back into anything but an even share. Measured
+    /// (`examples/maximize_probe.rs`): a 303/562 split beside the maximized pane came back
+    /// 433/433. So the whole tree is saved, and the whole tree is put back.
+    fn splits_in_window(&self) -> Vec<Retained<NSSplitView>> {
+        fn descend(view: &NSView, out: &mut Vec<Retained<NSSplitView>>) {
+            // Pre-order, which is what makes the list outermost-first.
+            if let Some(split) = view.downcast_ref::<NSSplitView>() {
+                out.push(split.retain());
+            }
+            for sub in view.subviews().iter() {
+                descend(&sub, out);
+            }
+        }
+        let mut splits = Vec::new();
+        if let Some(window) = self.window()
+            && let Some(content) = window.contentView()
+        {
+            descend(&content, &mut splits);
+        }
+        splits
+    }
+
+    /// Gives this pane every split it sits in, and remembers what that took away.
+    fn maximize_pane(&self) {
+        let chain = self.split_chain();
+        if chain.is_empty() {
+            // An unsplit window: the pane already has everything. Silently, like
+            // `focus_pane` with nowhere to go — the chord does not apply here.
+            return;
+        }
+        // Read before anything moves, and the splits themselves are kept rather than
+        // re-derived at restore time: identity is what makes the two lists line up.
+        let saved: Vec<SavedSplit> = self
+            .splits_in_window()
+            .into_iter()
+            .map(|split| SavedSplit {
+                positions: divider_positions(&split),
+                total: split_length(&split),
+                split,
+            })
+            .collect();
+        crate::split::without_pane_minimum(|| {
+            // Innermost first, so each split still has its own length when its dividers
+            // are set. The restore walks the other way for the same reason.
+            for (split, index) in &chain {
+                let panes = split.subviews().len();
+                let thickness = split.dividerThickness();
+                for (divider, position) in
+                    maximize_moves(split_length(split), panes, thickness, *index)
+                {
+                    split.setPosition_ofDividerAtIndex(position, divider as isize);
+                }
+            }
+        });
+        *self.ivars().maximized.borrow_mut() = Some(saved);
+    }
+
+    /// Puts every divider back where it was, and reports whether there was anything to put
+    /// back.
+    ///
+    /// **Outermost first**, which is the mirror of the walk that took them away: a nested
+    /// split is inside a pane of the one above it, so until that one is back at its own
+    /// size this one is still stretched across the whole window and its saved positions
+    /// mean nothing in it. Measured innermost-first (`examples/maximize_probe.rs`): a
+    /// 180/190 inner split came back 179.5/190.5 and drifted 3.5 pt over seven round trips.
+    ///
+    /// The saved positions are scaled by however much the split's own length has changed
+    /// since, which — in this order — is only ever the window itself having been resized
+    /// while the pane was maximized. The ratio is exactly 1.0 when it has not, and
+    /// multiplying by it is exact.
+    fn restore_maximized(&self) -> bool {
+        let Some(saved) = self.ivars().maximized.borrow_mut().take() else {
+            return false;
+        };
+        crate::split::without_pane_minimum(|| {
+            for level in &saved {
+                let split = &level.split;
+                let scale = if level.total > 0.0 {
+                    split_length(split) / level.total
+                } else {
+                    1.0
+                };
+                let targets: Vec<f64> = level.positions.iter().map(|p| p * scale).collect();
+                settle_dividers(
+                    &targets,
+                    || divider_positions(split),
+                    |index, position| split.setPosition_ofDividerAtIndex(position, index as isize),
+                );
+            }
+        });
+        true
+    }
+
+    /// Un-maximizes whichever pane in this window is maximized, if one is.
+    ///
+    /// Called before anything that changes the tree. A maximized pane's saved positions
+    /// describe the splits as they are now; a split added or removed underneath them would
+    /// restore the wrong dividers, and a pane left flagged over a layout that no longer
+    /// matches is a pane nothing can un-maximize.
+    fn restore_maximized_in_window(&self) {
+        for pane in self.panes_in_window() {
+            if pane.restore_maximized() {
+                // At most one pane in a window is ever maximized: maximizing takes the
+                // whole tab, so there is nothing left for a second one to take.
+                break;
+            }
+        }
     }
 
     /// Whether this pane holds the window's keyboard focus.
@@ -1712,7 +1966,9 @@ impl TerminalView {
                     window.selectPreviousTab(None);
                 }
             }
-            ShellAction::SplitPane => self.split_terminal(),
+            // The palette's row, and `⌘D`'s side: the palette is a second way to reach an
+            // action, never a second answer about what it does.
+            ShellAction::SplitPane => self.split_terminal(SplitSide::Right),
             // The Find overlay, the same surface `⌘F` toggles. There used to be a
             // second one — a hidden `NSSearchField` in the view — and a window with two
             // text inputs in it has no answer to "where does typing go".
@@ -2072,9 +2328,12 @@ impl TerminalView {
         // side-by-side one — a chord that does nothing is worse than one that does the
         // near thing, and this is the arm the horizontal-split task splits in two.
         if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("d") {
-            self.split_terminal();
+            self.split_terminal(SplitSide::Right);
             return;
         }
+
+        // Split Left has no chord in Ghostty or Warp either, and none here: the File menu
+        // is where it lives.
 
         // No `⌘T` arm. New Tab is a File menu item with its own target and this chord as
         // its key equivalent; the claim in `performKeyEquivalent:` went with this arm, so
@@ -2090,6 +2349,19 @@ impl TerminalView {
         if mods.command && mods.shift && !mods.control && !mods.option && chars == "[" {
             if let Some(window) = self.window() {
                 window.selectPreviousTab(None);
+            }
+            return;
+        }
+
+        // `⌃⇥` and `⌃⇧⇥` do the same as the two chords above — Warp's pairing beside the
+        // macOS one, not instead of it. See `tab_step` for what claiming them costs a TUI.
+        if let Some(step) = tab_step(key_code, mods) {
+            if let Some(window) = self.window() {
+                if step > 0 {
+                    window.selectNextTab(None);
+                } else {
+                    window.selectPreviousTab(None);
+                }
             }
             return;
         }
@@ -2145,7 +2417,19 @@ impl TerminalView {
             return;
         }
 
-        if mods.command && !mods.control && !mods.option && key_code == keys::vk::RETURN {
+        // `⌘⇧↩` before the fold below, which takes `⌘⏎` and never looked at shift — the two
+        // chords were one until this arm went in.
+        if is_maximize_chord(key_code, mods) {
+            self.toggle_maximized();
+            return;
+        }
+
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && key_code == keys::vk::RETURN
+        {
             let now = current_time();
             self.ivars().renderer.borrow_mut().toggle_focused_fold(now);
             return;
@@ -3039,6 +3323,46 @@ enum SplitPlacement {
     Unknown,
 }
 
+/// Which side of the pane being split the new terminal takes.
+///
+/// Only one axis exists — `PaneSplitView` is vertical-only — so this is left and right and
+/// nothing else. Split Down and Split Up are deliberately absent rather than mapped onto
+/// this: an item that silently made a side-by-side split would be worse than no item, and
+/// the moment a horizontal axis lands they are an axis argument beside this one, not a
+/// second pair of variants here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitSide {
+    /// `⌘D` and Split Right: the new pane takes the space on the right.
+    Right,
+    /// Split Left: the new pane goes in *before* the pane being split, so the existing
+    /// one moves right. No chord — Ghostty and Warp give it none either.
+    Left,
+}
+
+/// Which of the new split's two slots the new pane takes.
+///
+/// The whole of the left/right difference, and split out for the reason
+/// [`split_placement`] is: the two `addSubview` calls it decides between cannot be run
+/// without a window, and getting them the wrong way round is invisible in a screenshot of
+/// two identical panes.
+fn new_pane_slot(side: SplitSide) -> usize {
+    match side {
+        SplitSide::Right => 1,
+        SplitSide::Left => 0,
+    }
+}
+
+/// The pane being split and the newcomer, in the order they will sit in. `addSubview:`
+/// appends, so this *is* left to right — and it is driven by `new_pane_slot` rather than by
+/// a second match, so the tested decision is the one the window gets.
+fn in_order<'a>(side: SplitSide, pane: &'a NSView, second: &'a NSView) -> [&'a NSView; 2] {
+    if new_pane_slot(side) == 0 {
+        [second, pane]
+    } else {
+        [pane, second]
+    }
+}
+
 /// Being the content view is asked first on purpose. A content view *does* have a
 /// superview — the window's private frame view — and that view is not an `NSSplitView`, so
 /// a parent-first order would send the very first `⌘⇧D` down the `Unknown` arm and refuse
@@ -3224,6 +3548,29 @@ fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDirection> {
         keys::vk::DOWN => Some(FocusDirection::Down),
         _ => None,
     }
+}
+
+/// `⌘⇧↩` — Warp's Toggle Maximize Active Pane, and nothing else.
+///
+/// Shift is what tells it from `⌘⏎`, which folds the focused command and takes no notice of
+/// shift at all: without this the two chords were one, and the shifted form folded.
+fn is_maximize_chord(key_code: u16, mods: Modifiers) -> bool {
+    mods.command && mods.shift && !mods.control && !mods.option && key_code == keys::vk::RETURN
+}
+
+/// `⌃⇥` (1) and `⌃⇧⇥` (-1), Warp's chords for the next and previous tab. They sit beside
+/// `⌘⇧]`/`⌘⇧[`, which stay: those are the macOS convention and this app committed to them.
+///
+/// The trade, stated rather than stumbled into: a terminal that claims `⌃⇥` can never hand
+/// Ctrl-Tab to a full-screen program. What that costs, exactly: `⌃⇥` reached the child as a
+/// bare `\t` (`encode_with_cursor_mode`'s unshifted `vk::TAB` arm), which no program could
+/// tell from Tab anyway; `⌃⇧⇥` reached it as `CSI 1 ; mod Z`, which one could. Warp claims
+/// both, and so does this — but the second one is a real key taken away.
+fn tab_step(key_code: u16, mods: Modifiers) -> Option<isize> {
+    if key_code != keys::vk::TAB || !mods.control || mods.command || mods.option {
+        return None;
+    }
+    Some(if mods.shift { -1 } else { 1 })
 }
 
 /// A pane's rectangle as `[x, y, width, height]` in the window's own coordinate space,
@@ -3430,6 +3777,122 @@ fn divider_position(total: f64, panes: usize, thickness: f64, index: usize) -> f
     (index + 1) as f64 * pane + index as f64 * thickness
 }
 
+/// One split's dividers as a maximize found them.
+struct SavedSplit {
+    /// The split itself, so the restore puts these back on the view they came off rather
+    /// than on whatever a second walk finds in that position.
+    split: Retained<NSSplitView>,
+    /// Absolute positions along the split's axis, one per divider.
+    positions: Vec<f64>,
+    /// The split's own length when they were taken, so a window resized in the meantime
+    /// restores the same *proportions* rather than the same points.
+    total: f64,
+}
+
+/// A split's length along its own axis.
+fn split_length(split: &NSSplitView) -> f64 {
+    let bounds = split.bounds();
+    if split.isVertical() {
+        bounds.size.width
+    } else {
+        bounds.size.height
+    }
+}
+
+/// Where each divider sits now: the trailing edge of the pane before it. The split is
+/// flipped, so this counts from the origin on both axes.
+fn divider_positions(split: &NSSplitView) -> Vec<f64> {
+    let vertical = split.isVertical();
+    let subviews = split.subviews();
+    subviews
+        .iter()
+        .take(subviews.len().saturating_sub(1))
+        .map(|sub| {
+            let frame = sub.frame();
+            if vertical {
+                frame.origin.x + frame.size.width
+            } else {
+                frame.origin.y + frame.size.height
+            }
+        })
+        .collect()
+}
+
+/// Where divider `index` goes so that pane `target` has the split's whole length and every
+/// other pane is nothing at all.
+///
+/// The dividers stack against the ends: the ones before the target sit on the dividers
+/// already behind them, the ones after it sit against the far edge, less the dividers still
+/// to come. A collapsed pane keeps its session and its child — `resize_drawable` bails out
+/// below one pixel, so it is never even told it shrank.
+fn maximized_divider_position(
+    total: f64,
+    panes: usize,
+    thickness: f64,
+    index: usize,
+    target: usize,
+) -> f64 {
+    if index < target {
+        index as f64 * thickness
+    } else {
+        total - (panes.saturating_sub(1).saturating_sub(index)) as f64 * thickness
+    }
+}
+
+/// The divider moves that maximize `target`, **in order**, as `(index, position)`.
+///
+/// The order is not presentation. `setPosition:ofDividerAtIndex:` moves one divider and
+/// resizes the two panes touching it, and AppKit clamps it to where those two — and only
+/// those two — allow: one call can collapse the one pane beside the divider and no more.
+/// So each side collapses from its far end inward, one pane per move, and a naive
+/// "every divider to the edge, left to right" leaves the far panes where they were.
+fn maximize_moves(total: f64, panes: usize, thickness: f64, target: usize) -> Vec<(usize, f64)> {
+    let dividers = panes.saturating_sub(1);
+    let position =
+        |index: usize| maximized_divider_position(total, panes, thickness, index, target);
+    // At most `panes - 1` moves, so one allocation of a few pairs per toggle per split.
+    let mut moves = Vec::with_capacity(dividers);
+    moves.extend((0..target.min(dividers)).map(|index| (index, position(index))));
+    moves.extend(
+        (target..dividers)
+            .rev()
+            .map(|index| (index, position(index))),
+    );
+    moves
+}
+
+/// Puts one split's dividers on `targets`, and reports how many passes it took.
+///
+/// One pass is not always enough and no fixed order is either. `setPosition:` moves width
+/// only between the two panes touching that divider, so a pane that has to grow by more
+/// than its neighbour can give needs a divider further along to move first — and which side
+/// that is depends on where the width is currently sitting, which after a maximize is one
+/// answer for the split the pane is in and another for a split that was collapsed whole.
+/// Sweeping until nothing moves is the answer that does not depend on knowing.
+///
+/// Bounded by one pass per divider, and it stops the moment a pass changes nothing, so the
+/// ordinary restore costs one pass and the awkward ones two.
+///
+/// `positions` and `set` are the caller's, so the clamp doing the work here is AppKit's own
+/// in the app and a model of it in the tests.
+fn settle_dividers(
+    targets: &[f64],
+    positions: impl Fn() -> Vec<f64>,
+    mut set: impl FnMut(usize, f64),
+) -> usize {
+    for pass in 1..=targets.len() {
+        let before = positions();
+        for (index, &target) in targets.iter().enumerate() {
+            set(index, target);
+        }
+        let now = positions();
+        if now == before || now == targets {
+            return pass;
+        }
+    }
+    targets.len()
+}
+
 /// Shares the split's length out equally between its panes.
 ///
 /// Generalizes what the first split hard-coded as `width * 0.5`: with three panes that
@@ -3461,12 +3924,13 @@ mod tests {
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,
-        ReleaseOwed, ScrollHistoryKey, SplitPlacement, autoscroll_lines_per_second,
-        display_frame_delta, exit_disposition, focus_direction, guard, link_hover_armed,
-        neighbour_pane, option_should_reach_ime, pane_in_direction, pane_owns_caret, pane_removal,
-        pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
-        scroll_page_lines, selection_drag_started, selection_origin_at, split_placement,
-        titlebar_contains_y, wants_mouse_moved,
+        ReleaseOwed, ScrollHistoryKey, SplitPlacement, SplitSide, autoscroll_lines_per_second,
+        display_frame_delta, exit_disposition, focus_direction, guard, is_maximize_chord,
+        link_hover_armed, maximize_moves, neighbour_pane, new_pane_slot, option_should_reach_ime,
+        pane_in_direction, pane_owns_caret, pane_removal, pane_to_focus_after_close, panic_message,
+        release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
+        selection_origin_at, settle_dividers, split_placement, tab_step, titlebar_contains_y,
+        wants_mouse_moved,
     };
     use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
     use crate::keys::{Modifiers, vk};
@@ -3723,6 +4187,287 @@ mod tests {
                 TOTAL - edge
             );
         }
+    }
+
+    /// A split as widths, and what `setPosition:ofDividerAtIndex:` really does to them.
+    ///
+    /// AppKit moves the one divider and resizes the two panes touching it, clamped to what
+    /// those two have between them: at the low end pane `index` reaches zero, at the high
+    /// end pane `index + 1` does. Nothing further along the split moves at all. That clamp
+    /// is why the two move lists have an order, so a test that only added up positions
+    /// would pass with either order and prove nothing.
+    struct Split {
+        widths: Vec<f64>,
+        thickness: f64,
+    }
+
+    impl Split {
+        fn new(widths: &[f64], thickness: f64) -> Self {
+            Self {
+                widths: widths.to_vec(),
+                thickness,
+            }
+        }
+
+        fn total(&self) -> f64 {
+            self.widths.iter().sum::<f64>()
+                + (self.widths.len().saturating_sub(1)) as f64 * self.thickness
+        }
+
+        /// The leading edge of pane `index`.
+        fn lead(&self, index: usize) -> f64 {
+            self.widths[..index].iter().sum::<f64>() + index as f64 * self.thickness
+        }
+
+        fn positions(&self) -> Vec<f64> {
+            (0..self.widths.len() - 1)
+                .map(|index| self.lead(index) + self.widths[index])
+                .collect()
+        }
+
+        fn set_position(&mut self, position: f64, index: usize) {
+            let lead = self.lead(index);
+            let pair = self.widths[index] + self.widths[index + 1];
+            let taken = position.clamp(lead, lead + pair) - lead;
+            self.widths[index] = taken;
+            self.widths[index + 1] = pair - taken;
+        }
+
+        fn apply(&mut self, moves: &[(usize, f64)]) {
+            for &(index, position) in moves {
+                self.set_position(position, index);
+            }
+        }
+
+        /// `settle_dividers` against this model of the clamp, in passes.
+        fn settle(&mut self, targets: &[f64]) -> usize {
+            // The borrow checker will not lend `self` to both closures, so the state moves
+            // into a cell for the duration.
+            let state = std::cell::RefCell::new(std::mem::take(&mut self.widths));
+            let thickness = self.thickness;
+            let model = |widths: &[f64]| Split::new(widths, thickness);
+            let passes = settle_dividers(
+                targets,
+                || model(&state.borrow()).positions(),
+                |index, position| {
+                    let mut split = model(&state.borrow());
+                    split.set_position(position, index);
+                    *state.borrow_mut() = split.widths;
+                },
+            );
+            self.widths = state.into_inner();
+            passes
+        }
+    }
+
+    /// Every other pane collapses to nothing and the target takes the rest, whichever pane
+    /// it is and however many there are.
+    #[test]
+    fn a_maximize_gives_one_pane_the_whole_split() {
+        const THICK: f64 = 1.0;
+        for panes in 2..7usize {
+            for target in 0..panes {
+                let mut split = Split::new(&vec![100.0; panes], THICK);
+                let total = split.total();
+                split.apply(&maximize_moves(total, panes, THICK, target));
+                for (index, width) in split.widths.iter().enumerate() {
+                    let want = if index == target {
+                        total - (panes - 1) as f64 * THICK
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        (width - want).abs() < 1e-9,
+                        "{panes} panes, maximizing {target}: pane {index} came out {width:.3}, \
+                         not {want:.3}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The whole point of saving positions rather than recomputing an even layout: a
+    /// window arranged 70/30 comes back 70/30.
+    #[test]
+    fn the_restore_is_exact_rather_than_even() {
+        const THICK: f64 = 1.0;
+        let mut split = Split::new(&[700.0, 299.0], THICK);
+        let total = split.total();
+        let saved = split.positions();
+        assert_eq!(saved, vec![700.0]);
+
+        split.apply(&maximize_moves(total, 2, THICK, 0));
+        assert_eq!(split.widths, vec![999.0, 0.0]);
+
+        assert_eq!(split.settle(&saved), 1, "one pass, for the ordinary shape");
+        assert!((split.widths[0] - 700.0).abs() < 1e-9);
+        assert!((split.widths[1] - 299.0).abs() < 1e-9);
+        assert!(
+            (split.widths[0] - divider_position(total, 2, THICK, 0)).abs() > 1.0,
+            "an even restore would land at the midpoint, which is what this test is against"
+        );
+    }
+
+    /// Why the restore sweeps rather than making one pass. Left to right, the first move
+    /// has nothing on its far side to take from — every pane past it is still collapsed —
+    /// so AppKit's clamp pins it where it is, and the pass after that is what finishes.
+    #[test]
+    fn a_restore_that_one_pass_cannot_reach_is_swept_until_it_is() {
+        const THICK: f64 = 1.0;
+        let start = [200.0, 300.0, 498.0];
+        let saved = Split::new(&start, THICK).positions();
+        let total = Split::new(&start, THICK).total();
+
+        // The rightmost pane maximized, so both dividers end up stacked at the left edge.
+        let mut split = Split::new(&start, THICK);
+        split.apply(&maximize_moves(total, 3, THICK, 2));
+        assert_eq!(split.widths, vec![0.0, 0.0, 998.0]);
+
+        let mut once = Split::new(&split.widths, THICK);
+        once.apply(
+            &saved
+                .iter()
+                .copied()
+                .enumerate()
+                .collect::<Vec<(usize, f64)>>(),
+        );
+        assert_ne!(
+            once.widths, start,
+            "one pass leaves the first divider pinned"
+        );
+
+        assert_eq!(split.settle(&saved), 2, "and the second pass finishes it");
+        for (index, want) in start.iter().enumerate() {
+            assert!(
+                (split.widths[index] - want).abs() < 1e-9,
+                "pane {index} came back {:.3}, not {want:.3}",
+                split.widths[index]
+            );
+        }
+    }
+
+    /// The other shape the sweep exists for: a split that was collapsed *whole* — a
+    /// sibling of the maximized pane — comes back with an even share, because AppKit has
+    /// no proportions left to scale. Neither direction alone reaches the layout from
+    /// there: left to right the first divider hits its neighbour's edge, right to left it
+    /// hits its own.
+    #[test]
+    fn a_split_flattened_to_an_even_share_is_swept_back_too() {
+        const THICK: f64 = 1.0;
+        for start in [[700.0, 100.0, 100.0], [100.0, 100.0, 700.0]] {
+            let saved = Split::new(&start, THICK).positions();
+            let even = (Split::new(&start, THICK).total() - 2.0 * THICK) / 3.0;
+            let mut split = Split::new(&[even; 3], THICK);
+            let passes = split.settle(&saved);
+            assert!(passes <= 2, "{start:?} took {passes} passes");
+            for (index, want) in start.iter().enumerate() {
+                assert!(
+                    (split.widths[index] - want).abs() < 1e-9,
+                    "{start:?}: pane {index} came back {:.3}",
+                    split.widths[index]
+                );
+            }
+        }
+    }
+
+    /// A maximize of the only pane in a split that has none: no move may be produced that
+    /// inverts the split, and a settle with nothing to settle is not a loop.
+    #[test]
+    fn a_split_with_one_pane_has_no_dividers_to_move() {
+        assert!(maximize_moves(500.0, 1, 1.0, 0).is_empty());
+        assert!(maximize_moves(500.0, 0, 1.0, 0).is_empty());
+        assert_eq!(Split::new(&[500.0], 1.0).settle(&[]), 0);
+    }
+
+    /// Split Left is the same split with the two children the other way round — the new
+    /// pane before the one being split, so the existing pane moves right.
+    #[test]
+    fn split_left_puts_the_new_pane_in_front_of_the_one_being_split() {
+        assert_eq!(new_pane_slot(SplitSide::Right), 1);
+        assert_eq!(new_pane_slot(SplitSide::Left), 0);
+    }
+
+    /// `⌘⇧↩` maximizes; `⌘⏎` folds. The fold arm does not look at shift, so without the
+    /// shift test here the shifted chord would fold instead.
+    #[test]
+    fn the_maximize_chord_is_command_shift_return_and_nothing_near_it() {
+        let cmd_shift = Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_maximize_chord(vk::RETURN, cmd_shift));
+        assert!(
+            !is_maximize_chord(
+                vk::RETURN,
+                Modifiers {
+                    command: true,
+                    ..Default::default()
+                }
+            ),
+            "⌘⏎ is the fold toggle"
+        );
+        assert!(
+            !is_maximize_chord(
+                vk::RETURN,
+                Modifiers {
+                    command: true,
+                    shift: true,
+                    option: true,
+                    ..Default::default()
+                }
+            ),
+            "⌥ makes it another chord"
+        );
+        assert!(!is_maximize_chord(vk::KEYPAD_ENTER, cmd_shift));
+        assert!(!is_maximize_chord(vk::TAB, cmd_shift));
+    }
+
+    /// `⌃⇥` forward, `⌃⇧⇥` back, and no other modifier combination is either of them —
+    /// plain Tab above all is the child's, and always was.
+    #[test]
+    fn control_tab_walks_the_tabs_in_both_directions() {
+        let control = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(tab_step(vk::TAB, control), Some(1));
+        assert_eq!(
+            tab_step(
+                vk::TAB,
+                Modifiers {
+                    shift: true,
+                    ..control
+                }
+            ),
+            Some(-1)
+        );
+        assert_eq!(
+            tab_step(vk::TAB, Modifiers::default()),
+            None,
+            "plain Tab is the child's"
+        );
+        assert_eq!(
+            tab_step(
+                vk::TAB,
+                Modifiers {
+                    option: true,
+                    ..control
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            tab_step(
+                vk::TAB,
+                Modifiers {
+                    command: true,
+                    ..control
+                }
+            ),
+            None
+        );
+        assert_eq!(tab_step(vk::RETURN, control), None);
     }
 
     #[test]

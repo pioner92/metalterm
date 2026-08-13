@@ -486,6 +486,29 @@ pub(crate) fn open_window(mtm: MainThreadMarker) {
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
 }
 
+/// `⌥⇧⌘W` — Close All Windows. Every window this app has on screen, tabs included.
+///
+/// Which, with `applicationShouldTerminateAfterLastWindowClosed:` above returning true, is
+/// Quit by another name. That is what it is in Ghostty too, and it is not a reason to keep
+/// the item out: it is the one command that ends a session spread over several windows
+/// without hunting each one down.
+///
+/// The list is copied out first — closing a window takes it out of `windows()` — and only
+/// closable ones are asked, because `performClose:` on a window with no close button beeps
+/// instead, and `windows()` holds AppKit's own panels as well as this app's.
+pub(crate) fn close_all_windows(mtm: MainThreadMarker) {
+    let windows: Vec<Retained<NSWindow>> = NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .filter(|window| {
+            window.isVisible() && window.styleMask().contains(NSWindowStyleMask::Closable)
+        })
+        .collect();
+    for window in windows {
+        window.performClose(None);
+    }
+}
+
 pub(crate) fn release_window(window_number: isize) {
     EXTRA_WINDOWS.with_borrow_mut(|windows| {
         windows.retain(|window| window.windowNumber() != window_number);

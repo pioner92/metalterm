@@ -58,14 +58,31 @@ define_class!(
             }
         }
 
-        /// Greys out New Tab when there is no terminal window left for a tab to join.
-        /// Every other item this target owns is unconditional.
+        /// `⌥⇧⌘W` and Close All Windows. Targeted rather than left to the chain for the
+        /// reason above and one more: it is about every window, not about the one the
+        /// keyboard happens to be in.
+        #[unsafe(method(closeAllWindows:))]
+        fn close_all_windows(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                crate::app::close_all_windows(mtm);
+            }
+        }
+
+        /// Greys out New Tab when there is no terminal window left for a tab to join, and
+        /// Close All Windows when there is nothing to close. Every other item this target
+        /// owns is unconditional.
+        ///
+        /// The responder chain validates the rest by itself: an item with no target whose
+        /// action nothing on the chain answers is disabled by AppKit, which is exactly
+        /// right for the splits, the maximize toggle and the two window closes while the
+        /// settings window is key.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> Bool {
-            let enabled = if item.action() == Some(sel!(newTab:)) {
-                crate::app::has_terminal_window()
-            } else {
-                true
+            let enabled = match item.action() {
+                Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
+                    crate::app::has_terminal_window()
+                }
+                _ => true,
             };
             Bool::new(enabled)
         }
@@ -88,7 +105,9 @@ pub struct Item {
     /// Empty for a separator.
     pub selector: &'static str,
     pub key: &'static str,
+    /// Modifiers besides ⌘, which every key equivalent in this menu carries.
     pub shift: bool,
+    pub option: bool,
 }
 
 const SEPARATOR: Item = Item {
@@ -96,6 +115,7 @@ const SEPARATOR: Item = Item {
     selector: "",
     key: "",
     shift: false,
+    option: false,
 };
 
 pub const APP: &[Item] = &[
@@ -104,6 +124,7 @@ pub const APP: &[Item] = &[
         selector: "orderFrontStandardAboutPanel:",
         key: "",
         shift: false,
+        option: false,
     },
     SEPARATOR,
     Item {
@@ -111,6 +132,7 @@ pub const APP: &[Item] = &[
         selector: "openSettings:",
         key: ",",
         shift: false,
+        option: false,
     },
     SEPARATOR,
     Item {
@@ -118,12 +140,14 @@ pub const APP: &[Item] = &[
         selector: "hide:",
         key: "h",
         shift: false,
+        option: false,
     },
     Item {
         title: "Hide Others",
         selector: "hideOtherApplications:",
         key: "h",
         shift: true,
+        option: false,
     },
     SEPARATOR,
     Item {
@@ -131,25 +155,54 @@ pub const APP: &[Item] = &[
         selector: "terminate:",
         key: "q",
         shift: false,
+        option: false,
     },
 ];
 
-/// New Window and New Tab. A File menu is where every other macOS terminal (Terminal.app,
-/// iTerm2) puts these, and this app has none yet — inventing a home for them in Edit or
-/// Window would be less idiomatic than the one menu Cocoa apps already expect this pair
-/// to live in, not more.
+/// New Window, New Tab, and the two splits. A File menu is where every other macOS terminal
+/// (Terminal.app, iTerm2) puts the first pair, and this app has none yet — inventing a home
+/// for them in Edit or Window would be less idiomatic than the one menu Cocoa apps already
+/// expect them in, not more. Ghostty and Warp both list their splits here beside them.
+///
+/// **Split Down and Split Up are deliberately not here.** They mean a horizontal split, the
+/// axis this app does not have (W2-26); an item that quietly made a side-by-side split
+/// instead would be worse than no item, and a disabled one that never enables is a promise
+/// the menu cannot keep. They go in — as `⌘⇧D` and no chord, wired to the same selectors
+/// with the axis argument — the moment `PaneSplitView` can be horizontal.
+///
+/// `⌘D` is also claimed by `TerminalView::performKeyEquivalent:`, which reaches the pane
+/// that has the keyboard directly. The item still carries the chord: a badge next to the
+/// name is how anyone finds out it exists, which is the whole reason this section is here.
 pub const FILE: &[Item] = &[
     Item {
         title: "New Window",
         selector: "newWindow:",
         key: "n",
         shift: false,
+        option: false,
     },
     Item {
         title: "New Tab",
         selector: "newTab:",
         key: "t",
         shift: false,
+        option: false,
+    },
+    SEPARATOR,
+    Item {
+        title: "Split Right",
+        selector: "splitRight:",
+        key: "d",
+        shift: false,
+        option: false,
+    },
+    // No chord, in Ghostty or Warp either: the menu is where Split Left lives.
+    Item {
+        title: "Split Left",
+        selector: "splitLeft:",
+        key: "",
+        shift: false,
+        option: false,
     },
 ];
 
@@ -159,27 +212,71 @@ pub const EDIT: &[Item] = &[
         selector: "copy:",
         key: "c",
         shift: false,
+        option: false,
     },
     Item {
         title: "Paste",
         selector: "paste:",
         key: "v",
         shift: false,
+        option: false,
     },
 ];
 
+/// Minimize, the maximize toggle, and Ghostty's four ways to close.
+///
+/// The `⌘W` family is a family, so it is listed as one: `⌘W` closes the pane, and each
+/// added modifier widens what goes with it. Every one of them can end several running
+/// shells at once and none of them asks — both Ghostty and Warp confirm before closing a
+/// surface with a live process, and this app has no such prompt.
+///
+/// Toggle Maximize Active Pane is here rather than in File because it arranges a window
+/// that already exists, which is what everything else in this menu does; `⌘⇧↩` is Warp's
+/// chord for it.
 pub const WINDOW: &[Item] = &[
     Item {
         title: "Minimize",
         selector: "performMiniaturize:",
         key: "m",
         shift: false,
+        option: false,
     },
+    Item {
+        title: "Toggle Maximize Active Pane",
+        selector: "toggleMaximizePane:",
+        // Return. AppKit takes the character, not a key code.
+        key: "\r",
+        shift: true,
+        option: false,
+    },
+    SEPARATOR,
     Item {
         title: "Close",
         selector: "performClose:",
         key: "w",
         shift: false,
+        option: false,
+    },
+    Item {
+        title: "Close Tab",
+        selector: "closeTab:",
+        key: "w",
+        shift: false,
+        option: true,
+    },
+    Item {
+        title: "Close Window",
+        selector: "closeWindow:",
+        key: "w",
+        shift: true,
+        option: false,
+    },
+    Item {
+        title: "Close All Windows",
+        selector: "closeAllWindows:",
+        key: "w",
+        shift: true,
+        option: true,
     },
 ];
 
@@ -189,15 +286,38 @@ fn selector_of(name: &str) -> Option<Sel> {
         "openSettings:" => sel!(openSettings:),
         "newWindow:" => sel!(newWindow:),
         "newTab:" => sel!(newTab:),
+        "splitRight:" => sel!(splitRight:),
+        "splitLeft:" => sel!(splitLeft:),
         "hide:" => sel!(hide:),
         "hideOtherApplications:" => sel!(hideOtherApplications:),
         "terminate:" => sel!(terminate:),
         "copy:" => sel!(copy:),
         "paste:" => sel!(paste:),
         "performMiniaturize:" => sel!(performMiniaturize:),
+        "toggleMaximizePane:" => sel!(toggleMaximizePane:),
         "performClose:" => sel!(performClose:),
+        "closeTab:" => sel!(closeTab:),
+        "closeWindow:" => sel!(closeWindow:),
+        "closeAllWindows:" => sel!(closeAllWindows:),
         _ => return None,
     })
+}
+
+/// Whether an item is aimed at [`MenuTarget`] instead of at the responder chain.
+///
+/// The chain is right for anything that acts on the window or pane the keyboard is in —
+/// the splits, the maximize toggle, `copy:`, `performClose:`, Close Tab and Close Window —
+/// and it also greys those out by itself the moment no terminal is in the chain, which is
+/// what should happen while the settings window is key.
+///
+/// The four here are the ones that must survive exactly that state: three because they
+/// belong to the application rather than to any window, and Close All Windows because a
+/// chain with no terminal on it is precisely when "close everything" still means something.
+fn has_explicit_target(selector: &str) -> bool {
+    matches!(
+        selector,
+        "openSettings:" | "newWindow:" | "newTab:" | "closeAllWindows:"
+    )
 }
 
 fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMenuItem> {
@@ -218,14 +338,18 @@ fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMen
                 &NSString::from_str(item.key),
             )
         };
-        if item.shift {
-            entry.setKeyEquivalentModifierMask(
-                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-            );
+        if item.shift || item.option {
+            // ⌘ alone is AppKit's default, so the mask is only ever set to add to it.
+            let mut mask = NSEventModifierFlags::Command;
+            if item.shift {
+                mask |= NSEventModifierFlags::Shift;
+            }
+            if item.option {
+                mask |= NSEventModifierFlags::Option;
+            }
+            entry.setKeyEquivalentModifierMask(mask);
         }
-        if matches!(item.selector, "openSettings:" | "newWindow:" | "newTab:") {
-            // The only items with an explicit target. Everything else belongs to the
-            // responder chain, which is right for `copy:`, `performClose:` and friends.
+        if has_explicit_target(item.selector) {
             unsafe { entry.setTarget(Some(&menu_target(mtm))) };
         }
         menu.addItem(&entry);
@@ -327,5 +451,120 @@ mod tests {
             .expect("no New Tab item");
         assert_eq!(new_tab.key, "t");
         assert!(!new_tab.shift, "⌘T takes no shift");
+    }
+
+    fn item(menu: &'static [Item], selector: &str) -> &'static Item {
+        menu.iter()
+            .find(|item| item.selector == selector)
+            .unwrap_or_else(|| panic!("no item for `{selector}`"))
+    }
+
+    /// The splits were invisible: two chords and no menu, so nobody who had not been told
+    /// knew they existed. Right carries `⌘D`, Left carries nothing — which is what both
+    /// Ghostty and Warp do with it.
+    #[test]
+    fn the_file_menu_lists_both_splits() {
+        let right = item(FILE, "splitRight:");
+        assert_eq!(right.key, "d");
+        assert!(!right.shift && !right.option, "⌘D takes no other modifier");
+
+        let left = item(FILE, "splitLeft:");
+        assert_eq!(left.key, "", "Split Left has no chord in either app");
+    }
+
+    /// Split Down and Split Up stay out while the axis they mean does not exist. Not
+    /// disabled — an item that can never become enabled is a promise the menu cannot keep,
+    /// and one that silently made a side-by-side split would be worse still. This test is
+    /// what fails when the axis lands and they are added without a horizontal split view
+    /// behind them.
+    #[test]
+    fn there_is_no_split_down_or_up_while_there_is_no_horizontal_axis() {
+        for menu in [APP, FILE, EDIT, WINDOW] {
+            for entry in menu {
+                assert!(
+                    !matches!(entry.title, "Split Down" | "Split Up"),
+                    "`{}` needs a horizontal `PaneSplitView` behind it first",
+                    entry.title
+                );
+            }
+        }
+    }
+
+    /// Ghostty's four, and the modifier each adds. `⌘W` was the only one this app had, so
+    /// closing a tab of four panes meant four presses and closing a window of tabs meant
+    /// hunting each tab down.
+    #[test]
+    fn the_close_family_widens_by_one_modifier_at_a_time() {
+        for (selector, shift, option) in [
+            ("performClose:", false, false),
+            ("closeTab:", false, true),
+            ("closeWindow:", true, false),
+            ("closeAllWindows:", true, true),
+        ] {
+            let entry = item(WINDOW, selector);
+            assert_eq!(entry.key, "w", "{selector} is a ⌘W chord");
+            assert_eq!(entry.shift, shift, "{selector}: shift");
+            assert_eq!(entry.option, option, "{selector}: option");
+        }
+    }
+
+    /// Warp's chord for the maximize toggle, and Return is a character to AppKit.
+    #[test]
+    fn the_maximize_toggle_is_on_command_shift_return() {
+        let entry = item(WINDOW, "toggleMaximizePane:");
+        assert_eq!(entry.key, "\r");
+        assert!(entry.shift && !entry.option);
+    }
+
+    /// No two items anywhere in the bar may answer the same chord: the second one is dead,
+    /// and which of the two that is comes down to the order AppKit happens to search in.
+    /// Across menus rather than within one, because that is how AppKit matches a key
+    /// equivalent — Close ⌘W and Close Tab ⌥⌘W differ by a modifier and nothing else.
+    #[test]
+    fn no_chord_is_claimed_twice_in_the_whole_bar() {
+        let bar: Vec<&Item> = [APP, FILE, EDIT, WINDOW]
+            .iter()
+            .flat_map(|menu| menu.iter())
+            .filter(|item| !item.key.is_empty())
+            .collect();
+        for (index, entry) in bar.iter().enumerate() {
+            for other in &bar[index + 1..] {
+                assert!(
+                    !(other.key == entry.key
+                        && other.shift == entry.shift
+                        && other.option == entry.option),
+                    "`{}` and `{}` claim the same chord",
+                    entry.title,
+                    other.title
+                );
+            }
+        }
+    }
+
+    /// The splits, the maximize and the two window closes act on whatever the keyboard is
+    /// in, so they must reach it through the responder chain — a captured target would
+    /// split or close the pane the menu was built around instead of the focused one.
+    #[test]
+    fn only_the_application_wide_items_carry_a_target() {
+        for selector in [
+            "splitRight:",
+            "splitLeft:",
+            "toggleMaximizePane:",
+            "closeTab:",
+            "closeWindow:",
+            "performClose:",
+            "copy:",
+        ] {
+            assert!(
+                !has_explicit_target(selector),
+                "`{selector}` must answer from the responder chain"
+            );
+        }
+        for selector in ["openSettings:", "newWindow:", "newTab:", "closeAllWindows:"] {
+            assert!(
+                has_explicit_target(selector),
+                "`{selector}` has to survive a chain with no terminal on it"
+            );
+        }
     }
 }

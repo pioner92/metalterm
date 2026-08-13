@@ -13,6 +13,8 @@
 //! Nothing here runs per frame: `drawDividerInRect:` is AppKit's relayout, not the render
 //! loop.
 
+use std::cell::Cell;
+
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadOnly, Message, define_class, msg_send};
@@ -100,6 +102,31 @@ fn divider_limits(start: f64, end: f64, thickness: f64, min_pane: f64) -> (f64, 
     let min = start + min_pane;
     let max = end - thickness - min_pane;
     (min, max.max(min))
+}
+
+thread_local! {
+    /// Whether the minimum above is currently suspended. Every divider move AppKit makes
+    /// runs on this thread, so a plain `Cell` is the whole of the handover.
+    static MINIMUM_SUSPENDED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with [`MIN_PANE_COLUMNS`] not enforced, and puts the minimum back however `f`
+/// ends.
+///
+/// Only `⌘⇧↩` uses this. Maximizing a pane collapses its neighbours to nothing, which is
+/// precisely what the minimum exists to refuse — and the restore hands back positions that
+/// were legal when they were taken, so passing them through the clamp again could only
+/// round them. The previous value is saved rather than assumed false, so a nested scope
+/// cannot end with the minimum off.
+pub(crate) fn without_pane_minimum<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MINIMUM_SUSPENDED.set(self.0);
+        }
+    }
+    let _restore = Restore(MINIMUM_SUSPENDED.replace(true));
+    f()
 }
 
 define_class!(
@@ -235,6 +262,12 @@ impl PaneSplitView {
     /// positions through these very callbacks, so a made-up range there would move the
     /// divider the caller just placed.
     fn limits(&self, index: NSInteger) -> Option<(f64, f64)> {
+        // First, so an ordinary drag pays one thread-local read and a maximize pays
+        // nothing else at all: `None` here hands AppKit's own proposal straight back,
+        // and AppKit's own proposal is "this pane may collapse to nothing".
+        if MINIMUM_SUSPENDED.get() {
+            return None;
+        }
         let cell = self.first_pane()?.pane_chrome()?.cell_points;
         let index = usize::try_from(index).ok()?;
         let subviews = self.subviews();
@@ -282,7 +315,10 @@ fn fill(rect: NSRect, color: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GRAB_MARGIN_POINTS, band_slice, below_band, divider_limits, grab_rect};
+    use super::{
+        GRAB_MARGIN_POINTS, MINIMUM_SUSPENDED, band_slice, below_band, divider_limits, grab_rect,
+        without_pane_minimum,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     /// A full-height divider rect, as AppKit hands one over for a vertical split.
@@ -400,5 +436,30 @@ mod tests {
         let (min, max) = divider_limits(0.0, 1000.0, 1.0, 160.0);
         assert_eq!(min, 160.0);
         assert_eq!(max, 839.0);
+    }
+
+    /// The maximize scope covers exactly itself. A minimum left suspended is a divider a
+    /// later drag could collapse a pane with, which is the state this whole clamp exists
+    /// to prevent — including when the scope ends by unwinding.
+    #[test]
+    fn the_minimum_comes_back_however_the_scope_ends() {
+        assert!(!MINIMUM_SUSPENDED.get(), "off before anyone asks");
+        without_pane_minimum(|| {
+            assert!(MINIMUM_SUSPENDED.get());
+            // Nested, because the restore saves what it found rather than assuming.
+            without_pane_minimum(|| assert!(MINIMUM_SUSPENDED.get()));
+            assert!(
+                MINIMUM_SUSPENDED.get(),
+                "the inner scope was not the outer one"
+            );
+        });
+        assert!(!MINIMUM_SUSPENDED.get());
+
+        let panicked = std::panic::catch_unwind(|| without_pane_minimum(|| panic!("in scope")));
+        assert!(panicked.is_err());
+        assert!(
+            !MINIMUM_SUSPENDED.get(),
+            "a panic must not leave it suspended"
+        );
     }
 }
