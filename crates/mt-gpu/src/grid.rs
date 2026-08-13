@@ -526,7 +526,9 @@ impl GridLayout {
     ) -> Self {
         let ui_scale = effective_ui_scale(ui_scale);
         let band = if chrome.dock {
-            atlas.font().cell_height() + 32.0 * ui_scale
+            // The same band `card_band` draws, from the same constants: this reserves the
+            // space and that fills it, and a number written twice is how they came apart.
+            atlas.font().cell_height() + CARD_PAD_POINTS * ui_scale
         } else {
             0.0
         };
@@ -686,7 +688,11 @@ impl GridLayout {
     #[inline]
     pub fn feed_clip_band(&self) -> (f64, f64) {
         let grid_bottom = self.row_y(self.rows);
-        let chrome_bottom = self.viewport[1] - self.chrome_bottom;
+        // Rounded exactly as `new` rounds the lattice it anchored to this edge. Left raw,
+        // a fractional `chrome_bottom` clips a sliver off the last row of glyphs — and it
+        // only became fractional when the dock's padding moved off a whole number, so this
+        // sat hidden behind arithmetic that happened to land on integers.
+        let chrome_bottom = (self.viewport[1] - self.chrome_bottom).round();
         (self.row_y(0), grid_bottom.min(chrome_bottom))
     }
 
@@ -1483,7 +1489,7 @@ mod tests {
 
         // The bottom band is the pinned input card's reservation, taken off the grid so
         // the committed row and the card are never the same place (MOTION_SETTINGS §3).
-        let band = l.cell_h + 32.0 * l.ui_scale * l.scale;
+        let band = l.cell_h + CARD_PAD_POINTS * l.ui_scale * l.scale;
         assert_eq!(
             l.chrome_bottom,
             CHROME_BOTTOM_POINTS * l.ui_scale * l.scale + band
@@ -1745,3 +1751,4 @@ mod dirty_row_tests {
         );
     }
 }
+
