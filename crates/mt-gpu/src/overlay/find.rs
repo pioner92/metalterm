@@ -91,6 +91,15 @@ impl Default for FindUi {
     }
 }
 
+/// The longest query the panel will hold.
+///
+/// Not a style limit — a stack one. The matcher recurses once per node, so query length is
+/// recursion depth, and `paste` appended the clipboard with no bound at all: a ~100 KB
+/// single-line paste overflowed the stack and **aborted** the process, which `catch_unwind`
+/// never sees and no `guard(...)` can intercept. The shells were orphaned rather than hung
+/// up on. A thousand characters is far past any real find query and nowhere near the stack.
+const QUERY_CAP: usize = 1024;
+
 impl FindUi {
     #[must_use]
     pub fn new() -> Self {
@@ -250,8 +259,11 @@ impl FindUi {
     pub(super) fn paste(&mut self, text: &str) -> Option<FindAction> {
         let text = text.split(['\n', '\r']).next().unwrap_or_default();
         let before = self.query.len();
-        self.query
-            .extend(text.chars().filter(|c| !c.is_control()));
+        self.query.extend(
+            text.chars()
+                .filter(|c| !c.is_control())
+                .take(QUERY_CAP.saturating_sub(before)),
+        );
         (self.query.len() != before).then_some(FindAction::Requery)
     }
 
@@ -423,6 +435,21 @@ impl FindUi {
 
 #[cfg(test)]
 mod tests {
+    /// A clipboard the size of a source file is not a find query. The cap is a stack
+    /// bound, not a style one: the matcher recurses per node, so an unbounded query was an
+    /// unbounded recursion, and the overflow *aborts* — no unwinding, no `guard`, no
+    /// hang-up on the shells.
+    #[test]
+    fn a_huge_paste_cannot_grow_the_query_without_bound() {
+        let mut ui = FindUi::new();
+        let huge = "a".repeat(100_000);
+        assert!(ui.paste(&huge).is_some(), "the paste should have landed");
+        assert_eq!(ui.query().chars().count(), QUERY_CAP);
+        // And a second paste cannot walk past it either.
+        let _ = ui.paste(&huge);
+        assert_eq!(ui.query().chars().count(), QUERY_CAP);
+    }
+
     use super::*;
     use crate::elements::kit::{DrawList, Metrics, UiFaces};
     use mt_atlas::{Atlas, FontSet};

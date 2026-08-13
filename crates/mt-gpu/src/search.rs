@@ -209,18 +209,40 @@ fn matches_one(node: &Node, c: char, case: bool) -> bool {
     }
 }
 
+/// Backtracking steps one line may spend before the walk gives up on it.
+///
+/// The walk is a backtracker, and the old claim above this function — "bounded by the row
+/// width, so quadratic rather than exponential" — was wrong. Alternation is not what makes
+/// a backtracker explode; **adjacent quantifiers** are. `a*a*a*a*b` over a row of `a`s
+/// splits the run every way it can: measured in release on one 80-column line, `a*a*b`
+/// takes 0.9 ms, three take 25 ms, four take 331 ms and five take 4.79 s — about 14× per
+/// added quantifier, times up to 50 000 lines, on the thread that also services input. A
+/// nine-character query in the find bar froze every window with no way to cancel it.
+///
+/// 50 000 steps keeps the worst line well under a millisecond. A line that hits the cap is
+/// reported as unfinished rather than as "no match", so the panel says it is still counting
+/// instead of presenting a wrong total as settled.
+const MATCH_STEPS: u32 = 50_000;
+
 /// Matches `nodes` against `line[at..]`, returning the end index of the match.
 ///
-/// Backtracking, because the subset has no alternation: a greedy repeat that overshoots
-/// only has to give characters back one at a time. Bounded by the row width, so the worst
-/// case is quadratic in a single line rather than exponential.
-fn walk(nodes: &[Node], line: &[char], at: usize, case: bool) -> Option<usize> {
+/// `steps` is the remaining budget, shared across the whole attempt; it reaching zero is
+/// how a pathological pattern stops rather than how it finishes.
+fn walk(nodes: &[Node], line: &[char], at: usize, case: bool, steps: &mut u32) -> Option<usize> {
     let Some((first, rest)) = nodes.split_first() else {
         return Some(at);
     };
+    if *steps == 0 {
+        return None;
+    }
+    *steps -= 1;
     match first {
-        Node::Start => (at == 0).then(|| walk(rest, line, at, case)).flatten(),
-        Node::End => (at == line.len()).then(|| walk(rest, line, at, case)).flatten(),
+        Node::Start => (at == 0)
+            .then(|| walk(rest, line, at, case, steps))
+            .flatten(),
+        Node::End => (at == line.len())
+            .then(|| walk(rest, line, at, case, steps))
+            .flatten(),
         Node::Repeat { node, min, max } => {
             // Consume greedily, then give back until the tail fits.
             let limit = max.unwrap_or(u32::MAX);
@@ -231,10 +253,10 @@ fn walk(nodes: &[Node], line: &[char], at: usize, case: bool) -> Option<usize> {
                 taken += 1;
             }
             while taken + 1 > *min {
-                if let Some(done) = walk(rest, line, end, case) {
+                if let Some(done) = walk(rest, line, end, case, steps) {
                     return Some(done);
                 }
-                if taken == 0 {
+                if taken == 0 || *steps == 0 {
                     break;
                 }
                 taken -= 1;
@@ -243,7 +265,7 @@ fn walk(nodes: &[Node], line: &[char], at: usize, case: bool) -> Option<usize> {
             None
         }
         node => (at < line.len() && matches_one(node, line[at], case))
-            .then(|| walk(rest, line, at + 1, case))
+            .then(|| walk(rest, line, at + 1, case, steps))
             .flatten(),
     }
 }
@@ -259,14 +281,24 @@ fn word_bounded(line: &[char], start: usize, end: usize) -> bool {
 ///
 /// `push` answers whether to keep going, so a cap is a hard stop rather than a filter
 /// applied to a list that was already built.
+/// Returns whether the line was searched to the end. `false` means the pattern spent its
+/// backtracking budget here, so the hits reported are a floor and the caller must not
+/// present its total as settled.
 fn scan_line(
     pattern: &Pattern,
     options: SearchOptions,
     line: &[char],
     mut push: impl FnMut(usize, usize) -> bool,
-) {
+) -> bool {
+    // One budget for the whole line, not one per starting column: a pattern that is
+    // pathological at column 0 is pathological at column 1 too, and a per-column budget
+    // would multiply the worst case by the row width again.
+    let mut steps = MATCH_STEPS;
     let mut col = 0usize;
     while col < line.len() {
+        if steps == 0 {
+            return false;
+        }
         let end = match pattern {
             Pattern::Empty => None,
             Pattern::Literal(query) => {
@@ -278,14 +310,14 @@ fn scan_line(
                         .all(|(i, want)| same(line[col + i], *want, options.case)))
                 .then_some(col + query.len())
             }
-            Pattern::Regex(nodes) => walk(nodes, line, col, options.case),
+            Pattern::Regex(nodes) => walk(nodes, line, col, options.case, &mut steps),
         };
         match end {
             // A zero-width match (`a*` against nothing) would loop forever here.
             Some(end) if end > col => {
                 if !options.word || word_bounded(line, col, end) {
                     if !push(col, end) {
-                        return;
+                        return true;
                     }
                     col = end;
                     continue;
@@ -295,6 +327,7 @@ fn scan_line(
             _ => col += 1,
         }
     }
+    true
 }
 
 /// One hit, in the model's **absolute** line numbering.
@@ -416,6 +449,10 @@ pub struct Scan {
     at: u64,
     capped: bool,
     live_capped: bool,
+    /// A line the matcher could not finish inside its backtracking budget. The count is a
+    /// floor from then on, so the panel keeps saying it is still counting rather than
+    /// presenting a number that skipped work.
+    gave_up: bool,
     history: Vec<Match>,
     live: Vec<Match>,
     /// One logical line's characters, reused: a sweep must not allocate per line.
@@ -437,6 +474,7 @@ impl Scan {
             at: 0,
             capped: false,
             live_capped: false,
+            gave_up: false,
             history: Vec::new(),
             live: Vec::new(),
             chars: Vec::new(),
@@ -457,7 +495,7 @@ impl Scan {
     /// the sweep is still running, and false once either half has hit its cap.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.at >= self.live_start && !self.capped && !self.live_capped
+        self.at >= self.live_start && !self.capped && !self.live_capped && !self.gave_up
     }
 
     #[must_use]
@@ -547,10 +585,13 @@ impl Scan {
             }
             let before = self.history.len();
             let (pattern, options, hits) = (&self.pattern, self.options, &mut self.history);
-            scan_line(pattern, options, &chars, |at, to| {
+            let whole = scan_line(pattern, options, &chars, |at, to| {
                 hits.push(place(start, cols, at, to));
                 hits.len() < HISTORY_CAP
             });
+            // A line that spent the matcher's budget is a floor, not an answer: the count
+            // must not settle on it.
+            self.gave_up |= !whole;
             self.capped = self.history.len() >= HISTORY_CAP;
             if self.history.len() > before {
                 found = Some(found.map_or(start..end, |span| span.start..end));
@@ -581,10 +622,11 @@ impl Scan {
                 continue;
             }
             let (pattern, options, hits) = (&self.pattern, self.options, &mut self.live);
-            scan_line(pattern, options, &chars, |a, to| {
+            let whole = scan_line(pattern, options, &chars, |a, to| {
                 hits.push(place(start, cols, a, to));
                 hits.len() < LIVE_CAP
             });
+            self.gave_up |= !whole;
             self.live_capped = self.live.len() >= LIVE_CAP;
         }
         self.chars = chars;
@@ -622,6 +664,57 @@ fn place(start: u64, cols: u16, at: usize, end: usize) -> Match {
         line: start + (at / cols) as u64,
         col: (at % cols) as u16,
         len: (end - at) as u32,
+    }
+}
+
+#[cfg(test)]
+mod backtracking_budget {
+    use super::*;
+
+    /// `a*a*a*a*b` over a row of `a`s is the classic backtracker bomb, and this matcher had
+    /// no defence: measured in release on one 80-column line, two adjacent quantifiers cost
+    /// 0.9 ms, three 25 ms, four 331 ms and five 4.79 s — roughly 14x each, over as many as
+    /// 50 000 lines, on the thread that also services input. A nine-character find query
+    /// froze every window with no way to cancel, quit, or even redraw.
+    ///
+    /// The budget turns that into a bounded miss. This asserts the bound in *steps* rather
+    /// than in wall-clock, so it means the same thing on a loaded machine as on an idle one.
+    #[test]
+    fn a_pathological_pattern_gives_up_instead_of_hanging() {
+        let line: Vec<char> = std::iter::repeat_n('a', 80).collect();
+        let options = SearchOptions { case: false, regex: true, word: false };
+        let pattern = Pattern::compile("a*a*a*a*a*b", options);
+
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        let whole = scan_line(&pattern, options, &line, |_, _| {
+            hits += 1;
+            true
+        });
+        let took = start.elapsed();
+
+        assert!(!whole, "the line should have been reported as unfinished");
+        assert_eq!(hits, 0, "there is no `b` on the line to find");
+        // Generous by two orders of magnitude against the 4.79 s this took unbudgeted: the
+        // point is that it is bounded, not that it is fast on this particular machine.
+        assert!(took.as_millis() < 500, "budgeted match still took {took:?}");
+    }
+
+    /// The budget must not cost ordinary queries their answers.
+    #[test]
+    fn an_everyday_pattern_still_finishes_and_still_matches() {
+        let line: Vec<char> = "error: cannot open /etc/hosts (code 13)".chars().collect();
+        let options = SearchOptions { case: false, regex: true, word: false };
+        for query in ["error", "c[ao]nnot", "code \\d+", "^error", "hosts.*13"] {
+            let pattern = Pattern::compile(query, options);
+            let mut hits = 0usize;
+            let whole = scan_line(&pattern, options, &line, |_, _| {
+                hits += 1;
+                true
+            });
+            assert!(whole, "{query} did not finish inside the budget");
+            assert!(hits > 0, "{query} found nothing");
+        }
     }
 }
 
@@ -1086,3 +1179,4 @@ mod tests {
         assert!(term.viewport_row(found[0].line).is_none());
     }
 }
+
