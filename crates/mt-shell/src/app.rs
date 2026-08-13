@@ -65,6 +65,11 @@ thread_local! {
     /// Every terminal view currently on screen, so a settings change reaches all of them
     /// at once instead of one `mtime` poll at a time.
     static LIVE_VIEWS: RefCell<Vec<Retained<TerminalView>>> = const { RefCell::new(Vec::new()) };
+
+    /// The pane whose ⌘-hover link is lit. There is one pointer, so there is at most one
+    /// underline anywhere in the process — and the pane that lit it is not always the pane
+    /// that sees ⌘ come back up, because `flagsChanged:` reaches only the keyboard's pane.
+    static HOVER_PANE: RefCell<Option<Retained<TerminalView>>> = const { RefCell::new(None) };
 }
 
 /// Adds a view to the broadcast list. Identity is the pointer: `viewDidMoveToWindow` can
@@ -79,6 +84,35 @@ pub(crate) fn register_view(view: &TerminalView) {
 
 pub(crate) fn unregister_view(view: &TerminalView) {
     LIVE_VIEWS.with_borrow_mut(|views| views.retain(|existing| !std::ptr::eq(&**existing, view)));
+    // A pane taken out of its window must not stay retained here by a hover nobody can
+    // see any more.
+    HOVER_PANE.with_borrow_mut(|slot| {
+        if slot.as_deref().is_some_and(|lit| std::ptr::eq(lit, view)) {
+            slot.take();
+        }
+    });
+}
+
+/// Records the pane that now owns the ⌘-hover, and hands back the pane that owned it
+/// before when that was a different one and still has an underline to put out.
+///
+/// The old pane is handed back rather than cleared here, for `broadcast_settings`'
+/// reason: clearing reaches into a renderer and into AppKit's cursor, and none of that
+/// may run while this cell is borrowed.
+pub(crate) fn claim_link_hover(pane: Option<&TerminalView>) -> Option<Retained<TerminalView>> {
+    HOVER_PANE.with_borrow_mut(|slot| {
+        let unchanged = match (slot.as_deref(), pane) {
+            (Some(lit), Some(next)) => std::ptr::eq(lit, next),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return None;
+        }
+        let previous = slot.take();
+        *slot = pane.map(TerminalView::retain);
+        previous
+    })
 }
 
 /// Tells every terminal to re-read the settings.

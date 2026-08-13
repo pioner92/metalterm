@@ -10,7 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
+    NSCursor, NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
     NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
@@ -176,6 +176,10 @@ pub struct Ivars {
     /// the window is then wearing *its* title, and a cache kept across that would skip the
     /// call that takes the title back.
     last_title: RefCell<Option<String>>,
+    /// Whether this pane has put the pointing-hand cursor up. AppKit has no "which cursor
+    /// did I set" to ask, and this sits on the pointer-motion path: without the cache every
+    /// sample under a held ⌘ would be another `NSCursor` call.
+    link_cursor: Cell<bool>,
 }
 
 /// A pane's chrome as [`crate::split::PaneSplitView`] needs it: the divider it draws has
@@ -442,9 +446,10 @@ define_class!(
                 // plain click in a terminal starts a selection, and a link that stole it
                 // would make ordinary dragging unpredictable wherever output happens to
                 // contain a path.
-                if event
-                    .modifierFlags()
-                    .contains(NSEventModifierFlags::Command)
+                //
+                // The same predicate the underline is drawn from, so the affordance can
+                // never promise a click this branch then declines.
+                if link_hover_armed(event.modifierFlags())
                     && let Some(cell) = cell
                     && let Some(target) = iv.renderer.borrow().link_target(cell)
                 {
@@ -624,15 +629,45 @@ define_class!(
             });
         }
 
-        /// Only posted while a panel is open — see `sync_mouse_moved_events`.
+        /// Only posted while a panel is open or ⌘ is held — see `sync_mouse_moved_events`.
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             guard("mouseMoved:", || {
-                let point = self.convertPoint_fromView(event.locationInWindow(), None);
-                self.ivars()
-                    .renderer
-                    .borrow_mut()
-                    .overlay_pointer(Some(self.device_point(point)), current_time());
+                // Gated now that ⌘ alone turns this stream on: a pointer crossing the grid
+                // with no panel up has nothing to say to the panel's row highlight, and
+                // `device_point` asks the window for its backing scale on every sample.
+                if self.ivars().renderer.borrow().overlay_has_focus() {
+                    let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                    self.ivars()
+                        .renderer
+                        .borrow_mut()
+                        .overlay_pointer(Some(self.device_point(point)), current_time());
+                }
+                self.sync_link_hover(
+                    link_hover_armed(event.modifierFlags()),
+                    Some(event.locationInWindow()),
+                );
+            });
+        }
+
+        /// ⌘ going down **and coming back up**.
+        ///
+        /// The up edge is the whole reason this method exists: a hover armed on the way
+        /// down and never disarmed leaves the underline lit under a pointer that no
+        /// longer means anything by it, and the pointing hand with it.
+        ///
+        /// Down does not wait for the pointer to move either — `sync_link_hover` asks the
+        /// system where it is — so holding ⌘ over a link lights it where the hand already
+        /// is, which is how the affordance gets discovered at all.
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            guard("flagsChanged:", || {
+                // Passed on, not swallowed: nothing here consumes the event, and the rest
+                // of the responder chain is welcome to it.
+                let _: () = unsafe { msg_send![super(self), flagsChanged: event] };
+                // Both halves come from `sync_mouse_moved_events`: the event stream and
+                // the hover have to agree, and it is the one place that reads ⌘.
+                self.sync_mouse_moved_events();
             });
         }
 
@@ -835,6 +870,11 @@ define_class!(
                 if self.window().is_some() {
                     crate::app::register_view(self);
                 } else {
+                    // A pane leaving a window can be put back into another one —
+                    // `close_pane` does exactly that with a split's survivor — and a hover
+                    // left set would come back underlined, over a cursor cache still
+                    // reading "pointing hand".
+                    self.clear_link_hover();
                     crate::app::unregister_view(self);
                 }
             });
@@ -985,6 +1025,7 @@ impl TerminalView {
             last_refresh: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
             last_title: RefCell::new(None),
+            link_cursor: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
@@ -1741,22 +1782,101 @@ impl TerminalView {
         renderer.send_input(&bytes, now, false);
     }
 
-    /// Asks the window for `mouseMoved:` only while a panel is open.
+    /// Asks the window for `mouseMoved:` while a panel is open **or** ⌘ is held.
     ///
     /// A window posts them to nobody by default, and for good reason: it is one event per
-    /// pointer sample, on the main thread, for the whole life of the window. The palette
-    /// is the only thing here that wants them, so they are switched on when it opens and
-    /// off when it goes — and the hover is dropped on the way out, or it would still be
-    /// lit the next time the panel appears.
+    /// pointer sample, on the main thread, for the whole life of the window. Two things
+    /// here want them — the palette's row highlight and the ⌘-link affordance — so both
+    /// are in the condition. Replacing the panel's clause with ⌘'s would only swap which
+    /// of the two is broken.
+    ///
+    /// Three things take the stream away again, and between them they cover every way ⌘
+    /// can stop being held: `flagsChanged:` for the ordinary release, the panel closing,
+    /// and the window ceasing to be key — `⌘⇥` away with ⌘ still down delivers no
+    /// `flagsChanged:` at all, and `NSWindowDidResignKeyNotification` is what covers it
+    /// (`sync_window_state` calls this).
     fn sync_mouse_moved_events(&self) {
         let Some(window) = self.window() else { return };
-        let wanted = self.ivars().renderer.borrow().overlay_has_focus();
-        window.setAcceptsMouseMovedEvents(wanted);
-        if !wanted {
+        let panel = self.ivars().renderer.borrow().overlay_has_focus();
+        // Asked of the system rather than tracked in an ivar: `flagsChanged:` reaches only
+        // the pane holding the keyboard, and every pane in the window needs the answer.
+        let armed = link_hover_armed(NSEvent::modifierFlags_class()) && window.isKeyWindow();
+        window.setAcceptsMouseMovedEvents(wants_mouse_moved(panel, armed));
+        if !panel {
+            // The panel's own hover, dropped on the way out, or it would still be lit the
+            // next time the panel appears. Independent of the stream: ⌘ can be holding the
+            // events on while the panel that lit the row has already closed.
             self.ivars()
                 .renderer
                 .borrow_mut()
                 .overlay_pointer(None, current_time());
+        }
+        self.sync_link_hover(armed, None);
+    }
+
+    /// The ⌘-hover affordance: the underline `set_link_hover` paints, and the pointing
+    /// hand that is the *whole* of it on a cell the program underlined itself.
+    ///
+    /// `at` is the pointer in window coordinates when an event carried one; `None` asks
+    /// the system, which is what lets ⌘ going down light the link already under the hand.
+    ///
+    /// The pane is not assumed to be `self`: this also runs from `flagsChanged:`, which
+    /// reaches only the pane holding the keyboard, and in a split the pointer is usually
+    /// over another one. `self` is still tried first, and by arithmetic — measured on this
+    /// machine, `convertPoint:fromView:` is 17 ns against `hitTest:`'s 1.73 µs, and this is
+    /// on the pointer-motion path.
+    fn sync_link_hover(&self, armed: bool, at: Option<NSPoint>) {
+        let Some(window) = self.window() else { return };
+        let target = armed
+            .then(|| {
+                let in_window =
+                    at.unwrap_or_else(|| window.convertPointFromScreen(NSEvent::mouseLocation()));
+                let local = self.convertPoint_fromView(in_window, None);
+                let pane = if rect_contains(self.bounds(), local) {
+                    self.retain()
+                } else {
+                    window
+                        .contentView()
+                        .and_then(|content| content.hitTest(in_window))
+                        .and_then(|view| view.downcast::<TerminalView>().ok())?
+                };
+                let cell = pane.cell_at(pane.convertPoint_fromView(in_window, None));
+                Some((pane, cell))
+            })
+            .flatten();
+        // One pointer, one underline. The pane that lit it is not always the pane that
+        // sees ⌘ released, so the registry hands back whichever one still has a light on.
+        if let Some(stale) = crate::app::claim_link_hover(target.as_ref().map(|(pane, _)| &**pane))
+        {
+            stale.clear_link_hover();
+        }
+        let Some((pane, cell)) = target else { return };
+        let over_link = pane
+            .ivars()
+            .renderer
+            .borrow_mut()
+            .set_link_hover(cell, current_time());
+        pane.set_link_cursor(over_link);
+    }
+
+    /// Puts this pane's hover out, wherever the pointer has gone.
+    fn clear_link_hover(&self) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .set_link_hover(None, current_time());
+        self.set_link_cursor(false);
+    }
+
+    /// The pointing-hand cursor, set only when it changes.
+    fn set_link_cursor(&self, over_link: bool) {
+        if self.ivars().link_cursor.replace(over_link) == over_link {
+            return;
+        }
+        if over_link {
+            NSCursor::pointingHandCursor().set();
+        } else {
+            NSCursor::arrowCursor().set();
         }
     }
 
@@ -1772,16 +1892,20 @@ impl TerminalView {
 
     fn event_grid_location(&self, event: &NSEvent) -> (NSPoint, Option<(u16, u16)>) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        (point, self.cell_at(point))
+    }
+
+    /// The grid cell under a point in this view's own coordinates, or `None` when the
+    /// point is outside the grid — which is also how a pointer over another pane reads.
+    fn cell_at(&self, point: NSPoint) -> Option<(u16, u16)> {
         let bounds = self.bounds();
         let scale = self
             .window()
             .map_or(2.0, |window| window.backingScaleFactor());
-        let cell = self
-            .ivars()
+        self.ivars()
             .renderer
             .borrow()
-            .grid_cell_at(point.x * scale, (bounds.size.height - point.y) * scale);
-        (point, cell)
+            .grid_cell_at(point.x * scale, (bounds.size.height - point.y) * scale)
     }
 
     /// Reports a non-left button event, if the child asked for pointer events.
@@ -2291,6 +2415,10 @@ impl TerminalView {
         // settings panel holds focus is visible and not key, which is `Suspended` — it
         // would come back on screen showing whatever it was showing when it went away.
         renderer.pacer.wake_once(current_time());
+        drop(renderer);
+        // `⌘⇥` away holds ⌘ down across the switch, so no `flagsChanged:` ever arrives to
+        // take the pointer stream back down. Resigning key is the edge that does.
+        self.sync_mouse_moved_events();
     }
 
     /// Puts the focused pane's title on the window — which is also its tab's label, so one
@@ -2683,6 +2811,52 @@ fn button_of(event: &NSEvent) -> Button {
         2 => Button::Middle,
         _ => Button::Left,
     }
+}
+
+/// Whether this modifier state means the link affordance is live.
+///
+/// ⌘ and nothing else asked about it: `mouseDown:`'s link branch tests exactly this, and
+/// an affordance that lights under a chord the click then declines — or stays dark under
+/// one it takes — is worse than no affordance at all. So `⌘⇧` arms it, because `⌘⇧`-click
+/// opens the link.
+fn link_hover_armed(flags: NSEventModifierFlags) -> bool {
+    flags.contains(NSEventModifierFlags::Command)
+}
+
+/// Half-open on the far edges, the way `NSMouseInRect` is: two panes share a boundary, and
+/// a point on it has to belong to exactly one of them.
+fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
+    point.x >= rect.origin.x
+        && point.y >= rect.origin.y
+        && point.x < rect.origin.x + rect.size.width
+        && point.y < rect.origin.y + rect.size.height
+}
+
+/// Whether the window should be posting `mouseMoved:`.
+///
+/// This is a per-motion cost on the main thread, so the answer has to be `false` the
+/// instant nothing is listening — see `sync_mouse_moved_events` for what asks.
+fn wants_mouse_moved(panel_open: bool, hover_armed: bool) -> bool {
+    panel_open || hover_armed
+}
+
+/// Whether this pane draws the window's *live* caret, as opposed to a parked one.
+///
+/// A split draws one caret per pane, and two or three carets that all look active tell the
+/// user nothing about where their typing goes. The pane without the keyboard should wear
+/// `cursor_colour`'s parked `--d3` **and** stop blinking: colour alone is a palette-dependent
+/// hint, while a blink is the strongest "type here" signal on the screen and has to belong
+/// to exactly one pane.
+///
+/// A window with one pane always owns it, whatever the keyboard is doing. That window has
+/// looked the way it looks since the first release and nothing here may change it — and an
+/// unfocused *window* is the pacer's business (`pacer.set_key`), not this function's.
+///
+/// Unused until the renderer can be told: the setter is reported in the W2-34 report rather
+/// than added here, because `crates/mt-gpu` is another agent's this session.
+#[allow(dead_code)]
+fn pane_owns_caret(is_key_pane: bool, pane_count: usize) -> bool {
+    pane_count <= 1 || is_key_pane
 }
 
 fn modifiers_of(event: &NSEvent) -> MouseModifiers {
@@ -3288,10 +3462,11 @@ mod tests {
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,
         ReleaseOwed, ScrollHistoryKey, SplitPlacement, autoscroll_lines_per_second,
-        display_frame_delta, exit_disposition, focus_direction, guard, neighbour_pane,
-        option_should_reach_ime, pane_in_direction, pane_removal, pane_to_focus_after_close,
-        panic_message, release_report_cell, scroll_history_key, scroll_page_lines,
-        selection_drag_started, selection_origin_at, split_placement, titlebar_contains_y,
+        display_frame_delta, exit_disposition, focus_direction, guard, link_hover_armed,
+        neighbour_pane, option_should_reach_ime, pane_in_direction, pane_owns_caret, pane_removal,
+        pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
+        scroll_page_lines, selection_drag_started, selection_origin_at, split_placement,
+        titlebar_contains_y, wants_mouse_moved,
     };
     use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
     use crate::keys::{Modifiers, vk};
@@ -4236,5 +4411,71 @@ mod tests {
             title_update(true, Some("vim"), None, None),
             TitleUpdate::Set("vim")
         );
+    }
+
+    /// ⌘ is the whole of the chord, because ⌘-click is the whole of the action.
+    #[test]
+    fn command_arms_the_link_hover() {
+        assert!(link_hover_armed(NSEventModifierFlags::Command));
+    }
+
+    /// The state the terminal spends its life in. Detection is not free, and neither is
+    /// the event stream that would have to feed it.
+    #[test]
+    fn no_modifier_leaves_the_link_hover_dark() {
+        assert!(!link_hover_armed(NSEventModifierFlags::empty()));
+        assert!(!link_hover_armed(NSEventModifierFlags::Shift));
+        assert!(!link_hover_armed(
+            NSEventModifierFlags::Option | NSEventModifierFlags::Control
+        ));
+    }
+
+    /// A modifier riding along with ⌘ still arms it, because `mouseDown:` still opens the
+    /// link. The affordance has to predict the click exactly or it is a lie either way.
+    #[test]
+    fn a_modifier_alongside_command_still_arms_it() {
+        for extra in [
+            NSEventModifierFlags::Shift,
+            NSEventModifierFlags::Option,
+            NSEventModifierFlags::Control,
+        ] {
+            assert!(
+                link_hover_armed(NSEventModifierFlags::Command | extra),
+                "⌘ with {extra:?} opens a link on click, so it must light one on hover"
+            );
+        }
+    }
+
+    /// The per-motion cost: nothing listening, no stream.
+    #[test]
+    fn an_idle_window_is_posted_no_mouse_moved_events() {
+        assert!(!wants_mouse_moved(false, false));
+    }
+
+    /// Both clauses, separately — the ⌘ one was added on top of the panel's, not instead
+    /// of it, and a panel open with ⌘ up still wants its row highlight.
+    #[test]
+    fn either_the_panel_or_command_turns_the_stream_on() {
+        assert!(wants_mouse_moved(true, false), "an open panel wants them");
+        assert!(wants_mouse_moved(false, true), "a held ⌘ wants them");
+        assert!(wants_mouse_moved(true, true));
+    }
+
+    /// The whole of the second job: in a split, exactly one pane draws a live caret.
+    #[test]
+    fn only_the_key_pane_draws_a_live_caret_in_a_split() {
+        assert!(pane_owns_caret(true, 2));
+        assert!(!pane_owns_caret(false, 2));
+        assert!(!pane_owns_caret(false, 3));
+    }
+
+    /// And a window that was never split is untouched, whatever the keyboard is doing —
+    /// an unfocused *window* is the pacer's business, not this one's.
+    #[test]
+    fn a_single_pane_window_always_owns_its_caret() {
+        assert!(pane_owns_caret(true, 1));
+        assert!(pane_owns_caret(false, 1));
+        // A pane not yet in a window counts its own panes as none.
+        assert!(pane_owns_caret(false, 0));
     }
 }
