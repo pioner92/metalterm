@@ -977,7 +977,12 @@ fn fill_row(
             cell.flags & flags::BOLD != 0,
             cell.flags & flags::ITALIC != 0,
         );
-        let bucket = buckets[usize::from(col)];
+        // The column always has a bucket — `write_column_buckets` fills one per column —
+        // but this is the innermost loop of the glyph pass, and an indexing panic here
+        // takes every window in the process with it. A bucket that is briefly wrong puts
+        // one glyph a fraction of a pixel out; the caller's `debug_assert` is what catches
+        // the real thing in a debug build.
+        let bucket = buckets.get(usize::from(col)).copied().unwrap_or_default();
         // SGR 5 rides in the model's spare byte and has to reach the shader in the flag
         // word. One `&` and one `|` on a value already in a register — the `ext` byte is
         // loaded for the conceal test on the line below either way.

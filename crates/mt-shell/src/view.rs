@@ -746,63 +746,21 @@ define_class!(
                 && !flags.intersects(
                     NSEventModifierFlags::Control | NSEventModifierFlags::Option,
                 );
-            let handled = keys::is_command_editing_shortcut(key_code, mods)
-                || plain_command
-                    && (matches!(
-                        key_code,
-                        keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
-                    ) || {
-                        let chars = event
-                            .charactersIgnoringModifiers()
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
-                        // Unshifted only. `⌘⇧F` was claimed here too and then matched
-                        // nothing in `on_key`, so it fell through to the legacy search
-                        // field — a second input surface reachable by a chord nothing
-                        // documented.
-                        !mods.shift && chars.eq_ignore_ascii_case("f")
-                            || chars.eq_ignore_ascii_case("c")
-                            || chars.eq_ignore_ascii_case("v")
-                            // No `⌘T`: this is what returns `handled` to AppKit, so keeping
-                            // the claim after `on_key`'s arm went would swallow the chord
-                            // and leave the menu's New Tab unreachable.
-                            //
-                            // `⌘,` and `⌘K` are key equivalents like the rest: without
-                            // claiming them here AppKit hands them to the menu bar and
-                            // `keyDown:` never sees them. `⌘⇧P` is claimed by the
-                            // shifted clause below.
-                            || chars == ","
-                            || chars.eq_ignore_ascii_case("k")
-                            // `⌘⇧R` resets the visible settings section, and only means
-                            // anything while that screen is up.
-                            || mods.shift
-                                && chars.eq_ignore_ascii_case("r")
-                                && self.ivars().renderer.borrow().overlay_has_focus()
-                            || mods.shift
-                                && (chars.eq_ignore_ascii_case("p")
-                                    || chars.eq_ignore_ascii_case("d")
-                                    || chars == "["
-                                    || chars == "]")
-                            // `⌘[` and `⌘]` move between panes — claimed only by the pane
-                            // that has the keyboard. `NSView`'s `performKeyEquivalent:`
-                            // walks the subview tree and stops at the first view that says
-                            // yes, which in a split window is the leftmost pane and not
-                            // the focused one; saying no lets the walk carry on to the
-                            // pane the chord is actually about.
-                            || !mods.shift
-                                && (chars == "[" || chars == "]")
-                                && self.is_key_pane()
-                            // `⌘D` splits, and splits *this* pane — pane-gated for the
-                            // reason above. The shifted clause claims `⌘⇧D` ungated and
-                            // has since it was written, so that one still splits the
-                            // leftmost pane rather than the focused one.
-                            || !mods.shift
-                                && chars.eq_ignore_ascii_case("d")
-                                && self.is_key_pane()
-                    })
+            let chars = event
+                .charactersIgnoringModifiers()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let pane_chord = claims_pane_chord(
+                key_code,
+                mods,
+                &chars,
+                plain_command,
+                self.ivars().renderer.borrow().overlay_has_focus(),
+            );
+            let handled = pane_chord && self.is_key_pane()
                 // `⌘⌥` and an arrow, outside `plain_command` because Option is what makes
-                // the chord. Pane-gated for the reason `⌘[`/`⌘]` are, and claimed at all
-                // so no menu the system adds to the Window menu can take the chord first.
+                // the chord. Claimed at all so no menu the system adds to the Window menu
+                // can take it first.
                 || focus_direction(key_code, mods).is_some() && self.is_key_pane()
                 // `⌃⇥`/`⌃⇧⇥`, outside `plain_command` because Control is what makes these.
                 // Claimed so AppKit's own Show Next Tab item — which it adds to the menu
@@ -3565,6 +3523,63 @@ enum FocusDirection {
 /// Option alone is Meta — `⌥←`/`⌥→` send `ESC b`/`ESC f`, which is readline's word motion
 /// and every shell's — and bare `⌘←`/`⌘→` are macOS's beginning- and end-of-line. iTerm2
 /// and Ghostty both put pane focus on `⌘⌥` for exactly that reason.
+/// Whether this chord acts on **one pane** — and so may only be claimed by the pane that
+/// holds the keyboard.
+///
+/// `performKeyEquivalent:` walks the subview tree and stops at the first view that answers
+/// yes. In a split that is the leftmost pane, never the focused one, so a chord claimed
+/// here without a focus check runs against the wrong terminal: `⌘←` moved the caret in the
+/// other shell, `⌘C` copied the other pane's selection, `⌘⇧D` split the other pane.
+/// Declining lets the walk carry on; if no pane claims it, AppKit still delivers it to the
+/// first responder as an ordinary `keyDown:`.
+///
+/// A free function because the gate is the whole bug: an `NSView` needs a
+/// `MainThreadMarker` and the harness runs on worker threads, so left inside the ObjC
+/// method this could never be tested, and the next chord added would forget the check the
+/// same way this one did.
+fn claims_pane_chord(
+    key_code: u16,
+    mods: Modifiers,
+    chars: &str,
+    plain_command: bool,
+    overlay_has_focus: bool,
+) -> bool {
+    if keys::is_command_editing_shortcut(key_code, mods) {
+        return true;
+    }
+    if !plain_command {
+        return false;
+    }
+    if matches!(
+        key_code,
+        keys::vk::UP | keys::vk::DOWN | keys::vk::RETURN
+    ) {
+        return true;
+    }
+    // Unshifted only. `⌘⇧F` was claimed here too and then matched nothing in `on_key`, so
+    // it fell through to the legacy search field — a second input surface reachable by a
+    // chord nothing documented.
+    !mods.shift && chars.eq_ignore_ascii_case("f")
+        || chars.eq_ignore_ascii_case("c")
+        || chars.eq_ignore_ascii_case("v")
+        // No `⌘T`: this claim is what returns `handled` to AppKit, so keeping it after
+        // `on_key`'s arm went would swallow the chord and leave the menu's New Tab
+        // unreachable. `⌘,` and `⌘K` are claimed for the opposite reason — without it
+        // AppKit hands them to the menu bar and `keyDown:` never sees them.
+        || chars == ","
+        || chars.eq_ignore_ascii_case("k")
+        // `⌘⇧R` resets the visible settings section, and only means anything while that
+        // screen is up.
+        || mods.shift && chars.eq_ignore_ascii_case("r") && overlay_has_focus
+        || mods.shift
+            && (chars.eq_ignore_ascii_case("p")
+                || chars.eq_ignore_ascii_case("d")
+                || chars == "["
+                || chars == "]")
+        || !mods.shift && (chars == "[" || chars == "]")
+        || !mods.shift && chars.eq_ignore_ascii_case("d")
+}
+
 fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDirection> {
     if !mods.command || !mods.option || mods.control || mods.shift {
         return None;
@@ -3947,8 +3962,54 @@ fn even_dividers(split: &NSSplitView) {
 
 #[cfg(test)]
 mod tests {
+    /// The bug the owner hit: in a split, `⌘←` and `⌘→` did nothing in the right pane.
+    ///
+    /// They are pane chords, and `performKeyEquivalent:` stops at the first view that
+    /// claims one — the leftmost pane. Ungated, the left pane took the chord and sent
+    /// Ctrl-A/Ctrl-E to *its* shell, so the focused pane never saw it. Everything in this
+    /// group has the same shape, which is why the list is asserted rather than the one key
+    /// that was reported.
+    #[test]
+    fn the_chords_that_act_on_one_pane_are_all_claimed_as_pane_chords() {
+        let cmd = Modifiers { command: true, shift: false, control: false, option: false };
+        // The reported case, both directions.
+        assert!(claims_pane_chord(vk::LEFT, cmd, "", true, false));
+        assert!(claims_pane_chord(vk::RIGHT, cmd, "", true, false));
+        // The rest of the family — each one would otherwise run against the wrong shell.
+        assert!(claims_pane_chord(vk::UP, cmd, "", true, false));
+        assert!(claims_pane_chord(vk::DOWN, cmd, "", true, false));
+        assert!(claims_pane_chord(vk::RETURN, cmd, "", true, false));
+        for c in ["c", "v", "f", "k", "d", "[", "]"] {
+            assert!(claims_pane_chord(0, cmd, c, true, false), "⌘{c} is a pane chord");
+        }
+        let shift = Modifiers { shift: true, ..cmd };
+        assert!(claims_pane_chord(0, shift, "d", true, false), "⌘⇧D splits a pane");
+        assert!(claims_pane_chord(0, shift, "p", true, false));
+    }
+
+    /// `⌘⌥` and an arrow move the keyboard *between* panes, so they are not a pane chord —
+    /// they have their own claim, and folding them in here would have made the pane that
+    /// already holds the keyboard the only one that could hand it over.
+    #[test]
+    fn moving_between_panes_is_not_itself_a_pane_chord() {
+        let both = Modifiers { command: true, option: true, shift: false, control: false };
+        assert!(!claims_pane_chord(vk::LEFT, both, "", false, false));
+        assert!(!claims_pane_chord(vk::RIGHT, both, "", false, false));
+        assert!(focus_direction(vk::LEFT, both).is_some());
+    }
+
+    /// `⌘⇧R` means something only while the settings screen has the keyboard; claimed
+    /// unconditionally it would have eaten a chord the terminal might want later.
+    #[test]
+    fn the_settings_reset_chord_is_only_claimed_while_that_screen_is_up() {
+        let shift = Modifiers { command: true, shift: true, control: false, option: false };
+        assert!(!claims_pane_chord(0, shift, "r", true, false));
+        assert!(claims_pane_chord(0, shift, "r", true, true));
+    }
+
     use super::STARTUP_GRACE_SECONDS;
     use super::divider_position;
+    use super::claims_pane_chord;
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,

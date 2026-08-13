@@ -334,9 +334,17 @@ impl Atlas {
     /// the same 4096² sheet the grid uses, which is what lets one draw sample both.
     ///
     /// Prefer [`Self::face_set_for`], which will not open the same class twice.
+    /// The 257th class reuses the grid's own set rather than panicking. `face_sets` never
+    /// evicts, so a session that lives long enough — every font size the settings offer,
+    /// across a 1x display and a 2x one, over days — can reach the end of a `u8`. Text
+    /// drawn in the wrong size class is a cosmetic wrong; an `expect` here takes every
+    /// window in the process.
     pub fn add_face_set(&mut self, fonts: FontSet) -> u8 {
+        let Ok(id) = u8::try_from(self.face_sets.len()) else {
+            return 0;
+        };
         self.face_sets.push(fonts);
-        u8::try_from(self.face_sets.len() - 1).expect("at most 256 size classes")
+        id
     }
 
     fn grid_set(&self) -> &FontSet {
