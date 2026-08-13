@@ -653,7 +653,10 @@ define_class!(
                         !mods.shift && chars.eq_ignore_ascii_case("f")
                             || chars.eq_ignore_ascii_case("c")
                             || chars.eq_ignore_ascii_case("v")
-                            || chars.eq_ignore_ascii_case("t")
+                            // No `⌘T`: this is what returns `handled` to AppKit, so keeping
+                            // the claim after `on_key`'s arm went would swallow the chord
+                            // and leave the menu's New Tab unreachable.
+                            //
                             // `⌘,` and `⌘K` are key equivalents like the rest: without
                             // claiming them here AppKit hands them to the menu bar and
                             // `keyDown:` never sees them. `⌘⇧P` is claimed by the
@@ -1124,15 +1127,18 @@ impl TerminalView {
     /// 1. `self.retain()` — an owner of this pane belonging to this function, so no step
     ///    below can be the last release of the object running them.
     /// 2. `teardown_window_runtime` — display link invalidated, model pump flagged to
-    ///    stop, window observers dropped. The same call `windowWillClose:` makes, because
-    ///    a pane that closes on its own has exactly the same runtime to take down.
+    ///    stop, window observers dropped, session closed. The same call `windowWillClose:`
+    ///    makes, because a pane that closes on its own has exactly the same runtime to
+    ///    take down.
     /// 3. `removeFromSuperview` — the parent releases the pane. Step 1 covers it.
     /// 4. `app::unregister_view` — *after* step 3, not before: removal makes the window
     ///    nil, which fires `viewDidMoveToWindow`, which is where registration happens.
     /// 5. The retain from step 1 is autoreleased rather than dropped, so the last release
     ///    cannot land while the object is still inside one of its own methods. The pane
-    ///    deallocates on the run loop with its `Renderer`, and `Session::drop` hangs up on
-    ///    the child (`SIGHUP`, then `SIGKILL` if it is still there 200 ms later).
+    ///    deallocates on the run loop with its `Renderer` — which no longer carries a
+    ///    `Session` for `Drop` to shut down, step 2 having already hung up on the child
+    ///    (`SIGHUP`, then `SIGKILL` if it is still there 200 ms later) off the main thread.
+    ///    Deallocation is no longer what reaps the child, only what frees the pixels.
     ///
     /// Then, by shape:
     ///
@@ -1677,13 +1683,10 @@ impl TerminalView {
             return;
         }
 
-        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("t") {
-            if let Some(window) = self.window() {
-                crate::app::open_tab(&window);
-            }
-            return;
-        }
-
+        // No `⌘T` arm. New Tab is a File menu item with its own target and this chord as
+        // its key equivalent; the claim in `performKeyEquivalent:` went with this arm, so
+        // the menu item is what runs. Measured through `NSApp.sendEvent:`: one press, one
+        // tab.
         if mods.command && mods.shift && !mods.control && !mods.option && chars == "]" {
             if let Some(window) = self.window() {
                 window.selectNextTab(None);
@@ -1977,6 +1980,18 @@ impl TerminalView {
     /// Breaks the display-link/target retain cycle and stops callbacks owned by the
     /// window. The pending model-pump selector may retain the view for at most one
     /// final tick, but the flag makes that tick terminate instead of scheduling again.
+    ///
+    /// Then it ends the session, because this is the one place both close paths pass
+    /// through — `windowWillClose:` and `close_pane` — and the child has to be hung up on
+    /// in both. Waiting for the view to deallocate works only for the pane path: a window
+    /// is `releasedWhenClosed = false` and Rust still owns it, so its content view, its
+    /// `Renderer` and its `Session` outlive the close, and the shell with them. Measured
+    /// before the change: closing a window left its shells and their pty fds running for
+    /// as long as the app did.
+    ///
+    /// Last, deliberately: nothing may still be scheduled to reach a renderer whose
+    /// session has just gone, and the frame callback and the model pump are both stopped
+    /// above.
     fn teardown_window_runtime(&self) {
         let iv = self.ivars();
         iv.model_pump_started.set(false);
@@ -1984,6 +1999,7 @@ impl TerminalView {
             link.invalidate();
         }
         unsafe { NSNotificationCenter::defaultCenter().removeObserver(self.as_ref()) };
+        iv.renderer.borrow_mut().close_session();
     }
 
     fn sync_window_state(&self) {

@@ -799,7 +799,11 @@ pub struct Renderer {
     /// The `overlay.revision()` last seen, purely for `rebuild_overlay_layer`'s own
     /// early-return gate — never passed to a GPU sync call.
     cached_overlay_revision: u64,
-    git_watcher: mt_core::GitStatusWatcher,
+    /// Lives exactly as long as the session does: it watches the *shell's* `cwd`, and its
+    /// thread runs `git status` once a second for whatever directory it was last given.
+    /// Created with the session in `start_session`, dropped with it in `close_session` —
+    /// dropping the watcher drops the `Sender` the thread waits on, which is how it stops.
+    git_watcher: Option<mt_core::GitStatusWatcher>,
     git_status: mt_core::GitStatus,
     /// The `cwd` the status bar last drew. Compared every poll so a `cwd` change into
     /// another repo-less directory — where `GitStatus` stays the empty default on both
@@ -1044,7 +1048,7 @@ impl Renderer {
             top: DrawList::default(),
             top_generation: 0,
             cached_overlay_revision: 0,
-            git_watcher: mt_core::GitStatusWatcher::new(),
+            git_watcher: None,
             git_status: mt_core::GitStatus::default(),
             status_bar_cwd: String::new(),
             exit_footer: None,
@@ -1787,6 +1791,11 @@ impl Renderer {
                     session.write(script.replace("\\n", "\r").as_bytes());
                 }
                 self.session = Some(session);
+                // Started with the session it watches, not in `new`: a terminal whose pty
+                // never came up has no `cwd` to report, and a `close_session` that ended
+                // the watcher would have nothing to restart it from.
+                self.git_watcher
+                    .get_or_insert_with(mt_core::GitStatusWatcher::new);
                 // The file was read in `new`, before there was a child to give half of it
                 // to. Everything that lives in the model has to be handed over now.
                 self.adopt_session_settings();
@@ -1830,6 +1839,39 @@ impl Renderer {
                 self.startup_error = Some(msg);
             }
         }
+    }
+
+    /// Ends this terminal's session, for a close the user asked for.
+    ///
+    /// Two things this does that letting `Drop` run does not.
+    ///
+    /// It is **reachable**. `Session::drop` needs the `Renderer` to be dropped, which needs
+    /// the view to deallocate, which on the window path never happens: the window is built
+    /// `releasedWhenClosed = false` (`app::make_window`) and Rust holds a `Retained` of it —
+    /// the first window's for the life of the process. A closed window keeps its content
+    /// view, which keeps this renderer, which kept this session: a shell, a pty and an
+    /// undrained reader, per window the user ever closed.
+    ///
+    /// And it does not **stall the close**. `Session::close` moves the SIGHUP→SIGKILL
+    /// escalation onto a detached thread; `Drop` runs the same shutdown synchronously, so
+    /// up to 200 ms of it would land on the main thread inside the very gesture that asked
+    /// for the window to go away.
+    ///
+    /// Nothing else here is reset, and nothing else needs to be. A close is not a restart:
+    /// the caller (`teardown_window_runtime`) has already invalidated the display link and
+    /// stopped the model pump, so no frame follows, and every reader of `session` is
+    /// already `Option`-shaped rather than assuming one is there. The git watcher goes only
+    /// because it is the session's, not the window's — it polls the shell's `cwd`.
+    ///
+    /// Idempotent, and it has to be: a pane can be closed and its window closed after it.
+    /// The second call takes `None` and does nothing at all.
+    pub fn close_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.close();
+        }
+        // Dropping the watcher drops the `Sender` its thread is parked on, which is the
+        // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
+        self.git_watcher = None;
     }
 
     fn win_size(&self) -> WinSize {
@@ -2627,8 +2669,10 @@ impl Renderer {
                 self.status_bar_cwd = cwd.to_string();
                 self.chrome_dirty = true;
             }
-            if !cwd.is_empty() {
-                self.git_watcher.set_cwd(cwd);
+            if !cwd.is_empty()
+                && let Some(watcher) = &mut self.git_watcher
+            {
+                watcher.set_cwd(cwd);
             }
             let dock_revision = session.term().edit_line_revision();
             if dock_revision != self.dock_revision {
@@ -2666,7 +2710,7 @@ impl Renderer {
             .as_ref()
             .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()))
             != live_rows_before;
-        if let Some(status) = self.git_watcher.poll() {
+        if let Some(status) = self.git_watcher.as_ref().and_then(mt_core::GitStatusWatcher::poll) {
             if status != self.git_status {
                 self.git_status = status;
                 self.chrome_dirty = true;
@@ -7662,5 +7706,42 @@ mod tests {
             renderer.resolved_cursor_blink(),
             "the program's DECSCUSR must override the user's own solid setting"
         );
+    }
+
+    /// Closing has to survive being asked twice. Both close paths funnel through
+    /// `teardown_window_runtime`, and a pane closed with `⌘W` inside a window the user
+    /// then closes would reach it a second time — on a `Session` that is already gone.
+    #[test]
+    fn closing_a_session_is_idempotent() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.session.is_none() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        assert!(
+            renderer.git_watcher.is_some(),
+            "the git watcher is the session's, so it starts with one"
+        );
+
+        renderer.close_session();
+        assert!(renderer.session.is_none(), "the session was not taken");
+        assert!(
+            renderer.git_watcher.is_none(),
+            "the watcher thread outlived the shell whose cwd it was polling"
+        );
+
+        // The one that matters: no second `Session` to shut down, no second detached
+        // escalation thread, no panic.
+        renderer.close_session();
+        assert!(renderer.session.is_none());
     }
 }
