@@ -248,68 +248,6 @@ fn close(
     })
 }
 
-/// A perimeter character the drawn outline fully replaces: a corner, or a plain rule.
-///
-/// A **tee** is deliberately excluded. `├` on a frame's left edge carries an arm into the
-/// interior, where a table's row divider continues; blanking it leaves that divider
-/// floating clear of the frame, which is exactly what the first run on screen showed. Its
-/// arm along the frame coincides with the drawn stroke — both sit on the cell's centre
-/// line — so keeping the glyph costs nothing and keeps the join.
-const fn replaced_by_outline(c: char) -> bool {
-    top_left(c)
-        || top_right(c)
-        || bottom_left(c)
-        || bottom_right(c)
-        || matches!(c,
-            '\u{2500}' | '\u{2501}' | '\u{2550}' | '\u{2502}' | '\u{2503}' | '\u{2551}'
-            | '\u{2504}'..='\u{250B}'
-            | '\u{254C}'..='\u{254F}')
-}
-
-/// Blanks the glyphs the drawn outline replaces, on every frame's border.
-///
-/// A post-pass over the four edges rather than a branch inside `fill_row`: the perimeter
-/// is a few hundred cells at most against tens of thousands in the grid, and the hot
-/// loop keeps exactly the shape it had. Background and decoration bits are left alone —
-/// only the picture is replaced.
-///
-/// Like [`crate::renderer`]'s match recolour, this has to be re-applied after **any**
-/// rebuild of a row's instances, incremental ones included, because rebuilding writes a
-/// fresh glyph index over whatever this wrote.
-pub fn suppress_frames(
-    cells: &mut [CellInstance],
-    cols: u16,
-    frames: &[Frame],
-    source: &dyn GridSource,
-) {
-    let stride = usize::from(cols);
-    if stride == 0 {
-        return;
-    }
-    let mut blank = |col: u16, row: u16| {
-        let Some(ch) = source.cell(col, row).map(|cell| cell.ch) else {
-            return;
-        };
-        if !replaced_by_outline(ch) {
-            return;
-        }
-        let index = usize::from(row) * stride + usize::from(col);
-        if let Some(cell) = cells.get_mut(index) {
-            cell.glyph = BLANK_INDEX;
-        }
-    };
-    for frame in frames {
-        for col in frame.left..=frame.right {
-            blank(col, frame.top);
-            blank(col, frame.bottom);
-        }
-        for row in frame.top..=frame.bottom {
-            blank(frame.left, row);
-            blank(frame.right, row);
-        }
-    }
-}
-
 /// A determinate progress bar a program drew out of block characters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bar {
@@ -1050,63 +988,6 @@ pub fn draw_diff(kit: &mut Kit, rows: &[DiffRow], layout: &GridLayout) {
 /// descender clear so a bar sits in its line rather than filling it.
 const BAR_HEIGHT: f64 = 0.34;
 
-/// Corner radius for a recognised `╭`-cornered frame — the radius the character itself
-/// expresses, which is half its own cell.
-///
-/// It was 6 pt, chosen to match the catalogue's cards. That was wrong under
-/// SUBSTITUTION.md's decision procedure (§1.1): merging a frame's outline reads no value
-/// and is therefore `glyph` work, on by default — but a 6 pt corner is a shape `╭` never
-/// expressed, which makes it `data`-grade, and §5 forbids that from third-party output.
-/// Bounding the radius by the cell keeps the merge a faithful restatement of the
-/// characters, and keeps it legitimately ungated.
-fn frame_radius_pt(layout: &GridLayout) -> f64 {
-    layout.cell_w.min(layout.cell_h) / 2.0 / layout.scale
-}
-
-/// Draws each frame as one stroked rect over the cell centres its characters occupied.
-///
-/// Centre-to-centre rather than edge-to-edge, so the outline lands exactly where the
-/// box-drawing strokes were: the frame replaces the picture without moving it. A double
-/// rule becomes two concentric outlines, matching what the characters drew.
-///
-/// A free function, not a renderer method, so the golden dump draws frames through the
-/// same code the renderer does rather than through a copy of it.
-pub fn draw(kit: &mut Kit, frames: &[Frame], layout: &GridLayout) {
-    let (cell_w, cell_h) = (layout.cell_w, layout.cell_h);
-    // The centres and thicknesses come from the same rule the synthesised glyphs use, so
-    // a tee kept on the edge meets the outline flush. Building the rect from `cell_h / 2`
-    // instead put it two pixels low — `band` centres an odd stroke half a pixel off the
-    // cell's middle — and every table divider visibly overshot its frame.
-    let rule = mt_atlas::boxdraw::rule(cell_w, cell_h);
-    for frame in frames {
-        let stroke = if frame.weight == Weight::Heavy {
-            rule.heavy
-        } else {
-            rule.light
-        };
-        // `Kit::frame` lays its stroke *inside* the rect, so the boundary sits half a
-        // stroke out from the line the ink is meant to be centred on.
-        let x = layout.column_x(frame.left) + rule.centre_x - stroke / 2.0;
-        let y = layout.row_y(frame.top) + rule.centre_y - stroke / 2.0;
-        let w = f64::from(frame.right - frame.left) * cell_w + stroke;
-        let h = f64::from(frame.bottom - frame.top) * cell_h + stroke;
-        let weight_pt = stroke / layout.scale;
-        let radius = if frame.rounded {
-            frame_radius_pt(layout)
-        } else {
-            0.0
-        };
-        if frame.weight == Weight::Double {
-            // Two outlines a stroke apart, which is what `═` itself draws.
-            let gap = stroke;
-            kit.frame(x - gap, y - gap, w + gap * 2.0, h + gap * 2.0, weight_pt, radius, frame.ink);
-            kit.frame(x + gap, y + gap, w - gap * 2.0, h - gap * 2.0, weight_pt, radius, frame.ink);
-        } else {
-            kit.frame(x, y, w, h, weight_pt, radius, frame.ink);
-        }
-    }
-}
-
 /// Blanks the block characters every bar is drawn from.
 ///
 /// Only the run itself — the label before it and the percentage after it are ordinary
@@ -1231,31 +1112,38 @@ mod tests {
         assert!(found(&["┌─┐", "└─┘"]).is_empty(), "two rows is a rule, not a box");
     }
 
-    /// Found on screen, not by a test: blanking the whole perimeter cut every table's
-    /// interior dividers loose, floating clear of the frame they used to meet.
+    /// Recognising a frame must not *do* anything to it (#62).
+    ///
+    /// This module used to blank the perimeter so an outline could be drawn over it, and
+    /// that cost both reported bugs: blank-then-fail-to-draw left Claude Code's welcome
+    /// box with no border at all, and an outline positioned per refresh trailed the
+    /// suppressed text it sat on. A frame is its own `│ ─ ╭ ╮` glyphs now — they draw
+    /// themselves, in their own cells, in the same frame as the text.
+    ///
+    /// Recognition stays, because `branches` has to tell a framed panel from a tree, so
+    /// what needs pinning is that it is *only* recognition: this module no longer has any
+    /// entry point that mutates a cell for a frame.
     #[test]
-    fn a_tee_keeps_its_glyph_so_dividers_still_join() {
+    fn a_frame_is_recognised_without_touching_a_single_cell() {
         let lines = ["┌───┬───┐", "│ a │ b │", "├───┼───┤", "│ c │ d │", "└───┴───┘"];
         let source = grid(&lines);
         let mut found = Vec::new();
         frames(&source, &mut found);
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 1, "the box is still recognised");
 
         let cols = source.cols();
         let mut cells = vec![CellInstance::blank(); usize::from(cols) * lines.len()];
         for cell in &mut cells {
             cell.glyph = 7; // any index that is not BLANK_INDEX
         }
-        suppress_frames(&mut cells, cols, &found, &source);
-        let glyph = |col: u16, row: u16| cells[usize::from(row) * usize::from(cols) + usize::from(col)].glyph;
-
-        assert_eq!(glyph(0, 0), BLANK_INDEX, "`┌` is drawn by the outline");
-        assert_eq!(glyph(1, 0), BLANK_INDEX, "the top rule is drawn by the outline");
-        assert_eq!(glyph(0, 1), BLANK_INDEX, "the left rule is drawn by the outline");
-        assert_ne!(glyph(4, 0), BLANK_INDEX, "`┬` carries the column divider inward");
-        assert_ne!(glyph(4, 4), BLANK_INDEX, "`┴` likewise at the bottom");
-        assert_ne!(glyph(0, 2), BLANK_INDEX, "`├` carries the row divider inward");
-        assert_ne!(glyph(8, 2), BLANK_INDEX, "`┤` likewise on the right edge");
+        let before = cells.clone();
+        let mut twigs = Vec::new();
+        branches(&source, &found, &mut twigs);
+        assert!(twigs.is_empty(), "a framed panel is not a tree");
+        assert!(
+            cells.iter().zip(&before).all(|(now, was)| now.glyph == was.glyph),
+            "recognising a frame must leave every glyph alone"
+        );
     }
 
     mod progress {

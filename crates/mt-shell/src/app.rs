@@ -237,6 +237,23 @@ pub fn run() {
     if std::env::var_os("MT_RUN_SECONDS").is_some() {
         // Lets a bring-up script capture exactly this window and nothing else.
         println!("window-number {}", window.windowNumber());
+        // And where it is, in screen points with the origin at the top-left, which is the
+        // corner a screen recording is indexed from. A measurement that infers the window
+        // from the recording instead has no ground truth to check itself against: locating
+        // it by frame variance caught 666x608 px for a 1100x700 pt window, and asking for
+        // the top of the ink *inside a box built from the ink* is circular — it answers
+        // zero however the viewport behaves.
+        let frame = window.frame();
+        let screen_h = window
+            .screen()
+            .map_or(frame.origin.y + frame.size.height, |s| s.frame().size.height);
+        println!(
+            "window-rect {:.0} {:.0} {:.0} {:.0}",
+            frame.origin.x,
+            screen_h - frame.origin.y - frame.size.height,
+            frame.size.width,
+            frame.size.height,
+        );
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }

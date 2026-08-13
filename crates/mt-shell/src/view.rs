@@ -205,10 +205,12 @@ pub struct Ivars {
     /// so the render path can be measured from a shell where the window never becomes
     /// frontmost. Bring-up only.
     force_active: bool,
-    /// `MT_SCROLL_TEST=<lines per second>` drags the viewport continuously, so the frame
-    /// report can answer "does a scroll hold the display's rate?" without a hand on the
-    /// trackpad. Bring-up only, like the flags above.
-    scroll_test: Option<f64>,
+    /// `MT_SCROLL_TEST=<lines per second>[@<seconds>]` drags the viewport continuously, so
+    /// the frame report can answer "does a scroll hold the display's rate?" without a hand
+    /// on the trackpad. The optional `@` holds the drag off until that far into the run,
+    /// which is the only way to scroll *after* a TUI the shell launched has exited.
+    /// Bring-up only, like the flags above.
+    scroll_test: Option<(f64, f64)>,
     /// `MT_SELECT_TEST=<points past the edge>` opens a selection mid-grid and parks a
     /// synthetic pointer that far outside it, so the autoscroll pump can be exercised
     /// through the entry point a real drag uses. Negative walks back through history,
@@ -1104,8 +1106,14 @@ impl TerminalView {
             force_active: std::env::var("MT_FORCE_ACTIVE").is_ok_and(|v| v == "1"),
             scroll_test: std::env::var("MT_SCROLL_TEST")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|rate| *rate > 0.0),
+                .and_then(|v| {
+                    let (rate, after) = v.split_once('@').unwrap_or((v.as_str(), "0"));
+                    Some((
+                        rate.trim().parse::<f64>().ok()?,
+                        after.trim().parse::<f64>().ok()?,
+                    ))
+                })
+                .filter(|(rate, after)| *rate > 0.0 && *after >= 0.0),
             select_test: std::env::var("MT_SELECT_TEST")
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok()),
@@ -2977,7 +2985,13 @@ impl TerminalView {
         // display interval as the animation state, so 60 and 120 Hz cover equal ground
         // over equal wall-clock time.
         if warmed_up
-            && let Some(rate) = iv.scroll_test
+            && let Some((rate, after)) = iv.scroll_test
+            // `@<seconds>` holds the drag off until that far into the run. Without it the
+            // scroll starts at warm-up and a TUI launched by the shell never gets seen:
+            // measured, at t+7 s the view was already 60 lines back in history while
+            // Claude Code was still drawing. What #63 is about is the scroll that happens
+            // *after* such a program exits, and that needs the delay to be reachable.
+            && now - first >= after
             && !renderer.scroll_drag(rate * frame_dt, now)
         {
             // Reached the oldest line: start over, so the run keeps measuring
