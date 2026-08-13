@@ -912,6 +912,10 @@ pub struct Renderer {
     /// The live terminal. `None` when the pty could not be spawned; the window still
     /// opens and says so rather than vanishing.
     session: Option<Session>,
+    /// When that session was spawned. The startup guard asks how old a session was when
+    /// its child died: one that never lived long enough to reach a prompt has to leave
+    /// its window up rather than take it down with it.
+    session_started: Option<std::time::Instant>,
     pub startup_error: Option<String>,
     /// Repaint-gate telemetry (spec §9f).
     pub last_batch_rewrites: usize,
@@ -1243,6 +1247,7 @@ impl Renderer {
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
+            session_started: None,
             startup_error: None,
             last_batch_rewrites: 0,
             repaints: 0,
@@ -2082,6 +2087,7 @@ impl Renderer {
                     session.write(script.replace("\\n", "\r").as_bytes());
                 }
                 self.session = Some(session);
+                self.session_started = Some(std::time::Instant::now());
                 // Started with the session it watches, not in `new`: a terminal whose pty
                 // never came up has no `cwd` to report, and a `close_session` that ended
                 // the watcher would have nothing to restart it from.
@@ -2160,6 +2166,7 @@ impl Renderer {
         if let Some(session) = self.session.take() {
             session.close();
         }
+        self.session_started = None;
         // Dropping the watcher drops the `Sender` its thread is parked on, which is the
         // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
         self.git_watcher = None;
@@ -2621,6 +2628,29 @@ impl Renderer {
     /// this alongside `child_exited` rather than in place of it.
     pub fn child_exit(&self) -> Option<mt_core::ChildExit> {
         self.session.as_ref().and_then(Session::child_exit)
+    }
+
+    /// Whether the shell has ever reported a prompt, through shell integration's OSC 133.
+    ///
+    /// A latch: the tracker moves between Prompt, Input, Output and Complete and never
+    /// writes `Unknown` back, so this stays true for the rest of the session — including
+    /// after the child has gone, which is when the shell asks.
+    ///
+    /// `false` also for a shell that speaks no integration at all, so a caller must not
+    /// read it as "this shell is broken" on its own.
+    pub fn shell_reached_prompt(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.semantic_phase() != mt_core::SemanticPhase::Unknown)
+    }
+
+    /// Seconds since the shell was spawned, or `None` when there is no session.
+    ///
+    /// Monotonic (`Instant`), because the only question asked of it is "did the child die
+    /// before it could start" and a wall clock that steps backwards would answer wrongly.
+    pub fn session_age(&self) -> Option<f64> {
+        self.session_started
+            .map(|started| started.elapsed().as_secs_f64())
     }
 
     pub fn title(&self) -> Option<&str> {

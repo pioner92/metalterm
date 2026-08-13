@@ -11,8 +11,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
-    NSSplitViewDividerStyle, NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -29,6 +28,7 @@ use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
 
 use crate::keys::{self, Modifiers};
+use crate::split::PaneSplitView;
 
 const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
 
@@ -141,6 +141,12 @@ pub struct Ivars {
     /// A close has been handed to the run loop and has not run yet, so the frames and
     /// pumps between now and then do not queue a second one.
     exit_close_scheduled: Cell<bool>,
+    /// The child died before this session ever started, and the pane is staying (W2-29
+    /// Part B). Latched, because the question is how old the session was *when its child
+    /// died* and this is asked again on every pump: without it the window would keep
+    /// itself for exactly the grace period and then close anyway. Measured — the app ran
+    /// 3.0 s and quit.
+    kept_for_failed_start: Cell<bool>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
     /// Presses reported to the child that have not been matched by a release yet.
@@ -170,6 +176,19 @@ pub struct Ivars {
     /// the window is then wearing *its* title, and a cache kept across that would skip the
     /// call that takes the title back.
     last_title: RefCell<Option<String>>,
+}
+
+/// A pane's chrome as [`crate::split::PaneSplitView`] needs it: the divider it draws has
+/// to match the band the panes paint, in the palette the panes are painted in.
+#[derive(Clone, Copy)]
+pub struct PaneChrome {
+    /// The band the pane actually paints, in points. `chrome_top` is device pixels and
+    /// carries the interface-scale setting; `TITLEBAR_POINTS` does not.
+    pub band_points: f64,
+    /// One cell, in points — a minimum pane width measured in columns needs it.
+    pub cell_points: f64,
+    /// The live palette, not `default_theme()`: settings can change it.
+    pub theme: mt_core::Theme,
 }
 
 define_class!(
@@ -957,6 +976,7 @@ impl TerminalView {
             log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
             exit_close_scheduled: Cell::new(false),
+            kept_for_failed_start: Cell::new(false),
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
@@ -1006,6 +1026,23 @@ impl TerminalView {
         if w >= 1.0 && h >= 1.0 {
             window.setContentResizeIncrements(NSSize::new(w, h));
         }
+    }
+
+    /// What the split view has to know about a pane to draw the divider between two of
+    /// them, all under one borrow.
+    ///
+    /// `None` while the renderer is borrowed elsewhere: `drawDividerInRect:` is AppKit's
+    /// to schedule, and falling back to the shipped chrome for one relayout beats a
+    /// `RefCell` panic inside a draw.
+    pub fn pane_chrome(&self) -> Option<PaneChrome> {
+        let renderer = self.ivars().renderer.try_borrow().ok()?;
+        let layout = renderer.layout();
+        let scale = layout.scale.max(1.0);
+        Some(PaneChrome {
+            band_points: layout.chrome_top / scale,
+            cell_points: layout.cell_w / scale,
+            theme: renderer.theme,
+        })
     }
 
     fn resize_drawable(&self) {
@@ -1163,9 +1200,11 @@ impl TerminalView {
             // or the parent's dividers move.
             _ => self.frame(),
         };
-        let split = NSSplitView::initWithFrame(NSSplitView::alloc(mtm), frame);
-        split.setVertical(true);
-        split.setDividerStyle(NSSplitViewDividerStyle::Thin);
+        // The subclass, not a bare `NSSplitView`: its divider stops at the header band.
+        // `close_pane` and `split_placement` reach a parent by downcasting to
+        // `NSSplitView`, which a subclass still satisfies — asserted in `divider_probe`
+        // rather than assumed, because both of those paths fail silently.
+        let split = PaneSplitView::new(mtm, frame);
         let second = TerminalView::new(mtm, frame, renderer);
 
         match placement {
@@ -1419,11 +1458,28 @@ impl TerminalView {
     /// zero-delay `performSelector:` retains the view and fires on the next turn of the
     /// main run loop, with the frame finished and every borrow dropped.
     fn close_if_child_exited(&self, renderer: &Renderer) {
-        if !renderer.child_exited() {
+        if !renderer.child_exited() || self.ivars().kept_for_failed_start.get() {
             return;
         }
-        if exit_disposition(renderer.child_exit()) != ExitDisposition::Close {
-            return;
+        match exit_disposition(
+            renderer.child_exit(),
+            renderer.shell_reached_prompt(),
+            renderer.session_age(),
+        ) {
+            ExitDisposition::Wait => return,
+            ExitDisposition::Keep => {
+                self.ivars().kept_for_failed_start.set(true);
+                // Once per pane, and the only line this path prints: the footer and
+                // whatever the shell wrote before it died are already on screen, but a
+                // window that stays open for no visible reason is worth explaining to
+                // whoever launched the app from a terminal.
+                eprintln!(
+                    "metalterm: the shell exited before its first prompt — keeping the \
+                     window so its output can be read"
+                );
+                return;
+            }
+            ExitDisposition::Close => {}
         }
         if self.ivars().exit_close_scheduled.replace(true) {
             return;
@@ -1445,7 +1501,16 @@ impl TerminalView {
     /// place that would act on the answer from before.
     fn on_close_after_child_exit(&self) {
         self.ivars().exit_close_scheduled.set(false);
-        let disposition = exit_disposition(self.ivars().renderer.borrow().child_exit());
+        if self.ivars().kept_for_failed_start.get() {
+            return;
+        }
+        let renderer = self.ivars().renderer.borrow();
+        let disposition = exit_disposition(
+            renderer.child_exit(),
+            renderer.shell_reached_prompt(),
+            renderer.session_age(),
+        );
+        drop(renderer);
         if disposition != ExitDisposition::Close {
             return;
         }
@@ -1563,6 +1628,15 @@ impl TerminalView {
         // Font size and interface scale both move the cell, and the window's resize
         // lattice is measured in cells.
         self.sync_resize_increments();
+        // The divider takes its colours and its band from this pane, and AppKit has no
+        // idea either changed: the panes repaint through Metal and the divider would keep
+        // the old theme until something else marked it dirty.
+        // SAFETY: main thread, and reading the view tree mutates nothing.
+        if let Some(split) =
+            unsafe { self.superview() }.and_then(|view| view.downcast::<NSSplitView>().ok())
+        {
+            split.setNeedsDisplay(true);
+        }
     }
 
     /// Tells the other terminals to re-read, if this one just wrote.
@@ -2862,7 +2936,23 @@ enum ExitDisposition {
     Wait,
     /// However it ended, the terminal goes with it.
     Close,
+    /// The shell never started. The pane stays, with `TERMINAL_CORE.md` §1's footer and
+    /// whatever the shell managed to print before it died — which is the message.
+    ///
+    /// Unlike `Wait` this is final: asking again on the next pump gives the same answer.
+    Keep,
 }
+
+/// How long after the spawn a child that never reported a prompt is still judged to have
+/// died *starting*, rather than to have been dismissed.
+///
+/// Measured on this machine, through the real spawn path (`$SHELL` = `/bin/zsh`, the
+/// `ZDOTDIR` wrapper and the integration it injects): the first OSC 133 `B` lands at 202 ms
+/// cold and 156–163 ms warm over six runs, median 158 ms. Three seconds is ~15× the cold
+/// measurement, and the error is deliberately asymmetric: too short leaves the bug in place
+/// for a slow broken rc, while too long only means a shell with no integration that was
+/// dismissed inside three seconds keeps a footer the user closes with ⌘W.
+const STARTUP_GRACE_SECONDS: f64 = 3.0;
 
 /// The owner's call, after using Ghostty and Warp: the terminal closes when its child does
 /// and focus lands on a neighbour, instead of a window sitting there with a footer in it.
@@ -2878,10 +2968,33 @@ enum ExitDisposition {
 /// costs that pump and buys a close only ever taken on a child known to be gone. One that
 /// never lands at all (`ECHILD`, someone else reaped) leaves `TERMINAL_CORE.md` §1's footer
 /// up, which is what this app did before this task.
-fn exit_disposition(status: Option<mt_core::ChildExit>) -> ExitDisposition {
-    match status {
-        None => ExitDisposition::Wait,
-        Some(_) => ExitDisposition::Close,
+///
+/// # The shell that never started (W2-29 Part B)
+///
+/// Closing on *any* end opens one hole: a shell that execs fine and then dies — a broken
+/// `~/.zshrc`, a `zsh` that refuses its own config — takes its window down within a pump or
+/// two, so there is nothing left to read and nothing to report. `exec` failing is Part A's,
+/// and is already reported with its errno before a window opens; this is the other case.
+///
+/// The key is the session never having *got started*, not a clock on its own: a user typing
+/// `exit` at a prompt must always close the pane, which is the whole of what W2-24 built.
+/// `reached_prompt` is that signal — this build injects shell integration through the
+/// startup files it hands the shell (`ZDOTDIR` for zsh, `ENV` for bash, fish's own), so
+/// OSC 133's prompt marker is there for the default shell, and a session that reported one
+/// was a working terminal. The age is the fallback for a shell that reports nothing at
+/// all.
+fn exit_disposition(
+    status: Option<mt_core::ChildExit>,
+    reached_prompt: bool,
+    age_since_spawn: Option<f64>,
+) -> ExitDisposition {
+    match (status, reached_prompt, age_since_spawn) {
+        (None, _, _) => ExitDisposition::Wait,
+        // It reached a prompt, so it was a terminal. However it ended, it ended on purpose.
+        (Some(_), true, _) => ExitDisposition::Close,
+        (Some(_), false, Some(age)) if age < STARTUP_GRACE_SECONDS => ExitDisposition::Keep,
+        // No session to have an age, so nothing says it died starting: W2-24's answer.
+        (Some(_), false, _) => ExitDisposition::Close,
     }
 }
 
@@ -3169,6 +3282,8 @@ fn even_dividers(split: &NSSplitView) {
 
 #[cfg(test)]
 mod tests {
+    use super::STARTUP_GRACE_SECONDS;
+    use super::divider_position;
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,
@@ -3178,7 +3293,6 @@ mod tests {
         panic_message, release_report_cell, scroll_history_key, scroll_page_lines,
         selection_drag_started, selection_origin_at, split_placement, titlebar_contains_y,
     };
-    use super::divider_position;
     use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
     use crate::keys::{Modifiers, vk};
     use mt_core::ChildExit;
@@ -3616,15 +3730,17 @@ mod tests {
         assert_eq!(pane_to_focus_after_close(0, 0), None);
     }
 
+    /// A session that reached a prompt and ran for a while: the shell it grew old with.
+    fn working(status: ChildExit) -> ExitDisposition {
+        exit_disposition(Some(status), true, Some(600.0))
+    }
+
     /// The owner's call: typing `exit` closes the terminal. Every code, not just zero — a
     /// shell left by `exit 7` was still left on purpose.
     #[test]
     fn a_child_that_exits_closes_its_terminal() {
         for code in [0, 1, 7, 127, 255] {
-            assert_eq!(
-                exit_disposition(Some(ChildExit::Exited(code))),
-                ExitDisposition::Close
-            );
+            assert_eq!(working(ChildExit::Exited(code)), ExitDisposition::Close);
         }
     }
 
@@ -3636,7 +3752,7 @@ mod tests {
         // SIGHUP, SIGINT, SIGKILL, SIGSEGV, SIGTERM.
         for signal in [1, 2, 9, 11, 15] {
             assert_eq!(
-                exit_disposition(Some(ChildExit::Signalled(signal))),
+                working(ChildExit::Signalled(signal)),
                 ExitDisposition::Close
             );
         }
@@ -3647,17 +3763,22 @@ mod tests {
     /// a child, and neither may close a window.
     #[test]
     fn a_child_whose_status_has_not_landed_yet_closes_nothing() {
-        assert_eq!(exit_disposition(None), ExitDisposition::Wait);
+        assert_eq!(
+            exit_disposition(None, true, Some(600.0)),
+            ExitDisposition::Wait
+        );
+        assert_eq!(
+            exit_disposition(None, false, Some(0.05)),
+            ExitDisposition::Wait,
+            "and a shell that has not reported a prompt yet is still only waiting"
+        );
     }
 
     /// A pane in a split: the pane goes, the survivor takes the split's place, and the
     /// keyboard lands on it rather than on the window.
     #[test]
     fn an_exiting_pane_in_a_split_leaves_its_sibling_focused() {
-        assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(0))),
-            ExitDisposition::Close
-        );
+        assert_eq!(working(ChildExit::Exited(0)), ExitDisposition::Close);
         assert_eq!(
             pane_removal(false, Some(2), true, None),
             PaneRemoval::CollapseIntoContentView
@@ -3669,15 +3790,107 @@ mod tests {
     /// close on to `NSWindow::performClose` — the tab case the owner reported.
     #[test]
     fn an_exiting_pane_that_is_the_whole_window_closes_the_window() {
-        assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(0))),
-            ExitDisposition::Close
-        );
+        assert_eq!(working(ChildExit::Exited(0)), ExitDisposition::Close);
         assert_eq!(pane_removal(true, None, false, None), PaneRemoval::LastPane);
         assert_eq!(
             pane_to_focus_after_close(1, 0),
             None,
             "there is no sibling to focus; the neighbouring tab is AppKit's to pick"
+        );
+    }
+
+    /// The hole W2-24 left, and the whole of Part B: a shell that execs fine and then dies
+    /// on a broken `~/.zshrc` never reached a prompt, so the window stays with §1's footer
+    /// and whatever the shell managed to print — instead of flashing and taking the app
+    /// with it.
+    #[test]
+    fn a_shell_that_dies_before_its_first_prompt_keeps_its_window() {
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(1)), false, Some(0.08)),
+            ExitDisposition::Keep
+        );
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(127)), false, Some(0.0)),
+            ExitDisposition::Keep,
+            "127 is also what a shell returns for a command it could not find, which is \
+             why the age and the missing prompt decide this and the status does not"
+        );
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Signalled(11)), false, Some(0.2)),
+            ExitDisposition::Keep,
+            "a shell that crashed on its own config never started either"
+        );
+    }
+
+    /// The feature W2-24 built, which this must not break: `exit` at a prompt closes the
+    /// pane, however soon after the spawn it was typed.
+    #[test]
+    fn a_prompt_seen_closes_the_pane_however_young_the_session_is() {
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0)), true, Some(0.2)),
+            ExitDisposition::Close,
+            "a prompt was reported, so this shell was up and was dismissed"
+        );
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0)), true, Some(0.0)),
+            ExitDisposition::Close
+        );
+    }
+
+    /// The fallback is for shells that report nothing, and it is a *young* session only.
+    /// A terminal someone worked in for an hour and then killed closes like any other —
+    /// the guard must not turn into "a shell with no integration never closes".
+    #[test]
+    fn a_shell_that_reports_no_prompt_still_closes_once_it_is_past_the_grace() {
+        assert_eq!(
+            exit_disposition(
+                Some(ChildExit::Exited(0)),
+                false,
+                Some(STARTUP_GRACE_SECONDS + 0.01)
+            ),
+            ExitDisposition::Close
+        );
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0)), false, Some(3_600.0)),
+            ExitDisposition::Close
+        );
+    }
+
+    /// The grace is a floor, not a target: the measured cold start on this machine is
+    /// 202 ms and the warm median 158 ms, so a real prompt lands an order of magnitude
+    /// inside it. This pins the two sides of the boundary rather than the number itself.
+    #[test]
+    fn the_startup_grace_covers_a_real_shells_start_by_a_wide_margin() {
+        assert!(
+            STARTUP_GRACE_SECONDS > 0.202 * 5.0,
+            "the guard has to outlast a cold start, or a slow broken rc still vanishes"
+        );
+        assert_eq!(
+            exit_disposition(
+                Some(ChildExit::Exited(1)),
+                false,
+                Some(STARTUP_GRACE_SECONDS - 0.01)
+            ),
+            ExitDisposition::Keep
+        );
+        assert_eq!(
+            exit_disposition(
+                Some(ChildExit::Exited(1)),
+                false,
+                Some(STARTUP_GRACE_SECONDS)
+            ),
+            ExitDisposition::Close,
+            "the boundary itself is past the guard"
+        );
+    }
+
+    /// No session at all has no age to judge, and nothing about it says a shell died
+    /// starting: W2-24's answer, unchanged.
+    #[test]
+    fn a_status_with_no_session_behind_it_closes_as_it_always_did() {
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0)), false, None),
+            ExitDisposition::Close
         );
     }
 
