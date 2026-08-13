@@ -2126,12 +2126,20 @@ impl Renderer {
         // Claimed here and nowhere else, and before the early return below: it is
         // drain-once (`Term::take_reflow_map`), so a second reader would move the anchors
         // by a map of a different rewrap — and a map left parked would outlive the
-        // transition it describes. The search does not compete for it; it restarts its
-        // cached sweep instead (w2-12).
+        // transition it describes. The search does not compete for it; it is restarted
+        // outright below.
         let map = session.term_mut().take_reflow_map();
         if before == after {
             return;
         }
+        // The search caches matches by absolute line, and a rewrap renumbers them. Its own
+        // guard is a column change, which is not enough: a window *drag* rewraps at
+        // unchanged columns, because the mid-drag passes are bounded and the unbounded one
+        // lands on mouse-up with the size it already had. A review reproduced the result —
+        // a settled `n/N` naming lines that no longer hold the query, and ⌘G gliding to
+        // text without it. Restarting is cheap next to being confidently wrong: the sweep
+        // is 283 µs per frame-slice and the panel says so while it runs.
+        self.arm_scan();
         let kept = self
             .selection_anchor
             .zip(self.selection_head)
