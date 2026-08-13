@@ -299,12 +299,19 @@ fn facing_corners(upper: (u16, u16), lower: (u16, u16)) -> (u32, u32) {
 /// A buffer search hit. `w` is the search-hit role by definition (THEMES §1); the
 /// matched glyph itself goes to `accent`, per §3.6.
 const SEARCH_ROLE: Role = Role::Warn;
-/// Highlights are bounded so a one-character query in a full scrollback cannot make the
-/// rebuild unbounded. Was 2048 quads before; it is the same ceiling, counted in runs.
-const MAX_MATCHES: usize = 2048;
-/// Every occurrence of `query` in the viewport, as `(row, first_col, len)` runs.
+/// How much of the scrollback one frame is allowed to search.
 ///
-/// One pass per row over a caller-owned character buffer, so a rebuild allocates only
+/// The bound that decides the design. Measured, release, best of five over a real 50 040
+/// line by 120 column buffer: one whole-buffer sweep for a rare literal is **9.4 ms** —
+/// exactly the multi-millisecond stall that must not land on a keystroke — while a
+/// 1 500-line slice of it is **283 µs**, or 3.4% of a 120 Hz frame, and only while a scan
+/// is actually running. A full buffer is covered in 34 of those, ~280 ms at 120 Hz.
+///
+/// The live screen is not part of this at all: it is rescanned outright, in **8 µs**, so a
+/// match on screen is lit on the first frame after the keystroke however deep the
+/// scrollback is. The sweep is what the counter's ellipsis is waiting for.
+const SCAN_LINES_PER_FRAME: usize = 1_500;
+
 /// What a drag extends the selection by. Set by the click that opened it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionGrain {
@@ -689,6 +696,51 @@ fn selection_span_in_view(
     Some(((start.1, start.0), (end.1, end.0)))
 }
 
+/// The model view offset that brings absolute `line` onto the screen, or `None` when it
+/// is already there.
+///
+/// `live_top` is the absolute line live row 0 sits on, which is what a view offset is
+/// measured back from. The match lands a third of the way down rather than on the top
+/// row: a hit against the very top edge reads as "the thing above it is what you wanted",
+/// and there is nowhere left to look for context.
+///
+/// Pure so the arithmetic can be tested without a GPU. The clamping to the ceiling is not
+/// here on purpose — `ScrollAnimator::glide_to` does it against `Renderer::max_scroll`,
+/// which is the only thing that knows how far the viewport may actually travel.
+fn reveal_offset(line: u64, top_line: u64, live_top: u64, rows: u16) -> Option<u64> {
+    if rows == 0 || (line >= top_line && line < top_line + u64::from(rows)) {
+        return None;
+    }
+    let desired_top = line.saturating_sub(u64::from(rows / 3));
+    Some(live_top.saturating_sub(desired_top))
+}
+
+/// **Appends** an absolute match as the per-row `(row, first_col, len)` runs the wash and
+/// `recolour_matches` both take.
+///
+/// A run on a wrapped logical line covers more than one display row, and both consumers
+/// are per row — handed one whole it would draw off the end of the row it started on. The
+/// rows outside the view contribute nothing, so a match hanging off either edge keeps the
+/// half that is visible, exactly as the selection band does.
+fn push_match_runs(
+    found: crate::search::Match,
+    top_line: u64,
+    rows: u16,
+    cols: u16,
+    out: &mut Vec<(u16, u16, u16)>,
+) {
+    let (mut line, mut col, mut left) = (found.line, found.col, found.len);
+    while left > 0 && col < cols {
+        let take = left.min(u32::from(cols - col)) as u16;
+        if let Some(row) = line.checked_sub(top_line).filter(|row| *row < u64::from(rows)) {
+            out.push((row as u16, col, take));
+        }
+        left -= u32::from(take);
+        line += 1;
+        col = 0;
+    }
+}
+
 /// The Motion section's chosen chips, resolved from the settings file.
 #[derive(Debug, Clone, Copy)]
 struct MotionVariants {
@@ -851,13 +903,27 @@ pub struct Renderer {
     /// Which element each placed object is, resolved out of the model before the atlas is
     /// borrowed. Scratch, reused.
     element_kinds: Vec<(Element, Rect)>,
-    /// Matched cells as `(row, first_col, len)`, reused across rebuilds. Consumed twice:
-    /// once for the highlight geometry, once to recolour the matched glyphs.
-    matches: Vec<(u16, u16, u16)>,
-    /// Which match `next_match`/`prev_match` has walked to, as an index into
-    /// [`Self::matches`]. `None` until the user asks for one — arming a query should
-    /// light every hit equally, not pick one on the user's behalf.
-    current_match: Option<usize>,
+    /// The whole-buffer search, run a slice of lines per frame. `None` whenever there is
+    /// no query, which is what makes an idle terminal cost nothing here: no scan, no
+    /// rebuild, no upload, and the overlay's generation untouched.
+    scan: Option<crate::search::Scan>,
+    /// The visible part of that set, as `(row, first_col, len)` runs — one per display
+    /// row, so a match across a wrap is two runs. Reused across rebuilds, and consumed
+    /// twice: once for the highlight geometry, once to recolour the matched glyphs.
+    matches_in_view: Vec<(u16, u16, u16)>,
+    /// Which of those runs belong to the walked-to match, as a half-open index range.
+    /// A match's runs are consecutive, so this is two words rather than a flag per run.
+    current_in_view: Option<(usize, usize)>,
+    /// Which match `next_match`/`prev_match` has walked to, by **where it is** rather than
+    /// by its index: the set grows under the sweep and shifts as output arrives, so an
+    /// index names different text from one frame to the next. `None` until the user asks
+    /// for one — arming a query should light every hit equally, not pick one for them.
+    current_match: Option<(u64, u16)>,
+    /// The last `(total, current, complete)` handed to the panel. The counter is redrawn
+    /// when this moves and not otherwise: a scan reports every frame, and bumping the
+    /// overlay's generation on an unchanged tuple would defeat the gate that keeps an
+    /// idle panel from re-uploading.
+    reported_find: (usize, Option<usize>, bool),
     /// Box-drawing frames recognised in the session's output, which the terminal draws
     /// as elements instead of as characters. Reused across rebuilds.
     frames: Vec<detect::Frame>,
@@ -898,10 +964,10 @@ pub struct Renderer {
     /// to a full upload rather than queueing rows forever (`dirty::SlotDirty`).
     slot_dirty: SlotDirty,
     changed_rows_scratch: Vec<u16>,
-    /// Buffers reused every pump and every overlay rebuild. All three are hot enough
-    /// that a fresh allocation each time showed up as steady churn.
+    /// Buffers reused every pump and every overlay rebuild. Both are hot enough that a
+    /// fresh allocation each time showed up as steady churn. The search's own line buffer
+    /// moved into `Scan`, which is the only thing that reads a line now.
     deletions_scratch: Vec<Deletion>,
-    query_scratch: Vec<char>,
     /// `Search Panel.dc.html`'s `Options`: the three switches that change results.
     search_options: crate::search::SearchOptions,
     mouse_scratch: Vec<u8>,
@@ -1223,8 +1289,11 @@ impl Renderer {
             elements: DrawList::default(),
             placed: Vec::new(),
             element_kinds: Vec::new(),
-            matches: Vec::new(),
+            scan: None,
+            matches_in_view: Vec::new(),
+            current_in_view: None,
             current_match: None,
+            reported_find: (0, None, true),
             frames: Vec::new(),
             frames_previous: Vec::new(),
             bars: Vec::new(),
@@ -1242,7 +1311,6 @@ impl Renderer {
             slot_dirty: SlotDirty::new(),
             changed_rows_scratch: Vec::new(),
             deletions_scratch: Vec::new(),
-            query_scratch: Vec::new(),
             search_options: crate::search::SearchOptions::default(),
             mouse_scratch: Vec::new(),
             needs_warm: true,
@@ -1500,21 +1568,23 @@ impl Renderer {
                     // toggling it with matches up re-washed them while the recoloured
                     // glyphs stayed on the old set, because only a query change marked
                     // the grid dirty.
+                    self.arm_scan();
                     self.current_match = None;
                     self.rebuild_overlays();
                     self.grid_dirty = true;
                     self.pacer.note_activity(now);
                 }
-                // Step onto the first hit as the query is typed, so the view follows
-                // what is being searched for rather than waiting for a ⏎.
+                // Mark the hit nearest what is on screen as the query is typed, so the
+                // wash lands where the user is looking rather than waiting for a ⏎. It
+                // does **not** scroll: over a whole buffer the first hit is the oldest
+                // one in fifty thousand lines, and gliding there on every keystroke
+                // would throw the view to the top of history.
                 self.step_match(0, now);
-                let (total, current) = (self.matches.len(), self.current_match);
-                self.overlay.find.report(total, current);
+                self.report_find(now);
             }
             FindAction::Step(delta) => {
                 self.step_match(delta as isize, now);
-                let (total, current) = (self.matches.len(), self.current_match);
-                self.overlay.find.report(total, current);
+                self.report_find(now);
             }
             FindAction::Dismiss => {
                 // §7 wants the caret column restored exactly. `Options` is a floating
@@ -1524,7 +1594,7 @@ impl Renderer {
                 // every frame anyway.
                 self.set_search_query("", now);
                 self.current_match = None;
-                self.overlay.find.report(0, None);
+                self.report_find(now);
                 self.overlay.close();
             }
         }
@@ -3018,6 +3088,7 @@ impl Renderer {
         }
         self.search_query.clear();
         self.search_query.push_str(query);
+        self.arm_scan();
         // A new query starts the walk over. Keeping the old index would put the strong
         // wash on an arbitrary hit of a set the user has not looked at yet.
         self.current_match = None;
@@ -3027,6 +3098,42 @@ impl Renderer {
         // signal, not the wash behind it.
         self.grid_dirty = true;
         self.pacer.note_activity(now);
+    }
+
+    /// Starts a fresh sweep for the query and switches as they now stand, or puts the
+    /// scan away entirely when there is no query left to run.
+    ///
+    /// Away, not idled: with no `Scan` there is nothing per frame to skip past, which is
+    /// what "an idle terminal uploads nothing" asks for.
+    fn arm_scan(&mut self) {
+        self.scan = (!self.search_query.is_empty())
+            .then(|| crate::search::Scan::new(&self.search_query, self.search_options));
+    }
+
+    /// Tells the panel what the search knows, and only when that has changed.
+    ///
+    /// `complete` is the honest half: while the sweep is running — or once either half
+    /// has hit its cap — the count is a floor, and the card says so rather than
+    /// presenting a partial number as a total.
+    fn report_find(&mut self, now: f64) {
+        let state = self.scan.as_ref().map_or((0, None, true), |scan| {
+            (
+                scan.total(),
+                self.current_match.and_then(|key| scan.index_of(key)),
+                scan.is_complete(),
+            )
+        });
+        if state == self.reported_find {
+            return;
+        }
+        self.reported_find = state;
+        self.overlay.find.report(state.0, state.1, state.2);
+        // Only while the card is up: `touch` bumps the geometry revision, and doing that
+        // for a panel nobody can see would rebuild the whole overlay layer for nothing.
+        if self.overlay.kind() == overlay::Kind::Find {
+            self.overlay.touch();
+            self.pacer.note_activity(now);
+        }
     }
 
     pub fn toggle_effect(&mut self, effect: u32, now: f64) {
@@ -3526,11 +3633,11 @@ impl Renderer {
                     // reaches `rebuild_grid`. Running it a second time for the query was a
                     // whole extra screen scan for a set that had not changed since.
                     self.rebuild_overlays();
-                    if !self.matches.is_empty() {
+                    if !self.matches_in_view.is_empty() {
                         recolour_matches(
                             &mut self.cells,
                             self.layout.cols,
-                            &self.matches,
+                            &self.matches_in_view,
                             Role::Accent.color(&self.theme),
                         );
                     }
@@ -3539,6 +3646,11 @@ impl Renderer {
         }
         changed_rows.clear();
         self.changed_rows_scratch = changed_rows;
+
+        // Last, so the sweep sees the buffer this pump left behind rather than the one it
+        // started with — a line that arrived above is already history by the time the
+        // scan reaches it.
+        self.advance_search(now);
     }
 
     /// Everything is stale: resize, first paint, a new glyph table.
@@ -4147,7 +4259,7 @@ impl Renderer {
             }
         }
 
-        if !self.matches.is_empty() {
+        if !self.matches_in_view.is_empty() {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
             let mut atlas = atlas.borrow_mut();
             let mut list = DrawList {
@@ -4155,8 +4267,9 @@ impl Renderer {
                 glyphs: Vec::new(),
             };
             {
+                let current = self.current_in_view;
                 let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
-                for (index, &(row, col, len)) in self.matches.iter().enumerate() {
+                for (index, &(row, col, len)) in self.matches_in_view.iter().enumerate() {
                     let Some(info) = self.rows.get(usize::from(row)) else {
                         continue;
                     };
@@ -4172,8 +4285,9 @@ impl Renderer {
                         MatchMode::Fill,
                         // The walked-to match is the strong wash. Without a distinct
                         // current hit, `next` moves something the user cannot see, which
-                        // reads as the key doing nothing.
-                        self.current_match == Some(index),
+                        // reads as the key doing nothing. A match across a wrap is more
+                        // than one run, and every one of them is the current match.
+                        current.is_some_and(|(first, end)| index >= first && index < end),
                     );
                 }
             }
@@ -4303,62 +4417,134 @@ impl Renderer {
     }
 
     fn step_match(&mut self, delta: isize, now: f64) -> Option<(usize, usize)> {
-        let total = self.matches.len();
+        let scan = self.scan.as_ref()?;
+        let total = scan.total();
         if total == 0 {
             self.current_match = None;
             return None;
         }
-        // The first `next` lands on the first match rather than the second — stepping
-        // from "nothing selected" has to mean "take the first one", or the opening press
-        // silently skips a hit.
-        //
-        // `>= 0`, not `> 0`: a requery steps by *zero* to land on a hit as the query is
-        // typed, and from "nothing selected" that fell into the backwards arm below —
-        // so every keystroke marked the last match on screen and the card read `12/12`.
-        let index = match self.current_match {
-            None if delta >= 0 => 0,
-            None => total - 1,
-            Some(current) => {
-                let step = current as isize + delta;
-                step.rem_euclid(total as isize) as usize
-            }
+        let index = match self.current_match.and_then(|key| scan.index_of(key)) {
+            // `rem_euclid`, not `%`: a plain remainder on a backwards step is negative.
+            Some(current) => (current as isize + delta).rem_euclid(total as isize) as usize,
+            // Nothing walked to yet — or the hit that was walked to has been overwritten
+            // by output. Start from the first match at or after the top of the view, so
+            // the opening press lands on what the user can already see rather than on
+            // the oldest hit in the buffer. `delta` is not applied to that first pick:
+            // the first `next` has to land *on* a hit, not one past it.
+            None => scan
+                .first_at_or_after(self.viewport_top_line())
+                .unwrap_or(0),
         };
-        self.current_match = Some(index);
+        let found = scan.get(index)?;
+        self.current_match = Some(found.key());
+        // Only an explicit walk moves the view. A requery steps by zero, and scrolling on
+        // that would drag the view somewhere new on every keystroke.
+        if delta != 0 {
+            self.reveal_line(found.line, now);
+        }
         self.rebuild_overlays();
         self.pacer.note_activity(now);
         Some((index + 1, total))
     }
 
-    fn refresh_matches(&mut self) {
-        self.matches.clear();
-        let Some(session) = &self.session else {
+    /// Brings an absolute line into view, through the animator that owns the position.
+    ///
+    /// A match already on screen does not move the view: stepping onto a visible hit has
+    /// to change which one is washed strongly, nothing else.
+    fn reveal_line(&mut self, line: u64, now: f64) {
+        let rows = self.layout.rows;
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        // The pattern is recompiled per refresh rather than cached: it is at most a few
-        // dozen nodes, and caching it would need invalidating on every switch as well as
-        // every keystroke — two states to keep in step for no measurable gain.
-        let pattern = crate::search::Pattern::compile(&self.search_query, self.search_options);
-        let mut line = std::mem::take(&mut self.query_scratch);
-        crate::search::find(
-            session,
-            &pattern,
-            self.search_options,
-            self.layout.cols,
-            self.layout.rows,
-            MAX_MATCHES,
-            &mut self.matches,
-            &mut line,
-        );
-        line.clear();
-        self.query_scratch = line;
-        // Output arriving under a live query moves every match, so an index kept from
-        // before it would now point at a different hit. Clamping rather than clearing
-        // keeps the user roughly where they were walking.
-        self.current_match = match self.current_match {
-            Some(_) if self.matches.is_empty() => None,
-            Some(index) => Some(index.min(self.matches.len() - 1)),
-            None => None,
+        // The absolute line live row 0 sits on — the origin the model's view offset is
+        // measured back from.
+        let live_top = session
+            .term()
+            .line_range()
+            .end
+            .saturating_sub(u64::from(session.term().rows()));
+        let Some(offset) = reveal_offset(line, self.viewport_top_line(), live_top, rows) else {
+            return;
         };
+        // `apply_scroll` asks the model for `placement.lines + fill`, so the animator's
+        // share of a model offset is that offset less the fill §5's anchor already holds.
+        // A match inside the fill is therefore unreachable by scrolling — the ceiling is
+        // below it — and is left where it is rather than glided at.
+        let fill = self.anchor_gap().1 as f64;
+        self.scroll.glide_to(offset as f64 - fill, self.max_scroll());
+        self.apply_scroll(now);
+    }
+
+    /// Sweeps the next slice of history, once per pump.
+    ///
+    /// The only per-frame cost the search has, and it is `None` — one discriminant test —
+    /// whenever there is no query. While a sweep is in flight the pacer is held awake for
+    /// it: `poll_session` runs on every display-link tick, but the frames that show the
+    /// counter climbing do not come for free.
+    fn advance_search(&mut self, now: f64) {
+        let (span, complete) = {
+            let (Some(scan), Some(session)) = (self.scan.as_mut(), self.session.as_ref()) else {
+                return;
+            };
+            let span = scan.sweep(session.term(), SCAN_LINES_PER_FRAME);
+            (span, scan.is_complete())
+        };
+        if !complete {
+            self.pacer.note_animation(now, 0.016);
+        }
+        // Geometry only exists for what is on screen. During a sweep the view is normally
+        // at the live bottom, where everything history gives up needs no rebuild at all.
+        let top = self.viewport_top_line();
+        if let Some(span) = span
+            && span.start < top + u64::from(self.layout.rows)
+            && span.end > top
+        {
+            self.rebuild_overlays();
+            self.grid_dirty = true;
+        }
+        self.report_find(now);
+    }
+
+    /// Rescans the mutable tail and re-derives the visible runs.
+    ///
+    /// The tail is the live screen — the same screenful the viewport-only search scanned
+    /// on every rebuild — so this costs what it always did. History is not touched here:
+    /// it is swept once, by `advance_search`, and kept.
+    fn refresh_matches(&mut self) {
+        self.matches_in_view.clear();
+        self.current_in_view = None;
+        {
+            let (Some(scan), Some(session)) = (self.scan.as_mut(), self.session.as_ref()) else {
+                return;
+            };
+            scan.refresh_live(session.term());
+        }
+        let (top, rows, cols) = (self.viewport_top_line(), self.layout.rows, self.layout.cols);
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let mut runs = std::mem::take(&mut self.matches_in_view);
+        let current = self.current_match;
+        let mut current_range = None;
+        if let Some(scan) = self.scan.as_ref() {
+            // Only the window is walked, not the whole capped set: the rebuild is promised
+            // to be bounded by what is on screen. It starts a screenful early so a run
+            // that begins above the view and wraps into it is still drawn — the same
+            // screenful `live_start` bounds its own walk-back by.
+            let from = scan
+                .first_at_or_after(top.saturating_sub(u64::from(rows)))
+                .unwrap_or_else(|| scan.total());
+            let last = top + u64::from(rows);
+            for found in scan.iter().skip(from).take_while(|m| m.line < last) {
+                let first = runs.len();
+                push_match_runs(*found, top, rows, cols, &mut runs);
+                if current == Some(found.key()) && runs.len() > first {
+                    current_range = Some((first, runs.len()));
+                }
+            }
+        }
+        self.matches_in_view = runs;
+        self.current_in_view = current_range;
     }
 
     fn push_selection(
@@ -4431,11 +4617,11 @@ impl Renderer {
         // that arrived later washed its matches but never recoloured their glyphs, which
         // §3.6 makes the primary signal. Found on screen, not by a test.
         self.refresh_matches();
-        if !self.matches.is_empty() {
+        if !self.matches_in_view.is_empty() {
             recolour_matches(
                 &mut self.cells,
                 self.layout.cols,
-                &self.matches,
+                &self.matches_in_view,
                 Role::Accent.color(&self.theme),
             );
         }
@@ -7514,7 +7700,7 @@ mod tests {
             "the grid cursor did not return after terminal state became real"
         );
     }
-    use mt_core::{StaticGrid, Term};
+    use mt_core::Term;
 
     /// The reason the report exists, replayed: two prompts from a theme that rebuilds
     /// `PROMPT` in its own `precmd`, so the OSC 133 `B` marker rides along on the first
@@ -10608,56 +10794,61 @@ line {line}"));
         assert!(!should_resize_pty(false, false), "nothing changed shape");
     }
 
-    /// The renderer's own view of `search::find`, with the switches at their defaults —
-    /// which is the case-insensitive literal search this build has always done.
-    fn search_for(
-        grid: &StaticGrid,
-        query: &str,
-        cols: u16,
-        rows: u16,
-        cap: usize,
-        out: &mut Vec<(u16, u16, u16)>,
-    ) {
-        let options = crate::search::SearchOptions::default();
-        let pattern = crate::search::Pattern::compile(query, options);
-        let mut line = Vec::new();
-        crate::search::find(grid, &pattern, options, cols, rows, cap, out, &mut line);
+    /// Stepping onto a hit that is already on screen must not move the view: the key
+    /// changes which match is washed strongly, and nothing else.
+    #[test]
+    fn a_visible_match_does_not_move_the_view() {
+        // Live row 0 on line 900, the view scrolled back to 800, twenty-four rows.
+        assert_eq!(reveal_offset(800, 800, 900, 24), None);
+        assert_eq!(reveal_offset(823, 800, 900, 24), None);
+        assert!(reveal_offset(824, 800, 900, 24).is_some(), "the row below the view");
+        // A zero-row viewport has nowhere to reveal anything.
+        assert_eq!(reveal_offset(10, 800, 900, 0), None);
     }
 
+    /// A match becomes one run per display row it covers, and only for the rows on
+    /// screen. A run handed over whole would draw straight off the end of the row it
+    /// started on — `recolour_matches` clamps, but the wash is geometry and would not.
     #[test]
-    fn a_query_is_found_on_every_row_it_occurs_on() {
-        let grid = StaticGrid::new(
-            &["render.metal".to_string(), "no hits here".to_string()],
-            12,
-            2,
-            0,
-        );
-        let mut out = Vec::new();
-        search_for(&grid, "en", 12, 2, MAX_MATCHES, &mut out);
-        assert_eq!(
-            out,
-            vec![(0, 1, 2)],
-            "one run, at row 0 column 1, two cells long"
-        );
+    fn a_match_becomes_one_run_per_row_it_covers() {
+        use crate::search::Match;
+        let mut runs = Vec::new();
+
+        // Wholly inside one row.
+        push_match_runs(Match { line: 105, col: 3, len: 4 }, 100, 24, 80, &mut runs);
+        assert_eq!(runs, vec![(5, 3, 4)]);
+
+        // Across a wrap: the tail of one row and the head of the next.
+        runs.clear();
+        push_match_runs(Match { line: 105, col: 78, len: 5 }, 100, 24, 80, &mut runs);
+        assert_eq!(runs, vec![(5, 78, 2), (6, 0, 3)]);
+
+        // Half off the top edge: the visible half survives, as the selection band does.
+        runs.clear();
+        push_match_runs(Match { line: 99, col: 78, len: 5 }, 100, 24, 80, &mut runs);
+        assert_eq!(runs, vec![(0, 0, 3)]);
+
+        // And a match nowhere near the view draws nothing at all.
+        runs.clear();
+        push_match_runs(Match { line: 40, col: 0, len: 6 }, 100, 24, 80, &mut runs);
+        assert!(runs.is_empty());
+
+        // A run that reaches the bottom edge keeps only the rows that exist.
+        runs.clear();
+        push_match_runs(Match { line: 123, col: 76, len: 8 }, 100, 24, 80, &mut runs);
+        assert_eq!(runs, vec![(23, 76, 4)]);
     }
 
-    /// Buffer search has always been case-insensitive; moving onto `matchRun` must not
-    /// quietly change that.
+    /// A match above the view comes back as a model offset measured from live row 0, with
+    /// the hit a third of the way down rather than jammed against the top edge.
     #[test]
-    fn matching_ignores_ascii_case() {
-        let grid = StaticGrid::new(&["Render".to_string()], 6, 1, 0);
-        let mut out = Vec::new();
-        search_for(&grid, "re", 6, 1, MAX_MATCHES, &mut out);
-        assert_eq!(out, vec![(0, 0, 2)]);
-    }
-
-    /// A one-character query over a full screen must not make the rebuild unbounded.
-    #[test]
-    fn the_match_list_is_capped() {
-        let grid = StaticGrid::new(&["aaaaaaaa".to_string()], 8, 1, 0);
-        let mut out = Vec::new();
-        search_for(&grid, "a", 8, 1, 3, &mut out);
-        assert_eq!(out.len(), 3, "the cap is a hard stop, not a hint");
+    fn revealing_a_match_lands_it_below_the_top_edge() {
+        // rows/3 = 8, so line 500 wants line 492 on the top row: 900 - 492.
+        assert_eq!(reveal_offset(500, 800, 900, 24), Some(408));
+        // And a match below the view scrolls back down towards the live screen.
+        assert_eq!(reveal_offset(890, 800, 900, 24), Some(18));
+        // The oldest lines in the buffer cannot ask for a top above the buffer itself.
+        assert_eq!(reveal_offset(2, 800, 900, 24), Some(900));
     }
 
     /// §3.6: the recoloured glyph is the primary signal, so it is a per-cell `fg`

@@ -70,6 +70,10 @@ pub struct FindUi {
     /// Reported back by the renderer after each search, for the `n/N` counter.
     total: usize,
     current: Option<usize>,
+    /// Whether `total` is a total or a floor. The buffer search runs a slice of lines per
+    /// frame, and a count that lies while it works is worse than one admitting it is
+    /// still counting.
+    complete: bool,
     hits: Vec<(Rect, Switch)>,
     /// The card as it was last drawn, including the open curve's translate.
     ///
@@ -95,6 +99,7 @@ impl FindUi {
             options: SearchOptions::default(),
             total: 0,
             current: None,
+            complete: true,
             hits: Vec::new(),
             panel: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
         }
@@ -122,23 +127,34 @@ impl FindUi {
     pub fn opened(&mut self) {}
 
     /// The renderer's answer to the last search, for the counter.
-    pub fn report(&mut self, total: usize, current: Option<usize>) {
+    ///
+    /// `complete` is false while the scan is still walking the scrollback, and stays false
+    /// once it has hit its cap: either way `total` is a floor and the card must not
+    /// present it as a total.
+    pub fn report(&mut self, total: usize, current: Option<usize>, complete: bool) {
         self.total = total;
         self.current = current;
+        self.complete = complete;
     }
 
     /// The `1/12` the card shows. Empty while there is no query, because `0/0` beside an
     /// empty field is noise rather than information.
+    ///
+    /// While the scan is still running the number carries an ellipsis — `3/17…` reads as
+    /// "seventeen so far", which is the truth. Nothing found *yet* is `searching…`, not
+    /// `no results`: a miss reported before the buffer has been read is the one answer
+    /// that would send the user away.
     #[must_use]
     fn counter(&self) -> String {
         if self.query.is_empty() {
             return String::new();
         }
         if self.total == 0 {
-            return String::from("no results");
+            return String::from(if self.complete { "no results" } else { "searching\u{2026}" });
         }
         let at = self.current.map_or(1, |i| i + 1);
-        format!("{at}/{}", self.total)
+        let more = if self.complete { "" } else { "\u{2026}" };
+        format!("{at}/{}{more}", self.total)
     }
 
     // ---- input --------------------------------------------------------------
@@ -613,15 +629,34 @@ mod tests {
         assert_eq!(ui.counter(), "", "an empty field showed a count");
 
         ui.key(Key::Char('x'), Mods::default());
-        ui.report(0, None);
+        ui.report(0, None, true);
         assert_eq!(ui.counter(), "no results");
 
-        ui.report(12, Some(0));
+        ui.report(12, Some(0), true);
         assert_eq!(ui.counter(), "1/12", "the counter is 1-based, as the card shows");
-        ui.report(12, Some(11));
+        ui.report(12, Some(11), true);
         assert_eq!(ui.counter(), "12/12");
         // Before the first step there is no current match, and the card still shows 1/N.
-        ui.report(12, None);
+        ui.report(12, None, true);
         assert_eq!(ui.counter(), "1/12");
+    }
+
+    /// A scan over 50 000 lines takes frames to finish. What it says in the meantime is
+    /// the difference between a number and a lie: a partial count is marked as a floor,
+    /// and "nothing yet" must never be presented as "no results".
+    #[test]
+    fn a_scan_in_flight_says_it_is_still_counting() {
+        let mut ui = ui();
+        ui.key(Key::Char('x'), Mods::default());
+
+        ui.report(0, None, false);
+        assert_eq!(ui.counter(), "searching\u{2026}", "a miss was claimed mid-scan");
+
+        ui.report(3, Some(0), false);
+        assert_eq!(ui.counter(), "1/3\u{2026}", "a partial count was shown as a total");
+
+        // And once it lands, the ellipsis goes.
+        ui.report(17, Some(0), true);
+        assert_eq!(ui.counter(), "1/17");
     }
 }
