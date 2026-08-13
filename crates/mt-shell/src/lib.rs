@@ -10,6 +10,7 @@ pub mod menu;
 pub mod settings_ui;
 pub mod settings_window;
 pub mod split;
+pub mod updater;
 pub mod view;
 
 pub use app::run;

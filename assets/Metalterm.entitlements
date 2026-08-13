@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Resource access for the hardened runtime.
+
+  These are not permissions Metalterm wants. They are permissions the *programs a user
+  runs inside it* want: a terminal is the parent process, so every TCC check a child
+  makes is attributed to this bundle. Under the hardened runtime a resource is denied
+  outright unless the bundle declares it here — the user never even sees a prompt, and
+  the child just fails with a bare error it cannot explain.
+
+  The set is copied from Ghostty, verified by reading its shipped signature rather than
+  from memory; Warp declares the same seven plus sandbox app-groups it needs and we do
+  not. Deliberately absent: `com.apple.security.cs.disable-library-validation` and
+  `allow-unsigned-executable-memory`, which neither ships and which would weaken the
+  runtime for nothing — Rust needs no JIT pages, and we load no third-party dylibs.
+
+  `com.apple.security.get-task-allow` must never appear here. It permits a debugger to
+  attach, and notarization rejects any bundle carrying it.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.automation.apple-events</key><true/>
+    <key>com.apple.security.device.audio-input</key><true/>
+    <key>com.apple.security.device.camera</key><true/>
+    <key>com.apple.security.personal-information.addressbook</key><true/>
+    <key>com.apple.security.personal-information.calendars</key><true/>
+    <key>com.apple.security.personal-information.location</key><true/>
+    <key>com.apple.security.personal-information.photos-library</key><true/>
+</dict>
+</plist>

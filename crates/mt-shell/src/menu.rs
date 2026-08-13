@@ -44,6 +44,21 @@ define_class!(
             });
         }
 
+        /// Check for Updates…. Targeted explicitly for the same reason as `openSettings:`,
+        /// and one of its own: an update is about the application, so the item has to work
+        /// with no terminal window on screen at all — which is exactly the state someone is
+        /// in when they have just launched a build they suspect is old.
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            // Returns `()`, so the fallback is "the menu item did nothing" — a dead click,
+            // which is what the user already gets when a panic aborts, minus the abort (#59).
+            guard("checkForUpdates:", || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    crate::updater::check_for_updates(mtm);
+                }
+            });
+        }
+
         /// `⌘N` and New Window. Same reason as `openSettings:`: the responder chain is
         /// exactly what goes missing the moment a non-terminal window (Settings) is key,
         /// which is the one state this item most needs to survive.
@@ -86,9 +101,14 @@ define_class!(
             });
         }
 
-        /// Greys out New Tab when there is no terminal window left for a tab to join, and
-        /// Close All Windows when there is nothing to close. Every other item this target
-        /// owns is unconditional.
+        /// Greys out New Tab when there is no terminal window left for a tab to join,
+        /// Close All Windows when there is nothing to close, and Check for Updates… when
+        /// this build has no updater behind it. Every other item this target owns is
+        /// unconditional.
+        ///
+        /// Check for Updates… is the one place where greying out beats leaving enabled: an
+        /// unbundled run has no framework to load and a build with no feed has nowhere to
+        /// look, so the click cannot do anything, ever — not "might fail this time".
         ///
         /// The responder chain validates the rest by itself: an item with no target whose
         /// action nothing on the chain answers is disabled by AppKit, which is exactly
@@ -105,6 +125,9 @@ define_class!(
                 let enabled = match item.action() {
                     Some(action) if action == sel!(newTab:) || action == sel!(closeAllWindows:) => {
                         crate::app::has_terminal_window()
+                    }
+                    Some(action) if action == sel!(checkForUpdates:) => {
+                        crate::updater::available()
                     }
                     _ => true,
                 };
@@ -147,6 +170,13 @@ pub const APP: &[Item] = &[
     Item {
         title: "About Metalterm",
         selector: "orderFrontStandardAboutPanel:",
+        key: "",
+        shift: false,
+        option: false,
+    },
+    Item {
+        title: "Check for Updates…",
+        selector: "checkForUpdates:",
         key: "",
         shift: false,
         option: false,
@@ -311,6 +341,7 @@ pub const WINDOW: &[Item] = &[
 pub fn selector_of(name: &str) -> Option<Sel> {
     Some(match name {
         "orderFrontStandardAboutPanel:" => sel!(orderFrontStandardAboutPanel:),
+        "checkForUpdates:" => sel!(checkForUpdates:),
         "openSettings:" => sel!(openSettings:),
         "newWindow:" => sel!(newWindow:),
         "newTab:" => sel!(newTab:),
@@ -338,13 +369,14 @@ pub fn selector_of(name: &str) -> Option<Sel> {
 /// and it also greys those out by itself the moment no terminal is in the chain, which is
 /// what should happen while the settings window is key.
 ///
-/// The four here are the ones that must survive exactly that state: three because they
-/// belong to the application rather than to any window, and Close All Windows because a
-/// chain with no terminal on it is precisely when "close everything" still means something.
+/// The five here are the ones that must survive exactly that state: four because they
+/// belong to the application rather than to any window — an update is about the app, not
+/// about whichever window is frontmost — and Close All Windows because a chain with no
+/// terminal on it is precisely when "close everything" still means something.
 fn has_explicit_target(selector: &str) -> bool {
     matches!(
         selector,
-        "openSettings:" | "newWindow:" | "newTab:" | "closeAllWindows:"
+        "openSettings:" | "newWindow:" | "newTab:" | "closeAllWindows:" | "checkForUpdates:"
     )
 }
 

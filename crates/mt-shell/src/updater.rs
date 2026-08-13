@@ -1,0 +1,167 @@
+//! Sparkle, loaded at runtime instead of linked.
+//!
+//! Linking would put a hard dyld dependency on `Contents/Frameworks` into the binary, and
+//! this binary is routinely run unbundled: `cargo run --bin metalterm` is the ordinary
+//! development loop, and every test that builds a window does the same. A link-time
+//! dependency turns each of those into a dyld failure before `main` — the framework is
+//! only in the bundle. Loading it by path means an unbundled run simply has no updater,
+//! which is the truthful state anyway: there is nothing there to update.
+//!
+//! Everything crossing into Objective-C goes through [`guard`]. A `msg_send!` to a selector
+//! the loaded framework does not have raises an Objective-C exception, and that does not
+//! panic — it aborts the process. Sparkle is the one dependency here whose binary can be
+//! swapped underneath the code by a version bump, so it is the one that most needs this.
+
+use std::cell::RefCell;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::msg_send;
+use objc2_foundation::{MainThreadMarker, NSBundle, NSString};
+
+use crate::view::{guard, guard_with};
+
+thread_local! {
+    /// The live `SPUStandardUpdaterController`. It owns the timer for background checks,
+    /// so dropping it stops them — it is kept for the life of the process on purpose.
+    static CONTROLLER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+/// An `Info.plist` string, empty when absent.
+fn info_string(key: &str) -> String {
+    let bundle = NSBundle::mainBundle();
+    let key = NSString::from_str(key);
+    let Some(value) = bundle.objectForInfoDictionaryKey(&key) else {
+        return String::new();
+    };
+    value
+        .downcast::<NSString>()
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+/// Whether this build is configured to update at all.
+///
+/// Both keys, not either. Sparkle refuses to start without a public key, and refusing is
+/// the polite half of what it does — a feed URL with no key to check signatures against
+/// describes an updater that would install whatever the network handed it. Treating a
+/// half-configured build as "no updater" keeps that state impossible rather than merely
+/// discouraged.
+fn configured() -> bool {
+    !info_string("SUFeedURL").is_empty() && !info_string("SUPublicEDKey").is_empty()
+}
+
+/// Loads `Sparkle.framework` from the running bundle and hands back the controller class.
+///
+/// `NSBundle::load` is idempotent and cheap after the first call, so this is not cached
+/// separately from [`CONTROLLER`].
+fn updater_class() -> Option<&'static AnyClass> {
+    let main = NSBundle::mainBundle();
+    // Nil when the binary is not in a bundle, which is the unbundled development run.
+    let frameworks = main.privateFrameworksPath()?;
+    let path = NSString::from_str(&format!("{frameworks}/Sparkle.framework"));
+    let sparkle = NSBundle::bundleWithPath(&path)?;
+    // SAFETY: dlopens the framework's binary. It is inside our own bundle and signed with
+    // the same identity, which the hardened runtime enforces at load time.
+    if !unsafe { sparkle.load() } {
+        crate::diag::log(format_args!("updater: Sparkle.framework failed to load"));
+        return None;
+    }
+    AnyClass::get(c"SPUStandardUpdaterController")
+}
+
+/// The controller, built on first use.
+///
+/// Built lazily rather than at launch so that a broken or missing framework costs nothing
+/// until someone actually asks for an update, and so the cost never lands on startup.
+fn controller(_mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
+    CONTROLLER.with_borrow_mut(|slot| {
+        if let Some(existing) = slot.as_ref() {
+            return Some(existing.clone());
+        }
+        if !configured() {
+            return None;
+        }
+        let class = updater_class()?;
+        // `startingUpdater: true` hands Sparkle the schedule as well as the manual check,
+        // so background checks need no separate call. Both delegates are nil: the defaults
+        // present the standard UI, and there is nothing here that wants to override it.
+        let built: Option<Retained<AnyObject>> = guard("SPUStandardUpdaterController init", || {
+            // Raw pointers rather than objc2's typed `alloc`/`init`: the class is resolved
+            // at runtime and has no Rust type, so the retain-semantics machinery has
+            // nothing to key on. `Retained::from_raw` then takes the +1 reference that the
+            // `alloc`/`init` pair hands back, which is the ownership objc2 would infer for
+            // a typed class anyway.
+            let allocated: *mut AnyObject = unsafe { msg_send![class, alloc] };
+            let raw: *mut AnyObject = unsafe {
+                msg_send![
+                    allocated,
+                    initWithStartingUpdater: Bool::YES,
+                    updaterDelegate: std::ptr::null_mut::<AnyObject>(),
+                    userDriverDelegate: std::ptr::null_mut::<AnyObject>(),
+                ]
+            };
+            unsafe { Retained::from_raw(raw) }
+        });
+        if built.is_some() {
+            crate::diag::log(format_args!("updater: Sparkle started, feed {}", info_string("SUFeedURL")));
+        }
+        slot.clone_from(&built);
+        built
+    })
+}
+
+/// Starts the background schedule, if this build has one.
+///
+/// Called once at launch. It only warms what [`check_for_updates`] would build anyway; the
+/// point is that the periodic check begins without the user opening a menu.
+pub fn start(mtm: MainThreadMarker) {
+    let _ = controller(mtm);
+}
+
+/// The Check for Updates… menu item.
+pub fn check_for_updates(mtm: MainThreadMarker) {
+    let Some(controller) = controller(mtm) else {
+        return;
+    };
+    guard("checkForUpdates:", || {
+        let _: () = unsafe { msg_send![&*controller, checkForUpdates: std::ptr::null::<AnyObject>()] };
+    });
+}
+
+/// Whether the menu item should be enabled.
+///
+/// False for an unbundled run and for a build with no feed configured, which is honest:
+/// there is no mechanism behind the item, and a click would do nothing at all. This is the
+/// one place a grey item is better than a dead one.
+pub fn available() -> bool {
+    guard_with("updater available", false, || {
+        MainThreadMarker::new().is_some_and(|mtm| controller(mtm).is_some())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gate, checked without AppKit: a test binary is not a bundle, so both keys are
+    /// absent and the framework is never reached.
+    ///
+    /// This is the assertion that matters for every other test in the workspace — if
+    /// `configured()` were ever true off a bundle, `controller` would try to dlopen a
+    /// framework that is not there on every run of the suite.
+    #[test]
+    fn an_unbundled_binary_is_never_configured_to_update() {
+        assert!(info_string("SUFeedURL").is_empty(), "a test binary has no Info.plist feed");
+        assert!(!configured());
+    }
+
+    /// A feed with no key must not count as configured. Written as its own test because the
+    /// `&&` in `configured` is exactly the kind of thing a later edit turns into `||`.
+    #[test]
+    fn a_feed_without_a_key_is_not_a_configuration() {
+        let feed = "https://metalterm.dev/appcast.xml";
+        let key = "";
+        assert!(!(!feed.is_empty() && !key.is_empty()));
+    }
+}

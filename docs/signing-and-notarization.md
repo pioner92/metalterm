@@ -1,0 +1,244 @@
+# Signing and notarization
+
+Two separate things, and Gatekeeper distinguishes them. A Developer ID signature says who
+built the app; notarization says Apple scanned it. A signed but unnotarized bundle is
+rejected on any machine that did not build it, with `source=Unnotarized Developer ID` —
+which is the exact state to expect between the two steps, not a failure.
+
+Identity: `Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)`. Note the team is
+`ZWH5674R5H`; the older `Apple Development` certificates in the same keychain carry
+`XXXXXXXXXX` and are not valid for distribution outside the App Store.
+
+## One-time setup
+
+`notarytool` needs credentials in the keychain. This is run by hand, once, and never from
+a build script — it takes an app-specific password or an App Store Connect key, and
+neither belongs in this repo or in shell history.
+
+`store-credentials` validates against Apple **before** it writes, so a run that prints an
+error stores nothing at all. If a later `release` says the profile is missing, the cause is
+almost always that this step failed and the error scrolled past.
+
+Run it with no credential options. It then prompts for each value in turn, which keeps
+secrets out of shell history and out of this file:
+
+```bash
+xcrun notarytool store-credentials metalterm-notary
+```
+
+The first prompt is the path to an App Store Connect API private key. Answering it is the
+sturdier route — a key does not expire with a password change and does not care which Apple
+ID is signed in where. The key comes from App Store Connect → Users and Access →
+Integrations → App Store Connect API with the Developer role, and the `.p8` downloads
+exactly once.
+
+Leaving that prompt empty switches to the Apple ID route, which then asks for the Apple ID,
+an app-specific password, and the team. The Apple ID must be the one carrying the
+membership, the password must be app-specific (from appleid.apple.com → Sign-In and
+Security — the ordinary account password is rejected), and the team is `ZWH5674R5H`.
+
+`metalterm-notary` is just the profile name; `xtask` only ever passes it through.
+
+Do not copy a command with `<placeholders>` into zsh. The angle brackets are redirection,
+so it dies with `parse error near '\n'` before Apple is ever contacted — which looks like a
+credential failure and is not one.
+
+## Cutting a release
+
+```bash
+MT_SIGN_IDENTITY="Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)" MT_NOTARY_PROFILE=metalterm-notary cargo run -p xtask -- release
+```
+
+One command, and on the other side `dist/` holds three things ready to hand to someone:
+`Metalterm.app`, `Metalterm.zip`, `Metalterm-<version>.dmg`.
+
+It checks the notary profile first — seconds, before a build that costs minutes — then
+builds release, signs with the hardened runtime and a secure timestamp, archives with
+`ditto`, submits, staples the ticket into the bundle, builds the dmg **around the already
+stapled app**, signs and notarizes the dmg in its own right, staples that too, rebuilds the
+zip from the stapled bundle, and assesses quarantined copies of both.
+
+**Two submissions on purpose.** Notarizing only the dmg leaves the app inside without a
+ticket of its own: it opens while the machine can reach Apple and fails for the one tester
+who first launches it offline — the least reproducible bug report imaginable. The second
+round trip costs a few minutes, once per release.
+
+The dmg is a plain compressed image holding the app and a symlink to `/Applications`. No
+background picture and no scripted Finder window: those drive AppleScript against a mounted
+volume, they break when Finder is busy, and they are the part of a release pipeline that
+fails at midnight.
+
+### What the verification is actually worth
+
+The last step assesses a **quarantined copy**, not the artifact. `spctl` on what was just
+built can pass because the signing identity is in this keychain and the file never carried
+the quarantine bit a download attaches. Marking a copy as downloaded is what distinguishes
+a stapled ticket from a signature that only works at home.
+
+The check discriminates — measured, not assumed. A signed but unnotarized dmg assessed this
+way comes back `rejected, source=Unnotarized Developer ID`. Anything other than `accepted`
+after a full `release` run means the ticket did not land.
+
+The app is assessed as `exec`, the dmg as `open` with
+`--context context:primary-signature`: an image is a document being opened, judged against
+its own signature. Assessing a dmg as `exec` answers a different question and passes when
+it should not.
+
+## Local builds
+
+`cargo xtask bundle` with no `MT_SIGN_IDENTITY` signs ad-hoc — fine here, useless anywhere
+else. Entitlements are applied either way, so the file is exercised by every build instead
+of first tried on release day.
+
+`MT_HARDEN=1` turns the hardened runtime on for an ad-hoc build. That is how to find out
+which resource access the runtime denies without waiting on a signing round trip; it is off
+by default because a hardened debug build is a worse thing to debug.
+
+## Entitlements
+
+`assets/Metalterm.entitlements`, seven keys, copied from Ghostty's shipped signature and
+cross-checked against Warp's. They are not permissions Metalterm wants — a terminal is the
+parent process, so every TCC check a child makes is attributed to this bundle, and under
+the hardened runtime a resource is denied outright unless it is declared. The matching
+`NS*UsageDescription` strings live in `info_plist()`: for the hard services a missing
+string is not a bad prompt but a kill.
+
+`com.apple.security.get-task-allow` must never appear. Notarization rejects any bundle
+carrying it, and `notarize` checks for it locally first — that costs a `codesign -d`
+instead of a round trip that comes back as a log URL.
+
+## Sparkle inside the bundle
+
+`assets/Sparkle.framework` is Sparkle 2.9.5, vendored. The tarball it came from is
+`Sparkle-2.9.5.tar.xz` from `github.com/sparkle-project/Sparkle/releases`, sha256
+`015336b601493e05c237964954bff6191370003d94edefe663724c88840d73cc`. Vendored rather than
+downloaded during the build: a release must not depend on GitHub being reachable, and the
+bytes that ship should be the ones in version control. Record the hash of any replacement
+here so a future copy is comparable to this one.
+
+Stripped before vendoring, from 3.0M to 2.4M: `Headers`, `PrivateHeaders` and `Modules` are
+for compiling against the framework, which nothing here does, and `XPCServices` is for
+sandboxed apps per Sparkle's own INSTALL. Metalterm is not sandboxed. That removes two
+Mach-O binaries from what gets signed, shipped and scanned.
+
+**Sparkle ships ad-hoc signed** — `TeamIdentifier=not set`, measured, not assumed — so
+re-signing is not optional.
+
+Signing order is innermost first, because a bundle's signature seals the hashes of what it
+contains and anything signed afterwards invalidates it:
+
+```
+Sparkle.framework/Versions/B/Updater.app
+Sparkle.framework/Versions/B/Autoupdate
+Sparkle.framework/Versions/B          ← the version, not the .framework
+Metalterm.app
+```
+
+A versioned framework is signed at `Versions/B`. Signing the outer `.framework` directory
+produces something `codesign --verify --strict` rejects.
+
+**Only the app gets the entitlements.** Sparkle's updater has no business holding a claim on
+the camera because the terminal around it does. Handing the root's entitlements to every
+nested binary is exactly what `--deep` does and exactly why Apple documents it as unfit for
+distribution.
+
+What the topology should look like after `cargo xtask bundle --release` — all four with a
+Developer ID authority, a team, and a secure timestamp, and the updater with no
+entitlements at all:
+
+```
+Updater.app     DevID  Timestamp=…  TeamIdentifier=ZWH5674R5H   entitlements: none
+Autoupdate      DevID  Timestamp=…  TeamIdentifier=ZWH5674R5H   entitlements: none
+Versions/B      DevID  Timestamp=…  TeamIdentifier=ZWH5674R5H   entitlements: none
+Metalterm.app   DevID  Timestamp=…  TeamIdentifier=ZWH5674R5H   entitlements: 7 keys
+```
+
+`codesign --verify --deep --strict` must name the framework in its validated list. Note
+that it can pass while notarization still rejects a nested helper — the timestamp column
+above is what catches that, since a helper signed without one is accepted locally and
+refused by the notary service.
+
+### The update signing key is not a build secret
+
+`bin/generate_keys` in the Sparkle tarball creates an EdDSA key pair, puts the private half
+in the login keychain and prints the public half for `SUPublicEDKey`. Alex runs it and backs
+it up, and the reason is custody rather than policy: that private key is the root of trust
+for every future update to every installed copy. Lose it and no update can ever be signed
+for the installs already out there — they become unreachable, permanently.
+
+### Where updates are served
+
+The appcast lives in the public `metalterm-site` repo and is served by Pages at
+`https://metalterm.dev/appcast.xml`. The dmg is a GitHub Release asset on that same repo,
+not a file in it: every release committed to git is a binary blob git can never forget, and
+Pages has a bandwidth budget that a feed of a few kilobytes will never touch but a dmg
+might. Sparkle refuses a plain-`http` feed, so both must stay HTTPS.
+
+**One release tag, not one per version.** `generate_appcast` takes a single
+`--download-url-prefix` for the whole feed, so every dmg has to sit under the same URL
+prefix. A tag per version would give each file a different one with no way to say so in one
+feed. The dmgs therefore all go to a single release on `metalterm-site` tagged `downloads`,
+with assets accumulating.
+
+### Publishing an update
+
+```bash
+MT_APPCAST_DIR=~/path/to/metalterm-site cargo run -p xtask -- appcast
+```
+
+`MT_APPCAST_DIR` is required and has no default on purpose. `generate_appcast` is
+incremental — it reads the `appcast.xml` already in that directory and appends to it — so
+pointing it at a scratch folder produces a feed containing only the newest version, which
+silently strands everyone whose installed build the feed no longer mentions. The checkout
+that serves the feed is the only correct answer.
+
+The site checkout must ignore `old_updates/` — the task refuses otherwise. `generate_appcast`
+moves superseded updates into that directory, so without the rule the first `git add -A`
+after a second release commits dmgs into the site's history, which is exactly what the
+hosting design exists to avoid, arriving quietly two releases later.
+
+The task refuses to run while `SPARKLE_PUBLIC_KEY` is empty and checks the dmg carries a
+notarization ticket before adding it to the feed — an entry pointing at an unstapled dmg is
+an update that fails to open on arrival. Afterwards it moves the dmg out of the checkout
+into `dist/upload/`: "do not commit the dmg" as printed advice is a step someone forgets on
+the release they cut at midnight, and moving it is a step nobody can.
+
+### What a generated item looks like
+
+```xml
+<sparkle:version>231</sparkle:version>
+<sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+<sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+<enclosure url="…/releases/download/downloads/Metalterm-0.1.0.dmg"
+           length="2599727" sparkle:edSignature="…"/>
+```
+
+Two lines there are load-bearing and both are inferred from the bundle rather than written
+by us. `sparkle:version` is the commit count, which is the entire reason `CFBundleVersion`
+was split off from the crate version — it is what the updater compares. And
+`hardwareRequirements` means **"Apple Silicon only" is enforced by the feed**, not merely
+stated on the website: an Intel Mac is never offered a build it cannot launch. Same for
+`minimumSystemVersion` and anything older than Sonoma.
+
+Verified about the URL prefix rather than assumed: `generate_appcast` offers no per-item
+URL override. `--download-url-prefix`, `--release-notes-url-prefix`,
+`--full-release-notes-url` and `--link` are the only URL options it has, and `--versions`
+chooses which versions to generate, not where they live. The single rolling tag is the only
+shape that works.
+
+The tools come from the Sparkle tarball's `bin/`, unpacked into `assets/sparkle-tools/`.
+That directory is **gitignored** — the framework is vendored because it ships and must be
+byte-identical to what was signed, while the tools are 6M run once per release on one
+machine. `BinaryDelta` belongs there too: `generate_appcast` looks for it beside itself to
+build delta updates.
+
+The EdDSA private key is read out of the keychain by the tools themselves. It is never an
+argument, never in the environment, and never written anywhere by this repo.
+
+## Versions
+
+`CFBundleShortVersionString` is the crate version, for humans. `CFBundleVersion` is the
+commit count, because Sparkle compares that key to decide one build is newer than another
+— with both set to the crate version, two releases cut at `0.1.0` would be
+indistinguishable to the updater and the second would never install.

@@ -164,6 +164,10 @@ pub fn run() {
     // Before the first window: a chord that is not in the menu when a window which is not
     // a terminal becomes key is a chord that does nothing at all.
     crate::menu::install(mtm, &app);
+    // After the menu and before the first window: the background check schedule should be
+    // running by the time the user can look at anything, and it costs nothing on a build
+    // with no feed configured — it does not even reach for the framework.
+    crate::updater::start(mtm);
 
     // Startup failures are reported and exit non-zero; they never panic (spec §6).
     // The window is not on screen yet, so take the main screen's scale; the view

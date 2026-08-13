@@ -14,6 +14,18 @@ const BUNDLE_ID: &str = "dev.metalterm.Metalterm";
 /// and the extensionless value `CFBundleIconFile` wants.
 const ICON_NAME: &str = "Metalterm";
 
+/// Where Sparkle looks for the appcast. Served by Pages out of the public `metalterm-site`
+/// repo; the dmg it points at is a release asset on that repo rather than a file in it.
+/// Sparkle refuses a plain-`http` feed.
+const FEED_URL: &str = "https://metalterm.dev/appcast.xml";
+
+/// The public half of the EdDSA key that signs updates — paste the line `generate_keys`
+/// prints. **While this is empty the app ships with no updater at all**, by design: a feed
+/// URL with no key to check signatures against describes an updater that would install
+/// whatever the network handed it, and `mt_shell::updater` treats a half-configured build
+/// as an unconfigured one rather than trusting the operator to notice.
+const SPARKLE_PUBLIC_KEY: &str = "yM00BD3uKrSpYJ9Xfl4AKLqUVlp6lHFhoy/eXCeqYsU=";
+
 fn main() -> ExitCode {
     let task = env::args().nth(1).unwrap_or_default();
     let release = env::args().any(|a| a == "--release");
@@ -21,8 +33,10 @@ fn main() -> ExitCode {
     let result = match task.as_str() {
         "bundle" => bundle(release).map(|_| ()),
         "run" => bundle(release).and_then(|app| launch(&app)),
+        "release" => cut_release(),
+        "appcast" => appcast(),
         _ => {
-            eprintln!("usage: cargo xtask <bundle|run> [--release]");
+            eprintln!("usage: cargo xtask <bundle|run|release|appcast> [--release]");
             return ExitCode::FAILURE;
         }
     };
@@ -75,7 +89,7 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
 
     fs::copy(&exe, macos.join(APP_NAME)).map_err(|e| format!("copying the binary: {e}"))?;
     let build = build_stamp(&root);
-    fs::write(app.join("Contents/Info.plist"), info_plist(&build))
+    fs::write(app.join("Contents/Info.plist"), info_plist(&build, &build_number(&root)))
         .map_err(|e| format!("writing Info.plist: {e}"))?;
 
     let metallib = find_metallib(&root, profile)?;
@@ -83,11 +97,30 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
         .map_err(|e| format!("copying the metallib: {e}"))?;
 
     build_icon(&root, &resources)?;
+    embed_sparkle(&root, &app)?;
 
-    sign(&app)?;
+    sign(&app, &root)?;
 
     println!("xtask: bundled {} ({build})", app.display());
     Ok(app)
+}
+
+/// Everything inside the bundle carrying its own signature, innermost first.
+///
+/// Order is not a style choice. The bundle's signature seals the hashes of what it
+/// contains, so anything signed *after* it invalidates it — the updater goes first, then
+/// the framework version around it, then the app. `--deep` walks the same tree but re-signs
+/// every item with the root's entitlements instead of its own, which is why Apple documents
+/// it as unfit for distribution and why this list exists instead.
+///
+/// A versioned framework is signed at `Versions/B`, not at the `.framework` — signing the
+/// outer directory produces a signature that `codesign --verify --strict` rejects.
+fn nested_code(app: &Path) -> Vec<PathBuf> {
+    let version = app.join("Contents/Frameworks/Sparkle.framework/Versions/B");
+    if !version.is_dir() {
+        return Vec::new();
+    }
+    vec![version.join("Updater.app"), version.join("Autoupdate"), version]
 }
 
 /// Signs the bundle: with a Developer ID when one is named, ad-hoc otherwise.
@@ -95,31 +128,63 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
 /// Ad-hoc is not a release signature — Gatekeeper refuses an ad-hoc bundle on any machine
 /// but the one that built it — but an unsigned bundle gets killed outright on some
 /// configurations, so it is the right default for a local build. Set
-/// `MT_SIGN_IDENTITY="Developer ID Application: ..."` for a real one; the hardened runtime
-/// goes on with it, because notarization requires it and a bundle signed without it has to
-/// be signed again.
-fn sign(app: &Path) -> Result<(), String> {
+/// `MT_SIGN_IDENTITY="Developer ID Application: ..."` for a real one.
+///
+/// The hardened runtime goes on with a real identity, because notarization requires it and
+/// a bundle signed without it has to be signed again. `MT_HARDEN=1` turns it on for an
+/// ad-hoc build too: that is the only way to find out locally which resource access the
+/// runtime denies, without waiting on a certificate. It is off by default because a
+/// hardened debug build is a worse thing to debug.
+///
+/// Entitlements go on either way. They cost nothing on a signature that is not hardened,
+/// and applying them unconditionally means the file is exercised by every build rather
+/// than first tried on release day.
+fn sign(app: &Path, root: &Path) -> Result<(), String> {
     let identity = std::env::var("MT_SIGN_IDENTITY").unwrap_or_default();
-    let mut command = Command::new("codesign");
-    command.args(["--force", "--sign"]);
-    if identity.is_empty() {
-        command.args(["-", "--timestamp=none"]);
-    } else {
-        command.arg(&identity).args(["--options", "runtime", "--timestamp"]);
+    let harden = !identity.is_empty() || std::env::var("MT_HARDEN").is_ok_and(|v| v == "1");
+    let entitlements = root.join("assets").join(format!("{APP_NAME}.entitlements"));
+    if !entitlements.is_file() {
+        return Err(format!("no entitlements at {}", entitlements.display()));
     }
-    let status = command
-        .arg(app)
-        .status()
-        .map_err(|e| format!("codesign: {e}"))?;
-    if !status.success() {
-        return Err(format!("codesign failed with {status}"));
+
+    let mut targets = nested_code(app);
+    targets.push(app.to_path_buf());
+
+    for target in &targets {
+        let mut command = Command::new("codesign");
+        command.args(["--force", "--sign"]);
+        if identity.is_empty() {
+            command.args(["-", "--timestamp=none"]);
+        } else {
+            command.arg(&identity).arg("--timestamp");
+        }
+        if harden {
+            command.args(["--options", "runtime"]);
+        }
+        // Entitlements belong to the app and to nothing else in the bundle. Sparkle's
+        // updater has no business holding a claim on the camera because the terminal
+        // around it does — handing the root's entitlements to every nested binary is
+        // precisely the thing that makes `--deep` unsuitable for distribution.
+        if target == app {
+            command.arg("--entitlements").arg(&entitlements);
+        }
+        let status = command
+            .arg(target)
+            .status()
+            .map_err(|e| format!("codesign: {e}"))?;
+        if !status.success() {
+            return Err(format!("codesign {} failed with {status}", target.display()));
+        }
     }
+
+    let runtime = if harden { "hardened runtime on" } else { "hardened runtime off" };
     if identity.is_empty() {
         println!(
-            "xtask: ad-hoc signed — runs here only. Set MT_SIGN_IDENTITY to sign for release."
+            "xtask: ad-hoc signed, {runtime} — runs here only. \
+             Set MT_SIGN_IDENTITY to sign for release."
         );
     } else {
-        println!("xtask: signed with {identity}, hardened runtime on");
+        println!("xtask: signed with {identity}, {runtime}");
     }
     Ok(())
 }
@@ -150,6 +215,374 @@ fn build_stamp(root: &Path) -> String {
     if dirty { format!("{hash}-dirty") } else { hash }
 }
 
+/// Commit count, for `CFBundleVersion`.
+///
+/// `CFBundleShortVersionString` is the crate version and stays what a human reads.
+/// `CFBundleVersion` is what Sparkle compares to decide one build is newer than another,
+/// so it has to move on every release — with both keys set to the crate version, two
+/// releases cut at 0.1.0 would be indistinguishable to the updater and the second would
+/// never install. Commit count is monotonic on a linear history and needs no bookkeeping.
+///
+/// Falls back to `0` outside a checkout, which is deliberately the lowest possible value:
+/// a build with no history is not a build anyone should be able to update *to*.
+fn build_number(root: &Path) -> String {
+    Command::new("git")
+        .args(["rev-list", "--count", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0".to_owned())
+}
+
+/// The whole release: build, sign, notarize, staple, package, and verify — ending with a
+/// `.app`, a `.zip` and a `.dmg` that are all ready to hand to someone.
+///
+/// The credentials are not here and never will be. `xcrun notarytool store-credentials
+/// <name>` takes an App Store Connect key or an app-specific password and puts it in the
+/// keychain; that is run once, by hand. This only ever names the profile.
+///
+/// **Two submissions, deliberately.** The app is notarized and stapled first, then the dmg
+/// is built around the already-stapled app and notarized in its own right. Doing only the
+/// dmg would leave the app inside without a ticket of its own: it opens while the machine
+/// can reach Apple, and fails for the one tester who first launches it offline, which is
+/// the least reproducible bug report imaginable. The second round trip costs a few minutes
+/// once per release.
+fn cut_release() -> Result<(), String> {
+    let identity = std::env::var("MT_SIGN_IDENTITY").unwrap_or_default();
+    if identity.is_empty() {
+        return Err(
+            "release needs MT_SIGN_IDENTITY: Apple will not notarize an ad-hoc signature".into(),
+        );
+    }
+    let profile = std::env::var("MT_NOTARY_PROFILE").map_err(|_| {
+        "release needs MT_NOTARY_PROFILE, the name given to \
+         `xcrun notarytool store-credentials`"
+            .to_owned()
+    })?;
+
+    // Before the release build, not after: the credential check costs seconds and the
+    // build costs minutes, and failing in the other order means signing and archiving a
+    // bundle only to find there was never anything to submit it with.
+    check_notary_profile(&profile)?;
+
+    // Always release: notarizing a debug build wastes a round trip to Apple on a binary
+    // nobody will ship.
+    let app = bundle(true)?;
+    reject_debug_entitlement(&app)?;
+
+    let archive = app.with_extension("zip");
+    archive_bundle(&app, &archive)?;
+    submit(&archive, &profile)?;
+    // Staple the bundle, not the archive: the ticket has to travel inside what the user
+    // opens. The archive is rebuilt from the stapled bundle at the end.
+    run("xcrun", &["stapler".as_ref(), "staple".as_ref(), app.as_os_str()])?;
+
+    let dmg = make_dmg(&app)?;
+    sign_file(&dmg, &identity)?;
+    submit(&dmg, &profile)?;
+    run("xcrun", &["stapler".as_ref(), "staple".as_ref(), dmg.as_os_str()])?;
+
+    archive_bundle(&app, &archive)?;
+
+    assess_quarantined(&app, "exec")?;
+    assess_quarantined(&dmg, "open")?;
+
+    println!("xtask: release ready");
+    for artifact in [&app, &archive, &dmg] {
+        println!("  {}", artifact.display());
+    }
+    Ok(())
+}
+
+/// `ditto`, not `zip`. A bundle carries symlinks and extended attributes and `zip` flattens
+/// both — the submission then fails with a message describing the archive rather than the
+/// mistake.
+fn archive_bundle(app: &Path, archive: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(archive);
+    run("ditto", &[
+        "-c".as_ref(), "-k".as_ref(), "--sequesterRsrc".as_ref(), "--keepParent".as_ref(),
+        app.as_os_str(), archive.as_os_str(),
+    ])
+}
+
+fn submit(what: &Path, profile: &str) -> Result<(), String> {
+    run("xcrun", &[
+        "notarytool".as_ref(), "submit".as_ref(), what.as_os_str(),
+        "--keychain-profile".as_ref(), profile.as_ref(), "--wait".as_ref(),
+    ])
+}
+
+/// A compressed disk image holding the app and a symlink to `/Applications`, which is the
+/// whole of the install instructions people already know.
+///
+/// No background picture and no scripted Finder window: those need AppleScript against a
+/// mounted volume, they break when Finder is doing something else, and they are the part
+/// of a release pipeline that fails at midnight. A plain image with the two icons in it
+/// installs exactly as well.
+fn make_dmg(app: &Path) -> Result<PathBuf, String> {
+    let dist = app
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", app.display()))?;
+    let staging = dist.join("dmg-staging");
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(|e| format!("clearing {}: {e}", staging.display()))?;
+    }
+    fs::create_dir_all(&staging).map_err(|e| format!("creating {}: {e}", staging.display()))?;
+
+    // `ditto` rather than a recursive copy: the signature is sealed over the bundle
+    // including its extended attributes, and a copy that drops them is a broken signature.
+    run("ditto", &[app.as_os_str(), staging.join(format!("{APP_NAME}.app")).as_os_str()])?;
+    std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
+        .map_err(|e| format!("linking /Applications into the image: {e}"))?;
+
+    let dmg = dist.join(format!("{APP_NAME}-{}.dmg", env!("CARGO_PKG_VERSION")));
+    let _ = fs::remove_file(&dmg);
+    run("hdiutil", &[
+        "create".as_ref(), "-volname".as_ref(), APP_NAME.as_ref(),
+        "-srcfolder".as_ref(), staging.as_os_str(),
+        "-ov".as_ref(), "-fs".as_ref(), "HFS+".as_ref(),
+        "-format".as_ref(), "UDZO".as_ref(), "-quiet".as_ref(),
+        dmg.as_os_str(),
+    ])?;
+    let _ = fs::remove_dir_all(&staging);
+    Ok(dmg)
+}
+
+/// Signs a single file — the disk image. No entitlements and no hardened runtime: those
+/// describe a running process, and a dmg is not one. It still needs a signature and a
+/// timestamp, because Gatekeeper assesses the image the user double-clicks, not only the
+/// app inside it.
+fn sign_file(file: &Path, identity: &str) -> Result<(), String> {
+    run("codesign", &[
+        "--force".as_ref(), "--sign".as_ref(), identity.as_ref(), "--timestamp".as_ref(),
+        file.as_os_str(),
+    ])
+}
+
+/// Where Sparkle will fetch the dmg from. One prefix for every entry in the feed, because
+/// `generate_appcast` takes exactly one — which is why the dmgs go to a **single** release
+/// whose tag never changes, assets accumulating, rather than to a release per version.
+///
+/// A tag per version would give each file a different URL prefix and no way to express that
+/// in one feed. The alternative, serving the dmgs from Pages, would put a permanent binary
+/// in the site's git history on every release. This keeps the prefix stable and the
+/// binaries out of git.
+const DOWNLOAD_URL_PREFIX: &str =
+    "https://github.com/pioner92/metalterm-site/releases/download/downloads/";
+
+/// Adds the freshly released dmg to the appcast.
+///
+/// `generate_appcast` is incremental: it reads the `appcast.xml` already in the archives
+/// directory, keeps its entries, and appends. That is why the directory has to be the
+/// checkout of the site that serves the feed rather than a scratch folder — running it
+/// against an empty directory produces a feed containing only the newest version, which
+/// silently strands every user whose installed build the feed no longer mentions.
+///
+/// The EdDSA private key is read from the keychain by the tool itself. It is never handled
+/// here, never passed as an argument, and never written anywhere.
+fn appcast() -> Result<(), String> {
+    if SPARKLE_PUBLIC_KEY.is_empty() {
+        return Err("SPARKLE_PUBLIC_KEY in xtask is empty, so the shipped app has no way to \
+                    check what this would sign. Run assets/sparkle-tools/generate_keys, put \
+                    the public key in that constant, and cut a release with it"
+            .into());
+    }
+    let archives = std::env::var("MT_APPCAST_DIR").map_err(|_| {
+        "appcast needs MT_APPCAST_DIR — the checkout of metalterm-site that holds \
+         appcast.xml. Pointing it at an empty directory would drop every older version \
+         out of the feed"
+            .to_owned()
+    })?;
+    let archives = PathBuf::from(archives);
+    if !archives.is_dir() {
+        return Err(format!("{} is not a directory", archives.display()));
+    }
+
+    let root = workspace_root();
+    let dmg = root
+        .join("dist")
+        .join(format!("{APP_NAME}-{}.dmg", env!("CARGO_PKG_VERSION")));
+    if !dmg.is_file() {
+        return Err(format!("no {} — run `cargo xtask release` first", dmg.display()));
+    }
+    // A feed entry pointing at an unstapled dmg is an update that fails to open on the
+    // machine it lands on. Cheaper to catch here than in a tester's bug report.
+    run("xcrun", &["stapler".as_ref(), "validate".as_ref(), dmg.as_os_str()])
+        .map_err(|e| format!("the dmg carries no notarization ticket: {e}"))?;
+
+    require_ignored(&archives, "old_updates/")?;
+
+    let staged = archives.join(dmg.file_name().unwrap_or_default());
+    run("ditto", &[dmg.as_os_str(), staged.as_os_str()])?;
+
+    // Not in git, unlike the framework: the framework ships and has to be byte-identical
+    // to what was signed, while these are 6M of tooling run once per release on one
+    // machine. Unpack the Sparkle tarball's `bin/` here.
+    let tool = root.join("assets/sparkle-tools/generate_appcast");
+    if !tool.is_file() {
+        return Err(format!(
+            "no generate_appcast at {} — copy the Sparkle tarball's bin/ into \
+             assets/sparkle-tools (it is gitignored)",
+            tool.display()
+        ));
+    }
+    run(tool.to_string_lossy().as_ref(), &[
+        "--download-url-prefix".as_ref(), DOWNLOAD_URL_PREFIX.as_ref(),
+        "--link".as_ref(), "https://metalterm.dev".as_ref(),
+        archives.as_os_str(),
+    ])?;
+
+    // Copy the dmg somewhere it can be uploaded from, then take it back out of the site
+    // checkout. "Do not commit the dmg" printed as advice is a step someone forgets on the
+    // release they cut at midnight; removing it is a step nobody can.
+    let upload = root.join("dist").join("upload");
+    fs::create_dir_all(&upload).map_err(|e| format!("creating {}: {e}", upload.display()))?;
+    let ready = upload.join(dmg.file_name().unwrap_or_default());
+    let _ = fs::remove_file(&ready);
+    fs::rename(&staged, &ready).map_err(|e| format!("moving the dmg out of the checkout: {e}"))?;
+
+    println!("xtask: appcast updated in {}", archives.display());
+    println!("  1. upload {} to the `downloads` release on metalterm-site", ready.display());
+    println!("  2. commit appcast.xml — the dmg is no longer in the checkout");
+    Ok(())
+}
+
+/// Refuses to write into a git checkout that would swallow what we are about to create.
+///
+/// `generate_appcast` moves superseded updates into `old_updates/` inside the archives
+/// directory, and that directory is a checkout of the site. Without an ignore rule the
+/// first `git add -A` after a second release commits dmgs into the site's history — which
+/// is the exact outcome the whole hosting design exists to avoid, arriving quietly two
+/// releases later.
+///
+/// Silent when the directory is not a git checkout: then there is no history to pollute.
+fn require_ignored(dir: &Path, entry: &str) -> Result<(), String> {
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !inside {
+        return Ok(());
+    }
+    let ignored = Command::new("git")
+        .args(["check-ignore", "-q", entry])
+        .current_dir(dir)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ignored {
+        return Ok(());
+    }
+    Err(format!(
+        "{} does not ignore {entry}, and generate_appcast will put superseded dmgs there. \
+         Add a line `{entry}` to its .gitignore first",
+        dir.display()
+    ))
+}
+
+/// Asks Apple whether the stored profile actually works, using the cheapest call that
+/// exercises it end to end.
+///
+/// `history` is the whole point: a keychain item existing proves only that something was
+/// written under that name. `store-credentials` validates before it saves, so a profile
+/// that exists is usually good — but a revoked key or an expired app-specific password
+/// leaves an item behind that fails at submit time, after the build.
+fn check_notary_profile(profile: &str) -> Result<(), String> {
+    let out = Command::new("xcrun")
+        .args(["notarytool", "history", "--keychain-profile", profile])
+        .output()
+        .map_err(|e| format!("xcrun notarytool: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&out.stderr);
+    let detail = if detail.trim().is_empty() {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else {
+        detail.into_owned()
+    };
+    Err(format!(
+        "the notary profile {profile:?} does not work:\n{}\n\
+         Create it with `xcrun notarytool store-credentials {profile}` — it validates \
+         against Apple before saving, so if it printed an error nothing was stored.",
+        detail.trim()
+    ))
+}
+
+/// Notarization rejects any bundle carrying `get-task-allow`, the entitlement that lets a
+/// debugger attach. Catching it here costs a `codesign -d`; catching it at Apple costs the
+/// round trip and returns a log URL instead of a sentence.
+fn reject_debug_entitlement(app: &Path) -> Result<(), String> {
+    let out = Command::new("codesign")
+        .args(["-d", "--entitlements", "-", "--xml"])
+        .arg(app)
+        .output()
+        .map_err(|e| format!("codesign -d: {e}"))?;
+    let entitlements = String::from_utf8_lossy(&out.stdout);
+    if entitlements.contains("com.apple.security.get-task-allow") {
+        return Err(
+            "the bundle carries com.apple.security.get-task-allow; notarization rejects it".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Assesses a *quarantined copy*, because that is the only thing the check on the build
+/// machine and the check on a tester's machine have in common.
+///
+/// `spctl` on what we just built can pass for reasons that do not travel: the signing
+/// identity is in this keychain, and the file never carried the quarantine bit that a
+/// download attaches. Copying it, marking it downloaded, and assessing that is what
+/// distinguishes a stapled ticket from a signature that only works at home.
+///
+/// `kind` is `exec` for the app and `open` for the disk image — an image is assessed as a
+/// document being opened, and against its own signature rather than whatever is inside it,
+/// which is what `--context context:primary-signature` selects. Assessing a dmg as `exec`
+/// answers a different question and passes when it should not.
+fn assess_quarantined(what: &Path, kind: &str) -> Result<(), String> {
+    let name = what.file_name().unwrap_or_default().to_string_lossy();
+    let copy = what.with_file_name(format!("quarantine-check-{name}"));
+    let is_dir = what.is_dir();
+    let clear = |p: &Path| {
+        let _ = if is_dir { fs::remove_dir_all(p) } else { fs::remove_file(p) };
+    };
+    clear(&copy);
+
+    run("ditto", &[what.as_os_str(), copy.as_os_str()])?;
+    run("xattr", &[
+        "-w".as_ref(), "com.apple.quarantine".as_ref(), "0081;00000000;xtask;".as_ref(),
+        copy.as_os_str(),
+    ])?;
+
+    let mut args: Vec<&std::ffi::OsStr> =
+        vec!["-a".as_ref(), "-vvv".as_ref(), "-t".as_ref(), kind.as_ref()];
+    if kind == "open" {
+        let context: [&std::ffi::OsStr; 2] =
+            ["--context".as_ref(), "context:primary-signature".as_ref()];
+        args.extend(context);
+    }
+    args.push(copy.as_os_str());
+    let assessed = run("spctl", &args);
+
+    clear(&copy);
+    assessed.map_err(|e| format!("a quarantined copy of {name} was rejected: {e}"))
+}
+
+fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} failed with {status}"))
+    }
+}
+
 /// `build.rs` writes the metallib into `mt-gpu`'s `OUT_DIR`, whose hash we do not know
 /// here. Search for it rather than guessing.
 fn find_metallib(root: &Path, profile: &str) -> Result<PathBuf, String> {
@@ -174,6 +607,40 @@ fn find_metallib(root: &Path, profile: &str) -> Result<PathBuf, String> {
     found
         .map(|(p, _)| p)
         .ok_or_else(|| format!("no default.metallib under {}", build_dir.display()))
+}
+
+/// Copies the vendored Sparkle framework into `Contents/Frameworks`.
+///
+/// `ditto`, not a recursive copy: a framework is held together by symlinks —
+/// `Sparkle -> Versions/Current/Sparkle`, `Current -> B` — and a copy that resolves them
+/// into duplicate files produces a bundle that loads and a signature that does not verify.
+///
+/// The vendored copy is already stripped of `Headers`, `PrivateHeaders`, `Modules` and
+/// `XPCServices`. The first three are for compiling against it, which nothing here does;
+/// the XPC services are for sandboxed apps, per Sparkle's own INSTALL, and Metalterm is not
+/// sandboxed. That is 648K and two Mach-O binaries not shipped, not signed, and not scanned
+/// by the notary service.
+///
+/// Vendored rather than downloaded at build time: a release must not depend on GitHub being
+/// reachable, and the exact bytes that ship should be the ones in version control.
+fn embed_sparkle(root: &Path, app: &Path) -> Result<(), String> {
+    let source = root.join("assets/Sparkle.framework");
+    if !source.is_dir() {
+        return Err(format!("no Sparkle framework at {}", source.display()));
+    }
+    let frameworks = app.join("Contents/Frameworks");
+    fs::create_dir_all(&frameworks)
+        .map_err(|e| format!("creating {}: {e}", frameworks.display()))?;
+
+    let status = Command::new("ditto")
+        .arg(&source)
+        .arg(frameworks.join("Sparkle.framework"))
+        .status()
+        .map_err(|e| format!("ditto: {e}"))?;
+    if !status.success() {
+        return Err(format!("copying Sparkle failed with {status}"));
+    }
+    Ok(())
 }
 
 /// Compile the iconset into the bundle. Hard-errors like the metallib copy does: a
@@ -223,7 +690,42 @@ fn launch(app: &Path) -> Result<(), String> {
     }
 }
 
-fn info_plist(build: &str) -> String {
+/// The strings macOS shows when a program *inside* Metalterm asks for something guarded.
+///
+/// A terminal is the parent process, so the prompt names this bundle, not the command the
+/// user actually ran — "Metalterm would like to use the microphone" is baffling on its
+/// own. Ghostty and Warp both solve it the same way, by saying a program inside the
+/// terminal is asking, and that phrasing is copied here for the same reason.
+///
+/// For the hard services (microphone, camera, contacts, calendars, photos) a missing
+/// string is not a bad prompt but a kill: the OS terminates the process rather than
+/// prompt without one. Documents, Desktop and Downloads are deliberately absent — neither
+/// Ghostty nor Warp declares them, and macOS presents its own prompt for those.
+fn usage_descriptions() -> String {
+    [
+        ("NSAppleEventsUsageDescription", "use AppleScript"),
+        ("NSBluetoothAlwaysUsageDescription", "use Bluetooth"),
+        ("NSCalendarsFullAccessUsageDescription", "access your calendar"),
+        ("NSCalendarsUsageDescription", "access your calendar"),
+        ("NSCameraUsageDescription", "use the camera"),
+        ("NSContactsUsageDescription", "access your contacts"),
+        ("NSLocalNetworkUsageDescription", "access the local network"),
+        ("NSLocationUsageDescription", "access your location"),
+        ("NSMicrophoneUsageDescription", "use your microphone"),
+        ("NSPhotoLibraryUsageDescription", "access your photo library"),
+        ("NSRemindersFullAccessUsageDescription", "access your reminders"),
+        ("NSRemindersUsageDescription", "access your reminders"),
+        ("NSSpeechRecognitionUsageDescription", "use speech recognition"),
+        ("NSSystemAdministrationUsageDescription", "have elevated privileges"),
+    ]
+    .iter()
+    .map(|(key, what)| {
+        format!("    <key>{key}</key><string>A program running in {APP_NAME} wants to {what}.</string>\n")
+    })
+    .collect()
+}
+
+fn info_plist(build: &str, number: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -236,15 +738,35 @@ fn info_plist(build: &str) -> String {
     <key>CFBundleIconFile</key><string>{ICON_NAME}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>{version}</string>
-    <key>CFBundleVersion</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{number}</string>
     <key>MTBuildCommit</key><string>{build}</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-</dict>
+{sparkle}{usage}</dict>
 </plist>
 "#,
         version = env!("CARGO_PKG_VERSION"),
-        build = build
+        build = build,
+        number = number,
+        sparkle = sparkle_keys(),
+        usage = usage_descriptions()
+    )
+}
+
+/// Sparkle's keys, emitted only when there is a public key to check signatures against.
+///
+/// All or nothing, and never the feed alone: `mt_shell::updater` requires both keys before
+/// it will so much as load the framework, so a plist carrying a feed and no key would
+/// describe an updater that never runs. Better to emit neither and have the menu item grey
+/// itself out honestly.
+fn sparkle_keys() -> String {
+    if SPARKLE_PUBLIC_KEY.is_empty() {
+        return String::new();
+    }
+    format!(
+        "    <key>SUFeedURL</key><string>{FEED_URL}</string>\n\
+             <key>SUPublicEDKey</key><string>{SPARKLE_PUBLIC_KEY}</string>\n\
+             <key>SUEnableAutomaticChecks</key><true/>\n"
     )
 }

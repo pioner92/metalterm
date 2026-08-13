@@ -10,3 +10,7 @@
 # beside them are versioned; the megabytes are not.
 /docs/handoff/*/media/*
 !/docs/handoff/*/media/README.md
+
+# Sparkle release tools: 6M of binaries used once per release on one machine, and
+# never shipped. Unpack them here from the Sparkle tarball (see docs/signing-and-notarization.md).
+/assets/sparkle-tools/
