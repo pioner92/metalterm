@@ -406,7 +406,21 @@ pub(crate) fn open_tab(parent: &NSWindow) {
     window.makeFirstResponder(Some(&view));
     parent.addTabbedWindow_ordered(&window, NSWindowOrderingMode::Above);
     window.makeKeyAndOrderFront(None);
-    view.start_clock();
+    // A new tab opens where the tab it came from is, the same as a new pane does. Read
+    // from the parent window's own pane, before this one's shell starts.
+    // The first responder, not the content view: in a split window the content view is an
+    // `NSSplitView` and the downcast would quietly fail, leaving the new tab in `/` with
+    // nothing to show for it.
+    let inherited = parent
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .or_else(|| {
+            parent
+                .contentView()
+                .and_then(|content| content.downcast::<TerminalView>().ok())
+        })
+        .and_then(|pane| pane.session_cwd());
+    view.start_clock_in(inherited.as_deref().map(std::path::Path::new));
     view.start_display_link();
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
 }

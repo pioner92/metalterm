@@ -1360,7 +1360,10 @@ impl TerminalView {
         // that happens to agree at n = 2.
         even_dividers(&split);
         window.makeFirstResponder(Some(&second));
-        second.start_clock();
+        // The new pane opens where this one is, which is what every terminal it competes
+        // with does. Read before the new session starts, from this pane's OSC 7 state.
+        let inherited = self.session_cwd();
+        second.start_clock_in(inherited.as_deref().map(std::path::Path::new));
         second.start_display_link();
     }
 
@@ -2501,14 +2504,32 @@ impl TerminalView {
     /// Starts the animation clock, so the epoch is the first visible frame rather than
     /// process start.
     pub fn start_clock(&self) {
+        self.start_clock_in(None);
+    }
+
+    /// As [`Self::start_clock`], with the directory the new shell should start in.
+    ///
+    /// `None` keeps the process's own directory, which for a bundle launched from Finder
+    /// is `/` — the reason every new pane used to open there no matter where its parent
+    /// was. The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current.
+    pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.start_clock(now);
         renderer.motion_enabled = !reduce_motion();
         renderer.pacer.note_activity(now);
         drop(renderer);
-        self.ivars().renderer.borrow_mut().start_session();
+        self.ivars().renderer.borrow_mut().start_session_in(cwd);
         self.start_model_pump();
+    }
+
+    /// Where this pane's shell currently is, for a new pane to inherit.
+    pub fn session_cwd(&self) -> Option<String> {
+        self.ivars()
+            .renderer
+            .borrow()
+            .session_cwd()
+            .map(str::to_owned)
     }
 
     /// A presentation-independent main-runloop pump. CADisplayLink stops when a window
@@ -2540,9 +2561,19 @@ impl TerminalView {
             self.ivars().model_pump_started.set(false);
             return;
         }
+        // The pane count is read before the borrow: `panes_in_window` walks the view tree,
+        // and doing that with the renderer borrowed is how this file has re-entered itself
+        // before.
+        let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
         {
+            let now = current_time();
             let mut renderer = self.ivars().renderer.borrow_mut();
-            renderer.poll_session(current_time());
+            renderer.poll_session(now);
+            // Only a change wakes the pacer — an unfocused pane whose caret is parked and
+            // still has no reason to hold frames open.
+            if renderer.set_pane_focused(owns_caret, now) {
+                renderer.pacer.wake_once(now);
+            }
             self.close_if_child_exited(&renderer);
         }
         self.sync_window_title();
@@ -3136,9 +3167,6 @@ fn wants_mouse_moved(panel_open: bool, hover_armed: bool) -> bool {
 /// looked the way it looks since the first release and nothing here may change it — and an
 /// unfocused *window* is the pacer's business (`pacer.set_key`), not this function's.
 ///
-/// Unused until the renderer can be told: the setter is reported in the W2-34 report rather
-/// than added here, because `crates/mt-gpu` is another agent's this session.
-#[allow(dead_code)]
 fn pane_owns_caret(is_key_pane: bool, pane_count: usize) -> bool {
     pane_count <= 1 || is_key_pane
 }
