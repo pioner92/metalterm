@@ -65,17 +65,61 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
-/// Wraps a closure so a panic can never unwind across the Objective-C boundary
-/// (spec §6). A panic here is a bug, but tearing down the ObjC runtime mid-callback
-/// turns a bug into an unexplainable crash.
+/// Panics and Objective-C exceptions [`guard`] has swallowed since the process started.
+///
+/// `guard` keeps the app alive through a bug at the ObjC boundary, which is also what
+/// makes such a bug invisible: nothing crashes, and a test that only looks at the view
+/// tree afterwards sees one that looks right. This counter is what makes it visible, and
+/// `tests/pane_lifecycle.rs` asserts it stays at zero — so the next regression in a
+/// guarded callback fails a test rather than someone's terminal.
+static GUARD_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`GUARD_FAILURES`]. Zero is the only healthy value.
+pub fn guard_failures() -> u64 {
+    GUARD_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Wraps a closure so nothing can unwind across the Objective-C boundary (spec §6).
+/// A panic here is a bug, but tearing down the ObjC runtime mid-callback turns a bug
+/// into an unexplainable crash.
+///
+/// Both kinds of unwind are caught, and the Objective-C one is caught *inside* the Rust
+/// one deliberately. An `NSException` is not a Rust panic, so `catch_unwind` cannot
+/// handle it: it reaches `__rust_foreign_exception`, which aborts and takes the name and
+/// reason with it. Two `⌘D` crash reports looked exactly like that — a complete stack
+/// ending in `abort`, and nothing whatsoever about the cause. `objc2::exception::catch`
+/// still holds the exception, so the reason gets printed.
+///
+/// Swallowing an AppKit exception is not as good as never raising one: it unwinds out of
+/// the middle of an AppKit method and leaves whatever that method was updating half-done.
+/// It is still the better of the two outcomes available here — the alternative is not "no
+/// exception", it is losing every pane in the process. The raise is the bug to fix; this
+/// is the net under it, and it says so out loud.
 ///
 /// The payload is logged, not just the callback name: swallowing the message is what
 /// turns "a bug" into "an unexplainable bug". The default panic hook has already
 /// printed the location and, when `RUST_BACKTRACE` is set, the trace.
 pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(v) => v,
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        objc2::exception::catch(std::panic::AssertUnwindSafe(f))
+    }));
+    match caught {
+        Ok(Ok(v)) => v,
+        // `None` is `@throw nil`, which AppKit does not do — but it is representable.
+        Ok(Err(exception)) => {
+            GUARD_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match exception {
+                Some(exception) => eprintln!(
+                    "mt-shell: Objective-C {exception:?}, raised in {what}, swallowed at the boundary"
+                ),
+                None => eprintln!(
+                    "mt-shell: nil Objective-C exception in {what}, swallowed at the boundary"
+                ),
+            }
+            T::default()
+        }
         Err(payload) => {
+            GUARD_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
                 "mt-shell: panic in {what}, swallowed at the ObjC boundary: {}",
                 panic_message(payload.as_ref())
@@ -1124,7 +1168,21 @@ impl TerminalView {
         let now = current_time();
         renderer.pacer.note_activity(now);
 
-        if self.inLiveResize() {
+        // A drawable may be taken here only while the display link is down, which is the
+        // state `viewWillStartLiveResize` puts the view in on purpose. `CAMetalDisplayLink`
+        // owns drawable acquisition (see `configure_layer`), and going behind it raises
+        // `CAMetalLayerInvalidOperation`, "-nextDrawable should not be called when using
+        // CAMetalDisplayLink". That is an Objective-C exception, so it does not panic and
+        // land in `guard` — it unwinds into `catch_unwind`, which cannot catch a foreign
+        // exception and aborts the process. 7be6630 drew here on every geometry change and
+        // took the app down on the first `⌘D`; `tests/pane_lifecycle.rs` is the test that
+        // now fails instead.
+        //
+        // The link being down is the real precondition, so it is what gets asked. Reading
+        // it off `inLiveResize()` was only ever true by the pairing those two callbacks
+        // keep, and a broken pairing should cost a missed frame, not the process.
+        let link_down = iv.link.borrow().is_none();
+        if self.inLiveResize() && link_down {
             // With the link down this is the only `poll_session` left, and the live
             // SIGWINCH a full-screen program gets is inert without it: the child writes
             // its repaint and nobody reads it until the drag ends.
@@ -1135,19 +1193,6 @@ impl TerminalView {
                 renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
                 iv.submitted.set(iv.submitted.get() + 1);
             }
-        } else if let Some(cpu_start) = renderer.prepare_frame(now, 0.0)
-            && let Some(drawable) = iv.layer.nextDrawable()
-        {
-            // A geometry change outside a drag — a split opening, a pane closing, a
-            // programmatic frame — leaves the layer at its new size with the *old* frame
-            // still in it, and Core Animation fits that texture to the new bounds until
-            // something presents a new one. Measured off a screen recording of ⌘D and ⌘W:
-            // for exactly two frames the surviving pane drew 30 rows at 13.0 px instead of
-            // 25 at 15.7 — its own content at 0.83 scale — squeezed when the split opened
-            // and stretched when it closed. Drawing one frame here, in the same runloop
-            // turn as the resize, is what removes the wrong-sized flash.
-            renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::OnCommandBuffer);
-            iv.submitted.set(iv.submitted.get() + 1);
         }
         drop(renderer);
 

@@ -15,3 +15,9 @@ objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }
 objc2-quartz-core = { workspace = true }
 objc2-core-graphics = "0.3"
+
+# AppKit is main-thread only and libtest runs each `#[test]` on a spawned thread, where
+# `MainThreadMarker::new()` is `None`. `harness = false` puts the test in `main`.
+[[test]]
+name = "pane_lifecycle"
+harness = false

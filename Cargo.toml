@@ -21,7 +21,10 @@ mt-atlas = { path = "crates/mt-atlas" }
 mt-gpu = { path = "crates/mt-gpu" }
 mt-shell = { path = "crates/mt-shell" }
 
-objc2 = "0.6"
+# `exception`: an Objective-C exception reaching `catch_unwind` is not a Rust panic, so
+# it lands in `__rust_foreign_exception`, which aborts and takes the name and reason with
+# it — a crash report with a full stack and no cause. `view::guard` catches it instead.
+objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = "0.3"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
