@@ -281,6 +281,82 @@ pub(crate) struct HistoryLine {
     pub(crate) wrapped: bool,
 }
 
+/// One line of the buffer, borrowed where it sits — a history line or a live row.
+///
+/// Borrowed rather than built: the two consumers are a copy of a selection taller than
+/// the window and a search over the whole scrollback, and both walk thousands of lines.
+/// A `String` per line there is an allocation per line of history; this is a slice of
+/// what is already in memory, and both writers below append into a buffer the caller
+/// keeps and reuses.
+pub struct LineRef<'a> {
+    cells: &'a [Cell],
+    marks: Option<&'a [Marks]>,
+    wrapped: bool,
+}
+
+impl LineRef<'_> {
+    /// How many columns this line actually stores.
+    ///
+    /// Not the grid width: a history line was trimmed of its blank tail on the way in,
+    /// so a one-word line in a 200-column window stores one word. Reading past this is
+    /// blank, not out of range.
+    #[must_use]
+    pub fn len(&self) -> u16 {
+        self.cells.len().min(usize::from(u16::MAX)) as u16
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Whether the logical line continues on the next one — a wrap rather than a line
+    /// the program ended. What tells a copy to join the two instead of putting a newline
+    /// between them.
+    #[must_use]
+    pub fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    /// **Appends** columns `[from_col, to_col)` as text, trailing blanks trimmed.
+    ///
+    /// Appends rather than clears so a caller can join several lines into one buffer.
+    /// Combining marks ride with their base character, and a continuation column emits
+    /// nothing at all: its placeholder space would put a gap after every CJK glyph in the
+    /// pasted text.
+    pub fn write_text(&self, from_col: u16, to_col: u16, out: &mut String) {
+        let start = out.len();
+        let to = usize::from(to_col).min(self.cells.len());
+        for i in usize::from(from_col)..to {
+            let cell = self.cells[i];
+            if cell.flags & flags::WIDE_TRAIL != 0 {
+                continue;
+            }
+            out.push(cell.ch);
+            if let Some(marks) = self.marks.and_then(|m| m.get(i)) {
+                out.extend(marks.iter().take_while(|c| **c != '\0'));
+            }
+        }
+        while out.len() > start && out.ends_with(' ') {
+            out.pop();
+        }
+    }
+
+    /// **Appends** columns `[from_col, to_col)` as exactly one `char` per column, blank
+    /// past the end of the line.
+    ///
+    /// The other shape on purpose: an index into what this writes is a grid column, which
+    /// is what a search needs to say *where* it matched. [`Self::write_text`] cannot
+    /// answer that — it drops continuation columns and folds combining marks in, so its
+    /// offsets are text offsets.
+    pub fn write_chars(&self, from_col: u16, to_col: u16, out: &mut Vec<char>) {
+        out.extend(
+            (from_col..to_col)
+                .map(|col| self.cells.get(usize::from(col)).map_or(' ', |cell| cell.ch)),
+        );
+    }
+}
+
 /// What a rewrap tells its caller.
 pub struct Reflowed {
     pub map: ReflowMap,
@@ -930,6 +1006,39 @@ impl Screen {
     /// Lines of history kept.
     pub fn scrollback_len(&self) -> usize {
         self.history.len()
+    }
+
+    /// One line of the buffer, history and live grid under a single index: 0 is the
+    /// oldest line still in history and [`Self::scrollback_len`] is live row 0.
+    ///
+    /// The view offset is deliberately not applied. This numbering describes what the
+    /// buffer *holds*, not what is on screen, which is what makes it stable while the
+    /// user scrolls — [`Term::absolute_line`](crate::Term::absolute_line) is the same
+    /// index shifted onto the terminal's absolute lines.
+    ///
+    /// `None` past the last live row, which is the end of the buffer. `O(1)`: a
+    /// comparison and either a `VecDeque` index or a slice offset, with no allocation
+    /// and nothing copied.
+    #[must_use]
+    pub fn line(&self, index: usize) -> Option<LineRef<'_>> {
+        if let Some(line) = self.history.get(index) {
+            return Some(LineRef {
+                cells: &line.cells,
+                marks: line.marks.as_deref(),
+                wrapped: line.wrapped,
+            });
+        }
+        let row = index - self.history.len();
+        if row >= usize::from(self.rows) {
+            return None;
+        }
+        let stride = usize::from(self.cols);
+        let at = row * stride;
+        Some(LineRef {
+            cells: &self.cells[at..at + stride],
+            marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
+            wrapped: self.wrapped[row],
+        })
     }
 
     /// Whether the top of the live screen still continues the last line of history.
