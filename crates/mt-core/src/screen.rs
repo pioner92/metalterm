@@ -647,10 +647,14 @@ impl Screen {
                 }
                 row - n
             } else {
-                if row + n > bottom {
+                // Saturating like its sibling three lines up. `row + n` overflows a `u16`
+                // only at grid sizes the shipping UI cannot reach — the fuzzer's wild ones
+                // do — but the two halves of one decision reading differently is how a
+                // debug panic hides in a release build until someone resizes oddly.
+                if row.saturating_add(n) > bottom {
                     return false;
                 }
-                row + n
+                row.saturating_add(n)
             };
             candidate.deletion.row = moved;
             candidate.index = usize::from(moved) * cols + usize::from(candidate.deletion.col);
