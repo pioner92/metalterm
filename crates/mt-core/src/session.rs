@@ -914,14 +914,21 @@ mod tests {
             pump_until(&mut session, "mt-idle-probe", Duration::from_secs(20)),
             "the shell never reached a prompt"
         );
+        // Polled rather than sampled once, for the same reason the running case below is:
+        // the integration's hooks hold the foreground for a few milliseconds after a
+        // command, so a single read taken at the wrong instant sees a helper and not the
+        // idle shell. Under a loaded machine that instant is easy to hit.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut idle = false;
+        while Instant::now() < deadline && !idle {
+            session.pump(1000);
+            idle = !session.has_foreground_command()
+                && session.foreground_process_name().as_deref() == Some("zsh");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
-            !session.has_foreground_command(),
-            "a shell waiting at its prompt was reported as a running command"
-        );
-        assert_eq!(
-            session.foreground_process_name().as_deref(),
-            Some("zsh"),
-            "the foreground program at a prompt is the shell itself"
+            idle,
+            "the shell never settled at its prompt as its own foreground process"
         );
 
         // Now something that holds the terminal for longer than this test takes.
