@@ -1747,6 +1747,55 @@ impl TerminalView {
             return;
         }
 
+        // Shift+PageUp/PageDown page this terminal's own scrollback; ⌘Home/⌘End jump to
+        // an edge of it. Plain PageUp/PageDown/Home/End are untouched — they fall through
+        // to `encode_with_cursor_mode` below exactly as before, still headed for the
+        // child through `named_key_sequence`.
+        //
+        // A program running the mouse gets the same deference the wheel already gives it
+        // in `scrollWheel:` above — the terminal's own history is not what a
+        // mouse-tracking full-screen program wants moved. This falls through rather than
+        // returning, so the chord still reaches the child as whatever
+        // `encode_with_cursor_mode` builds for it (nothing, for the two ⌘ chords, since a
+        // Command combo never encodes outside the four text-editing keys).
+        if let Some(scroll_key) = scroll_history_key(key_code, mods)
+            && !self.ivars().renderer.borrow().mouse_tracking_active()
+        {
+            let now = current_time();
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            match scroll_key {
+                // A keyboard page is a discrete event with no journey of its own to
+                // follow — the same shape as a wheel notch, which is why the wheel's own
+                // `!precise` arm above reaches for `scroll_glide` too.
+                ScrollHistoryKey::PageUp => {
+                    let page = scroll_page_lines(renderer.layout().rows);
+                    renderer.scroll_glide(page, now);
+                }
+                ScrollHistoryKey::PageDown => {
+                    let page = scroll_page_lines(renderer.layout().rows);
+                    renderer.scroll_glide(-page, now);
+                }
+                // The palette's "jump to the top" (`Action::ScrollToTop`) glides to an
+                // absolute position rather than landing at once; this matches that feel
+                // rather than inventing a second one for the same destination.
+                // `scroll_glide` only takes a delta, not a target, but a delta at least
+                // as large as the scrollback clamps to the top from wherever the
+                // viewport already was.
+                ScrollHistoryKey::Top => {
+                    let max = renderer.scrollback_lines();
+                    renderer.scroll_glide(max, now);
+                }
+                // The palette's "jump to the bottom" (`Action::ScrollToBottom`) lands at
+                // once, and this is that same call.
+                ScrollHistoryKey::Bottom => renderer.scroll_to_bottom(now),
+            }
+            // Either edge, or no scrollback at all under a full-screen program: nothing
+            // to report, the same silence `focus_pane` uses when there is no other pane
+            // to move to — not `⌘G`'s beep, which is for a search that could have found
+            // a match elsewhere and did not.
+            return;
+        }
+
         let application_cursor = self.ivars().renderer.borrow().application_cursor();
         let Some(bytes) = keys::encode_with_cursor_mode(key_code, &chars, mods, application_cursor)
         else {
@@ -2278,8 +2327,13 @@ fn open_target(target: &str) {
 /// When the current layout has no dead key here, `handleEvent:` declines it and the Meta
 /// encoding runs anyway.
 fn option_should_reach_ime(flags: NSEventModifierFlags, key_code: u16) -> bool {
-    const DEAD_KEY_LEAD_INS: [u16; 5] =
-        [keys::vk::E, keys::vk::I, keys::vk::U, keys::vk::N, keys::vk::GRAVE];
+    const DEAD_KEY_LEAD_INS: [u16; 5] = [
+        keys::vk::E,
+        keys::vk::I,
+        keys::vk::U,
+        keys::vk::N,
+        keys::vk::GRAVE,
+    ];
     flags.contains(NSEventModifierFlags::Option)
         && !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
         && DEAD_KEY_LEAD_INS.contains(&key_code)
@@ -2292,7 +2346,10 @@ fn selection_origin_at(point: [f64; 2], cell: Option<(u16, u16)>) -> Option<Sele
 
 /// Where a release is reported: under the pointer, or — once the pointer has left the
 /// grid — wherever the child last saw the button.
-fn release_report_cell(current: Option<(u16, u16)>, owed: Option<(u16, u16)>) -> Option<(u16, u16)> {
+fn release_report_cell(
+    current: Option<(u16, u16)>,
+    owed: Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
     current.or(owed)
 }
 
@@ -2474,15 +2531,63 @@ fn collect_panes(view: &NSView, out: &mut Vec<Retained<TerminalView>>) {
     }
 }
 
+/// This terminal's own scrollback chords: paging and jumping to an edge.
+///
+/// Plain PageUp/PageDown/Home/End are not here — `named_key_sequence` already sends
+/// them to the child untouched, which is how `less`, `vim` and `htop` page themselves.
+/// Shift is the near-universal convention other terminals use to claim paging for their
+/// own history instead (xterm, GNOME Terminal, Konsole); ⌘Home/⌘End is this Mac's own
+/// pairing for jumping to an edge, and free to take — outside the four
+/// `is_command_editing_shortcut` keys, `encode_with_cursor_mode` sends no bytes at all
+/// for a Command combo, so today ⌘Home and ⌘End already reach the child as nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollHistoryKey {
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+/// Recognises the four chords above from the same `key_code`/`Modifiers` pair `on_key`
+/// already computes. Control or Option turns the chord into something else — Control
+/// belongs to a program's own bindings and Option is Meta — and Shift with Command
+/// together is neither of the two chords cleanly, so both are left alone rather than
+/// guessed at.
+fn scroll_history_key(key_code: u16, mods: Modifiers) -> Option<ScrollHistoryKey> {
+    if mods.control || mods.option {
+        return None;
+    }
+    match key_code {
+        keys::vk::PAGE_UP if mods.shift && !mods.command => Some(ScrollHistoryKey::PageUp),
+        keys::vk::PAGE_DOWN if mods.shift && !mods.command => Some(ScrollHistoryKey::PageDown),
+        keys::vk::HOME if mods.command && !mods.shift => Some(ScrollHistoryKey::Top),
+        keys::vk::END if mods.command && !mods.shift => Some(ScrollHistoryKey::Bottom),
+        _ => None,
+    }
+}
+
+/// Lines a keyboard page (`⇧⇞` / `⇧⇟`) moves the viewport.
+///
+/// One row short of the grid's height, not the full height: paging by the whole grid
+/// would put the last line the previous page showed at the very top of the next one —
+/// gone from where the eye was and not yet found again. Keeping one line in common
+/// between the two pages is what every terminal that pages does. `max(1)` only matters
+/// for a one-row grid, which nothing in this app produces but a test can still
+/// construct.
+fn scroll_page_lines(grid_rows: u16) -> f64 {
+    f64::from(grid_rows.saturating_sub(1).max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Button, MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed, SplitPlacement,
-        display_frame_delta, guard, neighbour_pane, option_should_reach_ime, pane_removal,
-        pane_to_focus_after_close, panic_message, release_report_cell, selection_drag_started,
-        selection_origin_at, split_placement, titlebar_contains_y,
+        Button, MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed, ScrollHistoryKey,
+        SplitPlacement, display_frame_delta, guard, neighbour_pane, option_should_reach_ime,
+        pane_removal, pane_to_focus_after_close, panic_message, release_report_cell,
+        scroll_history_key, scroll_page_lines, selection_drag_started, selection_origin_at,
+        split_placement, titlebar_contains_y,
     };
-    use crate::keys::vk;
+    use crate::keys::{Modifiers, vk};
     use mt_core::mouse::Tracking;
 
     /// `kVK_ANSI_F`. Not in `vk`, which names only the keys this app encodes specially —
@@ -2521,10 +2626,7 @@ mod tests {
     /// accent instead of reaching the session — the readline bug the gate exists for.
     #[test]
     fn a_dead_key_under_control_or_command_is_still_a_chord() {
-        for extra in [
-            NSEventModifierFlags::Control,
-            NSEventModifierFlags::Command,
-        ] {
+        for extra in [NSEventModifierFlags::Control, NSEventModifierFlags::Command] {
             assert!(!option_should_reach_ime(
                 NSEventModifierFlags::Option | extra,
                 vk::E
@@ -2534,7 +2636,10 @@ mod tests {
 
     #[test]
     fn a_key_without_option_is_not_the_dead_key_path() {
-        assert!(!option_should_reach_ime(NSEventModifierFlags::empty(), vk::E));
+        assert!(!option_should_reach_ime(
+            NSEventModifierFlags::empty(),
+            vk::E
+        ));
     }
 
     #[test]
@@ -2592,7 +2697,10 @@ mod tests {
 
     #[test]
     fn a_release_inside_the_grid_reports_where_the_pointer_actually_is() {
-        assert_eq!(release_report_cell(Some((1, 1)), Some((3, 4))), Some((1, 1)));
+        assert_eq!(
+            release_report_cell(Some((1, 1)), Some((3, 4))),
+            Some((1, 1))
+        );
         assert_eq!(release_report_cell(None, None), None);
     }
 
@@ -2830,5 +2938,113 @@ mod tests {
         assert!(titlebar_contains_y(772.0, 724.0));
         assert!(titlebar_contains_y(772.0, 772.0));
         assert!(!titlebar_contains_y(772.0, 772.1));
+    }
+
+    #[test]
+    fn shift_page_up_and_down_are_the_terminals_own_chord() {
+        let mods = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            scroll_history_key(vk::PAGE_UP, mods),
+            Some(ScrollHistoryKey::PageUp)
+        );
+        assert_eq!(
+            scroll_history_key(vk::PAGE_DOWN, mods),
+            Some(ScrollHistoryKey::PageDown)
+        );
+    }
+
+    /// `less`, `vim` and `htop` page themselves with a bare PageUp/PageDown, so the
+    /// unshifted chord must not be claimed here — it has to reach `encode_with_cursor_mode`
+    /// and, from there, the child.
+    #[test]
+    fn plain_page_up_and_down_are_left_for_the_child() {
+        assert_eq!(scroll_history_key(vk::PAGE_UP, Modifiers::default()), None);
+        assert_eq!(
+            scroll_history_key(vk::PAGE_DOWN, Modifiers::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn command_home_and_end_jump_to_an_edge() {
+        let mods = Modifiers {
+            command: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            scroll_history_key(vk::HOME, mods),
+            Some(ScrollHistoryKey::Top)
+        );
+        assert_eq!(
+            scroll_history_key(vk::END, mods),
+            Some(ScrollHistoryKey::Bottom)
+        );
+    }
+
+    #[test]
+    fn plain_home_and_end_are_left_for_the_child() {
+        assert_eq!(scroll_history_key(vk::HOME, Modifiers::default()), None);
+        assert_eq!(scroll_history_key(vk::END, Modifiers::default()), None);
+    }
+
+    /// Control belongs to a program's own bindings and Option is Meta — neither turns a
+    /// PageUp or a Home into this terminal's scrollback chord, whatever else is held.
+    #[test]
+    fn control_or_option_is_never_the_terminals_own_chord() {
+        for mods in [
+            Modifiers {
+                shift: true,
+                control: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                shift: true,
+                option: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                command: true,
+                control: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                command: true,
+                option: true,
+                ..Modifiers::default()
+            },
+        ] {
+            assert_eq!(scroll_history_key(vk::PAGE_UP, mods), None);
+            assert_eq!(scroll_history_key(vk::HOME, mods), None);
+        }
+    }
+
+    /// Shift and Command together are neither chord cleanly — each half already means
+    /// something on its own — so the combination is left alone rather than guessed at.
+    #[test]
+    fn shift_and_command_together_claim_neither_chord() {
+        let mods = Modifiers {
+            shift: true,
+            command: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(scroll_history_key(vk::PAGE_UP, mods), None);
+        assert_eq!(scroll_history_key(vk::HOME, mods), None);
+    }
+
+    #[test]
+    fn a_page_leaves_one_line_in_common_with_the_page_before_it() {
+        assert_eq!(scroll_page_lines(24), 23.0);
+    }
+
+    /// The floor a real window never reaches — this app's smallest grid is well above
+    /// one row — but a test can still construct it, and paging must not divide by zero
+    /// or go negative when it does.
+    #[test]
+    fn a_one_row_grid_still_pages_by_something() {
+        assert_eq!(scroll_page_lines(1), 1.0);
+        assert_eq!(scroll_page_lines(0), 1.0);
     }
 }
