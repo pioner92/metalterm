@@ -15,9 +15,13 @@ pub struct GitStatus {
     pub modified: u32,
     pub untracked: u32,
     pub ahead: u32,
+    /// Entries on the stash. Comes from the same `git status` call through `--show-stash`,
+    /// deliberately: `git stash list` would be a second subprocess on a path that already
+    /// runs one per pane per poll.
+    pub stashes: u32,
 }
 
-/// Parses `git status --porcelain=v2 --branch` output.
+/// Parses `git status --porcelain=v2 --branch --show-stash` output.
 ///
 /// Deliberately does not parse the `branch.upstream` line or the rename's old-path tail —
 /// SESSION.md §7 shows only the branch name and one ahead count, nothing this build has a
@@ -36,6 +40,8 @@ fn parse_porcelain_v2(output: &str) -> GitStatus {
             {
                 status.ahead = n.parse().unwrap_or(0);
             }
+        } else if let Some(rest) = line.strip_prefix("# stash ") {
+            status.stashes = rest.trim().parse().unwrap_or(0);
         } else if line.starts_with("? ") {
             // One question mark, not two: `??` is porcelain **v1**, and we ask for v2. The
             // count sat at zero for every repository until a test built from real `git`
@@ -130,7 +136,7 @@ impl Default for GitStatusWatcher {
 
 fn run_git_status(dir: &str) -> GitStatus {
     let output = Command::new("git")
-        .args(["status", "--porcelain=v2", "--branch"])
+        .args(["status", "--porcelain=v2", "--branch", "--show-stash"])
         .current_dir(dir)
         .output();
     match output {
@@ -219,16 +225,30 @@ mod tests {
         std::fs::write(dir.join("loose.txt"), "loose\n").expect("write");
 
         let out = Command::new("git")
-            .args(["status", "--porcelain=v2", "--branch"])
+            .args(["status", "--porcelain=v2", "--branch", "--show-stash"])
             .current_dir(&dir)
             .output()
             .expect("git status");
         let status = parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout));
 
         assert_eq!(status.untracked, 1, "the `?` column never counted anything");
+        assert_eq!(status.stashes, 0, "nothing has been stashed yet");
         assert_eq!(status.added, 1, "the staged addition is the `+` column");
         assert_eq!(status.modified, 1, "the worktree edit is the `~` column");
         assert!(!status.branch.is_empty(), "a fresh repo still has a branch");
+
+        // And the stash count, from the same call — `--show-stash` is what keeps this off a
+        // second subprocess, so a test that never stashes would not notice it being dropped.
+        std::fs::write(dir.join("tracked.txt"), "three\n").expect("rewrite");
+        assert!(git(&["stash", "push", "--quiet", "-m", "probe"]));
+        let out = Command::new("git")
+            .args(["status", "--porcelain=v2", "--branch", "--show-stash"])
+            .current_dir(&dir)
+            .output()
+            .expect("git status");
+        let stashed = parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(stashed.stashes, 1, "the `*` column did not see the stash");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
