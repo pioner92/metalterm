@@ -186,6 +186,14 @@ pub struct TermState {
     /// than a permanently-sized table because it is empty for the whole life of a
     /// session that is never resized.
     settle: Option<crate::screen::Settle>,
+    /// Where the last rewrap of the **visible** primary screen moved every old
+    /// `(line, column)` to, for a caller holding anchors of its own.
+    ///
+    /// Same shape and same lifetime as `settle`: written by a resize, drained by
+    /// whoever asks first. `None` for the whole life of a session that is never
+    /// resized, and — deliberately — after a resize taken while the alternate screen
+    /// was up. See [`Term::take_reflow_map`].
+    reflow_map: Option<crate::ReflowMap>,
     autowrap: bool,
     /// HTS-set stops (`ESC H`), sorted ascending. Empty until a program sets one, at
     /// which point `next_tab_stop`/`prev_tab_stop` prefer an explicit stop past the
@@ -321,6 +329,7 @@ impl TermState {
             origin_mode: false,
             wrap_pending: false,
             settle: None,
+            reflow_map: None,
             autowrap: true,
             tab_stops: Vec::new(),
             tab_defaults_cleared: false,
@@ -500,6 +509,11 @@ impl TermState {
             self.alternate_cursor = Some(out.cursor);
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
+            // This map describes a screen nobody can see. Leaving the previous one in
+            // place would hand a caller a map of a *different* rewrap to move its
+            // anchors by, which is silently wrong output — worse than no map at all,
+            // which only costs it the anchors.
+            self.reflow_map = None;
         } else {
             // The oldest history row's absolute line — the one thing `Screen` cannot
             // work out for itself.
@@ -518,6 +532,7 @@ impl TermState {
             // primary's own rewrap above is not: by the time it is visible again the
             // settle would be describing a layout nobody saw.
             self.settle = Some(out.settle);
+            self.reflow_map = Some(out.map);
         }
 
         self.scroll_top = 0;
@@ -2464,6 +2479,32 @@ impl Term {
     /// it would restart an animation that is already half over.
     pub fn take_settle(&mut self) -> Option<crate::screen::Settle> {
         self.state.settle.take()
+    }
+
+    /// Takes where the last rewrap moved every old `(line, column)` to, if one is
+    /// waiting.
+    ///
+    /// **A claim, not a query** — the same bargain as [`Self::take_settle`]. Whoever
+    /// asks first gets it and everyone after gets `None`, so a caller that holds anchors
+    /// across a resize cannot move them twice; the next resize puts a fresh one here.
+    /// This is what lets a *column* resize keep a selection instead of dropping it: the
+    /// anchors are absolute lines, a rewrap renumbers all of them, and
+    /// [`ReflowMap::point`](crate::ReflowMap::point) is the only thing that knows where
+    /// each one went.
+    ///
+    /// **The visible primary screen only.** A resize taken while the alternate screen is
+    /// up rewraps the *parked* primary and leaves `None` here: the alternate screen has
+    /// no history to remap into and repaints itself from its program, and handing back a
+    /// map of a rewrap the caller never saw would move its anchors by the wrong one.
+    ///
+    /// Costs no allocation of its own — the rewrap builds the map either way, for the
+    /// absolute-line remap it does internally. What this holds is its lifetime: one
+    /// `(u32, u16)` — 8 bytes — per rewrapped row until it is drained, so an unbounded
+    /// pass over a full 10 000-line scrollback parks 80 KB, and a bounded drag resize,
+    /// which only ever sees `rows * 2` of history plus the screen, parks well under a
+    /// kilobyte. An idle terminal holds nothing: only a resize writes here.
+    pub fn take_reflow_map(&mut self) -> Option<crate::ReflowMap> {
+        self.state.reflow_map.take()
     }
 
     /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it
@@ -5032,6 +5073,68 @@ mod resize_tests {
         t.advance(b"abcdefghij", 1000);
         t.resize(10, 4);
         assert_eq!(line(&t, 0), "abcdefghij");
+    }
+
+    /// Why the map is handed out at all: an anchor a caller is holding — a selection's
+    /// end, a search hit — still names the same character after a column resize. Asserted
+    /// against the character now at the mapped position, not against fixed coordinates,
+    /// which would pass just as well if both the map and the rewrap were wrong.
+    #[test]
+    fn the_reflow_map_follows_an_anchor_through_a_rewrap() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"abcdefghij", 1000);
+        t.resize(5, 4);
+        let map = t.take_reflow_map().expect("a column resize produced no map");
+        let (line, col) = map.point(0, 7);
+        let row = t.viewport_row(line).expect("the mapped line left the screen");
+        assert_eq!(
+            t.cell(col, row).map(|c| c.ch),
+            Some('h'),
+            "the anchor on 'h' landed on line {line} column {col}, which is not 'h'"
+        );
+    }
+
+    /// The same bargain as `take_settle`: whoever asks first gets it. A second caller
+    /// taking the same map would move anchors that have already been moved.
+    #[test]
+    fn the_reflow_map_is_a_claim_rather_than_a_query() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"abcdefghij", 1000);
+        assert!(t.take_reflow_map().is_none(), "nothing has been resized yet");
+        t.resize(5, 4);
+        assert!(t.take_reflow_map().is_some());
+        assert!(
+            t.take_reflow_map().is_none(),
+            "the map was still there for a second caller to apply twice"
+        );
+        // A map nobody claimed is replaced rather than merged. The widening rewraps the
+        // two rows the narrow layout had; the narrowing after it rewraps the one row the
+        // wide layout has, so the row count says which of the two is being handed back.
+        t.resize(10, 4);
+        t.resize(5, 4);
+        assert_eq!(
+            t.take_reflow_map().map(|m| m.rows()),
+            Some(1),
+            "the waiting map describes the rewrap before the last one"
+        );
+    }
+
+    /// A resize taken while a full-screen program has the terminal rewraps the *parked*
+    /// primary — a screen the caller never saw. Handing that map back would move a
+    /// selection's anchors by the wrong rewrap; leaving the earlier one in place would be
+    /// worse still.
+    #[test]
+    fn a_resize_behind_a_full_screen_program_leaves_no_reflow_map() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"abcdefghij", 1000);
+        t.resize(5, 4);
+        t.advance(b"\x1b[?1049h", 1000);
+        assert!(t.is_alternate_screen());
+        t.resize(10, 4);
+        assert!(
+            t.take_reflow_map().is_none(),
+            "a rewrap of the parked primary was offered as the visible screen's"
+        );
     }
 
     #[test]
