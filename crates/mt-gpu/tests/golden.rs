@@ -4373,10 +4373,11 @@ fn dump_frames() {
     let mut cells = Vec::new();
     build_instances(&mut atlas, &layout, &source, &mut cells);
 
+    // Frames are recognised but neither suppressed nor drawn (#62): a frame is its own
+    // `│ ─ ╭ ╮` glyphs. `branches` still needs the set, to tell a framed panel from a tree.
     let mut frames = Vec::new();
     mt_gpu::detect::frames(&source, &mut frames);
     eprintln!("frames found: {frames:?}");
-    mt_gpu::detect::suppress_frames(&mut cells, layout.cols, &frames, &source);
     let mut meters = Vec::new();
     mt_gpu::detect::bars(&source, &mut meters);
     eprintln!("bars found: {meters:?}");
@@ -4398,7 +4399,6 @@ fn dump_frames() {
     {
         let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        mt_gpu::detect::draw(&mut kit, &frames, &layout);
         mt_gpu::detect::draw_bars(&mut kit, &meters, &layout);
         mt_gpu::detect::draw_diff(&mut kit, &hunks, &layout);
         mt_gpu::detect::draw_spinners(&mut kit, &spins, &layout);

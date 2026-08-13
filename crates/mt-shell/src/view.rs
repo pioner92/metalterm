@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSCursor, NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
     NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceSRGB};
+use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotFound, NSNotification, NSNotificationCenter, NSPoint, NSRange,
     NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
@@ -21,7 +21,7 @@ use objc2_foundation::{
 use objc2_metal::MTLDevice;
 use objc2_quartz_core::{
     CAFrameRateRange, CALayer, CAMetalDisplayLink, CAMetalDisplayLinkDelegate,
-    CAMetalDisplayLinkUpdate, CAMetalLayer, CATransaction,
+    CAMetalDisplayLinkUpdate, CAMetalLayer, CATransaction, kCAGravityTopLeft,
 };
 
 use mt_gpu::grid::TITLEBAR_POINTS;
@@ -31,6 +31,10 @@ use crate::keys::{self, Modifiers};
 use crate::split::PaneSplitView;
 
 const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
+
+/// `MT_SPLIT_TEST` has already fired. Process-wide, because the pane a split creates is
+/// another `TerminalView` that reads the same environment.
+static SPLIT_TEST_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.
@@ -174,6 +178,9 @@ pub struct Ivars {
     last_timestamp: Cell<f64>,
     /// Set once the layer has a non-zero drawable size.
     sized: Cell<bool>,
+    /// Packed `0xRRGGBBAA` currently on the layer's `backgroundColor`, so
+    /// [`TerminalView::sync_layer_background`] can skip the common no-change case.
+    layer_bg: Cell<Option<u32>>,
     link: RefCell<Option<Retained<CAMetalDisplayLink>>>,
     /// The drag took the link down and owes it back. Distinguishes that from the link
     /// simply not existing yet, which is the state every view starts in.
@@ -216,6 +223,9 @@ pub struct Ivars {
     /// `0,<dh>`.
     resize_test: Option<(f64, f64)>,
     resize_test_armed: Cell<bool>,
+    /// `MT_SPLIT_TEST=1` splits this pane to the right once the run is warmed up, so the
+    /// `⌘D` geometry change can be measured with a frame already in the layer.
+    split_test: bool,
     /// `MT_LOG_LONG=1` prints when each over-long display interval happened, so a
     /// cumulative `long` count can be told apart from drops spread through the run.
     log_long: bool,
@@ -1077,6 +1087,7 @@ impl TerminalView {
             renderer: RefCell::new(renderer),
             last_timestamp: Cell::new(0.0),
             sized: Cell::new(false),
+            layer_bg: Cell::new(None),
             link: RefCell::new(None),
             link_down_for_resize: Cell::new(false),
             ticks: Cell::new(0),
@@ -1107,6 +1118,7 @@ impl TerminalView {
                 })
                 .filter(|(w, h)| *w != 0.0 || *h != 0.0),
             resize_test_armed: Cell::new(false),
+            split_test: std::env::var("MT_SPLIT_TEST").is_ok_and(|v| v == "1"),
             log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
             exit_close_scheduled: Cell::new(false),
@@ -1181,6 +1193,27 @@ impl TerminalView {
         })
     }
 
+    /// Paints the layer under the drawable in the terminal's own background.
+    ///
+    /// Two things show it, and both used to be black: the strip a *growing* pane reveals
+    /// before its first frame lands, and the whole of a pane that has never drawn — the
+    /// new half of a fresh `⌘D` split. Black reads as a flash; the theme background reads
+    /// as the terminal already being there.
+    ///
+    /// Keyed on the packed colour, so a live theme switch is picked up — `set_theme` runs
+    /// inside `mt-gpu` and there is no AppKit hook on it — and a resize drag does not pay
+    /// for a `CGColor` per frame.
+    fn sync_layer_background(&self, bg: u32) {
+        let iv = self.ivars();
+        if iv.layer_bg.get() == Some(bg) {
+            return;
+        }
+        iv.layer_bg.set(Some(bg));
+        let [r, g, b, a] = bg.to_be_bytes().map(|c| f64::from(c) / 255.0);
+        let color = CGColor::new_srgb(r, g, b, a);
+        iv.layer.setBackgroundColor(Some(&color));
+    }
+
     fn resize_drawable(&self) {
         let iv = self.ivars();
         let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
@@ -1202,6 +1235,9 @@ impl TerminalView {
 
         iv.sized.set(true);
         let mut renderer = iv.renderer.borrow_mut();
+        // Before the resize, not after: this is the moment the stale texture stops
+        // covering the whole layer, so the colour behind it has to be right already.
+        self.sync_layer_background(renderer.theme.bg);
         renderer.resize(px.width, px.height, scale);
         let now = current_time();
         renderer.pacer.note_activity(now);
@@ -2904,6 +2940,30 @@ impl TerminalView {
             );
         }
 
+        // Also ahead of the renderer borrow: the split relays out the pane, which reaches
+        // `resize_drawable` and borrows the renderer too.
+        //
+        // `MT_SPLITS` cannot stand in for this. It splits before the first frame, and the
+        // defect under test is what a *geometry change with a frame already in the layer*
+        // leaves on screen — so the split has to happen after warm-up, exactly as the
+        // user's `⌘D` does.
+        // Armed once per *process*, not per view: the pane the split creates is another
+        // `TerminalView` reading the same environment, and a per-view latch had every new
+        // pane split again — measured, it ran 1200 pt down to 0 pt in ten steps.
+        if warmed_up
+            && iv.split_test
+            && !SPLIT_TEST_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let width_before = self.bounds().size.width;
+            self.split_terminal(SplitSide::Right);
+            println!(
+                "split right: pane {width_before:.0} -> {:.0} pt",
+                self.bounds().size.width
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+
         let mut renderer = iv.renderer.borrow_mut();
         if iv.force_active {
             // Occlusion and key state gate ahead of everything else, so the override
@@ -3073,6 +3133,24 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     // CoreGraphics; reading it is always valid.
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
     layer.setColorspace(srgb.as_deref());
+
+    // A geometry change leaves the previous frame in the layer while the new drawable is
+    // still being rendered, and the default `kCAGravityResize` fits that texture to the
+    // new bounds. Measured over a `⌘D` recording, frame by frame: the surviving pane drew
+    // its own previous full-width content at **x-scale 0.496** for 2, 3 and 1 frames over
+    // three splits. The give-away that it is the old texture and not a frame drawn at the
+    // wrong size is that the squeezed frame still carries the *unreflowed* line. Pinning
+    // the contents crops that texture instead of scaling it, and costs nothing per frame.
+    //
+    // A/B'd with `MT_SPLIT_TEST=1` under a screen recording, measured by
+    // `docs/handoff/2026-08-13-rendering-and-scroll/tools/xscale.py`: without this line the
+    // split shows two frames at x-scale 0.496; with it, no frame drops below the floor and
+    // the pane keeps its glyph width while the stale texture is cropped at the pane edge.
+    //
+    // Only the horizontal axis is covered, because `⌘D` changes width alone. Left is
+    // certain either way — the text is left-aligned, so the crop happens on the far side
+    // from the ink. The vertical corner is still a choice nothing here has measured.
+    layer.setContentsGravity(unsafe { kCAGravityTopLeft });
 
     // CAMetalDisplayLink owns drawable acquisition and hands each update its drawable;
     // no independent `nextDrawable()` call may compete with it on the main thread.

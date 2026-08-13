@@ -4381,8 +4381,10 @@ impl Renderer {
     /// Draws each recognised frame into the element list. Geometry lives in
     /// [`detect::draw`] so the golden dump exercises the same code, not a copy of it.
     fn draw_frames(&mut self) {
-        if self.frames.is_empty()
-            && self.bars.is_empty()
+        // `self.frames` is deliberately absent from this list. A frame is drawn by its own
+        // `│ ─ ╭ ╮` glyphs now (#62); it is still *recognised*, because `branches` has to
+        // know a framed panel is not a tree, but recognising it no longer draws anything.
+        if self.bars.is_empty()
             && self.diff_rows.is_empty()
             && self.spinners.is_empty()
             && self.meters.is_empty()
@@ -4395,7 +4397,6 @@ impl Renderer {
         let mut list = std::mem::take(&mut self.elements);
         {
             let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
-            detect::draw(&mut kit, &self.frames, &self.layout);
             detect::draw_bars(&mut kit, &self.bars, &self.layout);
             detect::draw_diff(&mut kit, &self.diff_rows, &self.layout);
             detect::draw_spinners(&mut kit, &self.spinners, &self.layout);
@@ -4448,9 +4449,6 @@ impl Renderer {
         }
         if self.allowed.contains(detect::Allowed::SPINNER) {
             detect::spinners(session, &mut self.spinners);
-        }
-        if !self.frames.is_empty() {
-            detect::suppress_frames(&mut self.cells, self.layout.cols, &self.frames, session);
         }
         if !self.bars.is_empty() {
             detect::suppress_bars(&mut self.cells, self.layout.cols, &self.bars);
