@@ -459,6 +459,41 @@ impl Session {
         self.child_status
     }
 
+    /// The name of the program in the pty's foreground process group — `zsh` at a prompt,
+    /// `cargo` while a build runs.
+    ///
+    /// Two callers need it and neither could reach it: the window title, which falls back
+    /// to the running program when nothing sent OSC 0/2, and the close confirmation, which
+    /// must name what it is about to kill.
+    ///
+    /// Costs a `tcgetpgrp` and a `proc_name` — two syscalls, no allocation until there is
+    /// a name to return. Not for a per-frame path.
+    #[must_use]
+    pub fn foreground_process_name(&self) -> Option<String> {
+        crate::pty::foreground_process_name(self.pty.raw_fd())
+    }
+
+    /// Whether something other than the shell itself holds the terminal.
+    ///
+    /// The distinction the owner asked for, in Ghostty's and Warp's terms: a shell sitting
+    /// at its prompt is *not* a running process worth interrupting a close for, and the
+    /// foreground process group is what separates the two — at a prompt it is the shell's
+    /// own, and while a command runs it is that command's.
+    ///
+    /// Deliberately not keyed on OSC 133's prompt marker: that only exists for the shell
+    /// this build integrates with, and a user who brought their own would then never be
+    /// asked before losing work.
+    #[must_use]
+    pub fn has_foreground_command(&self) -> bool {
+        let fd = self.pty.raw_fd();
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: reading the foreground process group of an fd this session owns.
+        let pgrp = unsafe { libc::tcgetpgrp(fd) };
+        pgrp > 0 && pgrp != self.pty.child_pid()
+    }
+
     /// Whether this pump is the one that first saw the child go, and the moment to put
     /// the screen back into a state the footer can honestly sit over.
     fn note_child_exit(&mut self, was_exited: bool, now_ms: u32) -> bool {
@@ -859,6 +894,64 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    /// The whole point of `has_foreground_command`: it must say *no* while the shell waits
+    /// at its prompt, and *yes* while a command runs. Anything looser and a close either
+    /// nags on every window or takes a build down without asking.
+    ///
+    /// Driven with a real shell, because the distinction is a property of the pty's
+    /// foreground process group and there is nothing to fake.
+    #[test]
+    fn a_shell_at_its_prompt_is_not_a_running_command() {
+        let Ok(mut session) = Session::spawn(size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // Reaching a prompt: the marker is the shell echoing something back.
+        session.write(b"echo mt-idle-probe\r");
+        assert!(
+            pump_until(&mut session, "mt-idle-probe", Duration::from_secs(20)),
+            "the shell never reached a prompt"
+        );
+        assert!(
+            !session.has_foreground_command(),
+            "a shell waiting at its prompt was reported as a running command"
+        );
+        assert_eq!(
+            session.foreground_process_name().as_deref(),
+            Some("zsh"),
+            "the foreground program at a prompt is the shell itself"
+        );
+
+        // Now something that holds the terminal for longer than this test takes.
+        //
+        // Waited for by *name* rather than by the flag, because the flag's first `true` is
+        // not the command: the shell integration's own hooks take the foreground for a few
+        // milliseconds first, and a probe sampling there measured "bash" — neither the
+        // shell nor what was typed. What a close confirmation needs is the settled answer,
+        // and this waits for exactly that.
+        session.write(b"sleep 30\r");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut named = None;
+        while Instant::now() < deadline {
+            session.pump(1000);
+            let name = session.foreground_process_name();
+            if name.as_deref() == Some("sleep") {
+                named = name;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            named.as_deref(),
+            Some("sleep"),
+            "a running `sleep` never showed up as the foreground program"
+        );
+        assert!(
+            session.has_foreground_command(),
+            "the command holding the terminal was not seen as one"
+        );
     }
 
     /// The session-level half of [`Pty::spawn_in`]: a tab opened from another one starts
