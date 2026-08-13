@@ -4,10 +4,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::{MainThreadOnly, Message};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSScreen, NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+    NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSBackingStoreType, NSScreen, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTabbingMode,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -20,7 +22,37 @@ use crate::view::TerminalView;
 /// macOS window.
 const DEFAULT_SIZE: NSSize = NSSize::new(1240.0, 772.0);
 
+define_class!(
+    // SAFETY: NSObject imposes no subclassing requirements, and this type has no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTAppDelegate"]
+    struct AppDelegate;
+
+    // Required of any delegate: `NSApplication` asks whether it responds to each optional
+    // method before sending one.
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        /// Ghostty's behaviour, and the owner's call: closing the last window ends the
+        /// process, rather than leaving the macOS convention's menu bar over nothing.
+        ///
+        /// Measured rather than assumed (`examples/last_window_probe.rs`): AppKit asks this
+        /// only when no *visible* window is left, so an open settings window keeps the app
+        /// alive, and a window held by `EXTRA_WINDOWS` past its close — `releasedWhenClosed`
+        /// is false for every window here — does not count as still open.
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
+            true
+        }
+    }
+);
+
 thread_local! {
+    /// The app delegate. AppKit does not retain a delegate, so this is what keeps it alive
+    /// for the life of the process.
+    static DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
+
     /// Native tab groups retain their windows in AppKit, but keeping explicit Rust
     /// owners makes the lifetime unambiguous across the FFI boundary.
     static EXTRA_WINDOWS: RefCell<Vec<Retained<NSWindow>>> = const { RefCell::new(Vec::new()) };
@@ -87,6 +119,7 @@ pub fn run() {
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    install_delegate(mtm, &app);
     // Before the first window: a chord that is not in the menu when a window which is not
     // a terminal becomes key is a chord that does nothing at all.
     crate::menu::install(mtm, &app);
@@ -166,6 +199,16 @@ pub fn run() {
     }
 
     app.run();
+}
+
+/// Gives the application the delegate that lets the last window close take the process
+/// with it. Kept in a thread-local because `setDelegate:` does not retain.
+fn install_delegate(mtm: MainThreadMarker, app: &NSApplication) {
+    let delegate = DELEGATE.with_borrow_mut(|slot| {
+        slot.get_or_insert_with(|| unsafe { msg_send![AppDelegate::alloc(mtm), init] })
+            .clone()
+    });
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 }
 
 /// Moves a bring-up window to an explicitly requested display before its display

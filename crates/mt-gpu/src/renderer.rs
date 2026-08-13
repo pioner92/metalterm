@@ -2493,6 +2493,13 @@ impl Renderer {
         self.session.as_ref().is_some_and(|s| s.child_exited)
     }
 
+    /// How the child ended, or `None` while it is alive — and also for the pump or two
+    /// between the reader's EOF and `waitpid` answering, which is why the shell reads
+    /// this alongside `child_exited` rather than in place of it.
+    pub fn child_exit(&self) -> Option<mt_core::ChildExit> {
+        self.session.as_ref().and_then(Session::child_exit)
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.session
             .as_ref()

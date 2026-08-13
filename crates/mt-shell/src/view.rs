@@ -138,6 +138,9 @@ pub struct Ivars {
     /// cumulative `long` count can be told apart from drops spread through the run.
     log_long: bool,
     model_pump_started: Cell<bool>,
+    /// A close has been handed to the run loop and has not run yet, so the frames and
+    /// pumps between now and then do not queue a second one.
+    exit_close_scheduled: Cell<bool>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
     /// Presses reported to the child that have not been matched by a release yet.
@@ -876,6 +879,12 @@ define_class!(
                 }
             });
         }
+
+        /// The close `close_if_child_exited` handed to the run loop.
+        #[unsafe(method(closeAfterChildExit))]
+        fn close_after_child_exit(&self) {
+            guard("closeAfterChildExit", || self.on_close_after_child_exit());
+        }
     }
 
     unsafe impl CAMetalDisplayLinkDelegate for TerminalView {
@@ -931,6 +940,7 @@ impl TerminalView {
             resize_test_armed: Cell::new(false),
             log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
+            exit_close_scheduled: Cell::new(false),
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
@@ -1353,6 +1363,62 @@ impl TerminalView {
         // the right place for the last one to land.
         let _ = Retained::autorelease_ptr(me_owned);
         true
+    }
+
+    /// `exit` closes the terminal, the way Ghostty does. Called straight after the pump
+    /// that may have seen the child go, from the frame path and from the model pump.
+    ///
+    /// One already-cached bool on every ordinary frame, no allocation; everything past it
+    /// runs at most once per session.
+    ///
+    /// # Why the close is handed to the run loop
+    ///
+    /// This runs with `ivars().renderer` mutably borrowed by the caller, and the close
+    /// borrows it again — `close_pane` → `teardown_window_runtime` → `borrow_mut`, which
+    /// is a `RefCell` panic. From `on_frame` it is worse than a panic: the close
+    /// invalidates the display link from inside that link's own delegate callback and
+    /// releases the view, so the callback would carry on running on a freed object. A
+    /// zero-delay `performSelector:` retains the view and fires on the next turn of the
+    /// main run loop, with the frame finished and every borrow dropped.
+    fn close_if_child_exited(&self, renderer: &Renderer) {
+        if !renderer.child_exited() {
+            return;
+        }
+        if exit_disposition(renderer.child_exit()) != ExitDisposition::Close {
+            return;
+        }
+        if self.ivars().exit_close_scheduled.replace(true) {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(closeAfterChildExit),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.0f64,
+            ];
+        }
+    }
+
+    /// Closes the pane whose child has gone, a run-loop turn after the pump that saw it.
+    ///
+    /// The session is asked again rather than trusted: in between it can have been
+    /// restarted (`start_session`) or taken down with its window, and this is the one
+    /// place that would act on the answer from before.
+    fn on_close_after_child_exit(&self) {
+        self.ivars().exit_close_scheduled.set(false);
+        let disposition = exit_disposition(self.ivars().renderer.borrow().child_exit());
+        if disposition != ExitDisposition::Close {
+            return;
+        }
+        if self.close_pane() {
+            return;
+        }
+        // The last pane in the window, so the window goes — down the path `⌘W` already
+        // takes, `windowWillClose:` and all. A tab group's next tab is AppKit's to pick.
+        if let Some(window) = self.window() {
+            window.performClose(None);
+        }
     }
 
     /// Every terminal in this pane's window, left to right.
@@ -1914,10 +1980,11 @@ impl TerminalView {
             self.ivars().model_pump_started.set(false);
             return;
         }
-        self.ivars()
-            .renderer
-            .borrow_mut()
-            .poll_session(current_time());
+        {
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            renderer.poll_session(current_time());
+            self.close_if_child_exited(&renderer);
+        }
         self.schedule_model_pump();
     }
 
@@ -2201,6 +2268,7 @@ impl TerminalView {
         }
 
         renderer.poll_session(now);
+        self.close_if_child_exited(&renderer);
         // OSC 52: the child asked for something to be put on the pasteboard. Only a
         // write is honoured — `mt-core` never answers a read, so nothing here can leak
         // the clipboard back to a program that merely has the tty.
@@ -2663,6 +2731,37 @@ fn pane_removal(
     }
 }
 
+/// What a pane does about its child having gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitDisposition {
+    /// Not yet: either the child is still there, or it is gone and `waitpid` has not said
+    /// how. The two are one answer here because both mean "do not act".
+    Wait,
+    /// However it ended, the terminal goes with it.
+    Close,
+}
+
+/// The owner's call, after using Ghostty and Warp: the terminal closes when its child does
+/// and focus lands on a neighbour, instead of a window sitting there with a footer in it.
+///
+/// **Any** end counts — `exit`, a non-zero exit, and death by a signal alike. A signalled
+/// child keeping its window was offered as a deviation and turned down ("да, делаем как
+/// Ghostty"), so `Exited` and `Signalled` share this arm deliberately: the two are one
+/// answer, not an arm nobody got round to writing.
+///
+/// `None` is the state the child is in for a pump or two on the way out — `child_exited`
+/// latches on the reader's EOF before `waitpid` answers — and it is also what a session
+/// that never had a child looks like, which is why it cannot close. Waiting for the status
+/// costs that pump and buys a close only ever taken on a child known to be gone. One that
+/// never lands at all (`ECHILD`, someone else reaped) leaves `TERMINAL_CORE.md` §1's footer
+/// up, which is what this app did before this task.
+fn exit_disposition(status: Option<mt_core::ChildExit>) -> ExitDisposition {
+    match status {
+        None => ExitDisposition::Wait,
+        Some(_) => ExitDisposition::Close,
+    }
+}
+
 /// Which pane takes the keyboard when the one at `closing` goes, as an index into the
 /// window's pane list *before* the removal.
 ///
@@ -2757,13 +2856,15 @@ fn scroll_page_lines(grid_rows: u16) -> f64 {
 mod tests {
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
-        MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed, ScrollHistoryKey,
-        SplitPlacement, autoscroll_lines_per_second, display_frame_delta, guard, neighbour_pane,
-        option_should_reach_ime, pane_removal, pane_to_focus_after_close, panic_message,
-        release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
-        selection_origin_at, split_placement, titlebar_contains_y,
+        ExitDisposition, MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed,
+        ScrollHistoryKey, SplitPlacement, autoscroll_lines_per_second, display_frame_delta,
+        exit_disposition, guard, neighbour_pane, option_should_reach_ime, pane_removal,
+        pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
+        scroll_page_lines, selection_drag_started, selection_origin_at, split_placement,
+        titlebar_contains_y,
     };
     use crate::keys::{Modifiers, vk};
+    use mt_core::ChildExit;
     use mt_core::mouse::Tracking;
 
     /// Inside the grid nothing scrolls — this zero is what ends an autoscroll when the
@@ -3158,6 +3259,71 @@ mod tests {
             "the only pane closes the window; nothing is left to focus"
         );
         assert_eq!(pane_to_focus_after_close(0, 0), None);
+    }
+
+    /// The owner's call: typing `exit` closes the terminal. Every code, not just zero — a
+    /// shell left by `exit 7` was still left on purpose.
+    #[test]
+    fn a_child_that_exits_closes_its_terminal() {
+        for code in [0, 1, 7, 127, 255] {
+            assert_eq!(
+                exit_disposition(Some(ChildExit::Exited(code))),
+                ExitDisposition::Close
+            );
+        }
+    }
+
+    /// A killed shell closes too. Keeping its window and §1's footer was offered as a
+    /// deviation from Ghostty and turned down, so this is the owner's call and not an
+    /// oversight — the test exists to make a re-introduction deliberate.
+    #[test]
+    fn a_child_killed_by_a_signal_closes_its_terminal_as_well() {
+        // SIGHUP, SIGINT, SIGKILL, SIGSEGV, SIGTERM.
+        for signal in [1, 2, 9, 11, 15] {
+            assert_eq!(
+                exit_disposition(Some(ChildExit::Signalled(signal))),
+                ExitDisposition::Close
+            );
+        }
+    }
+
+    /// A child gone for a pump or two with no status yet — `child_exited` latches on the
+    /// reader's EOF before `waitpid` answers — reads the same as a session that never had
+    /// a child, and neither may close a window.
+    #[test]
+    fn a_child_whose_status_has_not_landed_yet_closes_nothing() {
+        assert_eq!(exit_disposition(None), ExitDisposition::Wait);
+    }
+
+    /// A pane in a split: the pane goes, the survivor takes the split's place, and the
+    /// keyboard lands on it rather than on the window.
+    #[test]
+    fn an_exiting_pane_in_a_split_leaves_its_sibling_focused() {
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0))),
+            ExitDisposition::Close
+        );
+        assert_eq!(
+            pane_removal(false, Some(2), true, None),
+            PaneRemoval::CollapseIntoContentView
+        );
+        assert_eq!(pane_to_focus_after_close(2, 0), Some(1));
+    }
+
+    /// The pane that *is* the window: `close_pane` refuses it, which is what sends the
+    /// close on to `NSWindow::performClose` — the tab case the owner reported.
+    #[test]
+    fn an_exiting_pane_that_is_the_whole_window_closes_the_window() {
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0))),
+            ExitDisposition::Close
+        );
+        assert_eq!(pane_removal(true, None, false, None), PaneRemoval::LastPane);
+        assert_eq!(
+            pane_to_focus_after_close(1, 0),
+            None,
+            "there is no sibling to focus; the neighbouring tab is AppKit's to pick"
+        );
     }
 
     /// `⌘]` and `⌘[` cycle rather than stopping at the ends, which is what makes two
