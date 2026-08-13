@@ -179,18 +179,17 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
 
     // The path loses its head first — the leaf identifies the location, the head does
     // not — and the leaf is a tier brighter than the rest of it (§7).
-    let budget = (right - left - git_width).max(0.0);
     // `~` rather than the whole of `/Users/<name>`: on a narrow pane the home prefix eats
     // the width the branch and its counts need, and it identifies nothing — every path in
     // a session is under it. Drawn as its own run so the head and leaf stay borrowed
     // slices and nothing is allocated per frame.
-    let tilde = home_relative(model.path, home_dir());
-    let drawn_path = tilde.unwrap_or(model.path);
-    let (head, leaf) = split_leaf(drawn_path);
-    // A path that *is* home has no leaf of its own; the tilde is the whole name.
-    let (head, leaf) = if tilde.is_some() && leaf.is_empty() { ("", "~") } else { (head, leaf) };
+    let (tilde, head, leaf) = path_runs(model.path, home_dir());
+    // Its width comes off the budget like any other: left out, the path overruns by
+    // exactly one glyph and pushes the git run off the right edge of the bar.
+    let tilde_w = if tilde { text_w(kit, "~") } else { 0.0 };
+    let budget = (right - left - git_width - tilde_w).max(0.0);
     let mut x = left;
-    if tilde.is_some() && leaf != "~" {
+    if tilde {
         x += draw_text(kit, "~", x, path_colour);
     }
     let head_w = text_w(kit, head);
@@ -225,6 +224,27 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
 fn home_dir() -> &'static str {
     static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default())
+}
+
+/// The three runs the path draws as: whether a `~` leads it, the dimmed head, and the
+/// bright leaf.
+///
+/// Split out from `draw` so the home-directory case can be tested at all: `home_dir()`
+/// reads the environment once per process, so a draw-level test cannot put a fixture path
+/// under it, and the test that was supposed to cover this used a path outside `$HOME` —
+/// green, and never once executing the branch it named.
+fn path_runs<'a>(path: &'a str, home: &str) -> (bool, &'a str, &'a str) {
+    let Some(rest) = home_relative(path, home) else {
+        let (head, leaf) = split_leaf(path);
+        return (false, head, leaf);
+    };
+    if rest.is_empty() {
+        // The path *is* home: the tilde is the name, not a prefix to it, so it draws as
+        // the leaf and takes the leaf's brighter tier.
+        return (false, "", "~");
+    }
+    let (head, leaf) = split_leaf(rest);
+    (true, head, leaf)
 }
 
 /// The part of `path` after `home`, when `path` is inside it — so the caller can draw a
@@ -387,6 +407,27 @@ mod tests {
         assert_eq!(home_relative("/Users/alex/src", "/Users/alex/"), Some("/src"));
         // An unset $HOME leaves every path alone rather than matching everything.
         assert_eq!(home_relative("/Users/alex/src", ""), None);
+    }
+
+    /// What the bar actually draws, for a home that the test picks rather than the one
+    /// this process happens to have.
+    #[test]
+    fn the_path_splits_into_a_tilde_a_head_and_a_leaf() {
+        let home = "/Users/alex";
+        // Under home: a tilde run, then the head, then the directory's own name.
+        assert_eq!(
+            path_runs("/Users/alex/WebstormProjects/notes_application", home),
+            (true, "/WebstormProjects/", "notes_application")
+        );
+        // Home itself has no head and no separate tilde — the tilde *is* the leaf, so it
+        // takes the brighter tier rather than the dimmed one.
+        assert_eq!(path_runs("/Users/alex", home), (false, "", "~"));
+        // Outside home nothing is replaced, and the neighbouring-user case stays whole.
+        assert_eq!(path_runs("/etc/nginx", home), (false, "/etc/", "nginx"));
+        assert_eq!(
+            path_runs("/Users/alexander/src", home),
+            (false, "/Users/alexander/", "src")
+        );
     }
 
     #[test]
