@@ -36,6 +36,15 @@ const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
 /// terminal on this machine does.
 pub(crate) const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
 
+/// Autoscroll at the very edge, in grid lines per second. Slow on purpose: this is the
+/// rate at which the user is *reading* the line they mean to stop on.
+const AUTOSCROLL_MIN_LINES: f64 = 3.0;
+/// Autoscroll at full tilt. A line and a half per frame at 60 Hz — fast enough to cross a
+/// screenful in under a second, slow enough that the text is still text going past.
+const AUTOSCROLL_MAX_LINES: f64 = 90.0;
+/// How far past the edge, in points, reaches full tilt.
+const AUTOSCROLL_FULL_TILT_POINTS: f64 = 120.0;
+
 #[derive(Clone, Copy)]
 struct SelectionOrigin {
     point: [f64; 2],
@@ -111,6 +120,20 @@ pub struct Ivars {
     /// report can answer "does a scroll hold the display's rate?" without a hand on the
     /// trackpad. Bring-up only, like the flags above.
     scroll_test: Option<f64>,
+    /// `MT_SELECT_TEST=<points past the edge>` opens a selection mid-grid and parks a
+    /// synthetic pointer that far outside it, so the autoscroll pump can be exercised
+    /// through the entry point a real drag uses. Negative walks back through history,
+    /// positive walks forward. Bring-up only, exactly like `MT_SCROLL_TEST`: a pointer
+    /// drag is otherwise unreachable without driving the mouse.
+    select_test: Option<f64>,
+    select_test_armed: Cell<bool>,
+    /// `MT_RESIZE_TEST=<dw>,<dh>` changes the window's content size once, after warm-up,
+    /// so what a rewrap does to a selection can be read off a headless run. Measured from
+    /// the view's own bounds in points, so `0,<dh>` holds the column count exactly — and
+    /// the column count is the whole of whether anything rewraps. A bare `<dh>` means
+    /// `0,<dh>`.
+    resize_test: Option<(f64, f64)>,
+    resize_test_armed: Cell<bool>,
     /// `MT_LOG_LONG=1` prints when each over-long display interval happened, so a
     /// cumulative `long` count can be told apart from drops spread through the run.
     log_long: bool,
@@ -120,6 +143,15 @@ pub struct Ivars {
     /// Presses reported to the child that have not been matched by a release yet.
     release_owed: RefCell<ReleaseOwed>,
     selection_dragging: Cell<bool>,
+    /// Where the pointer is while a selection drag is held outside the grid, in device
+    /// pixels. `Some` is the whole of "autoscroll is running": the frame loop reads it,
+    /// works out how far past the edge that is, and scrolls by that much of a second.
+    ///
+    /// The *position* is kept rather than a rate, because a drag that stops moving still
+    /// has to keep scrolling — there are no more `mouseDragged:` events to recompute one
+    /// from, and the pointer standing still 200 points below the window is the user
+    /// asking for exactly that.
+    autoscroll_from: Cell<Option<[f64; 2]>>,
     /// Sub-line remainder of a scroll gesture. A trackpad delivers fractions of a line
     /// at a time; dropping them would make slow scrolling do nothing at all.
     scroll_carry: Cell<f64>,
@@ -345,6 +377,7 @@ define_class!(
                 if titlebar_contains_y(self.bounds().size.height, point.y) {
                     iv.selection_origin.set(None);
                     iv.selection_dragging.set(false);
+                    iv.autoscroll_from.set(None);
                     if let Some(window) = self.window() {
                         window.performWindowDragWithEvent(event);
                     }
@@ -440,15 +473,15 @@ define_class!(
                         // The button is still down and the child has now seen it here, so
                         // this is the cell a release owes it if the pointer leaves.
                         iv.release_owed.borrow_mut().note_drag(button, cell);
+                        iv.autoscroll_from.set(None);
                         return;
                     }
                 }
                 let Some(origin) = iv.selection_origin.get() else {
                     return;
                 };
-                let Some(cell) = cell else {
-                    return;
-                };
+                // Not gated on `cell` any more: a drag that has left the grid is exactly
+                // the drag that has to autoscroll, and there is no cell out there.
                 if !iv.selection_dragging.get()
                     && !selection_drag_started(origin.point, [point.x, point.y])
                 {
@@ -459,7 +492,16 @@ define_class!(
                 if !iv.selection_dragging.replace(true) {
                     renderer.begin_selection(origin.cell, now);
                 }
-                renderer.update_selection(cell, now);
+                match cell {
+                    Some(cell) => {
+                        iv.autoscroll_from.set(None);
+                        renderer.update_selection(cell, now);
+                    }
+                    // Past the edge: the frame loop takes it from here. Nothing is
+                    // extended on this event — where the selection should reach depends on
+                    // how far the view has scrolled by the time the frame runs.
+                    None => iv.autoscroll_from.set(Some(self.device_point(point))),
+                }
             });
         }
 
@@ -592,6 +634,8 @@ define_class!(
                 }
                 iv.selection_origin.set(None);
                 iv.selection_dragging.set(false);
+                // Mouse-up ends an autoscroll however far outside the window it finished.
+                iv.autoscroll_from.set(None);
             });
         }
 
@@ -873,11 +917,24 @@ impl TerminalView {
                 .ok()
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|rate| *rate > 0.0),
+            select_test: std::env::var("MT_SELECT_TEST")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok()),
+            select_test_armed: Cell::new(false),
+            resize_test: std::env::var("MT_RESIZE_TEST")
+                .ok()
+                .and_then(|v| {
+                    let (w, h) = v.split_once(',').unwrap_or(("0", v.as_str()));
+                    Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?))
+                })
+                .filter(|(w, h)| *w != 0.0 || *h != 0.0),
+            resize_test_armed: Cell::new(false),
             log_long: std::env::var("MT_LOG_LONG").is_ok_and(|v| v == "1"),
             model_pump_started: Cell::new(false),
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
+            autoscroll_from: Cell::new(None),
             scroll_carry: Cell::new(0.0),
             last_refresh: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
@@ -1427,7 +1484,9 @@ impl TerminalView {
     }
 
     fn copy_selection(&self) {
-        let Some(text) = self.ivars().renderer.borrow().selected_text() else {
+        // Mutable: a selection taller than the viewport is gathered by walking the view
+        // over it and putting it back, because the model reads cells by visible row only.
+        let Some(text) = self.ivars().renderer.borrow_mut().selected_text() else {
             return;
         };
         let pasteboard = NSPasteboard::generalPasteboard();
@@ -2054,6 +2113,36 @@ impl TerminalView {
             }
         }
 
+        // Ahead of the renderer borrow below, and deliberately: `setContentSize:` runs
+        // `resize_drawable` synchronously and that borrows the renderer too.
+        if warmed_up
+            && let Some((dw, dh)) = iv.resize_test
+            // A frame behind `MT_SELECT_TEST`, when that is set too: the selection has to
+            // exist before the rewrap for the rewrap to say anything about it.
+            && (iv.select_test.is_none() || iv.select_test_armed.get())
+            && !iv.resize_test_armed.replace(true)
+            && let Some(window) = self.window()
+        {
+            let grid = |r: &Renderer| (r.layout().cols, r.layout().rows);
+            let (before, grid_before) = {
+                let r = iv.renderer.borrow();
+                (r.selection_lines(), grid(&r))
+            };
+            let bounds = self.bounds().size;
+            window.setContentSize(NSSize::new(
+                (bounds.width + dw).max(200.0),
+                (bounds.height + dh).max(120.0),
+            ));
+            let (after, grid_after) = {
+                let r = iv.renderer.borrow();
+                (r.selection_lines(), grid(&r))
+            };
+            println!(
+                "resize {dw:+}x{dh:+} pt: grid {grid_before:?} -> {grid_after:?}, \
+                 selection {before:?} -> {after:?}"
+            );
+        }
+
         let mut renderer = iv.renderer.borrow_mut();
         if iv.force_active {
             // Occlusion and key state gate ahead of everything else, so the override
@@ -2073,6 +2162,42 @@ impl TerminalView {
             // Reached the oldest line: start over, so the run keeps measuring
             // scrolling rather than measuring a stuck viewport.
             renderer.scroll_to_bottom(now);
+        }
+
+        // Synthetic held drag, armed once the display has settled: open a selection in the
+        // middle of the grid and leave a pointer parked outside it. Everything after this
+        // is the path a real drag takes.
+        if warmed_up
+            && let Some(points) = iv.select_test
+            && !iv.select_test_armed.replace(true)
+        {
+            let layout = *renderer.layout();
+            renderer.begin_selection((0, layout.rows / 2), now);
+            // Zero parks no pointer at all: a selection and nothing dragging it, which is
+            // how "does an ordinary scroll still clear the selection?" gets asked on its
+            // own rather than through an autoscroll that is also moving the view.
+            if points != 0.0 {
+                let top = layout.pad_y;
+                let bottom = top + f64::from(layout.rows) * layout.cell_h;
+                let y = if points < 0.0 { top } else { bottom } + points * layout.scale;
+                iv.autoscroll_from.set(Some([layout.pad_x + 1.0, y]));
+            }
+        }
+
+        // A selection drag held past the edge of the grid. Driven from here and not from
+        // `mouseDragged:` because a hand that has stopped moving stops sending events
+        // while still asking the view to keep going — and this is the callback the app
+        // already has, so no timer is added for it. `frame_dt` makes 60 Hz and 120 Hz
+        // cover the same ground per second, the way `MT_SCROLL_TEST` above does.
+        //
+        // Not gated on `mouse_tracking_active`: `selection_dragging` is only ever set on
+        // the path where `report_mouse` declined the drag, so a program running the mouse
+        // never reaches here — the same reasoning `mouseDragged:` already carries.
+        if let Some(pointer) = iv.autoscroll_from.get() {
+            let rate = autoscroll_lines_per_second(renderer.grid_overshoot(pointer[1]));
+            if rate != 0.0 {
+                renderer.autoscroll_selection(rate * frame_dt, pointer[0], now);
+            }
         }
 
         renderer.poll_session(now);
@@ -2136,6 +2261,17 @@ impl TerminalView {
                  ({:.0}%), {repaints} suppressed",
                 max_rewrites as f64 / cells.max(1) as f64 * 100.0
             );
+            if iv.select_test.is_some() {
+                match r.selection_lines() {
+                    Some((first, last, rows)) => println!(
+                        "selection: absolute lines {first}..={last} ({} lines, {rows} on screen), \
+                         history {} lines back",
+                        last - first + 1,
+                        r.view_lines_back(),
+                    ),
+                    None => println!("selection: none"),
+                }
+            }
         }
         if let Some(w) = self.window() {
             println!(
@@ -2413,6 +2549,29 @@ impl ReleaseOwed {
     }
 }
 
+/// Grid lines per second a held selection drag scrolls at, `overshoot` points past the
+/// edge of the grid.
+///
+/// Signed to match [`Renderer::scroll_drag`]: positive walks back through history, which
+/// is where a drag above the first row is heading, and negative walks forward. Zero
+/// inside the grid, and that zero is what stops the pump.
+///
+/// It accelerates, because a fixed rate has to choose between unusable for a long
+/// selection and impossible to stop one line short. The ramp is squared rather than
+/// linear so that most of the pointer's travel buys the slow end, where the user is
+/// placing the edge of the selection: half way out is a quarter of the speed.
+///
+/// Split out of `on_frame` for the reason `split_placement` is split out of the AppKit
+/// call — the curve is the whole of the feel, and it is testable and an `NSEvent` is not.
+fn autoscroll_lines_per_second(overshoot: f64) -> f64 {
+    if overshoot == 0.0 {
+        return 0.0;
+    }
+    let ramp = (overshoot.abs() / AUTOSCROLL_FULL_TILT_POINTS).min(1.0);
+    let rate = AUTOSCROLL_MIN_LINES + (AUTOSCROLL_MAX_LINES - AUTOSCROLL_MIN_LINES) * ramp * ramp;
+    if overshoot < 0.0 { rate } else { -rate }
+}
+
 fn selection_drag_started(origin: [f64; 2], current: [f64; 2]) -> bool {
     let dx = current[0] - origin[0];
     let dy = current[1] - origin[1];
@@ -2597,14 +2756,83 @@ fn scroll_page_lines(grid_rows: u16) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Button, MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed, ScrollHistoryKey,
-        SplitPlacement, display_frame_delta, guard, neighbour_pane, option_should_reach_ime,
-        pane_removal, pane_to_focus_after_close, panic_message, release_report_cell,
-        scroll_history_key, scroll_page_lines, selection_drag_started, selection_origin_at,
-        split_placement, titlebar_contains_y,
+        AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
+        MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed, ScrollHistoryKey,
+        SplitPlacement, autoscroll_lines_per_second, display_frame_delta, guard, neighbour_pane,
+        option_should_reach_ime, pane_removal, pane_to_focus_after_close, panic_message,
+        release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
+        selection_origin_at, split_placement, titlebar_contains_y,
     };
     use crate::keys::{Modifiers, vk};
     use mt_core::mouse::Tracking;
+
+    /// Inside the grid nothing scrolls — this zero is what ends an autoscroll when the
+    /// pointer comes back, and it has to be exactly zero rather than merely small.
+    #[test]
+    fn a_pointer_inside_the_grid_does_not_autoscroll() {
+        assert_eq!(autoscroll_lines_per_second(0.0), 0.0);
+    }
+
+    /// Above the first row walks back through history; below the last walks forward.
+    /// Getting the sign wrong scrolls away from the pointer, which reads as the drag
+    /// fighting the hand.
+    #[test]
+    fn the_direction_follows_the_side_the_pointer_left_by() {
+        assert!(
+            autoscroll_lines_per_second(-1.0) > 0.0,
+            "above the grid walks back through history"
+        );
+        assert!(
+            autoscroll_lines_per_second(1.0) < 0.0,
+            "below the grid walks forward"
+        );
+    }
+
+    /// A drag that has only just crossed the edge creeps: this is the rate at which a
+    /// user picks the line they meant.
+    #[test]
+    fn crossing_the_edge_starts_at_a_crawl() {
+        let rate = autoscroll_lines_per_second(-0.5);
+        assert!(
+            (rate - AUTOSCROLL_MIN_LINES).abs() < 0.05,
+            "just past the edge is the floor rate, got {rate}"
+        );
+    }
+
+    /// It accelerates. A fixed rate is the thing this replaces.
+    #[test]
+    fn pushing_further_out_scrolls_faster() {
+        let near = autoscroll_lines_per_second(-20.0);
+        let mid = autoscroll_lines_per_second(-60.0);
+        let far = autoscroll_lines_per_second(-110.0);
+        assert!(near < mid && mid < far, "{near} {mid} {far}");
+    }
+
+    /// Squared, not linear: half way out buys a quarter of the range, so most of the
+    /// pointer's travel is spent on the slow end where the choosing happens.
+    #[test]
+    fn the_ramp_spends_its_travel_on_the_slow_end() {
+        let half = autoscroll_lines_per_second(-AUTOSCROLL_FULL_TILT_POINTS / 2.0);
+        let range = AUTOSCROLL_MAX_LINES - AUTOSCROLL_MIN_LINES;
+        assert!(
+            (half - (AUTOSCROLL_MIN_LINES + range * 0.25)).abs() < 1e-9,
+            "half the distance is a quarter of the range, got {half}"
+        );
+    }
+
+    /// And it stops accelerating. Dragging to the far edge of a large display must not
+    /// scroll a thousand lines a second.
+    #[test]
+    fn the_rate_is_capped_however_far_the_pointer_goes() {
+        let at_tilt = autoscroll_lines_per_second(-AUTOSCROLL_FULL_TILT_POINTS);
+        assert!((at_tilt - AUTOSCROLL_MAX_LINES).abs() < 1e-9);
+        assert_eq!(autoscroll_lines_per_second(-4_000.0), at_tilt);
+        assert_eq!(
+            autoscroll_lines_per_second(4_000.0),
+            -AUTOSCROLL_MAX_LINES,
+            "and the same downwards"
+        );
+    }
 
     /// `kVK_ANSI_F`. Not in `vk`, which names only the keys this app encodes specially —
     /// the point of the test is that Option-f is *not* one of them.

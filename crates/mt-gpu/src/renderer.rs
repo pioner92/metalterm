@@ -504,6 +504,126 @@ fn line_bounds(source: &dyn GridSource, cols: u16, row: u16) -> Option<(u16, u16
     Some((first, last))
 }
 
+/// One end of a selection, in the terminal's own coordinates.
+///
+/// The line is **absolute**, not a viewport row. A viewport row names whatever happens to
+/// be on screen at the moment it is read, so an anchor kept that way points at different
+/// text as soon as anything scrolls — which is why scrolling used to clear the selection
+/// outright. `ObjectTable` and `SemanticTracker` are keyed on absolute lines for exactly
+/// this reason (`TermState::remap_absolute_lines`); the selection is the third thing that
+/// needs what they get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionPoint {
+    line: u64,
+    col: u16,
+}
+
+impl SelectionPoint {
+    /// Ordering key. `(line, col)` compares as a pair, which is the whole of "which end
+    /// of the selection comes first" — the old `row * cols + col` said the same thing
+    /// only while both ends were on screen at the same column count.
+    const fn key(self) -> (u64, u16) {
+        (self.line, self.col)
+    }
+}
+
+/// Where the grid stood when a rewrap started, and where it stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReflowBase {
+    /// The absolute line on viewport row 0.
+    top_line: u64,
+    cols: u16,
+    rows: u16,
+    /// The alternate screen is a canvas with no history, not a stream of logical lines.
+    alternate: bool,
+}
+
+/// What a rewrap leaves the anchors pointing at.
+///
+/// Three cases, and together they are the whole of "a resize must not leave the wash on
+/// text the user never chose":
+///
+/// * **The alternate screen.** `Term::resize` gives it `resize_dropping(.., 0)` — row 0
+///   keeps the top — so the *rows* are the identity there and survive by definition. What
+///   moves underneath is the absolute origin, because the parked primary rewraps in the
+///   same call and takes `viewport_line` with it. So the anchors are rebased onto the new
+///   origin at the rows they were on. Nothing is invented: an anchor whose row is off the
+///   shorter screen is dropped rather than clamped onto text beside it.
+/// * **The primary at an unchanged column count.** `rewrap` re-emits every logical line at
+///   the width it already had, so absolute lines keep their numbers and there is nothing
+///   to do. This is the vertical window drag, and the whole payoff of absolute anchors:
+///   it used to clear.
+/// * **The primary rewrapped.** Every absolute line is renumbered. Following an anchor
+///   through that is `ReflowMap::point`, and `Term::resize` builds that map, uses it for
+///   `objects`/`semantic`, and drops it — there is no accessor. Until there is, dropping
+///   the selection is the honest answer; keeping it would wash text the user never chose.
+fn selection_after_reflow(
+    anchor: SelectionPoint,
+    head: SelectionPoint,
+    before: ReflowBase,
+    after: ReflowBase,
+) -> Option<(SelectionPoint, SelectionPoint)> {
+    if before.alternate || after.alternate {
+        // Only a rebase while it stays a canvas. Entering or leaving the alternate screen
+        // replaces every row on display, and `poll_session` clears on that transition.
+        if before.alternate != after.alternate {
+            return None;
+        }
+        let rebase = |point: SelectionPoint| {
+            let row = point.line.checked_sub(before.top_line)?;
+            (row < u64::from(after.rows)).then_some(SelectionPoint {
+                line: after.top_line + row,
+                col: point.col.min(after.cols.saturating_sub(1)),
+            })
+        };
+        return Some((rebase(anchor)?, rebase(head)?));
+    }
+    (before.cols == after.cols).then_some((anchor, head))
+}
+
+/// The rows of the viewport an absolute-line selection covers, as the ordered
+/// `(start, end)` cell pair the band and the copy both walk.
+///
+/// This is where absolute lines become viewport rows, and it is the only place they do.
+/// It runs once per overlay rebuild — when the selection or the rows change — rather than
+/// once per frame or once per drawn row, so the conversion costs two subtractions for a
+/// band of any height.
+///
+/// A selection that runs off the top or bottom of the view is clipped to it rather than
+/// dropped: scrolled halfway out, the half still on screen is still selected, and the
+/// clamped end takes the full width because the run continues past the edge.
+fn selection_span_in_view(
+    anchor: SelectionPoint,
+    head: SelectionPoint,
+    top_line: u64,
+    rows: u16,
+    cols: u16,
+) -> Option<((u16, u16), (u16, u16))> {
+    let (start, end) = if anchor.key() <= head.key() {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let last_line = top_line + u64::from(rows - 1);
+    if end.line < top_line || start.line > last_line {
+        return None;
+    }
+    let start = if start.line < top_line {
+        (0, 0)
+    } else {
+        ((start.line - top_line) as u16, start.col)
+    };
+    let end = if end.line > last_line {
+        (rows - 1, cols - 1)
+    } else {
+        ((end.line - top_line) as u16, end.col)
+    };
+    Some(((start.1, start.0), (end.1, end.0)))
+}
+
 /// The Motion section's chosen chips, resolved from the settings file.
 #[derive(Debug, Clone, Copy)]
 struct MotionVariants {
@@ -638,8 +758,13 @@ pub struct Renderer {
     /// The Motion section's six variant rows (`MOTION_SETTINGS.md` §1–§6) and §9's
     /// duration multiplier. Live settings: read every frame, never uploaded per frame.
     motion: MotionVariants,
-    selection_anchor: Option<(u16, u16)>,
-    selection_head: Option<(u16, u16)>,
+    selection_anchor: Option<SelectionPoint>,
+    selection_head: Option<SelectionPoint>,
+    /// Which screen the selection was taken on. Switching between the primary and the
+    /// alternate replaces every row on display, so the anchors cannot mean anything
+    /// across it — and absolute lines do not say so on their own, because the alternate
+    /// screen borrows the parked primary's frozen `viewport_line` as its origin.
+    selection_alternate: bool,
     /// What a drag extends by, set by the click that started it. Kept with the anchor's
     /// own span so dragging *backwards* past the first word still keeps that word whole —
     /// without it the initial word loses its tail the moment the drag reverses.
@@ -983,6 +1108,7 @@ impl Renderer {
             motion: MotionVariants::default(),
             selection_anchor: None,
             selection_head: None,
+            selection_alternate: false,
             selection_grain: SelectionGrain::Cell,
             selection_anchor_span: (0, 0),
             search_query: String::new(),
@@ -1215,7 +1341,7 @@ impl Renderer {
             Action::ScrollToTop => {
                 let lines = self.scrollback_lines();
                 self.scroll.glide_to(lines, lines);
-                self.apply_scroll(now, true);
+                self.apply_scroll(now);
             }
             Action::ScrollToBottom => {
                 self.scroll_to_bottom(now);
@@ -1536,7 +1662,7 @@ impl Renderer {
         self.selection_anchor = None;
         self.selection_head = None;
         self.scroll.jump_to_bottom();
-        self.apply_scroll(now, true);
+        self.apply_scroll(now);
         self.mark_dirty();
         self.pacer.note_activity(now);
     }
@@ -1597,10 +1723,8 @@ impl Renderer {
                 write_column_buckets(&self.layout, &mut self.column_buckets);
                 self.mark_dirty();
                 let win = self.win_size();
-                if let Some(session) = &mut self.session {
-                    // Not a drag — one geometry change, so it can afford the full pass.
-                    session.resize(win, false);
-                }
+                // Not a drag — one geometry change, so it can afford the full pass.
+                self.resize_session(win, false);
                 // ⌘+/⌘- rewraps exactly as a window drag does, and moves the offset the
                 // same way.
                 self.sync_scroll_to_view();
@@ -1635,10 +1759,8 @@ impl Renderer {
         self.chrome_dirty = true;
         self.overlay.touch();
         let win = self.win_size();
-        if let Some(session) = &mut self.session {
-            // Not a drag — one geometry change, so it can afford the full pass.
-            session.resize(win, false);
-        }
+        // Not a drag — one geometry change, so it can afford the full pass.
+        self.resize_session(win, false);
         self.sync_scroll_to_view();
     }
 
@@ -1730,12 +1852,54 @@ impl Renderer {
             self.layout = layout;
             self.mark_dirty();
             self.chrome_dirty = true;
-            // Selection anchors are (col, viewport row) — viewport-relative, with no
-            // identity that survives a rewrap, so there is nothing to carry over.
-            self.selection_anchor = None;
-            self.selection_head = None;
+            // The selection is *not* dropped here any more. The anchors are absolute
+            // lines, so what happens to them is decided by the rewrap itself — in
+            // `resize_session`, which is where the rewrap actually is. Dropping them here
+            // also missed two of the three ways to rewrap: `⌘±` and the interface scale
+            // both resize the session without ever reaching this function.
         }
         self.flush_pty_resize();
+    }
+
+    /// Reshapes the session, and decides what the rewrap leaves the selection pointing at.
+    ///
+    /// Every rewrap in the app goes through here — the window drag, `⌘±`, the interface
+    /// scale, and the chrome flip a full-screen program causes — because a rewrap
+    /// renumbers absolute lines and the anchors are absolute lines. There were four call
+    /// sites and only one of them dropped the selection, which is why a font-size change
+    /// used to leave the wash on text nobody had chosen.
+    ///
+    /// [`selection_after_reflow`] owns the decision and is tested on its own.
+    fn resize_session(&mut self, size: WinSize, bounded: bool) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let describe = |session: &Session| ReflowBase {
+            top_line: session.term().line_at_row(0),
+            cols: session.cols(),
+            rows: session.rows(),
+            alternate: session.term().is_alternate_screen(),
+        };
+        let before = describe(session);
+        session.resize(size, bounded);
+        let after = describe(session);
+        if before == after {
+            return;
+        }
+        let kept = self
+            .selection_anchor
+            .zip(self.selection_head)
+            .and_then(|(anchor, head)| selection_after_reflow(anchor, head, before, after));
+        match kept {
+            Some((anchor, head)) => {
+                self.selection_anchor = Some(anchor);
+                self.selection_head = Some(head);
+            }
+            None => {
+                self.selection_anchor = None;
+                self.selection_head = None;
+            }
+        }
     }
 
     /// Reshapes the session to the layout when the two have drifted apart.
@@ -1754,11 +1918,9 @@ impl Renderer {
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
         let live = self.live_resizing;
         if should_resize_pty(self.pty_resize_pending, stale) && self.session.is_some() {
-            if let Some(session) = &mut self.session {
-                // Mid-drag the history rewrap is bounded to what fills the screen; the
-                // pass on mouse-up takes the rest (TERMINAL_CORE §5).
-                session.resize(size, live);
-            }
+            // Mid-drag the history rewrap is bounded to what fills the screen; the
+            // pass on mouse-up takes the rest (TERMINAL_CORE §5).
+            self.resize_session(size, live);
             self.pty_resize_pending = false;
             // The rewrap moved `view_offset` on its own. Before the settle:
             // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
@@ -2032,7 +2194,7 @@ impl Renderer {
         if (self.scroll.position() - before).abs() < f64::EPSILON {
             return false;
         }
-        self.apply_scroll(now, true);
+        self.apply_scroll(now);
         true
     }
 
@@ -2063,7 +2225,11 @@ impl Renderer {
     /// rebuild the instance buffer, while the sub-line remainder is a float in
     /// `RowInfo.y` — 16 bytes a row, no glyph data touched. A finger dragging within one
     /// line therefore uploads a few hundred bytes a frame instead of the whole grid.
-    fn apply_scroll(&mut self, now: f64, user_gesture: bool) {
+    /// A gesture used to clear the selection here. It no longer does: the anchors are
+    /// absolute lines, so the text they name is the text they named before the scroll,
+    /// and `rebuild_overlays` — reached below through `grid_dirty`, or by the shift on the
+    /// cheap path — puts the band back over it wherever it now sits.
+    fn apply_scroll(&mut self, now: f64) {
         let placement = self.scroll.placement(self.layout.cell_h);
         let previous_shift = self.scroll_shift;
         let reached = match &mut self.session {
@@ -2073,10 +2239,6 @@ impl Renderer {
         let lines_changed = reached != self.applied_scroll_lines;
         self.applied_scroll_lines = reached;
         self.scroll_shift = placement.shift;
-
-        if user_gesture {
-            self.clear_selection(now);
-        }
 
         if lines_changed {
             // Different content in every row: the instance buffer has to be rebuilt.
@@ -2148,7 +2310,7 @@ impl Renderer {
         self.scroll.snap_to(offset as f64, max);
         // The same follow-up `poll_session` does after `follow_history`: the animator's
         // position is only real once it has been pushed into the model and the row shift.
-        self.apply_scroll(self.clock.now(), false);
+        self.apply_scroll(self.clock.now());
     }
 
     /// The URL or path under a cell, resolved to something openable.
@@ -2193,7 +2355,13 @@ impl Renderer {
             return;
         }
         self.scroll.jump_to_bottom();
-        self.apply_scroll(now, true);
+        self.apply_scroll(now);
+    }
+
+    /// How many whole lines of history the viewport is showing above the live screen.
+    #[must_use]
+    pub fn view_lines_back(&self) -> usize {
+        self.applied_scroll_lines
     }
 
     /// Whether the viewport is showing the live screen rather than history.
@@ -2228,47 +2396,164 @@ impl Renderer {
         self.session.as_ref().is_some_and(Session::bracketed_paste)
     }
 
-    pub fn selected_text(&self) -> Option<String> {
-        let session = self.session.as_ref()?;
+    /// The whole selection as text — not the part of it that happens to be on screen.
+    ///
+    /// Takes `&mut self` for one reason: a selection can be taller than the viewport, which
+    /// is exactly what autoscrolling a drag produces, and `GridSource::cell` only ever
+    /// answers for the rows on display. So the view is walked across the selection a
+    /// screenful at a time and put back where it was. Reading only the visible rows would
+    /// hand the user a silent third of what they chose, which is worse than refusing.
+    ///
+    /// The cost is one full-grid repaint per copy — `Screen::set_view_offset` marks every
+    /// row dirty — paid on `⌘C` and nowhere else. **What the model is missing is a way to
+    /// read a line by its absolute number**; given one, this becomes a straight read and
+    /// the walk goes away.
+    pub fn selected_text(&mut self) -> Option<String> {
         let (anchor, head) = (self.selection_anchor?, self.selection_head?);
-        let cols = self.layout.cols;
-        let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
-        let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
-        let (start, end) = if a <= b {
+        let (start, end) = if anchor.key() <= head.key() {
             (anchor, head)
         } else {
             (head, anchor)
         };
+        let cols = self.layout.cols;
+        let session = self.session.as_mut()?;
+        let rows = session.rows();
+        let restore = session.view_offset();
+        // The absolute line of live row 0, which no amount of scrolling moves.
+        let viewport_line = session.term().line_at_row(0) + restore as u64;
+
         let mut text = String::new();
-        for row in start.1..=end.1.min(self.layout.rows.saturating_sub(1)) {
-            if row != start.1 {
-                text.push('\n');
+        // Whether a row has been emitted yet, rather than `text.is_empty()`: a selection
+        // that opens on blank rows produces no characters for them and would otherwise
+        // lose every one of its leading newlines.
+        let mut emitted = false;
+        let mut line = start.line;
+        while line <= end.line {
+            // Put `line` on the first row, as nearly as the kept history allows.
+            let reached = session.set_view_lines(viewport_line.saturating_sub(line) as usize);
+            let top = viewport_line - reached as u64;
+            if line < top {
+                // Older than the scrollback still holds: those lines are gone, and no
+                // walk brings them back. Take up from the oldest one that survives.
+                line = top;
+                continue;
             }
-            let first = if row == start.1 { start.0 } else { 0 };
-            let last = if row == end.1 {
-                end.0.saturating_add(1).min(cols)
-            } else {
-                cols
+            let Ok(first_row) = u16::try_from(line - top) else {
+                break;
             };
-            let row_start = text.len();
-            for col in first..last {
-                // A continuation column is not a character. Copying its placeholder
-                // space would put a gap after every CJK glyph in the pasted text.
-                let Some(cell) = session.cell(col, row) else {
-                    text.push(' ');
-                    continue;
-                };
-                if cell.is_wide_trail() {
-                    continue;
+            if first_row >= rows {
+                break;
+            }
+            let span = (end.line - line + 1).min(u64::from(rows - first_row)) as u16;
+            for row in first_row..first_row + span {
+                let at = line + u64::from(row - first_row);
+                if emitted {
+                    text.push('\n');
                 }
-                text.push(cell.ch);
-                text.extend(cell.marks.iter().take_while(|c| **c != '\0'));
+                emitted = true;
+                let first = if at == start.line { start.col } else { 0 };
+                let last = if at == end.line {
+                    end.col.saturating_add(1).min(cols)
+                } else {
+                    cols
+                };
+                let row_start = text.len();
+                for col in first..last {
+                    // A continuation column is not a character. Copying its placeholder
+                    // space would put a gap after every CJK glyph in the pasted text.
+                    let Some(cell) = session.cell(col, row) else {
+                        text.push(' ');
+                        continue;
+                    };
+                    if cell.is_wide_trail() {
+                        continue;
+                    }
+                    text.push(cell.ch);
+                    text.extend(cell.marks.iter().take_while(|c| **c != '\0'));
+                }
+                while text.len() > row_start && text.ends_with(' ') {
+                    text.pop();
+                }
             }
-            while text.len() > row_start && text.ends_with(' ') {
-                text.pop();
-            }
+            line += u64::from(span);
         }
+        session.set_view_lines(restore);
         Some(text)
+    }
+
+    /// How far past the top or bottom of the grid a point sits, in **points**.
+    ///
+    /// Negative above the first row, positive below the last, zero anywhere inside — and
+    /// zero is what stops the autoscroll pump, so the sign convention is load-bearing.
+    /// Measured against the layout's own band rather than against [`Self::grid_cell_at`],
+    /// which answers `None` for the whole area outside the rows and cannot say how far.
+    #[must_use]
+    pub fn grid_overshoot(&self, y: f64) -> f64 {
+        let scale = self.layout.scale.max(1.0);
+        let top = self.layout.pad_y;
+        let bottom = top + f64::from(self.layout.rows) * self.layout.cell_h;
+        if y < top {
+            (y - top) / scale
+        } else if y >= bottom {
+            (y - bottom) / scale
+        } else {
+            0.0
+        }
+    }
+
+    /// The column a device-space `x` falls in, clamped into the grid.
+    ///
+    /// Unlike [`Self::grid_cell_at`] this answers for a pointer that has left the grid
+    /// entirely, which is exactly where an autoscrolling drag lives.
+    #[must_use]
+    pub fn grid_column_at(&self, x: f64) -> u16 {
+        let last = self.layout.cols.saturating_sub(1);
+        let col = (x - self.layout.pad_x) / self.layout.cell_w.max(1.0);
+        if col <= 0.0 {
+            return 0;
+        }
+        (col as u32).min(u32::from(last)) as u16
+    }
+
+    /// Scrolls the view while a selection drag is held past its edge, and drags the head
+    /// along to the edge row it uncovers.
+    ///
+    /// Returns whether the view actually moved. History runs out, and then the caller has
+    /// to stop rather than re-extend the selection onto the same row every frame.
+    ///
+    /// `lines` is already multiplied by the frame interval by the caller, so a 120 Hz
+    /// display covers the same ground per second as a 60 Hz one — the same arrangement
+    /// `MT_SCROLL_TEST` uses.
+    pub fn autoscroll_selection(&mut self, lines: f64, x: f64, now: f64) -> bool {
+        if self.selection_anchor.is_none() || lines == 0.0 || !self.scroll_drag(lines, now) {
+            return false;
+        }
+        // The row the scroll just uncovered. Extending to the pointer's own row is not an
+        // option — it is off the grid, which is why we are scrolling at all.
+        let row = if lines > 0.0 {
+            0
+        } else {
+            self.layout.rows.saturating_sub(1)
+        };
+        self.update_selection((self.grid_column_at(x), row), now);
+        true
+    }
+
+    /// The selection's absolute line span, oldest first, and how many viewport rows of it
+    /// are on screen. For the bring-up report — absolute lines are the thing under test
+    /// and there is otherwise no way to read them from outside.
+    #[must_use]
+    pub fn selection_lines(&self) -> Option<(u64, u64, u16)> {
+        let (anchor, head) = (self.selection_anchor?, self.selection_head?);
+        let (first, last) = if anchor.key() <= head.key() {
+            (anchor.line, head.line)
+        } else {
+            (head.line, anchor.line)
+        };
+        let rows = self
+            .selection_in_view()
+            .map_or(0, |(start, end)| end.1 - start.1 + 1);
+        Some((first, last, rows))
     }
 
     pub fn grid_cell_at(&self, x: f64, y: f64) -> Option<(u16, u16)> {
@@ -2295,11 +2580,52 @@ impl Renderer {
         Some((if on_trail { col - 1 } else { col }, row))
     }
 
+    /// The absolute line on viewport row 0.
+    ///
+    /// `Term::line_at_row` already folds the scrollback offset in, and it is two integer
+    /// operations. With no session attached — the band tests, and a terminal whose pty
+    /// never came up — viewport rows *are* the absolute lines, which keeps every
+    /// conversion below an identity rather than a special case.
+    fn viewport_top_line(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.term().line_at_row(0))
+    }
+
+    /// A viewport cell as an absolute point. The one place a row becomes a line.
+    fn selection_point(&self, cell: (u16, u16)) -> SelectionPoint {
+        SelectionPoint {
+            line: self.viewport_top_line() + u64::from(cell.1),
+            col: cell.0,
+        }
+    }
+
+    /// The selection as ordered viewport cells, clipped to what is on screen.
+    fn selection_in_view(&self) -> Option<((u16, u16), (u16, u16))> {
+        selection_span_in_view(
+            self.selection_anchor?,
+            self.selection_head?,
+            self.viewport_top_line(),
+            self.layout.rows,
+            self.layout.cols,
+        )
+    }
+
+    /// Whether the alternate screen is on display. The selection is keyed on it because
+    /// the alternate screen borrows the parked primary's frozen origin for its own rows.
+    fn on_alternate_screen(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.term().is_alternate_screen())
+    }
+
     pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
+        let point = self.selection_point(cell);
         self.selection_grain = SelectionGrain::Cell;
         self.selection_anchor_span = (cell.0, cell.0);
-        self.selection_anchor = Some(cell);
-        self.selection_head = Some(cell);
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(point);
+        self.selection_head = Some(point);
         self.rebuild_overlays();
         self.pacer.note_activity(now);
     }
@@ -2315,8 +2641,9 @@ impl Renderer {
         let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
         self.selection_grain = SelectionGrain::Word;
         self.selection_anchor_span = (first, last);
-        self.selection_anchor = Some((first, cell.1));
-        self.selection_head = Some((last, cell.1));
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(self.selection_point((first, cell.1)));
+        self.selection_head = Some(self.selection_point((last, cell.1)));
         self.rebuild_overlays();
         self.pacer.note_activity(now);
         true
@@ -2335,8 +2662,9 @@ impl Renderer {
         };
         self.selection_grain = SelectionGrain::Line;
         self.selection_anchor_span = (first, last);
-        self.selection_anchor = Some((first, cell.1));
-        self.selection_head = Some((last, cell.1));
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(self.selection_point((first, cell.1)));
+        self.selection_head = Some(self.selection_point((last, cell.1)));
         self.rebuild_overlays();
         self.pacer.note_activity(now);
         true
@@ -2371,27 +2699,43 @@ impl Renderer {
     /// The anchor moves as well as the head: dragging left past the first word has to put
     /// the anchor on that word's *right* edge, or the word that started the selection
     /// loses its tail as soon as the drag reverses.
-    fn extend(&self, anchor: (u16, u16), cell: (u16, u16)) -> ((u16, u16), (u16, u16)) {
+    ///
+    /// The anchor arrives as an absolute point and the pointer as a viewport cell, which
+    /// is the honest split: the anchor may be scrolled off screen by now — that is what
+    /// autoscroll does to it — while the pointer is by definition on a row.
+    fn extend(
+        &self,
+        anchor: SelectionPoint,
+        cell: (u16, u16),
+    ) -> (SelectionPoint, SelectionPoint) {
+        let head_line = self.viewport_top_line() + u64::from(cell.1);
         let (start, end) = self.selection_anchor_span;
-        let backwards = (cell.1, cell.0) < (anchor.1, start);
-        let anchor = (if backwards { end } else { start }, anchor.1);
+        let backwards = (head_line, cell.0) < (anchor.line, start);
+        let anchor = SelectionPoint {
+            line: anchor.line,
+            col: if backwards { end } else { start },
+        };
+        let at = |col| SelectionPoint {
+            line: head_line,
+            col,
+        };
         let Some(session) = &self.session else {
-            return (anchor, cell);
+            return (anchor, at(cell.0));
         };
         let head = match self.selection_grain {
-            SelectionGrain::Cell => return (anchor, cell),
+            SelectionGrain::Cell => return (anchor, at(cell.0)),
             SelectionGrain::Word => {
                 let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
                 if backwards { first } else { last }
             }
             SelectionGrain::Line => {
                 let Some((first, last)) = line_bounds(session, self.layout.cols, cell.1) else {
-                    return (anchor, cell);
+                    return (anchor, at(cell.0));
                 };
                 if backwards { first } else { last }
             }
         };
-        (anchor, (head, cell.1))
+        (anchor, at(head))
     }
 
     pub fn set_search_query(&mut self, query: &str, now: f64) {
@@ -2699,6 +3043,16 @@ impl Renderer {
                 self.pacer.note_animation(now, duration);
             }
         }
+        // A program taking or giving back the alternate screen replaces every row on
+        // display, and absolute lines do not say so on their own: while the alternate
+        // screen is up `viewport_line` is frozen on the parked primary, so both screens
+        // number their rows from the same origin and a selection would appear to survive
+        // onto text from the other one. One `bool` compare per pump, and only when there
+        // is a selection to be wrong about.
+        if self.selection_anchor.is_some() && self.on_alternate_screen() != self.selection_alternate
+        {
+            self.clear_selection(now);
+        }
         self.sync_chrome();
         let feed_anchor_now = self
             .session
@@ -2730,10 +3084,10 @@ impl Renderer {
         if history_now > history_before && !self.scroll.is_at_bottom() {
             self.scroll
                 .follow_history(history_now - history_before, history_now);
-            self.apply_scroll(now, false);
+            self.apply_scroll(now);
         } else if history_now < history_before {
             self.scroll.clamp(history_now);
-            self.apply_scroll(now, false);
+            self.apply_scroll(now);
         }
 
         // Rows the bottom anchor gave up. The gap is what holds a sparse feed on the
@@ -3403,15 +3757,11 @@ impl Renderer {
         // Selection: one rounded quad per *run* of rows, behind the glyphs. Rows that
         // match and touch are merged, and every corner facing another run is squared —
         // the band is one shape, not a stack of chips with notches between them.
-        if let (Some(anchor), Some(head)) = (self.selection_anchor, self.selection_head) {
+        // Absolute lines become viewport rows exactly here, once per rebuild — two
+        // subtractions for a band of any height, and none at all on a frame that does not
+        // rebuild. The rows below are then the same walk this always did.
+        if let Some((start, end)) = self.selection_in_view() {
             let cols = self.layout.cols;
-            let a = usize::from(anchor.1) * usize::from(cols) + usize::from(anchor.0);
-            let b = usize::from(head.1) * usize::from(cols) + usize::from(head.0);
-            let (start, end) = if a <= b {
-                (anchor, head)
-            } else {
-                (head, anchor)
-            };
             let color = Role::Accent.at(&self.theme, SELECTION_ALPHA);
             let cell_h = self.layout.cell_h as f32;
             // The run last pushed: where it sits in `overlays`, its span, and the y of
@@ -4023,7 +4373,7 @@ impl Renderer {
         // An eased scroll is an animation like any other: advanced on the frame clock so
         // it takes the same time whatever the display is doing.
         if self.scroll.advance(dt) {
-            self.apply_scroll(now, false);
+            self.apply_scroll(now);
             if self.scroll.is_animating() {
                 self.pacer.note_animation(now, 0.016);
             }
@@ -4484,10 +4834,8 @@ impl Renderer {
         self.mark_dirty();
         self.chrome_dirty = true;
         let size = self.win_size();
-        if let Some(session) = &mut self.session {
-            // Not a drag — one geometry change, so it can afford the full pass.
-            session.resize(size, false);
-        }
+        // Not a drag — one geometry change, so it can afford the full pass.
+        self.resize_session(size, false);
     }
 
     /// The dock's caret as a cell, for the shared `Cursor` to travel to.
@@ -5197,6 +5545,445 @@ mod selection_tests {
     use crate::shape::corners;
     use mt_core::StaticGrid;
 
+    const fn point(line: u64, col: u16) -> SelectionPoint {
+        SelectionPoint { line, col }
+    }
+
+    const fn base(top_line: u64, cols: u16, rows: u16) -> ReflowBase {
+        ReflowBase {
+            top_line,
+            cols,
+            rows,
+            alternate: false,
+        }
+    }
+
+    /// A renderer with a real session holding `lines` numbered rows of history.
+    ///
+    /// The content is written straight into the model rather than typed at a shell: the
+    /// question here is what happens to an anchor when the rows move underneath it, and a
+    /// prompt racing the assertions only adds ways for the test to be flaky.
+    fn renderer_with_history(lines: usize) -> Option<Renderer> {
+        let ctx = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT).ok()?;
+        let mut renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).ok()?;
+        renderer.resize(1200.0, 700.0, 2.0);
+        let mut session = mt_core::Session::spawn(renderer.win_size()).ok()?;
+        let mut feed = String::new();
+        for line in 0..lines {
+            feed.push_str(&format!("line-{line:04}\r\n"));
+        }
+        session.term_mut().advance(feed.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+        Some(renderer)
+    }
+
+    /// What the row currently reads, so an assertion can name the text rather than a
+    /// coordinate — the coordinate is exactly the thing under test.
+    fn row_text(renderer: &Renderer, row: u16) -> String {
+        let session = renderer.session.as_ref().expect("no session");
+        (0..renderer.layout.cols)
+            .map(|col| session.cell(col, row).map_or(' ', |cell| cell.ch))
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// The whole point of the change, end to end: select a line, scroll, and the same
+    /// text is still selected — on a different row, which is what absolute anchors buy.
+    /// Scrolling used to clear the selection outright.
+    #[test]
+    fn a_selection_survives_a_scroll_and_still_copies_its_own_text() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        // Near the top of the view, so there is room for it to travel downwards; the
+        // grid is only a handful of rows tall at this window size.
+        const PICKED: u16 = 1;
+        const SCROLLED: u16 = 3;
+        assert!(
+            renderer.layout.rows > PICKED + SCROLLED,
+            "the fixture window is too short to scroll the selection within: {} rows",
+            renderer.layout.rows
+        );
+        let chosen = row_text(&renderer, PICKED);
+        assert!(
+            chosen.starts_with("line-"),
+            "the fixture did not reach the grid: {chosen:?}"
+        );
+        assert!(
+            renderer.select_line((0, PICKED), 0.0),
+            "nothing was selected"
+        );
+        assert_eq!(renderer.selected_text().as_deref(), Some(chosen.as_str()));
+        let anchor_line = renderer.selection_anchor.expect("no anchor").line;
+
+        // Back through history. The text moves down the screen; the anchor does not move
+        // at all, because it never named a row in the first place.
+        assert!(
+            renderer.scroll_drag(f64::from(SCROLLED), 0.0),
+            "the view did not scroll"
+        );
+        assert_eq!(
+            renderer
+                .selection_anchor
+                .expect("the scroll cleared the selection")
+                .line,
+            anchor_line,
+            "the anchor moved when only the viewport did"
+        );
+        assert_eq!(
+            renderer.selection_in_view().map(|(start, _)| start.1),
+            Some(PICKED + SCROLLED),
+            "the band did not follow its text down the screen"
+        );
+        assert_eq!(
+            renderer.selected_text().as_deref(),
+            Some(chosen.as_str()),
+            "the copy came back with a different line after the scroll"
+        );
+        assert_eq!(
+            row_text(&renderer, PICKED + SCROLLED),
+            chosen,
+            "and it is the drawn row"
+        );
+    }
+
+    /// A vertical resize changes rows and not columns, so nothing rewraps and the
+    /// selection keeps its text. This used to clear.
+    #[test]
+    fn a_selection_survives_a_resize_that_does_not_rewrap() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let chosen = row_text(&renderer, 4);
+        assert!(renderer.select_line((0, 4), 0.0), "nothing was selected");
+        let cols_before = renderer.layout.cols;
+
+        // Taller window, same width: `GridLayout` gives back more rows at the same
+        // column count, so `rewrap` re-emits every line where it already was.
+        renderer.resize(1200.0, 900.0, 2.0);
+        assert_eq!(renderer.layout.cols, cols_before, "the width moved after all");
+        assert!(
+            renderer.layout.rows > 0,
+            "the taller window produced no rows"
+        );
+        let text = renderer.selected_text();
+        assert_eq!(
+            text.as_deref(),
+            Some(chosen.as_str()),
+            "a resize that rewrapped nothing still lost the selection"
+        );
+    }
+
+    /// And a horizontal one does rewrap. Every absolute line is renumbered, the renderer
+    /// has no `ReflowMap` to follow them with, so the selection goes rather than washing
+    /// text nobody chose.
+    #[test]
+    fn a_resize_that_rewraps_drops_the_selection_rather_than_moving_it() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        assert!(renderer.select_line((0, 4), 0.0), "nothing was selected");
+        let cols_before = renderer.layout.cols;
+        renderer.resize(800.0, 700.0, 2.0);
+        assert_ne!(renderer.layout.cols, cols_before, "the width did not move");
+        assert_eq!(
+            renderer.selection_anchor, None,
+            "a rewrap left the anchors pointing at renumbered lines"
+        );
+        assert_eq!(renderer.selected_text(), None);
+    }
+
+    /// Autoscroll: the view moves and the selection grows with it, without a single
+    /// further pointer event.
+    #[test]
+    fn a_drag_held_past_the_top_scrolls_and_takes_the_selection_with_it() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        renderer.begin_selection((0, 12), 0.0);
+        let anchor = renderer.selection_anchor.expect("no anchor");
+        let lines_before = renderer.applied_scroll_lines;
+
+        // Above the first row: `grid_overshoot` is negative there, so the rate is
+        // positive and the view walks back through history.
+        let above = renderer.layout.pad_y - 40.0;
+        assert!(renderer.grid_overshoot(above) < 0.0, "the sign is inverted");
+        for _ in 0..30 {
+            renderer.autoscroll_selection(0.5, renderer.layout.pad_x + 1.0, 0.0);
+        }
+        assert!(
+            renderer.applied_scroll_lines > lines_before,
+            "the view never moved: {} vs {lines_before}",
+            renderer.applied_scroll_lines
+        );
+        assert_eq!(
+            renderer.selection_anchor,
+            Some(anchor),
+            "autoscroll dragged the anchor as well as the head"
+        );
+        let head = renderer.selection_head.expect("no head");
+        assert!(
+            head.line < anchor.line,
+            "the head did not climb into the uncovered history: {head:?} vs {anchor:?}"
+        );
+        assert!(
+            renderer
+                .selected_text()
+                .is_some_and(|text| text.lines().count() > 1),
+            "the selection did not grow past its opening line"
+        );
+    }
+
+    /// Below the last row the sign flips, and at the live bottom there is nowhere left to
+    /// go — which is what stops the pump rather than it asking forever.
+    #[test]
+    fn autoscroll_stops_when_the_history_runs_out() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let below = renderer.layout.pad_y
+            + f64::from(renderer.layout.rows) * renderer.layout.cell_h
+            + 40.0;
+        assert!(renderer.grid_overshoot(below) > 0.0, "the sign is inverted");
+        renderer.begin_selection((0, 12), 0.0);
+        assert!(
+            !renderer.autoscroll_selection(-1.0, renderer.layout.pad_x + 1.0, 0.0),
+            "the view claimed to scroll forward from the live bottom"
+        );
+    }
+
+    /// A selection taller than the viewport copies whole. This is the case autoscroll
+    /// creates by design, and reading only the visible rows hands back a silent fraction
+    /// of what the user chose.
+    #[test]
+    fn a_selection_taller_than_the_viewport_copies_all_of_itself() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let rows = renderer.layout.rows;
+        // The last row with content on it, anchored at its right-hand edge so the copy's
+        // final line is the whole row rather than one character of it.
+        let bottom_row = rows - 2;
+        let bottom = row_text(&renderer, bottom_row);
+        assert!(!bottom.is_empty(), "the fixture left the anchor row blank");
+        renderer.begin_selection((renderer.layout.cols - 1, bottom_row), 0.0);
+
+        // Drag past the top until the selection is several screens tall.
+        for _ in 0..60 {
+            renderer.autoscroll_selection(1.0, renderer.layout.pad_x + 1.0, 0.0);
+        }
+        let (first, last, on_screen) = renderer.selection_lines().expect("no selection");
+        let span = last - first + 1;
+        assert!(
+            span > u64::from(rows) * 2,
+            "the fixture did not build a tall enough selection: {span} lines over {rows} rows"
+        );
+        assert!(on_screen <= rows, "more rows on screen than there are rows");
+
+        let offset_before = renderer.session.as_ref().expect("no session").view_offset();
+        let text = renderer.selected_text().expect("nothing copied");
+        // `split`, not `lines`: a selection may legitimately end on a blank row, and
+        // `lines` swallows exactly that.
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(
+            lines.len() as u64,
+            span,
+            "the copy came back {} lines short of the selection",
+            span - lines.len() as u64
+        );
+        assert_eq!(
+            lines.last().copied(),
+            Some(bottom.as_str()),
+            "the copy lost the line the selection was opened on"
+        );
+        assert!(
+            lines[0].starts_with("line-"),
+            "the copy's first line came from off the top of the view: {:?}",
+            lines[0]
+        );
+        assert_eq!(
+            renderer.session.as_ref().expect("no session").view_offset(),
+            offset_before,
+            "the copy left the viewport somewhere else"
+        );
+    }
+
+    /// Nothing selected, nothing to scroll for: a stray call must not move the viewport
+    /// out from under the user.
+    #[test]
+    fn autoscroll_without_a_selection_does_nothing() {
+        let Some(mut renderer) = renderer_with_history(300) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let before = renderer.applied_scroll_lines;
+        assert!(!renderer.autoscroll_selection(4.0, 100.0, 0.0));
+        assert_eq!(renderer.applied_scroll_lines, before);
+    }
+
+    // ---- absolute lines to viewport rows ----------------------------------------
+
+    /// The plain case, and the one every other assertion is measured against.
+    #[test]
+    fn a_selection_inside_the_view_maps_to_its_rows() {
+        let span = selection_span_in_view(point(1_004, 3), point(1_006, 9), 1_000, 24, 80);
+        assert_eq!(span, Some(((3, 4), (9, 6))));
+    }
+
+    /// Scrolling is the whole point: the same anchors, a viewport four lines further
+    /// back, and the band moves down by four rows onto the same text.
+    #[test]
+    fn scrolling_the_view_moves_the_rows_not_the_text() {
+        let (anchor, head) = (point(1_004, 3), point(1_006, 9));
+        let at_bottom = selection_span_in_view(anchor, head, 1_000, 24, 80);
+        let scrolled_back = selection_span_in_view(anchor, head, 996, 24, 80);
+        assert_eq!(at_bottom, Some(((3, 4), (9, 6))));
+        assert_eq!(scrolled_back, Some(((3, 8), (9, 10))));
+    }
+
+    /// The ends order themselves, so a drag that ran upwards selects the same text as
+    /// one that ran downwards.
+    #[test]
+    fn a_backwards_drag_orders_its_ends() {
+        let forwards = selection_span_in_view(point(1_004, 3), point(1_006, 9), 1_000, 24, 80);
+        let backwards = selection_span_in_view(point(1_006, 9), point(1_004, 3), 1_000, 24, 80);
+        assert_eq!(forwards, backwards);
+    }
+
+    /// Ordering is `(line, col)`, not a column-count-scaled row index: two points on one
+    /// line still order by column.
+    #[test]
+    fn two_points_on_one_line_order_by_column() {
+        let span = selection_span_in_view(point(1_004, 40), point(1_004, 12), 1_000, 24, 80);
+        assert_eq!(span, Some(((12, 4), (40, 4))));
+    }
+
+    /// Half out of the top: the visible half is still selected, and the clipped end runs
+    /// from column 0 because the selection continues above the edge.
+    #[test]
+    fn a_selection_running_off_the_top_is_clipped_to_the_view() {
+        let span = selection_span_in_view(point(900, 30), point(1_002, 9), 1_000, 24, 80);
+        assert_eq!(span, Some(((0, 0), (9, 2))));
+    }
+
+    /// And off the bottom, where the clipped end takes the full width.
+    #[test]
+    fn a_selection_running_off_the_bottom_is_clipped_to_the_view() {
+        let span = selection_span_in_view(point(1_002, 9), point(2_000, 30), 1_000, 24, 80);
+        assert_eq!(span, Some(((9, 2), (79, 23))));
+    }
+
+    /// Scrolled clear of the selection there is nothing to draw — and, critically, no
+    /// band drawn over whatever text now occupies those rows.
+    #[test]
+    fn a_selection_scrolled_out_of_the_view_draws_nothing() {
+        assert_eq!(
+            selection_span_in_view(point(900, 0), point(910, 9), 1_000, 24, 80),
+            None,
+            "entirely above"
+        );
+        assert_eq!(
+            selection_span_in_view(point(1_100, 0), point(1_110, 9), 1_000, 24, 80),
+            None,
+            "entirely below"
+        );
+    }
+
+    /// The last row of the view is inside it. An off-by-one here would drop the band
+    /// exactly when the user drags to the bottom edge.
+    #[test]
+    fn the_last_row_of_the_view_is_inside_it() {
+        let span = selection_span_in_view(point(1_023, 0), point(1_023, 5), 1_000, 24, 80);
+        assert_eq!(span, Some(((0, 23), (5, 23))));
+    }
+
+    // ---- what a rewrap leaves behind ---------------------------------------------
+
+    /// A vertical window drag changes rows and not columns, so `rewrap` re-emits every
+    /// logical line at the width it already had and the absolute lines stand. This is
+    /// what used to clear.
+    #[test]
+    fn a_row_only_resize_leaves_the_anchors_alone() {
+        let (anchor, head) = (point(1_004, 3), point(1_006, 9));
+        assert_eq!(
+            selection_after_reflow(anchor, head, base(1_000, 80, 24), base(990, 80, 34)),
+            Some((anchor, head))
+        );
+    }
+
+    /// A column change renumbers every absolute line. Without `ReflowMap::point` the
+    /// renderer cannot follow, and a wash left on renumbered text is worse than none.
+    #[test]
+    fn a_column_change_drops_the_selection() {
+        assert_eq!(
+            selection_after_reflow(
+                point(1_004, 3),
+                point(1_006, 9),
+                base(1_000, 80, 24),
+                base(1_000, 100, 24)
+            ),
+            None
+        );
+    }
+
+    /// The alternate screen keeps its rows through a resize but not its absolute origin —
+    /// the parked primary rewraps in the same call and moves `viewport_line`. The anchors
+    /// are rebased onto the new origin at the rows they were already on.
+    #[test]
+    fn the_alternate_screen_rebases_onto_its_new_origin() {
+        let alt = |top_line, cols, rows| ReflowBase {
+            top_line,
+            cols,
+            rows,
+            alternate: true,
+        };
+        assert_eq!(
+            selection_after_reflow(
+                point(1_004, 3),
+                point(1_006, 9),
+                alt(1_000, 80, 24),
+                alt(1_200, 100, 24)
+            ),
+            Some((point(1_204, 3), point(1_206, 9))),
+            "rows 4 and 6 kept, origin followed"
+        );
+    }
+
+    /// A shorter alternate screen drops the rows it no longer has, rather than clamping
+    /// the anchor onto whatever ended up on the last row.
+    #[test]
+    fn the_alternate_screen_drops_an_anchor_it_no_longer_has_a_row_for() {
+        let alt = |rows| ReflowBase {
+            top_line: 1_000,
+            cols: 80,
+            rows,
+            alternate: true,
+        };
+        assert_eq!(
+            selection_after_reflow(point(1_004, 3), point(1_020, 9), alt(24), alt(10)),
+            None
+        );
+    }
+
+    /// Switching screens replaces every row on display, so no rebase can be right.
+    #[test]
+    fn crossing_into_the_alternate_screen_drops_the_selection() {
+        let mut after = base(1_000, 80, 24);
+        after.alternate = true;
+        assert_eq!(
+            selection_after_reflow(point(1_004, 3), point(1_006, 9), base(1_000, 80, 24), after),
+            None
+        );
+    }
+
     /// The three-row shape: a head that starts mid-line sitting on a full-width row.
     /// The corners that face fill lose their radius; the step where the wider row
     /// overhangs faces air and keeps it.
@@ -5266,8 +6053,10 @@ mod selection_tests {
         renderer.refresh_row_infos();
         arrange(&mut renderer);
         let color = Role::Accent.at(&renderer.theme, SELECTION_ALPHA);
-        renderer.selection_anchor = Some(anchor);
-        renderer.selection_head = Some(head);
+        // Viewport cells, converted the way a click does. With no session attached the
+        // top of the view is absolute line 0, so these read as the rows they name.
+        renderer.selection_anchor = Some(renderer.selection_point(anchor));
+        renderer.selection_head = Some(renderer.selection_point(head));
         renderer.rebuild_overlays();
         Some((
             renderer
@@ -6488,7 +7277,7 @@ mod tests {
         for _ in 0..(usize::from(renderer.layout.rows) + 4) * 4 {
             let gap_before = f64::from(renderer.feed_anchor_shift());
             renderer.scroll.drag(STEP, history);
-            renderer.apply_scroll(1.0, true);
+            renderer.apply_scroll(1.0);
             if renderer.grid_dirty {
                 // What `rebuild_grid` does at the end of a whole-line step.
                 renderer.refresh_row_infos();
