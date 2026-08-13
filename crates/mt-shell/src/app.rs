@@ -150,6 +150,9 @@ pub(crate) fn context() -> Option<Rc<GpuContext>> {
 
 /// Runs the application. Returns only when the user quits.
 pub fn run() {
+    // First thing, before any window exists: a failure during start-up is exactly the one
+    // a tester cannot report, because nothing is on screen yet to report it from.
+    crate::diag::init();
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);

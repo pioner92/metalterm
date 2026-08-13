@@ -722,6 +722,48 @@ fn block(buf: &mut [u8], w: u32, h: u32, cp: u32) {
 
 #[cfg(test)]
 mod tests {
+    /// Every codepoint this module claims must actually draw something.
+    ///
+    /// `is_synthesised` is what makes `Atlas::index_for_in` take a character *before* it
+    /// resolves anything against the font, so a claimed-but-blank codepoint is not a
+    /// fallback to the font — it is a hole on screen with no way to notice. That is the
+    /// shape of the missing-border report: one character in a frame drawing nothing takes
+    /// the whole side with it.
+    #[test]
+    fn every_claimed_codepoint_draws_ink() {
+        let (w, h) = (14, 40); // 6.90 x 20.00 pt at 2x, the product's own cell
+        let claimed: Vec<char> = (FIRST as u32..=LAST as u32)
+            .chain(POWERLINE_FIRST as u32..=POWERLINE_LAST as u32)
+            .filter_map(char::from_u32)
+            .filter(|c| is_synthesised(*c))
+            .collect();
+        // Guards against a vacuous pass: a filter chain that quietly matched nothing would
+        // report "no blank codepoints" and mean it.
+        let expected = (LAST as u32 - FIRST as u32 + 1) + (POWERLINE_LAST as u32 - POWERLINE_FIRST as u32 + 1);
+        assert_eq!(
+            claimed.len() as u32, expected,
+            "is_synthesised claims {} codepoints, not the {expected} in its own ranges",
+            claimed.len()
+        );
+
+        let blank: Vec<String> = (FIRST as u32..=LAST as u32)
+            .chain(POWERLINE_FIRST as u32..=POWERLINE_LAST as u32)
+            .filter_map(|cp| char::from_u32(cp))
+            .filter(|c| is_synthesised(*c))
+            .filter(|c| match render(*c, w, h) {
+                None => true,
+                Some(cell) => cell.iter().all(|&v| v == 0),
+            })
+            .map(|c| format!("U+{:04X} {c}", c as u32))
+            .collect();
+        assert!(
+            blank.is_empty(),
+            "{} claimed codepoint(s) render nothing: {}",
+            blank.len(),
+            blank.join(", ")
+        );
+    }
+
     use super::*;
 
     /// The real geometry at 15 pt on a 2× display: 9.0 × 24.0 pt.

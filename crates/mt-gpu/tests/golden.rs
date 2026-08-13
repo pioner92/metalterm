@@ -334,6 +334,9 @@ const TEXT_H: usize = 96;
 struct TextHarness {
     gpu: Gpu,
     target: Offscreen,
+    /// The target's height. A field rather than `TEXT_H`, because a row-pitch assertion
+    /// needs a target tall enough to hold more than one row and the shared const is not.
+    height: usize,
     atlas: Atlas,
     text: TextResources,
     layout: GridLayout,
@@ -366,18 +369,41 @@ fn text_harness() -> Option<TextHarness> {
 /// A harness at a chosen grid size. 15 pt in a 320×96 target is a **one-row** grid, which
 /// is fine for everything that only cares about columns — but a test about which *row*
 /// something lands on needs more than one to choose from.
+///
+/// **The default size cannot see a subpixel bug.** 15 pt gives `cell_w` exactly 18.000 px,
+/// where a column pen is always whole and `floor` and `ceil` of the cell agree — so
+/// fractional tiling is never exercised. 36 of the tests here take that default. That is
+/// correct for colour, cursor and layout assertions, and useless for anything about where
+/// a glyph *lands*: the cell-seam scan passed on both sides of its A/B until it was moved
+/// to 11.5 pt, the product's own size, which gives 13.8 px and a real fractional seam.
+/// Anything about glyph placement, tiling or seams belongs at `text_harness_at(11.5)`.
+///
+/// **And no size here gives two rows.** At 11.5 pt the grid comes out 18x1: `cell_h` is
+/// 40.00 px and `pad_y` alone takes 56 of the target's 96. So a *row pitch* assertion —
+/// the one primitive that catches the split flash, which drew a pane's own content at 0.83
+/// scale with the right characters and the wrong spacing — cannot be written against this
+/// target at all. It needs a taller `Offscreen` than the shared `TEXT_H`, which means a
+/// constructor that carries its own height rather than reading the const, and the ink
+/// helpers above have to take that height too.
 fn text_harness_at(size: f64) -> Option<TextHarness> {
+    text_harness_sized(size, TEXT_H)
+}
+
+/// A harness whose target is `height` px tall. 11.5 pt needs 176 px before the grid has
+/// three rows to measure a pitch between: `cell_h` is 40.00 px and `pad_y` takes 56.
+fn text_harness_sized(size: f64, height: usize) -> Option<TextHarness> {
     let gpu = Gpu::new().ok()?;
-    let target = Offscreen::new(&gpu, TEXT_W, TEXT_H, DRAWABLE_FORMAT)?;
+    let target = Offscreen::new(&gpu, TEXT_W, height, DRAWABLE_FORMAT)?;
     let atlas = Atlas::new(FontSet::new(size, 2.0).ok()?);
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).ok()?;
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).ok()?;
     let text = TextResources::new(&gpu, &pipelines, texture).ok()?;
     // No chrome: this target is 320x96, smaller than the real titlebar band.
-    let layout = GridLayout::bare(&atlas, TEXT_W as f64, TEXT_H as f64);
+    let layout = GridLayout::bare(&atlas, TEXT_W as f64, height as f64);
     Some(TextHarness {
         gpu,
         target,
+        height,
         atlas,
         text,
         layout,
@@ -558,7 +584,7 @@ impl TextHarness {
 
     /// Total luminance over the whole target.
     fn total_ink(&self, pixels: &[u8]) -> u64 {
-        (0..TEXT_H)
+        (0..self.height)
             .flat_map(|y| (0..TEXT_W).map(move |x| (x, y)))
             .map(|(x, y)| {
                 let p = self.target.pixel(pixels, x, y);
@@ -574,7 +600,7 @@ impl TextHarness {
         let x0 = self.layout.column_x(0).floor().max(0.0) as usize;
         let x1 = ((self.layout.column_x(cols)).ceil() as usize).min(TEXT_W);
         let y0 = (self.layout.row_y(row) + self.layout.cell_h * top).max(0.0) as usize;
-        let y1 = ((self.layout.row_y(row) + self.layout.cell_h * bottom) as usize).min(TEXT_H);
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h * bottom) as usize).min(self.height);
         let mut sum = 0u64;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -589,7 +615,7 @@ impl TextHarness {
         let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
         let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
         let y0 = self.layout.row_y(row).max(0.0) as usize;
-        let y1 = ((self.layout.row_y(row) + self.layout.cell_h) as usize).min(TEXT_H);
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h) as usize).min(self.height);
         let mut sum = 0u64;
         for y in y0..y1 {
             for x in x0..x1 {
@@ -4535,4 +4561,161 @@ fn dump_rules() {
     }
     std::fs::write(&path, &rgba).unwrap();
     eprintln!("dumped {DW}x{DH}");
+}
+
+/// No background pixel anywhere along a horizontal rule (#62, priority 0.1).
+///
+/// The cell is 6.90 pt wide, so consecutive column pens land on a fractional pixel and
+/// two `─` bitmaps meet at a boundary that is not whole. The rasteriser survives that by
+/// rounding hard-edged glyphs **up**, so a bitmap can only ever overlap its neighbour;
+/// flip that to a round-down, make the stroke thickness fractional, or stop the stroke one
+/// pixel short of the cell edge, and the joins open into the dotted line the report called
+/// "штрих-пунктир". Walking the brightest row of the rule catches phase, thickness and
+/// off-by-one in a single pass.
+///
+/// A/B, both sides run: as written, **0** background pixels along a 248 px rule, dimmest
+/// sample 632 against a background of 0. With `boxdraw::cell_size` rounding hard-edged
+/// glyphs *down* instead of up, **14** background pixels, at x 58, 72, 86, 100, 127, …
+/// — spaced 14 px apart, which is the cell pitch. That is the dotted line, one gap per
+/// cell boundary.
+///
+/// The first attempt at this A/B came back green on both sides, because it ran at the
+/// default harness size where `cell_w` is exactly 18.000 px: `floor` and `ceil` agree
+/// there and no seam can open. Hence `text_harness_at(11.5)` below — a test of fractional
+/// tiling has to be run at a fractional cell width or it proves nothing.
+#[test]
+fn a_rule_has_no_background_pixel_at_any_cell_seam() {
+    // 11.5 pt is the product's own size and the whole point of this test: it gives a
+    // 6.90 pt cell, 13.8 px at 2x, so consecutive column pens land on fractional pixels.
+    // The default harness size gives cell_w exactly 18.000 px, where `floor` and `ceil`
+    // agree and no seam can ever open — a green run there proves nothing at all.
+    let Some(mut h) = text_harness_at(11.5) else {
+        eprintln!("no Metal device; skipping the cell-seam scan");
+        return;
+    };
+    let cols = h.layout.cols;
+    let rule: String = std::iter::repeat('\u{2500}').take(usize::from(cols)).collect();
+    // Row 1 stays empty and is the background reference, so the threshold comes from this
+    // frame rather than from a constant that a theme change would silently invalidate.
+    let pixels = h.draw(&[rule.as_str(), ""], 0xC8D0E0FF);
+
+    let lum = |x: usize, y: usize| {
+        let p = h.target.pixel(&pixels, x, y);
+        u32::from(p.0) + u32::from(p.1) + u32::from(p.2)
+    };
+    let x0 = h.layout.column_x(0).ceil() as usize;
+    let x1 = (h.layout.column_x(cols) as usize).min(TEXT_W);
+    // The target is 320x96, so the last column and the second row can both fall outside
+    // it; `Offscreen::pixel` indexes without a bounds check and panics rather than
+    // clamping.
+    let empty_y = ((h.layout.row_y(1) + h.layout.cell_h / 2.0) as usize).min(TEXT_H - 1);
+    let background: u32 = (x0..x1).map(|x| lum(x, empty_y)).sum::<u32>() / (x1 - x0) as u32;
+
+    let top = h.layout.row_y(0) as usize;
+    let bottom = ((h.layout.row_y(0) + h.layout.cell_h) as usize).min(TEXT_H);
+    assert!(top < bottom && x0 < x1, "the rule's band is off the target");
+    let brightest = (top..bottom)
+        .max_by_key(|&y| (x0..x1).map(|x| lum(x, y)).sum::<u32>())
+        .expect("the rule's row band is inside the target");
+
+    let gaps: Vec<usize> = (x0..x1)
+        .filter(|&x| lum(x, brightest) <= background + 24)
+        .collect();
+    assert!(
+        gaps.is_empty(),
+        "{} background pixels along the rule at y={brightest} (background {background}): \
+         first at x {:?} — the cell seams are opening",
+        gaps.len(),
+        &gaps[..gaps.len().min(8)]
+    );
+
+    // Thickness is a whole number of device pixels at the same offset in every cell, or
+    // the rule reads as two grey rows instead of one solid one.
+    let thickness = (top..bottom)
+        .filter(|&y| (x0..x1).map(|x| lum(x, y)).sum::<u32>() / (x1 - x0) as u32 > background + 24)
+        .count();
+    assert!(
+        thickness >= 1,
+        "the rule drew no fully-lit row at all between y {top} and {bottom}"
+    );
+    let along: Vec<u32> = (x0..x1).map(|x| lum(x, brightest)).collect();
+    let low = along.iter().copied().min().unwrap_or(0);
+    eprintln!(
+        "rule: cell_w={:.3} px, {thickness} px thick, {} px wide, background {background}, \
+         dimmest pixel along the rule {low}",
+        h.layout.cell_w,
+        x1 - x0
+    );
+}
+
+/// Text rows land exactly one cell apart (#60, priority 0.4).
+///
+/// This is the primitive the split flash needs. That defect drew a pane's own content at
+/// 0.83 scale for two frames — right characters, wrong spacing — so counting rows or
+/// diffing against a golden image would both call it a match. The pitch is the tell.
+///
+/// A/B, both sides run: as written the three rows sit at y 75, 115, 155 — pitch **40 px**
+/// against a `cell_h` of 40.00. With `GridLayout::row_y` scaled by 0.83, the split flash's
+/// own factor, they sit at 75, 108, 141 — pitch **33 px**, reported as 0.825 scale. That
+/// is the recorded signature of the bug (13.02 px where 15.71 was due, 0.83), reproduced
+/// offscreen.
+///
+/// Needs a 176 px target: at 11.5 pt the shared 96 px one is a **one-row** grid, and a
+/// pitch cannot be measured between fewer than two rows.
+#[test]
+fn text_rows_sit_exactly_one_cell_apart() {
+    let Some(mut h) = text_harness_sized(11.5, 176) else {
+        eprintln!("no Metal device; skipping the row-pitch scan");
+        return;
+    };
+    let pixels = h.draw(&["MMMMMMMMMMMM", "MMMMMMMMMMMM", "MMMMMMMMMMMM"], 0xC8D0E0FF);
+    let x0 = h.layout.column_x(0).ceil() as usize;
+    let x1 = (h.layout.column_x(12) as usize).min(TEXT_W);
+    let centres = ink_row_centres(&h, &pixels, x0, x1);
+    eprintln!(
+        "grid {}x{}, cell_h {:.2} px, ink rows at {centres:?}",
+        h.layout.cols, h.layout.rows, h.layout.cell_h
+    );
+    assert!(
+        centres.len() >= 2,
+        "expected at least two rows of ink, found {} — the fixture, not the pitch, is wrong",
+        centres.len()
+    );
+    for pair in centres.windows(2) {
+        let pitch = pair[1] - pair[0];
+        assert!(
+            (pitch - h.layout.cell_h).abs() < 1.0,
+            "rows sit {pitch} px apart but the cell is {:.2} px — the grid is drawing at \
+             {:.3} scale",
+            h.layout.cell_h,
+            pitch / h.layout.cell_h
+        );
+    }
+}
+
+/// Centres of each horizontal run of inked rows in a column band.
+fn ink_row_centres(h: &TextHarness, pixels: &[u8], x0: usize, x1: usize) -> Vec<f64> {
+    let mut centres = Vec::new();
+    let mut start = None;
+    for y in 0..h.height {
+        let mean = (x0..x1)
+            .map(|x| {
+                let p = h.target.pixel(pixels, x, y);
+                u32::from(p.0) + u32::from(p.1) + u32::from(p.2)
+            })
+            .sum::<u32>()
+            / (x1 - x0) as u32;
+        match (mean > 24, start) {
+            (true, None) => start = Some(y),
+            (false, Some(s)) => {
+                centres.push((s + y - 1) as f64 / 2.0);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        centres.push((s + h.height - 1) as f64 / 2.0);
+    }
+    centres
 }
