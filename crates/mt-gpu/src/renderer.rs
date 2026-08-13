@@ -166,6 +166,21 @@ pub enum Present {
     Deferred,
 }
 
+/// Observable state on both sides of a resize.
+///
+/// This deliberately carries values rather than references: an AppKit callback can take
+/// the snapshot, release the renderer borrow, and then inspect the layer without holding
+/// the terminal model locked across Objective-C calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeState {
+    pub grid: (u16, u16),
+    pub session_grid: Option<(u16, u16)>,
+    pub alternate: bool,
+    pub scrollback: usize,
+    pub view_offset: usize,
+    pub cursor: Option<(u16, u16)>,
+}
+
 /// Whether the child should be told about the window's new geometry now.
 ///
 /// Every distinct `(cols, rows)` — during a drag as much as after one, and for a shell as
@@ -2042,6 +2057,27 @@ impl Renderer {
 
     pub fn layout(&self) -> &GridLayout {
         &self.layout
+    }
+
+    /// Grid state at the renderer/session boundary.
+    ///
+    /// The AppKit resize E2E suite reads this after every window geometry change.  A
+    /// `GridLayout` changing is only half of a resize: the PTY-backed model must have
+    /// consumed the same `(cols, rows)`, and alternate-screen programs must remain on
+    /// their own canvas while that happens. Keeping the observation here avoids giving
+    /// the window layer access to the session itself.
+    pub fn resize_state(&self) -> ResizeState {
+        ResizeState {
+            grid: (self.layout.cols, self.layout.rows),
+            session_grid: self.session.as_ref().map(|session| (session.cols(), session.rows())),
+            alternate: self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.term().is_alternate_screen()),
+            scrollback: self.session.as_ref().map_or(0, Session::scrollback_len),
+            view_offset: self.session.as_ref().map_or(0, Session::view_offset),
+            cursor: self.session.as_ref().map(|session| session.term().cursor()),
+        }
     }
 
     /// Takes the layout the rewrap moved away from and starts the settle (`EFFECTS` §9).

@@ -317,6 +317,28 @@ pub struct PaneChrome {
     pub theme: mt_core::Theme,
 }
 
+/// One read of every geometry boundary a window resize crosses.
+///
+/// AppKit sizes the view in points, `CAMetalLayer` owns device pixels, `GridLayout`
+/// turns those pixels into cells, and the session passes those cells to the PTY. The
+/// window E2E suite compares all four after vertical, horizontal and live resizes; a
+/// pane merely surviving the callback is not evidence that these values agree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResizeSnapshot {
+    pub bounds_points: [f64; 2],
+    pub backing_scale: f64,
+    pub drawable_pixels: [f64; 2],
+    pub viewport_pixels: [f64; 2],
+    pub grid: (u16, u16),
+    pub session_grid: Option<(u16, u16)>,
+    pub alternate: bool,
+    pub scrollback: usize,
+    pub view_offset: usize,
+    pub cursor: Option<(u16, u16)>,
+    pub submitted_frames: u64,
+    pub display_ticks: u64,
+}
+
 define_class!(
     // SAFETY: NSView imposes no subclassing requirements we violate, and this type
     // has no Drop impl.
@@ -1277,6 +1299,55 @@ impl TerminalView {
     /// second number keeps climbing and the first does not — that is the pacer working.
     pub fn frame_counts(&self) -> (u64, u64) {
         (self.ivars().submitted.get(), self.ivars().ticks.get())
+    }
+
+    /// Captures the view, layer, renderer and PTY geometry without retaining a borrow.
+    pub fn resize_snapshot(&self) -> ResizeSnapshot {
+        let iv = self.ivars();
+        let bounds = self.bounds().size;
+        let drawable = iv.layer.drawableSize();
+        let renderer = iv.renderer.borrow();
+        let state = renderer.resize_state();
+        let (submitted_frames, display_ticks) = self.frame_counts();
+        ResizeSnapshot {
+            bounds_points: [bounds.width, bounds.height],
+            backing_scale: self.window().map_or(2.0, |window| window.backingScaleFactor()),
+            drawable_pixels: [drawable.width, drawable.height],
+            viewport_pixels: renderer.layout().viewport,
+            grid: state.grid,
+            session_grid: state.session_grid,
+            alternate: state.alternate,
+            scrollback: state.scrollback,
+            view_offset: state.view_offset,
+            cursor: state.cursor,
+            submitted_frames,
+            display_ticks,
+        }
+    }
+
+    /// Moves the terminal's own history through the same renderer path as a precise
+    /// trackpad drag. Window E2E uses this instead of synthesising an `NSEvent`, which
+    /// keeps the test inside this process and independent of menu/view key routing.
+    pub fn scroll_history_for_test(&self, lines: f64) -> bool {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .scroll_drag(lines, current_time())
+    }
+
+    /// Selects one visible row through the renderer, without reading or writing the
+    /// system pasteboard. Used by resize E2E to prove reflow keeps the same text chosen.
+    pub fn select_line_for_test(&self, row: u16) -> Option<String> {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        renderer
+            .select_line((0, row), current_time())
+            .then(|| renderer.selected_text())
+            .flatten()
+    }
+
+    /// Text named by the renderer's current selection; never touches `NSPasteboard`.
+    pub fn selected_text_for_test(&self) -> Option<String> {
+        self.ivars().renderer.borrow().selected_text()
     }
 
     pub fn hud_summary(&self) -> String {

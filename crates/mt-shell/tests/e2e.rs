@@ -27,8 +27,10 @@
 mod common;
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -36,12 +38,15 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     NSMenu,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSNotFound, NSPoint, NSRange, NSSize, NSString,
+};
 
 use common::{live_shells, pump, Fixture};
 use mt_gpu::{GpuContext, DRAWABLE_FORMAT};
 use mt_shell::menu;
 use mt_shell::view::{drain_guard_failures, guard_failures, GuardFailure};
+use mt_shell::{ResizeSnapshot, TerminalView};
 
 // ---------------------------------------------------------------- panic capture
 
@@ -619,6 +624,214 @@ fn visible_windows(app: &NSApplication) -> usize {
     app.windows().iter().filter(|w| w.isVisible()).count()
 }
 
+// ---------------------------------------------------------------- resize probes
+
+/// Run AppKit while waiting for a model/layer condition. Sleeping the main thread would
+/// stop the display link, the PTY pump and the layout callbacks that make it become true.
+fn wait_until(timeout: f64, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        pump(0.04);
+    }
+    ready()
+}
+
+fn close_enough(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1.0
+}
+
+fn describe_resize(snapshot: ResizeSnapshot) -> String {
+    format!(
+        "{:.0}×{:.0} pt @ {:.0}x → layer {:.0}×{:.0} px, grid {:?}, PTY {:?}, \
+         alt {}, history {}, view {}, cursor {:?}, frames {}/{}",
+        snapshot.bounds_points[0],
+        snapshot.bounds_points[1],
+        snapshot.backing_scale,
+        snapshot.drawable_pixels[0],
+        snapshot.drawable_pixels[1],
+        snapshot.grid,
+        snapshot.session_grid,
+        snapshot.alternate,
+        snapshot.scrollback,
+        snapshot.view_offset,
+        snapshot.cursor,
+        snapshot.submitted_frames,
+        snapshot.display_ticks,
+    )
+}
+
+/// Verifies every resize boundary, not just the final pane count.
+fn checked_resize(pane: &TerminalView) -> Result<ResizeSnapshot, String> {
+    let snapshot = pane.resize_snapshot();
+    let expected = [
+        snapshot.bounds_points[0] * snapshot.backing_scale,
+        snapshot.bounds_points[1] * snapshot.backing_scale,
+    ];
+    let detail = describe_resize(snapshot);
+    if !close_enough(snapshot.drawable_pixels[0], expected[0])
+        || !close_enough(snapshot.drawable_pixels[1], expected[1])
+    {
+        return Err(format!("view/layer disagree: {detail}"));
+    }
+    if !close_enough(snapshot.viewport_pixels[0], snapshot.drawable_pixels[0])
+        || !close_enough(snapshot.viewport_pixels[1], snapshot.drawable_pixels[1])
+    {
+        return Err(format!("layer/renderer disagree: {detail}"));
+    }
+    if snapshot.grid.0 == 0 || snapshot.grid.1 == 0 {
+        return Err(format!("resize produced an empty grid: {detail}"));
+    }
+    if snapshot.session_grid != Some(snapshot.grid) {
+        return Err(format!("renderer/PTY disagree: {detail}"));
+    }
+    if snapshot.view_offset > snapshot.scrollback {
+        return Err(format!("viewport escaped its history: {detail}"));
+    }
+    if let Some((col, row)) = snapshot.cursor
+        && (col >= snapshot.grid.0 || row >= snapshot.grid.1)
+    {
+        return Err(format!("cursor escaped the resized grid: {detail}"));
+    }
+    Ok(snapshot)
+}
+
+/// Waits through AppKit's deferred layout and the PTY pump, retaining the last mismatch
+/// as the failure rather than turning a slow callback into an unhelpful timeout.
+fn settled_resize(pane: &TerminalView) -> Result<ResizeSnapshot, String> {
+    let mut last = checked_resize(pane);
+    let ok = wait_until(2.0, || {
+        last = checked_resize(pane);
+        last.is_ok()
+    });
+    if ok {
+        last
+    } else {
+        Err(last
+            .err()
+            .unwrap_or_else(|| "resize never settled".to_owned()))
+    }
+}
+
+fn resize_window(fixture: &Fixture, size: NSSize) -> Result<Vec<ResizeSnapshot>, String> {
+    fixture.window.setContentSize(size);
+    pump(0.08);
+    fixture
+        .panes()
+        .iter()
+        .map(|pane| settled_resize(pane))
+        .collect()
+}
+
+/// Sends committed text directly to this process's NSTextInputClient. Nothing is posted
+/// to the window server, and no other application can receive it.
+fn insert_text(pane: &TerminalView, text: &str) {
+    let string = NSString::from_str(text);
+    let replacement = NSRange::new(NSNotFound as usize, 0);
+    unsafe {
+        let _: () = objc2::msg_send![pane, insertText: &*string, replacementRange: replacement];
+    }
+}
+
+/// Fill both the visible grid and a substantial scrollback with long logical lines. The
+/// horizontal cases therefore exercise real reflow rather than resizing an empty prompt.
+fn fill_shell_buffer(pane: &TerminalView) -> Result<ResizeSnapshot, String> {
+    insert_text(
+        pane,
+        "command /bin/sh -c 'i=0; while [ $i -lt 220 ]; do printf \
+         \"resize-buffer-%03d-abcdefghijklmnopqrstuvwxyz-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ\\n\" \
+         \"$i\"; i=$((i+1)); done'\r",
+    );
+    let mut snapshot = pane.resize_snapshot();
+    let filled = wait_until(5.0, || {
+        snapshot = pane.resize_snapshot();
+        snapshot.scrollback > usize::from(snapshot.grid.1) * 2
+            && snapshot.session_grid == Some(snapshot.grid)
+    });
+    if !filled {
+        return Err(format!(
+            "the shell never filled the buffer: {}",
+            describe_resize(snapshot)
+        ));
+    }
+    settled_resize(pane)
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn tui_records(path: &Path) -> Vec<(u32, u16, u16)> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let redraw = fields.next()?.parse().ok()?;
+            let rows = fields.next()?.parse().ok()?;
+            let cols = fields.next()?.parse().ok()?;
+            Some((redraw, rows, cols))
+        })
+        .collect()
+}
+
+fn tui_saw_grid(path: &Path, grid: (u16, u16)) -> bool {
+    tui_records(path)
+        .iter()
+        .any(|(_, rows, cols)| (*cols, *rows) == grid)
+}
+
+fn start_resize_tui(pane: &TerminalView) -> Result<PathBuf, String> {
+    let report = std::env::temp_dir().join(format!(
+        "metal-terminal-resize-tui-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&report);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resize-tui.sh");
+    insert_text(
+        pane,
+        &format!(
+            "command /bin/sh {} {}\r",
+            shell_quote(&script),
+            shell_quote(&report)
+        ),
+    );
+
+    let entered = wait_until(5.0, || {
+        let snapshot = pane.resize_snapshot();
+        snapshot.alternate
+            && snapshot.session_grid == Some(snapshot.grid)
+            && tui_saw_grid(&report, snapshot.grid)
+    });
+    if !entered {
+        let snapshot = pane.resize_snapshot();
+        let records = tui_records(&report);
+        let _ = std::fs::remove_file(&report);
+        return Err(format!(
+            "resize TUI did not enter and redraw: {}; records {records:?}",
+            describe_resize(snapshot)
+        ));
+    }
+    Ok(report)
+}
+
+fn stop_resize_tui(pane: &TerminalView, report: &Path) -> Result<ResizeSnapshot, String> {
+    insert_text(pane, "quit\r");
+    let left = wait_until(5.0, || !pane.resize_snapshot().alternate);
+    let snapshot = settled_resize(pane)?;
+    let _ = std::fs::remove_file(report);
+    if left {
+        Ok(snapshot)
+    } else {
+        Err(format!(
+            "resize TUI did not leave the alternate screen: {}",
+            describe_resize(snapshot)
+        ))
+    }
+}
+
 /// New Tab, then Close Tab. A tab is a window in AppKit, so this is where a close cascade
 /// can take more shells than it should.
 fn tab_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
@@ -705,53 +918,428 @@ fn window_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Re
 /// Geometry: a programmatic resize, a live-resize pair, and a backing-property change.
 /// This is the exact path `7be6630` aborted on, from all three of its callbacks.
 fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
-    report.run("resize the window, twice, with a split open", || {
+    report.run("resize shell buffer vertically: shrink, grow, restore", || {
         let fixture = Fixture::new(mtm, ctx, "geometry");
-        let _: () =
-            unsafe { objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()] };
-        pump(0.3);
-        for size in [NSSize::new(600.0, 400.0), NSSize::new(1200.0, 800.0)] {
-            fixture.window.setFrame_display(
-                NSRect::new(NSPoint::new(-9000.0, -9000.0), size),
-                true,
-            );
-            pump(0.3);
-        }
-        let panes = fixture.panes().len();
+        let outcome = (|| {
+            let baseline = fill_shell_buffer(&fixture.pane)?;
+            let short = resize_window(&fixture, NSSize::new(900.0, 340.0))?[0];
+            let tall = resize_window(&fixture, NSSize::new(900.0, 840.0))?[0];
+            let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
+            if short.grid.0 != baseline.grid.0
+                || tall.grid.0 != baseline.grid.0
+                || restored.grid.0 != baseline.grid.0
+            {
+                return Err(format!(
+                    "a height-only resize changed columns: {:?} → {:?} → {:?} → {:?}",
+                    baseline.grid, short.grid, tall.grid, restored.grid
+                ));
+            }
+            if !(short.grid.1 < baseline.grid.1
+                && tall.grid.1 > baseline.grid.1
+                && restored.grid == baseline.grid)
+            {
+                return Err(format!(
+                    "rows did not shrink/grow/restore: {:?} → {:?} → {:?} → {:?}",
+                    baseline.grid, short.grid, tall.grid, restored.grid
+                ));
+            }
+            if [short, tall, restored]
+                .iter()
+                .any(|state| state.scrollback <= usize::from(state.grid.1))
+            {
+                return Err("the full shell buffer disappeared during a vertical resize".into());
+            }
+            Ok(format!(
+                "grid {:?} → {:?} → {:?} → {:?}; history stayed full",
+                baseline.grid, short.grid, tall.grid, restored.grid
+            ))
+        })();
         fixture.close();
-        if panes == 2 {
-            Ok("two panes survived both resizes".to_owned())
-        } else {
-            Err(format!("{panes} panes after resizing, want 2"))
-        }
+        outcome
     });
 
-    report.run("live resize: start, drag, end", || {
+    report.run("resize shell buffer horizontally: narrow, widen, restore", || {
         let fixture = Fixture::new(mtm, ctx, "geometry");
-        let pane: &objc2_app_kit::NSView = &fixture.pane;
-        // The pairing `resize_drawable` depends on: the start invalidates the display link
-        // so a drawable may be taken, and the end puts it back. A broken pair is what turns
-        // a missed frame into a dead window.
-        unsafe {
-            let _: () = objc2::msg_send![pane, viewWillStartLiveResize];
-            let _: () = objc2::msg_send![pane, setFrameSize: NSSize::new(700.0, 500.0)];
-            let _: () = objc2::msg_send![pane, setFrameSize: NSSize::new(800.0, 560.0)];
-            let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
-        }
-        pump(0.3);
+        let outcome = (|| {
+            let baseline = fill_shell_buffer(&fixture.pane)?;
+            let narrow = resize_window(&fixture, NSSize::new(520.0, 600.0))?[0];
+            let wide = resize_window(&fixture, NSSize::new(1260.0, 600.0))?[0];
+            let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
+            if !(narrow.grid.0 < baseline.grid.0
+                && wide.grid.0 > baseline.grid.0
+                && restored.grid == baseline.grid)
+            {
+                return Err(format!(
+                    "columns did not narrow/widen/restore: {:?} → {:?} → {:?} → {:?}",
+                    baseline.grid, narrow.grid, wide.grid, restored.grid
+                ));
+            }
+            if narrow.grid.1 != baseline.grid.1
+                || wide.grid.1 != baseline.grid.1
+                || restored.grid.1 != baseline.grid.1
+            {
+                return Err(format!(
+                    "a width-only resize changed rows: {:?} → {:?} → {:?} → {:?}",
+                    baseline.grid, narrow.grid, wide.grid, restored.grid
+                ));
+            }
+            if [narrow, wide, restored]
+                .iter()
+                .any(|state| state.scrollback <= usize::from(state.grid.1))
+            {
+                return Err("the full shell buffer disappeared during reflow".into());
+            }
+            Ok(format!(
+                "grid {:?} → {:?} → {:?} → {:?}; layer, renderer and PTY agreed",
+                baseline.grid, narrow.grid, wide.grid, restored.grid
+            ))
+        })();
         fixture.close();
-        Ok("the drag's start/end pair ran with two intermediate sizes".to_owned())
+        outcome
+    });
+
+    report.run("resize a full shell buffer with an active selection", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry-selection");
+        let outcome = (|| {
+            let baseline = fill_shell_buffer(&fixture.pane)?;
+            let row = baseline.grid.1 / 2;
+            let selected = fixture
+                .pane
+                .select_line_for_test(row)
+                .ok_or_else(|| format!("row {row} had no text to select"))?;
+            let normalized = selected.replace('\n', "");
+            if !normalized.starts_with("resize-buffer-") {
+                return Err(format!("the selected fixture row was {selected:?}"));
+            }
+
+            let vertical = resize_window(&fixture, NSSize::new(900.0, 780.0))?[0];
+            let after_vertical = fixture
+                .pane
+                .selected_text_for_test()
+                .ok_or_else(|| "vertical resize cleared the selection".to_owned())?;
+            let narrow = resize_window(&fixture, NSSize::new(520.0, 780.0))?[0];
+            let after_narrow = fixture
+                .pane
+                .selected_text_for_test()
+                .ok_or_else(|| "horizontal reflow cleared the selection".to_owned())?;
+            let restored = resize_window(&fixture, NSSize::new(900.0, 600.0))?[0];
+            let after_restore = fixture
+                .pane
+                .selected_text_for_test()
+                .ok_or_else(|| "restoring the window cleared the selection".to_owned())?;
+            for (stage, text) in [
+                ("vertical", after_vertical),
+                ("narrow", after_narrow),
+                ("restore", after_restore),
+            ] {
+                if text.replace('\n', "") != normalized {
+                    return Err(format!(
+                        "{stage} resize moved the selection onto different text: {text:?}"
+                    ));
+                }
+            }
+            if vertical.grid.0 != baseline.grid.0
+                || narrow.grid.0 >= vertical.grid.0
+                || restored.grid != baseline.grid
+            {
+                return Err(format!(
+                    "selection scenario did not exercise both axes: {:?} → {:?} → {:?} → {:?}",
+                    baseline.grid, vertical.grid, narrow.grid, restored.grid
+                ));
+            }
+            Ok(format!(
+                "{} selected characters survived grids {:?} → {:?} → {:?} → {:?}",
+                normalized.chars().count(),
+                baseline.grid,
+                vertical.grid,
+                narrow.grid,
+                restored.grid
+            ))
+        })();
+        fixture.close();
+        outcome
+    });
+
+    report.run("resize shell while scrolled back", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry");
+        let outcome = (|| {
+            let baseline = fill_shell_buffer(&fixture.pane)?;
+            fixture.pane.scroll_history_for_test(30.0);
+            let scrolled = wait_until(2.0, || fixture.pane.resize_snapshot().view_offset > 0);
+            if !scrolled {
+                return Err(format!(
+                    "the viewport did not leave the bottom: {}",
+                    describe_resize(fixture.pane.resize_snapshot())
+                ));
+            }
+            let before = settled_resize(&fixture.pane)?;
+            let taller = resize_window(&fixture, NSSize::new(900.0, 820.0))?[0];
+            let narrower = resize_window(&fixture, NSSize::new(610.0, 820.0))?[0];
+            if taller.view_offset == 0 || narrower.view_offset == 0 {
+                return Err(format!(
+                    "resize snapped a deep history view to the bottom: {} / {}",
+                    describe_resize(taller),
+                    describe_resize(narrower)
+                ));
+            }
+            if taller.grid.1 <= baseline.grid.1 || narrower.grid.0 >= taller.grid.0 {
+                return Err(format!(
+                    "the requested axes did not move: {:?} → {:?} → {:?}",
+                    before.grid, taller.grid, narrower.grid
+                ));
+            }
+            Ok(format!(
+                "view offset {} → {} → {}, bounded by histories {} and {}",
+                before.view_offset,
+                taller.view_offset,
+                narrower.view_offset,
+                taller.scrollback,
+                narrower.scrollback
+            ))
+        })();
+        fixture.close();
+        outcome
+    });
+
+    report.run("rapid live resize over odd widths and heights", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry");
+        let outcome = (|| {
+            let baseline = fill_shell_buffer(&fixture.pane)?;
+            let pane: &objc2_app_kit::NSView = &fixture.pane;
+            unsafe {
+                let _: () = objc2::msg_send![pane, viewWillStartLiveResize];
+            }
+            let sizes = [
+                NSSize::new(847.0, 577.0),
+                NSSize::new(731.0, 509.0),
+                NSSize::new(965.0, 641.0),
+                NSSize::new(683.0, 455.0),
+                NSSize::new(1091.0, 713.0),
+                NSSize::new(777.0, 533.0),
+                NSSize::new(1003.0, 677.0),
+                NSSize::new(901.0, 601.0),
+            ];
+            let mut grids = Vec::new();
+            let mut drag_error = None;
+            for size in sizes {
+                match resize_window(&fixture, size) {
+                    Ok(states) => grids.push(states[0].grid),
+                    Err(error) => {
+                        drag_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
+            }
+            pump(0.6);
+            if let Some(error) = drag_error {
+                return Err(error);
+            }
+            grids.sort_unstable();
+            grids.dedup();
+            let after = settled_resize(&fixture.pane)?;
+            if grids.len() < 6 {
+                return Err(format!("the drag reached only {} distinct grids: {grids:?}", grids.len()));
+            }
+            if after.display_ticks <= baseline.display_ticks {
+                return Err(format!(
+                    "the display link did not resume after the drag: {} → {}",
+                    describe_resize(baseline),
+                    describe_resize(after)
+                ));
+            }
+            Ok(format!(
+                "{} distinct grids; display link resumed at frames {}/{}",
+                grids.len(), after.submitted_frames, after.display_ticks
+            ))
+        })();
+        fixture.close();
+        outcome
+    });
+
+    report.run("resize both axes with a split and two live PTYs", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry");
+        let outcome = (|| {
+            let _: () = unsafe {
+                objc2::msg_send![&*fixture.pane, splitRight: std::ptr::null::<AnyObject>()]
+            };
+            pump(0.4);
+            if fixture.panes().len() != 2 {
+                return Err(format!("the split produced {} panes", fixture.panes().len()));
+            }
+            let baseline = resize_window(&fixture, NSSize::new(900.0, 600.0))?;
+            fill_shell_buffer(&fixture.pane)?;
+            let narrow = resize_window(&fixture, NSSize::new(640.0, 600.0))?;
+            let short = resize_window(&fixture, NSSize::new(640.0, 390.0))?;
+            let large = resize_window(&fixture, NSSize::new(1180.0, 790.0))?;
+            let odd = resize_window(&fixture, NSSize::new(733.0, 517.0))?;
+            if [baseline.len(), narrow.len(), short.len(), large.len(), odd.len()]
+                != [2, 2, 2, 2, 2]
+            {
+                return Err("a pane disappeared during split resize".into());
+            }
+            for index in 0..2 {
+                if !(narrow[index].grid.0 < baseline[index].grid.0
+                    && short[index].grid.1 < narrow[index].grid.1
+                    && large[index].grid.0 > short[index].grid.0
+                    && large[index].grid.1 > short[index].grid.1)
+                {
+                    return Err(format!(
+                        "pane {index} did not follow both axes: {:?} → {:?} → {:?} → {:?}",
+                        baseline[index].grid,
+                        narrow[index].grid,
+                        short[index].grid,
+                        large[index].grid
+                    ));
+                }
+            }
+            Ok(format!(
+                "two panes stayed synchronized; final odd-size grids {:?}",
+                odd.iter().map(|state| state.grid).collect::<Vec<_>>()
+            ))
+        })();
+        fixture.close();
+        outcome
+    });
+
+    report.run("TUI gets SIGWINCH across axis and live resizes, then restores shell", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry-tui");
+        let mut report_path = None;
+        let outcome = (|| {
+            let shell = fill_shell_buffer(&fixture.pane)?;
+            let path = start_resize_tui(&fixture.pane)?;
+            report_path = Some(path.clone());
+            let entered = settled_resize(&fixture.pane)?;
+            if !entered.alternate {
+                return Err("the resize program is not on the alternate screen".into());
+            }
+
+            let mut grids = Vec::new();
+            for size in [
+                NSSize::new(540.0, 600.0),
+                NSSize::new(540.0, 360.0),
+                NSSize::new(1033.0, 733.0),
+            ] {
+                let state = resize_window(&fixture, size)?[0];
+                if !state.alternate {
+                    return Err(format!("TUI left during resize: {}", describe_resize(state)));
+                }
+                if !wait_until(3.0, || tui_saw_grid(&path, state.grid)) {
+                    return Err(format!(
+                        "TUI did not report SIGWINCH for grid {:?}; records {:?}",
+                        state.grid,
+                        tui_records(&path)
+                    ));
+                }
+                grids.push(state.grid);
+            }
+            if !(grids[0].0 < entered.grid.0
+                && grids[1].1 < grids[0].1
+                && grids[2].0 > grids[1].0
+                && grids[2].1 > grids[1].1)
+            {
+                return Err(format!("TUI axis matrix did not move as requested: {grids:?}"));
+            }
+
+            let pane: &objc2_app_kit::NSView = &fixture.pane;
+            unsafe {
+                let _: () = objc2::msg_send![pane, viewWillStartLiveResize];
+            }
+            let live_sizes = [
+                NSSize::new(701.0, 421.0),
+                NSSize::new(769.0, 469.0),
+                NSSize::new(837.0, 517.0),
+                NSSize::new(905.0, 565.0),
+                NSSize::new(973.0, 613.0),
+                NSSize::new(1041.0, 661.0),
+            ];
+            let mut live_grids = Vec::new();
+            let mut live_error = None;
+            for size in live_sizes {
+                match resize_window(&fixture, size) {
+                    Ok(states) => {
+                        let state = states[0];
+                        if !state.alternate
+                            || !wait_until(3.0, || tui_saw_grid(&path, state.grid))
+                        {
+                            live_error = Some(format!(
+                                "TUI missed live grid {:?}; records {:?}",
+                                state.grid,
+                                tui_records(&path)
+                            ));
+                            break;
+                        }
+                        live_grids.push(state.grid);
+                    }
+                    Err(error) => {
+                        live_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
+            }
+            pump(0.5);
+            if let Some(error) = live_error {
+                return Err(error);
+            }
+            live_grids.sort_unstable();
+            live_grids.dedup();
+            if live_grids.len() != live_sizes.len() {
+                return Err(format!(
+                    "live TUI drag reached only {} distinct grids: {live_grids:?}",
+                    live_grids.len()
+                ));
+            }
+
+            let restored = stop_resize_tui(&fixture.pane, &path)?;
+            if restored.alternate
+                || restored.scrollback <= usize::from(restored.grid.1) * 2
+                || shell.scrollback <= usize::from(shell.grid.1) * 2
+            {
+                return Err(format!(
+                    "the full primary buffer was not restored after TUI exit: {}",
+                    describe_resize(restored)
+                ));
+            }
+            Ok(format!(
+                "3 axis grids + {} live grids reached the foreground TUI; shell history {} restored",
+                live_grids.len(), restored.scrollback
+            ))
+        })();
+        if let Some(path) = &report_path {
+            let _ = std::fs::remove_file(path);
+        }
+        fixture.close();
+        outcome
     });
 
     report.run("backing properties change", || {
         let fixture = Fixture::new(mtm, ctx, "geometry");
-        let pane: &objc2_app_kit::NSView = &fixture.pane;
-        unsafe {
-            let _: () = objc2::msg_send![pane, viewDidChangeBackingProperties];
-        }
-        pump(0.3);
+        let outcome = (|| {
+            let before = settled_resize(&fixture.pane)?;
+            let pane: &objc2_app_kit::NSView = &fixture.pane;
+            unsafe {
+                let _: () = objc2::msg_send![pane, viewDidChangeBackingProperties];
+            }
+            pump(0.3);
+            let after = settled_resize(&fixture.pane)?;
+            Ok(format!(
+                "scale {:.0}x, layer {:?}, grid {:?}, frames {}/{} → {}/{}",
+                after.backing_scale,
+                after.drawable_pixels,
+                after.grid,
+                before.submitted_frames,
+                before.display_ticks,
+                after.submitted_frames,
+                after.display_ticks
+            ))
+        })();
         fixture.close();
-        Ok("redrew for a new backing scale".to_owned())
+        outcome
     });
 }
 

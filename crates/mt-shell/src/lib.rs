@@ -14,4 +14,4 @@ pub mod updater;
 pub mod view;
 
 pub use app::run;
-pub use view::{TerminalView, current_time};
+pub use view::{ResizeSnapshot, TerminalView, current_time};
