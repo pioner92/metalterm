@@ -230,10 +230,14 @@ impl Cell {
     /// `written` is deliberately absent: an erased cell remembers that it was written
     /// for morph classification, but it must not keep an otherwise empty row occupied.
     const fn occupies_row(self) -> bool {
+        // `WIDE_TRAIL` is here because a continuation cell is a blank that belongs to the
+        // glyph beside it: trimmed off the end of a line on the way into history, its
+        // lead comes back from a rewrap with nowhere to put its second column.
         const VISIBLE_SPACE_ATTRS: u16 = flags::OVERLINE
             | flags::UNDERLINE
             | flags::STRIKE
-            | flags::CURSOR_CELL;
+            | flags::CURSOR_CELL
+            | flags::WIDE_TRAIL;
         self.ch != ' ' || self.bg != 0 || self.flags & VISIBLE_SPACE_ATTRS != 0
     }
 }
@@ -751,10 +755,19 @@ impl Screen {
             for col in 0..cols.min(self.cols) {
                 let dst = usize::from(row) * usize::from(cols) + usize::from(col);
                 let src = usize::from(src_row) * usize::from(self.cols) + usize::from(col);
-                next[dst] = self.cells[src];
+                let mut cell = self.cells[src];
+                // A pair straddling the new right edge loses its trail to the truncation,
+                // and half a character is not one. (The rewrap `reflow` does for the
+                // primary screen drops such a pair outright; this is that rule for the
+                // alternate screen, which is truncated rather than rewrapped.)
+                let trail_cut = col + 1 == cols && cell.flags & flags::WIDE != 0;
+                if trail_cut {
+                    cell = Cell::erased(self.default_fg, cell.bg);
+                }
+                next[dst] = cell;
                 next_row_content[usize::from(row)] += u16::from(next[dst].occupies_row());
                 if !next_marks.is_empty() {
-                    next_marks[dst] = self.marks[src];
+                    next_marks[dst] = if trail_cut { NO_MARKS } else { self.marks[src] };
                 }
             }
         }
@@ -1339,6 +1352,11 @@ impl Screen {
         if col + 1 >= self.cols {
             return;
         }
+        // Break whatever pair these two columns land in the middle of *before* either
+        // half is written. `put_ext` cannot do it: from inside a pair write it cannot
+        // tell the old partner from the new one, so it declines — which is what left an
+        // orphaned trail behind CJK redrawn one column across.
+        self.break_straddled_pairs(col, row);
         self.put_ext(col, row, ch, fg, bg, attrs | flags::WIDE, ext, now_ms);
         self.put_ext(
             col + 1,
@@ -1350,6 +1368,24 @@ impl Screen {
             ext,
             now_ms,
         );
+    }
+
+    /// Blanks the halves left stranded outside a wide write landing on `col` and
+    /// `col + 1`. Only those two: a partner *inside* the write is about to be
+    /// overwritten anyway, and erasing it first would cost a spurious rewrite.
+    fn break_straddled_pairs(&mut self, col: u16, row: u16) {
+        let trail_at_left = self
+            .index(col, row)
+            .is_some_and(|i| self.cells[i].flags & flags::WIDE_TRAIL != 0);
+        if trail_at_left {
+            self.break_pair(col, row);
+        }
+        let lead_at_right = self
+            .index(col + 1, row)
+            .is_some_and(|i| self.cells[i].flags & flags::WIDE != 0);
+        if lead_at_right {
+            self.break_pair(col + 1, row);
+        }
     }
 
     /// Breaks the pair `col` belongs to, blanking whichever half is not about to be

@@ -166,10 +166,12 @@ pub(crate) fn rewrap(
 
         // Trailing blanks come off the last physical row only. A continued row is full
         // by definition, and trimming it would drop spaces a program meant to keep.
+        // `WIDE_TRAIL` counts as content for the same reason it does in `occupies_row`:
+        // trimming a pair's second column hands the walk below a lead with no trail.
         let last_len = rows[end]
             .cells
             .iter()
-            .rposition(|cell| cell.ch != ' ' || cell.bg != 0)
+            .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & flags::WIDE_TRAIL != 0)
             .map_or(0, |i| i + 1);
 
         // Every logical line begins on a fresh row.

@@ -2335,6 +2335,12 @@ impl Term {
     /// the Shell section's one row.
     pub fn set_history_limit(&mut self, lines: usize) {
         self.state.screen.set_scrollback_limit(lines);
+        // The alternate screen holds no history, so a limit set while a full-screen
+        // program is up has to reach the parked primary — the only buffer it can bound —
+        // or the setting is silently lost for the rest of the session.
+        if let Some(primary) = self.state.saved_primary.as_mut() {
+            primary.set_scrollback_limit(lines);
+        }
     }
 
     /// Drops the history and leaves the live screen alone.

@@ -917,13 +917,19 @@ mod tests {
         // Polled rather than sampled once, for the same reason the running case below is:
         // the integration's hooks hold the foreground for a few milliseconds after a
         // command, so a single read taken at the wrong instant sees a helper and not the
-        // idle shell. Under a loaded machine that instant is easy to hit.
+        // idle shell.
+        //
+        // What is asserted is the *flag*, not the shell's name. Which shell runs here
+        // comes from `$SHELL`, so pinning `Some("zsh")` made this fail on any machine
+        // configured with another one — a portability bug in the test rather than a
+        // behaviour worth asserting. The name is checked below, against a program this
+        // test picks itself.
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut idle = false;
         while Instant::now() < deadline && !idle {
             session.pump(1000);
             idle = !session.has_foreground_command()
-                && session.foreground_process_name().as_deref() == Some("zsh");
+                && session.foreground_process_name().is_some();
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
@@ -1125,6 +1131,54 @@ mod tests {
             found,
             "leaving the alternate screen did not bring the session's own buffer back"
         );
+    }
+
+    /// [`WRITE_QUEUE_CAP`] is a memory ceiling, and a ceiling nobody has stood on is a
+    /// hope. A child that has stopped reading — suspended, hung, blocked on something of
+    /// its own — is the case it exists for, so this stops one and leans on it: four
+    /// megabytes of pasting into a session that takes none of it.
+    ///
+    /// A real child, because the property belongs to the writer thread and the pty
+    /// between it and the process, and there is nothing to fake.
+    #[test]
+    fn a_stopped_child_cannot_grow_the_write_queue_past_its_cap() {
+        let mut s = Session::spawn(size()).expect("could not spawn a session");
+        s.write(b"echo mt-wcap-8812\r");
+        assert!(
+            pump_until(&mut s, "mt-wcap-8812", Duration::from_secs(15)),
+            "the shell never reached a prompt"
+        );
+        let pid = s.pty.child_pid();
+        s.write(b"kill -STOP $$\r");
+        assert!(
+            wait_until_stopped(pid, Duration::from_secs(10)),
+            "the shell never stopped, so this proves nothing"
+        );
+
+        let chunk = lines_a_stopped_shell_cannot_swallow(64 * 1024);
+        let started = Instant::now();
+        for _ in 0..40 {
+            s.write(&chunk);
+        }
+        let elapsed = started.elapsed();
+        let queued = s.write_queue.0.lock().map(|q| q.len()).unwrap_or(usize::MAX);
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+
+        // A write is never split to fit, so the queue may overshoot by the last one.
+        assert!(
+            queued <= WRITE_QUEUE_CAP + chunk.len(),
+            "2.5 MB into a stopped child left {queued} bytes queued, past the \
+             {WRITE_QUEUE_CAP}-byte cap"
+        );
+        // Every write past the cap waits out `WRITE_STALL` and then gives those bytes up,
+        // which is the whole bargain: the caller stalls briefly, it does not freeze and
+        // the queue does not grow. Forty of them is therefore slow, but bounded.
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "writing into a stopped child took {elapsed:?}"
+        );
+        eprintln!("write queue held {queued} bytes of 2.5 MB offered, in {elapsed:?}");
+        s.close();
     }
 
     /// Typing into a dead session must not queue bytes for a writer thread that has
