@@ -1,6 +1,6 @@
 //! The pseudoterminal and the child shell (TERMINAL_CORE §1).
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -57,10 +57,23 @@ impl Pty {
     /// `chdir` fails, the child keeps the app's directory and the shell still starts. A
     /// pane in the wrong directory is a papercut; a pane that refuses to open is a bug.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
+        Self::spawn_shell(size, theme, cwd, &shell_from_environment())
+    }
+
+    /// The one spawn implementation, with the program named rather than read from the
+    /// environment. `$SHELL` is process-wide, so the tests that need a shell which cannot
+    /// exec name it here instead of setting that variable under the tests spawning real
+    /// shells beside them.
+    fn spawn_shell(
+        size: WinSize,
+        theme: Theme,
+        cwd: Option<&Path>,
+        shell: &OsStr,
+    ) -> io::Result<Self> {
         // Build every allocation and environment lookup before `forkpty`. After fork,
         // another parent thread may own libc/Rust allocator locks; only async-signal-
         // safe calls are legal in the child until exec.
-        let exec = ShellExec::from_environment(theme)?;
+        let exec = ShellExec::for_shell(shell, theme)?;
         // `chdir` itself is async-signal-safe; building its argument is not, so the
         // `CString` joins argv/envp on this side of the fork. A path with an interior
         // NUL cannot name a directory, so it becomes "no directory asked for".
@@ -85,6 +98,13 @@ impl Pty {
         };
         let mut envp: Vec<*const libc::c_char> = exec.env.iter().map(|v| v.as_ptr()).collect();
         envp.push(std::ptr::null());
+
+        // The exec status channel. A child that reaches `execve` closes the write end by
+        // exec'ing (FD_CLOEXEC) and the parent's read gets EOF; one that cannot exec
+        // writes its errno instead. Without it a failed exec is indistinguishable from a
+        // shell exiting 127, which is what a shell returns for "command not found".
+        let (errno_reader, errno_writer) = exec_status_pipe()?;
+        let errno_fd = errno_writer.as_raw_fd();
 
         let mut ws = libc::winsize {
             ws_row: size.rows.max(1),
@@ -114,18 +134,42 @@ impl Pty {
             }
             0 => {
                 // SAFETY: `path`, `argv`, `envp` and `cwd` are NUL-terminated and remain
-                // alive in this forked address space. chdir/execve/_exit are async-safe.
+                // alive in this forked address space. chdir/execve/write/_exit are
+                // async-signal-safe, and nothing here allocates.
                 unsafe {
                     if let Some(dir) = &cwd {
                         // Deliberately unchecked: see `spawn_in` — a directory that has
                         // gone leaves the child where it is rather than killing the pane.
+                        // Its errno is never reported: only `execve` writes to the pipe,
+                        // so a dead directory can never surface as a failed exec.
                         libc::chdir(dir.as_ptr());
                     }
                     libc::execve(exec.path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    // Reached only when `execve` failed. Read errno once and keep it in a
+                    // register: the retry below would overwrite it.
+                    let report = (*libc::__error()).to_ne_bytes();
+                    let mut sent = 0;
+                    while sent < report.len() {
+                        let n = libc::write(
+                            errno_fd,
+                            report[sent..].as_ptr().cast(),
+                            report.len() - sent,
+                        );
+                        if n > 0 {
+                            sent += n as usize;
+                        } else if n < 0 && *libc::__error() == libc::EINTR {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
                     libc::_exit(127);
                 }
             }
             child => {
+                // The parent's write end goes now: while it is open the read below can
+                // never reach EOF, and EOF is how a successful exec reports itself.
+                drop(errno_writer);
                 // SAFETY: forkpty just produced this fd and nothing else owns it.
                 let master = unsafe { OwnedFd::from_raw_fd(master) };
                 let pty = Self {
@@ -141,6 +185,15 @@ impl Pty {
                 // above gets, so the live child this constructed is never orphaned.
                 set_cloexec(pty.raw_fd())?;
                 set_nonblocking(pty.raw_fd())?;
+                // Blocking, and bounded by the child reaching `execve` rather than by any
+                // clock. Dropping the `Pty` on failure reaps the child that exited 127 and
+                // removes its theme file — the same cleanup a failed `forkpty` gets above.
+                // The errno travels bare, as the `forkpty` arm's does: the caller knows
+                // which shell it asked for and is the one that names it.
+                if let Some(errno) = read_exec_errno(errno_reader.as_raw_fd()) {
+                    drop(pty);
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
                 Ok(pty)
             }
         }
@@ -436,11 +489,17 @@ struct ShellExec {
     theme_file: Option<PathBuf>,
 }
 
+/// The program a new session starts: `$SHELL` when it names an absolute path, else the
+/// system default. A relative `$SHELL` is not resolved against `$PATH` — `execve` does no
+/// searching, so anything but an absolute path would fail the spawn outright.
+fn shell_from_environment() -> OsString {
+    std::env::var_os("SHELL")
+        .filter(|s| s.as_bytes().starts_with(b"/"))
+        .unwrap_or_else(|| "/bin/zsh".into())
+}
+
 impl ShellExec {
-    fn from_environment(theme: Theme) -> io::Result<Self> {
-        let shell = std::env::var_os("SHELL")
-            .filter(|s| s.as_bytes().starts_with(b"/"))
-            .unwrap_or_else(|| "/bin/zsh".into());
+    fn for_shell(shell: &OsStr, theme: Theme) -> io::Result<Self> {
         let shell_bytes = shell.as_bytes();
         let path = CString::new(shell_bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHELL contains NUL"))?;
@@ -1016,6 +1075,73 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// The pipe a child reports a failed `execve` through, as `(read end, write end)`.
+///
+/// Both ends are close-on-exec, which is the mechanism and not merely hygiene: exec
+/// closing the write end is what turns a *successful* exec into EOF for the reader.
+/// Apple has no `pipe2`, so there is a window between `pipe` and `fcntl` in which another
+/// thread's fork could inherit these — the same window the master fd already has. The cost
+/// is bounded and small: such a child holds the write end only until its own exec, so the
+/// worst case is our EOF arriving one fork-to-exec later, never a wrong answer.
+fn exec_status_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid out-parameter for two descriptors.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe` just produced both fds and nothing else owns them.
+    let (reader, mut writer) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    set_cloexec(reader.as_raw_fd())?;
+    set_cloexec(writer.as_raw_fd())?;
+    // `forkpty` runs `login_tty`, which dup2s the slave onto 0, 1 and 2. A write end that
+    // landed on one of those would be closed in the child before it could report, and the
+    // parent would read EOF and call a failed exec a success.
+    if writer.as_raw_fd() < 3 {
+        // SAFETY: `writer` is owned and open; F_DUPFD_CLOEXEC returns a fresh descriptor.
+        let raised = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if raised < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fcntl` just produced this fd and nothing else owns it. The assignment
+        // drops the low one, closing it.
+        writer = unsafe { OwnedFd::from_raw_fd(raised) };
+    }
+    Ok((reader, writer))
+}
+
+/// The child's `execve` errno, or `None` when the pipe reached EOF with nothing in it —
+/// which is the exec having succeeded and closed it.
+///
+/// The read blocks, and is bounded by the child reaching `execve`, not by a timer.
+fn read_exec_errno(fd: RawFd) -> Option<i32> {
+    let mut buf = [0u8; 4];
+    let mut got = 0;
+    while got < buf.len() {
+        // SAFETY: the caller owns `fd`, and the buffer is valid for the remaining length.
+        let n = unsafe { libc::read(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            // A pipe we cannot read says nothing about the child, and the child is already
+            // running by then in every case but this one. Do not invent a failure.
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        got += n as usize;
+    }
+    match got {
+        0 => None,
+        // A truncated report is still a report: the child died between `execve` returning
+        // and finishing the write, so the exec failed whatever the missing bytes said.
+        1..4 => Some(libc::EIO),
+        _ => Some(i32::from_ne_bytes(buf)),
+    }
+}
+
 /// Defaults `LANG` to a UTF-8 locale when the parent environment has none. A GUI-launched
 /// app gets no `LANG` from launchd — without one, the shell and anything it spawns fall
 /// back to the C locale and mojibake non-ASCII output. Never overwrites an existing value:
@@ -1243,6 +1369,52 @@ mod tests {
             out.contains("mt-marker-4471"),
             "the shell never echoed the marker; got:\n{out}"
         );
+    }
+
+    /// A `$SHELL` that has gone must fail the spawn, not open a window whose child is
+    /// already dead. The errno is the child's own — nothing here stats the path first, so
+    /// a shell removed between a check and the exec would report identically.
+    ///
+    /// The basename is `zsh` on purpose: the zsh integration then runs, so the failure
+    /// path is exercised with a theme file and a wrapper directory left to clean up.
+    #[test]
+    fn a_shell_that_is_not_there_fails_the_spawn_with_enoent() {
+        let missing = PathBuf::from("/nonexistent-metalterm-9134/zsh");
+        let err = Pty::spawn_shell(size(), default_theme(), None, missing.as_os_str())
+            .err()
+            .expect("a shell that does not exist must not spawn");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "wrong error: {err}");
+    }
+
+    /// Measured on this machine rather than assumed: `execve` on a directory is `EACCES`
+    /// here, not `EISDIR`.
+    #[test]
+    fn a_shell_that_is_a_directory_fails_the_spawn() {
+        let dir = scratch_dir("exec-dir-test");
+        let err = Pty::spawn_shell(size(), default_theme(), None, dir.as_os_str())
+            .err()
+            .expect("a directory must not spawn");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EACCES),
+            "wrong error for a directory: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The ambiguity this whole channel exists to remove: a child that execs and then dies
+    /// at once is a *successful* spawn. Only `execve` writes to the pipe, so exec working
+    /// and the program exiting immediately afterwards still reads as EOF.
+    #[test]
+    fn a_program_that_execs_and_exits_at_once_is_still_a_successful_spawn() {
+        let pty = Pty::spawn_shell(
+            size(),
+            default_theme(),
+            None,
+            std::ffi::OsStr::new("/usr/bin/false"),
+        )
+        .expect("exec succeeded, so the spawn must succeed however fast the child exits");
+        drop(pty);
     }
 
     /// §7: programs only emit what the terminal claims. If the entry compiled, `TERM`
@@ -1886,7 +2058,8 @@ mod tests {
 
     #[test]
     fn the_child_environment_carries_exactly_one_lang_entry() {
-        let exec = ShellExec::from_environment(default_theme()).expect("shell exec");
+        let exec = ShellExec::for_shell(&shell_from_environment(), default_theme())
+            .expect("shell exec");
         let count = exec
             .env
             .iter()
