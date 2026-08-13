@@ -26,6 +26,10 @@ pub struct CellInstance {
 
 pub const NO_PREV_COL: u16 = 0xFFFF;
 
+/// `Uniforms::typed_row` when no batch on screen is a keystroke echo. Row 0 is a real
+/// row, so absence has to be spelled with the impossible value rather than with zero.
+pub const NO_TYPED_ROW: u32 = u32::MAX;
+
 impl Default for CellInstance {
     fn default() -> Self {
         Self::blank()
@@ -303,6 +307,24 @@ pub struct Uniforms {
     /// than a branch. Appended, like `commit_from`, so every offset above keeps the
     /// place the shader's struct already gives it.
     pub reflow_p: f32,
+
+    /// `MOTION_SETTINGS.md` §4's Keypress, for the input a **program** draws.
+    ///
+    /// The dock's own typed glyph goes through the UI-text pass; a TUI that owns its
+    /// prompt — `claude`, `fzf`, a REPL — echoes the character as PTY output, so its
+    /// cells are the only place that character exists. Without this the two halves of
+    /// input motion disagreed on the same surface: `DECAY.md`'s removal is authorized by
+    /// the physical Backspace and fires wherever the character was, while insertion had
+    /// no entrance there at all — deleting animated, typing did not.
+    ///
+    /// `u32::MAX` means no batch is a keystroke echo. The cells are named exactly — the
+    /// columns the caret stepped off, at most §1.2's eight — because a program that
+    /// redraws its whole frame per keystroke gives no smaller signal to work from. Cells
+    /// older than `typed_ms` inside that span are the program's own and stay still.
+    pub typed_row: u32,
+    pub typed_col_from: u32,
+    pub typed_col_to: u32,
+    pub typed_ms: u32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -734,6 +756,9 @@ impl GridLayout {
             underline_y: self.underline_y as f32,
             strike_y: self.strike_y as f32,
             rule_thickness: self.rule_thickness as f32,
+            // No batch is a keystroke echo until the renderer says one is. Zero is a
+            // valid row, so the absent value has to be the impossible one.
+            typed_row: NO_TYPED_ROW,
             ..Default::default()
         }
     }
@@ -1316,9 +1341,9 @@ mod tests {
         // and a shorter Rust struct would leave the shader reading past the binding.
         // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields,
         // 184 with the echo divider, 192 once §2's New line got the run of rows that
-        // actually arrived, 200 with §9's settle progress. Still inside the ≤ 256 byte
-        // budget the doc claims.
-        assert_eq!(size_of::<Uniforms>(), 200);
+        // actually arrived, 200 with §9's settle progress, 216 once §4's Keypress reached
+        // the cells a TUI echoes into. Still inside the ≤ 256 byte budget the doc claims.
+        assert_eq!(size_of::<Uniforms>(), 216);
         assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
@@ -1360,6 +1385,12 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, new_rows_from), 180);
         assert_eq!(offset_of!(Uniforms, new_rows_ms), 184);
         assert_eq!(offset_of!(Uniforms, commit_block), 188);
+        // §4's Keypress pair, appended after the reflow settle for the same reason.
+        assert_eq!(offset_of!(Uniforms, reflow_p), 192);
+        assert_eq!(offset_of!(Uniforms, typed_row), 196);
+        assert_eq!(offset_of!(Uniforms, typed_col_from), 200);
+        assert_eq!(offset_of!(Uniforms, typed_col_to), 204);
+        assert_eq!(offset_of!(Uniforms, typed_ms), 208);
         assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
     }
 

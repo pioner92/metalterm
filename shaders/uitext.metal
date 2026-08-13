@@ -8,6 +8,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#include "keypress.h"
+
 struct GlyphEntry {
     float2 offset;   // device px from the pen origin; y negative above the baseline
     float2 size;     // device px; zero marks a blank
@@ -33,6 +35,8 @@ struct UiTextUniforms {
     float  durationScale;
     /// One character's advance in the surface being drawn, for `Extrude`.
     float  cellW;
+    /// Its row height, for the vertical variants — see `UiTextUniforms::row_h`.
+    float  rowH;
 };
 
 /// SESSION.md §6, `Keypress (Echo)`: a warm duplicate of the glyph that just landed
@@ -44,162 +48,6 @@ struct UiTextUniforms {
 constant uint UI_ANIM_ECHO     = 1u;
 /// MOTION_SETTINGS §4's other nine, with the variant in `anim`'s upper bits.
 constant uint UI_ANIM_KEYPRESS = 2u;
-
-constant float ECHO_MS       = 220.0;
-constant float ECHO_ALPHA    = 0.85;
-constant float ECHO_SCALE    = 2.3;
-
-// MOTION_SETTINGS §4, moved here from `cell.metal` rather than copied. Keypress is about
-// *typed input*, typed input is drawn by the input dock, and the dock draws through this
-// pass — so this is the one place the table belongs. It ran on grid cells until the
-// classification was corrected, where it animated program output as if it had been typed.
-constant uint KP_OFF     = 0u;
-constant uint KP_FADE    = 1u;
-constant uint KP_RISE    = 2u;
-constant uint KP_POP     = 3u;
-constant uint KP_EXTRUDE = 4u;
-constant uint KP_HEAT    = 5u;
-constant uint KP_ECHO    = 6u;
-constant uint KP_DROP    = 7u;
-constant uint KP_INK     = 8u;
-constant uint KP_SQUEEZE = 9u;
-
-constant float KP_FADE_DURATION    = 0.110;
-constant float KP_RISE_DURATION    = 0.150;
-constant float KP_RISE_OFFSET      = 5.0;    // device px
-constant float KP_POP_DURATION     = 0.150;
-constant float KP_POP_SCALE        = 1.4;
-constant float KP_EXTRUDE_DURATION = 0.150;
-constant float KP_HEAT_DURATION    = 0.460;
-constant float KP_HEAT_HOLD        = 0.20;
-constant float3 KP_HEAT_COLOR      = float3(1.0, 0.8157, 0.6353);
-constant float KP_DROP_DURATION    = 0.190;
-constant float KP_DROP_RISE        = 7.0;
-constant float KP_DROP_SETTLE      = 1.0;
-constant float KP_INK_DURATION     = 0.180;
-constant float KP_INK_ALPHA        = 0.1;
-constant float KP_SQUEEZE_DURATION = 0.160;
-constant float KP_SQUEEZE_START    = 0.12;
-constant float KP_SQUEEZE_ALPHA    = 0.5;
-constant float4 CURVE_EXPLORATION  = float4(0.2, 0.85, 0.25, 1.0);
-constant float4 CURVE_DROP         = float4(0.3, 1.2, 0.5, 1.0);
-
-/// A CSS `cubic-bezier` at `t` — Newton on the parametric `x`, four steps. The same law
-/// `variants::bezier` and the cell pass use; these curves were authored against it and a
-/// polynomial stand-in is not the same shape.
-static inline float bezier(float4 c, float t) {
-    t = saturate(t);
-    if (t <= 0.0 || t >= 1.0) {
-        return t;
-    }
-    float u = t;
-    for (uint i = 0u; i < 4u; ++i) {
-        float v = 1.0 - u;
-        float x = 3.0 * v * v * u * c.x + 3.0 * v * u * u * c.z + u * u * u;
-        float dx = 3.0 * v * v * c.x + 6.0 * v * u * (c.z - c.x) + 3.0 * u * u * (1.0 - c.z);
-        if (abs(dx) < 1e-6) {
-            break;
-        }
-        u -= (x - t) / dx;
-        u = saturate(u);
-    }
-    float v = 1.0 - u;
-    return 3.0 * v * v * u * c.y + 3.0 * v * u * u * c.w + u * u * u;
-}
-
-static inline float smoother(float t) {
-    t = saturate(t);
-    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-}
-
-static inline float easeOutBack(float p) {
-    const float c1 = 1.70158;
-    const float c3 = c1 + 1.0;
-    float q = saturate(p) - 1.0;
-    return 1.0 + c3 * q * q * q + c1 * q * q;
-}
-
-/// What §4's variants do to one glyph: opacity, a displacement, a scale about an anchor,
-/// and a warmth that tints it.
-struct Entrance {
-    float  alpha;
-    float2 offset;
-    float2 scale;
-    float2 anchor;
-    float  warm;
-};
-
-static inline Entrance entranceIdentity() {
-    Entrance e;
-    e.alpha = 1.0;
-    e.offset = float2(0.0);
-    e.scale = float2(1.0);
-    e.anchor = float2(0.5);
-    e.warm = 0.0;
-    return e;
-}
-
-/// §4, per typed character.
-static inline Entrance keypressEntrance(uint variant, float age, float s, float cellW) {
-    Entrance e = entranceIdentity();
-    switch (variant) {
-        case KP_FADE: {
-            e.alpha = saturate(age / (KP_FADE_DURATION * s));
-            break;
-        }
-        case KP_RISE: {
-            float p = smoother(saturate(age / (KP_RISE_DURATION * s)));
-            e.alpha = p;
-            e.offset.y = (1.0 - p) * KP_RISE_OFFSET;
-            break;
-        }
-        case KP_POP: {
-            float p = saturate(age / (KP_POP_DURATION * s));
-            e.alpha = mix(0.35, 1.0, saturate(p * 2.0));
-            e.scale = float2(mix(KP_POP_SCALE, 1.0, easeOutBack(p)));
-            break;
-        }
-        case KP_EXTRUDE: {
-            // Out of the caret by exactly one cell, which is what makes the whole input
-            // read as one mechanism rather than N glyphs.
-            float p = smoother(saturate(age / (KP_EXTRUDE_DURATION * s)));
-            e.alpha = p;
-            e.offset.x = (1.0 - p) * cellW;
-            break;
-        }
-        case KP_HEAT: {
-            float p = saturate(age / (KP_HEAT_DURATION * s));
-            e.warm = 1.0 - smoothstep(KP_HEAT_HOLD, 1.0, p);
-            break;
-        }
-        case KP_DROP: {
-            float t = saturate(age / (KP_DROP_DURATION * s));
-            float p = bezier(CURVE_DROP, t);
-            e.alpha = saturate(t * 3.0);
-            e.offset.y = mix(-KP_DROP_RISE, 0.0, p)
-                       + KP_DROP_SETTLE * sin(saturate(t / 0.72) * M_PI_F) * (1.0 - t);
-            break;
-        }
-        case KP_INK: {
-            // Deviation, recorded: the cell pass widens its atlas taps for `Ink`'s bleed.
-            // This pass samples once, so the bleed is the alpha ramp alone — the timing
-            // and the floor are the exploration's, the softening is not.
-            float t = saturate(age / (KP_INK_DURATION * s));
-            e.alpha = mix(KP_INK_ALPHA, 1.0, bezier(CURVE_EXPLORATION, t));
-            break;
-        }
-        case KP_SQUEEZE: {
-            float t = saturate(age / (KP_SQUEEZE_DURATION * s));
-            float p = bezier(CURVE_EXPLORATION, t);
-            e.alpha = mix(KP_SQUEEZE_ALPHA, 1.0, p);
-            e.scale = float2(mix(KP_SQUEEZE_START, 1.0, p), 1.0);
-            e.anchor = float2(0.0, 0.5);
-            break;
-        }
-        default: break;   // KP_OFF, and KP_ECHO whose ghost is its own instance.
-    }
-    return e;
-}
 
 struct UiTextOut {
     float4 position [[position]];
@@ -254,7 +102,7 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
         const float s = max(U.durationScale, 0.0);
         const float age = float(U.timeMs - g.birthMs) / 1000.0;
         if (s > 0.0) {
-            Entrance k = keypressEntrance(U.keypressVariant, age, s, U.cellW);
+            KeypressEntrance k = keypressEntrance(U.keypressVariant, age, s, U.cellW, U.rowH);
             // About the run's own box, at the variant's anchor — `Squeeze` unfurls from
             // the left edge, everything else grows about its centre.
             const float2 pivot = g.origin + e.offset + e.size * k.anchor;
@@ -269,17 +117,17 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
         if (U.keypressVariant != KP_ECHO || U.durationScale <= 0.0) {
             return offscreen();
         }
-        const float t = float(U.timeMs - g.birthMs) / (ECHO_MS * U.durationScale);
+        const float t = float(U.timeMs - g.birthMs) / (KP_ECHO_MS * U.durationScale);
         if (t >= 1.0) {
             return offscreen();
         }
         // Ease-out, so the duplicate leaves quickly and thins as it goes.
         const float e1 = 1.0 - (1.0 - t) * (1.0 - t);
-        const float scale = mix(1.0, ECHO_SCALE, e1);
+        const float scale = mix(1.0, KP_ECHO_SCALE, e1);
         // About the glyph's own centre: an echo that grew from a corner would drift.
         const float2 centre = g.origin + e.offset + e.size * 0.5;
         p = centre + (p - centre) * scale;
-        alpha = ECHO_ALPHA * (1.0 - e1);
+        alpha = KP_ECHO_ALPHA * (1.0 - e1);
     }
 
     UiTextOut out;

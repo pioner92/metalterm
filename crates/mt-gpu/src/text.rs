@@ -849,7 +849,7 @@ impl TextResources {
 
 /// Matches `QuadInstance` in `quad.metal`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct CursorQuad {
     pub origin: [f32; 2],
     pub size: [f32; 2],

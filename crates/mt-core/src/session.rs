@@ -613,6 +613,28 @@ impl Session {
         cv.notify_all();
     }
 
+    /// Queues `bytes` as if the child had written them.
+    ///
+    /// The reader thread's own path, so [`Self::pump`] batches, animates and reports them
+    /// exactly as it would real output. It exists because the questions worth asking about
+    /// output — does the feed move smoothly when a command lands, after a `clear`, on a
+    /// full screen, after a rewrap — are questions about *this* code, and routing them
+    /// through a shell answers them with the shell's scheduling instead. A test that
+    /// sleeps until `zsh` happens to have flushed measures the sleep.
+    ///
+    /// Not a way to fake terminal state: it is the same bytes through the same parser.
+    pub fn feed_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let (lock, cv) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.bytes.extend(bytes);
+            self.pending.store(true, Ordering::Release);
+            cv.notify_all();
+        }
+    }
+
     /// Reshapes the grid and tells the child, in that order.
     ///
     /// `bounded` is the drag: rewrap only enough history to fill the screen and leave
@@ -755,6 +777,10 @@ impl Session {
 
     pub fn scrollback_len(&self) -> usize {
         self.term.state.screen.scrollback_len()
+    }
+
+    pub fn history_joins_screen(&self) -> bool {
+        self.term.state.screen.history_joins_screen()
     }
 
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {

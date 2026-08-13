@@ -204,6 +204,23 @@ fn cursor_view_row(live_row: f64, scroll_lines: usize, visible_rows: u16) -> Opt
 /// The dock deliberately uses the synthetic row immediately after the terminal grid,
 /// so testing that row against `visible_rows` always says it is off-screen. Its own
 /// surface is visible whenever it owns input; the grid test only applies otherwise.
+/// Whether these bytes are one printable character the user typed.
+///
+/// `INPUT_MOTION.md` §1.2: "one is what separates a keystroke from a paste". Control
+/// bytes, escape sequences and multi-character insertions are all excluded — Return,
+/// arrow keys and a 400-character paste are not keypresses, and §1.2 requires a paste to
+/// render in one frame with no wave.
+fn is_printable_keystroke(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut chars = text.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !ch.is_control() && ch != '\u{7f}'
+}
+
 fn cursor_blink_active(
     setting: bool,
     dock_is_input: bool,
@@ -444,6 +461,54 @@ fn recolour_matches(
             cell.fg = color;
         }
     }
+}
+
+/// The largest displacement §2's lift can actually smooth, in lines.
+///
+/// Not a taste: §2 gives the translate **one row's** height over 250 ms, and this
+/// renderer lifts a whole batch at once rather than staggering rows the way §7.1 does. The
+/// span is stretched with the distance to compensate (`ScrollAnimator::note_feed`), but
+/// only so far — and past this the travel is a buffer being replaced rather than moved.
+/// `scroll::the_lift_stays_under_a_row_per_frame_up_to_its_limit` pins what the curve does
+/// across that whole range.
+///
+/// Thirty rather than a screenful: a completion list half a window tall is a *movement*,
+/// and the reported symptom was exactly that it teleported — measured at 17 rows in one
+/// frame with no lift under it. A `cat`, or a burst that replaces more than a screen and a
+/// half, still degrades.
+///
+/// Above it the arrival takes §2's degradation — "skip the entrance entirely" — and the
+/// content simply scrolls: a `cat`, a `clear` emptying the screen, a burst bigger than the
+/// window. There is nothing left on screen for the eye to follow through those, and a
+/// partial lift is worse than none, because it slides part of the way and cuts the rest.
+const FEED_SMOOTH_LINES: f64 = 30.0;
+
+/// Quads `MOTION_SETTINGS.md` §5 can put behind the caret: the animator's eight trail
+/// instances, plus `Beam`'s single leading edge.
+const CURSOR_GHOST_MAX: usize = crate::motion::TRAIL_MAX + 1;
+
+/// `INPUT_MOTION.md` §1.2: "Cap concurrency at 8 live cells. Past 8, new keys jump
+/// straight to their final state — a paste must render instantly, not as a wave."
+const MAX_LIVE_KEYPRESS: usize = 8;
+
+/// The run of grid cells a program has echoed the user's keystrokes into.
+///
+/// A run rather than one cell, for the reason §1.2 caps concurrency at eight rather than
+/// at one: at typing speed several entrances overlap, and two variants are made of
+/// exactly that overlap — `Heat`'s warmth "decays along the line, so the line carries its
+/// own recency gradient", and `Extrude`'s overlapping instances "stack into a smooth
+/// extrusion". Every cell in the run animates on its **own** `birth_ms`, so the run costs
+/// one span and one floor rather than eight timestamps.
+#[derive(Debug, Clone, Copy)]
+struct TypedRun {
+    row: u16,
+    from: u16,
+    to: u16,
+    /// The oldest batch in the run — the shader admits cells no older than this, which is
+    /// what keeps the program's own settled cells inside the span still.
+    since_ms: u32,
+    /// The newest, so the run outlives its last character's entrance and no longer.
+    until_ms: u32,
 }
 
 const MORPH_DURATION: f64 = 0.150;
@@ -979,16 +1044,44 @@ pub struct Renderer {
     /// of the line is hidden, so there are no visible cells to come apart, and the
     /// characters that actually left are the ones the report stopped carrying.
     dock_text: String,
-    /// Characters removed since the last draw, as `(char, index into the new text)`.
-    dock_removed: Vec<(char, usize)>,
+    /// Characters removed since the last draw, as `(char, its offset from the start of
+    /// the buffer in the dock's own cells)`.
+    dock_removed: Vec<(char, f64)>,
     /// The character a keystroke just inserted, for §6's echo. Retained for the event's
     /// lifetime so an unrelated chrome rebuild cannot cut the GPU animation short.
     dock_echo: Option<char>,
     /// Its index in the buffer, for §4's entrance on the glyph itself.
-    dock_typed: Option<usize>,
-    /// Birth shared by `dock_echo`/`dock_typed`. Presence, not zero, is the active flag:
-    /// zero is a valid clock timestamp at startup.
+    /// The characters a keystroke inserted and their births, oldest first, for §4's
+    /// entrance on the glyphs themselves.
+    ///
+    /// A ring rather than one slot, because §1.2 caps concurrency at **eight** rather
+    /// than at one, and two variants are unreachable below that cap: `Heat`'s "warmth
+    /// decays along the line, so the line carries its own recency gradient", and
+    /// `Extrude`'s "overlapping instances stack into a smooth extrusion". With one slot a
+    /// second keystroke also cut the first glyph's entrance off mid-flight, which at
+    /// typing speed is a visible snap on every character but the last.
+    dock_typed: Vec<(usize, u32)>,
+    /// `dock_echo`'s birth. Presence, not zero, is the active flag: zero is a valid clock
+    /// timestamp at startup.
     dock_keypress_birth_ms: u32,
+    /// The grid's half of §4: the run of cells a program echoed the user's keystrokes
+    /// into, on a screen it draws itself.
+    ///
+    /// Expired on the same clock the dock's entrance is, so the two surfaces run the same
+    /// variant for the same length of time.
+    typed_run: Option<TypedRun>,
+    /// Where the content sat at the end of the last frame, so §2's lift can be armed from
+    /// how far it has moved since — see `content_origin`.
+    last_content_origin: Option<f64>,
+    /// Set when the buffer was rewrapped since the last frame: the same content in a
+    /// different shape, which is `EFFECTS` §9's settle to animate rather than the lift's.
+    rewrapped: bool,
+    /// Physical printable keys waiting to be matched to the cells they echo into.
+    ///
+    /// The exact mirror of `input_decay`, and for the same reason: screen mutations alone
+    /// never authorize input motion. A program repainting a row is not typing, however
+    /// small the repaint.
+    input_typed: InputDecayGate,
     /// §8: the caret blinks, suppressed for 500 ms after a keystroke. Kept apart from
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
@@ -1187,8 +1280,12 @@ impl Renderer {
             dock_text: String::new(),
             dock_removed: Vec::new(),
             dock_echo: None,
-            dock_typed: None,
+            dock_typed: Vec::new(),
             dock_keypress_birth_ms: 0,
+            typed_run: None,
+            last_content_origin: None,
+            rewrapped: false,
+            input_typed: InputDecayGate::default(),
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1586,6 +1683,8 @@ impl Renderer {
                 if !self.motion_enabled {
                     self.decay.clear();
                     self.input_decay.clear();
+                    self.input_typed.clear();
+                    self.typed_run = None;
                     self.commit_active = false;
                     self.new_rows = (u32::MAX, 0);
                     self.scroll.note_feed(0.0, 0.0, false);
@@ -1703,6 +1802,7 @@ impl Renderer {
                 self.scramble_built_for = None;
                 self.decay.clear();
                 self.input_decay.clear();
+                self.input_typed.clear();
                 // Nothing to reset here any more: the size-class table belongs to the
                 // `Atlas`, and a new font size is a different atlas with its own. Clearing
                 // a per-renderer table was what made two font sizes accumulate classes in
@@ -1836,6 +1936,7 @@ impl Renderer {
                     self.scramble_built_for = None;
                     self.decay.clear();
                     self.input_decay.clear();
+                    self.input_typed.clear();
                     self.mark_dirty();
                 }
                 Err(error) => {
@@ -1926,6 +2027,9 @@ impl Renderer {
             // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
             // shift this may have changed.
             self.sync_scroll_to_view();
+            // The rewrap is `EFFECTS` §9's settle to animate, not §2's lift — and unlike
+            // the chrome's, this one happens outside the pump entirely.
+            self.rewrapped = true;
             self.arm_settle(live);
         }
     }
@@ -2085,6 +2189,11 @@ impl Renderer {
         self.scroll_to_bottom(now);
         if text_deletion {
             self.input_decay.arm(now);
+        } else if is_printable_keystroke(bytes) {
+            // §4's other half. A program that draws its own prompt echoes the character
+            // back as output, so the only evidence it was *typed* is this key — the same
+            // evidence `DECAY.md` requires before a removal may come apart.
+            self.input_typed.arm(now);
         }
         if let Some(s) = &self.session {
             s.write(bytes);
@@ -2232,8 +2341,13 @@ impl Renderer {
     fn apply_scroll(&mut self, now: f64) {
         let placement = self.scroll.placement(self.layout.cell_h);
         let previous_shift = self.scroll_shift;
+        // The rows history fills under §5's anchor are view lines like any other: the
+        // model shows them above the live screen, and every consumer of
+        // `applied_scroll_lines` — the caret's row, the content origin — maps through the
+        // same number.
+        let fill = self.anchor_gap().1;
         let reached = match &mut self.session {
-            Some(session) => session.set_view_lines(placement.lines),
+            Some(session) => session.set_view_lines(placement.lines + fill),
             None => 0,
         };
         let lines_changed = reached != self.applied_scroll_lines;
@@ -3053,7 +3167,7 @@ impl Renderer {
         {
             self.clear_selection(now);
         }
-        self.sync_chrome();
+        self.rewrapped |= self.sync_chrome();
         let feed_anchor_now = self
             .session
             .as_ref()
@@ -3088,42 +3202,6 @@ impl Renderer {
         } else if history_now < history_before {
             self.scroll.clamp(history_now);
             self.apply_scroll(now);
-        }
-
-        // Rows the bottom anchor gave up. The gap is what holds a sparse feed on the
-        // dock, so every row it loses lifts the feed by that row's height — and the
-        // high-water line does not always see it. The shell's own `clear` erases the
-        // screen without touching history, so the prompt and everything after it re-use
-        // lines the terminal has already reached: `arrived_lines` is zero for a screenful
-        // while the feed really is moving, and §2's lift never fired to cover it.
-        let anchor_lines = match (feed_anchor_before, feed_anchor_now) {
-            (Some(before), Some(after)) => u64::from(after.saturating_sub(before)),
-            _ => 0,
-        };
-        // Whichever is larger, never their sum: on a screen that is both filling its last
-        // blank rows and pushing lines off the top, one row of output moves the feed once.
-        let lift_lines = arrived_lines.max(anchor_lines);
-        if lift_lines > 0 && self.scroll.is_at_bottom() && self.motion_enabled {
-            // MOTION_SETTINGS §2: at the live bottom, every newly occupied row slides
-            // the feed up by its own height. Key this to the terminal high-water line,
-            // not scrollback growth: a short bottom-anchored buffer also moves upward,
-            // and waiting until the viewport filled made all of its first rows jump.
-            // This runs in every New line variant, `Off` included; only `Snap` changes
-            // the shared feed curve by adding weight.
-            let lines = lift_lines as f64;
-            self.scroll.note_feed(
-                lines,
-                f64::from(self.motion.scale),
-                self.motion.new_line == variants::NewLine::Snap,
-            );
-            let feed = if self.motion.new_line == variants::NewLine::Snap {
-                0.400
-            } else {
-                0.250
-            } * f64::from(self.motion.scale);
-            if feed > 0.0 {
-                self.pacer.note_animation(now, feed);
-            }
         }
 
         let committed_block = dock_input_block
@@ -3178,6 +3256,8 @@ impl Renderer {
                 self.newest_birth_ms = self.clock.time_ms();
             }
         }
+
+        self.note_typed_cells(now, &changed_rows);
 
         // The dock owns deletions from the hidden input row. Do not let those invisible
         // cell rewrites consume its physical Backspace/Delete permits before the chrome
@@ -3387,16 +3467,73 @@ impl Renderer {
     /// scroll has eaten the gap this is zero and scrolling is ordinary again. Switching
     /// the anchor off the moment the view left the bottom instead threw the feed a whole
     /// window's height in one frame.
+    /// §5's bottom anchor: the blank the feed sits on so a nearly-empty session rests on
+    /// the input rather than floating at the top.
     fn feed_anchor_shift(&self) -> f32 {
+        (self.anchor_gap().0 * self.layout.cell_h) as f32
+    }
+
+    /// The anchor split into what stays **blank** and what **history fills**, in rows.
+    ///
+    /// The gap is a function of the *live screen*, and a live screen goes sparse for
+    /// reasons that leave the session itself full: zsh prints a completion list, which
+    /// scrolls the screen into history, and then erases the list — leaving seven rows of
+    /// content over a buffer of fifty. Neither extreme is right for that. Holding the
+    /// whole gap pins those seven on the dock under half a window of blank and makes the
+    /// wheel feel dead, because the blank is the first thing a scroll spends. Dropping
+    /// the gap floats them at the top with the blank *under* them, which is the same
+    /// complaint upside down: the feed is supposed to sit on the input.
+    ///
+    /// So the gap is offered to history first. What history can fill is asked of the
+    /// model as view lines, and only the remainder stays blank — for a session that has
+    /// never scrolled, which is the case §5 is about, that is still all of it.
+    ///
+    /// **Only history the screen actually continues.** `clear` leaves the same shape —
+    /// a sparse screen over a deep buffer — and filling it there would put back exactly
+    /// what the user asked to be rid of. `Screen::history_joins_screen` is that
+    /// distinction: an erase that takes out row 0 cuts the screen loose from the history
+    /// above it, and a partial one does not.
+    fn anchor_gap(&self) -> (f64, usize) {
         let Some(session) = self.session.as_ref() else {
-            return 0.0;
+            return (0.0, 0);
         };
         let Some(used_rows) = feed_anchor_rows(session.term()) else {
-            return 0.0;
+            return (0.0, 0);
         };
-        let gap = f64::from(self.layout.feed_anchor_shift(used_rows, true));
-        let scrolled = self.scroll.position() * self.layout.cell_h;
-        (gap - scrolled).max(0.0) as f32
+        let gap = f64::from(self.layout.feed_anchor_shift(used_rows, true)) / self.layout.cell_h;
+        let available = if session.history_joins_screen() {
+            self.scrollback_lines() - self.scroll.position()
+        } else {
+            0.0
+        };
+        let fill = gap.min(available.max(0.0));
+        // The blank rows the anchor holds above the feed are also the first thing a scroll
+        // back through history has to spend, which is what makes that continuous: while
+        // the gap is wider than the scroll the feed does not move at all, and each
+        // recovered line lands in the space above it.
+        let blank = (gap - fill - self.scroll.position()).max(0.0);
+        (blank, fill as usize)
+    }
+
+    /// Where the buffer's content sits on screen, device pixels, **excluding** the feed
+    /// lift itself.
+    ///
+    /// Any line of the buffer is drawn at `origin + line * cell_h`: `build_row_infos_into`
+    /// gives visible row `i` the y `i * cell_h`, that row holds absolute line
+    /// `history − applied_scroll_lines + i`, and every row then takes the same two
+    /// offsets — the anchor, and the scroll animator's shift. So the *whole* of what
+    /// moves content between two frames is this one number, and §2's lift is exactly its
+    /// negation.
+    ///
+    /// The animated half of the shift — `ScrollAnimator::feed_offset` — is deliberately
+    /// left out. Including it would make the measurement chase its own tail: the lift
+    /// would see the previous lift as a displacement and arm against it forever.
+    fn content_origin(&self) -> f64 {
+        let cell_h = self.layout.cell_h;
+        let settled_lines = self.applied_scroll_lines as f64 - self.scrollback_lines();
+        settled_lines * cell_h
+            + f64::from(self.feed_anchor_shift())
+            + (self.scroll_shift - self.scroll.feed_offset() * cell_h)
     }
 
     /// Builds the row buffer into `rows`, reusing its allocation.
@@ -4068,6 +4205,9 @@ impl Renderer {
             self.needs_warm = false;
         }
 
+        // Master's copy of this block lives in `flush_pty_resize` now, `rewrapped` and
+        // all: the extraction is what lets a resize done while scrolled back into history
+        // bracket the rewrap and keep `ScrollAnimator`'s position.
         self.flush_pty_resize();
         if let Some(session) = &self.session {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
@@ -4207,11 +4347,20 @@ impl Renderer {
         };
         u.reveal_scale = self.reveal_scale;
         u.new_line_variant = self.motion.new_line.code();
-        // §4's Keypress no longer reaches this pass at all — typed input is drawn by the
-        // dock, and this variant now governs the dock's echo and its caret's slide. The
-        // uniform stays because the shader's variant table is shared, and `cell_count`
-        // with it; nothing here doubles a draw any more.
+        // §4's Keypress reaches this pass only for cells a keystroke echoed into a screen
+        // the program draws itself — never for program output, which is `morph`'s (§2.3).
+        // `note_typed_cells` is the whole classification; the shader matches the pair.
         u.keypress_variant = self.motion.keypress.code();
+        // Scrollback moves the cells but not the event: the run was recorded in live
+        // rows, and the shader compares against a view row. They agree only here.
+        if let Some(run) = self.typed_run.filter(|_| self.applied_scroll_lines == 0) {
+            u.typed_row = u32::from(run.row);
+            u.typed_col_from = u32::from(run.from);
+            u.typed_col_to = u32::from(run.to);
+            u.typed_ms = run.since_ms;
+        } else {
+            u.typed_row = crate::grid::NO_TYPED_ROW;
+        }
         u.cell_count = self.cells.len().min(u32::MAX as usize) as u32;
         let (from, at) = self.new_rows;
         u.new_rows_from = from;
@@ -4357,24 +4506,42 @@ impl Renderer {
                 self.new_rows = (u32::MAX, 0);
             }
         }
-        if self.dock_echo.is_some() || self.dock_typed.is_some() {
-            let elapsed = f64::from(
-                self.clock
-                    .time_ms()
-                    .wrapping_sub(self.dock_keypress_birth_ms),
-            ) * 0.001;
+        if self.dock_echo.is_some() || !self.dock_typed.is_empty() {
+            let now_ms = self.clock.time_ms();
             let span = keypress_animation_duration(self.motion_enabled, self.motion);
-            if elapsed >= span {
+            let elapsed =
+                |birth: u32| f64::from(now_ms.wrapping_sub(birth)) * 0.001;
+            if elapsed(self.dock_keypress_birth_ms) >= span {
                 self.dock_echo = None;
-                self.dock_typed = None;
+            }
+            // Per glyph: the eight live entrances have eight different ages, and expiring
+            // them together would cut the youngest short.
+            self.dock_typed
+                .retain(|(_, birth)| elapsed(*birth) < span);
+        }
+        if let Some(run) = self.typed_run {
+            // The newest character's clock, so a run is not cut off at the age of its
+            // oldest member.
+            let elapsed = f64::from(self.clock.time_ms().wrapping_sub(run.until_ms)) * 0.001;
+            if elapsed >= keypress_animation_duration(self.motion_enabled, self.motion) {
+                self.typed_run = None;
             }
         }
+
+        // The anchor's fill is part of what the model is showing, and it moves whenever
+        // the live screen's content does — so it is pushed before the displacement is
+        // measured, and the measurement sees the two halves already consistent.
+        self.apply_scroll(now);
+        self.note_feed_displacement(now);
 
         // An eased scroll is an animation like any other: advanced on the frame clock so
         // it takes the same time whatever the display is doing.
         if self.scroll.advance(dt) {
             self.apply_scroll(now);
-            if self.scroll.is_animating() {
+            // `is_animating` is the *gesture*, which is a different animation from §2's
+            // lift — a feed sliding with no scroll target to reach answered `false` and
+            // was left without frames.
+            if self.scroll.is_animating() || self.scroll.feed_is_animating() {
                 self.pacer.note_animation(now, 0.016);
             }
         }
@@ -4384,6 +4551,43 @@ impl Renderer {
         self.adopt_atlas_generation();
         self.ensure_scramble_strip();
 
+
+        if self.advance_overlay(dt, now) {
+            self.pacer.note_animation(now, 0.016);
+        }
+
+        self.text.begin_frame();
+        if self.decay_live(now) {
+            self.text
+                .sync_particles(slot, self.decay.particles(), self.decay.generation());
+        }
+        if self.grid_dirty {
+            self.rebuild_grid();
+        }
+        self.advance_fold(now);
+        self.text
+            .sync_shapes(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
+            .ok()?;
+        self.text
+            .sync_ui_glyphs(
+                &self.ctx.gpu,
+                slot,
+                &self.elements.glyphs,
+                self.overlay_generation,
+            )
+            .ok()?;
+        self.rebuild_overlay_layer(now);
+        // The caret is advanced **after** the chrome rebuild above, and that order is
+        // the whole of its accuracy in the input dock: `dock_caret_cell` reads the
+        // geometry `draw_input_dock` produced, so running first meant targeting the
+        // column the caret had *last* frame. The glyph a keystroke adds is drawn in this
+        // frame's chrome, so the caret was a frame behind the character it follows —
+        // `MOTION_SETTINGS.md` §5's one hard constraint, and plainly visible on `Snap`,
+        // which is 0 ms and should arrive with the glyph.
+        //
+        // Nothing between the two reads the caret: the grid, the fold and the overlays
+        // are all built from the session and from `self.top`, and every consumer of
+        // `Cursor::position` runs in `encode_frame`.
         // **One caret, one animator.** When the dock is the input surface the caret is
         // its caret, and it travels through the same `Cursor` — the same §5 variant, the
         // same easing, the same blink — measured in the dock's own cells rather than the
@@ -4420,8 +4624,10 @@ impl Renderer {
         // `motion_enabled` here made every caret solid when the system preference was
         // on, and passing it instead of the actual setting let a disabled blink freeze
         // invisible on an unrelated future frame.
-        self.cursor
-            .update(now, dt, self.clock.blink_phase(), blink_active);
+        // The blink runs on the caret's own origin rather than the global clock phase:
+        // §5.4 requires the waveform to restart on every keystroke and every retarget, so
+        // it cannot be a free-running phase shared with the gutter breath.
+        self.cursor.update(now, dt, blink_active);
         // Cursor motion is stateful rather than shader-keyframed. At large Duration an
         // eased one-cell move can outlive the pacer's generic 400 ms activity window;
         // keep scheduling frames until the path, body effect and retained trail have all
@@ -4436,32 +4642,6 @@ impl Renderer {
         // hidden or scrolled-off grid caret while retaining the visible dock caret.
         let next_blink = self.cursor.next_blink_transition(now, blink_active);
         self.pacer.set_next_blink(next_blink);
-
-        if self.advance_overlay(dt, now) {
-            self.pacer.note_animation(now, 0.016);
-        }
-
-        self.text.begin_frame();
-        if self.decay_live(now) {
-            self.text
-                .sync_particles(slot, self.decay.particles(), self.decay.generation());
-        }
-        if self.grid_dirty {
-            self.rebuild_grid();
-        }
-        self.advance_fold(now);
-        self.text
-            .sync_shapes(&self.ctx.gpu, slot, &self.overlays, self.overlay_generation)
-            .ok()?;
-        self.text
-            .sync_ui_glyphs(
-                &self.ctx.gpu,
-                slot,
-                &self.elements.glyphs,
-                self.overlay_generation,
-            )
-            .ok()?;
-        self.rebuild_overlay_layer(now);
         // Again, because the rebuild above is what rasterised this layer's glyphs. The
         // earlier sync ran before them and left the slot's table short, so the chrome drew
         // its shapes and none of its text — the caret sat where the command should start.
@@ -4767,7 +4947,7 @@ impl Renderer {
                 suggestion,
                 now_ms: self.dock_keypress_birth_ms,
                 echo: self.dock_echo,
-                typed: self.dock_typed,
+                typed: &self.dock_typed,
                 committing: self.commit_active,
             },
         );
@@ -4816,10 +4996,23 @@ impl Renderer {
     /// The comparison is against the mode the layout was built with rather than a cached
     /// flag beside it, and rather than measuring the reserved bands back out: two
     /// independent axes leave no signature one distance can carry.
-    fn sync_chrome(&mut self) {
+    /// Returns whether the buffer was **rewrapped** — the columns changed, so the same
+    /// content came back as a different number of lines. That is a different kind of
+    /// movement from output arriving, and §2's lift must not try to slide it.
+    ///
+    /// Reserving or reclaiming the dock's band changes only the row count, and this
+    /// happens on **every command**: the band is held while the dock owns input and given
+    /// back while a program runs. A rows-only change does move content — fewer rows means
+    /// the bottom anchor gives some up — and that motion is the lift's to smooth.
+    ///
+    /// Entering or leaving the alternate screen changes the columns as well, so it is a
+    /// rewrap and takes no lift. Nothing animates it, and that is the right answer: a
+    /// full-screen program taking the window over replaces every cell on it, and sliding
+    /// the buffer it is replacing would animate a relationship that does not exist.
+    fn sync_chrome(&mut self) -> bool {
         let wanted = self.chrome_wanted();
         if wanted == self.layout.chrome {
-            return;
+            return false;
         }
         let viewport = self.layout.viewport;
         let layout = GridLayout::session(
@@ -4829,6 +5022,7 @@ impl Renderer {
             wanted,
             self.ui_zoom,
         );
+        let rewrapped = layout.cols != self.layout.cols;
         write_column_buckets(&layout, &mut self.column_buckets);
         self.layout = layout;
         self.mark_dirty();
@@ -4836,6 +5030,7 @@ impl Renderer {
         let size = self.win_size();
         // Not a drag — one geometry change, so it can afford the full pass.
         self.resize_session(size, false);
+        rewrapped
     }
 
     /// The dock's caret as a cell, for the shared `Cursor` to travel to.
@@ -4908,14 +5103,38 @@ impl Renderer {
 
     /// The chrome the current session state calls for.
     ///
-    /// A dead session holds the dock's band whether or not the dock would have had it:
-    /// §1's footer draws there, and a band the layout has handed back to the grid is one
-    /// the footer would overdraw rows in. Reserving it also means the geometry does not
-    /// move when the child dies — no regrid, no rewrap of the buffer §1 is keeping.
+    /// What the window reserves, which is **not** the same question as who owns input.
+    ///
+    /// `SESSION.md` §1's first invariant: "The input is pinned and never scrolls. It is a
+    /// dock at the bottom of the pane, not the last row of the buffer." A dock that is
+    /// part of the pane cannot have its band handed back and taken again on every
+    /// command, and keying this to `dock_is_input` did exactly that — the phase goes
+    /// Input → Output → Input per command, so the grid gained two rows when a command
+    /// started and lost them again when it ended.
+    ///
+    /// Measured on a real `zsh` running `git` and then short commands: every command
+    /// pushed the buffer down and pulled it back within a few frames, a visible wobble on
+    /// content that had no business moving at all. Each swing also went through
+    /// `session.resize`, so an ordinary `1⏎` rewrapped the whole buffer twice.
+    ///
+    /// The band is still reclaimed for a full-screen program — that is what the reserve
+    /// was always for, and `nvim` owning the window is a real geometry change rather than
+    /// one the shell makes twice a second. A session whose shell reports no edit line has
+    /// no dock to reserve for, and keeps the plain grid.
+    ///
+    /// A dead session is the one case that reserves the band without a dock to put in it:
+    /// §1's footer draws there, and a band handed back to the grid is one the footer would
+    /// overdraw rows in. Reserving it also means the geometry does not move when the child
+    /// dies — no regrid, no rewrap of the buffer §1 is keeping.
     fn chrome_wanted(&self) -> Chrome {
+        let alt = self.alt_screen();
+        let has_dock = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.term().edit_line().is_some());
         Chrome {
-            dock: self.dock_is_input() || self.session_dead(),
-            alt: self.alt_screen(),
+            dock: (has_dock && !alt) || self.session_dead(),
+            alt,
         }
     }
 
@@ -5049,8 +5268,9 @@ impl Renderer {
         // same 32-byte inline quad — at most eight of them, which is why this stayed a
         // loop rather than becoming a buffer.
         if let Some(quad) = self.cursor_quad() {
-            for ghost in self.cursor_ghosts(quad) {
-                draw_calls += self.text.encode_cursor(&enc, ghost, uniforms.viewport);
+            let mut ghosts = [CursorQuad::default(); CURSOR_GHOST_MAX];
+            for ghost in self.cursor_ghosts(quad, &mut ghosts) {
+                draw_calls += self.text.encode_cursor(&enc, *ghost, uniforms.viewport);
             }
             draw_calls += self.text.encode_cursor(&enc, quad, uniforms.viewport);
         }
@@ -5068,13 +5288,15 @@ impl Renderer {
             } else {
                 0.0
             };
-            let cell_w = self.dock_geometry.map_or(0.0, |g| g.cell);
+            let (cell_w, row_h) = self
+                .dock_geometry
+                .map_or((0.0, 0.0), |g| (g.cell, g.row_h));
             let ui = UiTextUniforms::new(
                 self.layout.viewport,
                 uniforms.gamma_boost,
                 self.clock.time_ms(),
             )
-            .with_keypress(self.motion.keypress.code(), scale, cell_w);
+            .with_keypress(self.motion.keypress.code(), scale, cell_w, row_h);
             draw_calls += self
                 .text
                 .encode_top_ui_text(&enc, slot, self.top.glyphs.len(), &ui);
@@ -5187,28 +5409,50 @@ impl Renderer {
         if added == 1 && gone.is_empty() && self.motion.keypress != variants::Keypress::Off {
             let typed = text.chars().nth(head);
             self.dock_echo = None;
-            self.dock_typed = None;
             self.dock_keypress_birth_ms = self.clock.time_ms();
             // `Echo` animates a *duplicate* and leaves the glyph alone — §6 is explicit
             // that the character lands in the same frame as the key. The other eight
             // animate the glyph itself, so only one of these is ever set.
             if self.motion.keypress == variants::Keypress::Echo {
+                self.dock_typed.clear();
                 self.dock_echo = typed.filter(|ch| !ch.is_whitespace());
             } else {
-                self.dock_typed = Some(head);
+                // Typing into the middle of the line moves everything after the caret
+                // along; an entrance still in flight belongs to its character, not to its
+                // old offset.
+                for (index, _) in &mut self.dock_typed {
+                    if *index >= head {
+                        *index += 1;
+                    }
+                }
+                if self.dock_typed.len() == MAX_LIVE_KEYPRESS {
+                    self.dock_typed.remove(0);
+                }
+                self.dock_typed.push((head, self.dock_keypress_birth_ms));
             }
         } else if added > 0 || !gone.is_empty() {
             // A paste, replacement or deletion is a newer edit event. It gets no
             // Keypress entrance, and it must not leave the previous key's glyph/ghost
             // attached to a now-different buffer.
             self.dock_echo = None;
-            self.dock_typed = None;
+            self.dock_typed.clear();
         }
 
         const MAX_DECAY_CHARS: usize = 8;
         if dock_is_input && !gone.is_empty() && added == 0 && gone.len() <= MAX_DECAY_CHARS {
-            self.dock_removed
-                .extend(gone.into_iter().enumerate().map(|(n, ch)| (ch, head + n)));
+            // Where each character *was*, in the dock's own cells from the start of the
+            // buffer. Cells, not the character index: a CJK character is two columns
+            // wide, and counting indices put every fragment after one at the wrong x.
+            // The window's own offset is subtracted at spawn time, where it is known.
+            let mut cells: f64 = text
+                .chars()
+                .take(head)
+                .map(|ch| f64::from(mt_core::char_width(ch)))
+                .sum();
+            for ch in gone {
+                self.dock_removed.push((ch, cells));
+                cells += f64::from(mt_core::char_width(ch));
+            }
         }
         self.dock_text.clear();
         self.dock_text.push_str(text);
@@ -5251,8 +5495,16 @@ impl Renderer {
         let cell = [geometry.cell as f32, geometry.row_h as f32];
         let mut longest = 0.0f32;
         let removed = std::mem::take(&mut self.dock_removed);
-        for (ch, index) in &removed {
-            let x = geometry.text_x + *index as f64 * geometry.cell;
+        let budget = (self.layout.viewport[0] - geometry.text_x) / geometry.cell;
+        for (ch, cells) in &removed {
+            // The character's offset in the buffer, less what the window has scrolled off
+            // the front — which is where the dock actually drew it. A character that was
+            // not on screen has no fragments to scatter.
+            let column = cells - geometry.hidden_cells;
+            if column < 0.0 || column > budget {
+                continue;
+            }
+            let x = geometry.text_x + column * geometry.cell;
             let glyph = atlas.index_for_in(geometry.face_set, *ch, Style::Regular, 0);
             longest = longest.max(self.decay.spawn_mode(
                 DecaySpawn {
@@ -5267,7 +5519,11 @@ impl Renderer {
                     colour,
                     motion_scale: self.motion.scale,
                 },
-                self.motion.decay,
+                // One glyph left, so only a character-scale mode can describe it
+                // (`DECAY.md` §1.1). A row-scale front or collapse would be `n = 1`
+                // columns of per-column math, and would want to take the row's height
+                // with it.
+                self.motion.decay.for_one_glyph(),
             ));
         }
         self.dock_removed = removed;
@@ -5276,6 +5532,131 @@ impl Renderer {
             self.decay.live_until = self.decay.live_until.max(now + f64::from(longest));
             self.pacer.note_animation(now, f64::from(longest));
         }
+    }
+
+    /// `MOTION_SETTINGS.md` §2: the feed translates by what the content just moved, so the
+    /// eye keeps its place. **How far it moved is measured, not inferred** — see
+    /// `content_origin`.
+    ///
+    /// Measured once per frame rather than around the parser pump, because output is not
+    /// the only thing that displaces the buffer. Three do it inside the pump — lines
+    /// leaving the top for history, the sparse-screen anchor giving up or taking back
+    /// blank rows, and the viewport following history — and others do it from outside
+    /// entirely: `⌘F` opening a panel was measured stepping the buffer a full row with
+    /// nothing animating it, because the layout changed between pumps and the arming
+    /// never saw it. A frame is the one place every cause has already happened.
+    ///
+    /// This used to be armed from `max(arrived_lines, anchor_lines)` — the terminal's
+    /// high-water line and the anchor's row count, two proxies that answer neither
+    /// question exactly. Measured on a real shell: the buffer teleported four cells on a
+    /// command whose `arrived_lines` was zero.
+    fn note_feed_displacement(&mut self, now: f64) {
+        let origin = self.content_origin();
+        let Some(previous) = self.last_content_origin.replace(origin) else {
+            return;
+        };
+        let rewrapped = std::mem::take(&mut self.rewrapped);
+        let displacement = (origin - previous) / self.layout.cell_h;
+        // §2's degradation, sized by what the lift can smooth rather than by a row count.
+        let streaming = displacement.abs() > FEED_SMOOTH_LINES;
+        // Only at the live bottom. Scrolled back, output arriving takes `follow_history`,
+        // whose whole job is to hold the content the user is *reading* perfectly still.
+        let at_bottom = self.scroll.is_at_bottom();
+        // A rewrap is not a scroll: the same content comes back in a different shape, and
+        // `EFFECTS` §9's settle owns that motion. Two animations on one displacement fight.
+        if displacement == 0.0 || streaming || rewrapped || !at_bottom || !self.motion_enabled {
+            return;
+        }
+        // The animator's own span, not §2's base duration: it stretches the lift with the
+        // distance, and a pacer told the shorter number stops handing out frames mid-slide.
+        let span = self.scroll.note_feed(
+            -displacement,
+            f64::from(self.motion.scale),
+            self.motion.new_line == variants::NewLine::Snap,
+        );
+        if span > 0.0 {
+            self.pacer.note_animation(now, span);
+        }
+    }
+
+    /// `MOTION_SETTINGS.md` §4 for input a program draws itself.
+    ///
+    /// A TUI's prompt — `claude`, a REPL, `fzf` — is not the dock: the character the user
+    /// typed comes back as PTY output and lands in grid cells. Those cells look exactly
+    /// like program output, so the classification cannot come from the screen. It comes
+    /// from the same place `DECAY.md`'s does: a physical key, matched to the batch that
+    /// echoed it, one permit per batch.
+    ///
+    /// The cell named is **the one the caret stepped off**, not "everything the batch
+    /// touched". An Ink-style TUI re-renders its whole frame on every keystroke, so batch
+    /// size says nothing about whether a key was typed; the character that just arrived,
+    /// on the other hand, is always immediately left of where the caret now is. Pairing
+    /// that cell with the batch's clock makes the match exactly one glyph — which is also
+    /// §1.2's rule that a keypress is one cell.
+    ///
+    /// Two further guards keep a program's own repaint out of it:
+    ///
+    /// - the alternate screen is excluded, as decay's §7 excludes it — a full-screen
+    ///   editor redrawing under every keystroke is not a line being typed;
+    /// - the batch must have touched the caret's row, so a key pressed while unrelated
+    ///   output streams past cannot claim a cell somewhere else.
+    fn note_typed_cells(&mut self, now: f64, changed_rows: &[u16]) {
+        let live = keypress_animation_duration(self.motion_enabled, self.motion) > 0.0;
+        if !live || self.alt_screen() || self.dock_is_input() {
+            return;
+        }
+        // Only while the view is at the bottom: the shader's `row` is a *view* row, and
+        // the model's caret row is a live one. They are the same row only here.
+        if changed_rows.is_empty() || self.applied_scroll_lines != 0 {
+            return;
+        }
+        let Some((col, row)) = self.session.as_ref().map(Session::cursor) else {
+            return;
+        };
+        // Column 0 means the echo wrapped, or the caret has not moved off the character
+        // at all. Either way there is no cell to the left to animate.
+        let Some(col) = col.checked_sub(1) else {
+            return;
+        };
+        if !changed_rows.contains(&row) || self.row_is_hidden(row) {
+            return;
+        }
+        if self.input_typed.take(now, 1) == 0 {
+            return;
+        }
+        // The batch's own clock, which is the birth every cell it wrote carries. If the
+        // program in fact wrote nothing into that cell this batch, the birth will not
+        // match and the shader draws it plain — the CPU does not have to check.
+        let now_ms = self.clock.time_ms();
+        // Consecutive keystrokes extend the run rather than replacing it: at typing speed
+        // several entrances are live at once, which is the whole of §1.2's cap of eight
+        // and the only way `Heat`'s gradient and `Extrude`'s stacking exist.
+        let extend = self.typed_run.filter(|run| {
+            run.row == row && col + 1 >= run.from && col <= run.to + 1
+        });
+        self.typed_run = Some(match extend {
+            Some(run) => {
+                let mut from = run.from.min(col);
+                let to = run.to.max(col);
+                // Past eight the oldest end of the run is given up, matching the dock's
+                // ring: the newest key must always be the one that animates.
+                if usize::from(to - from) >= MAX_LIVE_KEYPRESS {
+                    from = to + 1 - MAX_LIVE_KEYPRESS as u16;
+                }
+                TypedRun { from, to, until_ms: now_ms, ..run }
+            }
+            None => TypedRun {
+                row,
+                from: col,
+                to: col,
+                since_ms: now_ms,
+                until_ms: now_ms,
+            },
+        });
+        self.pacer.note_animation(
+            now,
+            keypress_animation_duration(self.motion_enabled, self.motion),
+        );
     }
 
     fn spawn_decay(&mut self, now: f64, deletions: &[Deletion]) {
@@ -5315,7 +5696,11 @@ impl Renderer {
                     colour: linear_rgba(deletion.fg),
                     motion_scale: self.motion.scale,
                 },
-                self.motion.decay,
+                // One glyph left, so only a character-scale mode can describe it
+                // (`DECAY.md` §1.1). A row-scale front or collapse would be `n = 1`
+                // columns of per-column math, and would want to take the row's height
+                // with it.
+                self.motion.decay.for_one_glyph(),
             ));
         }
 
@@ -5336,28 +5721,49 @@ impl Renderer {
     /// one wide leading edge spanning the whole travel. All three are derived from the
     /// caret quad so they inherit its row, height and colour — a trail that had to
     /// recompute the row placement could drift off the line the caret is on.
-    fn cursor_ghosts(&self, caret: CursorQuad) -> Vec<CursorQuad> {
-        let l = &self.layout;
-        let mut out = Vec::new();
+    ///
+    /// Written into a caller-owned array rather than returned as a `Vec`: this runs on
+    /// every frame of every caret move, and the count is bounded by the animator's own
+    /// eight trail quads plus one beam.
+    ///
+    /// The column origin comes from **the surface the caret is on**. Deriving it from the
+    /// grid unconditionally is what put every ghost in the input dock at the grid's left
+    /// padding instead of after the dock's chevron — `Smear`, `Phosphor` and `Beam` all
+    /// drew a trail that pointed at the wrong place while the caret itself was right.
+    fn cursor_ghosts<'a>(
+        &self,
+        caret: CursorQuad,
+        out: &'a mut [CursorQuad; CURSOR_GHOST_MAX],
+    ) -> &'a [CursorQuad] {
+        let (origin_x, cell_w) = match self.dock_geometry.filter(|_| self.dock_is_input()) {
+            Some(geometry) => (geometry.text_x, geometry.cell),
+            None => (self.layout.pad_x, self.layout.cell_w),
+        };
+        let mut n = 0;
 
         if let Some((left, width, alpha)) = self.cursor.beam() {
             let mut beam = caret;
-            beam.origin[0] = (l.pad_x + left * l.cell_w) as f32;
-            beam.size[0] = (width * l.cell_w) as f32 + caret.size[0];
+            beam.origin[0] = (origin_x + left * cell_w) as f32;
+            beam.size[0] = (width * cell_w) as f32 + caret.size[0];
             beam.color[3] = alpha.clamp(0.0, 1.0);
-            out.push(beam);
+            out[n] = beam;
+            n += 1;
         }
 
         for (pos, alpha) in self.cursor.trail() {
+            if n == out.len() {
+                break;
+            }
             let mut ghost = caret;
-            ghost.origin[0] = (l.pad_x + pos[0] * l.cell_w) as f32;
+            ghost.origin[0] = (origin_x + pos[0] * cell_w) as f32;
             // The trail follows the caret's own row rather than the stored one: a caret
             // that has scrolled has already had its row resolved against the row buffer,
             // and re-deriving it here would need that whole lookup again.
             ghost.color[3] = alpha.clamp(0.0, 1.0);
-            out.push(ghost);
+            out[n] = ghost;
+            n += 1;
         }
-        out
+        &out[..n]
     }
 
     /// The caret inside the input dock, in the dock's own cells.
@@ -6592,6 +6998,7 @@ mod tests {
             row_h: 28.0,
             row_top: 220.0,
             caret_cells: 3.0,
+            hidden_cells: 0.0,
             face_set: 0,
         });
 
@@ -6616,7 +7023,6 @@ mod tests {
             eprintln!("no shell; skipping");
             return;
         };
-
         // A real shell, a real command to leave on screen, and a real non-zero exit.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         session.write(b"echo mt-dead-7741\r");
@@ -6711,6 +7117,183 @@ mod tests {
         );
     }
 
+    /// §1.2: "one is what separates a keystroke from a paste."
+    #[test]
+    fn only_one_printable_character_counts_as_a_keystroke() {
+        assert!(is_printable_keystroke(b"a"));
+        assert!(is_printable_keystroke("ц".as_bytes()));
+        assert!(is_printable_keystroke(" ".as_bytes()));
+        // Return, Tab, Escape and the arrow keys are not characters arriving in a cell.
+        assert!(!is_printable_keystroke(b"\r"));
+        assert!(!is_printable_keystroke(b"\t"));
+        assert!(!is_printable_keystroke(b"\x1b[A"));
+        assert!(!is_printable_keystroke(b"\x7f"));
+        // A paste renders in one frame with no wave (§1.2), so it is not a keypress.
+        assert!(!is_printable_keystroke(b"ls -la"));
+        assert!(!is_printable_keystroke(b""));
+    }
+
+    /// The asymmetry this closes: inside a program that draws its own prompt — `claude`,
+    /// a REPL, `fzf` — deleting a character animated and typing one did not. Removal is
+    /// authorized by the physical Backspace and therefore fires wherever the character
+    /// was; insertion had no path to the grid at all, because Keypress had been narrowed
+    /// to the dock. The gate here is the exact mirror of decay's.
+    #[test]
+    fn a_program_echoing_a_keystroke_gets_the_keypress_entrance() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // A command is running and drawing its own input line, so the dock has stood
+        // down and the grid is the only place a typed character can be.
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]133;C\x07> hello", 0);
+        renderer.session = Some(session);
+        assert!(!renderer.dock_is_input(), "the dock must have stood down");
+        let (col, row) = renderer.session.as_ref().map(Session::cursor).unwrap();
+        let now = 10.0;
+
+        // A repaint without a key is not typing, however small it is.
+        renderer.note_typed_cells(now, &[row]);
+        assert!(
+            renderer.typed_run.is_none(),
+            "an unauthorized repaint took the keypress entrance"
+        );
+
+        // The key, then the batch that echoed it. The cell claimed is the one the caret
+        // stepped off — one character, whatever else the program redrew around it.
+        renderer.input_typed.arm(now);
+        renderer.note_typed_cells(now, &[row]);
+        let run = renderer.typed_run.expect("the keystroke claimed nothing");
+        assert_eq!((run.row, run.from, run.to), (row, col - 1, col - 1));
+        assert_eq!(run.since_ms, renderer.clock.time_ms());
+
+        // And one permit is one batch: the next repaint has nothing left to spend.
+        renderer.typed_run = None;
+        renderer.note_typed_cells(now, &[row]);
+        assert!(renderer.typed_run.is_none());
+
+        // A key pressed while unrelated output streams past claims nothing: the batch
+        // never touched the row the caret is on.
+        renderer.input_typed.arm(now);
+        renderer.note_typed_cells(now, &[row + 3]);
+        assert!(
+            renderer.typed_run.is_none(),
+            "a batch that missed the caret's row took the keypress entrance"
+        );
+
+        // Scrolled back, the shader's view rows and the model's live rows disagree, so
+        // the event is withheld rather than landing on whatever row now sits there.
+        renderer.applied_scroll_lines = 4;
+        renderer.input_typed.arm(now);
+        renderer.note_typed_cells(now, &[row]);
+        assert!(renderer.typed_run.is_none());
+        renderer.applied_scroll_lines = 0;
+
+        // §1.2's cap is eight, not one: consecutive keystrokes extend the run, so several
+        // entrances are live at once — which is what `Heat`'s gradient along the line and
+        // `Extrude`'s stacking are made of. Past eight the oldest end is given up.
+        let mut expected_to = col - 1;
+        for _ in 0..12 {
+            renderer
+                .session
+                .as_mut()
+                .unwrap()
+                .term_mut()
+                .advance(b"x", 0);
+            let (col, row) = renderer.session.as_ref().map(Session::cursor).unwrap();
+            renderer.input_typed.arm(now);
+            renderer.note_typed_cells(now, &[row]);
+            expected_to = col - 1;
+        }
+        let run = renderer.typed_run.expect("the run was dropped mid-word");
+        assert_eq!(run.to, expected_to, "the newest key must always be in the run");
+        assert_eq!(
+            usize::from(run.to - run.from) + 1,
+            MAX_LIVE_KEYPRESS,
+            "the run outgrew §1.2's eight live cells"
+        );
+    }
+
+    /// `MOTION_SETTINGS.md` §5's trailing variants have to be measured in the same space
+    /// as the caret they trail. They were not: the ghosts were always placed from the
+    /// grid's own padding and cell width, so in the input dock `Smear`, `Phosphor` and
+    /// `Beam` drew their trail well to the left of the caret — on a surface whose text
+    /// begins after a chevron and a two-cell indent, never at the grid's margin.
+    #[test]
+    fn caret_ghosts_are_measured_in_the_surface_the_caret_is_on() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // At a prompt with a reported buffer, so the dock is the input surface.
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;3;abc\x07", 0);
+        renderer.session = Some(session);
+        let geometry = crate::elements::dock::DockGeometry {
+            text_x: 300.0,
+            baseline: 240.0,
+            cell: 12.0,
+            row_h: 28.0,
+            row_top: 220.0,
+            caret_cells: 20.0,
+            hidden_cells: 0.0,
+            face_set: 0,
+        };
+        renderer.dock_geometry = Some(geometry);
+        assert!(renderer.dock_is_input(), "the dock must own input for this test");
+        assert!(
+            geometry.text_x > renderer.layout.pad_x + 100.0,
+            "the two spaces have to differ for the test to mean anything"
+        );
+
+        renderer.cursor.set_variant(variants::CursorMotion::Smear, 1.0);
+        let dt = 1.0 / 60.0;
+        let mut now = 0.0;
+        for i in 0..12 {
+            now += dt;
+            renderer.cursor.move_to(i * 4, renderer.layout.rows);
+            renderer.cursor.update(now, dt, false);
+        }
+        assert!(!renderer.cursor.trail().is_empty(), "no trail to place");
+
+        let caret = renderer.cursor_quad().expect("no caret");
+        let mut buffer = [CursorQuad::default(); CURSOR_GHOST_MAX];
+        let ghosts = renderer.cursor_ghosts(caret, &mut buffer);
+        for ghost in ghosts {
+            assert!(
+                f64::from(ghost.origin[0]) >= geometry.text_x - 1.0,
+                "a ghost at {} sits before the dock's own text origin {}",
+                ghost.origin[0],
+                geometry.text_x
+            );
+            assert!(
+                f64::from(ghost.origin[0]) <= f64::from(caret.origin[0]) + 1.0,
+                "a ghost led the caret it trails"
+            );
+        }
+    }
+
     /// The renderer exists and the display link is active before the shell has had a
     /// chance to write its prompt. The model's correct terminal default is a visible
     /// caret at `(0, 0)`, but that default is not yet a real frame from the child.
@@ -6803,6 +7386,1175 @@ mod tests {
         );
     }
 
+    /// `MOTION_SETTINGS.md` §5: "the caret must never lag the character … the caret's
+    /// arrival is what tells the user the keystroke landed."
+    ///
+    /// The dock's caret column comes from the geometry `draw_input_dock` produces, and
+    /// the caret used to be advanced *before* that rebuild — so it spent one frame
+    /// travelling to where the text had been on the previous frame while the new glyph
+    /// was already drawn. `Snap` is 0 ms and made it plain: the caret arrived a frame
+    /// after the character. This pins the order by driving a real frame.
+    #[test]
+    fn the_dock_caret_arrives_in_the_same_frame_as_the_glyph() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        let report = |text: &str| {
+            format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
+        };
+        session.term_mut().advance(b"\x1b]133;A\x07", 0);
+        session.term_mut().advance(&report("ec"), 0);
+        renderer.session = Some(session);
+        renderer.start_clock(0.0);
+        // `Snap` so the assertion is about the *frame*, not about an easing curve still
+        // being in flight — every other variant is chasing this same target.
+        renderer.motion.cursor = variants::CursorMotion::Snap;
+        renderer.motion_enabled = true;
+
+        renderer.prepare_frame(0.016, 0.016);
+        assert!(renderer.dock_is_input(), "the dock must own input for this test");
+        let settled = renderer.cursor.position()[0];
+        assert!(settled > 0.0, "the caret never reached the typed text");
+
+        // One more character, then exactly one frame.
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(&report("ech"), 0);
+        renderer.prepare_frame(0.032, 0.016);
+
+        assert_eq!(
+            renderer.cursor.position()[0],
+            settled + 1.0,
+            "the caret was still a column behind the glyph a frame after it landed"
+        );
+    }
+
+    /// §2's lift is armed from the content's own displacement, so the measurement must
+    /// not be able to see the lift itself — otherwise the first lift reads as a
+    /// displacement on the next pump and arms a second one, forever.
+    #[test]
+    fn the_feed_lift_is_not_a_displacement() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+
+        let before = renderer.content_origin();
+        renderer.scroll.note_feed(3.0, 1.0, false);
+        // `apply_scroll` is what pushes the animator's offset into the row shift.
+        renderer.apply_scroll(1.0);
+        assert_ne!(renderer.scroll_shift, 0.0, "the lift never reached the rows");
+        assert!(
+            (renderer.content_origin() - before).abs() < 1e-9,
+            "arming a lift moved the content origin by {}",
+            renderer.content_origin() - before
+        );
+
+        // And halfway through it, too.
+        for _ in 0..6 {
+            renderer.scroll.advance(1.0 / 60.0);
+            renderer.apply_scroll(1.0);
+            assert!(
+                (renderer.content_origin() - before).abs() < 1e-9,
+                "the origin moved while the lift was in flight"
+            );
+        }
+    }
+
+    /// Drives output through the whole renderer — pump, animators, row buffer — and
+    /// watches how far the content moves between consecutive frames.
+    ///
+    /// `MOTION_SETTINGS.md` §2's feed translate exists so the eye keeps its place when a
+    /// line arrives: the buffer's displacement is cancelled and the cancellation eased to
+    /// zero. Everything below is one question asked in different circumstances — *did any
+    /// frame move the content more than the eased curve's own first step?* A larger jump
+    /// is content teleporting, whatever produced it.
+    ///
+    /// Deterministic on purpose. The shell is spawned but never spoken to; every byte
+    /// comes from `Session::feed_bytes`, which is the reader thread's own path. Driving
+    /// these through a real `zsh` measured the shell's scheduling instead — and the
+    /// scenarios that matter here (a `clear`, a rewrap, a full screen) are exactly the
+    /// ones whose timing a shell will not reproduce twice.
+    #[cfg(test)]
+    struct FeedProbe {
+        renderer: Renderer,
+        now: f64,
+        /// The absolute buffer line being watched, and where it was last frame — with
+        /// the lift subtracted back out, so what is left is the part of the motion no
+        /// animation accounts for.
+        tracked: f64,
+        last_y: Option<f64>,
+        /// The block whose **drawn** row is watched, and that row's y last frame.
+        ///
+        /// The row buffer is what the shader reads, and it is not a pure function of the
+        /// quantities `content_origin` models: the fold displacement, the input card's
+        /// pin and `apply_scroll`'s incremental path all write into it. Measuring the
+        /// model and calling it the picture is how a jump hides from a green test.
+        tracked_block: u32,
+        last_block_y: Option<f64>,
+        /// How many rows that block occupied last frame. When a block gains or loses a
+        /// row the row this harness watches is a different line, and comparing the two is
+        /// measuring the harness rather than the feed.
+        last_block_rows: usize,
+        worst_block: (f64, f64),
+        /// The largest step taken on a frame where **no** lift was in flight. A step the
+        /// animator did not produce is a teleport whatever its size.
+        unanimated: (f64, f64),
+        trace: bool,
+        /// The largest single-frame displacement seen, in cells, when, and what the feed
+        /// and the buffer were doing on either side of it.
+        worst: (f64, f64),
+        worst_detail: String,
+        /// Set while the harness is doing something whose motion is not the feed's.
+        excluded: bool,
+    }
+
+    #[cfg(test)]
+    impl FeedProbe {
+        const DT: f64 = 1.0 / 60.0;
+
+        fn new(width: f64, height: f64) -> Option<Self> {
+            let ctx = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT).ok()?;
+            let mut renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).ok()?;
+            renderer.resize(width, height, 2.0);
+            renderer.start_clock(0.0);
+            // Motion explicitly on: `Renderer::new` reads the user's own settings file, so
+            // a developer with Reduce Motion enabled would otherwise be testing nothing.
+            renderer.motion_enabled = true;
+            renderer.motion.scale = 1.0;
+            let session = mt_core::Session::spawn(renderer.win_size()).ok()?;
+            renderer.session = Some(session);
+
+            let mut probe = Self {
+                renderer,
+                now: 0.0,
+                tracked: 0.0,
+                last_y: None,
+                worst: (0.0, 0.0),
+                tracked_block: 0,
+                last_block_y: None,
+                last_block_rows: 0,
+                worst_block: (0.0, 0.0),
+                unanimated: (0.0, 0.0),
+                trace: false,
+                worst_detail: String::new(),
+                excluded: true,
+            };
+            // Let the shell's own prompt land and settle, so the only bytes after this are
+            // the harness's. Nothing is written to the child, so it stays quiet.
+            probe.frames(90);
+            probe.reanchor();
+            Some(probe)
+        }
+
+        /// One frame: the pump and every animator, exactly as the app runs them.
+        fn frame(&mut self) {
+            self.now += Self::DT;
+            let joined = self
+                .renderer
+                .session
+                .as_ref()
+                .is_some_and(mt_core::Session::history_joins_screen);
+            self.renderer.poll_session(self.now);
+            self.renderer.prepare_frame(self.now, Self::DT);
+            let now_joined = self
+                .renderer
+                .session
+                .as_ref()
+                .is_some_and(mt_core::Session::history_joins_screen);
+            if self.trace && joined != now_joined {
+                println!(
+                    "  t={:.3} joins {joined} -> {now_joined} | content {} history {:.0}",
+                    self.now,
+                    self.renderer
+                        .session
+                        .as_ref()
+                        .map_or(0, |s| s.term().state.screen.content_rows()),
+                    self.renderer.scrollback_lines(),
+                );
+            }
+
+            // Where the tracked line actually is, lift included — the position the user
+            // sees. A frame that moves it a whole row is a step, whether a curve produced
+            // it or not: an animation that fast is not smoothing anything.
+            let cell = self.renderer.layout.cell_h;
+            let y = self.renderer.absolute_line_y(self.tracked);
+            if let Some(previous) = self.last_y {
+                let jump = (y - previous).abs() / cell;
+                if !self.excluded && jump > self.worst.0 {
+                    self.worst = (jump, self.now);
+                    self.worst_detail = format!(
+                        "feed {:.2} history {:.0} scrollLines {} shift {:.1} anchor {:.1} \
+                         cadence {:?}",
+                        self.renderer.scroll.feed_offset(),
+                        self.renderer.scrollback_lines(),
+                        self.renderer.applied_scroll_lines,
+                        self.renderer.scroll_shift,
+                        self.renderer.feed_anchor_shift(),
+                        self.renderer.pacer.cadence(self.now),
+                    );
+                }
+            }
+            self.last_y = Some(y);
+
+            // And the same question asked of the row that is actually drawn.
+            // The block's **last** row, not its first: a block's top rows scroll off one
+            // by one, so `find` hands back a different content line every time and reads
+            // as a row that is standing still while the buffer moves under it. The bottom
+            // row is the same line until the whole block is gone.
+            let block_rows = self
+                .renderer
+                .rows
+                .iter()
+                .filter(|row| row.block == self.tracked_block && self.tracked_block != 0)
+                .count();
+            let same_span = block_rows == self.last_block_rows;
+            self.last_block_rows = block_rows;
+            if let Some(row) = self
+                .renderer
+                .rows
+                .iter()
+                .rfind(|row| row.block == self.tracked_block && self.tracked_block != 0)
+                .filter(|_| same_span)
+            {
+                let y = f64::from(row.y);
+                if let Some(previous) = self.last_block_y {
+                    let jump = (y - previous).abs() / cell;
+                    if !self.excluded && jump > self.worst_block.0 {
+                        self.worst_block = (jump, self.now);
+                    }
+                    if !self.excluded
+                        && !self.renderer.scroll.feed_is_animating()
+                        && jump > self.unanimated.0
+                    {
+                        self.unanimated = (jump, self.now);
+                        self.worst_detail = format!(
+                            "y {:.1} -> {:.1} | origin {:.1} anchor {:.1} shift {:.1} \
+                             history {:.0} lines {} rows {}",
+                            previous,
+                            y,
+                            self.renderer.content_origin(),
+                            self.renderer.feed_anchor_shift(),
+                            self.renderer.scroll_shift,
+                            self.renderer.scrollback_lines(),
+                            self.renderer.applied_scroll_lines,
+                            self.renderer.layout.rows,
+                        );
+                    }
+                    if self.trace && jump > 0.01 {
+                        println!(
+                            "  t={:.3} row.y {:8.1} step {:+.2} cells | feed {:.2} shift {:.1} \
+                             anchor {:.1} history {:.0} lines {}",
+                            self.now,
+                            y,
+                            (y - previous) / cell,
+                            self.renderer.scroll.feed_offset(),
+                            self.renderer.scroll_shift,
+                            self.renderer.feed_anchor_shift(),
+                            self.renderer.scrollback_lines(),
+                            self.renderer.applied_scroll_lines,
+                        );
+                    }
+                }
+                self.last_block_y = Some(y);
+            } else {
+                self.last_block_y = None;
+            }
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.frame();
+            }
+        }
+
+        /// Queues output and runs it out, including the feed lift it arms.
+        ///
+        /// Frames are drawn only while the **pacer** asks for them, which is how the app
+        /// works and is the only way this harness can see a lift that has been armed for
+        /// longer than the pacer was told to stay awake: an unpaced `for _ in 0..20` would
+        /// hand it frames it would never get from a quiet shell, and the slide would
+        /// finish in the test and freeze in the product.
+        fn emit(&mut self, bytes: &[u8]) {
+            if let Some(session) = self.renderer.session.as_mut() {
+                session.feed_bytes(bytes);
+            }
+            // A couple of frames for the pump to see the bytes at all.
+            self.frames(3);
+            for _ in 0..600 {
+                if self.renderer.pacer.cadence(self.now) != crate::cadence::Cadence::Active {
+                    break;
+                }
+                self.frame();
+            }
+            // And settle whatever the pacer has stopped paying for.
+            self.frames(3);
+        }
+
+        /// Re-reads the tracked line. Used after a rewrap, where the line the harness was
+        /// watching is not the same line any more.
+        fn reanchor(&mut self) {
+            self.tracked = self.renderer.scrollback_lines();
+            self.last_y = None;
+            // The newest block on screen: it stays there while short commands run below
+            // it, which is exactly the content the report says jerks.
+            self.tracked_block = self
+                .renderer
+                .rows
+                .iter()
+                .map(|row| row.block)
+                .max()
+                .unwrap_or(0);
+            self.last_block_y = None;
+            self.last_block_rows = self
+                .renderer
+                .rows
+                .iter()
+                .filter(|row| row.block == self.tracked_block)
+                .count();
+            self.excluded = false;
+        }
+
+        /// A whole command: prompt, the typed line, the run marker, its output, the exit.
+        ///
+        /// The OSC 133 markers are not decoration here — they move the session between
+        /// Input and Output, which reserves and reclaims the dock's band, which changes
+        /// the grid's row count on **every command**. That is the geometry change the feed
+        /// has to absorb, and a test that skipped the markers would not exercise it.
+        fn command(&mut self, typed: &str, output_lines: usize) {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07");
+            bytes.extend_from_slice(
+                format!("\x1b]7784;buf;{};{typed}\x07", typed.chars().count()).as_bytes(),
+            );
+            bytes.extend_from_slice(typed.as_bytes());
+            self.emit(&bytes);
+
+            let mut run = Vec::new();
+            run.extend_from_slice(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07");
+            for line in 0..output_lines {
+                run.extend_from_slice(format!("out {line}\r\n").as_bytes());
+            }
+            run.extend_from_slice(b"\x1b]133;D;0\x07");
+            self.emit(&run);
+        }
+
+        /// A window resize. `EFFECTS` §9's settle animates the rewrap from each row's own
+        /// previous position — a motion measured in row space, which this harness's
+        /// line-space measurement cannot see — so the rewrap itself is excluded and the
+        /// tracked line re-read after it.
+        fn resize(&mut self, width: f64, height: f64) {
+            self.excluded = true;
+            self.renderer.resize(width, height, 2.0);
+            self.frames(40);
+            self.reanchor();
+        }
+
+        /// Waits for the shell's own prompt, driving real frames while it comes.
+        fn wait_for_shell(&mut self) {
+            for _ in 0..400 {
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                if self
+                    .renderer
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.term().state.screen.content_rows() > 0)
+                {
+                    break;
+                }
+            }
+            self.frames(30);
+        }
+
+        /// Types into the real child and runs the frames its answer produces.
+        fn type_command(&mut self, keys: &str) {
+            let now = self.now;
+            self.renderer.send_input(keys.as_bytes(), now, false);
+            for _ in 0..120 {
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+
+        fn rows(&self) -> usize {
+            usize::from(self.renderer.layout.rows)
+        }
+
+        /// Output big enough to replace the screen. §2 degrades there by design — nothing
+        /// the eye was following is still on it — so the burst itself is excluded and what
+        /// is asserted is that everything *after* it is smooth again.
+        fn burst(&mut self, lines: usize) {
+            self.excluded = true;
+            self.command("seq", lines);
+            self.reanchor();
+        }
+
+        /// The property, stated exactly: **nothing moves unless a lift is moving it.**
+        ///
+        /// A per-frame ceiling cannot say that on its own. The lift's velocity is bounded
+        /// by the animator (`scroll::the_lift_stays_under_a_row_per_frame_up_to_its_limit`)
+        /// but the bound rises with the distance, so a cell count tight enough to catch a
+        /// teleport of two rows would fail a legitimate seventeen-row slide. What
+        /// separates the two is not how far the content went in a frame — it is whether
+        /// anything was animating it.
+        ///
+        /// [`Self::check_tight`] is the stronger form, for the scenarios whose
+        /// displacements are one or two rows.
+        fn check(&self, what: &str) {
+            assert!(
+                self.unanimated.0 < 0.5,
+                "{what}: the buffer moved {:.2} cells at t={:.2}s with no lift under it ({})",
+                self.unanimated.0,
+                self.unanimated.1,
+                self.worst_detail
+            );
+        }
+
+        /// For scenarios that only ever move the feed a row or two — where a missed lift
+        /// is itself a sub-row step and the loose ceiling would not see it.
+        fn check_tight(&self, what: &str) {
+            self.check_within(what, 0.5);
+        }
+
+        fn check_within(&self, what: &str, cap: f64) {
+            assert!(
+                self.worst_block.0 < cap,
+                "{what}: a drawn row moved {:.2} cells in one frame at t={:.2}s",
+                self.worst_block.0,
+                self.worst_block.1
+            );
+            assert!(
+                self.worst.0 < cap,
+                "{what}: the buffer moved {:.2} cells in one frame at t={:.2}s — §2's \
+                 lift did not cover the displacement ({})",
+                self.worst.0,
+                self.worst.1,
+                self.worst_detail
+            );
+        }
+    }
+
+    /// The report through a **real shell**: `git`, then `1`, `2`, `3`, `4`, `1`, `2`.
+    ///
+    /// The synthetic byte stream lands a command's output in one pump. A real `zsh` does
+    /// not: the prompt, the echo, the output and the next prompt arrive split across
+    /// however many pumps the reader thread happens to fill, each arming its own lift.
+    #[test]
+    #[ignore = "diagnostic; drives a real shell"]
+    fn probe_real_shell_git_then_short_commands() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            eprintln!("not zsh; skipping");
+            return;
+        }
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            return;
+        };
+        // Let the real prompt arrive.
+        probe.wait_for_shell();
+        probe.type_command("git\r");
+        probe.reanchor();
+        println!("--- tracking block {} ---", probe.tracked_block);
+        probe.trace = true;
+        for command in ["1\r", "2\r", "3\r", "4\r", "1\r", "2\r"] {
+            probe.type_command(command);
+        }
+        println!(
+            "worst drawn-row step {:.2} cells at t={:.2}s",
+            probe.worst_block.0, probe.worst_block.1
+        );
+    }
+
+    /// What the per-frame additions cost, in nanoseconds, against a 16.7 ms frame.
+    ///
+    /// Two things now run on every frame that did not before: `apply_scroll`, which
+    /// pushes the anchor's fill and the scroll position into the model, and
+    /// `note_feed_displacement`, which measures how far the content moved. Min-of-N
+    /// rather than the mean — the mean measures the machine's other work.
+    #[test]
+    #[ignore = "diagnostic; prints timings"]
+    fn probe_per_frame_cost() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            return;
+        };
+        let rows = probe.rows();
+        probe.burst(rows * 2);
+
+        // A batch per sample: one call is under the timer's resolution. Min of the batch
+        // means, so the machine's other work cannot make this look worse than it is.
+        const BATCH: u32 = 2_000;
+        let time = |label: &str, mut f: Box<dyn FnMut(&mut Renderer)>, probe: &mut FeedProbe| {
+            for _ in 0..BATCH {
+                f(&mut probe.renderer);
+            }
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                let start = std::time::Instant::now();
+                for _ in 0..BATCH {
+                    f(&mut probe.renderer);
+                }
+                best = best.min(start.elapsed().as_secs_f64() / f64::from(BATCH) * 1e9);
+            }
+            println!("  {label:28} {best:8.1} ns");
+        };
+
+        println!("per-frame additions, quiet terminal, {} rows:", rows);
+        time(
+            "content_origin",
+            Box::new(|r| {
+                std::hint::black_box(r.content_origin());
+            }),
+            &mut probe,
+        );
+        time(
+            "apply_scroll",
+            Box::new(|r| r.apply_scroll(1.0)),
+            &mut probe,
+        );
+        time(
+            "note_feed_displacement",
+            Box::new(|r| r.note_feed_displacement(1.0)),
+            &mut probe,
+        );
+        // Does the anchor's fill flicker? Every change re-pushes the model's view offset,
+        // which marks every row dirty and rebuilds the grid — cheap once, not per frame.
+        let mut changes = 0u32;
+        let mut previous = probe.renderer.applied_scroll_lines;
+        let before = probe.renderer.scrollback_lines();
+        probe.command("echo", 4);
+        for _ in 0..120 {
+            probe.frame();
+            if probe.renderer.applied_scroll_lines != previous {
+                changes += 1;
+                previous = probe.renderer.applied_scroll_lines;
+            }
+        }
+        println!(
+            "  view offset changed {changes}x across one command ({} -> {} lines of history)",
+            before, probe.renderer.scrollback_lines()
+        );
+
+        // What the dock's band used to cost twice per command. Measured on a scrollback
+        // worth having, because that is what the cost scales with.
+        for chunk in 0..12 {
+            let mut bytes = Vec::new();
+            for line in 0..200 {
+                bytes.extend_from_slice(
+                    format!("history line {chunk}-{line} with some text on it\r\n").as_bytes(),
+                );
+            }
+            if let Some(session) = probe.renderer.session.as_mut() {
+                session.feed_bytes(&bytes);
+            }
+            probe.frames(4);
+        }
+        let size = probe.renderer.win_size();
+        let mut best = f64::MAX;
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            if let Some(session) = probe.renderer.session.as_mut() {
+                session.resize(size, false);
+            }
+            best = best.min(start.elapsed().as_secs_f64() * 1e6);
+        }
+        println!(
+            "  one buffer rewrap            {best:8.1} us ({} lines of history)",
+            probe.renderer.scrollback_lines()
+        );
+
+        let mut frames = 0u32;
+        let start = std::time::Instant::now();
+        let mut best = std::time::Duration::from_secs(1);
+        while frames < 400 {
+            let at = std::time::Instant::now();
+            probe.frame();
+            best = best.min(at.elapsed());
+            frames += 1;
+        }
+        println!(
+            "  {:28} {:6} ns (min of {frames}, {:.1} ms total)",
+            "whole frame",
+            best.as_nanos(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /// `clear` on a real shell, with no completion list in the way to swallow the keys.
+    #[test]
+    #[ignore = "diagnostic; drives a real shell"]
+    fn probe_real_shell_clear() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            eprintln!("not zsh; skipping");
+            return;
+        }
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            return;
+        };
+        probe.wait_for_shell();
+        probe.type_command("git\r");
+        let content = |probe: &FeedProbe| {
+            probe
+                .renderer
+                .session
+                .as_ref()
+                .map_or(0, |s| s.term().state.screen.content_rows())
+        };
+        println!(
+            "after git    content {:2} history {:3.0} joins {}",
+            content(&probe),
+            probe.renderer.scrollback_lines(),
+            probe.renderer.session.as_ref().is_some_and(mt_core::Session::history_joins_screen),
+        );
+        probe.type_command("clear\r");
+        println!(
+            "after clear  content {:2} history {:3.0} joins {} anchor {:.1} rows, viewLines {}",
+            content(&probe),
+            probe.renderer.scrollback_lines(),
+            probe.renderer.session.as_ref().is_some_and(mt_core::Session::history_joins_screen),
+            f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h,
+            probe.renderer.applied_scroll_lines,
+        );
+    }
+
+    /// The completion-list report: `git`, then `git s` + Tab, then backspace it away.
+    ///
+    /// The list scrolls content into history and is then erased, which leaves the *live
+    /// screen* sparse while the buffer is not. Prints what the bottom anchor thinks.
+    #[test]
+    #[ignore = "diagnostic; drives a real shell"]
+    fn probe_completion_list_leaves_a_gap() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            eprintln!("not zsh; skipping");
+            return;
+        }
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            return;
+        };
+        probe.wait_for_shell();
+        let report = |probe: &FeedProbe, label: &str| {
+            let content = probe
+                .renderer
+                .session
+                .as_ref()
+                .map_or(0, |s| s.term().state.screen.content_rows());
+            println!(
+                "{label:24} rows {:2} content {:2} history {:3.0} anchor {:6.1} \
+                 ({:.1} rows) scrollLines {}",
+                probe.renderer.layout.rows,
+                content,
+                probe.renderer.scrollback_lines(),
+                probe.renderer.feed_anchor_shift(),
+                f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h,
+                probe.renderer.applied_scroll_lines,
+            );
+            println!(
+                "                         joins {}",
+                probe
+                    .renderer
+                    .session
+                    .as_ref()
+                    .is_some_and(mt_core::Session::history_joins_screen)
+            );
+        };
+        report(&probe, "fresh prompt");
+        probe.type_command("git\r");
+        report(&probe, "after `git`");
+        probe.reanchor();
+        probe.trace = true;
+        probe.type_command("git s");
+        probe.type_command("\t");
+        report(&probe, "after Tab");
+        println!(
+            "  worst drawn-row step through the list {:.2} cells, unanimated {:.2}",
+            probe.worst_block.0, probe.unanimated.0
+        );
+        for _ in 0..5 {
+            probe.type_command("\x7f");
+        }
+        report(&probe, "after backspaces");
+        probe.trace = true;
+        probe.type_command("clear\r");
+        report(&probe, "after clear");
+    }
+
+    /// The report's second form: `1`, `2`, `3` typed **fast**, over and over, so each
+    /// command's lift is armed while the previous one is still in flight.
+    #[test]
+    #[ignore = "diagnostic; drives a real shell"]
+    fn probe_real_shell_fast_commands() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            eprintln!("not zsh; skipping");
+            return;
+        }
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            return;
+        };
+        probe.wait_for_shell();
+        probe.type_command("git\r");
+        probe.reanchor();
+        println!("--- tracking block {} ---", probe.tracked_block);
+        probe.trace = true;
+        for _ in 0..5 {
+            for command in ["1\r", "2\r", "3\r"] {
+                let now = probe.now;
+                probe.renderer.send_input(command.as_bytes(), now, false);
+                // A fast typist: the next Return lands well inside the last lift.
+                for _ in 0..10 {
+                    probe.frame();
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+            }
+        }
+        for _ in 0..90 {
+            probe.frame();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        println!(
+            "worst drawn-row step {:.2} cells at t={:.2}s",
+            probe.worst_block.0, probe.worst_block.1
+        );
+    }
+
+    /// The report, verbatim: `git`, then `1`, `2`, `3`, `4`, `1`, `2`.
+    #[test]
+    #[ignore = "diagnostic; prints the drawn row's y per frame"]
+    fn probe_git_then_short_commands() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            return;
+        };
+        probe.burst(25);
+        println!("--- tracking block {} ---", probe.tracked_block);
+        probe.trace = true;
+        for command in ["1", "2", "3", "4", "1", "2"] {
+            probe.command(command, 1);
+        }
+        println!(
+            "worst drawn-row step {:.2} cells at t={:.2}s",
+            probe.worst_block.0, probe.worst_block.1
+        );
+    }
+
+    /// The base case: an empty terminal, one short command at a time.
+    ///
+    /// The sparse-screen bottom anchor is what holds a nearly-empty feed on the dock, and
+    /// it is a step function of an integer row count — every row of output takes a whole
+    /// cell out of it at once. The lift is what turns that into a slide.
+    #[test]
+    fn short_commands_on_an_empty_terminal_never_jump() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        for command in ["1", "2", "test"] {
+            probe.command(command, 1);
+        }
+        probe.check_tight("short commands on an empty terminal");
+    }
+
+    /// A command whose output fills more of the screen than the anchor had left.
+    #[test]
+    fn a_long_output_never_jumps() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        probe.command("git log", 8);
+        probe.check("a long output");
+    }
+
+    /// The screen full and history behind it — the anchor is spent, so every arriving row
+    /// pushes a row into history instead. The displacement is the same size; its cause is
+    /// not, which is exactly why the lift is armed from the displacement.
+    #[test]
+    fn commands_on_a_full_screen_with_history_never_jump() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let rows = probe.rows();
+        probe.burst(rows * 3);
+        assert!(probe.renderer.scrollback_lines() > 0.0, "no history was built");
+
+        for (command, lines) in [("1", 1), ("2", 1), ("build", 6), ("test", 1)] {
+            probe.command(command, lines);
+        }
+        probe.check("commands on a full screen");
+    }
+
+    /// `clear` erases the screen without touching history, so the prompt after it re-uses
+    /// lines the terminal has already reached: the high-water line does not move at all
+    /// while the feed really does. This is the case the old row-count proxy was blindest
+    /// to, and everything after a `clear` has to be as smooth as everything before it.
+    #[test]
+    fn a_clear_and_the_commands_after_it_never_jump() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let rows = probe.rows();
+        probe.burst(rows * 2);
+        probe.emit(b"\x1b[H\x1b[2J");
+        probe.reanchor();
+        for command in ["1", "2", "test"] {
+            probe.command(command, 1);
+        }
+        // The loose form: the first command after a clear refills the anchor's whole gap,
+        // which is a real multi-row lift rather than the row-or-two the strict cap is for.
+        probe.check("after a clear");
+    }
+
+    /// §5's anchor, in the three shapes a sparse live screen comes in.
+    ///
+    /// The reported bug and its mirror image: a completion list scrolls the screen into
+    /// history and is then erased, leaving seven rows over a deep buffer. Holding the
+    /// whole gap blank pins those seven on the dock under half a window of nothing, and
+    /// makes the wheel feel dead because the blank is the first thing a scroll spends.
+    /// Dropping the gap floats them at the top with the blank *under* them, which is the
+    /// same complaint upside down. History fills it — except where the user asked for a
+    /// blank feed.
+    #[test]
+    fn the_anchor_fills_with_history_but_not_after_a_clear() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let rows = probe.rows();
+
+        // A session that has never scrolled sits on the dock, gap and all. §5's case.
+        let gap = f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h;
+        assert!(
+            gap > f64::from(rows as u16) - 4.0,
+            "a fresh session lost §5's anchor: {gap:.1} rows"
+        );
+
+        // Fill the screen and push a good deal into history.
+        probe.burst(rows * 3);
+        assert_eq!(
+            probe.renderer.feed_anchor_shift(),
+            0.0,
+            "a full screen should hold no gap at all"
+        );
+
+        // A completion list closing: erase everything below a row partway down, which is
+        // what leaves the live screen sparse over a buffer that is not.
+        probe.emit(format!("\x1b[{};1H\x1b[J", rows / 3).as_bytes());
+        assert_eq!(
+            probe.renderer.feed_anchor_shift(),
+            0.0,
+            "the gap was left blank while history could have filled it"
+        );
+        assert!(
+            probe.renderer.applied_scroll_lines > 0,
+            "no history was pulled in to fill the gap"
+        );
+
+        // `clear` is the opposite instruction: the blank is the point.
+        probe.emit(b"\x1b[H\x1b[2J");
+        assert_eq!(
+            probe.renderer.applied_scroll_lines, 0,
+            "`clear` put the history it was asked to hide straight back on screen"
+        );
+        let gap = f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h;
+        assert!(
+            gap > f64::from(rows as u16) - 4.0,
+            "`clear` left the feed floating instead of on the dock: {gap:.1} rows"
+        );
+    }
+
+    /// A resize on an empty viewport, then the same commands.
+    #[test]
+    fn a_resize_with_an_empty_viewport_never_jumps() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        probe.resize(1100.0, 1300.0);
+        for command in ["1", "2"] {
+            probe.command(command, 1);
+        }
+        probe.check_tight("after a resize with an empty viewport");
+    }
+
+    /// The reported scenario: a long output, a resize, then short commands.
+    ///
+    /// Measured before the fix, on a real shell: the buffer teleported **4.00 cells** on
+    /// each short command, and 4.30 on one where the anchor moved the other way. §2's lift
+    /// was armed from the terminal's high-water line and the anchor's row count — two
+    /// proxies, neither of which is the displacement.
+    #[test]
+    fn a_resize_after_a_long_output_then_short_commands_never_jumps() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let rows = probe.rows();
+        probe.burst(rows * 2);
+        probe.resize(1100.0, 1200.0);
+        for command in ["1", "2", "test"] {
+            probe.command(command, 1);
+        }
+        probe.check_tight("a resize after a long output");
+    }
+
+    /// Growing the window is the other direction: rows appear, the anchor takes them back
+    /// and the feed is pushed *down*. A lift that could only ever slide upward left this
+    /// as a teleport.
+    #[test]
+    fn a_window_that_grows_never_jumps() {
+        let Some(mut probe) = FeedProbe::new(1000.0, 900.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        probe.command("seq", 6);
+        probe.resize(1400.0, 1500.0);
+        for command in ["1", "2"] {
+            probe.command(command, 1);
+        }
+        probe.check("a window that grows");
+    }
+
+    /// The find panel is chrome over the grid, and `⌘F` must not move the feed under it.
+    #[test]
+    fn opening_and_closing_find_never_jumps() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        probe.command("seq", 6);
+        probe.reanchor();
+
+        let now = probe.now;
+        probe.renderer.toggle_overlay(overlay::Kind::Find, now);
+        probe.frames(30);
+        let dump = |probe: &FeedProbe, label: &str| {
+            println!(
+                "{label:12} rows {:2} origin {:8.1} anchor {:6.1} shift {:6.1} history {:3.0} \
+                 lines {} rowsLen {}",
+                probe.renderer.layout.rows,
+                probe.renderer.content_origin(),
+                probe.renderer.feed_anchor_shift(),
+                probe.renderer.scroll_shift,
+                probe.renderer.scrollback_lines(),
+                probe.renderer.applied_scroll_lines,
+                probe.renderer.rows.len(),
+            );
+            println!(
+                "             row0.y {:.1} tracked.y {:?} focus {} hidden {}",
+                probe.renderer.rows.first().map_or(0.0, |r| f64::from(r.y)),
+                probe
+                    .renderer
+                    .rows
+                    .iter()
+                    .rfind(|r| r.block == probe.tracked_block)
+                    .map(|r| r.y),
+                probe.renderer.overlay_has_focus(),
+                probe.renderer.rows.iter().filter(|r| r.packed & row_flags::FOLD_ALPHA_MASK == 0).count(),
+            );
+        };
+        dump(&probe, "before find");
+        let now = probe.now;
+        probe.renderer.toggle_overlay(overlay::Kind::Find, now);
+        probe.frames(30);
+        probe.command("1", 1);
+        probe.check("opening and closing find");
+    }
+
+    /// Output arriving while the user is **scrolled back** must not move what they are
+    /// reading — by a jerk or by a slide. `follow_history` exists to hold that content
+    /// perfectly still, and §2's lift is a live-bottom behaviour.
+    ///
+    /// Measured: the displacement here already comes out as zero on its own, because
+    /// `follow_history` moves the viewport by exactly what history gained and the two
+    /// cancel inside `content_origin`. The guard on the arming is belt to that brace —
+    /// this test pins the behaviour the user cares about, not the guard.
+    #[test]
+    fn output_while_scrolled_back_never_moves_the_page() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        let rows = probe.rows();
+        probe.burst(rows * 3);
+
+        // Back into history, well clear of the live bottom.
+        let now = probe.now;
+        probe.renderer.scroll_drag(12.0, now);
+        probe.frames(20);
+        assert!(
+            !probe.renderer.scroll.is_at_bottom(),
+            "the view never left the bottom"
+        );
+        probe.reanchor();
+        let anchored_at = probe.renderer.absolute_line_y(probe.tracked);
+
+        for (command, lines) in [("1", 1), ("2", 3)] {
+            probe.command(command, lines);
+        }
+
+        let moved = (probe.renderer.absolute_line_y(probe.tracked) - anchored_at).abs()
+            / probe.renderer.layout.cell_h;
+        assert!(
+            moved < 0.02,
+            "output moved the page being read by {moved:.2} cells"
+        );
+        probe.check_tight("output while scrolled back");
+    }
+
+    /// A history suggestion is shell state drawn in the dock, and long ones wrap the
+    /// editor across rows: the live input span grows, the anchor gives rows up, and the
+    /// feed moves without a single line of output arriving.
+    #[test]
+    fn suggestions_long_and_short_never_jump() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        // The prelude's own arrival is not what this scenario is about.
+        probe.burst(6);
+
+        probe.emit(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07");
+        for typed in ["g", "gi", "git c", "git commit --amend --no-edit --allow-empty"] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(
+                format!("\x1b]7784;buf;{};{typed}\x07", typed.chars().count()).as_bytes(),
+            );
+            bytes.extend_from_slice(b"\r\x1b[K");
+            bytes.extend_from_slice(typed.as_bytes());
+            probe.emit(&bytes);
+        }
+        // The loose ceiling, not the strict one: a suggestion long enough to wrap puts the
+        // editor on a second row, so the feed genuinely moves two rows and its curve peaks
+        // where a two-row lift peaks. `scroll::the_lift_stays_under_a_row_per_frame_up_to_
+        // its_limit` is what bounds that; here the question is only whether anything moves
+        // that the lift did not produce.
+        probe.check("typing with suggestions");
+    }
+
+    impl Renderer {
+        /// Where an absolute line of the buffer sits on screen, device pixels.
+        ///
+        /// The one quantity a "does the feed move smoothly" question is actually about: a
+        /// line's y is its distance from the first visible line, plus the two offsets the
+        /// renderer adds to every row — the scroll animator's sub-line shift (which
+        /// carries §2's feed lift) and the sparse-screen bottom anchor. A frame-to-frame
+        /// jump in this is content teleporting, whatever produced it.
+        fn absolute_line_y(&self, line: f64) -> f64 {
+            let visible_index = line - self.scrollback_lines() + self.applied_scroll_lines as f64;
+            visible_index * self.layout.cell_h
+                + self.scroll_shift
+                + f64::from(self.feed_anchor_shift())
+        }
+    }
+
+    /// §1.2: "Cap concurrency at 8 live cells."
+    ///
+    /// Not one: with a single slot every keystroke cut the previous glyph's entrance off
+    /// mid-flight, and two variants were unreachable by construction — `Heat`'s warmth
+    /// "decays along the line, so the line carries its own recency gradient", and
+    /// `Extrude`'s "overlapping instances stack into a smooth extrusion". Both are made
+    /// of several live entrances at once.
+    #[test]
+    fn eight_typed_glyphs_animate_at_once() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(b"\x1b]133;A\x07", 0);
+        renderer.motion.keypress = variants::Keypress::Extrude;
+        renderer.session = Some(session);
+
+        let type_out = |renderer: &mut Renderer, text: &str| {
+            let report =
+                format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
+            renderer
+                .session
+                .as_mut()
+                .unwrap()
+                .term_mut()
+                .advance(&report, 0);
+            renderer.diff_dock_text();
+        };
+
+        // A word, one key at a time.
+        for n in 1..="cargo".len() {
+            type_out(&mut renderer, &"cargo"[..n]);
+        }
+        let live: Vec<usize> = renderer.dock_typed.iter().map(|(at, _)| *at).collect();
+        assert_eq!(
+            live,
+            vec![0, 1, 2, 3, 4],
+            "each key cancelled the entrance before it"
+        );
+
+        // Past the cap the oldest is dropped, never the newest — a key must land at the
+        // head of the queue whatever else is still in flight.
+        for n in 6..="cargo build".len() {
+            type_out(&mut renderer, &"cargo build"[..n]);
+        }
+        assert_eq!(renderer.dock_typed.len(), MAX_LIVE_KEYPRESS);
+        assert_eq!(
+            renderer.dock_typed.last().map(|(at, _)| *at),
+            Some("cargo build".len() - 1)
+        );
+
+        // Typing into the middle moves the characters after the caret along, and an
+        // entrance belongs to its character rather than to the offset it started at.
+        let before: Vec<usize> = renderer.dock_typed.iter().map(|(at, _)| *at).collect();
+        type_out(&mut renderer, "cargoX build");
+        let after: Vec<usize> = renderer.dock_typed.iter().map(|(at, _)| *at).collect();
+        // The oldest is dropped to make room, everything at or past the caret shifts by
+        // one, and the new character goes on the end.
+        let mut expected: Vec<usize> = before[1..]
+            .iter()
+            .map(|at| if *at >= 5 { at + 1 } else { *at })
+            .collect();
+        expected.push(5);
+        assert_eq!(after, expected, "a live entrance did not follow its glyph");
+    }
+
     /// §6: one character arriving is a keypress and echoes; a run arriving is a paste
     /// and does not; and a space never echoes, because a blank duplicate expanding out
     /// of nothing is a flicker with no glyph in it.
@@ -6834,7 +8586,8 @@ mod tests {
                 .term_mut()
                 .advance(&report(after), 0);
             renderer.diff_dock_text();
-            Some((renderer.dock_echo, renderer.dock_typed))
+            let typed: Vec<usize> = renderer.dock_typed.iter().map(|(at, _)| *at).collect();
+            Some((renderer.dock_echo, typed))
         };
 
         let Some(one) = echo(variants::Keypress::Rise, "ec", "ech") else {
@@ -6844,7 +8597,7 @@ mod tests {
         // Eight of the nine animate the glyph itself, so the entrance is what is armed.
         assert_eq!(
             one,
-            (None, Some(2)),
+            (None, vec![2]),
             "a typed character must take §4's entrance"
         );
 
@@ -6852,16 +8605,16 @@ mod tests {
         // being explicit that the character lands in the same frame as the key.
         assert_eq!(
             echo(variants::Keypress::Echo, "ec", "ech").unwrap(),
-            (Some('h'), None)
+            (Some('h'), vec![])
         );
 
         // Inserted into the middle, not only appended: `ec|h|o`.
         assert_eq!(
             echo(variants::Keypress::Rise, "eco", "echo").unwrap().1,
-            Some(2)
+            vec![2]
         );
 
-        let none = (None, None);
+        let none = (None, Vec::new());
         assert_eq!(
             echo(variants::Keypress::Echo, "echo", "echo ").unwrap(),
             none,
@@ -6925,7 +8678,7 @@ mod tests {
             .term_mut()
             .advance(&report("echo h"), 0);
         renderer.diff_dock_text();
-        assert_eq!(renderer.dock_removed, vec![('i', 6)]);
+        assert_eq!(renderer.dock_removed, vec![('i', 6.0)]);
         renderer.input_decay.arm(1.0);
         // Set explicitly, not inherited. `Renderer::new` reads the settings file, so a
         // developer who has turned decay off in the app made this test fail on their
@@ -7074,12 +8827,12 @@ mod tests {
             eprintln!("no Metal device or no shell; skipping");
             return;
         };
-        assert_eq!(one, vec![('i', 6)], "one Backspace scatters one character");
+        assert_eq!(one, vec![('i', 6.0)], "one Backspace scatters one character");
 
         // `Ctrl+W` over a short word is still an edit.
         assert_eq!(
             removed("echo hi", "echo ").unwrap(),
-            vec![('h', 5), ('i', 6)]
+            vec![('h', 5.0), ('i', 6.0)]
         );
 
         // `↑` through history replaces the line. Detonating a recalled command into
@@ -7258,6 +9011,10 @@ mod tests {
             history > 2.0,
             "the setup produced no history to scroll into"
         );
+        // The setup ends in `clear`, so the history behind the screen is history the user
+        // asked to be rid of: it does not fill the gap, and §5's blank is correct here.
+        // What this test is about is that a scroll back through it *spends* that blank
+        // continuously rather than dropping it in one frame.
         let gap = f64::from(renderer.feed_anchor_shift());
         assert!(gap > 2.0 * cell, "the setup left no anchor gap to spend");
 
@@ -7296,6 +9053,83 @@ mod tests {
             if renderer.applied_scroll_lines >= usize::from(renderer.layout.rows) {
                 break;
             }
+        }
+        assert!(
+            moved_while_gapped < 1.0,
+            "the feed drifted {moved_while_gapped:.1} px while the anchor still had gap to spend"
+        );
+    }
+
+    /// The other half of the anchor, which the test above no longer reaches: a sparse
+    /// screen whose scrollback is only a line or two keeps its gap, and a scroll back
+    /// through it has to *spend* that gap continuously rather than drop it in one frame.
+    ///
+    /// This is the case §5 is actually about — a session that has barely started, where a
+    /// transient list once pushed a line into history — and switching the anchor off the
+    /// moment the view left the bottom threw the feed a whole window's height in a frame.
+    #[test]
+    fn a_shallow_scrollback_keeps_its_anchor_and_spends_it_smoothly() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // Just past a screenful, so a couple of lines are in history and the live screen
+        // is still nearly empty after the clear.
+        let mut setup = String::from("]133;A$ ]133;B");
+        for line in 0..usize::from(renderer.layout.rows) + 2 {
+            setup.push_str(&format!("
+line {line}"));
+        }
+        setup.push_str("[2J[H]133;A$ ]133;Bok");
+        session.term_mut().advance(setup.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+
+        let cell = renderer.layout.cell_h;
+        let history = renderer.scrollback_lines();
+        assert!((1.0..8.0).contains(&history), "history was {history}, not shallow");
+        let gap = f64::from(renderer.feed_anchor_shift());
+        assert!(
+            gap > 2.0 * cell,
+            "a shallow scrollback lost §5's anchor entirely"
+        );
+
+        let live_y = |renderer: &Renderer| {
+            let row = renderer
+                .applied_scroll_lines
+                .min(renderer.rows.len().saturating_sub(1));
+            f64::from(renderer.rows[row].y)
+        };
+        const STEP: f64 = 0.25;
+        let mut previous = live_y(&renderer);
+        let mut moved_while_gapped = 0.0f64;
+        for _ in 0..40 {
+            let gap_before = f64::from(renderer.feed_anchor_shift());
+            renderer.scroll.drag(STEP, history);
+            renderer.apply_scroll(1.0);
+            if renderer.grid_dirty {
+                renderer.refresh_row_infos();
+                renderer.grid_dirty = false;
+            }
+            let y = live_y(&renderer);
+            assert!(
+                (y - previous).abs() <= STEP * cell + 1.0,
+                "the feed jumped {:.1} px in one {STEP}-line step",
+                y - previous
+            );
+            if gap_before > STEP * cell {
+                moved_while_gapped += (y - previous).abs();
+            }
+            previous = y;
         }
         assert!(
             moved_while_gapped < 1.0,
@@ -7478,10 +9312,14 @@ mod tests {
             return;
         }
         let mut now = 0.0;
+        // Real frames, not just pumps: §2's lift is armed once per frame, from how far the
+        // content moved since the last one, because output is not the only thing that
+        // displaces the buffer. A driver that only pumps never arms it.
         let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
             for _ in 0..400 {
                 *now += 0.01;
                 renderer.poll_session(*now);
+                renderer.prepare_frame(*now, 0.01);
                 if until(renderer) {
                     return true;
                 }
@@ -7547,10 +9385,13 @@ mod tests {
             "the setup no longer re-uses lines below the high-water mark, so this test \
              is not exercising what it is about"
         );
-        assert!(
-            renderer.feed_anchor_shift() < gap_before,
-            "the anchor did not give up any rows, so there was no lift to animate"
-        );
+        // Deliberately not asserted on the anchor giving rows up. It used to be the only
+        // thing that moved the feed here, and the assertion stood in for the lift — but
+        // the anchor is now bounded by the history behind it, so after a `clear` over a
+        // real scrollback there is no gap to give up and the displacement comes from the
+        // lines themselves. What has to hold either way is the last line: the feed moved,
+        // and something animated it.
+        let _ = gap_before;
         assert!(
             renderer.scroll.feed_offset() > 0.0,
             "the feed moved with no animation under it: the rows already on screen stepped"

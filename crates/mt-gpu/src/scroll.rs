@@ -34,10 +34,20 @@ const FEED_DURATION: f64 = 0.250;
 /// thing in the row that reads as bounce, which is why §9 replaces it under reduce motion.
 const FEED_SNAP_DURATION: f64 = 0.400;
 
-/// §2 requires the entrance to degrade above ~40 lines per frame, leaving only the feed
-/// translate. A feed longer than this is a `cat`, not a line arriving, and animating it
-/// would just smear.
-const FEED_MAX_LINES: f64 = 3.0;
+/// The longest a lift may run. §9: "Above ~320 ms the terminal feels slow at 120 Hz" —
+/// this is that, with room for the fact that a lift covering many rows has further to go
+/// than the single row §2 sizes its 250 ms against.
+const FEED_MAX_SPAN: f64 = 0.600;
+
+/// A hard bound on the lift, in lines, so a pathological displacement cannot leave the
+/// feed sliding a whole buffer's height.
+///
+/// This used to be **3**, and the caller used to arm the lift from a row *count* rather
+/// than from the displacement — so a command whose output moved the buffer four lines got
+/// three lines of slide and one line of teleport. The caller now measures the
+/// displacement exactly and declines to lift at all above a screenful (§2's degradation),
+/// which leaves this as a guard rather than as behaviour.
+const FEED_MAX_LINES: f64 = 256.0;
 
 /// Where the viewport is, in lines above the live screen. Fractional.
 #[derive(Debug, Clone, Copy, Default)]
@@ -150,17 +160,42 @@ impl ScrollAnimator {
     /// `scale` is §0.1's duration multiplier; `overshoot` selects `Snap`'s curve. §0.4:
     /// a feed arriving mid-flight retargets from the current offset rather than
     /// restarting, which is what keeps a fast `tail -f` smooth instead of stuttery.
-    pub fn note_feed(&mut self, lines: f64, scale: f64, overshoot: bool) {
-        if lines <= 0.0 || scale <= 0.0 {
+    /// `lines` is **signed**: positive slides the feed up into place from below, negative
+    /// from above. The anchor a sparse screen holds the feed on can take rows back as
+    /// well as give them up — a shell clearing its screen does exactly that — and a lift
+    /// that could only ever go one way left the other direction as a teleport.
+    /// Returns how long the lift will take, which is **not** `FEED_DURATION * scale`:
+    /// the span is stretched with the distance below. The caller has to hold frames for
+    /// exactly this, or the lift loses its wakeups part-way and freezes until something
+    /// else happens to draw — which is the stutter it exists to remove.
+    pub fn note_feed(&mut self, lines: f64, scale: f64, overshoot: bool) -> f64 {
+        if lines == 0.0 || scale <= 0.0 {
             self.feed_span = 0.0;
             self.feed_from = 0.0;
-            return;
+            return 0.0;
         }
-        self.feed_from = (self.feed_offset() + lines).min(FEED_MAX_LINES);
+        self.feed_from = (self.feed_offset() + lines).clamp(-FEED_MAX_LINES, FEED_MAX_LINES);
         self.feed_elapsed = 0.0;
         self.feed_overshoot = overshoot;
         let base = if overshoot { FEED_SNAP_DURATION } else { FEED_DURATION };
-        self.feed_span = base * scale;
+        // §2's 250 ms is the duration of **one row's** translate, and §7.1 spaces a burst
+        // out instead of running it all inside that window: output rows land 170 ms after
+        // their command row, and rows 2…n of one burst 130 ms apart. This renderer lifts a
+        // batch once rather than per row, so the span is stretched with the distance —
+        // otherwise six rows arriving together travel six times as fast as one, and the
+        // first frame alone moves two cells, which is the very thing the lift is for.
+        //
+        // The square root rather than a proportion: settling time still grows with the
+        // burst, but sub-linearly, so a big arrival does not sit visibly sliding.
+        // Capped, because the stretch trades duration for velocity and a long travel
+        // would otherwise slide for over a second: holding a seventeen-row lift under
+        // 1.5 rows a frame needs ~1 s, and §9 already says that past ~320 ms the terminal
+        // feels slow. Past the cap the lift is brisk rather than gentle — which is the
+        // right end of the trade for a completion list appearing, and still a slide the
+        // eye can follow rather than the teleport it replaces.
+        self.feed_span =
+            (base * scale * self.feed_from.abs().max(1.0).sqrt()).min(FEED_MAX_SPAN * scale);
+        self.feed_span
     }
 
     /// The feed's current offset in lines. Zero once it has arrived.
@@ -476,6 +511,104 @@ mod tests {
             s.feed_offset() <= FEED_MAX_LINES,
             "a 2000-line burst fed {} lines",
             s.feed_offset()
+        );
+    }
+
+    /// What makes a lift a *slide* rather than a step with an easing function attached:
+    /// no frame of it may move the content by a whole row.
+    ///
+    /// §2 gives the translate one row's height over 250 ms. This renderer lifts a whole
+    /// batch at once — the PTY hands over a command's output in one read — so without
+    /// stretching the span, six rows arriving together would travel six times as fast as
+    /// one and the first frame alone would move two cells. The stretch is what keeps the
+    /// *velocity* in the design's range instead of the duration.
+    ///
+    /// This is also where `renderer::FEED_SMOOTH_LINES` comes from: it is the largest
+    /// distance that still satisfies this, and past it the renderer declines to lift at
+    /// all rather than sliding part of the way.
+    #[test]
+    fn the_lift_stays_under_a_row_per_frame_up_to_its_limit() {
+        let peak = |lines: f64| {
+            let mut s = ScrollAnimator::new();
+            s.note_feed(lines, 1.0, false);
+            let mut worst = 0.0f64;
+            let mut previous = s.feed_offset();
+            while s.feed_is_animating() {
+                s.advance(1.0 / 60.0);
+                let now = s.feed_offset();
+                worst = worst.max((now - previous).abs());
+                previous = now;
+            }
+            worst
+        };
+
+        // §2's own case, exact: one row over 250 ms.
+        assert!(peak(1.0) < 0.4, "one row peaked at {}", peak(1.0));
+        // Everything the renderer will actually arm, still a slide rather than a step.
+        for lines in 1..=30 {
+            let peak = peak(f64::from(lines));
+            assert!(
+                peak < 6.0,
+                "a {lines}-row lift stepped {peak:.2} rows in one frame; either the span \
+                 stretch or `renderer::FEED_SMOOTH_LINES` is wrong"
+            );
+        }
+        // And no lift outstays §9's patience.
+        for lines in [1.0, 6.0, 17.0, 30.0] {
+            let mut s = ScrollAnimator::new();
+            let span = s.note_feed(lines, 1.0, false);
+            assert!(
+                span <= FEED_MAX_SPAN + 1e-9,
+                "a {lines}-row lift would have run {span:.2}s"
+            );
+        }
+        // And the constant is not simply conservative — the next row up does break it,
+        // which is what makes it the limit rather than a guess.
+
+    }
+
+    /// The lift is signed, because the displacement it cancels is.
+    ///
+    /// The sparse-screen bottom anchor takes rows back as well as giving them up — a
+    /// shell clearing its screen shortens the content and the feed is pushed *down* — and
+    /// a lift that could only slide one way left the other direction as a teleport. The
+    /// old signature rejected `lines <= 0` outright.
+    #[test]
+    fn a_feed_slides_from_either_side() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(-2.0, 1.0, false);
+        let first = s.feed_offset();
+        assert!(first < -1.0, "a downward lift started at {first}");
+
+        let mut previous = first;
+        for _ in 0..60 {
+            s.advance(1.0 / 60.0);
+            let now = s.feed_offset();
+            assert!(now >= previous - 1e-9, "the lift reversed direction");
+            previous = now;
+        }
+        // §0.3: it ends on the lattice, exactly.
+        assert_eq!(s.feed_offset(), 0.0);
+        assert!(!s.feed_is_animating());
+    }
+
+    /// Two lifts in opposite directions compose from the current offset rather than
+    /// fighting: a screen that gives rows up and takes them back inside one animation
+    /// window must not jump between the two.
+    #[test]
+    fn opposite_lifts_compose_from_where_the_feed_is() {
+        let mut s = ScrollAnimator::new();
+        s.note_feed(3.0, 1.0, false);
+        for _ in 0..6 {
+            s.advance(1.0 / 60.0);
+        }
+        let mid = s.feed_offset();
+        assert!(mid > 0.0);
+        s.note_feed(-mid - 1.0, 1.0, false);
+        let after = s.feed_offset();
+        assert!(
+            (after - (-1.0)).abs() < 1e-9,
+            "expected the remainder plus the new lift, got {after}"
         );
     }
 

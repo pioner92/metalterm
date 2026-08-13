@@ -53,11 +53,15 @@ pub struct Dock<'a> {
     /// keystroke that inserted exactly one character — a paste is not a keypress, and §6
     /// gives a space no echo.
     pub echo: Option<char>,
-    /// Where that character sits in the full buffer, for §4's entrance. `draw` resolves
-    /// it against the visible window; keeping it absolute is what lets the renderer use
-    /// the edit report's index directly. Separate from `echo` because `Echo` is one
-    /// variant of nine and the other eight animate the glyph itself.
-    pub typed: Option<usize>,
+    /// The characters still arriving and their births, as `(index in the full buffer,
+    /// birth)`, oldest first. `draw` resolves the indices against the visible window;
+    /// keeping them absolute is what lets the renderer use the edit report's own.
+    ///
+    /// A set rather than one, because §1.2 caps concurrency at eight — at typing speed
+    /// several entrances overlap, and `Heat`'s recency gradient along the line is made of
+    /// exactly that overlap. Separate from `echo` because `Echo` is one variant of ten
+    /// and the other eight animate the glyph itself.
+    pub typed: &'a [(usize, u32)],
     /// Whether §3's commit flight is still in the air. The dock clears the instant it
     /// starts, so without this the hint flashes in under the command that is still
     /// flying out of the dock.
@@ -117,6 +121,11 @@ fn window(text: &str, cursor: usize, budget: f64) -> (std::ops::Range<usize>, f6
 fn split_at_char(run: &str, at: usize) -> Option<(&str, char, &str)> {
     let (byte, ch) = run.char_indices().nth(at)?;
     Some((&run[..byte], ch, &run[byte + ch.len_utf8()..]))
+}
+
+/// The byte offset of the `nth` character, or the run's end when it is past it.
+fn byte_of(run: &str, nth: usize) -> usize {
+    run.char_indices().nth(nth).map_or(run.len(), |(byte, _)| byte)
 }
 
 /// Where the command text starts, relative to `rect` — the pen the caret and the
@@ -185,6 +194,13 @@ pub struct DockGeometry {
     /// shared `Cursor` travels through, so the dock's caret takes §5's variant exactly as
     /// the grid's does.
     pub caret_cells: f64,
+    /// What [`window`] dropped off the front, in cells.
+    ///
+    /// A buffer longer than the dock is wide scrolls, and everything drawn is offset by
+    /// this. An effect that has to land on a character the dock drew — `DECAY.md`'s
+    /// scatter, which is placed from the character's offset in the *buffer* — is wrong by
+    /// exactly this much without it, and on a long line that is off the end of the row.
+    pub hidden_cells: f64,
     /// The atlas size class the command text was drawn in — the one an effect that
     /// scatters those same characters has to look them up in.
     pub face_set: u8,
@@ -243,26 +259,52 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let run = &flat[visible.clone()];
     let hidden_chars = flat[..visible.start].chars().count();
 
-    // §4 runs on the character that just landed, and on nothing else — the rest of the
-    // line settled long ago. So the run is split around it: everything before, the
-    // character itself carrying the entrance, everything after. Three runs at most, on
-    // one line of chrome.
-    match model
-        .typed
-        .and_then(|at| at.checked_sub(hidden_chars))
-        .and_then(|at| split_at_char(run, at))
-    {
-        Some((head, ch, tail)) => {
-            let mut x = text_x;
-            x += kit.text(head, [x, text_y], text_pt, TEXT_WEIGHT, fg);
+    // §4 runs on the characters still arriving, and on nothing else — the rest of the
+    // line settled long ago. So the run is split around them: the settled text between
+    // two of them is one call, each arriving character is its own, carrying its own
+    // birth. At most eight are ever live (§1.2), so this is at most seventeen runs on one
+    // line of chrome, and one run on a line nobody is typing into.
+    let mut arriving: [usize; 8] = [0; 8];
+    let mut count = 0;
+    for (at, _) in model.typed {
+        let Some(at) = at.checked_sub(hidden_chars) else {
+            continue;
+        };
+        if count < arriving.len() && run.chars().nth(at).is_some() {
+            arriving[count] = at;
+            count += 1;
+        }
+    }
+    // In column order, so the walk below never has to go back.
+    arriving[..count].sort_unstable();
+
+    if count == 0 {
+        kit.text(run, [text_x, text_y], text_pt, TEXT_WEIGHT, fg);
+    } else {
+        let mut x = text_x;
+        let mut drawn = 0usize;
+        for slot in 0..count {
+            let at = arriving[slot];
+            if slot > 0 && at == arriving[slot - 1] {
+                continue;
+            }
+            let Some((head, ch, _)) = split_at_char(run, at) else {
+                continue;
+            };
+            // Everything settled between the last arriving character and this one.
+            let settled = &head[byte_of(run, drawn)..];
+            x += kit.text(settled, [x, text_y], text_pt, TEXT_WEIGHT, fg);
             let mut buffer = [0u8; 4];
-            let typed = ch.encode_utf8(&mut buffer);
-            x += kit.text_typed(typed, [x, text_y], text_pt, TEXT_WEIGHT, fg, model.now_ms);
-            kit.text(tail, [x, text_y], text_pt, TEXT_WEIGHT, fg);
+            let birth = model
+                .typed
+                .iter()
+                .find(|(index, _)| index.checked_sub(hidden_chars) == Some(at))
+                .map_or(model.now_ms, |(_, birth)| *birth);
+            let glyph = ch.encode_utf8(&mut buffer);
+            x += kit.text_typed(glyph, [x, text_y], text_pt, TEXT_WEIGHT, fg, birth);
+            drawn = at + 1;
         }
-        None => {
-            kit.text(run, [text_x, text_y], text_pt, TEXT_WEIGHT, fg);
-        }
+        kit.text(&run[byte_of(run, drawn)..], [x, text_y], text_pt, TEXT_WEIGHT, fg);
     }
 
     // History completion is shell state, not terminal output. Draw only a suffix at the
@@ -316,6 +358,10 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
 
     DockGeometry {
         caret_cells: caret,
+        hidden_cells: flat[..visible.start]
+            .chars()
+            .map(|ch| f64::from(char_width(ch)))
+            .sum(),
         text_x,
         baseline: text_y,
         cell,
@@ -673,7 +719,7 @@ mod tests {
                 &Dock {
                     command: &command,
                     cursor: command.chars().count(),
-                    typed: Some(command.chars().count() - 1),
+                    typed: &[(command.chars().count() - 1, 91)],
                     now_ms: 91,
                     ..Dock::default()
                 },
