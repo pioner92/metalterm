@@ -445,10 +445,62 @@ fn appcast() -> Result<(), String> {
     let _ = fs::remove_file(&ready);
     fs::rename(&staged, &ready).map_err(|e| format!("moving the dmg out of the checkout: {e}"))?;
 
+    update_site_download(&archives, &ready)?;
+
     println!("xtask: appcast updated in {}", archives.display());
     println!("  1. upload {} to the `downloads` release on metalterm-site", ready.display());
-    println!("  2. commit appcast.xml — the dmg is no longer in the checkout");
+    println!("  2. commit appcast.xml and index.html — the dmg is no longer in the checkout");
     Ok(())
+}
+
+/// Keeps the site's download button pointing at the file that was just published.
+///
+/// The filename carries the version, so every release changes both the URL and the size. A
+/// button edited by hand is the one somebody forgets on the release cut at midnight, and
+/// the failure is silent in the worst way: the page goes on offering a build that is no
+/// longer newest, and once the old dmg is pruned, one that is no longer there at all.
+///
+/// A missing `index.html` is fine — the directory is allowed to be a bare feed host. A
+/// missing *marker* inside an `index.html` that does exist is not: a redesign that drops
+/// them should fail here, loudly, rather than quietly leave the page stale.
+fn update_site_download(archives: &Path, dmg: &Path) -> Result<(), String> {
+    let page = archives.join("index.html");
+    if !page.is_file() {
+        return Ok(());
+    }
+    let name = dmg.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let bytes = fs::metadata(dmg).map_err(|e| format!("sizing the dmg: {e}"))?.len();
+    let facts = format!("{name} · {:.1} MB", bytes as f64 / (1024.0 * 1024.0));
+
+    let html = fs::read_to_string(&page).map_err(|e| format!("reading {}: {e}", page.display()))?;
+    let html = replace_between(&html, &format!("href=\"{DOWNLOAD_URL_PREFIX}"), "\"", &name, &page)?;
+    let html = replace_between(&html, "<span id=\"dlFacts\">", "</span>", &facts, &page)?;
+    fs::write(&page, html).map_err(|e| format!("writing {}: {e}", page.display()))?;
+    println!("xtask: site download button now offers {facts}");
+    Ok(())
+}
+
+/// Replaces the text between the first `open` and the `close` that follows it.
+///
+/// Deliberately not a regex over HTML. Both markers are ones this repo put in the page and
+/// can rely on, and anchoring on them means a match is either exact or absent — there is no
+/// third outcome where a pattern matches the wrong element and rewrites something else.
+fn replace_between(
+    html: &str,
+    open: &str,
+    close: &str,
+    value: &str,
+    page: &Path,
+) -> Result<String, String> {
+    let start = html
+        .find(open)
+        .ok_or_else(|| format!("{} has no `{open}` to update", page.display()))?
+        + open.len();
+    let end = start
+        + html[start..]
+            .find(close)
+            .ok_or_else(|| format!("{} has `{open}` with no closing `{close}`", page.display()))?;
+    Ok(format!("{}{value}{}", &html[..start], &html[end..]))
 }
 
 /// Refuses to publish a build that cannot be traced back to a commit.
@@ -798,4 +850,54 @@ fn sparkle_keys() -> String {
              <key>SUPublicEDKey</key><string>{SPARKLE_PUBLIC_KEY}</string>\n\
              <key>SUEnableAutomaticChecks</key><true/>\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exact shape the site carries, rewritten twice — once for the versioned URL and
+    /// once for the facts under the button.
+    ///
+    /// Worth a test rather than trust: this edits a file in another repository that nobody
+    /// reviews afterwards, and string surgery that silently matches the wrong span would
+    /// corrupt the page in a way only a visitor would notice.
+    #[test]
+    fn the_download_markers_are_rewritten_in_place() {
+        let page = Path::new("index.html");
+        let html = format!(
+            "<a href=\"{DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" id=\"downloadCta\" download>x</a>\
+             <span id=\"dlFacts\">Metalterm-0.1.0.dmg · 2.5 MB</span>"
+        );
+
+        let out = replace_between(
+            &html,
+            &format!("href=\"{DOWNLOAD_URL_PREFIX}"),
+            "\"",
+            "Metalterm-0.2.0.dmg",
+            page,
+        )
+        .expect("the href marker");
+        let out = replace_between(
+            &out,
+            "<span id=\"dlFacts\">",
+            "</span>",
+            "Metalterm-0.2.0.dmg · 3.1 MB",
+            page,
+        )
+        .expect("the facts marker");
+
+        assert!(out.contains(&format!("href=\"{DOWNLOAD_URL_PREFIX}Metalterm-0.2.0.dmg\"")));
+        assert!(out.contains("<span id=\"dlFacts\">Metalterm-0.2.0.dmg · 3.1 MB</span>"));
+        assert!(!out.contains("0.1.0"), "the old version survived somewhere");
+        assert!(out.contains("id=\"downloadCta\" download>x</a>"), "the tag was damaged");
+    }
+
+    /// A redesign that drops a marker must stop the release, not leave a stale page.
+    #[test]
+    fn a_missing_marker_is_an_error_rather_than_a_silent_skip() {
+        let page = Path::new("index.html");
+        assert!(replace_between("<p>no markers here</p>", "<span id=\"dlFacts\">", "</span>", "x", page).is_err());
+        assert!(replace_between("<span id=\"dlFacts\">unclosed", "<span id=\"dlFacts\">", "</span>", "x", page).is_err());
+    }
 }

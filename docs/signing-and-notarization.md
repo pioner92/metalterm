@@ -197,11 +197,19 @@ moves superseded updates into that directory, so without the rule the first `git
 after a second release commits dmgs into the site's history, which is exactly what the
 hosting design exists to avoid, arriving quietly two releases later.
 
-The task refuses to run while `SPARKLE_PUBLIC_KEY` is empty and checks the dmg carries a
+The task refuses to run while `SPARKLE_PUBLIC_KEY` is empty, checks the dmg carries a
 notarization ticket before adding it to the feed — an entry pointing at an unstapled dmg is
-an update that fails to open on arrival. Afterwards it moves the dmg out of the checkout
-into `dist/upload/`: "do not commit the dmg" as printed advice is a step someone forgets on
-the release they cut at midnight, and moving it is a step nobody can.
+an update that fails to open on arrival — and refuses a build stamped `-dirty`, because
+nothing it produces can be traced to a commit and appcast entries are permanent: publishing
+one for a build that is then rebuilt leaves the feed pointing at a dmg nobody uploads.
+
+Afterwards it moves the dmg out of the checkout into `dist/upload/` and rewrites the site's
+download button and the facts under it from the real artifact. Both are mechanisms rather
+than instructions: "do not commit the dmg" and "remember to update the button" are the
+steps someone forgets on the release they cut at midnight, and the button's failure is the
+quiet kind — the page goes on offering a build that is no longer newest, then one that is
+no longer there. A missing `index.html` is fine; a missing marker inside one that exists is
+an error, so a redesign that drops them stops the release instead of leaving it stale.
 
 ### What a generated item looks like
 
