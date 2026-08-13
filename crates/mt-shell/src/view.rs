@@ -670,6 +670,15 @@ define_class!(
                                     || chars.eq_ignore_ascii_case("d")
                                     || chars == "["
                                     || chars == "]")
+                            // `⌘[` and `⌘]` move between panes — claimed only by the pane
+                            // that has the keyboard. `NSView`'s `performKeyEquivalent:`
+                            // walks the subview tree and stops at the first view that says
+                            // yes, which in a split window is the leftmost pane and not
+                            // the focused one; saying no lets the walk carry on to the
+                            // pane the chord is actually about.
+                            || !mods.shift
+                                && (chars == "[" || chars == "]")
+                                && self.is_key_pane()
                     });
             if handled {
                 guard("performKeyEquivalent:", || self.on_key(event));
@@ -734,8 +743,15 @@ define_class!(
                 self.sync_resize_increments();
                 self.observe_window();
                 // On the broadcast list for as long as it is on screen, so a settings
-                // change made in another window reaches this terminal at once.
-                crate::app::register_view(self);
+                // change made in another window reaches this terminal at once — and off it
+                // the moment it is not. The list holds a strong reference, so registering
+                // unconditionally meant a pane could be taken out of the window and put
+                // straight back on the list by this very callback.
+                if self.window().is_some() {
+                    crate::app::register_view(self);
+                } else {
+                    crate::app::unregister_view(self);
+                }
             });
         }
 
@@ -789,6 +805,27 @@ define_class!(
             guard("paste:", || {
                 if !self.paste_into_overlay() {
                     self.paste_clipboard();
+                }
+            });
+        }
+
+        /// `⌘W`, taken ahead of the window.
+        ///
+        /// The Window menu's Close item has no target, so the chord walks the responder
+        /// chain — and the focused pane is the first thing on it. Without this method the
+        /// walk carried straight on to `NSWindow`, which is why `⌘W` closed the whole
+        /// window however many panes were in it. A pane that *is* the window's content
+        /// hands the chord back, so the last `⌘W` closes the window down the same path it
+        /// has always taken. The titlebar's close button is unaffected: it targets the
+        /// window directly and never asks the responder chain.
+        #[unsafe(method(performClose:))]
+        fn perform_close(&self, sender: Option<&AnyObject>) {
+            guard("performClose:", || {
+                if self.close_pane() {
+                    return;
+                }
+                if let Some(window) = self.window() {
+                    window.performClose(sender);
                 }
             });
         }
@@ -1068,6 +1105,230 @@ impl TerminalView {
         window.makeFirstResponder(Some(&second));
         second.start_clock();
         second.start_display_link();
+    }
+
+    /// Closes *this pane*, and reports whether it did. `false` means the pane is the
+    /// window's whole content and `performClose:` has a window to close instead.
+    ///
+    /// # Ownership
+    ///
+    /// The mirror of `split_terminal`, and it earns the same care for the same reason:
+    /// nothing here crashes when the order is wrong. It either drops a pane whose child is
+    /// still running, or — the failure this whole path exists to avoid — leaves one alive
+    /// that nothing draws any more. `app::LIVE_VIEWS` retains every pane, so a pane removed
+    /// from the hierarchy and not taken off that list keeps its `Session`, keeps its child,
+    /// stops draining the pty, and is regridded by every settings change for the life of
+    /// the process. On screen that is indistinguishable from a pane that closed (7d0b59c).
+    ///
+    /// Common to every arm:
+    /// 1. `self.retain()` — an owner of this pane belonging to this function, so no step
+    ///    below can be the last release of the object running them.
+    /// 2. `teardown_window_runtime` — display link invalidated, model pump flagged to
+    ///    stop, window observers dropped. The same call `windowWillClose:` makes, because
+    ///    a pane that closes on its own has exactly the same runtime to take down.
+    /// 3. `removeFromSuperview` — the parent releases the pane. Step 1 covers it.
+    /// 4. `app::unregister_view` — *after* step 3, not before: removal makes the window
+    ///    nil, which fires `viewDidMoveToWindow`, which is where registration happens.
+    /// 5. The retain from step 1 is autoreleased rather than dropped, so the last release
+    ///    cannot land while the object is still inside one of its own methods. The pane
+    ///    deallocates on the run loop with its `Renderer`, and `Session::drop` hangs up on
+    ///    the child (`SIGHUP`, then `SIGKILL` if it is still there 200 ms later).
+    ///
+    /// Then, by shape:
+    ///
+    /// The parent split is the window's content view (`CollapseIntoContentView`):
+    /// 6. `setContentView(survivor)` retains the survivor and releases the split — which
+    ///    is the survivor's superview at that moment. The survivor was retained before the
+    ///    pane left, so which of those two AppKit does first cannot matter. The window
+    ///    sizes its new content view itself.
+    ///
+    /// The parent split sits in another split (`CollapseIntoGrandparent`):
+    /// 6. `addSubview:positioned:relativeTo:` moves the survivor into the grandparent
+    ///    directly above the parent. The grandparent retains it, the parent releases it,
+    ///    and the local `Retained` spans the gap. Nothing leaves the window, so no pane in
+    ///    the survivor's subtree sees its window go nil.
+    /// 7. The survivor takes the parent's exact frame **before** the parent is removed:
+    ///    that removal is what makes the grandparent lay out again, and a survivor still
+    ///    carrying parent-relative geometry is how a neighbouring divider moves.
+    /// 8. `parent.removeFromSuperview()` — the grandparent releases the parent, and the
+    ///    survivor slides down into its slot, exactly as the new split slid into the
+    ///    pane's slot in `split_terminal`.
+    fn close_pane(&self) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+
+        let me: &NSView = self;
+        let is_content_view = window
+            .contentView()
+            .is_some_and(|content| std::ptr::eq(&*content, me));
+        // A content view's superview is the window's private frame view, so this is only
+        // ever consulted for a pane that is not the content view.
+        let parent = unsafe { self.superview() };
+        let parent_split = parent
+            .as_deref()
+            .and_then(|view| view.downcast_ref::<NSSplitView>());
+        let siblings = parent_split.map(|parent| parent.subviews().len());
+        let parent_is_content_view = parent_split.is_some_and(|split| {
+            let split_view: &NSView = split;
+            window
+                .contentView()
+                .is_some_and(|content| std::ptr::eq(&*content, split_view))
+        });
+        let grandparent = parent_split.and_then(|split| unsafe { split.superview() });
+        let grandparent_split = grandparent
+            .as_deref()
+            .and_then(|view| view.downcast_ref::<NSSplitView>());
+        let parent_index = match (parent_split, grandparent_split) {
+            (Some(split), Some(grand)) => {
+                let split_view: &NSView = split;
+                grand
+                    .subviews()
+                    .iter()
+                    .position(|sub| std::ptr::eq(&*sub, split_view))
+            }
+            _ => None,
+        };
+
+        let removal = pane_removal(
+            is_content_view,
+            siblings,
+            parent_is_content_view,
+            parent_index,
+        );
+        match removal {
+            // Nothing to close but the window, which is not this method's to close.
+            PaneRemoval::LastPane => return false,
+            PaneRemoval::Unknown => {
+                eprintln!(
+                    "metalterm: this terminal is not in a place that can be closed on its own"
+                );
+                return true;
+            }
+            _ => {}
+        }
+
+        // Both taken while the tree is still whole. The survivor is retained here so that
+        // no step below can be its last release, and the focus target is a pane the
+        // removal does not touch — it is only read for its identity.
+        let survivor = parent_split.and_then(|split| {
+            let subviews = split.subviews();
+            subviews
+                .iter()
+                .find(|sub| !std::ptr::eq(&**sub, me))
+                .map(|sub| sub.retain())
+        });
+        let panes = self.panes_in_window();
+        let focus = panes
+            .iter()
+            .position(|pane| std::ptr::eq(&**pane, self))
+            .and_then(|index| pane_to_focus_after_close(panes.len(), index))
+            .map(|index| panes[index].clone());
+
+        let me_owned = self.retain();
+        self.teardown_window_runtime();
+        self.removeFromSuperview();
+        crate::app::unregister_view(self);
+
+        match (removal, parent_split, survivor, grandparent_split) {
+            (PaneRemoval::RemoveFromSplit, Some(split), _, _) => {
+                // Close the gap the pane left. Unreachable today — `split_terminal` only
+                // ever builds two-child splits — but a split that keeps its other children
+                // has to lay them out again, or the pane's rectangle stays empty.
+                split.adjustSubviews();
+            }
+            (PaneRemoval::CollapseIntoContentView, _, Some(survivor), _) => {
+                window.setContentView(Some(&survivor));
+            }
+            // The grandparent is matched rather than unwrapped — it is `Some` for this arm
+            // by construction, and a match keeps this function to one exit, so the retain
+            // taken above is always released the same way.
+            (
+                PaneRemoval::CollapseIntoGrandparent { index },
+                Some(split),
+                Some(survivor),
+                Some(grand),
+            ) => {
+                let split_view: &NSView = split;
+                let frame = split_view.frame();
+                grand.addSubview_positioned_relativeTo(
+                    &survivor,
+                    NSWindowOrderingMode::Above,
+                    Some(split_view),
+                );
+                survivor.setFrame(frame);
+                split_view.removeFromSuperview();
+                // The parent's slot is the survivor's slot now. A mismatch would mean a
+                // sibling moved, and this is the one place that would ever be true.
+                let landed = grand
+                    .subviews()
+                    .iter()
+                    .position(|sub| std::ptr::eq(&*sub, &*survivor));
+                if landed != Some(index) {
+                    eprintln!(
+                        "metalterm: the surviving pane landed at {landed:?}, not in its split's slot {index}"
+                    );
+                }
+            }
+            // Unreachable: every arm above `Unknown` has a parent split, and both collapses
+            // have a survivor. The pane is already out and torn down, so what is left is a
+            // split with one child in it — worth saying so rather than leaving it to be
+            // found by eye.
+            _ => eprintln!("metalterm: closed a pane but could not collapse its split"),
+        }
+
+        if let Some(target) = focus {
+            // Checked: `makeFirstResponder` refuses a view that is not in the window, and
+            // the fallback matters more than the target — a window whose first responder
+            // is the window swallows every keystroke typed into it.
+            if !window.makeFirstResponder(Some(&target)) {
+                window.makeFirstResponder(None);
+            }
+        }
+
+        // Not `drop`: this is a method on the object being released, and the run loop is
+        // the right place for the last one to land.
+        let _ = Retained::autorelease_ptr(me_owned);
+        true
+    }
+
+    /// Every terminal in this pane's window, left to right.
+    fn panes_in_window(&self) -> Vec<Retained<TerminalView>> {
+        let mut panes = Vec::new();
+        if let Some(window) = self.window()
+            && let Some(content) = window.contentView()
+        {
+            collect_panes(&content, &mut panes);
+        }
+        panes
+    }
+
+    /// Moves the keyboard to the next pane along, wrapping. `⌘]` is 1 and `⌘[` is -1.
+    fn focus_pane(&self, delta: isize) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let panes = self.panes_in_window();
+        let Some(index) = panes.iter().position(|pane| std::ptr::eq(&**pane, self)) else {
+            return;
+        };
+        // An unsplit window has nowhere to go. Silently, unlike `⌘G`'s beep: there is no
+        // failed search to report, only a chord that does not apply here.
+        let Some(target) = neighbour_pane(panes.len(), index, delta) else {
+            return;
+        };
+        window.makeFirstResponder(Some(&panes[target]));
+    }
+
+    /// Whether this pane holds the window's keyboard focus.
+    fn is_key_pane(&self) -> bool {
+        self.window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| {
+                responder
+                    .downcast_ref::<TerminalView>()
+                    .is_some_and(|pane| std::ptr::eq(pane, self))
+            })
     }
 
     /// Delivers one key to the open panel. Returns whether it was consumed; `false` means
@@ -1434,6 +1695,21 @@ impl TerminalView {
             if let Some(window) = self.window() {
                 window.selectPreviousTab(None);
             }
+            return;
+        }
+
+        // `⌘]` and `⌘[` move between panes, the way `⌘⇧]` and `⌘⇧[` above move between
+        // tabs. iTerm2's pairing, and the one this app committed to the moment it gave the
+        // shifted brackets to tabs. Cyclic rather than directional (⌘⌥ and an arrow):
+        // splitting is vertical-only, so there is no pane above or below any other, and a
+        // binding that promised one would have nothing to do three quarters of the time.
+        if mods.command
+            && !mods.control
+            && !mods.option
+            && !mods.shift
+            && (chars == "]" || chars == "[")
+        {
+            self.focus_pane(if chars == "]" { 1 } else { -1 });
             return;
         }
 
@@ -2105,11 +2381,105 @@ fn split_placement(is_content_view: bool, index_in_split_parent: Option<usize>) 
     }
 }
 
+/// What closing a pane does to the tree — the inverse of [`SplitPlacement`].
+///
+/// Split out of the AppKit calls for the same reason: the surgery cannot be tested, and
+/// the way to get it wrong is silent. Removing one of a split's two children leaves a
+/// split with a single child and a divider with nothing on the far side of it, so the
+/// survivor has to be lifted into the *grandparent* — which is exactly the step
+/// `split_terminal` performs in reverse when it nests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneRemoval {
+    /// The pane is the window's whole content. There is nothing to close but the window.
+    LastPane,
+    /// The parent split keeps more than one child once this pane goes: only the pane is
+    /// removed, and the split lays out what is left.
+    RemoveFromSplit,
+    /// The parent split is left holding one child and is itself the window's content
+    /// view: the survivor becomes the content view.
+    CollapseIntoContentView,
+    /// The same, one level in: the survivor takes the parent split's slot in the
+    /// grandparent, so the panes on either side of it stay where they are.
+    CollapseIntoGrandparent { index: usize },
+    /// The pane hangs off something this code does not model.
+    Unknown,
+}
+
+/// `siblings` counts the parent split's subviews, this pane included.
+///
+/// Being the content view is asked first for `split_placement`'s reason — a content view's
+/// superview is the window's private frame view, not a split. `Unknown` is the answer for
+/// every shape this code did not build, and `close_pane` refuses to act on it: `⌘W` doing
+/// nothing is recoverable, and a window closed with three live children in it is not.
+fn pane_removal(
+    is_content_view: bool,
+    siblings: Option<usize>,
+    parent_is_content_view: bool,
+    parent_index_in_grandparent: Option<usize>,
+) -> PaneRemoval {
+    match (is_content_view, siblings) {
+        (true, _) => PaneRemoval::LastPane,
+        (false, Some(count)) if count > 2 => PaneRemoval::RemoveFromSplit,
+        (false, Some(2)) => match (parent_is_content_view, parent_index_in_grandparent) {
+            (true, _) => PaneRemoval::CollapseIntoContentView,
+            (false, Some(index)) => PaneRemoval::CollapseIntoGrandparent { index },
+            (false, None) => PaneRemoval::Unknown,
+        },
+        // No parent split, or a split holding only this pane: nothing builds either shape,
+        // and removing the pane would leave an empty split as somebody's only child.
+        (false, _) => PaneRemoval::Unknown,
+    }
+}
+
+/// Which pane takes the keyboard when the one at `closing` goes, as an index into the
+/// window's pane list *before* the removal.
+///
+/// The pane to the right, so a run of `⌘W` walks along the window instead of jumping back
+/// to the start; the one to the left when the closing pane is the last, because there is
+/// no right. Something has to be chosen: a window whose first responder has just been
+/// removed makes the window itself first responder, and a window swallows keystrokes.
+fn pane_to_focus_after_close(count: usize, closing: usize) -> Option<usize> {
+    if count < 2 || closing >= count {
+        return None;
+    }
+    Some(if closing + 1 < count {
+        closing + 1
+    } else {
+        closing - 1
+    })
+}
+
+/// The pane `⌘]` (`delta` 1) or `⌘[` (`delta` -1) moves to, wrapping at either end.
+fn neighbour_pane(count: usize, index: usize, delta: isize) -> Option<usize> {
+    if count < 2 || index >= count {
+        return None;
+    }
+    let wrapped = (index as isize + delta).rem_euclid(count as isize);
+    Some(wrapped as usize)
+}
+
+/// Every terminal under `view`, depth first.
+///
+/// A pane never contains a pane, so the walk stops at one. Depth-first order *is*
+/// left-to-right order here: splits are vertical-only, and a vertical `NSSplitView` lays
+/// its subviews out in that direction. A horizontal split would break that correspondence,
+/// and this is the function that would have to answer for it.
+fn collect_panes(view: &NSView, out: &mut Vec<Retained<TerminalView>>) {
+    if let Some(pane) = view.downcast_ref::<TerminalView>() {
+        out.push(pane.retain());
+        return;
+    }
+    for sub in view.subviews().iter() {
+        collect_panes(&sub, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Button, MouseEvent, NSEventModifierFlags, ReleaseOwed, SplitPlacement, display_frame_delta,
-        guard, option_should_reach_ime, panic_message, release_report_cell, selection_drag_started,
+        Button, MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed, SplitPlacement,
+        display_frame_delta, guard, neighbour_pane, option_should_reach_ime, pane_removal,
+        pane_to_focus_after_close, panic_message, release_report_cell, selection_drag_started,
         selection_origin_at, split_placement, titlebar_contains_y,
     };
     use crate::keys::vk;
@@ -2174,6 +2544,7 @@ mod tests {
             drag: false,
             any_motion: false,
             sgr: false,
+            ..Tracking::default()
         };
         assert!(
             !buttons_only.wants(MouseEvent::Drag),
@@ -2343,6 +2714,114 @@ mod tests {
     #[test]
     fn being_the_content_view_outranks_having_a_parent() {
         assert_eq!(split_placement(true, Some(0)), SplitPlacement::ContentView);
+    }
+
+    /// `⌘W` in an unsplit window is the window's, not the pane's. Handing it back is what
+    /// keeps the last close going down the path it always took — `NSWindow`'s own
+    /// `performClose:`, with `windowWillClose:` tearing every pane down after it.
+    #[test]
+    fn closing_the_only_pane_in_a_window_is_closing_the_window() {
+        assert_eq!(pane_removal(true, None, false, None), PaneRemoval::LastPane);
+        // Even if it somehow had a split parent: being the content view is asked first,
+        // for the same reason `split_placement` asks it first.
+        assert_eq!(
+            pane_removal(true, Some(2), false, Some(0)),
+            PaneRemoval::LastPane
+        );
+    }
+
+    /// One `⌘⇧D` then `⌘W`: the split is left holding one pane and a divider with nothing
+    /// beyond it, so the survivor has to take the split's place as the window's content.
+    #[test]
+    fn the_survivor_of_the_last_split_becomes_the_windows_content_view() {
+        assert_eq!(
+            pane_removal(false, Some(2), true, None),
+            PaneRemoval::CollapseIntoContentView
+        );
+    }
+
+    /// The nested case, and the mirror of `a_pane_inside_a_split_subdivides_its_own_slot`:
+    /// the survivor is lifted into the grandparent *in the parent's slot*, so the panes on
+    /// either side keep their positions and the grandparent's dividers keep theirs.
+    #[test]
+    fn the_survivor_of_a_nested_split_takes_its_parents_slot() {
+        for index in [0, 1, 7] {
+            assert_eq!(
+                pane_removal(false, Some(2), false, Some(index)),
+                PaneRemoval::CollapseIntoGrandparent { index },
+                "the survivor belongs where its split was, not at the end of the row"
+            );
+        }
+    }
+
+    /// A split with children to spare has nothing to collapse. Unreachable while
+    /// `split_terminal` only builds two-child splits, and stated here so a three-child
+    /// split would not silently take a collapse path written for two.
+    #[test]
+    fn a_split_with_other_children_left_just_loses_the_pane() {
+        for siblings in [3, 4, 9] {
+            assert_eq!(
+                pane_removal(false, Some(siblings), true, None),
+                PaneRemoval::RemoveFromSplit
+            );
+        }
+    }
+
+    /// Every shape nothing here builds. Refusing is the point: `⌘W` doing nothing can be
+    /// pressed again, and a window closed with three live children in it cannot be undone.
+    #[test]
+    fn a_pane_in_an_unknown_place_is_not_closed_at_all() {
+        // Not the content view and not in a split.
+        assert_eq!(pane_removal(false, None, false, None), PaneRemoval::Unknown);
+        // A two-child split that is neither the content view nor inside another split.
+        assert_eq!(
+            pane_removal(false, Some(2), false, None),
+            PaneRemoval::Unknown
+        );
+        // A split holding this pane alone: collapsing it would leave an empty split as
+        // somebody's only child.
+        for siblings in [0, 1] {
+            assert_eq!(
+                pane_removal(false, Some(siblings), true, None),
+                PaneRemoval::Unknown
+            );
+        }
+    }
+
+    /// Focus has to land somewhere: a window whose first responder was just removed makes
+    /// *itself* first responder, and a window swallows keystrokes.
+    #[test]
+    fn focus_moves_to_the_pane_on_the_right_and_only_leftwards_at_the_end() {
+        assert_eq!(pane_to_focus_after_close(3, 0), Some(1));
+        assert_eq!(pane_to_focus_after_close(3, 1), Some(2));
+        assert_eq!(
+            pane_to_focus_after_close(3, 2),
+            Some(1),
+            "the last pane has no pane to its right"
+        );
+        assert_eq!(pane_to_focus_after_close(2, 0), Some(1));
+        assert_eq!(
+            pane_to_focus_after_close(1, 0),
+            None,
+            "the only pane closes the window; nothing is left to focus"
+        );
+        assert_eq!(pane_to_focus_after_close(0, 0), None);
+    }
+
+    /// `⌘]` and `⌘[` cycle rather than stopping at the ends, which is what makes two
+    /// panes reachable from each other with one chord.
+    #[test]
+    fn pane_navigation_wraps_in_both_directions() {
+        assert_eq!(neighbour_pane(3, 0, 1), Some(1));
+        assert_eq!(neighbour_pane(3, 2, 1), Some(0));
+        assert_eq!(neighbour_pane(3, 0, -1), Some(2));
+        assert_eq!(neighbour_pane(2, 1, 1), Some(0));
+        assert_eq!(
+            neighbour_pane(1, 0, 1),
+            None,
+            "an unsplit window has nowhere to go"
+        );
+        assert_eq!(neighbour_pane(3, 5, 1), None);
     }
 
     #[test]
