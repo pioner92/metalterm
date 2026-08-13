@@ -229,15 +229,16 @@ fn center_on_requested_screen_for_bring_up(window: &NSWindow, mtm: MainThreadMar
 /// frees its slot without needing a delegate to notice.
 fn next_frame_slot(mtm: MainThreadMarker) -> u32 {
     let windows = NSApplication::sharedApplication(mtm).windows();
-    (0u32..).find(|slot| {
-        let wanted = NSString::from_str(&frame_slot_name(*slot));
-        !windows
-            .iter()
-            .any(|window| window.frameAutosaveName() == wanted)
-    })
-    // `0..` is infinite and every window holds at most one slot, so a free one always
-    // exists long before the range does not.
-    .unwrap_or(0)
+    (0u32..)
+        .find(|slot| {
+            let wanted = NSString::from_str(&frame_slot_name(*slot));
+            !windows
+                .iter()
+                .any(|window| window.frameAutosaveName() == wanted)
+        })
+        // `0..` is infinite and every window holds at most one slot, so a free one always
+        // exists long before the range does not.
+        .unwrap_or(0)
 }
 
 fn frame_slot_name(slot: u32) -> String {
@@ -319,6 +320,81 @@ pub(crate) fn open_tab(parent: &NSWindow) {
     window.makeKeyAndOrderFront(None);
     view.start_clock();
     view.start_display_link();
+    EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
+}
+
+/// The window a menu-driven "New Tab" should join.
+///
+/// The key/main window is not enough by itself: opening Settings makes *it* main, and a
+/// terminal tab has no business joining the settings window's (nonexistent) tab group.
+/// The main window counts only when it is itself a terminal; otherwise this falls back to
+/// any still-registered terminal view, which is what makes `⌘T` keep working from the menu
+/// once Settings has taken main-window status.
+fn tab_parent_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(main) = app.mainWindow()
+        && main
+            .contentView()
+            .is_some_and(|view| view.downcast_ref::<TerminalView>().is_some())
+    {
+        return Some(main);
+    }
+    LIVE_VIEWS.with_borrow(|views| views.iter().find_map(|view| view.window()))
+}
+
+/// `⌘T` and the New Tab menu item share this: unlike the view's own `keyDown:` copy, the
+/// menu item has no `self.window()` to start from, so it has to find one.
+pub(crate) fn open_tab_in_frontmost(mtm: MainThreadMarker) {
+    if let Some(parent) = tab_parent_window(mtm) {
+        open_tab(&parent);
+    }
+}
+
+/// Whether a terminal window exists to receive a new tab. Backs the New Tab menu item's
+/// enabled state: with every terminal window closed there is nothing for a tab to join,
+/// and a menu item that does nothing when clicked should be gray, not just quiet.
+pub(crate) fn has_terminal_window() -> bool {
+    LIVE_VIEWS.with_borrow(|views| !views.is_empty())
+}
+
+/// Opens an independent terminal window: the menu's `⌘N` and New Window item.
+///
+/// Mirrors what `run` builds for the very first window — same factory, same view
+/// construction, same placement — but reports a Metal failure instead of exiting: once the
+/// app is already running, one window failing to open is not a reason to take the rest of
+/// it down. Works with zero windows on screen, since nothing here reads an existing window.
+pub(crate) fn open_window(mtm: MainThreadMarker) {
+    let Some(ctx) = context() else { return };
+    let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
+    let renderer = match Renderer::new(ctx, scale) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("metalterm: cannot open window: {error}");
+            return;
+        }
+    };
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), DEFAULT_SIZE);
+    let (window, restored) = make_window(mtm, frame, true);
+    let view = TerminalView::new(mtm, frame, renderer);
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+    if !restored {
+        window.center();
+    }
+    // `make_window` leaves every window in `.preferred` tabbing mode, which is right for a
+    // window `open_tab` is about to fold into a group deliberately, but wrong for this one:
+    // shown as-is, AppKit auto-merges it into whatever other `metalterm-terminal` window is
+    // already on screen, turning "New Window" into a second tab of it instead of a window
+    // of its own — reproduced by hand, this is not a hypothetical. Disallowing tabbing for
+    // the show and restoring `.preferred` right after opts this one presentation out of the
+    // automatic merge without leaving the window unable to receive a tab afterward.
+    window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    window.makeKeyAndOrderFront(None);
+    window.setTabbingMode(NSWindowTabbingMode::Preferred);
+    view.start_clock();
+    view.start_display_link();
+    // Same reasoning as `open_tab`: AppKit's own retain of an on-screen window is not
+    // something this code wants to depend on to keep it alive across the FFI boundary.
     EXTRA_WINDOWS.with_borrow_mut(|windows| windows.push(window));
 }
 

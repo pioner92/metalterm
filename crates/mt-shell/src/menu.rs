@@ -2,7 +2,9 @@
 //!
 //! There was none: every chord lived in `TerminalView::keyDown:`, which is unreachable the
 //! moment a window that is not a terminal becomes key. The settings window is that window,
-//! so `⌘,`, `⌘W` and `⌘Q` move here.
+//! so `⌘,`, `⌘W` and `⌘Q` move here. `⌘N` and `⌘T` (New Window, New Tab) had the same
+//! problem and never moved with the others — with Settings key there was no menu entry and
+//! no reachable chord for either, so this is where they land too.
 //!
 //! The items are a table rather than a sequence of `addItem:` calls, so the chords can be
 //! checked without a main thread and a running `NSApplication`.
@@ -10,7 +12,7 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, Sel};
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString};
@@ -34,6 +36,38 @@ define_class!(
             if let Some(mtm) = MainThreadMarker::new() {
                 crate::settings_window::open_or_focus(mtm);
             }
+        }
+
+        /// `⌘N` and New Window. Same reason as `openSettings:`: the responder chain is
+        /// exactly what goes missing the moment a non-terminal window (Settings) is key,
+        /// which is the one state this item most needs to survive.
+        #[unsafe(method(newWindow:))]
+        fn new_window(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                crate::app::open_window(mtm);
+            }
+        }
+
+        /// `⌘T` and New Tab. Also targeted explicitly: the responder-chain copy in
+        /// `TerminalView::keyDown:` starts from `self.window()`, which a menu invocation
+        /// has no equivalent of, so this goes through `app::open_tab_in_frontmost` instead.
+        #[unsafe(method(newTab:))]
+        fn new_tab(&self, _sender: Option<&AnyObject>) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                crate::app::open_tab_in_frontmost(mtm);
+            }
+        }
+
+        /// Greys out New Tab when there is no terminal window left for a tab to join.
+        /// Every other item this target owns is unconditional.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> Bool {
+            let enabled = if item.action() == Some(sel!(newTab:)) {
+                crate::app::has_terminal_window()
+            } else {
+                true
+            };
+            Bool::new(enabled)
         }
     }
 );
@@ -100,6 +134,25 @@ pub const APP: &[Item] = &[
     },
 ];
 
+/// New Window and New Tab. A File menu is where every other macOS terminal (Terminal.app,
+/// iTerm2) puts these, and this app has none yet — inventing a home for them in Edit or
+/// Window would be less idiomatic than the one menu Cocoa apps already expect this pair
+/// to live in, not more.
+pub const FILE: &[Item] = &[
+    Item {
+        title: "New Window",
+        selector: "newWindow:",
+        key: "n",
+        shift: false,
+    },
+    Item {
+        title: "New Tab",
+        selector: "newTab:",
+        key: "t",
+        shift: false,
+    },
+];
+
 pub const EDIT: &[Item] = &[
     Item {
         title: "Copy",
@@ -134,6 +187,8 @@ fn selector_of(name: &str) -> Option<Sel> {
     Some(match name {
         "orderFrontStandardAboutPanel:" => sel!(orderFrontStandardAboutPanel:),
         "openSettings:" => sel!(openSettings:),
+        "newWindow:" => sel!(newWindow:),
+        "newTab:" => sel!(newTab:),
         "hide:" => sel!(hide:),
         "hideOtherApplications:" => sel!(hideOtherApplications:),
         "terminate:" => sel!(terminate:),
@@ -168,8 +223,8 @@ fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMen
                 NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
             );
         }
-        if item.selector == "openSettings:" {
-            // The only item with an explicit target. Everything else belongs to the
+        if matches!(item.selector, "openSettings:" | "newWindow:" | "newTab:") {
+            // The only items with an explicit target. Everything else belongs to the
             // responder chain, which is right for `copy:`, `performClose:` and friends.
             unsafe { entry.setTarget(Some(&menu_target(mtm))) };
         }
@@ -185,6 +240,7 @@ fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMen
 pub fn install(mtm: MainThreadMarker, app: &NSApplication) {
     let bar = NSMenu::new(mtm);
     bar.addItem(&submenu(mtm, "Metalterm", APP));
+    bar.addItem(&submenu(mtm, "File", FILE));
     bar.addItem(&submenu(mtm, "Edit", EDIT));
     let window_item = submenu(mtm, "Window", WINDOW);
     bar.addItem(&window_item);
@@ -227,7 +283,7 @@ mod tests {
     /// make the chord quietly dead rather than loudly wrong.
     #[test]
     fn every_key_equivalent_is_one_character() {
-        for item in APP.iter().chain(EDIT).chain(WINDOW) {
+        for item in APP.iter().chain(FILE).chain(EDIT).chain(WINDOW) {
             assert!(
                 item.key.is_empty() || item.key.chars().count() == 1,
                 "`{}` has a {}-character key equivalent",
@@ -240,7 +296,7 @@ mod tests {
     /// Every name in the table resolves. A typo would silently drop the item from the menu.
     #[test]
     fn every_selector_name_resolves() {
-        for item in APP.iter().chain(EDIT).chain(WINDOW) {
+        for item in APP.iter().chain(FILE).chain(EDIT).chain(WINDOW) {
             if item.selector.is_empty() {
                 continue;
             }
@@ -251,5 +307,25 @@ mod tests {
                 item.selector
             );
         }
+    }
+
+    /// New Window and New Tab: the gap this menu's header comment describes. Both chords
+    /// used to live only in `TerminalView::keyDown:`, unreachable once a non-terminal
+    /// window (Settings) is key — the same reason `⌘,`, `⌘W` and `⌘Q` had to move here.
+    #[test]
+    fn the_menu_binds_new_window_and_new_tab() {
+        let new_window = FILE
+            .iter()
+            .find(|item| item.selector == "newWindow:")
+            .expect("no New Window item");
+        assert_eq!(new_window.key, "n");
+        assert!(!new_window.shift, "⌘N takes no shift");
+
+        let new_tab = FILE
+            .iter()
+            .find(|item| item.selector == "newTab:")
+            .expect("no New Tab item");
+        assert_eq!(new_tab.key, "t");
+        assert!(!new_tab.shift, "⌘T takes no shift");
     }
 }
