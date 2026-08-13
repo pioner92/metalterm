@@ -229,6 +229,15 @@ pub struct TermState {
     /// prompt wrapped, and a program that gets no answer either mis-wraps or waits out
     /// its timeout.
     pub reply: Vec<u8>,
+    /// The DCS being received right now, or `None` between sequences. See [`Dcs`].
+    dcs: Option<Dcs>,
+    /// Payload of the DCS in flight, capped at [`DCS_PAYLOAD_LIMIT`].
+    ///
+    /// Kept on the state and *reused* rather than allocated per sequence: a DCS payload
+    /// arrives one byte at a time and can be split across any number of `advance()`
+    /// calls, so it cannot live on the transient `Performer`, and a session that probes
+    /// its terminal a dozen times should pay one allocation, not a dozen.
+    dcs_payload: Vec<u8>,
     /// DECSCUSR. `None` until an application asks, so the user's own setting stands.
     pub cursor_shape: Option<CursorShape>,
     /// DECSCUSR's blink bit. `None` for the same reason.
@@ -323,6 +332,8 @@ impl TermState {
             mouse: Tracking::default(),
             clipboard_request: None,
             reply: Vec::new(),
+            dcs: None,
+            dcs_payload: Vec::new(),
             cursor_shape: None,
             cursor_blink: None,
             cwd: None,
@@ -1048,6 +1059,268 @@ fn format_colour_reply(prefix: &str, colour: u32, bell_terminated: bool) -> Vec<
         .into_bytes()
 }
 
+/// How many payload bytes a DCS may carry before this terminal stops listening.
+///
+/// A program can open a DCS and never terminate it: `put` would then be called for every
+/// byte it ever writes, and an unbounded accumulator turns that into a memory-exhaustion
+/// path any process with a tty can trigger by accident. 1 KiB sits far above real
+/// traffic — a DECRQSS payload is never more than three bytes, and the only payload that
+/// grows is a multi-name XTGETTCAP, where each name hex-encodes to roughly ten bytes, so
+/// this holds ~90 of them against the dozen a real client asks for.
+const DCS_PAYLOAD_LIMIT: usize = 1024;
+
+/// Which DCS is currently being received.
+///
+/// `vte` parses the framing and hands the payload over byte by byte; this is the terminal
+/// deciding, at `hook` time, what the bytes about to arrive *are*. The classification has
+/// to happen there rather than at `unhook` because it is the intermediates and the final
+/// character — which only `hook` sees — that name the sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dcs {
+    /// XTGETTCAP, `DCS + q <hex names> ST`: "do you have this terminfo capability?"
+    GetTcap,
+    /// DECRQSS, `DCS $ q <setting> ST`: "what is this setting set to?"
+    Rqss,
+    /// Recognised as a DCS and deliberately unanswered. The payload is consumed and
+    /// dropped without being stored, which costs nothing and — the point of the variant —
+    /// keeps it off the screen. See `Performer::hook` for what lands here and why.
+    Ignored,
+    /// The payload ran past [`DCS_PAYLOAD_LIMIT`]. Sticky for the rest of the sequence:
+    /// once the terminal has stopped listening it must not start again, or a later byte
+    /// would bring the length back under the ceiling and produce an answer to half a
+    /// question.
+    TooLong,
+}
+
+/// Decodes one hex-encoded XTGETTCAP capability name.
+///
+/// `None` for anything that is not a non-empty, even-length run of hex digits. Half of a
+/// name is a *different* name — `Co` truncated to `C` is not a capability this terminal
+/// has — so a malformed request is refused rather than guessed at, which is the same rule
+/// the DA and DECRQM replies already follow.
+fn decode_hex(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() || !input.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(input.len() / 2);
+    for pair in input.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+/// Appends `value` to `out` as XTGETTCAP hex: two lowercase digits per byte.
+fn push_hex(value: &str, out: &mut Vec<u8>) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in value.bytes() {
+        out.push(DIGITS[(byte >> 4) as usize]);
+        out.push(DIGITS[(byte & 0x0f) as usize]);
+    }
+}
+
+/// The value this terminal answers for an XTGETTCAP capability name, or `None` to refuse.
+///
+/// The list is deliberately three entries long. XTGETTCAP's documented purpose is to let
+/// a program read capabilities *without* a terminfo database, and xterm's own description
+/// singles out exactly three names that are not key lookups — `Co`/`colors`, `TN`/`name`
+/// and `RGB`. Everything else a program can ask for is a key capability (`kDC`, `kHOM`,
+/// …) whose value would have to come from a termcap table this terminal does not ship;
+/// inventing one would be the third instance of the bug this branch has already fixed
+/// twice, and the fallback for a refusal is the terminfo entry itself, which is
+/// authoritative and installed. A refusal costs the program one lookup, not a timeout.
+///
+/// - `Co`/`colors` → `256`. Honest: the whole 256-colour palette resolves through
+///   `Theme::xterm256`, and `use=xterm-256color` declares the same number.
+/// - `RGB` → `8`. The ncurses direct-colour extension, and genuinely implemented — SGR
+///   `38;2`/`48;2` land in `extended_colour`. The value is the *numeric* form because
+///   that is what the shipped entry declares (`RGB#8`); answering the `8/8/8` string form
+///   would have this terminal contradict its own terminfo.
+/// - `TN`/`name` is **refused**, and that is the interesting one. The honest value is the
+///   `TERM` the child was actually given, which `pty::prepare_terminfo` decides at spawn
+///   time — `metalterm` when the entry compiled into `~/.terminfo`, `xterm-256color` when
+///   `tic` failed. That decision is not visible from the model, and answering the wrong
+///   one sends a program looking up an entry that does not exist on the machine. A
+///   program refused here reads `$TERM` instead, which is correct by construction.
+fn xtgettcap_value(name: &[u8]) -> Option<&'static str> {
+    match name {
+        b"Co" | b"colors" => Some("256"),
+        b"RGB" => Some("8"),
+        _ => None,
+    }
+}
+
+impl TermState {
+    /// Finishes the DCS in flight and answers it if it is one this terminal answers.
+    ///
+    /// Neither RIS nor DECSTR clears [`Self::dcs`], and neither needs to: `vte` calls
+    /// `unhook` on the ESC, CAN, SUB or ST that ends a DCS *before* dispatching whatever
+    /// follows, so the state is already `None` by the time any reset can run.
+    fn finish_dcs(&mut self) {
+        let kind = self.dcs.take();
+        // Moved out so the payload can be read while `self.reply` is written; the buffer
+        // is handed straight back, so its capacity outlives the sequence.
+        let payload = std::mem::take(&mut self.dcs_payload);
+        match kind {
+            Some(Dcs::GetTcap) => self.answer_xtgettcap(&payload),
+            Some(Dcs::Rqss) => self.answer_decrqss(&payload),
+            Some(Dcs::Ignored | Dcs::TooLong) | None => {}
+        }
+        self.dcs_payload = payload;
+    }
+
+    /// Answers XTGETTCAP: `DCS 1 + r <hex name> = <hex value> ST` for a capability this
+    /// terminal has, `DCS 0 + r <hex name> ST` for one it does not.
+    ///
+    /// One DCS per requested name, rather than folding several pairs into a single reply.
+    /// The status digit is a property of the whole string, so a request mixing a known
+    /// and an unknown name has no single-reply spelling that is not a lie about one of
+    /// them — and a one-pair reply is a well-formed instance of the multi-pair form, so
+    /// nothing that parses xterm's answer can tell the difference.
+    ///
+    /// The name is echoed back exactly as it arrived so the requester can match reply to
+    /// request. When the name could not be read as hex at all there is nothing safe to
+    /// echo — the raw bytes could be anything `put` accepted, including C0 controls that
+    /// would corrupt the reply's own framing — so the refusal goes out bare, which is the
+    /// `DCS 0 + r ST` form xterm documents for an invalid request.
+    fn answer_xtgettcap(&mut self, payload: &[u8]) {
+        for hex_name in payload.split(|&b| b == b';') {
+            let decoded = decode_hex(hex_name);
+            match decoded.as_deref().map(xtgettcap_value) {
+                Some(Some(value)) => {
+                    self.reply.extend_from_slice(b"\x1bP1+r");
+                    self.reply.extend_from_slice(hex_name);
+                    self.reply.push(b'=');
+                    push_hex(value, &mut self.reply);
+                    self.reply.extend_from_slice(b"\x1b\\");
+                }
+                Some(None) => {
+                    self.reply.extend_from_slice(b"\x1bP0+r");
+                    self.reply.extend_from_slice(hex_name);
+                    self.reply.extend_from_slice(b"\x1b\\");
+                }
+                None => self.reply.extend_from_slice(b"\x1bP0+r\x1b\\"),
+            }
+        }
+    }
+
+    /// Answers DECRQSS: `DCS 1 $ r <setting> ST`, where the setting is the CSI string that
+    /// would reproduce the current value, or `DCS 0 $ r ST` for a request this terminal
+    /// will not answer.
+    ///
+    /// Three settings are answered, and the test for each was whether this terminal owns
+    /// the state well enough to report it exactly. Reporting a *wrong* value is worse than
+    /// refusing: a program that saves and restores terminal state around its own output
+    /// writes back whatever it is told, so a guess does not stay a guess — it becomes the
+    /// terminal's state.
+    ///
+    /// Refused: DECSCL (`"p`) and DECSCA (`"q`), which are not implemented at all;
+    /// DECSLRM (`s`), since there are no left/right margins; and DECSLPP (`t`),
+    /// DECSCPP (`$|`), DECSASD (`$}`) and DECSSDT (`$~`), which name a status line and a
+    /// page model this terminal does not have.
+    fn answer_decrqss(&mut self, payload: &[u8]) {
+        let value = match payload {
+            // DECSTBM. One-based on the wire, zero-based in the model.
+            b"r" => Some(format!("{};{}r", self.scroll_top + 1, self.scroll_bottom + 1)),
+            b"m" => Some(self.sgr_report()),
+            // DECSCUSR, whose intermediate is a space.
+            b" q" => Some(format!("{} q", self.decscusr_param())),
+            _ => None,
+        };
+        match value {
+            Some(value) => self
+                .reply
+                .extend_from_slice(format!("\x1bP1$r{value}\x1b\\").as_bytes()),
+            None => self.reply.extend_from_slice(b"\x1bP0$r\x1b\\"),
+        }
+    }
+
+    /// The SGR string that reproduces the current pen, led by `0` so it is absolute
+    /// rather than relative to whatever the reader's pen happens to be.
+    ///
+    /// Every attribute reported here has a matching arm in `apply_sgr`, so the report and
+    /// the parser cannot drift: what this claims is set is exactly what the terminal
+    /// would do if handed the string back. A default foreground or background is left out
+    /// rather than spelled `39`/`49`, since the leading `0` has already said it.
+    ///
+    /// One deliberate fidelity loss, stated because it is invisible otherwise: the pen
+    /// stores a resolved colour, not the SGR that chose it, so a foreground set with `31`
+    /// reports as `38;2;r;g;b`. The colour is exactly right; what is lost is that it was
+    /// *following the palette*, so a program that saves and restores across an `OSC 4`
+    /// keeps the old red. Recovering the index by scanning `ansi[]` was the alternative
+    /// and is worse — a truecolor value that merely collides with a palette slot would
+    /// come back as that slot, which is the rewrite THEMES.md §6 forbids outright.
+    fn sgr_report(&self) -> String {
+        let attrs = self.pen.attrs;
+        let mut out = String::from("0");
+        if attrs & flags::BOLD != 0 {
+            out.push_str(";1");
+        }
+        if attrs & flags::DIM != 0 {
+            out.push_str(";2");
+        }
+        if attrs & flags::ITALIC != 0 {
+            out.push_str(";3");
+        }
+        if attrs & flags::UNDERLINE != 0 {
+            // A plain underline reports as bare `4`: `from_flags` folds "no style bits"
+            // and "style 1" together, and both are what `4` alone means.
+            match UnderlineStyle::from_flags(attrs) {
+                UnderlineStyle::Single => out.push_str(";4"),
+                style => out.push_str(&format!(";4:{}", style as u16)),
+            }
+        }
+        if self.pen.inverse {
+            out.push_str(";7");
+        }
+        if attrs & flags::STRIKE != 0 {
+            out.push_str(";9");
+        }
+        if attrs & flags::OVERLINE != 0 {
+            out.push_str(";53");
+        }
+        if attrs & flags::DEFAULT_FG == 0 {
+            let c = self.pen.fg;
+            out.push_str(&format!(
+                ";38;2;{};{};{}",
+                (c >> 24) & 0xff,
+                (c >> 16) & 0xff,
+                (c >> 8) & 0xff
+            ));
+        }
+        if self.pen.bg != DEFAULT_BG {
+            let c = self.pen.bg;
+            out.push_str(&format!(
+                ";48;2;{};{};{}",
+                (c >> 24) & 0xff,
+                (c >> 16) & 0xff,
+                (c >> 8) & 0xff
+            ));
+        }
+        out.push('m');
+        out
+    }
+
+    /// The DECSCUSR parameter that reproduces the current cursor.
+    ///
+    /// `0` when no application has set one, which is not a refusal dressed up as an
+    /// answer: DECSCUSR `0` means "the terminal's own default", and that is precisely
+    /// what `None` records — the user's setting, still standing. It round-trips, which is
+    /// what a save/restore needs.
+    fn decscusr_param(&self) -> u16 {
+        match (self.cursor_shape, self.cursor_blink) {
+            (Some(CursorShape::Block), Some(true)) => 1,
+            (Some(CursorShape::Block), Some(false)) => 2,
+            (Some(CursorShape::Underline), Some(true)) => 3,
+            (Some(CursorShape::Underline), Some(false)) => 4,
+            (Some(CursorShape::Bar), Some(true)) => 5,
+            (Some(CursorShape::Bar), Some(false)) => 6,
+            _ => 0,
+        }
+    }
+}
+
 struct Performer<'a>(&'a mut TermState);
 
 impl Perform for Performer<'_> {
@@ -1122,6 +1395,78 @@ impl Perform for Performer<'_> {
             0x0f => t.shifted_out = false,
             _ => {}
         }
+    }
+
+    /// A DCS has opened: classify it, because the intermediates and final character that
+    /// name the sequence are visible here and nowhere else.
+    ///
+    /// What is answered, and why the rest is not:
+    ///
+    /// - `+ q` — XTGETTCAP. Answered; see [`xtgettcap_value`] for the three names and the
+    ///   argument for refusing everything else.
+    /// - `$ q` — DECRQSS. Answered; see [`TermState::answer_decrqss`].
+    /// - `t` (`DCS tmux; … ST`) — tmux control-mode passthrough, and **deliberately not
+    ///   implemented**. Its purpose is to let a program inside tmux reach the terminal
+    ///   *outside* it: tmux unwraps the payload and forwards it on. This terminal is the
+    ///   outer one, so a passthrough arriving here means the sender is not under tmux
+    ///   after all — and honouring it would mean unescaping a payload and executing it as
+    ///   terminal input, which is a sequence-injection path opened for a case that should
+    ///   not occur. There is also nothing to reply: the sequence defines no answer, so a
+    ///   program cannot be left waiting by the refusal. What the refusal is *not* is the
+    ///   silent drop this terminal did before — the payload is now recognised, routed and
+    ///   consumed, which is what keeps it off the screen deliberately rather than by
+    ///   luck. One honest limit on that: tmux escapes an inner ESC by *doubling* it, and
+    ///   ECMA-48 ends a control string at the first ESC — which `vte` implements — so a
+    ///   passthrough wrapping an escape sequence ends there and its tail is read as
+    ///   ordinary input. That is true of every conforming parser, and no `Perform` method
+    ///   can change it: the framing belongs to the DFA. Undoing the doubling is precisely
+    ///   the thing only tmux itself does.
+    /// - bare `q` — sixel image data, and `| `/`$ |`-style DECUDK, which reprograms the
+    ///   function keys. Neither is implemented; primary DA already declines to advertise
+    ///   sixel for the same reason, and both are routed to [`Dcs::Ignored`] so their
+    ///   payloads — which are long, and full of bytes that would otherwise be mistaken
+    ///   for text — are consumed rather than drawn.
+    ///
+    /// `ignore` means `vte` gave up recording the sequence's parameters partway through,
+    /// so it cannot be classified at all and must not be guessed at.
+    fn hook(&mut self, _params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        let t = &mut *self.0;
+        // Cleared on open, not only on close. A program that opens a DCS and never
+        // terminates it never reaches `unhook`, and its bytes would otherwise still be
+        // sitting here to prepend themselves onto the next, well-formed request.
+        t.dcs_payload.clear();
+        t.dcs = Some(if ignore {
+            Dcs::Ignored
+        } else {
+            match (intermediates, action) {
+                (b"+", 'q') => Dcs::GetTcap,
+                (b"$", 'q') => Dcs::Rqss,
+                _ => Dcs::Ignored,
+            }
+        });
+    }
+
+    /// One payload byte. Accumulated only for the two sequences that are answered — a
+    /// sixel frame or a tmux passthrough is consumed here at zero cost and never stored.
+    fn put(&mut self, byte: u8) {
+        let t = &mut *self.0;
+        if !matches!(t.dcs, Some(Dcs::GetTcap | Dcs::Rqss)) {
+            return;
+        }
+        if t.dcs_payload.len() >= DCS_PAYLOAD_LIMIT {
+            // Past the ceiling the sequence is abandoned outright rather than truncated:
+            // a truncated request is a different request, and answering one is exactly
+            // the confident-wrong-answer failure the whole design avoids. Sticky, so no
+            // later byte can revive it.
+            t.dcs = Some(Dcs::TooLong);
+            t.dcs_payload.clear();
+            return;
+        }
+        t.dcs_payload.push(byte);
+    }
+
+    fn unhook(&mut self) {
+        self.0.finish_dcs();
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
@@ -1584,10 +1929,9 @@ impl Perform for Performer<'_> {
                 t.saved_cursor = (t.col, t.row);
                 t.saved_pen = t.pen;
             }
-            // XTVERSION: `CSI > Ps q`. Answered as a DCS string per xterm's own
-            // format even though this crate cannot *parse* an incoming DCS (no
-            // `hook`/`put`/`unhook` on `Perform` below) — a reply is just bytes on
-            // the wire, and writing one needs none of that machinery.
+            // XTVERSION: `CSI > Ps q`. Answered as a DCS string per xterm's own format.
+            // The request is a CSI, not a DCS — the reply is simply spelled as one — so
+            // this stays here rather than moving in with `hook`/`put`/`unhook` above.
             'q' if intermediates == b">" => {
                 let version = env!("CARGO_PKG_VERSION");
                 t.reply
@@ -3745,6 +4089,285 @@ mod tests {
         let reply = String::from_utf8(t.state.reply.clone()).unwrap();
         assert!(reply.starts_with("\x1bP>|Metalterm "), "got {reply:?}");
         assert!(reply.ends_with("\x1b\\"), "got {reply:?}");
+    }
+
+    // --- DCS: XTGETTCAP ---
+
+    /// The whole point of XTGETTCAP: a program asks for a capability by hex-encoded name
+    /// and gets the value back, hex-encoded, without a terminfo database in the picture.
+    /// `436f` is `Co`, `323536` is `256`.
+    #[test]
+    fn xtgettcap_answers_the_colour_count() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q436f\x1b\\");
+        assert_eq!(t.state.reply, b"\x1bP1+r436f=323536\x1b\\");
+    }
+
+    /// `Co` is the termcap spelling and `colors` the terminfo one. A terminal that
+    /// answers only one of them refuses half its callers for no reason.
+    #[test]
+    fn xtgettcap_answers_both_spellings_of_the_colour_count() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q636f6c6f7273\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1+r636f6c6f7273=323536\x1b\\");
+    }
+
+    /// `RGB` is what a program reads to decide whether to emit truecolor at all, and the
+    /// value must agree with the `RGB#8` the shipped terminfo entry declares — a terminal
+    /// that contradicts its own entry is worse than one that says nothing.
+    #[test]
+    fn xtgettcap_answers_rgb_with_the_value_the_terminfo_entry_declares() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q524742\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1+r524742=38\x1b\\");
+    }
+
+    /// `TN` is the most-asked capability and is refused on purpose: the honest answer is
+    /// the `TERM` the child was actually given, which `pty::prepare_terminfo` decides and
+    /// the model cannot see. A refusal sends the program to `$TERM`, which is right; a
+    /// guess would send it to a terminfo entry that may not exist on the machine.
+    #[test]
+    fn xtgettcap_refuses_the_terminal_name_rather_than_guessing_it() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q544e\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP0+r544e\x1b\\");
+    }
+
+    /// A key capability has to come from a termcap table this terminal does not ship, so
+    /// it is refused rather than invented. The refusal echoes the name, which is how the
+    /// requester knows *which* of several queries failed.
+    #[test]
+    fn xtgettcap_refuses_a_capability_it_does_not_have() {
+        let mut t = term(20, 5);
+        // `6b444348` is `kDCH`, a key capability.
+        feed(&mut t, "\x1bP+q6b444348\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP0+r6b444348\x1b\\");
+    }
+
+    /// Several names arrive in one request separated by `;`, and the status digit belongs
+    /// to the whole string — so a mixed request can only be answered honestly as one
+    /// reply per name. This is the test that pins that decision.
+    #[test]
+    fn xtgettcap_answers_each_name_of_a_multi_name_request_separately() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q436f;544e;524742\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(
+            reply,
+            "\x1bP1+r436f=323536\x1b\\\x1bP0+r544e\x1b\\\x1bP1+r524742=38\x1b\\"
+        );
+    }
+
+    /// A name that is not even-length hex cannot be read, so there is nothing safe to
+    /// echo — the raw bytes could include controls that would corrupt the reply's own
+    /// framing. The bare refusal is xterm's documented form for an invalid request, and
+    /// it is still an answer: the program does not sit waiting.
+    #[test]
+    fn xtgettcap_refuses_a_malformed_name_without_echoing_it() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q4zz\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP0+r\x1b\\");
+    }
+
+    /// A DCS payload arrives byte by byte and a pty read can split it anywhere. This is
+    /// the reason the accumulator lives on `TermState` and not on the per-call
+    /// `Performer` — split the same query across three reads and the answer must not
+    /// change.
+    #[test]
+    fn xtgettcap_survives_a_payload_split_across_reads() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q43");
+        assert!(t.state.reply.is_empty(), "must not answer mid-payload");
+        feed(&mut t, "6f");
+        feed(&mut t, "\x1b\\");
+        assert_eq!(t.state.reply, b"\x1bP1+r436f=323536\x1b\\");
+    }
+
+    // --- DCS: bounding the payload ---
+
+    /// An unterminated DCS is a memory-exhaustion path: `put` is called for every byte
+    /// the program ever writes. Past the cap the sequence is abandoned rather than
+    /// truncated — answering a truncated name would mean answering a question nobody
+    /// asked — and, critically, the next well-formed query still works.
+    #[test]
+    fn an_oversized_dcs_payload_is_abandoned_and_does_not_wedge_the_next_query() {
+        let mut t = term(20, 5);
+        let flood = "41".repeat(DCS_PAYLOAD_LIMIT); // twice the cap, unterminated
+        feed(&mut t, &format!("\x1bP+q{flood}"));
+        assert!(
+            t.state.dcs_payload.len() <= DCS_PAYLOAD_LIMIT,
+            "payload grew past the cap: {}",
+            t.state.dcs_payload.len()
+        );
+        feed(&mut t, "\x1b\\");
+        assert!(
+            t.state.reply.is_empty(),
+            "an overrun request must not be answered: {:?}",
+            t.state.reply
+        );
+        feed(&mut t, "\x1bP+q436f\x1b\\");
+        assert_eq!(t.state.reply, b"\x1bP1+r436f=323536\x1b\\");
+    }
+
+    /// A DCS abandoned without a terminator never reaches `unhook`, so the buffer is
+    /// cleared when the *next* one opens. Without that, the leftover bytes prepend
+    /// themselves onto the next request and it is answered as a different question.
+    #[test]
+    fn an_abandoned_dcs_does_not_leak_its_payload_into_the_next_one() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q4341"); // `CA`, never terminated
+        feed(&mut t, "\x1bP+q436f\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert!(
+            reply.ends_with("\x1bP1+r436f=323536\x1b\\"),
+            "the second query must be answered on its own bytes: {reply:?}"
+        );
+    }
+
+    // --- DCS: DECRQSS ---
+
+    /// DECSTBM is one-based on the wire and zero-based in the model. Report it off by one
+    /// and a program that saves and restores the scroll region walks it up the screen.
+    #[test]
+    fn decrqss_reports_the_scroll_region() {
+        let mut t = term(20, 10);
+        feed(&mut t, "\x1b[2;7r");
+        feed(&mut t, "\x1bP$qr\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r2;7r\x1b\\");
+    }
+
+    /// A default pen reports as a bare `0`: the leading reset has already said that the
+    /// foreground and background follow the palette, so spelling `39;49` would only add
+    /// noise.
+    #[test]
+    fn decrqss_reports_a_default_pen_as_a_bare_reset() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP$qm\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r0m\x1b\\");
+    }
+
+    /// Every attribute reported has a matching arm in `apply_sgr`, so handing the report
+    /// back reproduces the pen. Inverse is in here deliberately: it is a separate `Pen`
+    /// field rather than an attribute bit, which is exactly how it gets forgotten.
+    #[test]
+    fn decrqss_reports_the_attributes_that_are_set() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[1;3;7;9;53m");
+        feed(&mut t, "\x1bP$qm\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r0;1;3;7;9;53m\x1b\\");
+    }
+
+    /// A styled underline has to come back in the `4:n` sub-parameter form it was set
+    /// with — reported as a plain `4`, a restore silently flattens a curly underline into
+    /// a straight one.
+    #[test]
+    fn decrqss_reports_a_styled_underline_in_its_sub_parameter_form() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[4:3m");
+        feed(&mut t, "\x1bP$qm\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r0;4:3m\x1b\\");
+    }
+
+    #[test]
+    fn decrqss_reports_explicit_colours() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[38;2;10;20;30;48;2;40;50;60m");
+        feed(&mut t, "\x1bP$qm\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r0;38;2;10;20;30;48;2;40;50;60m\x1b\\");
+    }
+
+    /// DECSCUSR `0` means "the terminal's own default", which is precisely what `None`
+    /// records — the user's setting, untouched by any application. Reporting it is a real
+    /// answer, not a refusal in disguise, and it round-trips.
+    #[test]
+    fn decrqss_reports_the_cursor_style_including_the_users_own_default() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP$q q\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r0 q\x1b\\");
+
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[3 q");
+        feed(&mut t, "\x1bP$q q\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r3 q\x1b\\");
+    }
+
+    /// DECSCL is not implemented, so it is refused outright. A program that saves and
+    /// restores writes back whatever it is told, so a guessed value would not stay a
+    /// guess — it would become the terminal's state.
+    #[test]
+    fn decrqss_refuses_a_setting_it_does_not_implement() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP$q\"p\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP0$r\x1b\\");
+    }
+
+    // --- DCS: the sequences we refuse ---
+
+    /// tmux control-mode passthrough is deliberately not implemented — this terminal is
+    /// the *outer* one, so honouring it would mean executing an unwrapped payload as
+    /// terminal input for a case that should not arise. The bar a refusal still has to
+    /// clear is this one: the payload is consumed, nothing is replied, and not a byte of
+    /// it reaches the screen.
+    #[test]
+    fn a_tmux_passthrough_is_consumed_without_reply_or_leaking_onto_the_screen() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bPtmux;set -g status off\x1b\\ok");
+        assert!(t.state.reply.is_empty(), "got {:?}", t.state.reply);
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'o', "payload leaked onto the screen");
+        assert_eq!(t.cell(1, 0).unwrap().ch, 'k');
+    }
+
+    /// The limitation that goes with the refusal above, pinned so it is not mistaken for
+    /// a bug in this terminal. tmux's passthrough escapes an inner ESC by doubling it,
+    /// but ECMA-48 ends a control string at the *first* ESC and `vte` implements exactly
+    /// that — so a passthrough carrying an escape sequence cannot be swallowed whole by
+    /// any conforming parser, this one included, and its tail is read as ordinary input.
+    /// Only tmux, which special-cases the doubling, can undo it. Nothing in `Perform` can
+    /// change this: the framing belongs to the DFA, not to the terminal.
+    #[test]
+    fn a_tmux_passthrough_carrying_an_escape_ends_at_that_escape() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bPtmux;\x1b\x1b[31mred\x1b\\");
+        assert!(t.state.reply.is_empty(), "got {:?}", t.state.reply);
+        // The tail is parsed as the terminal input it now is — the SGR takes effect.
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'r');
+    }
+
+    /// Sixel is not implemented and primary DA already declines to advertise it. Its
+    /// payload is long and full of bytes that would read as text, so the test that
+    /// matters is that the parser knows where the sequence ended: text written after it
+    /// must land in column zero.
+    #[test]
+    fn sixel_data_is_consumed_and_the_parser_resumes_in_the_right_place() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bPq#0;2;0;0;0#0~~@@vv@@~~@@~~$\x1b\\ok");
+        assert!(t.state.reply.is_empty(), "got {:?}", t.state.reply);
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'o');
+        assert_eq!(t.cell(1, 0).unwrap().ch, 'k');
+    }
+
+    /// A DCS this terminal answers must leave the parser in exactly the same place as one
+    /// it ignores. `hello` lands in column zero either way, or the sequence boundary was
+    /// misread.
+    #[test]
+    fn text_after_a_dcs_resumes_at_the_cursor() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1bP+q436f\x1b\\hello");
+        assert_eq!(t.cell(0, 0).unwrap().ch, 'h');
+        assert_eq!(t.cell(4, 0).unwrap().ch, 'o');
     }
 
     // --- BEL ---
