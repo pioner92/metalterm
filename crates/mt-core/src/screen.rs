@@ -79,6 +79,22 @@ pub mod flags {
     pub const DEFAULT_FG: u16 = 1 << 15;
 }
 
+/// Cell attributes that did not fit in [`flags`], which spent its last bit on
+/// [`flags::DEFAULT_FG`].
+///
+/// They live in [`Cell`]'s one spare padding byte rather than in a wider `flags`, so the
+/// cell stays 20 bytes — a number the whole scrollback is multiplied by, and one
+/// `the_cell_stays_twenty_bytes` pins. Not mirrored into `mt_gpu::grid::flags` yet:
+/// nothing draws either of these, and the renderer's own flag word is full too.
+pub mod ext_flags {
+    /// SGR 5 (and SGR 6, "rapid"). Cleared by SGR 25.
+    pub const BLINK: u8 = 1 << 0;
+    /// SGR 8, concealed. The cell keeps its character — this says not to draw it, which
+    /// is what lets a `⌘C` of a password prompt still copy what was typed. Cleared by
+    /// SGR 28.
+    pub const HIDDEN: u8 = 1 << 1;
+}
+
 /// SGR 4:x underline styles. The numbers are the sub-parameter itself, which is what
 /// lets the pen store the parsed value without a lookup either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -167,6 +183,9 @@ pub(crate) struct Cell {
     pub(crate) bg: u32,
     pub(crate) flags: u16,
     pub(crate) birth_ms: u32,
+    /// [`ext_flags`]: the attributes `flags` had no bit left for. Free — it sits in the
+    /// padding byte the struct was already carrying.
+    pub(crate) ext: u8,
     /// True once anything has been written here. Distinguishes "first appearance" from
     /// "rewritten", which is the difference between MORPH and MORPH_SHORT.
     pub(crate) written: bool,
@@ -181,6 +200,7 @@ impl Cell {
             bg: 0,
             flags: 0,
             birth_ms: 0,
+            ext: 0,
             written: false,
         }
     }
@@ -200,6 +220,7 @@ impl Cell {
             bg,
             flags: 0,
             birth_ms: 0,
+            ext: 0,
             written: true,
         }
     }
@@ -1149,11 +1170,36 @@ impl Screen {
         attrs: u16,
         now_ms: u32,
     ) {
+        self.put_wide_ext(col, row, ch, fg, bg, attrs, 0, now_ms);
+    }
+
+    /// As [`Self::put_wide`], carrying [`ext_flags`] as well.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_wide_ext(
+        &mut self,
+        col: u16,
+        row: u16,
+        ch: char,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        now_ms: u32,
+    ) {
         if col + 1 >= self.cols {
             return;
         }
-        self.put(col, row, ch, fg, bg, attrs | flags::WIDE, now_ms);
-        self.put(col + 1, row, ' ', fg, bg, attrs | flags::WIDE_TRAIL, now_ms);
+        self.put_ext(col, row, ch, fg, bg, attrs | flags::WIDE, ext, now_ms);
+        self.put_ext(
+            col + 1,
+            row,
+            ' ',
+            fg,
+            bg,
+            attrs | flags::WIDE_TRAIL,
+            ext,
+            now_ms,
+        );
     }
 
     /// Breaks the pair `col` belongs to, blanking whichever half is not about to be
@@ -1219,6 +1265,7 @@ impl Screen {
                 bg,
                 flags: morph,
                 birth_ms: now_ms,
+                ext: 0,
                 written: true,
             });
             self.note_rewrite(i, morph);
@@ -1236,6 +1283,24 @@ impl Screen {
     /// to a whole row.
     #[allow(clippy::too_many_arguments)]
     pub fn put(&mut self, col: u16, row: u16, ch: char, fg: u32, bg: u32, attrs: u16, now_ms: u32) {
+        self.put_ext(col, row, ch, fg, bg, attrs, 0, now_ms);
+    }
+
+    /// As [`Self::put`], carrying [`ext_flags`] — the attributes with no bit left in
+    /// `attrs`. A separate entry point rather than a ninth argument everywhere: the VT
+    /// parser is the only writer that has any of them, and every other caller means zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_ext(
+        &mut self,
+        col: u16,
+        row: u16,
+        ch: char,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        now_ms: u32,
+    ) {
         let Some(i) = self.index(col, row) else {
             return;
         };
@@ -1243,11 +1308,15 @@ impl Screen {
         let attrs = attrs & ATTR_MASK;
         // Marks count as content: re-printing a bare `e` over an `e` that carries an
         // acute must produce a bare `e`, not silently keep the accent.
+        // `ext` belongs in this test as much as `attrs` do: concealing a character that
+        // is already there changes nothing else about the cell, and without it SGR 8 over
+        // identical text would be dropped as a write that changed nothing.
         if old.written
             && old.ch == ch
             && old.fg == fg
             && old.bg == bg
             && (old.flags & ATTR_MASK) == attrs
+            && old.ext == ext
             && (self.marks.is_empty() || self.marks[i] == NO_MARKS)
         {
             return;
@@ -1270,6 +1339,7 @@ impl Screen {
             bg,
             flags: morph | attrs,
             birth_ms: now_ms,
+            ext,
             written: true,
         });
         self.clear_marks(i);
@@ -1574,6 +1644,7 @@ impl GridSource for Screen {
             fg: cell.fg,
             bg: cell.bg,
             flags: cell.flags,
+            ext: cell.ext,
             birth_ms: cell.birth_ms,
             marks,
         })
@@ -2255,6 +2326,31 @@ mod tests {
 
     fn screen() -> Screen {
         Screen::new(20, 4, FG)
+    }
+
+    /// The scrollback is 10 000 lines wide multiplied by this number — a 21st byte is
+    /// 24 after alignment, which is a fifth more memory for two flag bits. `ext` is
+    /// deliberately in the padding the struct already had; anything that pushes past it
+    /// has to go somewhere else instead.
+    #[test]
+    fn the_cell_stays_twenty_bytes() {
+        assert_eq!(size_of::<Cell>(), 20);
+        assert_eq!(align_of::<Cell>(), 4);
+    }
+
+    /// A cell that only changed its extended attributes still changed. Without `ext` in
+    /// `put_ext`'s equality test, `SGR 8` over the character already there is read as a
+    /// write that did nothing and the conceal never lands.
+    #[test]
+    fn concealing_text_that_is_already_there_still_writes() {
+        let mut s = screen();
+        s.put(0, 0, 'x', FG, 0, 0, 1000);
+        s.put_ext(0, 0, 'x', FG, 0, 0, ext_flags::HIDDEN, 5000);
+        assert_eq!(
+            s.cell(0, 0).unwrap().ext,
+            ext_flags::HIDDEN,
+            "the conceal was dropped as a write that changed nothing"
+        );
     }
 
     #[test]

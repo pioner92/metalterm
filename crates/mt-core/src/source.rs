@@ -18,6 +18,11 @@ pub struct SourceCell {
     pub bg: u32,
     /// Cell attribute bits; see `mt_gpu::grid::flags`.
     pub flags: u16,
+    /// The attributes `flags` had no bit left for; see
+    /// [`ext_flags`](crate::screen::ext_flags). Nothing draws these yet — the model
+    /// parses SGR 5 and SGR 8 and carries them, and the renderer has still to mirror
+    /// them into its own flag word.
+    pub ext: u8,
     /// Milliseconds since the renderer epoch. Drives morph and line-in at S3.
     pub birth_ms: u32,
     /// Combining marks stacked on `ch`. `'\0'` in the first slot means none, which is
@@ -32,6 +37,7 @@ impl SourceCell {
             fg,
             bg: 0,
             flags: 0,
+            ext: 0,
             birth_ms: 0,
             marks: crate::screen::NO_MARKS,
         }

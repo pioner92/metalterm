@@ -25,7 +25,7 @@ pub use inline::{ElementId, InlineObject, MAX_OBJECT_ROWS, MAX_OBJECTS, ObjectTa
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, WinSize};
 pub use reflow::ReflowMap;
-pub use screen::{BatchAnimations, Deletion, Reflowed, Screen, ScreenMode, flags};
+pub use screen::{BatchAnimations, Deletion, Reflowed, Screen, ScreenMode, ext_flags, flags};
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::{ChildExit, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};

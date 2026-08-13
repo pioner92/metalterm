@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
-use crate::screen::{Screen, ScreenMode, UnderlineStyle, flags};
+use crate::screen::{Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::inline::{InlineObject, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
@@ -61,6 +61,9 @@ struct Pen {
     fg: u32,
     bg: u32,
     attrs: u16,
+    /// Blink and conceal, which have no bit left in `attrs`; see
+    /// [`ext_flags`](crate::screen::ext_flags).
+    ext: u8,
     /// Set by SGR 7; swaps fg and bg at write time.
     inverse: bool,
 }
@@ -71,6 +74,7 @@ impl Pen {
             fg: theme.fg,
             bg: DEFAULT_BG,
             attrs: flags::DEFAULT_FG,
+            ext: 0,
             inverse: false,
         }
     }
@@ -793,6 +797,7 @@ impl TermState {
 
         let (fg, bg) = self.pen.resolved(&self.theme);
         let (col, row, attrs, now) = (self.col, self.row, self.pen.write_attrs(), self.now_ms);
+        let ext = self.pen.ext;
         let advance = if wide { 2 } else { 1 };
 
         // IRM: open the columns this character is about to fill and let the rest of the
@@ -806,9 +811,9 @@ impl TermState {
         }
 
         if wide {
-            self.screen.put_wide(col, row, c, fg, bg, attrs, now);
+            self.screen.put_wide_ext(col, row, c, fg, bg, attrs, ext, now);
         } else {
-            self.screen.put(col, row, c, fg, bg, attrs, now);
+            self.screen.put_ext(col, row, c, fg, bg, attrs, ext, now);
         }
 
         if self.col + advance < self.cols() {
@@ -884,7 +889,12 @@ impl TermState {
                 }
                 53 => self.pen.attrs |= flags::OVERLINE,
                 55 => self.pen.attrs &= !flags::OVERLINE,
+                // 6 is ECMA-48's "rapid" blink. Folded into the same bit, as every
+                // terminal that still blinks does: 25 turns both off, and a second rate
+                // is not something a caller could draw differently anyway.
+                5 | 6 => self.pen.ext |= ext_flags::BLINK,
                 7 => self.pen.inverse = true,
+                8 => self.pen.ext |= ext_flags::HIDDEN,
                 9 => self.pen.attrs |= flags::STRIKE,
                 // ECMA-48 calls 22 "normal intensity": it clears faint as well as bold,
                 // and a terminal that only clears bold leaves text dim for the rest of
@@ -892,7 +902,9 @@ impl TermState {
                 22 => self.pen.attrs &= !(flags::BOLD | flags::DIM),
                 23 => self.pen.attrs &= !flags::ITALIC,
                 24 => self.pen.attrs &= !(flags::UNDERLINE | flags::UNDERLINE_STYLE_MASK),
+                25 => self.pen.ext &= !ext_flags::BLINK,
                 27 => self.pen.inverse = false,
+                28 => self.pen.ext &= !ext_flags::HIDDEN,
                 29 => self.pen.attrs &= !flags::STRIKE,
                 // An explicit foreground stops following the palette; SGR 39 puts it
                 // back. That pair is the whole lifetime of `DEFAULT_FG`.
@@ -1286,8 +1298,16 @@ impl TermState {
                 style => out.push_str(&format!(";4:{}", style as u16)),
             }
         }
+        // Reported as plain `5`: the pen folds SGR 6 into the same bit, and `5` is what
+        // handing this string back would set.
+        if self.pen.ext & ext_flags::BLINK != 0 {
+            out.push_str(";5");
+        }
         if self.pen.inverse {
             out.push_str(";7");
+        }
+        if self.pen.ext & ext_flags::HIDDEN != 0 {
+            out.push_str(";8");
         }
         if attrs & flags::STRIKE != 0 {
             out.push_str(";9");
@@ -2971,6 +2991,52 @@ mod osc_and_mouse_tests {
         feed(&mut t, "\x1b[2mx");
         let cell = t.state.screen.cell(0, 0).unwrap();
         assert!(cell.flags & flags::DIM != 0, "SGR 2 set no faint flag");
+    }
+
+    /// SGR 5 and SGR 8 were parsed nowhere: `xterm-256color`, which this entry inherits
+    /// from, declares `blink` and `invis`, so programs emit both and the terminal was
+    /// dropping them on the floor.
+    #[test]
+    fn blink_and_conceal_are_parsed_into_the_cells_spare_byte() {
+        for (sgr, want) in [
+            ("5", ext_flags::BLINK),
+            ("6", ext_flags::BLINK),
+            ("8", ext_flags::HIDDEN),
+            ("5;8", ext_flags::BLINK | ext_flags::HIDDEN),
+        ] {
+            let mut t = term(80, 24);
+            feed(&mut t, &format!("\x1b[{sgr}mx"));
+            let cell = t.state.screen.cell(0, 0).unwrap();
+            assert_eq!(cell.ext, want, "SGR {sgr}");
+        }
+    }
+
+    /// Each reset takes its own attribute and leaves the other one alone; `SGR 0` takes
+    /// both, because the pen it installs is a fresh one.
+    #[test]
+    fn blink_and_conceal_have_working_resets() {
+        for (sgr, want) in [
+            ("5;8;25", ext_flags::HIDDEN),
+            ("5;8;28", ext_flags::BLINK),
+            ("5;8;25;28", 0),
+            ("5;8;0", 0),
+        ] {
+            let mut t = term(80, 24);
+            feed(&mut t, &format!("\x1b[{sgr}mx"));
+            let cell = t.state.screen.cell(0, 0).unwrap();
+            assert_eq!(cell.ext, want, "SGR {sgr}");
+        }
+    }
+
+    /// A concealed character is still *there* — the bit says do not draw it, not that the
+    /// cell is blank. Copying a password prompt has to copy what was typed.
+    #[test]
+    fn a_concealed_cell_keeps_its_character() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[8mhunter2");
+        let cell = t.state.screen.cell(0, 0).unwrap();
+        assert_eq!(cell.ch, 'h');
+        assert_eq!(cell.ext & ext_flags::HIDDEN, ext_flags::HIDDEN);
     }
 
     /// ECMA-48 calls 22 "normal intensity" — it clears faint as well as bold. Clearing
@@ -5065,6 +5131,18 @@ mod resize_tests {
         t.resize(5, 4);
         assert_eq!(line(&t, 0), "abcde");
         assert_eq!(line(&t, 1), "fghij", "the tail was cut off instead of wrapped");
+    }
+
+    /// A rewrap moves whole cells, so the spare byte travels with them exactly as `flags`
+    /// does — a concealed character is still concealed at whatever column it lands on.
+    #[test]
+    fn blink_and_conceal_survive_a_rewrap() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"\x1b[5;8mabcdefghij", 1000);
+        t.resize(5, 4);
+        let cell = t.cell(2, 1).expect("'h' left the grid");
+        assert_eq!(cell.ch, 'h', "the rewrap put something else here");
+        assert_eq!(cell.ext, ext_flags::BLINK | ext_flags::HIDDEN);
     }
 
     #[test]
