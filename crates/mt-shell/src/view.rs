@@ -483,11 +483,9 @@ define_class!(
                     return;
                 }
                 let now = current_time();
-                let accepted = self.ivars()
-                    .renderer
-                    .borrow_mut()
-                    .send_input(text.as_bytes(), now, false);
-                if !accepted {
+                let mut renderer = self.ivars().renderer.borrow_mut();
+                let accepted = renderer.send_input(text.as_bytes(), now, false);
+                if input_loss_is_audible(accepted, renderer.child_exited()) {
                     objc2_app_kit::NSBeep();
                 }
             });
@@ -802,12 +800,11 @@ define_class!(
                     if lines == 0.0 {
                         return;
                     }
-                    let accepted = iv
-                        .renderer
-                        .borrow_mut()
+                    let mut renderer = iv.renderer.borrow_mut();
+                    let accepted = renderer
                         .alternate_scroll(lines > 0.0, lines.abs() as usize, current_time())
                         .unwrap_or(true);
-                    if !accepted {
+                    if input_loss_is_audible(accepted, renderer.child_exited()) {
                         objc2_app_kit::NSBeep();
                     }
                     return;
@@ -2265,7 +2262,8 @@ impl TerminalView {
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();
         let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
-        if !renderer.send_input(&bytes, now, false) {
+        let accepted = renderer.send_input(&bytes, now, false);
+        if input_loss_is_audible(accepted, renderer.child_exited()) {
             objc2_app_kit::NSBeep();
         }
     }
@@ -2742,11 +2740,9 @@ impl TerminalView {
 
         let now = current_time();
         let text_deletion = keys::is_text_deletion(key_code, mods);
-        let accepted = self.ivars()
-            .renderer
-            .borrow_mut()
-            .send_input(&bytes, now, text_deletion);
-        if !accepted {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let accepted = renderer.send_input(&bytes, now, text_deletion);
+        if input_loss_is_audible(accepted, renderer.child_exited()) {
             objc2_app_kit::NSBeep();
         }
     }
@@ -3458,6 +3454,19 @@ fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
 /// instant nothing is listening — see `sync_mouse_moved_events` for what asks.
 fn wants_mouse_moved(panel_open: bool, hover_armed: bool, terminal_motion: bool) -> bool {
     panel_open || hover_armed || terminal_motion
+}
+
+/// Whether refused input has earned a sound.
+///
+/// `send_input` says `false` for two different things. One is a write queue saturated by a
+/// child that is not reading: something typed or pasted is genuinely lost, the hand has no
+/// other way to learn it, and a beep is the right answer. The other is a session that has
+/// already ended — and there the beep is wrong twice over. Nothing was lost that could have
+/// arrived, and `TERMINAL_CORE` §1 keeps the pane of a dead session open precisely so it can
+/// be scrolled and read, which people do while typing into it. Beeping on every keystroke
+/// there turns a held key into a machine gun.
+fn input_loss_is_audible(accepted: bool, child_exited: bool) -> bool {
+    !accepted && !child_exited
 }
 
 /// Whether this pane draws the window's *live* caret, as opposed to a parked one.
@@ -4357,6 +4366,7 @@ mod tests {
     use super::STARTUP_GRACE_SECONDS;
     use super::divider_position;
     use super::claims_pane_chord;
+    use super::input_loss_is_audible;
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,
@@ -5641,6 +5651,26 @@ mod tests {
         assert!(wants_mouse_moved(false, true, false), "a held ⌘ wants them");
         assert!(wants_mouse_moved(false, false, true), "DECSET 1003 wants them");
         assert!(wants_mouse_moved(true, true, true));
+    }
+
+    /// Refused input is worth a sound only while there is still a child refusing it.
+    ///
+    /// The dead-session case is the one that matters: `TERMINAL_CORE` §1 keeps that pane
+    /// open to be scrolled, people type into it, and a beep per keystroke makes a held key
+    /// into a machine gun. It is also the case a later edit is most likely to collapse
+    /// back into a plain `!accepted`.
+    #[test]
+    fn only_a_live_child_refusing_input_is_worth_a_beep() {
+        assert!(
+            input_loss_is_audible(false, false),
+            "a saturated queue loses real input and must say so"
+        );
+        assert!(
+            !input_loss_is_audible(false, true),
+            "a session that has ended has nothing left to lose"
+        );
+        assert!(!input_loss_is_audible(true, false), "accepted input is silent");
+        assert!(!input_loss_is_audible(true, true));
     }
 
     /// The whole of the second job: in a split, exactly one pane draws a live caret.
