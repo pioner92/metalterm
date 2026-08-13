@@ -353,6 +353,10 @@ struct TextHarness {
     typed: Option<(u32, u32, u32)>,
     commit: Commit,
     duration_scale: f32,
+    /// `Uniforms::reveal_scale` — the burst governor. `None` draws at rest, which is what
+    /// every other test wants; `Some` also marks the rows as output, because the shader
+    /// only applies the governor to rows a program produced.
+    reveal: Option<f32>,
 }
 
 fn text_harness() -> Option<TextHarness> {
@@ -385,6 +389,7 @@ fn text_harness_at(size: f64) -> Option<TextHarness> {
         typed: None,
         commit: Commit::default(),
         duration_scale: 1.0,
+        reveal: None,
     })
 }
 
@@ -487,6 +492,11 @@ impl TextHarness {
         build_instances(&mut self.atlas, &self.layout, source, &mut cells);
         let mut rows = Vec::with_capacity(self.layout.render_rows() as usize);
         self.layout.write_row_infos_from(source, &mut rows);
+        if self.reveal.is_some() {
+            for row in &mut rows {
+                row.packed |= u32::from(mt_core::source::row_flags::OUTPUT);
+            }
+        }
 
         // The atlas blit needs its own encoder, ahead of the render pass.
         self.flush_atlas();
@@ -509,6 +519,9 @@ impl TextHarness {
         uniforms.duration_scale = self.duration_scale;
         uniforms.cell_count = cells.len() as u32;
         uniforms.new_rows_from = self.new_rows_from;
+        if let Some(reveal) = self.reveal {
+            uniforms.reveal_scale = reveal;
+        }
         let strip = self.atlas.scramble();
         uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
@@ -1254,6 +1267,73 @@ fn every_new_line_variant_ramps_up_and_then_settles() {
             "{variant:?} settled on a different frame from the static render"
         );
     }
+}
+
+/// §2's `Stagger` is a claim about **one row**, and the burst governor has to shorten the
+/// sweep, not only the per-character fade.
+///
+/// Under a whole-screen repaint every row makes the same claim at once and the cascade
+/// stops reading as an entrance: it becomes a wipe travelling across the window. Measured
+/// on a recording of `claude` starting up — 200-odd columns, the reveal pinned at its 0.24
+/// floor — the rightmost eighth of the screen got its ink 383 ms after the leftmost.
+///
+/// Two things are asserted, because fixing the first alone can buy it with the second:
+///
+/// * a burst's last column lands far earlier than a quiet row's, and
+/// * a cell's ink never goes **down** while time goes up. Every reveal-scaled entrance
+///   computes `alpha = (age − col·step·reveal) / (d·reveal)`, so a reveal that moves under
+///   a running animation moves the cell's own delay with it. The recovery this replaced
+///   ramped at up to 3.42 per second against age's 1 — comfortably enough to run a cell
+///   backwards, which is a flicker, not a compression.
+#[test]
+fn a_burst_compresses_staggers_sweep_and_never_runs_a_cell_backwards() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    let last = h.layout.cols - 1;
+    let row: String = std::iter::repeat_n('M', usize::from(h.layout.cols)).collect();
+
+    // The first millisecond at which the row's *last* column carries real ink — the end of
+    // the sweep, which is the thing that reads as a wipe.
+    let sweep_end = |h: &mut TextHarness, reveal: f32| -> u32 {
+        h.reveal = Some(reveal);
+        let settled = {
+            let px = h.draw_new_line(&[row.as_str()], fg, 4_000, NewLine::Stagger);
+            h.cell_ink(&px, last, 0)
+        };
+        assert!(settled > 0, "the last column never drew at all");
+        let mut previous = 0u64;
+        let mut found = None;
+        for ms in (0..1_200).step_by(5) {
+            let px = h.draw_new_line(&[row.as_str()], fg, ms, NewLine::Stagger);
+            let ink = h.cell_ink(&px, last, 0);
+            assert!(
+                ink + settled / 50 >= previous,
+                "at reveal {reveal} the last column dimmed from {previous} to {ink} at \
+                 {ms} ms: the entrance ran backwards"
+            );
+            previous = ink;
+            if found.is_none() && ink > settled / 10 {
+                found = Some(ms);
+            }
+        }
+        h.reveal = None;
+        found.expect("the last column never lit")
+    };
+
+    let quiet = sweep_end(&mut h, 1.0);
+    let burst = sweep_end(&mut h, 0.24);
+    assert!(
+        quiet > 0,
+        "the sweep was instant even at rest; `Stagger` has stopped staggering"
+    );
+    assert!(
+        f64::from(burst) < f64::from(quiet) * 0.45,
+        "a burst's sweep ended at {burst} ms against a quiet row's {quiet} ms — the \
+         governor is still only scaling the fade, not the sweep"
+    );
 }
 
 /// MOTION_SETTINGS §3, every chip. The committed row flies from the pinned card to its
