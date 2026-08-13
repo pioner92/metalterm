@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -182,7 +183,14 @@ impl Session {
     }
 
     pub fn spawn_with_theme(size: WinSize, theme: Theme) -> io::Result<Self> {
-        let pty = Pty::spawn_with_theme(size, theme)?;
+        Self::spawn_in(size, theme, None)
+    }
+
+    /// As [`Self::spawn_with_theme`], starting the shell in `cwd` — the directory the
+    /// pane this one was opened from reported through OSC 7. See [`Pty::spawn_in`] for
+    /// what happens when that directory has since gone.
+    pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
+        let pty = Pty::spawn_in(size, theme, cwd)?;
         let term = Term::with_theme(size.cols, size.rows, theme);
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let write_queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
@@ -851,6 +859,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    /// The session-level half of [`Pty::spawn_in`]: a tab opened from another one starts
+    /// in that one's directory.
+    ///
+    /// The needle is the directory's *name* rather than its path — this reads the grid,
+    /// and a `/private/var/folders/...` path is long enough to wrap across two rows in an
+    /// 80-column window. `basename` keeps the answer inside one row, and the command as
+    /// typed does not contain it, so a match is the child's own output.
+    #[test]
+    fn a_session_starts_its_shell_where_it_was_told_to() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-session-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let mut s = Session::spawn_in(size(), default_theme(), Some(dir.as_path()))
+            .expect("could not spawn a session");
+        s.write(b"basename \"$(/bin/pwd)\"\r");
+        assert!(
+            pump_until(&mut s, &name, Duration::from_secs(15)),
+            "the shell never reported {name} as its directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The whole reason `child_status` is not the `i32` `waitpid` handed back: stored

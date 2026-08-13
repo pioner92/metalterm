@@ -43,10 +43,28 @@ impl Pty {
     /// from. Keeping this explicit prevents a saved app theme and process `MT_THEME`
     /// override from disagreeing in a newly opened session.
     pub fn spawn_with_theme(size: WinSize, theme: Theme) -> io::Result<Self> {
+        Self::spawn_in(size, theme, None)
+    }
+
+    /// As [`Self::spawn_with_theme`], starting the child in `cwd`.
+    ///
+    /// This is what makes a new pane open where the old one was. Without it every pane,
+    /// tab and window starts in the *app process's* directory — `/` for a bundle launched
+    /// from Finder — because nothing else ever calls `chdir`. The directory a caller
+    /// passes is the one OSC 7 reported into [`TermState::cwd`](crate::term::TermState).
+    ///
+    /// A directory that has since been removed or become unreadable is not fatal: the
+    /// `chdir` fails, the child keeps the app's directory and the shell still starts. A
+    /// pane in the wrong directory is a papercut; a pane that refuses to open is a bug.
+    pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
         // Build every allocation and environment lookup before `forkpty`. After fork,
         // another parent thread may own libc/Rust allocator locks; only async-signal-
         // safe calls are legal in the child until exec.
         let exec = ShellExec::from_environment(theme)?;
+        // `chdir` itself is async-signal-safe; building its argument is not, so the
+        // `CString` joins argv/envp on this side of the fork. A path with an interior
+        // NUL cannot name a directory, so it becomes "no directory asked for".
+        let cwd = cwd.and_then(|dir| CString::new(dir.as_os_str().as_bytes()).ok());
         // Built before the fork with everything else — after it, allocating is not legal.
         // `--rcfile` replaces the file an interactive non-login bash would read
         // (`~/.bashrc`); the wrapper sources the user's own back. Built before the fork
@@ -95,9 +113,14 @@ impl Pty {
                 Err(io::Error::last_os_error())
             }
             0 => {
-                // SAFETY: `path`, `argv`, and `envp` are NUL-terminated and remain
-                // alive in this forked address space. execve/_exit are async-safe.
+                // SAFETY: `path`, `argv`, `envp` and `cwd` are NUL-terminated and remain
+                // alive in this forked address space. chdir/execve/_exit are async-safe.
                 unsafe {
+                    if let Some(dir) = &cwd {
+                        // Deliberately unchecked: see `spawn_in` — a directory that has
+                        // gone leaves the child where it is rather than killing the pane.
+                        libc::chdir(dir.as_ptr());
+                    }
                     libc::execve(exec.path.as_ptr(), argv.as_ptr(), envp.as_ptr());
                     libc::_exit(127);
                 }
@@ -1162,6 +1185,63 @@ mod tests {
         assert!(
             out.contains("mt-marker-9134"),
             "shell never echoed the marker; got:\n{out}"
+        );
+    }
+
+    /// A directory of our own, named so two runs cannot collide.
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The whole point of `spawn_in`: a new pane opens where the old one was.
+    ///
+    /// Asserted against the directory the child is *actually* in — `/bin/pwd` is
+    /// `getcwd`, not the inherited `$PWD` — rather than against the call returning `Ok`,
+    /// which a spawn that quietly ignored the request would also do. Read from the raw
+    /// master rather than through a grid, so an 80-column window cannot wrap the path
+    /// out of a single needle.
+    #[test]
+    fn spawn_in_starts_the_child_in_the_directory_it_was_given() {
+        let dir = scratch_dir("cwd-test");
+        // The temp directory is reached through symlinks (`/var` → `/private/var`), and
+        // `getcwd` answers with the resolved path.
+        let want = fs::canonicalize(&dir).unwrap();
+        let want = want.to_str().unwrap().to_string();
+        let pty = Pty::spawn_in(size(), default_theme(), Some(dir.as_path()))
+            .expect("could not spawn a pty");
+        pty.write(b"/bin/pwd\n").unwrap();
+        let out = read_until(&pty, &want, Duration::from_secs(10));
+        assert!(
+            out.contains(&want),
+            "the child started somewhere else; wanted {want}, got:\n{out}"
+        );
+        drop(pty);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A directory that has gone must not sink the spawn — the pane opens wherever the
+    /// child lands and the shell still runs. Asserted by getting a command out of it: a
+    /// `Pty` whose child died on the way to `execve` would still be `Ok`.
+    #[test]
+    fn a_working_directory_that_no_longer_exists_does_not_sink_the_spawn() {
+        let dir = scratch_dir("cwd-gone-test");
+        fs::remove_dir_all(&dir).unwrap();
+        let pty = Pty::spawn_in(size(), default_theme(), Some(dir.as_path()))
+            .expect("a missing directory must not fail the spawn");
+        pty.write(b"echo mt-marker-4471\n").unwrap();
+        let out = read_until(&pty, "mt-marker-4471", Duration::from_secs(10));
+        assert!(
+            out.contains("mt-marker-4471"),
+            "the shell never echoed the marker; got:\n{out}"
         );
     }
 
