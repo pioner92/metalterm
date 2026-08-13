@@ -191,6 +191,15 @@ pub fn run() {
         crate::settings_window::open_or_focus(mtm);
     }
 
+    // `MT_SPLITS=n` splits n times and reports the surviving pane count — see
+    // `TerminalView::split_for_bring_up`.
+    if let Some(count) = std::env::var("MT_SPLITS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        view.split_for_bring_up(count);
+    }
+
     if std::env::var_os("MT_RUN_SECONDS").is_some() {
         // Lets a bring-up script capture exactly this window and nothing else.
         println!("window-number {}", window.windowNumber());

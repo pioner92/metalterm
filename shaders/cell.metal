@@ -416,8 +416,22 @@ static inline Entrance newLineEntrance(constant Uniforms& U, float age, uint col
             if (span > NL_STAGGER_CAP) {
                 step = NL_STAGGER_CAP / float(max(U.cols, 1u));
             }
+            // The sweep scales with the burst too, not just the per-character fade.
+            //
+            // §2's cascade is a claim about *one row*: the phase offset shows which way
+            // the row arrived. Under a whole-screen repaint — a TUI starting up, `claude`
+            // drawing its first frame — every row claims it at once, and 400 ms of
+            // left-to-right is not an entrance any more, it is a wipe across the window.
+            // Measured on a recording of exactly that: the rightmost eighth of the screen
+            // got its ink 383 ms after the leftmost, against this constant's 400.
+            //
+            // `reveal` is the governor that already shortens every other variant under
+            // pressure, and it was scaling `d` here while leaving `step` alone — so the
+            // one term that reads as a wipe was the one term it did not touch. At one line
+            // a second this is 1.0 and the cascade is exactly what §2 specifies; on a
+            // screenful it is 0.24, and 400 ms becomes 96.
             float d = max(NL_STAGGER_DURATION * s * reveal, 1e-4);
-            e.alpha = saturate((age - float(col) * step * s) / d);
+            e.alpha = saturate((age - float(col) * step * s * reveal) / d);
             break;
         }
         case NL_SNAP: {

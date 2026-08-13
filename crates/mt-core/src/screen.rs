@@ -613,6 +613,47 @@ impl Screen {
         });
     }
 
+    /// Follows pending deletions when the screen moves under them.
+    ///
+    /// A deletion is recorded the instant a cell is blanked, with the row it was on *then*
+    /// — but a batch is not one moment. ZLE erases its editor line and then prints a
+    /// completion list that scrolls the screen, all before `finish_batch`, and every
+    /// consumer downstream reads `row` as a row of the screen as it ends up: the renderer
+    /// asks whether that row is the hidden prompt, and draws the fragments at
+    /// `rows[row].y`. Left unshifted, the erase from the input surfaced as a burst of
+    /// decay some rows lower, over the candidate list — a glyph coming apart where the
+    /// user had deleted nothing, and it repeated on every keystroke until the list went
+    /// away.
+    ///
+    /// Rows carried out of the region are dropped rather than clamped: the character is
+    /// off the screen, and a burst has nowhere honest to land.
+    fn shift_deletion_candidates(&mut self, top: u16, bottom: u16, n: u16, up: bool) {
+        if n == 0 || self.deletion_candidates.is_empty() {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        self.deletion_candidates.retain_mut(|candidate| {
+            let row = candidate.deletion.row;
+            if row < top || row > bottom {
+                return true;
+            }
+            let moved = if up {
+                if row < top.saturating_add(n) {
+                    return false;
+                }
+                row - n
+            } else {
+                if row + n > bottom {
+                    return false;
+                }
+                row + n
+            };
+            candidate.deletion.row = moved;
+            candidate.index = usize::from(moved) * cols + usize::from(candidate.deletion.col);
+            true
+        });
+    }
+
     fn finalize_deletions(&mut self) {
         let candidates = std::mem::take(&mut self.deletion_candidates);
         for candidate in candidates {
@@ -1542,6 +1583,7 @@ impl Screen {
                 self.push_history(row);
             }
         }
+        self.shift_deletion_candidates(top, bottom, n, true);
         let moved = height - n;
         let dst = usize::from(top) * cols;
         let src = usize::from(top + n) * cols;
@@ -1567,6 +1609,7 @@ impl Screen {
         let cols = usize::from(self.cols);
         let height = bottom - top + 1;
         let n = n.min(height);
+        self.shift_deletion_candidates(top, bottom, n, false);
         let moved = height - n;
         let src = usize::from(top) * cols;
         let dst = usize::from(top + n) * cols;
@@ -2845,6 +2888,49 @@ mod deletion_tests {
 
     const FG: u32 = 0xefec_e7ff;
 
+    /// A deletion names a row of the screen it is *read* on, not of the screen it happened
+    /// on — and a batch that erases and then scrolls is two different screens.
+    ///
+    /// This is what ZLE does on every keystroke while a completion list is open: rewrite
+    /// the editor line, print candidates, let the screen scroll, all before the batch
+    /// closes. The renderer reads the row back to ask whether the dock owns it and where
+    /// to draw the fragments, so a row still pointing at the pre-scroll screen put a burst
+    /// of decay over the candidate list — visible, repeating on every keystroke, and for a
+    /// character the user had deleted somewhere else entirely.
+    #[test]
+    fn a_deletion_follows_the_screen_that_scrolls_under_it() {
+        let mut s = Screen::new(80, 24, FG);
+        s.write_row(1, "bbb", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.erase_cells(1, 0, 80, 0);
+        s.scroll_up(0, 23, 1, 0);
+        s.finish_batch();
+        let deletions = s.deletions();
+        assert!(!deletions.is_empty(), "the erase recorded no deletion");
+        for deletion in deletions {
+            assert_eq!(
+                deletion.row, 0,
+                "a deletion kept its pre-scroll row after the screen moved under it"
+            );
+        }
+
+        // A character erased on a row that then leaves the screen has nowhere to land.
+        let mut s = Screen::new(80, 24, FG);
+        s.write_row(0, "aaa", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        s.erase_cells(0, 0, 80, 0);
+        s.scroll_up(0, 23, 1, 0);
+        s.finish_batch();
+        assert!(
+            s.deletions().is_empty(),
+            "a deletion survived the row it was on leaving the screen"
+        );
+    }
+
     #[test]
     fn a_character_becoming_a_space_is_a_deletion() {
         let mut s = Screen::new(20, 4, FG);
@@ -3312,6 +3398,7 @@ mod contiguity_tests {
         }
         assert!(term.state.screen.history_joins_screen());
     }
+
 }
 
 #[cfg(test)]

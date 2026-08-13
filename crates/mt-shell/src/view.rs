@@ -1060,6 +1060,25 @@ impl TerminalView {
         }
     }
 
+    /// `MT_SPLITS=n` splits n times at startup and prints how many panes came out.
+    ///
+    /// Bring-up only, for the same reason `MT_SETTINGS_WINDOW` exists: ⌘⇧D is a chord, and
+    /// what it does is an AppKit *ownership* question — whether the previous split view
+    /// stayed alive — which no unit test in this crate can reach. `panes 3` after two
+    /// splits is the whole assertion; the bug this was written for printed `panes 2`.
+    pub(crate) fn split_for_bring_up(&self, count: usize) {
+        for _ in 0..count {
+            self.split_terminal();
+        }
+        // SAFETY: main thread, and reading the view tree mutates nothing.
+        let panes = unsafe { self.superview() }
+            .and_then(|view| view.downcast::<NSSplitView>().ok())
+            .map_or(1, |split| split.subviews().len());
+        println!("panes {panes}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
     /// Splits *this pane*: a second terminal beside it, drawing through the same context —
     /// same device, same pipelines, same 16 MB glyph atlas. Panes elsewhere in the window
     /// are not touched, so `⌘⇧D` twice gives three terminals, as it does in every other
@@ -1136,7 +1155,6 @@ impl TerminalView {
                 return;
             }
         };
-
         let frame = match placement {
             // The window resizes its content view anyway; `bounds` is what the first split
             // has always used and what `adjustSubviews` below measures against.
@@ -1188,7 +1206,10 @@ impl TerminalView {
         }
 
         split.adjustSubviews();
-        split.setPosition_ofDividerAtIndex(split.bounds().size.width * 0.5, 0);
+        // The new split holds exactly two panes, so this is a half — but through the same
+        // tested arithmetic every other divider goes through, rather than a second formula
+        // that happens to agree at n = 2.
+        even_dividers(&split);
         window.makeFirstResponder(Some(&second));
         second.start_clock();
         second.start_display_link();
@@ -3111,6 +3132,41 @@ fn title_update<'a>(
     }
 }
 
+/// Where divider `index` goes so that `panes` panes come out equal.
+///
+/// A divider's position is the near edge of the gap, so it clears `index` whole panes and
+/// the `index` dividers already behind it. Split out from the AppKit call because this is
+/// the part with an off-by-one in it, and a window is a poor place to find one.
+fn divider_position(total: f64, panes: usize, thickness: f64, index: usize) -> f64 {
+    let gaps = panes.saturating_sub(1) as f64;
+    let pane = (total - gaps * thickness) / panes.max(1) as f64;
+    (index + 1) as f64 * pane + index as f64 * thickness
+}
+
+/// Shares the split's length out equally between its panes.
+///
+/// Generalizes what the first split hard-coded as `width * 0.5`: with three panes that
+/// constant would have wedged two of them into the left half.
+fn even_dividers(split: &NSSplitView) {
+    let panes = split.subviews().len();
+    if panes < 2 {
+        return;
+    }
+    let bounds = split.bounds();
+    let total = if split.isVertical() {
+        bounds.size.width
+    } else {
+        bounds.size.height
+    };
+    let thickness = split.dividerThickness();
+    for index in 0..panes - 1 {
+        split.setPosition_ofDividerAtIndex(
+            divider_position(total, panes, thickness, index),
+            index as isize,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3122,6 +3178,7 @@ mod tests {
         panic_message, release_report_cell, scroll_history_key, scroll_page_lines,
         selection_drag_started, selection_origin_at, split_placement, titlebar_contains_y,
     };
+    use super::divider_position;
     use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
     use crate::keys::{Modifiers, vk};
     use mt_core::ChildExit;
@@ -3339,6 +3396,44 @@ mod tests {
         owed.mark_pressed(Button::Left, (3, 4));
         owed.note_drag(Button::Left, (5, 5));
         assert_eq!(owed.take_owed(Button::Left), Some((5, 5)));
+    }
+
+    /// Equal panes, whatever their number — and the dividers themselves take room.
+    ///
+    /// The first split hard-coded `width * 0.5`, which is right for two panes and wedges
+    /// three into the left half. The arithmetic is here rather than at the AppKit call
+    /// because this is where an off-by-one would live, and a window is a poor place to
+    /// find one.
+    #[test]
+    fn dividers_share_the_split_out_evenly() {
+        const TOTAL: f64 = 1000.0;
+        const THICK: f64 = 1.0;
+
+        // Two panes: the old constant, minus the divider's own half.
+        assert!((divider_position(TOTAL, 2, THICK, 0) - 499.5).abs() < 1e-9);
+
+        for panes in 2..8usize {
+            let positions: Vec<f64> = (0..panes - 1)
+                .map(|index| divider_position(TOTAL, panes, THICK, index))
+                .collect();
+            // Every pane the same width: the first, the ones between two dividers, and the
+            // last, which runs to the far edge.
+            let expected = (TOTAL - (panes - 1) as f64 * THICK) / panes as f64;
+            let mut edge = 0.0;
+            for (index, &position) in positions.iter().enumerate() {
+                assert!(
+                    (position - edge - expected).abs() < 1e-9,
+                    "{panes} panes: pane {index} came out {:.3} wide, not {expected:.3}",
+                    position - edge
+                );
+                edge = position + THICK;
+            }
+            assert!(
+                (TOTAL - edge - expected).abs() < 1e-9,
+                "{panes} panes: the last pane came out {:.3} wide, not {expected:.3}",
+                TOTAL - edge
+            );
+        }
     }
 
     #[test]

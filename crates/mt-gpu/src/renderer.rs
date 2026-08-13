@@ -1447,7 +1447,9 @@ impl Renderer {
             Action::Find(what) => self.apply_find(what, now),
             Action::ClosePalette => self.overlay.close(),
             Action::ScrollToTop => {
-                let lines = self.scrollback_lines();
+                // The anchor's fill, not history, is the top: parking on `scrollback_lines`
+                // would land the viewport inside ground the fill already covers.
+                let lines = self.max_scroll();
                 self.scroll.glide_to(lines, lines);
                 self.apply_scroll(now);
             }
@@ -2043,6 +2045,18 @@ impl Renderer {
             self.rewrapped = true;
             self.arm_settle(live);
         }
+
+        // A taller window widens §5's gap, the anchor fills more of it from history, and
+        // the ceiling comes *down* — under a viewport that may already be above it.
+        // `poll_session` clamps too and the app polls every frame, but this must not
+        // depend on the order of two calls the window server drives: left above the
+        // ceiling, `apply_scroll` asks for more history than exists, the model gives what
+        // it has, and the content stops responding to the wheel. Measured: a viewport left
+        // at 13.00 against a ceiling that had fallen to 9.00.
+        let max = self.max_scroll();
+        if self.scroll.position() > max {
+            self.scroll.clamp(max);
+        }
     }
 
     /// Starts the animation clock. Called once the first real frame arrives, so the
@@ -2308,7 +2322,7 @@ impl Renderer {
     /// Scrolls the way a finger does: the gesture has already done the animating, so
     /// the viewport lands exactly where the delta says, fractional lines and all.
     pub fn scroll_drag(&mut self, delta_lines: f64, now: f64) -> bool {
-        let max = self.scrollback_lines();
+        let max = self.max_scroll();
         let before = self.scroll.position();
         self.scroll.drag(delta_lines, max);
         if (self.scroll.position() - before).abs() < f64::EPSILON {
@@ -2321,7 +2335,7 @@ impl Renderer {
     /// Scrolls the way a wheel notch does: a discrete step with no motion of its own,
     /// so the viewport eases toward it over the next few frames.
     pub fn scroll_glide(&mut self, delta_lines: f64, now: f64) -> bool {
-        let max = self.scrollback_lines();
+        let max = self.max_scroll();
         let before = self.scroll.position();
         self.scroll.glide(delta_lines, max);
         if !self.scroll.is_animating() && (self.scroll.position() - before).abs() < f64::EPSILON {
@@ -2337,6 +2351,27 @@ impl Renderer {
         self.session
             .as_ref()
             .map_or(0.0, |s| s.scrollback_len() as f64)
+    }
+
+    /// How far back the viewport may travel — history, less what §5's anchor has already
+    /// pulled down to fill its gap.
+    ///
+    /// `apply_scroll` asks the model for `placement.lines + fill`, so this is exactly the
+    /// bound that keeps that sum inside the buffer: at the limit the first line of history
+    /// sits on the first row, which is what "scrolled to the top" means. Without it the
+    /// last `fill` lines of the gesture ask for history that is already on screen and the
+    /// content stops moving — the same dead zone `anchor_gap` describes, arrived at from
+    /// the other side.
+    ///
+    /// Unlike `scrollback_lines` this can *decrease*: dismissing a completion list leaves
+    /// the live screen sparse, the gap opens, and the fill takes rows the viewport was
+    /// using. The clamp that follows is an ordinary content displacement, so §2's lift
+    /// covers it like any other.
+    ///
+    /// Cost: one `anchor_gap` — two cached row reads and integer compares, no scan and no
+    /// allocation — per scroll event, not per frame.
+    fn max_scroll(&self) -> f64 {
+        (self.scrollback_lines() - self.anchor_gap().1 as f64).max(0.0)
     }
 
     /// Pushes the animator's position into the model and the row buffer.
@@ -3290,12 +3325,18 @@ impl Renderer {
         // animator is the authority here, so it has to be told, or the next frame would
         // write the stale position back and the view would snap.
         let history_now = self.scrollback_lines();
+        // The ceiling can now fall while history only ever grows: dismissing a completion
+        // list leaves the live screen sparse, §5's gap opens, and the fill takes rows the
+        // viewport was standing on. So the clamp is unconditional rather than a branch of
+        // "history shrank" — and it is a content displacement like any other, which the
+        // frame's own lift covers.
+        let max_now = self.max_scroll();
         if history_now > history_before && !self.scroll.is_at_bottom() {
             self.scroll
-                .follow_history(history_now - history_before, history_now);
+                .follow_history(history_now - history_before, max_now);
             self.apply_scroll(now);
-        } else if history_now < history_before {
-            self.scroll.clamp(history_now);
+        } else if self.scroll.position() > max_now {
+            self.scroll.clamp(max_now);
             self.apply_scroll(now);
         }
 
@@ -3338,6 +3379,18 @@ impl Renderer {
             let cell_density =
                 batch_rewrites as f32 / (self.layout.cell_count().max(1) as f32 * 0.35);
             let pressure = row_density.max(cell_density).clamp(0.0, 1.0);
+            // Latched for the batch, not eased back toward 1 every frame. Every entrance
+            // that scales by this divides by it — `alpha = (age − col·step·reveal)/(d·reveal)`
+            // — so a reveal that *grows* while `age` grows can push a cell's delay back
+            // under it and run its alpha backwards. The old recovery moved at up to 3.42
+            // per second against age's 1: plainly enough to reverse it, and visible as a
+            // flicker rather than as the compression it was meant to be.
+            //
+            // Nothing is lost by holding it: this line already recomputes the value from
+            // scratch on every batch that changes a row, so the ease was only ever
+            // reshaping animations that were already in flight, never preparing the next
+            // one. And an in-flight batch is insulated from its successor by `new_rows_ms`,
+            // which stops naming it the moment a newer batch lands.
             self.reveal_scale = if self.semantic_event_phase == SemanticPhase::Input {
                 1.0
             } else {
@@ -3354,18 +3407,26 @@ impl Renderer {
 
         self.note_typed_cells(now, &changed_rows);
 
-        // The dock owns deletions from the hidden input row. Do not let those invisible
-        // cell rewrites consume its physical Backspace/Delete permits before the chrome
-        // pass can spawn the effect at the coordinates the user actually saw.
-        let input_rows = self
-            .session
-            .as_ref()
-            .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()));
-        deletions.retain(|deletion| {
-            let dock_owns_row =
-                input_rows.is_some_and(|(first, last)| (first..=last).contains(&deletion.row));
-            !dock_owns_row && !self.row_is_hidden(deletion.row)
-        });
+        // Whose deletion is this? `DECAY.md` authorizes the effect by the physical key, and
+        // a physical Backspace edits exactly one input surface. When the dock is that
+        // surface, every cell the shell blanks on the grid in the same batch is the shell
+        // *redrawing* — its hidden echo of the line, and the completion list it reflows
+        // underneath — so none of it is a deletion the user made and none of it may hold a
+        // permit.
+        //
+        // Filtering only the prompt's own rows was not enough, and the difference is
+        // visible: with a candidate list open, ZLE erases list rows on every keystroke, one
+        // of those survived the row filter, and the keystroke's single permit went to it.
+        // The user got a burst of fragments over the list — a glyph coming apart where they
+        // had deleted nothing — and the dock, its permit already spent, animated nothing.
+        //
+        // A program that draws its own prompt is untouched: `dock_is_input` is false for a
+        // TUI and for anything running, which is where §4's grid-side decay belongs.
+        if self.dock_is_input() {
+            deletions.clear();
+        } else {
+            deletions.retain(|deletion| !self.row_is_hidden(deletion.row));
+        }
         // Screen mutations alone never authorize this effect. Match at most one
         // visible deletion to each recent physical Backspace/Forward Delete key.
         let allowed_deletions = self.input_decay.take(now, deletions.len());
@@ -3588,6 +3649,20 @@ impl Renderer {
     /// what the user asked to be rid of. `Screen::history_joins_screen` is that
     /// distinction: an erase that takes out row 0 cuts the screen loose from the history
     /// above it, and a partial one does not.
+    /// **Independent of the scroll position**, and that is the whole of its correctness.
+    ///
+    /// Writing `p` for the position, `H` for history and `g` for the gap, the content's
+    /// origin in rows is `floor(p) + fill − H + blank + frac(p)`. Deriving `fill` from
+    /// `H − p` — history still above the *viewport* rather than above the screen — makes
+    /// that `floor(p) + (H − p) − H + frac(p)`, which is **zero for every `p`**: each line
+    /// of scroll is cancelled by a line of fill, so the top `g` lines of history are a
+    /// dead zone in both directions, and the `usize` truncation flips the sum by ±1 inside
+    /// it as `frac(p)` crosses. Measured on a recording: one glide moved the content 420 px
+    /// and then sixteen seconds of scrolling moved it not one sub-pixel.
+    ///
+    /// So the fill is what history owes the *screen*, asked once and unaffected by where
+    /// the viewport is looking; the user's scroll adds to it, and `max_scroll` is what
+    /// keeps the sum inside the buffer.
     fn anchor_gap(&self) -> (f64, usize) {
         let Some(session) = self.session.as_ref() else {
             return (0.0, 0);
@@ -3597,7 +3672,7 @@ impl Renderer {
         };
         let gap = f64::from(self.layout.feed_anchor_shift(used_rows, true)) / self.layout.cell_h;
         let available = if session.history_joins_screen() {
-            self.scrollback_lines() - self.scroll.position()
+            self.scrollback_lines()
         } else {
             0.0
         };
@@ -4559,7 +4634,6 @@ impl Renderer {
         // was submitted. This prevents the first wheel frame after idle from consuming
         // the entire idle gap and jumping several animation frames ahead.
         let dt = frame_dt.clamp(0.0, 0.048);
-        self.reveal_scale += (1.0 - self.reveal_scale) * (1.0 - (-dt * 4.5).exp()) as f32;
         // §3's flight is over. Cleared rather than left to the shader's age test, because
         // `commit_ms` is a wrapping `u32` of milliseconds: left set, it comes back around
         // after ~49 days and flies the newest prompt row in unprompted. The same trap
@@ -8031,6 +8105,15 @@ mod tests {
             Box::new(|r| r.note_feed_displacement(1.0)),
             &mut probe,
         );
+        // Not per frame — per scroll event and once per pump — but it is the one thing a
+        // wheel notch newly pays for, so it belongs on the same scale as the frame budget.
+        time(
+            "max_scroll",
+            Box::new(|r| {
+                std::hint::black_box(r.max_scroll());
+            }),
+            &mut probe,
+        );
         // Does the anchor's fill flicker? Every change re-pushes the model's view offset,
         // which marks every row dirty and rebuilds the grid — cheap once, not per frame.
         let mut changes = 0u32;
@@ -9230,6 +9313,141 @@ line {line}"));
         );
     }
 
+    /// The other branch of the anchor: a sparse live screen the history above it
+    /// **continues**, which is what a dismissed completion list leaves behind.
+    ///
+    /// The shallow test above goes through `fill = 0` — its screen was cleared, so
+    /// `history_joins_screen` is false — which is exactly why it stayed green while this
+    /// was broken. Here the gap is filled from history, and the question is whether a
+    /// scroll through that region moves the content at all.
+    ///
+    /// Measured on a recording before the fix: one glide moved the content 420 px and
+    /// then sixteen seconds of scrolling moved it not one sub-pixel, because `fill` was
+    /// derived from `history − position` and cancelled the gesture line for line.
+    ///
+    /// Asserted as a property, not a mechanism: sweep the position from rest to the
+    /// ceiling and require the content's origin to rise every step, by about the step and
+    /// never by more than a row. That one shape catches both the dead zone (a step of
+    /// zero) and the ±1 truncation bounce (a step of a whole row, or a negative one).
+    ///
+    /// Checked against the code it was written for: with `anchor_gap` and `scroll_drag`
+    /// both put back, this fails at position 13.25 — the `history − gap` boundary — with
+    /// the content moving −39 px on a +0.25-line step.
+    #[test]
+    fn scrolling_through_the_anchors_filled_gap_moves_the_content_every_step() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // Three screenfuls, so history is deep, and then an erase from row 3 downward —
+        // ZLE's own way of taking a candidate list back. Row 0 survives, so the screen
+        // stays joined to the history above it and the gap is offered to it.
+        let mut setup = String::from("\x1b]133;A\x07$ \x1b]133;B\x07");
+        for line in 0..usize::from(renderer.layout.rows) * 3 {
+            setup.push_str(&format!("\r\nline {line}"));
+        }
+        setup.push_str("\x1b[3;1H\x1b[J");
+        session.term_mut().advance(setup.as_bytes(), 0);
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+        // The fill's own arrival is a displacement of its own — the app applies it on the
+        // frame the gap opens. Settle it before measuring, or the first step is measuring
+        // that instead of the gesture.
+        renderer.apply_scroll(0.0);
+
+        let cell = renderer.layout.cell_h;
+        assert!(
+            renderer
+                .session
+                .as_ref()
+                .is_some_and(mt_core::Session::history_joins_screen),
+            "the setup cut the screen loose from history; this is the other test's branch"
+        );
+        let (blank, fill) = renderer.anchor_gap();
+        assert!(
+            fill > 4 && blank == 0.0,
+            "expected a gap filled from history, got fill {fill} over {blank:.1} blank rows"
+        );
+        let max = renderer.max_scroll();
+        assert!(
+            max > 4.0,
+            "history was {} lines and the fill took all but {max}",
+            renderer.scrollback_lines()
+        );
+
+        // Through `scroll_drag`, which is what a finger reaches, and until it refuses the
+        // gesture. That is the whole invariant: **a step the animator accepts is a step
+        // the content takes.** Asserting against a ceiling this test computed itself would
+        // prove nothing — the old code's dead zone begins exactly where the new ceiling
+        // ends, so a sweep bounded by `max_scroll` walks right past it. Letting the
+        // production path say when to stop is what puts the dead zone inside the loop.
+        const STEP: f64 = 0.25;
+        let mut previous = renderer.content_origin();
+        let mut steps = 0;
+        while renderer.scroll_drag(STEP, 1.0) {
+            steps += 1;
+            let origin = renderer.content_origin();
+            let moved = origin - previous;
+            assert!(
+                (moved - STEP * cell).abs() < 1.0,
+                "at position {:.2} the animator took a {STEP}-line step and the content \
+                 moved {moved:.1} px, not {:.1}: the scroll is being cancelled rather than \
+                 refused",
+                renderer.scroll.position(),
+                STEP * cell
+            );
+            previous = origin;
+            assert!(steps < 4000, "the scroll never reached a ceiling");
+        }
+        assert!(
+            (renderer.scroll.position() - max).abs() < STEP,
+            "the gesture stopped at {:.2}, not at the {max}-line ceiling",
+            renderer.scroll.position()
+        );
+        // The endpoint the ceiling exists to name: absolute line 0 on the first row.
+        assert!(
+            renderer.content_origin().abs() < 1.0,
+            "at the ceiling the top of history sat {:.1} px off the top row",
+            renderer.content_origin()
+        );
+
+        // A taller window is the other way the ceiling moves — more rows, a wider gap,
+        // more of it filled from history — and it moves *down*, under a viewport already
+        // standing at the old one. Nothing polls here, deliberately: `resize` has to leave
+        // the scroll somewhere the wheel still works, without depending on a pump landing
+        // between the two.
+        renderer.resize(1200.0, 900.0, 2.0);
+        let grown = renderer.max_scroll();
+        assert!(
+            renderer.scroll.position() <= grown + f64::EPSILON,
+            "after growing the window the viewport sat at {:.2}, past the {grown:.2}-line \
+             ceiling: the wheel has nothing left to move",
+            renderer.scroll.position()
+        );
+        // The rewrap's own displacement is not the gesture's; settle it the way the next
+        // frame does before asking what a step is worth.
+        renderer.apply_scroll(2.0);
+        let before = renderer.content_origin();
+        assert!(
+            renderer.scroll_drag(-STEP, 2.0),
+            "scrolling back down after the resize was refused outright"
+        );
+        assert!(
+            (renderer.content_origin() - before + STEP * renderer.layout.cell_h).abs() < 1.0,
+            "after the resize a {STEP}-line step moved the content {:.1} px",
+            renderer.content_origin() - before
+        );
+    }
+
     /// `pin_input_card` must hide the live row's grid glyphs, not reposition them —
     /// `draw_input_dock` is what draws the chrome copy now. Drives a real `Renderer` +
     /// `Session` (the crate's own convention: `Session` has no mock mode), but advances the
@@ -9363,6 +9581,56 @@ line {line}"));
             return;
         }
 
+        // Backspace with the list open. The dock owns this deletion and draws its own
+        // decay inside the card; the grid must draw none, because the character the shell
+        // erased is under the dock and never had a glyph on screen.
+        //
+        // A deletion is stamped with the row it happened on, and ZLE rewrites the editor
+        // and then scrolls the screen inside the same batch — so before `Screen` learned to
+        // carry pending deletions through a scroll, this landed a burst of fragments some
+        // rows above the dock, over the candidate list, on every keystroke until the list
+        // closed. Asserted on where the particles *are*, which is what the report was.
+        // Backspace with the list open. Whatever ZLE does with the key — here it leaves
+        // menu selection and the buffer keeps every character — the *grid* must animate
+        // nothing: the shell's echo of the line is hidden under the dock, and the list
+        // rows it reflows are a redraw, not something the user deleted.
+        //
+        // Before this was fixed, exactly this sequence put **11 fragments 119 px above
+        // the card**, over the candidate list, and did it again on every keystroke. Two
+        // separate causes: a deletion still carrying the row it was recorded on before
+        // the list scrolled the screen, and a permit — one per physical Backspace —
+        // being spent by a list row that outlived the row filter.
+        //
+        // That the dock still animates its own deletions is checked by
+        // `a_backspace_at_the_prompt_decays_inside_the_card`, which is the scenario where
+        // a character really does leave the buffer.
+        let (card_top, _) = renderer.layout.card_band();
+        renderer.decay.clear();
+        let before_buffer = buffer(&renderer);
+        renderer.send_input(b"\x7f", now, true);
+        for _ in 0..120 {
+            now += 0.01;
+            renderer.poll_session(now);
+            renderer.prepare_frame(now, 0.01);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let stray: Vec<f64> = renderer
+            .decay
+            .particles()
+            .iter()
+            .map(|particle| f64::from(particle.origin[1]))
+            .filter(|&y| y < card_top)
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "{} decay fragments spawned above the input card (card top {card_top:.0} px, \
+             first at y {:.0}) after Backspace took the buffer from {before_buffer:?} to \
+             {:?}: the grid is animating a deletion the dock owns",
+            stray.len(),
+            stray[0],
+            buffer(&renderer)
+        );
+
         let (first, last) = live(&renderer).expect("the live prompt went away");
         let hidden: Vec<u16> = (0..renderer.layout.rows)
             .filter(|&row| renderer.row_is_hidden(row))
@@ -9381,6 +9649,140 @@ line {line}"));
     /// up a row for each row that arrives, so the feed genuinely lifts, and §2's animation
     /// has to cover that or the rows already on screen step up with nothing in between.
     /// ⌘K hid this by dropping the history, which put the high-water line back in play.
+    /// §7.1's burst governor is latched for the batch it measured, not eased back toward
+    /// 1.0 underneath the animation it is governing.
+    ///
+    /// Every entrance that scales by it divides by it —
+    /// `alpha = (age − col·step·reveal) / (d·reveal)` — so a reveal that grows while `age`
+    /// grows drags the cell's own delay along with it. The recovery this replaced moved at
+    /// up to 3.42 per second against age's 1: enough to run a cell's alpha backwards,
+    /// which reads as a flicker rather than as compression.
+    ///
+    /// The golden test that checks the sweep holds the reveal fixed across its sweep, so
+    /// it cannot see this; the value has to be watched across frames instead.
+    #[test]
+    fn the_burst_governor_holds_its_value_between_batches() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+
+        // What a screen-filling batch leaves behind: the clamp's floor.
+        renderer.reveal_scale = 0.24;
+        let mut now = 0.0;
+        for _ in 0..60 {
+            now += 1.0 / 60.0;
+            renderer.prepare_frame(now, 1.0 / 60.0);
+        }
+        assert!(
+            (renderer.reveal_scale - 0.24).abs() < 1e-6,
+            "the governor drifted to {} over a second of frames with no new batch",
+            renderer.reveal_scale
+        );
+    }
+
+    /// The other side of the ledger: Backspace at a plain prompt still comes apart, and
+    /// it comes apart **in the card**.
+    ///
+    /// `poll_session` refuses a permit to every grid deletion while the dock is the input
+    /// surface, which is deliberately broader than the row filter it replaced — broad
+    /// enough that a later change could take the dock's own effect with it and leave the
+    /// completion-list test above perfectly green, since "no fragments above the card" is
+    /// satisfied by a build that spawns none anywhere. This is the test that would fail.
+    #[test]
+    fn a_backspace_at_the_prompt_decays_inside_the_card() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| std::path::Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_session();
+        if renderer.startup_error.is_some() {
+            eprintln!("no shell; skipping");
+            return;
+        }
+        renderer.motion_enabled = true;
+        renderer.motion.scale = 1.0;
+
+        let mut now = 0.0;
+        // Frames, not just pumps: the dock's burst is spawned by the chrome pass, so a
+        // driver that only pumps sees the grid's and never the dock's.
+        let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+            for _ in 0..300 {
+                *now += 0.01;
+                renderer.poll_session(*now);
+                renderer.prepare_frame(*now, 0.01);
+                if until(renderer) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        let buffer = |renderer: &Renderer| {
+            renderer
+                .session
+                .as_ref()
+                .and_then(|session| session.term().edit_line())
+                .map_or(String::new(), |line| line.text().to_string())
+        };
+
+        if !settle(&mut renderer, &mut now, &|renderer| {
+            renderer.dock_is_input()
+        }) {
+            eprintln!("the shell never reported a prompt; skipping");
+            return;
+        }
+        renderer.send_input(b"abc", now, false);
+        if !settle(&mut renderer, &mut now, &|renderer| buffer(renderer) == "abc") {
+            eprintln!("the shell never reported the typed line; skipping");
+            return;
+        }
+
+        let (card_top, card_height) = renderer.layout.card_band();
+        renderer.decay.clear();
+        renderer.send_input(b"\x7f", now, true);
+        assert!(
+            settle(&mut renderer, &mut now, &|renderer| {
+                !renderer.decay.particles().is_empty()
+            }),
+            "Backspace took the line from {:?} to {:?} and nothing came apart",
+            "abc",
+            buffer(&renderer)
+        );
+        let ys: Vec<f64> = renderer
+            .decay
+            .particles()
+            .iter()
+            .map(|particle| f64::from(particle.origin[1]))
+            .collect();
+        assert!(
+            ys.iter().all(|&y| y >= card_top && y <= card_top + card_height),
+            "{} fragments spawned outside the card band ({card_top:.0}..{:.0} px); the \
+             first is at y {:.0}",
+            ys.len(),
+            card_top + card_height,
+            ys[0]
+        );
+    }
+
     #[test]
     fn output_after_a_shell_clear_still_animates_the_feed_lift() {
         if std::env::var_os("SHELL")
