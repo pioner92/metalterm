@@ -390,12 +390,22 @@ pub const CHROME_BOTTOM_POINTS: f64 = STATUS_BAR_POINTS;
 /// user typed, which is worse than clipping the continuation. The card clips.
 pub const CARD_ROWS: f64 = 1.0;
 
-/// The blueprint's composer uses 16 pt above and below its terminal row.
+/// The blueprint's composer uses 12 pt above and below its terminal row.
 ///
 /// Only the top and bottom live here, because only they change the band's height; the
 /// sides are the dock element's own (`elements::dock::PAD_X_PT`).
-pub const CARD_TOP_PAD_POINTS: f64 = 16.0;
-pub const CARD_BOTTOM_PAD_POINTS: f64 = 16.0;
+///
+/// The dock is `row(T) + 24 pt`: 44 pt at the default T of 11.5, and 48 at the T of 14 the
+/// blueprint sheet is drawn at. Both are the same formula — the row is derived from T, so
+/// the absolute height in the sheet is not a number to match.
+pub const CARD_TOP_PAD_POINTS: f64 = 12.0;
+pub const CARD_BOTTOM_PAD_POINTS: f64 = 12.0;
+
+/// The padding the band is taller than its row, in points — `card_band()` is measured in
+/// device pixels and cannot call [`card_band_points`], so this is what keeps the two from
+/// drifting. They did: the sum was written out as a literal `32.0` there, so changing the
+/// two constants alone moved the text without moving the band it sits in.
+pub const CARD_PAD_POINTS: f64 = CARD_TOP_PAD_POINTS + CARD_BOTTOM_PAD_POINTS;
 
 /// The height of the dock's one row, in points.
 ///
@@ -708,7 +718,7 @@ impl GridLayout {
     #[must_use]
     pub fn card_band(&self) -> (f64, f64) {
         let status = STATUS_BAR_POINTS * self.ui_scale * self.scale;
-        let height = self.cell_h + 32.0 * self.ui_scale * self.scale;
+        let height = self.cell_h + CARD_PAD_POINTS * self.ui_scale * self.scale;
         let top = self.viewport[1] - status - height;
         (top.round(), height.round())
     }
@@ -1158,15 +1168,36 @@ mod tests {
     }
 
     /// The dock is sized *for* its glyphs, so the grid's font size setting has to carry
-    /// the whole band with it. Only the cell height scaled before, which left 32 pt of
+    /// the whole band with it. Only the cell height scaled before, which left 24 pt of
     /// fixed padding around a 19 pt line at the smallest setting — a dock that is mostly
     /// air, and proportionally taller than the design's at every size but one.
     #[test]
     fn the_card_band_is_one_grid_row_plus_ui_padding() {
         let design = card_band_points(DESIGN_CELL_H_POINTS);
-        assert_eq!(design, 52.0, "the base dock is 20 + 16 + 16");
+        assert_eq!(design, 44.0, "the base dock is 20 + 12 + 12");
         let half = card_band_points(DESIGN_CELL_H_POINTS / 2.0);
-        assert_eq!(half, 42.0, "only T's row changes; U's 32 pt padding does not");
+        assert_eq!(half, 34.0, "only T's row changes; U's 24 pt padding does not");
+    }
+
+    /// `tokens.json`'s `sizes.resolved` — the dock's height at every type size the
+    /// settings offer. Six numbers from one formula, `row(T) + 24`, which is the point:
+    /// the blueprint sheet is drawn at T 14 and reads 48, the default T 11.5 gives 44, and
+    /// neither is a constant to match. Pinned here because a padding change that got the
+    /// arithmetic right at one size and wrong at the rest would otherwise pass.
+    #[test]
+    fn the_dock_matches_the_designs_resolved_sizes() {
+        for (t, expected) in [
+            (11.5, 44.0),
+            (12.0, 45.0),
+            (13.0, 47.0),
+            (14.0, 48.0),
+            (15.0, 50.0),
+            (17.0, 54.0),
+        ] {
+            // `LAYOUT_SCALE.md`'s row: round(T · 1.74).
+            let row = (t * 1.74_f64).round();
+            assert_eq!(card_band_points(row), expected, "the dock at T {t}");
+        }
     }
 
     #[test]
