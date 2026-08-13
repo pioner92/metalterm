@@ -105,10 +105,13 @@ pub fn is_text_deletion(key_code: u16, _mods: Modifiers) -> bool {
 pub fn is_command_editing_shortcut(key_code: u16, mods: Modifiers) -> bool {
     mods.command
         && !mods.control
-        && matches!(
-            key_code,
-            vk::LEFT | vk::RIGHT | vk::DELETE | vk::FORWARD_DELETE
-        )
+        && match key_code {
+            // Option makes the arrows `⌘⌥←`/`⌘⌥→`, which move the keyboard between panes.
+            // Without this they were claimed here and sent Ctrl-A/Ctrl-E to the shell.
+            vk::LEFT | vk::RIGHT => !mods.option,
+            vk::DELETE | vk::FORWARD_DELETE => true,
+            _ => false,
+        }
 }
 
 /// Translates a key press into bytes for the pty.
@@ -425,6 +428,19 @@ mod tests {
             &[0x01],
             "shift does not turn cmd-left into an unhandled app shortcut"
         );
+    }
+
+    /// `⌘⌥←`/`⌘⌥→` move the keyboard between panes, so nothing may reach the child for
+    /// them. Two ways to get this wrong and both are silent: claiming them as editing
+    /// gestures sends Ctrl-A/Ctrl-E, and the `mods.command` bail-out below
+    /// `command_editing_sequence` is the only thing stopping `option_only`'s word motion
+    /// from sending `ESC b`/`ESC f` instead.
+    #[test]
+    fn command_option_arrows_send_the_shell_nothing() {
+        let cmd_option = modified(false, true, false, true);
+        assert!(!is_command_editing_shortcut(vk::LEFT, cmd_option));
+        assert_eq!(encode(vk::LEFT, "", cmd_option), None, "cmd-option-left");
+        assert_eq!(encode(vk::RIGHT, "", cmd_option), None, "cmd-option-right");
     }
 
     #[test]

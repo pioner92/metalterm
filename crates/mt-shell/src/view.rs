@@ -734,7 +734,18 @@ define_class!(
                             || !mods.shift
                                 && (chars == "[" || chars == "]")
                                 && self.is_key_pane()
-                    });
+                            // `⌘D` splits, and splits *this* pane — pane-gated for the
+                            // reason above. The shifted clause claims `⌘⇧D` ungated and
+                            // has since it was written, so that one still splits the
+                            // leftmost pane rather than the focused one.
+                            || !mods.shift
+                                && chars.eq_ignore_ascii_case("d")
+                                && self.is_key_pane()
+                    })
+                // `⌘⌥` and an arrow, outside `plain_command` because Option is what makes
+                // the chord. Pane-gated for the reason `⌘[`/`⌘]` are, and claimed at all
+                // so no menu the system adds to the Window menu can take the chord first.
+                || focus_direction(key_code, mods).is_some() && self.is_key_pane();
             if handled {
                 guard("performKeyEquivalent:", || self.on_key(event));
             }
@@ -1455,6 +1466,39 @@ impl TerminalView {
         window.makeFirstResponder(Some(&panes[target]));
     }
 
+    /// Moves the keyboard to the pane in `direction`, and nowhere when there is none.
+    ///
+    /// The frames are converted into the window's space first: `frame` is in the parent
+    /// split's coordinates, and two panes in different nested splits have no common one.
+    fn focus_pane_toward(&self, direction: FocusDirection) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        let panes = self.panes_in_window();
+        let Some(index) = panes.iter().position(|pane| std::ptr::eq(&**pane, self)) else {
+            return;
+        };
+        let rects: Vec<PaneRect> = panes
+            .iter()
+            .map(|pane| {
+                let view: &NSView = pane;
+                let rect = view.convertRect_toView(view.bounds(), None);
+                [
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                ]
+            })
+            .collect();
+        // Silently when there is no pane that way, like `focus_pane`: an arrow at the edge
+        // of the window is a chord that does not apply here, not a failure to report.
+        let Some(target) = pane_in_direction(&rects, index, direction) else {
+            return;
+        };
+        window.makeFirstResponder(Some(&panes[target]));
+    }
+
     /// Whether this pane holds the window's keyboard focus.
     fn is_key_pane(&self) -> bool {
         self.window()
@@ -1804,12 +1848,11 @@ impl TerminalView {
             return;
         }
 
-        if mods.command
-            && mods.shift
-            && !mods.control
-            && !mods.option
-            && chars.eq_ignore_ascii_case("d")
-        {
+        // `⌘D` is iTerm2's split and the habit most people arrive with. `⌘⇧D` is iTerm2's
+        // *horizontal* split, which this app does not have yet, so it keeps making the
+        // side-by-side one — a chord that does nothing is worse than one that does the
+        // near thing, and this is the arm the horizontal-split task splits in two.
+        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("d") {
             self.split_terminal();
             return;
         }
@@ -1844,6 +1887,14 @@ impl TerminalView {
             && (chars == "]" || chars == "[")
         {
             self.focus_pane(if chars == "]" { 1 } else { -1 });
+            return;
+        }
+
+        // `⌘⌥` and an arrow move the keyboard by direction, next to the cyclic pair above
+        // rather than instead of it. Before the encoding path below: `⌘⌥←` used to pass
+        // `is_command_editing_shortcut` and reach the child as Ctrl-A.
+        if let Some(direction) = focus_direction(key_code, mods) {
+            self.focus_pane_toward(direction);
             return;
         }
 
@@ -2840,6 +2891,110 @@ fn neighbour_pane(count: usize, index: usize, delta: isize) -> Option<usize> {
     Some(wrapped as usize)
 }
 
+/// The direction a `⌘⌥` arrow moves the keyboard, on screen rather than in a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// `⌘⌥` and an arrow, and nothing else.
+///
+/// Option alone is Meta — `⌥←`/`⌥→` send `ESC b`/`ESC f`, which is readline's word motion
+/// and every shell's — and bare `⌘←`/`⌘→` are macOS's beginning- and end-of-line. iTerm2
+/// and Ghostty both put pane focus on `⌘⌥` for exactly that reason.
+fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDirection> {
+    if !mods.command || !mods.option || mods.control || mods.shift {
+        return None;
+    }
+    match key_code {
+        keys::vk::LEFT => Some(FocusDirection::Left),
+        keys::vk::RIGHT => Some(FocusDirection::Right),
+        keys::vk::UP => Some(FocusDirection::Up),
+        keys::vk::DOWN => Some(FocusDirection::Down),
+        _ => None,
+    }
+}
+
+/// A pane's rectangle as `[x, y, width, height]` in the window's own coordinate space,
+/// which is y-up. A pane's `frame` is in its parent split's space and nested splits do not
+/// share one, so the caller converts before asking.
+type PaneRect = [f64; 4];
+
+/// Half a point: below the width of the thinnest divider AppKit draws, and above the
+/// rounding `adjustSubviews` leaves in a frame. Without it two panes whose edges differ by
+/// a fraction of a point read as "one is nearer" and the overlap rule below never runs.
+const PANE_EDGE_TOLERANCE_POINTS: f64 = 0.5;
+
+/// How far `cand` sits past the focused pane's edge in `direction`, and how much of the
+/// perpendicular axis the two share. A negative gap means it is not on that side at all.
+fn gap_and_overlap(from: &PaneRect, cand: &PaneRect, direction: FocusDirection) -> (f64, f64) {
+    let (fx0, fy0, fx1, fy1) = (from[0], from[1], from[0] + from[2], from[1] + from[3]);
+    let (cx0, cy0, cx1, cy1) = (cand[0], cand[1], cand[0] + cand[2], cand[1] + cand[3]);
+    let (gap, from_low, from_high, cand_low, cand_high) = match direction {
+        FocusDirection::Left => (fx0 - cx1, fy0, fy1, cy0, cy1),
+        FocusDirection::Right => (cx0 - fx1, fy0, fy1, cy0, cy1),
+        // Window coordinates are y-up, so what is above has the larger y.
+        FocusDirection::Up => (cy0 - fy1, fx0, fx1, cx0, cx1),
+        FocusDirection::Down => (fy0 - cy1, fx0, fx1, cx0, cx1),
+    };
+    (
+        gap,
+        (from_high.min(cand_high) - from_low.max(cand_low)).max(0.0),
+    )
+}
+
+/// The pane a `⌘⌥` arrow moves the keyboard to, as an index into `rects`.
+///
+/// `⌘[`/`⌘]` can walk the pane list because a list has a next element. An arrow cannot:
+/// "the pane to the left" is a question about rectangles, and under nested splits the
+/// answer is not the neighbouring index. Pure over frames so it is testable without a
+/// view, the way `split_placement` and `pane_removal` are.
+///
+/// Nearest edge first, and a tie goes to the pane sharing most of the perpendicular axis —
+/// so a wide pane below two narrow ones goes up to the one the caret is actually beside.
+/// No wrap-around: an arrow at the edge does nothing, which is what every tiling terminal
+/// does and what `⌘[`/`⌘]` already covers for cycling.
+fn pane_in_direction(
+    rects: &[PaneRect],
+    focused: usize,
+    direction: FocusDirection,
+) -> Option<usize> {
+    let from = rects.get(focused)?;
+    let mut best: Option<(usize, f64, f64)> = None;
+    for (index, cand) in rects.iter().enumerate() {
+        // Explicit rather than left to the side test below: a pane caught mid-layout can
+        // carry a zero or duplicated frame, and that must be a no-op, not a jump.
+        if index == focused {
+            continue;
+        }
+        let (gap, overlap) = gap_and_overlap(from, cand, direction);
+        if gap < -PANE_EDGE_TOLERANCE_POINTS {
+            continue;
+        }
+        // Panes meeting only at a corner are not neighbours in either direction.
+        if overlap <= 0.0 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, best_gap, best_overlap)) => {
+                if (gap - best_gap).abs() > PANE_EDGE_TOLERANCE_POINTS {
+                    gap < best_gap
+                } else {
+                    overlap > best_overlap
+                }
+            }
+        };
+        if better {
+            best = Some((index, gap, overlap));
+        }
+    }
+    best.map(|(index, _, _)| index)
+}
+
 /// Every terminal under `view`, depth first.
 ///
 /// A pane never contains a pane, so the walk stops at one. Depth-first order *is*
@@ -2960,12 +3115,12 @@ fn title_update<'a>(
 mod tests {
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
-        ExitDisposition, MouseEvent, NSEventModifierFlags, PaneRemoval, ReleaseOwed,
-        ScrollHistoryKey, SplitPlacement, autoscroll_lines_per_second, display_frame_delta,
-        exit_disposition, guard, neighbour_pane, option_should_reach_ime, pane_removal,
-        pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
-        scroll_page_lines, selection_drag_started, selection_origin_at, split_placement,
-        titlebar_contains_y,
+        ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,
+        ReleaseOwed, ScrollHistoryKey, SplitPlacement, autoscroll_lines_per_second,
+        display_frame_delta, exit_disposition, focus_direction, guard, neighbour_pane,
+        option_should_reach_ime, pane_in_direction, pane_removal, pane_to_focus_after_close,
+        panic_message, release_report_cell, scroll_history_key, scroll_page_lines,
+        selection_drag_started, selection_origin_at, split_placement, titlebar_contains_y,
     };
     use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
     use crate::keys::{Modifiers, vk};
@@ -3445,6 +3600,130 @@ mod tests {
             "an unsplit window has nowhere to go"
         );
         assert_eq!(neighbour_pane(3, 5, 1), None);
+    }
+
+    /// One `⌘D`: two panes side by side in an 800×600 window, with the divider AppKit
+    /// draws between them. The fractional widths are what `adjustSubviews` really leaves.
+    fn side_by_side() -> Vec<PaneRect> {
+        vec![[0.0, 0.0, 399.5, 600.0], [400.5, 0.0, 399.5, 600.0]]
+    }
+
+    /// The chord itself. `⌥←` alone must stay with the shell — it is `ESC b`, readline's
+    /// word motion — and bare `⌘←` is macOS's beginning-of-line.
+    #[test]
+    fn only_command_option_arrows_move_the_focus() {
+        let cmd_option = Modifiers {
+            command: true,
+            option: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            focus_direction(vk::LEFT, cmd_option),
+            Some(FocusDirection::Left)
+        );
+        assert_eq!(
+            focus_direction(vk::DOWN, cmd_option),
+            Some(FocusDirection::Down)
+        );
+        let option_only = Modifiers {
+            option: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            focus_direction(vk::LEFT, option_only),
+            None,
+            "⌥← is the shell's word motion"
+        );
+        let command_only = Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            focus_direction(vk::LEFT, command_only),
+            None,
+            "⌘← is beginning-of-line"
+        );
+        assert_eq!(focus_direction(vk::RETURN, cmd_option), None);
+    }
+
+    /// The pair a single split makes, in both directions.
+    #[test]
+    fn an_arrow_crosses_the_divider_to_the_pane_beside_it() {
+        let panes = side_by_side();
+        assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
+        assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Left), Some(0));
+    }
+
+    /// No wrap-around: an arrow at the edge of the window does nothing, which is what
+    /// every tiling terminal does. `⌘[`/`⌘]` are what cycle.
+    #[test]
+    fn an_arrow_at_the_edge_of_the_window_finds_nothing() {
+        let panes = side_by_side();
+        assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Left), None);
+        assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Right), None);
+        assert_eq!(
+            pane_in_direction(&[[0.0, 0.0, 800.0, 600.0]], 0, FocusDirection::Right),
+            None,
+            "an unsplit window has nowhere to go"
+        );
+        assert_eq!(
+            pane_in_direction(&panes, 7, FocusDirection::Left),
+            None,
+            "a focused index that is not in the list"
+        );
+    }
+
+    /// Splits are vertical-only today, so up and down have nothing to find. A clean
+    /// no-op rather than a panic or a jump sideways is the whole requirement.
+    #[test]
+    fn vertical_splits_have_no_pane_above_or_below() {
+        let panes = side_by_side();
+        for index in 0..panes.len() {
+            assert_eq!(pane_in_direction(&panes, index, FocusDirection::Up), None);
+            assert_eq!(pane_in_direction(&panes, index, FocusDirection::Down), None);
+        }
+    }
+
+    /// Nearest edge first. The far pane shares the whole of the focused pane's height and
+    /// still loses to the near one, or an arrow would skip the pane it is pointing at.
+    #[test]
+    fn the_nearer_pane_wins_even_when_a_farther_one_overlaps_more() {
+        let panes = vec![
+            [0.0, 0.0, 300.0, 200.0],
+            // Ten points away, sharing only the top 50 of the focused pane.
+            [310.0, 150.0, 100.0, 200.0],
+            // A hundred away, sharing all 200.
+            [400.0, 0.0, 100.0, 200.0],
+        ];
+        assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
+    }
+
+    /// Two panes stacked beyond one divider: the edges are equidistant, so the tie goes to
+    /// the one sharing most of the perpendicular axis — the pane the caret is beside.
+    #[test]
+    fn equidistant_panes_go_to_the_one_the_caret_is_beside() {
+        let panes = vec![
+            [0.0, 0.0, 300.0, 400.0],
+            // The upper quarter.
+            [301.0, 300.0, 200.0, 100.0],
+            // The lower three quarters, which is what the caret is next to.
+            [301.0, 0.0, 200.0, 300.0],
+        ];
+        assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(2));
+        // And from either of them, back to the one wide pane.
+        assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Left), Some(0));
+        assert_eq!(pane_in_direction(&panes, 2, FocusDirection::Left), Some(0));
+        // Up and down work between the two that are actually stacked.
+        assert_eq!(pane_in_direction(&panes, 2, FocusDirection::Up), Some(1));
+        assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Down), Some(2));
+    }
+
+    /// A pane offset diagonally shares no edge with the focused one. Moving to it would
+    /// send the keyboard somewhere the arrow was not pointing.
+    #[test]
+    fn a_pane_touching_only_at_a_corner_is_not_a_neighbour() {
+        let panes = vec![[0.0, 0.0, 300.0, 200.0], [301.0, 200.0, 300.0, 200.0]];
+        assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), None);
     }
 
     #[test]
