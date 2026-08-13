@@ -5204,6 +5204,7 @@ impl Renderer {
             modified: self.git_status.modified,
             untracked: self.git_status.untracked,
             ahead: self.git_status.ahead,
+            stashes: self.git_status.stashes,
         };
         let m = crate::elements::kit::Metrics::new(
             self.layout.scale * self.layout.ui_scale,

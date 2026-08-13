@@ -21,6 +21,9 @@ pub struct SessionStatus<'a> {
     pub modified: u32,
     pub untracked: u32,
     pub ahead: u32,
+    /// Entries on the stash. Drawn dim beside the untracked count: forgotten work worth
+    /// knowing about, not a problem to raise an alarm over.
+    pub stashes: u32,
 }
 
 /// Caches the `│ branch +n ~n ?n ↑n` run `draw()` used to rebuild from scratch — five
@@ -32,7 +35,7 @@ pub struct SessionStatus<'a> {
 /// switch changes them without touching the model, and a key that ignored them would
 /// hand back correctly-shaped but stale-coloured text until the next branch change.
 /// (branch, added, modified, untracked, ahead, sep_colour, ok, modified_colour, dim2).
-type CacheKey = (String, u32, u32, u32, u32, u32, u32, u32, u32);
+type CacheKey = (String, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 
 #[derive(Default)]
 pub struct StatusBarCache {
@@ -63,10 +66,11 @@ impl StatusBarCache {
                 && k.2 == model.modified
                 && k.3 == model.untracked
                 && k.4 == model.ahead
-                && k.5 == sep_colour
-                && k.6 == ok
-                && k.7 == modified_colour
-                && k.8 == dim2
+                && k.5 == model.stashes
+                && k.6 == sep_colour
+                && k.7 == ok
+                && k.8 == modified_colour
+                && k.9 == dim2
         });
         if !unchanged {
             self.run.clear();
@@ -78,6 +82,7 @@ impl StatusBarCache {
                     (model.modified, '~', modified_colour),
                     (model.untracked, '?', dim2),
                     (model.ahead, '\u{2191}', dim2),
+                    (model.stashes, '*', dim2),
                 ] {
                     if count > 0 {
                         self.run.push((format!("{prefix}{count}"), colour));
@@ -90,6 +95,7 @@ impl StatusBarCache {
                 model.modified,
                 model.untracked,
                 model.ahead,
+                model.stashes,
                 sep_colour,
                 ok,
                 modified_colour,
@@ -174,8 +180,19 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     // The path loses its head first — the leaf identifies the location, the head does
     // not — and the leaf is a tier brighter than the rest of it (§7).
     let budget = (right - left - git_width).max(0.0);
-    let (head, leaf) = split_leaf(model.path);
+    // `~` rather than the whole of `/Users/<name>`: on a narrow pane the home prefix eats
+    // the width the branch and its counts need, and it identifies nothing — every path in
+    // a session is under it. Drawn as its own run so the head and leaf stay borrowed
+    // slices and nothing is allocated per frame.
+    let tilde = home_relative(model.path, home_dir());
+    let drawn_path = tilde.unwrap_or(model.path);
+    let (head, leaf) = split_leaf(drawn_path);
+    // A path that *is* home has no leaf of its own; the tilde is the whole name.
+    let (head, leaf) = if tilde.is_some() && leaf.is_empty() { ("", "~") } else { (head, leaf) };
     let mut x = left;
+    if tilde.is_some() && leaf != "~" {
+        x += draw_text(kit, "~", x, path_colour);
+    }
     let head_w = text_w(kit, head);
     let leaf_w = text_w(kit, leaf);
     if head_w + leaf_w <= budget {
@@ -203,6 +220,31 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
 }
 
 /// A path split into everything before its last component and the component itself.
+/// `$HOME`, read once. An environment lookup per frame would be silly for a value that
+/// cannot change while the process runs.
+fn home_dir() -> &'static str {
+    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default())
+}
+
+/// The part of `path` after `home`, when `path` is inside it — so the caller can draw a
+/// `~` and then this. `None` leaves the path alone.
+///
+/// The boundary check is the whole of it: `/Users/alexander` starts with `/Users/alex`
+/// and must not be drawn as `~ander`.
+fn home_relative<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    let home = home.strip_suffix('/').unwrap_or(home);
+    if home.is_empty() {
+        return None;
+    }
+    let rest = path.strip_prefix(home)?;
+    if rest.is_empty() || rest.starts_with('/') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn split_leaf(path: &str) -> (&str, &str) {
     match path.rfind('/') {
         // The slash stays with the head: it is part of the dimmed run, and keeping it
@@ -248,6 +290,7 @@ mod tests {
             modified: 1,
             untracked: 9,
             ahead: 2,
+            stashes: 4,
         }
     }
 
@@ -326,6 +369,25 @@ mod tests {
     }
 
     const COLOURS: (u32, u32, u32, u32) = (1, 2, 3, 4); // (sep, ok, modified, dim2)
+
+    /// `/Users/alex/src` is `~/src`; `/Users/alexander` is not `~ander`. The boundary
+    /// check is the only thing between those two, and a bare prefix test gets the second
+    /// wrong for every user whose name is another user's prefix.
+    #[test]
+    fn the_home_prefix_is_only_replaced_on_a_path_boundary() {
+        let home = "/Users/alex";
+        assert_eq!(
+            home_relative("/Users/alex/src/metalterm", home),
+            Some("/src/metalterm")
+        );
+        assert_eq!(home_relative("/Users/alex", home), Some(""));
+        assert_eq!(home_relative("/Users/alexander/src", home), None);
+        assert_eq!(home_relative("/etc/passwd", home), None);
+        // A trailing slash on $HOME must not change the answer.
+        assert_eq!(home_relative("/Users/alex/src", "/Users/alex/"), Some("/src"));
+        // An unset $HOME leaves every path alone rather than matching everything.
+        assert_eq!(home_relative("/Users/alex/src", ""), None);
+    }
 
     #[test]
     fn drawing_the_same_model_twice_does_not_reallocate_the_git_run() {
