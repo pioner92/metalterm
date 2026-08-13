@@ -36,7 +36,10 @@ fn parse_porcelain_v2(output: &str) -> GitStatus {
             {
                 status.ahead = n.parse().unwrap_or(0);
             }
-        } else if line.starts_with("?? ") {
+        } else if line.starts_with("? ") {
+            // One question mark, not two: `??` is porcelain **v1**, and we ask for v2. The
+            // count sat at zero for every repository until a test built from real `git`
+            // output disagreed with the hand-written fixture that had encoded the v1 form.
             status.untracked += 1;
         } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("2 ")) {
             // XY is the first two bytes of the field after the type prefix.
@@ -177,8 +180,68 @@ mod tests {
 
     #[test]
     fn untracked_files_are_counted_from_the_question_mark_lines() {
-        let out = "# branch.head main\n?? scratch.log\n?? notes.txt\n";
+        let out = "# branch.head main\n? scratch.log\n? notes.txt\n";
         assert_eq!(parse_porcelain_v2(out).untracked, 2);
+    }
+
+    /// The fixtures above are hand-written, and one of them was wrong for months: it used
+    /// `??`, which is porcelain **v1**, so the parser matched the fixture and never matched
+    /// `git`. This test asks the real `git` for the real format instead — the only kind of
+    /// test that could have caught that, since the bug was an agreement between two lies.
+    #[test]
+    fn the_real_git_output_parses_into_the_counts_the_status_bar_draws() {
+        let Ok(dir) = tempdir_for_repo() else {
+            eprintln!("no writable temp dir; skipping");
+            return;
+        };
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "--quiet"]) {
+            eprintln!("no git; skipping");
+            return;
+        }
+        // A committed file to modify, one staged addition, one untracked file. Identity is
+        // set locally so this works on a machine with no global git config.
+        let _ = git(&["config", "user.email", "test@example.invalid"]);
+        let _ = git(&["config", "user.name", "test"]);
+        std::fs::write(dir.join("tracked.txt"), "one\n").expect("write");
+        assert!(git(&["add", "tracked.txt"]));
+        assert!(git(&["commit", "--quiet", "-m", "first"]));
+        std::fs::write(dir.join("tracked.txt"), "two\n").expect("rewrite");
+        std::fs::write(dir.join("staged.txt"), "new\n").expect("write");
+        assert!(git(&["add", "staged.txt"]));
+        std::fs::write(dir.join("loose.txt"), "loose\n").expect("write");
+
+        let out = Command::new("git")
+            .args(["status", "--porcelain=v2", "--branch"])
+            .current_dir(&dir)
+            .output()
+            .expect("git status");
+        let status = parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout));
+
+        assert_eq!(status.untracked, 1, "the `?` column never counted anything");
+        assert_eq!(status.added, 1, "the staged addition is the `+` column");
+        assert_eq!(status.modified, 1, "the worktree edit is the `~` column");
+        assert!(!status.branch.is_empty(), "a fresh repo still has a branch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory of our own under the system temp dir, so the repo cannot collide with
+    /// another test run.
+    fn tempdir_for_repo() -> std::io::Result<std::path::PathBuf> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mt-gitstatus-{unique}-{:?}", std::thread::current().id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[test]
