@@ -586,14 +586,29 @@ fn rio_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
 /// A wezterm terminal fed `bytes`, built the single way every axis in this file must build
 /// one.
 ///
-/// The `?7h` below is a *correction*, not boilerplate: wezterm leaves DECAWM to its embedder
-/// — its own test harness turns it on by hand — while the other two wrap by default.
-/// Enabling it equalises the three rather than biasing one; a corpus that later sends `?7l`
-/// still reaches all of them. That is why this lives in one function instead of being copied
-/// per axis: a new reader that forgot the line would compare an engine with autowrap off
-/// against two with it on and report the difference as a divergence of ours.
+/// The `?7h` below is a **belt**, and the comment that used to be here was wrong about why.
+/// It read "wezterm leaves DECAWM to its embedder … while the other two wrap by default",
+/// generalised from wezterm's own tests sending `?7h` by hand. Measured at rev `fe3006ae`
+/// (`probe_wez_autowrap_default`, A5): wezterm **wraps by default** — 25 characters into a
+/// 20-column screen fill row 1 with no `?7h` at all — and answers DECRQM `?7` with "set"
+/// before anything is sent. So the line corrects nothing today; it is kept because a witness
+/// that silently changed this default would bias every grid axis at once, and one byte is
+/// cheap insurance against that. Keeping it in one function is what stops a new reader from
+/// omitting it and comparing three engines under two different wrap rules.
 fn wez_term(bytes: &[u8], cols: u16, rows: u16) -> Terminal {
-    let mut term = Terminal::new(
+    let mut term = wez_term_raw(cols, rows, Box::new(Vec::new()));
+    term.advance_bytes(b"\x1b[?7h");
+    term.advance_bytes(bytes);
+    term
+}
+
+/// The bare constructor: nothing fed, **no equaliser**, and the caller's own writer.
+///
+/// Split out for A5, where `wez_term`'s `?7h` would stop being a correction and become the
+/// measurement itself — the mode axis asks what DECAWM's default *is*, and injecting it
+/// first would have all three answer "set" and call the harness's own byte an agreement.
+fn wez_term_raw(cols: u16, rows: u16, writer: Box<dyn std::io::Write + Send>) -> Terminal {
+    Terminal::new(
         TerminalSize {
             rows: rows as usize,
             cols: cols as usize,
@@ -604,11 +619,8 @@ fn wez_term(bytes: &[u8], cols: u16, rows: u16) -> Terminal {
         Arc::new(OracleConfig),
         "metalterm-oracle",
         "0",
-        Box::new(Vec::new()),
-    );
-    term.advance_bytes(b"\x1b[?7h");
-    term.advance_bytes(bytes);
-    term
+        writer,
+    )
 }
 
 fn wez_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
@@ -2035,4 +2047,370 @@ fn probe_rewrap_dump() {
     for (i, line) in rows_as_text(&after).iter().enumerate() {
         println!("  {i:>2} {line:?}");
     }
+}
+
+// ------------------------------------------------------------ A5: mode state ---
+
+/// A writer wezterm can answer into. Its replies go to the `Box<dyn Write>` given to
+/// `Terminal::new`, and `wez_term` passes a `Vec` it drops — right for the grid axes,
+/// useless for one that reads answers.
+#[derive(Clone, Default)]
+struct WezReplies(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WezReplies {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the writer thread is the only other holder").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a DECRQM answer says, with each state's two spellings folded together.
+///
+/// Folding is not tidiness: wezterm answers **3** ("permanently set") where we and rio only
+/// ever say 1 or 2, so comparing reply bytes would call one state in two words a divergence.
+/// `Unrecognized` (status 0) stays apart from both — it is DA1's case, an engine honestly
+/// saying it does not implement a mode. `Silent` is worse than either: a program that probes
+/// and waits gets nothing.
+#[derive(PartialEq, Eq, Debug, Clone)]
+enum ModeAnswer {
+    Silent,
+    Unrecognized,
+    Set,
+    Reset,
+    Other(String),
+}
+
+fn parse_mode_answer(reply: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    if reply.is_empty() {
+        return ModeAnswer::Silent;
+    }
+    let text = String::from_utf8_lossy(reply).into_owned();
+    let prefix = if private { format!("\x1b[?{mode};") } else { format!("\x1b[{mode};") };
+    match text.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix("$y")) {
+        Some("0") => ModeAnswer::Unrecognized,
+        Some("1" | "3") => ModeAnswer::Set,
+        Some("2" | "4") => ModeAnswer::Reset,
+        _ => ModeAnswer::Other(text),
+    }
+}
+
+fn our_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    let mut term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    term.advance(bytes, 0);
+    parse_mode_answer(&term.state.reply, mode, private)
+}
+
+fn rio_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    let collector = Collector::default();
+    let mut term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        collector.clone(),
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    let reply = collector.0.borrow().clone();
+    parse_mode_answer(&reply, mode, private)
+}
+
+/// Built through `wez_term_raw`, never `wez_term`: the `?7h` that equalises autowrap for the
+/// grid axes would, on this axis, *be* the measurement — mode 7's default row would report
+/// three engines agreeing on a byte the harness had just sent.
+fn wez_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    parse_mode_answer(&wez_reply(bytes), mode, private)
+}
+
+/// What wezterm sent back, once it has actually sent it.
+///
+/// **wezterm's replies are asynchronous, and this is the trap of the whole axis.** Its writer
+/// is a `BufWriter<ThreadedWriter>`: every answer is handed to a background thread over a
+/// channel, and nothing joins that thread. Read the buffer straight after `advance_bytes` and
+/// you usually get nothing — measured, not feared: the first version of this reader returned
+/// `Silent` for all 66 questions, the gate filed every row as "the witnesses disagree" and
+/// passed while measuring nothing at all on a third of the evidence. That is the section-4
+/// failure exactly: a green run over three readers, one of which sees nothing.
+///
+/// The fix is not a sleep. A DA1 request is appended after the real one, and the buffer is
+/// waited on until its answer lands. The channel is FIFO and one thread drains it, so the
+/// sentinel's answer arriving proves everything the real request was going to produce has
+/// already arrived — **including nothing**, which is the honest answer for a mode wezterm
+/// does not report. DA1 is safe as a sentinel because it changes no state, and its answer is
+/// the only one here that ends in `c`.
+fn wez_reply(bytes: &[u8]) -> Vec<u8> {
+    let replies = WezReplies::default();
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+    term.advance_bytes(bytes);
+    term.advance_bytes(b"\x1b[c");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        {
+            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            if buf.ends_with(b"c") {
+                // Cut at the last escape: what is left is what the real request produced.
+                let cut = buf.iter().rposition(|&b| b == 0x1b).unwrap_or(buf.len());
+                return buf[..cut].to_vec();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wezterm never answered the DA1 sentinel — the reply thread is not running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Every DEC-private mode `mt-core`'s own DECRQM arm answers for, plus two it does not
+/// (`1005`, `2027`). Those two are the control for the classifier itself: without a row where
+/// the engines really differ in what they implement, the "support" bucket would be one
+/// nothing ever lands in, and its counter would prove nothing.
+const PRIVATE_MODES: &[(u16, &str)] = &[
+    (1, "DECCKM, курсорные клавиши"),
+    (6, "DECOM, origin"),
+    (7, "DECAWM, автоперенос"),
+    (9, "мышь X10"),
+    (12, "мигание курсора"),
+    (25, "DECTCEM, курсор виден"),
+    (47, "альтернативный буфер"),
+    (66, "DECNKM, прикладной keypad"),
+    (1000, "мышь: кнопки"),
+    (1002, "мышь: протяжка"),
+    (1003, "мышь: любое движение"),
+    (1004, "события фокуса"),
+    (1005, "мышь UTF-8 — у нас нет"),
+    (1006, "мышь SGR"),
+    (1007, "альтернативная прокрутка"),
+    (1047, "альт. буфер без сохранения курсора"),
+    (1049, "альт. буфер с сохранением курсора"),
+    (2004, "скобочная вставка"),
+    (2026, "синхронный вывод"),
+    (2027, "кластеры графем — у нас нет"),
+];
+
+/// The ANSI (non-private) form, `CSI Pm $ p` with no `?` — a separate arm in every engine and
+/// easy to leave untested. IRM and LNM are the two a program sets with the plain form, and a
+/// terminal that tracks a mode but cannot report it is a real gap.
+const ANSI_MODES: &[(u16, &str)] = &[(4, "IRM, вставка"), (20, "LNM, перевод строки")];
+
+/// Puts a mode in a known state, then asks about it. An empty `setter` asks without touching
+/// it — the only way to compare **defaults**, which is the state a program finds before it
+/// sets anything and the one most likely to differ between engines.
+fn mode_probe(mode: u16, private: bool, setter: &str) -> Vec<u8> {
+    let p = if private { "?" } else { "" };
+    let mut bytes = Vec::new();
+    if !setter.is_empty() {
+        bytes.extend_from_slice(format!("\x1b[{p}{mode}{setter}").as_bytes());
+    }
+    bytes.extend_from_slice(format!("\x1b[{p}{mode}$p").as_bytes());
+    bytes
+}
+
+/// A5 under the consensus rule, read the way a program reads a mode: by asking.
+///
+/// **Why the reply and not the field.** Reading each engine's flags would need public getters
+/// on `mt-core` written for a test, and would compare three private vocabularies. DECRQM is
+/// one unit all three already speak, and it is what reaches a program — `term.rs` notes that
+/// tmux and neovim probe `?2026` before using it, so the answer *is* the behaviour.
+///
+/// **Three readings per mode**, and the third is what makes the first two mean anything: a
+/// terminal whose reporting is stuck answers the same after `h` and after `l`, which reads
+/// exactly like a mode it does not track unless both are asked.
+///
+/// **Exhaustive, and the corpus is left alone.** Mode state is small and enumerable, so every
+/// mode is asked in every state instead of hoping a random stream hits it. Adding mode ops to
+/// `random_ops` would have moved every number recorded for A8, A1, A3 and A4 — a high price
+/// for a worse measurement.
+#[test]
+fn mode_state_agrees_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut one_sided = Vec::new();
+    let mut support = Vec::new();
+    let mut agreed = 0usize;
+    let mut asked = 0usize;
+
+    let mut deaf = Vec::new();
+    let mut deaf_modes = Vec::new();
+
+    for (private, table) in [(true, PRIVATE_MODES), (false, ANSI_MODES)] {
+        for &(mode, name) in table {
+            let answers = |setter: &str| {
+                let bytes = mode_probe(mode, private, setter);
+                (
+                    our_mode_answer(&bytes, mode, private),
+                    rio_mode_answer(&bytes, mode, private),
+                    wez_mode_answer(&bytes, mode, private),
+                )
+            };
+            let default = answers("");
+            let after_h = answers("h");
+            let after_l = answers("l");
+            let named = format!("{}{mode} ({name})", if private { "?" } else { "" });
+
+            // An engine whose answer is the same after `h` and after `l` is not reporting
+            // this mode's state — it is answering a constant, and a constant cannot witness
+            // anything. Measured, not assumed: wezterm answers `?2026` from a hard-coded
+            // `false` with a source comment saying so ("handled in wezterm's mux; if we get
+            // here, then it isn't enabled, so we always report false"), and rio's model does
+            // not carry 2026 at all. Two engines answering the same constant look exactly
+            // like two engines agreeing, and the consensus rule would have called our
+            // correct answer a bug — the section-4 trap with the witnesses, not the reader,
+            // as the thing that sees nothing. This is the third reading earning its keep:
+            // without asking both `h` and `l`, a constant is indistinguishable from a state.
+            let responds = |i: usize| match i {
+                0 => after_h.0 != after_l.0,
+                1 => after_h.1 != after_l.1,
+                _ => after_h.2 != after_l.2,
+            };
+            // The rule needs *both* witnesses live. With one constant among them there is no
+            // consensus to appeal to — only a single engine's opinion, which the plan calls a
+            // question rather than a verdict. The mirror case needs no special arm: if both
+            // of them track a mode and we do not, our answers differ from theirs case by
+            // case, and the ordinary gate below says so with the detail attached.
+            if !(responds(1) && responds(2)) {
+                deaf.push(format!(
+                    "{named}: следит за модой наш {}, rio {}, wez {} — эталон-константа \
+                     свидетелем быть не может",
+                    responds(0),
+                    responds(1),
+                    responds(2)
+                ));
+                deaf_modes.push(mode);
+                continue;
+            }
+
+            for (case, (mine, rio, wez)) in
+                [("по умолчанию", default), ("после h", after_h), ("после l", after_l)]
+            {
+                asked += 1;
+                let at = format!("{named}, {case}");
+                if mine == rio && mine == wez {
+                    agreed += 1;
+                    continue;
+                }
+                if rio != wez {
+                    one_sided.push(format!("{at}: наш {mine:?}, rio {rio:?}, wez {wez:?}"));
+                    continue;
+                }
+                // One side does not implement the mode at all — DA1's case, an engine
+                // advertising what it really has, not a disagreement about state.
+                if mine == ModeAnswer::Unrecognized || rio == ModeAnswer::Unrecognized {
+                    support.push(format!("{at}: наш {mine:?}, оба они {rio:?}"));
+                    continue;
+                }
+                ours_against_both.push(format!("{at}: наш {mine:?}, оба они {rio:?}"));
+            }
+        }
+    }
+
+    eprintln!(
+        "modes: спрошено {asked}, согласны {agreed}, наших багов {}, различий в поддержке {}, \
+         односторонних {}, мод без живого свидетеля {}",
+        ours_against_both.len(),
+        support.len(),
+        one_sided.len(),
+        deaf.len()
+    );
+    for line in deaf.iter().chain(support.iter()).chain(one_sided.iter()) {
+        eprintln!("  {line}");
+    }
+
+    // The control for the guard itself, and this axis needs one more than the others do: the
+    // guard decides *which modes are gated at all*, so a version of it that excluded
+    // everything would still print "наших багов 0" and pass. The list is pinned by name
+    // rather than counted, because `rio-vt = "0.5"` is a caret range — a bump that quietly
+    // stopped reporting one more mode would shrink the gate instead of failing.
+    deaf_modes.sort_unstable();
+    assert_eq!(
+        deaf_modes,
+        vec![9, 12, 47, 66, 1007, 1047, 1049, 2026, 2027],
+        "изменился набор мод, по которым эталоны отвечают константой. Это не обязательно \
+         поломка — но гейт стал охватывать другое множество мод, и пока список здесь не \
+         обновлён осознанно, счёт «наших багов 0» относится не к тому, к чему относился"
+    );
+    assert!(asked > 0, "гейт не задал ни одного вопроса");
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} мод(ы), где наш ответ расходится с обоими эталонами при их согласии, и обе стороны \
+         моду знают — по правилу консенсуса это наш баг. Различий в поддержке: {}. \
+         Односторонних: {}.\n{}",
+        ours_against_both.len(),
+        support.len(),
+        one_sided.len(),
+        ours_against_both.join("\n")
+    );
+}
+
+/// Positive control. The vacuous pass on this axis is an **empty reply**: a capturing writer
+/// wired to the wrong buffer gives wezterm `Silent` for everything, and three readers all
+/// answering `Silent` would agree perfectly while measuring nothing. So one mode that
+/// certainly flips is asked in both states, and every answer must be a real one.
+#[test]
+fn the_mode_readers_actually_see_a_mode_flip() {
+    for (setter, want) in [("h", ModeAnswer::Set), ("l", ModeAnswer::Reset)] {
+        let bytes = mode_probe(25, true, setter);
+        for (engine, got) in [
+            ("наш", our_mode_answer(&bytes, 25, true)),
+            ("rio", rio_mode_answer(&bytes, 25, true)),
+            ("wezterm", wez_mode_answer(&bytes, 25, true)),
+        ] {
+            assert_ne!(got, ModeAnswer::Silent, "{engine}: молчит на DECRQM ?25{setter}");
+            assert_eq!(got, want, "{engine}: ?25{setter}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wez_replies() {
+    for (name, bytes) in [
+        ("DA1", &b"\x1b[c"[..]),
+        ("DSR 5n", &b"\x1b[5n"[..]),
+        ("DSR 6n", &b"\x1b[6n"[..]),
+        ("DECRQM ?25", &b"\x1b[?25$p"[..]),
+    ] {
+        let replies = WezReplies::default();
+        let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+        term.advance_bytes(bytes);
+        let got = replies.0.lock().expect("single-threaded test").clone();
+        eprintln!("{name:12} -> {:?}", String::from_utf8_lossy(&got));
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wez_autowrap_default() {
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    term.advance_bytes(&"a".repeat(SWEEP_COLS as usize + 5).into_bytes());
+    let screen = term.screen_mut();
+    let row1: String = (0..SWEEP_COLS)
+        .map(|c| screen.get_cell(c as usize, 1).map_or(' ', |x| x.str().chars().next().unwrap_or(' ')))
+        .collect();
+    eprintln!("без ?7h: строка 1 = {:?}", row1.trim_end());
+    eprintln!("DECRQM ?7 по умолчанию = {:?}", wez_mode_answer(b"\x1b[?7$p", 7, true));
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wez_alt_screen() {
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    term.advance_bytes(b"primary\x1b[?1049h");
+    term.advance_bytes(b"alternate");
+    let read = |term: &mut Terminal| {
+        let screen = term.screen_mut();
+        (0..8u16)
+            .map(|c| screen.get_cell(c as usize, 0).map_or(' ', |x| x.str().chars().next().unwrap_or(' ')))
+            .collect::<String>()
+    };
+    let on_alt = read(&mut term);
+    term.advance_bytes(b"\x1b[?1049l");
+    let after = read(&mut term);
+    eprintln!("на альтернативном экране {on_alt:?}, после выхода {after:?}");
+    eprintln!("DECRQM ?1049 после h = {:?}", wez_mode_answer(b"\x1b[?1049h\x1b[?1049$p", 1049, true));
 }
