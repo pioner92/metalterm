@@ -304,7 +304,7 @@ impl FindUi {
             .min(viewport[0] - 2.0 * PANEL_INSET_RIGHT_PT * scale);
         Rect {
             x: viewport[0] - width - PANEL_INSET_RIGHT_PT * scale,
-            y: 48.0 * scale + PANEL_INSET_TOP_PT * scale,
+            y: crate::grid::TITLEBAR_POINTS * scale + PANEL_INSET_TOP_PT * scale,
             w: width,
             h: height,
         }

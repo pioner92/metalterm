@@ -4231,7 +4231,12 @@ fn scroll_page_lines(grid_rows: u16) -> f64 {
 }
 
 /// The name a window falls back to when nothing else has one.
-pub(crate) const DEFAULT_TITLE: &str = "metalterm";
+///
+/// The product's name, capitalised, not the cargo binary's. `CFBundleName`,
+/// `CFBundleDisplayName`, About Metalterm and Quit Metalterm all say `Metalterm`, and a
+/// title bar spelling it differently reads as a different program — which is exactly what a
+/// user sees first, before any shell has set a title of its own.
+pub(crate) const DEFAULT_TITLE: &str = "Metalterm";
 
 /// The title a window wears, in the order `TERMINAL_CORE.md` §9 gives it: what the program
 /// set, then the foreground process's name, then the app's own.
@@ -4504,6 +4509,7 @@ mod tests {
     use super::divider_position;
     use super::claims_pane_chord;
     use super::input_loss_is_audible;
+    use mt_gpu::grid::TITLEBAR_POINTS;
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, FontSizeChord, MouseEvent, NSEventModifierFlags,
@@ -5583,10 +5589,15 @@ mod tests {
 
     #[test]
     fn only_the_top_titlebar_band_starts_a_window_drag() {
-        assert!(!titlebar_contains_y(772.0, 723.9));
-        assert!(titlebar_contains_y(772.0, 724.0));
-        assert!(titlebar_contains_y(772.0, 772.0));
-        assert!(!titlebar_contains_y(772.0, 772.1));
+        // Derived from the constant rather than restated: this asserts *where the band
+        // ends*, which is a relationship, and the number that expresses it changes every
+        // time the design of the titlebar does.
+        let height = 772.0;
+        let top_of_band = height - TITLEBAR_POINTS;
+        assert!(!titlebar_contains_y(height, top_of_band - 0.1));
+        assert!(titlebar_contains_y(height, top_of_band));
+        assert!(titlebar_contains_y(height, height));
+        assert!(!titlebar_contains_y(height, height + 0.1));
     }
 
     #[test]

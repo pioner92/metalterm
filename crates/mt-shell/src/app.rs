@@ -9,7 +9,7 @@ use objc2::{MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSBackingStoreType, NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTabbingMode,
+    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -419,6 +419,13 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
     // The fallback, and only until the first pump: `sync_window_title` takes it over from
     // the focused pane's session within 50 ms of the window existing.
     window.setTitle(&NSString::from_str(crate::view::DEFAULT_TITLE));
+    // Hidden, not cleared. The titlebar draws no text — the terminal already says what it
+    // is running, and the label was competing with the content for the same strip. But the
+    // window keeps its `title`: that string is what the Window menu lists, what a tab wears
+    // when there is more than one, what ⌘` and Mission Control show, and what a screen
+    // reader announces. Setting it empty would blank all of those instead, leaving a window
+    // nothing can name.
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     // The 48 pt titlebar keeps native traffic lights while Metal paints its themed fill;
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
