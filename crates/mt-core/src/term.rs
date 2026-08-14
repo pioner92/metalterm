@@ -534,8 +534,10 @@ impl TermState {
             // The parked primary still rewraps. Truncating it is what used to cut the
             // shell's scrollback off for good when a full-screen program was resized —
             // and rewrapping it from a made-up origin leaves every anchor in it off by
-            // however much the row count changed. It is off screen, so it can afford
-            // the unbounded pass.
+            // however much the row count changed. A live drag remains bounded even
+            // though this buffer is hidden: rewrapping ten thousand shell rows for
+            // every Neovim grid crossed blocks the same main thread drawing the drag.
+            // Mouse-up calls the same path with `None` and completes the old prefix.
             let first_line = self
                 .viewport_line
                 .saturating_sub(saved.scrollback_len() as u64);
@@ -544,7 +546,7 @@ impl TermState {
             // advances, so both still describe the parked primary — whose cursor is the
             // one saved on the way in, not the one on screen.
             let old_cursor_line = self.viewport_line + u64::from(cursor.1);
-            let out = saved.reflow(cols, rows, cursor, None, first_line);
+            let out = saved.reflow(cols, rows, cursor, window, first_line);
             self.saved_primary = Some(saved);
             self.viewport_line = out.viewport_line;
             self.alternate_cursor = Some(out.cursor);
@@ -5608,6 +5610,36 @@ mod resize_tests {
         t.advance(b"\x1b[?1049l", 1000);
         assert_eq!(line(&t, 0), "abcde");
         assert_eq!(line(&t, 1), "fghij", "the parked scrollback was truncated");
+    }
+
+    /// A live drag inside Neovim must not rewrap the entire parked shell history at
+    /// every crossed column. The old prefix deliberately keeps its old row width until
+    /// the unbounded mouse-up pass; only the tail needed for the eventual viewport is
+    /// hot during the drag.
+    #[test]
+    fn a_bounded_alternate_resize_leaves_old_parked_history_for_mouse_up() {
+        let mut t = Term::new(10, 4);
+        for i in 0..100 {
+            t.advance(format!("line-{i:04}\r\n").as_bytes(), 1000);
+        }
+        let oldest_width = t.screen().line(0).expect("oldest history row").len();
+        assert!(oldest_width > 5, "the setup row already fits the narrow grid");
+        t.advance(b"\x1b[?1049h", 1000);
+
+        t.resize_bounded(5, 4);
+        let saved = t.state.saved_primary.as_ref().expect("the parked primary");
+        assert_eq!(
+            saved.line(0).expect("oldest history row").len(),
+            oldest_width,
+            "the live pass rewrapped the full parked scrollback"
+        );
+
+        t.resize(5, 4);
+        let saved = t.state.saved_primary.as_ref().expect("the parked primary");
+        assert!(
+            saved.line(0).expect("oldest history row").len() <= 5,
+            "mouse-up did not finish the parked primary reflow"
+        );
     }
 
     /// A screen parked behind a full-screen program is still the shell's own buffer, and
