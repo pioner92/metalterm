@@ -2512,7 +2512,7 @@ impl Renderer {
             self.reported_focus = None;
             return false;
         };
-        let Some(bytes) = session.term().state.focus_report(focused) else {
+        let Some(bytes) = session.focus_report(focused) else {
             self.reported_focus = None;
             return false;
         };
@@ -2532,7 +2532,7 @@ impl Renderer {
     /// not claim the wheel; `Some` says it did and whether all bytes entered the queue.
     pub fn alternate_scroll(&mut self, up: bool, lines: usize, now: f64) -> Option<bool> {
         let session = self.session.as_ref()?;
-        let keys = session.term().state.alternate_scroll_keys(up)?;
+        let keys = session.alternate_scroll_keys(up)?;
         let mut out = std::mem::take(&mut self.mouse_scratch);
         out.clear();
         out.reserve(keys.len().saturating_mul(lines));
@@ -2550,7 +2550,7 @@ impl Renderer {
     pub fn alternate_scroll_active(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().state.alternate_scroll_keys(true).is_some())
+            .is_some_and(|session| session.alternate_scroll_keys(true).is_some())
     }
 
     /// The terminal model's grid cursor. UI that needs the caret's visual position must
@@ -2995,13 +2995,13 @@ impl Renderer {
     pub fn application_keypad(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().state.application_keypad())
+            .is_some_and(|session| session.application_keypad())
     }
 
     pub fn newline_mode(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().state.newline_mode())
+            .is_some_and(|session| session.newline_mode())
     }
 
     pub fn bracketed_paste(&self) -> bool {

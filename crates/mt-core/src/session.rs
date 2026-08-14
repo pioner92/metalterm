@@ -748,6 +748,26 @@ impl Session {
         self.term.state.synchronized_output()
     }
 
+    /// `?1004`: bytes the child wants as the window takes or loses key status.
+    pub fn focus_report(&self, focused: bool) -> Option<&'static [u8]> {
+        self.term.state.focus_report(focused)
+    }
+
+    /// `?1007`: the wheel over the alternate screen becomes arrow keys.
+    pub fn alternate_scroll_keys(&self, up: bool) -> Option<&'static [u8]> {
+        self.term.state.alternate_scroll_keys(up)
+    }
+
+    /// DECKPAM / DECNKM (`?66`).
+    pub fn application_keypad(&self) -> bool {
+        self.term.state.application_keypad()
+    }
+
+    /// LNM (`CSI 20 h`): a line feed also returns the carriage.
+    pub fn newline_mode(&self) -> bool {
+        self.term.state.newline_mode()
+    }
+
     /// Give up on a block that outlived the renderer's deadline. See
     /// [`TermState::end_synchronized_output`] — the pane has already presented, so the
     /// mode bit must stop claiming otherwise.
@@ -1599,5 +1619,21 @@ mod tests {
             s.take_dirty_rows().is_empty(),
             "dirty rows were not drained"
         );
+    }
+
+    #[test]
+    fn session_reports_terminal_modes_without_exposing_the_term() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        // ?1004 off by default: no focus report to send.
+        assert!(session.focus_report(true).is_none());
+        assert!(session.alternate_scroll_keys(true).is_none());
+        assert!(!session.application_keypad());
+        assert!(!session.newline_mode());
+
+        session.feed_bytes(b"\x1b[?1004h\x1b=\x1b[20h");
+        session.pump(1100);
+        assert_eq!(session.focus_report(true), Some(&b"\x1b[I"[..]));
+        assert!(session.application_keypad());
+        assert!(session.newline_mode());
     }
 }
