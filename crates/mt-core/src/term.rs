@@ -2917,6 +2917,82 @@ mod osc_and_mouse_tests {
         assert!(!params.contains(&"4"), "sixel claimed but not implemented: {reply}");
     }
 
+    /// DECRQM's status `0` is defined as **"not recognized"** — xterm's ctlseqs, on
+    /// `CSI ? Ps ; Pm $ y`: 0 not recognized, 1 set, 2 reset, 3 permanently set, 4
+    /// permanently reset. So a mode this terminal actually acts on may never answer 0: a
+    /// program that asks before touching it is told the mode does not exist. The `'p'` arm's
+    /// own note says what that costs — "tmux and neovim both probe for `?2026` before they
+    /// use it, and read `0` as 'not supported'".
+    ///
+    /// **No hardcoded list of implemented modes**, deliberately: a list here would drift from
+    /// the `'h'`/`'l'` arm the first time someone added a mode, and drift is exactly what this
+    /// is meant to catch. Which modes we act on is derived instead — a mode whose reported
+    /// status differs after `h` from after `l` is one we track.
+    ///
+    /// This is what the oracle could not check. Both reference engines answer `?12` from a
+    /// constant, so the differential sweep filed it as "no live witness" (A5 in
+    /// `oracle-divergences.md`); the specification is the witness, and it needs no engine.
+    #[test]
+    fn decrqm_never_calls_a_mode_we_act_on_unrecognized() {
+        fn status(mode: u16, setter: &str) -> Option<u8> {
+            let mut t = Term::new(20, 8);
+            if !setter.is_empty() {
+                feed(&mut t, &format!("\x1b[?{mode}{setter}"));
+            }
+            feed(&mut t, &format!("\x1b[?{mode}$p"));
+            let reply = String::from_utf8(t.state.reply.clone()).ok()?;
+            reply
+                .strip_prefix(&format!("\x1b[?{mode};"))?
+                .strip_suffix("$y")?
+                .parse()
+                .ok()
+        }
+
+        let mut unowned = Vec::new();
+        let mut answered = Vec::new();
+        for mode in 1..=2100u16 {
+            if status(mode, "h") != Some(0) || status(mode, "l") != Some(0) {
+                answered.push(mode);
+            }
+            // Nothing to be honest about on a mode we do not track.
+            if status(mode, "h") == status(mode, "l") {
+                continue;
+            }
+            if status(mode, "") == Some(0) {
+                unowned.push(mode);
+            }
+        }
+
+        // The derived check above has one blind spot, found by injecting the defect rather
+        // than by reasoning: delete a mode's DECRQM arm *entirely* and it answers 0 in every
+        // state, which is indistinguishable from a mode we never implemented — `h` and `l`
+        // agree, so the loop skips it. Pinning the answered set is what catches that. A mode
+        // added or dropped here is a deliberate act and should require updating this line.
+        assert_eq!(
+            answered,
+            vec![
+                1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049,
+                2004, 2026
+            ],
+            "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
+             add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \
+             arm stayed — the shape this test exists to catch"
+        );
+
+        // `?12` is the one deviation, and it is a design question rather than an oversight:
+        // `cursor_blink` is `Option<bool>` because `None` means the user's own setting still
+        // owns the cursor, and DECRQM has no status for "no application has claimed this".
+        // Recorded rather than quietly fixed — the cost of the current answer is that the
+        // same program gets "unsupported" before it touches the mode and "supported" after,
+        // so capability appears to change mid-session. See `oracle-divergences.md`, A9.
+        assert_eq!(
+            unowned,
+            vec![12],
+            "modes we act on but report as unrecognized. `?12` is the known, recorded one; \
+             anything else is a mode whose DECRQM arm was forgotten when it was implemented"
+        );
+    }
+
     #[test]
     fn secondary_da_reports_a_terminal_id_and_a_version() {
         let mut t = term(80, 24);

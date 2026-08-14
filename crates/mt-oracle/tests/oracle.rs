@@ -2786,3 +2786,20 @@ fn probe_input_row_second_cause() {
         }
     }
 }
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_our_mode_answers() {
+    for (private, table) in [(true, PRIVATE_MODES), (false, ANSI_MODES)] {
+        for &(mode, name) in table {
+            let ask = |setter: &str| our_mode_answer(&mode_probe(mode, private, setter), mode, private);
+            eprintln!(
+                "{}{mode:<5} умолчание {:<13?} после h {:<13?} после l {:<13?}  {name}",
+                if private { "?" } else { " " },
+                ask(""),
+                ask("h"),
+                ask("l")
+            );
+        }
+    }
+}
