@@ -2073,7 +2073,7 @@ impl Renderer {
             alternate: self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.term().is_alternate_screen()),
+                .is_some_and(|session| session.is_alternate_screen()),
             scrollback: self.session.as_ref().map_or(0, Session::scrollback_len),
             view_offset: self.session.as_ref().map_or(0, Session::view_offset),
             cursor: self.session.as_ref().map(|session| session.term().cursor()),
@@ -2091,7 +2091,7 @@ impl Renderer {
         let Some(session) = &mut self.session else {
             return;
         };
-        let alternate = session.term().is_alternate_screen();
+        let alternate = session.is_alternate_screen();
         let settle = session.term_mut().take_settle();
         if live_resizing || !self.motion_enabled || alternate {
             // `EFFECTS` §11: under Reduce Motion the grid is simply in its new shape.
@@ -2166,15 +2166,15 @@ impl Renderer {
             return;
         };
         let describe = |session: &Session| ReflowBase {
-            top_line: session.term().line_at_row(0),
+            top_line: session.line_at_row(0),
             cols: session.cols(),
             rows: session.rows(),
-            alternate: session.term().is_alternate_screen(),
+            alternate: session.is_alternate_screen(),
             // `line_at_row(0) + view_offset` is live row 0 whatever the view is doing, and
             // `feed_used_rows` is the live rows that hold anything — `O(1)`, the same
             // counter the feed anchor reads. History is above the live screen by
             // definition, so this is the last content line of the whole buffer.
-            content_end: session.term().line_at_row(0)
+            content_end: session.line_at_row(0)
                 + session.view_offset() as u64
                 + u64::from(feed_used_rows(session.term()).saturating_sub(1)),
         };
@@ -3181,7 +3181,7 @@ impl Renderer {
     fn viewport_top_line(&self) -> u64 {
         self.session
             .as_ref()
-            .map_or(0, |session| session.term().line_at_row(0))
+            .map_or(0, |session| session.line_at_row(0))
     }
 
     /// A viewport cell as an absolute point. The one place a row becomes a line.
@@ -3208,7 +3208,7 @@ impl Renderer {
     fn on_alternate_screen(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().is_alternate_screen())
+            .is_some_and(|session| session.is_alternate_screen())
     }
 
     pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
@@ -3546,7 +3546,7 @@ impl Renderer {
         // How far the output had reached before this batch. What comes after it is a
         // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
         // about — see `Term::high_line`.
-        let high_before = self.session.as_ref().map(|s| s.term().high_line());
+        let high_before = self.session.as_ref().map(|s| s.high_line());
 
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
         changed_rows.clear();
@@ -3647,7 +3647,7 @@ impl Renderer {
             {
                 watcher.set_cwd(cwd);
             }
-            let dock_revision = session.term().edit_line_revision();
+            let dock_revision = session.edit_line_revision();
             if dock_revision != self.dock_revision {
                 self.dock_revision = dock_revision;
                 self.chrome_dirty = true;
@@ -3941,11 +3941,11 @@ impl Renderer {
         let Some(session) = &self.session else {
             return;
         };
-        if session.term().objects().is_empty() {
+        if session.objects().is_empty() {
             return;
         }
 
-        let objects = session.term().objects();
+        let objects = session.objects();
         visible_objects(
             &self.rows,
             self.layout.cell_h,
@@ -3965,7 +3965,7 @@ impl Renderer {
         let mut kinds = std::mem::take(&mut self.element_kinds);
         kinds.clear();
         kinds.extend(wanted.iter().filter_map(|placed| {
-            let object = session.term().objects().get(placed.index)?;
+            let object = session.objects().get(placed.index)?;
             Element::from_id(object.kind).map(|element| (element, placed.rect))
         }));
 
@@ -4727,7 +4727,7 @@ impl Renderer {
             .term()
             .line_range()
             .end
-            .saturating_sub(u64::from(session.term().rows()));
+            .saturating_sub(u64::from(mt_core::GridSource::rows(session)));
         let Some(offset) = reveal_offset(line, self.viewport_top_line(), live_top, rows) else {
             return;
         };
@@ -5687,16 +5687,15 @@ impl Renderer {
         let (Some(before), Some(session)) = (high_before, self.session.as_ref()) else {
             return 0;
         };
-        let term = session.term();
-        if term.high_line() <= before || term.is_alternate_screen() {
+        if session.high_line() <= before || session.is_alternate_screen() {
             return 0;
         }
         // The first line past the old high-water mark, wherever it now sits on screen.
         // It may have scrolled off the top already in a batch that printed more than a
         // screenful, and then every visible row is new.
-        let first = term.viewport_row(before + 1).unwrap_or(0);
+        let first = session.viewport_row(before + 1).unwrap_or(0);
         self.new_rows = (u32::from(first), self.clock.time_ms());
-        term.high_line() - before
+        session.high_line() - before
     }
 
     /// Hands the dock's band, or the window's padding, to the program — or takes them
@@ -5807,7 +5806,7 @@ impl Renderer {
     fn alt_screen(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| s.term().is_alternate_screen())
+            .is_some_and(|s| s.is_alternate_screen())
     }
 
     /// Whether the child is gone. `TERMINAL_CORE.md` §1: the window stays, the buffer
@@ -6114,7 +6113,7 @@ impl Renderer {
         let text = self
             .session
             .as_ref()
-            .and_then(|s| s.term().edit_line())
+            .and_then(|s| s.edit_line())
             .map_or("", mt_core::EditLine::text);
         self.dock_removed.clear();
 
@@ -7107,8 +7106,8 @@ mod selection_tests {
             return;
         };
         let (top_of_view, oldest) = {
-            let term = renderer.session.as_ref().expect("no session").term();
-            (term.line_at_row(0), term.line_range().start)
+            let session = renderer.session.as_ref().expect("no session");
+            (session.line_at_row(0), session.term().line_range().start)
         };
         let first = oldest + 2;
         assert!(
@@ -10534,7 +10533,7 @@ line {line}"));
             renderer
                 .session
                 .as_ref()
-                .and_then(|session| session.term().edit_line())
+                .and_then(|session| session.edit_line())
                 .map_or(String::new(), |line| line.text().to_string())
         };
 
@@ -10728,7 +10727,7 @@ line {line}"));
             renderer
                 .session
                 .as_ref()
-                .and_then(|session| session.term().edit_line())
+                .and_then(|session| session.edit_line())
                 .map_or(String::new(), |line| line.text().to_string())
         };
 
@@ -10820,7 +10819,7 @@ line {line}"));
             renderer
                 .session
                 .as_ref()
-                .map_or(0, |session| session.term().high_line())
+                .map_or(0, |session| session.high_line())
         };
 
         if !settle(&mut renderer, &mut now, &|renderer| {
@@ -10941,7 +10940,6 @@ line {line}"));
                 .session
                 .as_ref()
                 .expect("no session")
-                .term()
                 .cursor_line()
         };
 
@@ -11126,8 +11124,9 @@ line {line}"));
         }
 
         fn occurrences(renderer: &Renderer, needle: &str) -> usize {
-            let term = renderer.session.as_ref().expect("no session").term();
-            let (cols, rows) = (term.cols(), term.rows());
+            let session = renderer.session.as_ref().expect("no session");
+            let term = session.term();
+            let (cols, rows) = (term.cols(), mt_core::GridSource::rows(session));
             (0..rows)
                 .map(|row| {
                     (0..cols)
@@ -11265,7 +11264,7 @@ line {line}"));
             now += 0.01;
             renderer.poll_session(now);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            if renderer.session.as_ref().is_some_and(|s| s.term().cursor_line() > 1) {
+            if renderer.session.as_ref().is_some_and(|s| s.cursor_line() > 1) {
                 break;
             }
         }

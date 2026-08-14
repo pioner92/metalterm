@@ -794,6 +794,48 @@ impl Session {
         self.term.state.screen.mode()
     }
 
+    /// Whether a full-screen program has taken the terminal over.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.term.is_alternate_screen()
+    }
+
+    /// The absolute line shown on visible row `row`, scrollback offset included.
+    pub fn line_at_row(&self, row: u16) -> u64 {
+        self.term.line_at_row(row)
+    }
+
+    /// The visible row an absolute line is on, or `None` when it is off either end.
+    /// The inverse of [`Self::line_at_row`], and the only way a caller holding a
+    /// `SemanticPoint` can find the row to read cells from.
+    pub fn viewport_row(&self, line: u64) -> Option<u16> {
+        self.term.viewport_row(line)
+    }
+
+    /// Inline objects placed in this session's output.
+    pub fn objects(&self) -> &crate::ObjectTable {
+        self.term.objects()
+    }
+
+    /// The furthest absolute line the output has ever reached on the primary screen.
+    pub fn high_line(&self) -> u64 {
+        self.term.high_line()
+    }
+
+    /// The absolute line the cursor is on.
+    pub fn cursor_line(&self) -> u64 {
+        self.term.cursor_line()
+    }
+
+    /// The shell's line-editor buffer, or `None` when no shell has reported one.
+    pub fn edit_line(&self) -> Option<&crate::EditLine> {
+        self.term.edit_line()
+    }
+
+    /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it.
+    pub fn edit_line_revision(&self) -> u64 {
+        self.term.edit_line_revision()
+    }
+
     /// Give up on a block that outlived the renderer's deadline. See
     /// [`TermState::end_synchronized_output`] — the pane has already presented, so the
     /// mode bit must stop claiming otherwise.
@@ -1730,5 +1772,59 @@ mod tests {
         assert_eq!(session.screen_mode(), crate::ScreenMode::Primary);
         // Leaving the alternate screen restores the primary underneath it.
         assert_eq!(session.content_rows(), 2);
+    }
+
+    #[test]
+    fn session_answers_model_queries_without_the_term() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        assert!(!session.is_alternate_screen());
+        assert_eq!(session.line_at_row(0), 0);
+        assert_eq!(session.viewport_row(0), Some(0));
+        assert!(session.viewport_row(u64::MAX).is_none());
+        assert!(session.objects().is_empty());
+        assert!(session.edit_line().is_none());
+        let revision = session.edit_line_revision();
+
+        // Drive line_at_row, cursor_line and high_line apart: three same-typed (u64)
+        // getters that would still compile if two of their bodies were swapped.
+        session.feed_bytes(b"\x1b[2J\x1b[H");
+        session.pump(1100);
+        let high_before = session.high_line();
+        assert_eq!(session.cursor_line(), 0);
+        assert_eq!(session.line_at_row(0), 0);
+
+        session.feed_bytes(b"a\r\nb\r\nc\r\nd\r\ne\r\n");
+        session.pump(1200);
+        // `high_line` is a per-batch high-water mark of `cursor_line` (`Term::advance`),
+        // so one feed ending in a trailing newline puts the cursor and the mark on the
+        // same line — moving the cursor back up in its own batch below is what proves
+        // they are not the same getter.
+        assert_eq!(session.cursor_line(), 5);
+        assert_eq!(session.high_line(), high_before.max(5));
+        assert_eq!(session.line_at_row(0), 0, "five lines in a 24-row screen never scrolls");
+
+        // Fed as a separate batch so `cursor_line` moves without `high_line` following:
+        // three distinct values now stand at once, so a swap between any two of
+        // line_at_row/cursor_line/high_line — all `u64`, all `0` at the top of this
+        // test — cannot pass unnoticed.
+        session.feed_bytes(b"\x1b[3A");
+        session.pump(1250);
+        assert_eq!(session.cursor_line(), 2);
+        assert_eq!(
+            session.high_line(),
+            high_before.max(5),
+            "the high-water mark must not chase the cursor back up"
+        );
+        assert_eq!(session.line_at_row(0), 0);
+
+        session.feed_bytes(b"\x1b[?1049h");
+        session.pump(1300);
+        assert!(session.is_alternate_screen());
+        // The alternate screen has no history, so the high-water mark stands still.
+        let high = session.high_line();
+        session.feed_bytes(b"more\r\n");
+        session.pump(1400);
+        assert_eq!(session.high_line(), high);
+        assert_eq!(session.edit_line_revision(), revision);
     }
 }
