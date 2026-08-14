@@ -1630,10 +1630,25 @@ mod tests {
         assert!(!session.application_keypad());
         assert!(!session.newline_mode());
 
-        session.feed_bytes(b"\x1b[?1004h\x1b=\x1b[20h");
+        session.feed_bytes(b"\x1b[?1004h");
         session.pump(1100);
         assert_eq!(session.focus_report(true), Some(&b"\x1b[I"[..]));
+
+        // Fed apart: a swap between these two bool methods would still pass if both landed at once.
+        session.feed_bytes(b"\x1b=");
+        session.pump(1200);
+        assert!(session.application_keypad());
+        assert!(!session.newline_mode());
+
+        session.feed_bytes(b"\x1b[20h");
+        session.pump(1300);
         assert!(session.application_keypad());
         assert!(session.newline_mode());
+
+        // ?1007 alone claims nothing; needs the alt screen too, and the exact bytes rule out a mix-up with focus_report.
+        session.feed_bytes(b"\x1b[?1007h\x1b[?1049h");
+        session.pump(1400);
+        assert_eq!(session.alternate_scroll_keys(true), Some(&b"\x1b[A"[..]));
+        assert_eq!(session.alternate_scroll_keys(false), Some(&b"\x1b[B"[..]));
     }
 }
