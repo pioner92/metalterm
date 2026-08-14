@@ -9,3 +9,7 @@ license.workspace = true
 libc = "0.2"
 unicode-width = "0.2.2"
 vte = "0.14"
+
+[dev-dependencies]
+# Oracle only. Never a runtime dependency: `mt-core` must stay Apple-free and light.
+rio-vt = { version = "0.5", default-features = false }
