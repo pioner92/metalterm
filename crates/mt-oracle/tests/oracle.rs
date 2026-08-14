@@ -2414,3 +2414,375 @@ fn probe_wez_alt_screen() {
     eprintln!("на альтернативном экране {on_alt:?}, после выхода {after:?}");
     eprintln!("DECRQM ?1049 после h = {:?}", wez_mode_answer(b"\x1b[?1049h\x1b[?1049$p", 1049, true));
 }
+
+// ------------------------------------------ A6: semantic zones (OSC 133) ---
+
+/// Whether each visible row is a **prompt row** — and that is the only question all three
+/// engines can answer, which the survey below establishes before any comparison is built.
+///
+/// | движок | форма | классы |
+/// | --- | --- | --- |
+/// | наш | на строку, из блоков (`RowSemantic`) | PROMPT, INPUT, OUTPUT + состояние блока |
+/// | rio | на строку (`Row::semantic_prompt`) | None, Prompt, PromptContinuation |
+/// | wezterm | на ячейку (перо) плюс зоны | Output (умолчание), Input, Prompt |
+///
+/// rio parses `133;A` and `133;P` and **ignores `B`, `C` and `D` outright** (`performer/osc.rs`,
+/// `_ => None`), so it has no notion of input or output at all. wezterm has all three, but its
+/// `SemanticType` **defaults to `Output`**, so "output" from it is a default rather than an
+/// observation — after `133;C` its reading is byte-identical to a cell that was never marked,
+/// and a comparison there could confirm but never discriminate. So: prompt rows are gated
+/// three ways; input and output are wezterm's word alone, recorded as questions.
+///
+/// The mapping is 1:1 on the gated axis, checked in both engines rather than assumed: ours
+/// sets `PROMPT` on exactly `block.prompt_start.line`, rio marks exactly the cursor's row when
+/// `A` arrives.
+fn our_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    (0..rows)
+        .map(|row| term.row_semantic(row).flags & mt_core::row_flags::PROMPT != 0)
+        .collect()
+}
+
+fn rio_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use rio_vt::crosswords::grid::row::SemanticPrompt;
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    (0..rows)
+        .map(|row| term.grid[Line(i32::from(row))].semantic_prompt != SemanticPrompt::None)
+        .collect()
+}
+
+fn wez_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use wezterm_term::SemanticType;
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    (0..rows)
+        .map(|row| {
+            (0..cols).any(|col| {
+                screen
+                    .get_cell(col as usize, i64::from(row))
+                    .is_some_and(|cell| cell.attrs().semantic_type() == SemanticType::Prompt)
+            })
+        })
+        .collect()
+}
+
+/// A shell session's shape, which is the only way OSC 133 appears in the wild: prompt (`A`),
+/// what the user typed (`B`), the command's output (`C`), and the exit status (`D`).
+///
+/// Its own generator and its own seed knob, for the reason A5 gives: `random_ops` emits no
+/// OSC 133 at all, and adding it there would move every count recorded for A8, A1, A3, A4.
+///
+/// Lengths vary so the corpus reaches the cases that actually separate the engines — a prompt
+/// long enough to wrap onto a second row, output long enough to scroll the marked rows off the
+/// top. `?1049` is deliberately absent: `Term::row_semantic` returns the default outright on
+/// the alternate screen while both witnesses keep their marks, so a corpus that switched
+/// screens would manufacture a divergence of our own making rather than find one.
+fn prompt_stream(seed: u64, commands: usize) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::new();
+    for _ in 0..commands {
+        out.extend_from_slice(b"\x1b]133;A\x07");
+        // Deliberately able to exceed the 20-column grid: a prompt that wraps onto a second
+        // row is where a per-row mark and a per-cell mark must part company, and a corpus
+        // that never reaches it would report agreement it never tested.
+        let prompt = "user@host:~/work$ ".repeat(2);
+        out.extend_from_slice(&prompt.as_bytes()[..4 + rng.below(30)]);
+        out.extend_from_slice(b"\x1b]133;B\x07");
+        for _ in 0..rng.below(12) {
+            out.push(b'a' + (rng.below(26) as u8));
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(b"\x1b]133;C\x07");
+        for _ in 0..rng.below(3) {
+            for _ in 0..rng.below(25) {
+                out.push(b'x');
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        let status = if rng.below(4) == 0 { 1 } else { 0 };
+        out.extend_from_slice(format!("\x1b]133;D;{status}\x07").as_bytes());
+    }
+    out
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_prompt_rows() {
+    // 0 — обычный случай; 37 и 62 — продолжение промпта на строке 0, чья первая строка уехала
+    // за верхний край: та самая форма, на которой первая версия сигнатуры сломалась.
+    for seed in [0u64, 37, 62] {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let text = rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+        eprintln!("--- сид {seed} ---");
+        for row in 0..SWEEP_ROWS as usize {
+            let f = |b: bool| if b { 'P' } else { '.' };
+            eprintln!(
+                "  {row} {} {} {}  {:?}",
+                f(mine[row]),
+                f(rio[row]),
+                f(wez[row]),
+                text[row]
+            );
+        }
+    }
+}
+
+/// The row after a prompt row, where wezterm's per-cell mark shows through and the two
+/// per-row engines' does not: a prompt that wrapped wrote cells on this row, so wezterm calls
+/// it prompt, while ours and rio mark only the row `A` arrived on. Characterised so a second,
+/// unrelated one-sided cause cannot hide inside the same counter.
+fn is_wrapped_prompt_continuation(
+    row: usize,
+    mine: &[bool],
+    rio: &[bool],
+    wez: &[bool],
+    wrapped_into: &[bool],
+) -> bool {
+    wez[row] && !mine[row] && !rio[row] && wrapped_into[row]
+}
+
+/// For each visible row, whether the line before it wrapped **into** it.
+///
+/// The first version of the signature above asked whether the row above was marked as a
+/// prompt, which is not the mechanism and broke at the top edge: a prompt whose first row has
+/// scrolled off leaves its continuation on row 0 with nothing above it to test, and three
+/// seeds landed there. This asks the real question instead, and row 0's predecessor is the
+/// last line of history — which is why it cannot be read off the viewport alone.
+///
+/// The flags come from A4, our own — sound here because that axis measured them against both
+/// witnesses over 53 398 lines with no divergence of ours, and because this is a statement
+/// about the shape of the input, not about the semantics being compared.
+///
+/// **The coupling is worth naming where it lives, not only in the write-up: if
+/// `the_wrap_flag_agrees_under_the_consensus_rule` goes red, every signature built on this is
+/// void** — a wrong wrap flag would quietly reclassify real divergences on A6 as known ones.
+/// Fix A4 first; do not touch the signatures here.
+fn wrapped_into_row(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let flags = our_wraps(bytes, cols, rows);
+    let first = flags.len().saturating_sub(rows as usize);
+    (0..rows as usize).map(|row| first + row > 0 && flags[first + row - 1]).collect()
+}
+
+/// A6: prompt rows under the consensus rule, input as a question, output not at all.
+#[test]
+fn prompt_rows_agree_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut continuation = 0usize;
+    let mut one_sided = Vec::new();
+    let mut marked = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS as usize {
+            if mine[row] {
+                marked += 1;
+            }
+            if mine[row] == rio[row] && mine[row] == wez[row] {
+                continue;
+            }
+            if rio[row] != wez[row] {
+                if is_wrapped_prompt_continuation(row, &mine, &rio, &wez, &wrapped_into) {
+                    continuation += 1;
+                } else {
+                    one_sided.push(format!(
+                        "seed {seed} row {row}: наш {}, rio {}, wez {}",
+                        mine[row], rio[row], wez[row]
+                    ));
+                }
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed} row {row}: наш {}, оба они {}",
+                mine[row], rio[row]
+            ));
+        }
+    }
+
+    // `marked` is the plausibility number: a corpus that stopped emitting OSC 133, or a
+    // reader that stopped seeing it, would agree on every row while measuring nothing.
+    eprintln!(
+        "prompt rows over {} сидов: строк промпта у нас {marked}, наших багов {}, \
+         продолжений перенесённого промпта (wez один) {continuation}, прочих односторонних {}",
+        seed_count(),
+        ours_against_both.len(),
+        one_sided.len()
+    );
+
+    assert!(marked > 0, "корпус не дал ни одной строки промпта — сравнивать было нечего");
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и), где мы расходимся с обоими эталонами при их согласии — по правилу \
+         консенсуса это наш баг. Продолжений: {}. Прочих односторонних: {}.\n{}",
+        ours_against_both.len(),
+        continuation,
+        one_sided.len(),
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        one_sided.is_empty(),
+        "{} односторонних расхождений вне описанной сигнатуры переноса — это вопросы, но \
+         неописанные, и молча их считать нельзя.\n{}",
+        one_sided.len(),
+        one_sided.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// How many command blocks a seed's session runs. Named so the gate and the probe that has to
+/// reproduce its failures cannot drift apart — they did, and a dump of a different stream than
+/// the one that failed is worse than no dump.
+const PROMPT_COMMANDS: usize = 6;
+
+/// Rows our engine calls **input** — what the user typed, before output began.
+///
+/// `RowSemantic` sets `INPUT` on every row from `input_start` on, and `OUTPUT` from
+/// `output_start` on, so a row past the output marker carries both. "Input" as wezterm means
+/// it is the first without the second.
+fn our_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use mt_core::row_flags::{INPUT, OUTPUT};
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    (0..rows)
+        .map(|row| {
+            let flags = term.row_semantic(row).flags;
+            flags & INPUT != 0 && flags & OUTPUT == 0
+        })
+        .collect()
+}
+
+fn wez_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use wezterm_term::SemanticType;
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    (0..rows)
+        .map(|row| {
+            (0..cols).any(|col| {
+                screen
+                    .get_cell(col as usize, i64::from(row))
+                    .is_some_and(|cell| cell.attrs().semantic_type() == SemanticType::Input)
+            })
+        })
+        .collect()
+}
+
+/// Input rows: measured, printed, and deliberately **not gated**.
+///
+/// rio parses `133;B` and throws it away (`performer/osc.rs` maps only `A` and `P`), so this
+/// axis has exactly one witness, and one witness is a question rather than a verdict — the
+/// plan's own rule. What is asserted is only that neither side is silent, because a pair of
+/// readers that both saw nothing would print perfect agreement.
+///
+/// Output is not compared at all, and that is a finding rather than an omission: wezterm's
+/// `SemanticType` **defaults to `Output`**, so a cell after `133;C` reads exactly like a cell
+/// that was never marked. Such a comparison could confirm agreement and never discriminate,
+/// which is the same vacuous shape A5's deaf witnesses had.
+#[test]
+fn input_rows_are_a_question_not_a_verdict() {
+    let (mut both, mut empty_command, mut wez_only, mut mine_total, mut wez_total) = (0, 0, 0, 0, 0);
+    let mut unexplained = Vec::new();
+
+    for seed in 0..seed_count() {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let prompt = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        for row in 0..SWEEP_ROWS as usize {
+            mine_total += usize::from(mine[row]);
+            wez_total += usize::from(wez[row]);
+            match (mine[row], wez[row]) {
+                (true, true) => both += 1,
+                // The empty-command shape, checked structurally rather than sampled: `B`
+                // landed where the prompt ended and nothing was typed, so `input_start` sits
+                // on a row where wezterm painted no Input cell to find. Two rows can be that
+                // one — the prompt's own, or, when the prompt wrapped, its continuation, which
+                // we do not count as a prompt row. The first version of this check named only
+                // the former and left 199 of 545 unexplained, which is exactly what an
+                // unstructured "I looked at one case" would have missed.
+                (true, false) if prompt[row] || wrapped_into[row] => empty_command += 1,
+                (true, false) => unexplained.push(format!("seed {seed} row {row}")),
+                (false, true) => wez_only += 1,
+                (false, false) => {}
+            }
+        }
+    }
+
+    eprintln!(
+        "input rows over {} сидов: у нас {mine_total}, у wezterm {wez_total}, совпало {both}, \
+         только наших {empty_command} (все — пустая команда), только его {wez_only}, \
+         необъяснённых {} (свидетель один — это вопрос, не гейт)",
+        seed_count(),
+        unexplained.len()
+    );
+    assert!(mine_total > 0, "наш читатель ввода не увидел ни одной строки");
+    assert!(wez_total > 0, "читатель wezterm не увидел ни одной строки ввода");
+    // Not a consensus gate — one witness cannot convict. But an *uncharacterised* difference
+    // is not the same as a characterised one, and the write-up may only claim the shape it
+    // can count.
+    assert!(
+        unexplained.is_empty(),
+        "{} строк(и), где мы говорим «ввод», wezterm нет, и это не строка приглашения — \
+         значит причина вторая, и её надо назвать.\n{}",
+        unexplained.len(),
+        unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_empty_command_input_row() {
+    for (name, command) in [("пустая команда", ""), ("непустая команда", "ls")] {
+        let bytes = format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07"
+        )
+        .into_bytes();
+        eprintln!(
+            "{name:20} наш ввод {:?}, wezterm ввод {:?}",
+            &our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS)[..3],
+            &wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS)[..3]
+        );
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_input_row_second_cause() {
+    for seed in [21u64, 62] {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let prompt = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let text = rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+        eprintln!("--- сид {seed} (наш ввод / wez ввод / наш промпт / перенос в строку) ---");
+        for row in 0..SWEEP_ROWS as usize {
+            let f = |b: bool, c: char| if b { c } else { '.' };
+            eprintln!(
+                "  {row} {} {} {} {}  {:?}",
+                f(mine[row], 'I'),
+                f(wez[row], 'i'),
+                f(prompt[row], 'P'),
+                f(wrapped_into[row], '>'),
+                text[row]
+            );
+        }
+    }
+}
