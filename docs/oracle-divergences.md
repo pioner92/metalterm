@@ -93,3 +93,23 @@ them thousands of times would tell us nothing new). 400 ops per seed into a 20×
   the one characterised signature above; anything that doesn't fails loudly with seed and
   coordinate. `grids_match` itself is unmodified — only this test's bookkeeping accounts for
   a known, already-recorded divergence instead of re-reporting it as new every run.
+
+## Replies to queries (Task 10)
+
+`crates/mt-core/tests/oracle.rs`'s `replies_to_queries_agree` compares `TermState::reply`
+against a `Collector` that gathers rio's `RioEvent::PtyWrite` events — a matching grid says
+nothing about what went back to the child, which is what this test covers instead. Every
+line below was measured (`replies_match`, printed with `--nocapture`), not predicted from
+reading the source alone, though the source was read first (`term.rs`'s `csi_dispatch` `'c'`
+/`'n'`/`'p'` arms; rio's `identify_terminal`, `device_status`, `report_private_mode` in
+`crosswords/mod.rs`).
+
+| Query | Bytes | Ours | Rio | Verdict |
+| --- | --- | --- | --- | --- |
+| DA1 (primary device attributes) | `CSI c` | `\x1b[?62;22c` (VT220, ANSI colour; no sixel, no OSC 52 — "claiming a capability we have not implemented is worse than staying quiet") | `\x1b[?62;4;6;22;52c` (VT220 + sixel(4) + selective erase(6) + ANSI colour(22) + OSC-52 clipboard(52)) | **Explainable, not blocking.** Both engines honestly advertise what they actually implement; rio implements sixel today and mt-core doesn't, so the two lists differ by construction. Pinned via `expect_err` in the test rather than asserted away. |
+| DSR status ("are you OK") | `CSI 5n` | `\x1b[0n` | `\x1b[0n` | **Agrees.** Both sides hard-code the same fixed reply. |
+| DSR cursor position (CPR) | `hello` + `CSI 6n` | `\x1b[1;6R` | `\x1b[1;6R` | **Agrees — and this is the one that matters.** `readline` sends this to work out where a wrapped prompt landed; a wrong answer breaks line editing while the grid still looks correct (`TermState::reply`'s own doc comment). Both sides format `row+1;col+1` off the live cursor after printing "hello", and land on the same position. This agreement is a corollary of Task 9's grid sweep holding for cursor addressing generally, not an independent guarantee — a future structural divergence in cursor tracking would show up here too. |
+| DECRQM autowrap ("is DECAWM set") | `CSI ?7$p` | `\x1b[?7;1$y` (mode 7 = `t.autowrap`, default `true` → status `1`) | `\x1b[?7;1$y` (mode 7 = `NamedPrivateMode::LineWrap`, default `Mode::LINE_WRAP` set → `ModeState::Set as u8 == 1`) | **Agrees.** Same default, same reply format, on both sides. |
+
+No blocking divergence found in this pass. The one query that would have blocked the
+migration outright — DSR cursor position — agrees.

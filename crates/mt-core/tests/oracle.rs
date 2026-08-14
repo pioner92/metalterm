@@ -3,13 +3,16 @@
 //! Grid comparison only. Replies to queries (DA, DSR) are compared in a separate test —
 //! a matching grid says nothing about what went back to the child.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use mt_core::screen::DEFAULT_SCROLLBACK_LIMIT;
 use mt_core::{GridSource, Term};
 use rio_vt::ansi::CursorShape;
 use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::grid::Dimensions;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
-use rio_vt::event::{VoidListener, WindowId};
+use rio_vt::event::{EventListener, RioEvent, VoidListener, WindowId};
 use rio_vt::performer::handler::Processor;
 
 #[derive(Clone, Copy)]
@@ -284,4 +287,94 @@ fn random_streams_agree() {
         divergences.len() - unexplained.len(),
         unexplained.iter().take(10).map(|s| s.as_str()).collect::<Vec<_>>().join("\n")
     );
+}
+
+// ---------------------------------------------------------- reply oracle ---
+
+/// Collects what the model wants to write back to the child. rio delivers pty replies
+/// through `EventListener::send_event`, boxed as `RioEvent::PtyWrite(route_id, text)` —
+/// there is no `state.reply`-shaped field to read on rio's side, so this stands in for one.
+#[derive(Clone, Default)]
+struct Collector(Rc<RefCell<Vec<u8>>>);
+
+impl EventListener for Collector {
+    fn send_event(&self, event: RioEvent, _id: WindowId) {
+        if let RioEvent::PtyWrite(_route, text) = event {
+            self.0.borrow_mut().extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+fn replies_match(bytes: &[u8]) -> Result<(), String> {
+    let mut ours = Term::new(20, 6);
+    ours.advance(bytes, 0);
+    let ours_reply = ours.state.reply.clone();
+
+    let collector = Collector::default();
+    let mut theirs = Crosswords::new(
+        Size { cols: 20, rows: 6 },
+        CursorShape::Block,
+        collector.clone(),
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs, bytes);
+    let theirs_reply = collector.0.borrow().clone();
+
+    if ours_reply == theirs_reply {
+        Ok(())
+    } else {
+        Err(format!(
+            "наш {:?}, rio {:?}",
+            String::from_utf8_lossy(&ours_reply),
+            String::from_utf8_lossy(&theirs_reply)
+        ))
+    }
+}
+
+/// Four query/reply pairs, each read from both sides before writing its assertion —
+/// `term.rs`'s `csi_dispatch` (`'c'`, `'n'`, `'p'` arms) against rio's `identify_terminal`,
+/// `device_status` and `report_private_mode` (`crosswords/mod.rs`).
+///
+/// **DA1** (`CSI c`, primary device attributes) is the one accepted divergence: the two
+/// engines honestly advertise different capabilities, which is the entire point of the
+/// query. Ours answers VT220 + ANSI colour only (`'c' if intermediates.is_empty()`) —
+/// deliberately no `4` (sixel) or `9`: "claiming a capability we have not implemented is
+/// worse than staying quiet — the program then sends sequences we drop on the floor." Rio
+/// answers VT220 + sixel(4) + selective erase(6) + ANSI colour(22) + OSC-52 clipboard(52)
+/// (`identify_terminal`, `crosswords/mod.rs:3904`) — it implements sixel, so it says so.
+/// Pinned via `expect_err` rather than asserted away, the same way divergences 1–3 in
+/// `oracle-divergences.md` are.
+///
+/// **DSR status** (`CSI 5n`, "are you OK") agrees: both sides answer the fixed `\x1b[0n`
+/// (`term.rs`; `device_status`, `crosswords/mod.rs:3991`).
+///
+/// **DSR cursor position** (`CSI 6n`, CPR) is the blocking case, not just another data
+/// point: `readline` sends it to work out where a wrapped prompt landed, and a wrong
+/// answer breaks line editing while the grid still looks correct — see `TermState::reply`'s
+/// own doc comment in `term.rs`. It agrees: both format `\x1b[{row+1};{col+1}R` off the
+/// live cursor position (`term.rs`; `device_status`, `crosswords/mod.rs:3996`), and after
+/// "hello" both cursors are at the same place. That agreement holds only as far as the
+/// cursor itself tracks identically between engines — which is what the grid sweep (Task 9)
+/// already stress-tests for the structural cases (addressing, wrapping) that would move it.
+///
+/// **DECRQM autowrap** (`CSI ?7$p`, "is DECAWM set") agrees: default autowrap is on on both
+/// sides, so both answer "set" — ours `\x1b[?7;1$y` (`'p' if intermediates == b"?$"`, mode 7
+/// → `t.autowrap`, `Some(true) => 1`), rio `\x1b[?7;1$y` (`report_private_mode`; mode 7 is
+/// `NamedPrivateMode::LineWrap`, `ansi/mode.rs:58,110`; `ModeState::Set as u8 == 1`).
+#[test]
+fn replies_to_queries_agree() {
+    let da1 = replies_match(b"\x1b[c")
+        .expect_err("DA1 should still diverge — both engines honestly advertise real capabilities");
+    let expected_da1 = format!("наш {:?}, rio {:?}", "\x1b[?62;22c", "\x1b[?62;4;6;22;52c");
+    assert_eq!(da1, expected_da1);
+
+    replies_match(b"\x1b[5n").expect("DSR status (\"are you OK\") must agree");
+    replies_match(b"hello\x1b[6n").expect(
+        "DSR cursor position must agree: readline uses it to find where a wrapped prompt \
+         landed, and a wrong answer breaks line editing while the grid looks perfect",
+    );
+    replies_match(b"\x1b[?7$p").expect("DECRQM autowrap must agree");
 }
