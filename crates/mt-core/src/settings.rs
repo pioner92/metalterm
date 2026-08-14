@@ -304,7 +304,7 @@ impl Field {
             Self::Intensity => Value::Float(1.0),
             Self::MorphFx | Self::FlashFx | Self::DecayFx => Value::Bool(true),
             Self::BloomFx => Value::Bool(true),
-            Self::FontSize => Value::Float(11.5),
+            Self::FontSize => Value::Float(14.0),
             Self::UiZoom => Value::Float(1.0),
             // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
             // EFFECTS wins: it is the document the caret is actually implemented from,

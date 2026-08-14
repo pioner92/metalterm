@@ -2560,6 +2560,24 @@ impl TerminalView {
             return;
         }
 
+        // `⌘+`/`⌘=`, `⌘-` and `⌘0` grow, shrink and reset the grid font — every browser's
+        // and terminal's binding. Not a palette action: nothing else in this app reaches
+        // font size, so there is no toggle here to guard.
+        if let Some(chord) = font_size_chord(&chars, mods) {
+            let mut renderer = self.ivars().renderer.borrow_mut();
+            match chord {
+                FontSizeChord::Grow => renderer.grow_font_size(),
+                FontSizeChord::Shrink => renderer.shrink_font_size(),
+                FontSizeChord::Reset => renderer.reset_font_size(),
+            }
+            drop(renderer);
+            // Tells the other windows, and — `broadcast_settings` re-enters every live
+            // view including this one — re-syncs this window's own resize increments,
+            // which a new cell size just invalidated.
+            self.flush_setting_change();
+            return;
+        }
+
         // `⌘⇧P` and `⌘F` before anything else, including before the open panel: they are
         // how it closes as well as how it opens.
         //
@@ -3990,9 +4008,12 @@ fn claims_pane_chord(
         || chars.eq_ignore_ascii_case("v")
         // No `⌘T`: this claim is what returns `handled` to AppKit, so keeping it after
         // `on_key`'s arm went would swallow the chord and leave the menu's New Tab
-        // unreachable. `⌘,` and `⌘K` are claimed for the opposite reason — without it
-        // AppKit hands them to the menu bar and `keyDown:` never sees them.
-        || chars == ","
+        // unreachable. `⌘K` is claimed for the opposite reason — without it AppKit hands
+        // it to the menu bar and `keyDown:` never sees it. `⌘,` used to be claimed here
+        // too, back when Settings had an arm in `on_key`; it does not any more (the menu
+        // item owns the chord), and the claim outlived it — silently eating the keystroke
+        // on every layout where the physical comma key's unshifted character is actually
+        // `","`, which was most of them.
         || chars.eq_ignore_ascii_case("k")
         // `⌘⇧R` resets the visible settings section, and only means anything while that
         // screen is up.
@@ -4015,6 +4036,33 @@ fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDirection> {
         keys::vk::RIGHT => Some(FocusDirection::Right),
         keys::vk::UP => Some(FocusDirection::Up),
         keys::vk::DOWN => Some(FocusDirection::Down),
+        _ => None,
+    }
+}
+
+/// What a font-size chord asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontSizeChord {
+    Grow,
+    Shrink,
+    Reset,
+}
+
+/// `⌘=`/`⌘+`, `⌘-` and `⌘0` — grow, shrink and reset the grid font, the way every browser
+/// and terminal binds them.
+///
+/// Shift is not checked: `charactersIgnoringModifiers` reports the same base character
+/// whether or not it is held (`⌘]`/`⌘⇧]` above read the same way), so `⌘+` arrives as
+/// plain `"="` with `mods.shift` set, and excluding shift here would just make the chord
+/// everyone types by habit fail silently.
+fn font_size_chord(chars: &str, mods: Modifiers) -> Option<FontSizeChord> {
+    if !mods.command || mods.control || mods.option {
+        return None;
+    }
+    match chars {
+        "=" => Some(FontSizeChord::Grow),
+        "-" => Some(FontSizeChord::Shrink),
+        "0" => Some(FontSizeChord::Reset),
         _ => None,
     }
 }
@@ -4424,6 +4472,25 @@ mod tests {
         assert!(focus_direction(vk::LEFT, both).is_some());
     }
 
+    /// The bug reported: `⌘,` opened Settings on the Russian layout only.
+    ///
+    /// Settings has no arm anywhere in `on_key` any more — the menu item owns the chord
+    /// (`SETTINGS.md` §1) — so a pane claiming it here just swallows the keystroke with
+    /// nothing behind it, silently, which is exactly what "does nothing" looks like from
+    /// the keyboard. It went unnoticed because it only bites when
+    /// `charactersIgnoringModifiers` for the physical comma key actually produces `","`,
+    /// which is true for the US layout this app ships on and false for the Cyrillic one —
+    /// so the chord "worked", by accident, only on the layout least likely to be default.
+    #[test]
+    fn settings_comma_is_never_a_pane_chord_so_the_menu_always_gets_it() {
+        let cmd = Modifiers { command: true, shift: false, control: false, option: false };
+        assert!(
+            !claims_pane_chord(0, cmd, ",", true, false),
+            "⌘, must reach NSApp.mainMenu on every layout, not just the ones where the \
+             physical key's unshifted character happens not to be \",\""
+        );
+    }
+
     /// `⌘⇧R` means something only while the settings screen has the keyboard; claimed
     /// unconditionally it would have eaten a chord the terminal might want later.
     #[test]
@@ -4439,9 +4506,10 @@ mod tests {
     use super::input_loss_is_audible;
     use super::{
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
-        ExitDisposition, FocusDirection, MouseEvent, NSEventModifierFlags, PaneRect, PaneRemoval,
-        ReleaseOwed, ScrollHistoryKey, SplitPlacement, SplitSide, autoscroll_lines_per_second,
-        display_frame_delta, exit_disposition, focus_direction, guard, is_maximize_chord,
+        ExitDisposition, FocusDirection, FontSizeChord, MouseEvent, NSEventModifierFlags,
+        PaneRect, PaneRemoval, ReleaseOwed, ScrollHistoryKey, SplitPlacement, SplitSide,
+        autoscroll_lines_per_second, display_frame_delta, exit_disposition, focus_direction,
+        font_size_chord, guard, is_maximize_chord,
         link_hover_armed, maximize_moves, neighbour_pane, new_pane_slot, option_should_reach_ime,
         pane_in_direction, pane_owns_caret, pane_removal, pane_to_focus_after_close, panic_message,
         release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
@@ -4937,6 +5005,49 @@ mod tests {
         );
         assert!(!is_maximize_chord(vk::KEYPAD_ENTER, cmd_shift));
         assert!(!is_maximize_chord(vk::TAB, cmd_shift));
+    }
+
+    /// `⌘=`/`⌘+` and `⌘-` share their unshifted base character with `charactersIgnoringModifiers`
+    /// — the same reason `⌘]` and `⌘⇧]` both read as `"]"` above — so shift is not part of
+    /// the match. `⌘0` resets. `⌥` on any of the three is a different chord (dead-key
+    /// composition), so it must not be read as one of these.
+    #[test]
+    fn font_size_chord_reads_plus_minus_and_zero() {
+        let cmd = Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        assert_eq!(font_size_chord("=", cmd), Some(FontSizeChord::Grow));
+        assert_eq!(
+            font_size_chord(
+                "=",
+                Modifiers {
+                    shift: true,
+                    ..cmd
+                }
+            ),
+            Some(FontSizeChord::Grow),
+            "⌘+ arrives as ⌘= with shift set, same base character"
+        );
+        assert_eq!(font_size_chord("-", cmd), Some(FontSizeChord::Shrink));
+        assert_eq!(font_size_chord("0", cmd), Some(FontSizeChord::Reset));
+        assert_eq!(
+            font_size_chord("=", Modifiers::default()),
+            None,
+            "no ⌘ at all"
+        );
+        assert_eq!(
+            font_size_chord(
+                "=",
+                Modifiers {
+                    option: true,
+                    ..cmd
+                }
+            ),
+            None,
+            "⌥ makes it a different chord"
+        );
+        assert_eq!(font_size_chord("a", cmd), None);
     }
 
     /// `⌃⇥` forward, `⌃⇧⇥` back, and no other modifier combination is either of them —

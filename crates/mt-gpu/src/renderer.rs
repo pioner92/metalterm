@@ -116,8 +116,10 @@ pub fn theme_bg_srgb() -> [u8; 3] {
     rgb_bytes(default_theme().bg)
 }
 
-/// Default grid font size in points (`LAYOUT_SCALE.md`: 10–20, default 11.5).
-pub const DEFAULT_FONT_SIZE: f64 = 11.5;
+/// Default grid font size in points. `LAYOUT_SCALE.md` puts the range at 10–20; the
+/// default within it (was 11.5) is now 14 — mirrors `Field::FontSize::default_value`,
+/// which is what a fresh install and `⌘0` both resolve to.
+pub const DEFAULT_FONT_SIZE: f64 = 14.0;
 
 /// `MT_CLEAR=rrggbb` overrides the clear colour. Bring-up only: it exists so the
 /// on-screen colour pipeline can be probed with two known points instead of one.
@@ -2000,6 +2002,38 @@ impl Renderer {
             }
             Err(error) => eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}"),
         }
+    }
+
+    /// `⌘+`/`⌘=`: one settings-stepper increment larger.
+    pub fn grow_font_size(&mut self) {
+        self.step_font_size(1.0);
+    }
+
+    /// `⌘-`: one settings-stepper increment smaller.
+    pub fn shrink_font_size(&mut self) {
+        self.step_font_size(-1.0);
+    }
+
+    /// Moves the font size by `direction` steps of the settings row's own increment,
+    /// clamped to its own range, and writes the result through like any other setting —
+    /// see [`Self::write_setting`]. `set_font_size` does the actual regrid and is where
+    /// the "no smaller than a whole EPSILON" no-op guard lives, so a chord held past
+    /// either end costs nothing beyond the clamp already there.
+    fn step_font_size(&mut self, direction: f64) {
+        let (min, max, step) = mt_core::settings::range(mt_core::Field::FontSize);
+        let current = self.atlas().font().size();
+        let size = (current + direction * step).clamp(min, max);
+        self.set_font_size(size);
+        self.write_setting(mt_core::Field::FontSize, mt_core::Value::Float(size));
+    }
+
+    /// `⌘0`: back to the shipped default, the same one a fresh install starts at.
+    pub fn reset_font_size(&mut self) {
+        let mt_core::Value::Float(size) = mt_core::Field::FontSize.default_value() else {
+            return;
+        };
+        self.set_font_size(size);
+        self.write_setting(mt_core::Field::FontSize, mt_core::Value::Float(size));
     }
 
     /// Applies U to every chrome measurement while leaving T's terminal cell untouched.
@@ -12271,6 +12305,116 @@ line {line}"));
         assert!(
             found,
             "the shell started somewhere other than $HOME ({want}); the screen read:\n{shown}"
+        );
+    }
+
+    /// `⌘+`/`⌘=`: one press moves the font size by exactly the settings stepper's own
+    /// increment, so the keyboard and the Settings window row can never disagree about
+    /// what "one step" means.
+    #[test]
+    fn grow_font_size_steps_up_by_the_settings_increment() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        let (_, _, step) = mt_core::settings::range(mt_core::Field::FontSize);
+
+        renderer.grow_font_size();
+
+        assert!(
+            (renderer.atlas().font().size() - (11.5 + step)).abs() < f64::EPSILON,
+            "expected {} after one grow, got {}",
+            11.5 + step,
+            renderer.atlas().font().size()
+        );
+    }
+
+    /// `⌘-` shrinks by the same increment, and stops exactly at the row's own floor —
+    /// never past it, the way `set_font_size`'s own clamp already promises the settings
+    /// stepper.
+    #[test]
+    fn shrink_font_size_clamps_at_the_settings_floor() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        let (min, _, _) = mt_core::settings::range(mt_core::Field::FontSize);
+
+        for _ in 0..40 {
+            renderer.shrink_font_size();
+        }
+
+        assert!(
+            (renderer.atlas().font().size() - min).abs() < f64::EPSILON,
+            "expected the floor {min}, got {}",
+            renderer.atlas().font().size()
+        );
+    }
+
+    /// `⌘0`: back to the shipped default, regardless of where `⌘+`/`⌘-` left it.
+    #[test]
+    fn reset_font_size_returns_to_the_shipped_default() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.grow_font_size();
+        renderer.grow_font_size();
+        let mt_core::Value::Float(default_size) = mt_core::Field::FontSize.default_value()
+        else {
+            panic!("FontSize's default is not a float");
+        };
+
+        renderer.reset_font_size();
+
+        assert!(
+            (renderer.atlas().font().size() - default_size).abs() < f64::EPSILON,
+            "expected the default {default_size}, got {}",
+            renderer.atlas().font().size()
+        );
+    }
+
+    /// A font-size chord is a settings write like any other: the other windows must be
+    /// told, or a second terminal keeps the old size until something unrelated pokes it.
+    #[test]
+    fn a_font_size_chord_marks_the_change_for_other_windows() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        assert!(!renderer.took_setting_change(), "nothing changed yet");
+
+        renderer.grow_font_size();
+
+        assert!(
+            renderer.took_setting_change(),
+            "grow did not flag the change for the broadcast"
+        );
+        assert!(
+            !renderer.took_setting_change(),
+            "took_setting_change should have cleared the flag"
         );
     }
 }
