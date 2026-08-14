@@ -587,14 +587,28 @@ impl TermState {
     }
 
     /// Moves to the next line. `wrapped` records *why*: an autowrap continues the
-    /// logical line, an explicit line feed ends it.
+    /// logical line, an explicit line feed does not.
     ///
     /// Passing the answer in — rather than setting the flag around the call — is what
     /// stops a later caller silently inheriting the wrong one. The flag is set before
     /// the scroll because at the bottom of the region this row is about to become
     /// history, and `push_history` reads it.
+    ///
+    /// Only the autowrap writes here, and an explicit line feed leaves the flag alone. It
+    /// used to write `false`, which read as "a line feed ends the logical line" — true of
+    /// the row the program has just been writing, false of any other. A program that
+    /// addresses the cursor back onto an older wrapped row and feeds a line changes
+    /// nothing about that row's content, and the flag belongs to the content: the row is
+    /// still full and the next row still holds its continuation. Clearing it there split
+    /// one logical line in two, which a resize then declined to rewrap and a copy broke
+    /// with a newline in the middle. Clearing is `erase_cells_inner`'s job — "a row whose
+    /// final cell is blank has no continuation", where EL, ED and both scrolls already
+    /// converge. Found by the oracle's A4 sweep: 86 lines in 64 seeds where both witnesses
+    /// held the flag and we alone had dropped it.
     fn line_feed_wrapping(&mut self, wrapped: bool) {
-        self.screen.set_wrapped(self.row, wrapped);
+        if wrapped {
+            self.screen.set_wrapped(self.row, true);
+        }
         if self.row == self.scroll_bottom {
             let (top, bottom, bg) = (
                 self.scroll_top,
@@ -5788,6 +5802,65 @@ mod resize_tests {
         assert!(
             !t.screen().is_wrapped(0),
             "a row that happens to be full is not a row that wrapped"
+        );
+    }
+
+    /// The flag belongs to the row's content, and the two ways of finding that out.
+    ///
+    /// A line feed on a row the program is not writing changes nothing about it, so the
+    /// wrap survives; an erase through the last column blanks the cell that was
+    /// continuing, so it does not. Both witnesses in the oracle read it this way, and we
+    /// read the first case the other way until A4 measured it (`oracle-divergences.md`).
+    #[test]
+    fn a_line_feed_on_a_wrapped_row_does_not_unwrap_it() {
+        let mut t = Term::new(5, 4);
+        t.advance(b"abcdefgh", 1000);
+        assert!(t.screen().is_wrapped(0), "abcde ran out of columns");
+
+        t.advance(b"\x1b[1;1H\n", 1000);
+        assert!(
+            t.screen().is_wrapped(0),
+            "a line feed unwrapped a row whose content it never touched"
+        );
+
+        t.advance(b"\x1b[1;1H\x1b[K", 1000);
+        assert!(
+            !t.screen().is_wrapped(0),
+            "erasing to the end of the row left it claiming a continuation"
+        );
+    }
+
+    /// What the flag is *for*, on the case that exposed the defect above.
+    ///
+    /// The oracle can compare the flag three ways but cannot gate its consequence here:
+    /// measured, the two witnesses rewrap this input to different depths (rio 9 rows to
+    /// wezterm's 8, rio carrying an extra trailing blank), so the consensus rule lands in
+    /// its "the witnesses disagree" branch and rules nothing. This is the assertion that
+    /// does hold it: 21 characters wrap, a line feed is aimed at the row they start on —
+    /// a row the program is not writing — and the narrowing afterwards must rewrap one
+    /// logical line of 21, not two lines of 20 and 1.
+    #[test]
+    fn a_line_feed_does_not_split_a_wrapped_line_at_the_next_rewrap() {
+        let mut t = Term::new(20, 8);
+        t.advance(&"a".repeat(20).into_bytes(), 1000);
+        t.advance(b"b", 1000);
+        t.advance(b"\x1b[1;1H\n", 1000);
+        t.resize(12, 8);
+
+        let mut got = Vec::new();
+        for number in t.line_range() {
+            let mut text = String::new();
+            t.absolute_line(number)
+                .expect("line_range's own domain")
+                .write_text(0, 12, &mut text);
+            if !text.is_empty() {
+                got.push(text);
+            }
+        }
+        assert_eq!(
+            got,
+            ["aaaaaaaaaaaa", "aaaaaaaab"],
+            "the line feed split one wrapped line into two before the rewrap saw it"
         );
     }
 }
