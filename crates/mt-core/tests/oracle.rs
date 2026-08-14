@@ -378,3 +378,68 @@ fn replies_to_queries_agree() {
     );
     replies_match(b"\x1b[?7$p").expect("DECRQM autowrap must agree");
 }
+
+// ------------------------------------------------------ recorded fixtures ---
+
+/// A real Claude Code welcome frame, already used by `mt-gpu`'s golden test
+/// (`claude_welcome_replay_has_a_continuous_rounded_frame`, `crates/mt-gpu/tests/golden.rs`).
+///
+/// The brief for this task names the fixture path as `crates/mt-gpu/tests/claude-
+/// welcome.bytes` and the dimensions as 100×30 — neither is right. The file lives at
+/// `crates/mt-shell/tests/fixtures/claude-welcome.bytes` (confirmed: `find` for
+/// `claude-welcome.bytes` across the whole worktree returns exactly this one path, nothing
+/// under `mt-gpu/tests`). The dimensions are 120×40, confirmed three independent ways: (1)
+/// `golden.rs`'s own `const COLS: u16 = 120; const ROWS: u16 = 40;` for this exact fixture,
+/// (2) commit fa7948e's message, "replayed 6263 bytes at 120x40", and (3) `wc -c` on the
+/// fixture file itself reports exactly 6263 bytes, matching (2). Feeding the wrong grid
+/// size would measure this test's own choice of dimensions, not the two engines — a replay
+/// this deep into cursor addressing and SGR state depends on the same column width the
+/// original recording wrapped against.
+#[test]
+fn recorded_frames_agree() {
+    let bytes = include_bytes!("../../mt-shell/tests/fixtures/claude-welcome.bytes");
+    grids_match(bytes, 120, 40).expect("claude welcome frame");
+}
+
+/// Both engines reflow their whole scrollback on resize: `Term::resize` on ours,
+/// `Crosswords::resize::<Size>` on rio's (rio's scrollback limit is a line count, same
+/// unit `DEFAULT_SCROLLBACK_LIMIT` already uses elsewhere in this file). 40 lines of
+/// 51-column content into a 40-column screen is 2 visible rows of history per input line
+/// before the resize, so this exercises real rewrapping, not just a narrower viewport.
+#[test]
+fn reflow_after_resize_agrees() {
+    let mut bytes = Vec::new();
+    for i in 0..40 {
+        bytes.extend_from_slice(
+            format!("L{i:03}-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij\r\n").as_bytes(),
+        );
+    }
+    let mut ours_term = Term::new(40, 10);
+    ours_term.advance(&bytes, 0);
+    ours_term.resize(20, 10);
+
+    let size = Size { cols: 40, rows: 10 };
+    let mut theirs_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs_term, &bytes);
+    theirs_term.resize::<Size>(Size { cols: 20, rows: 10 });
+
+    let mut divergences = Vec::new();
+    for row in 0..10u16 {
+        for col in 0..20u16 {
+            let a = ours(&ours_term, col, row);
+            let b = theirs(&theirs_term, col as usize, row as usize);
+            if a != b {
+                divergences.push(format!("row {row} col {col}: наш {a:?}, rio {b:?}"));
+            }
+        }
+    }
+    assert!(divergences.is_empty(), "{}", divergences.join("\n"));
+}

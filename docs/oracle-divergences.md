@@ -113,3 +113,80 @@ reading the source alone, though the source was read first (`term.rs`'s `csi_dis
 
 No blocking divergence found in this pass. The one query that would have blocked the
 migration outright — DSR cursor position — agrees.
+
+## Recorded fixture and reflow (Task 11)
+
+**Recorded frame.** `recorded_frames_agree` replays `crates/mt-shell/tests/fixtures/
+claude-welcome.bytes` — a real captured Claude Code welcome screen, 6263 bytes, already
+exercised by `mt-gpu`'s own golden test. This task's brief named the fixture path as
+`crates/mt-gpu/tests/claude-welcome.bytes` and its dimensions as 100×30; both are wrong.
+Determined instead of assumed:
+
+- **Path:** searching the whole worktree for `claude-welcome.bytes` (case-insensitive)
+  returns exactly one file, `crates/mt-shell/tests/fixtures/claude-welcome.bytes`. Nothing
+  exists under `mt-gpu/tests`.
+- **Dimensions, 120×40, confirmed three independent ways:** (1)
+  `crates/mt-gpu/tests/golden.rs`'s own test for this fixture declares `const COLS: u16 =
+  120; const ROWS: u16 = 40;`; (2) commit `fa7948e`'s message states "replayed 6263 bytes
+  at 120x40"; (3) `wc -c` on the fixture file itself reports exactly 6263 bytes, matching
+  (2) exactly. All three agree.
+
+Fed at the correct path and size (`grids_match(bytes, 120, 40)` via `include_bytes!
+("../../mt-shell/tests/fixtures/claude-welcome.bytes")`, relative to
+`crates/mt-core/tests/`): **agrees — all 4800 cells.** This is a real, hand-captured
+terminal session (cursor addressing, SGR state, box-drawing redraw order from an actual
+Claude Code run), not synthetic input, and it passes cell-for-cell.
+
+**Reflow.** `reflow_after_resize_agrees` feeds 40 lines of 51-column content (2000
+characters) into a 40×10 screen, then resizes both engines down to 20 columns
+(`Term::resize` on ours, `Crosswords::resize::<Size>` on rio's) — a real rewrap of
+already-wrapped scrollback, not just a narrower viewport on unwrapped lines. **Agrees — all
+200 visible cells**, confirmed by dumping the reflowed grid directly rather than trusting
+the pass alone: after the resize, both sides show lines `L037`/`L038`/`L039` (the last three
+of the 40 written) each wrapped across three 20-column rows, with row 9 blank — real,
+non-trivial rewrapped content, not two engines agreeing on an empty grid by coincidence.
+
+## Verdict
+
+**Seeds:** 2000 swept (`MT_ORACLE_SEEDS=2000`), **171 diverged (8.55%)** — all one root
+cause (divergence 3), confirmed to have zero outliers by checking every divergence's
+signature programmatically, not by sampling.
+
+**Divergences (3 total, all "design difference," none "our defect" or "their defect"
+outright):**
+
+1. Combining marks past `MAX_MARKS = 2` (`"e\u{0300}\u{0301}\u{0302}"`, row 0 col 0): ours
+   drops the 3rd mark, rio keeps it. A documented capacity limit on our side, not a bug.
+2. ZWJ emoji grapheme clustering (`"👨\u{200D}👩\u{200D}👧\u{200D}👦"`, row 0 col 0): rio
+   clusters the whole sequence into one cell (`Mode::GRAPHEME_CLUSTER` default on), ours
+   spreads it per-codepoint. Rio is doing the Unicode-correct thing (UAX #29 extended
+   grapheme clusters) here; ours is not — this is the one divergence that reads as a real
+   capability rio brings, not a neutral difference.
+3. `CSI K` (EL) issued while the cursor is in a deferred wrap at the last column
+   (`"абвгд"×4 + "\x1b[K"`, row 0 col 19): ours erases the column, rio preserves it. Found
+   by the fuzz sweep, not hand-written. Genuinely contested among real terminals (xterm,
+   urxvt and alacritty *originally* erased, matching ours; konsole and alacritty *after*
+   alacritty#6624 preserve, matching rio) — not a clean call either way. Non-blocking: it is
+   a single-cell cosmetic difference confined to one specific timing window (line filled to
+   the exact width, then `EL` before any other character arrives), not a broad content or
+   addressing defect, and the 2000-seed sweep found no second root cause alongside it.
+
+**Replies:** DA1 diverges and is explainable (both engines honestly advertise their real
+capabilities — rio has sixel, ours doesn't). DSR status, DSR cursor position, and DECRQM
+autowrap all agree. **DSR cursor position — the one query named in advance as blocking,
+since `readline` depends on it to find where a wrapped prompt landed — agrees.**
+
+**Reflow:** agreed, all 200 cells, confirmed non-trivially.
+
+**Recorded real-world frame:** agreed, all 4800 cells.
+
+**Recommendation: proceed to build the `TerminalModel` adapter on `rio-vt`.** Across a
+2000-seed structural fuzz sweep, four hand-built edge cases, four reply queries, one real
+captured session, and one real reflow, the oracle found exactly three divergences, all
+design differences rather than defects on either side, two of which (marks cap, grapheme
+clustering) are rio being *more* capable rather than less. The fuzz sweep's one new finding
+(EL during a deferred wrap) is narrow, fully characterised, has real precedent as a
+legitimately unsettled question among mainstream terminal emulators, and is not the kind of
+divergence the brief named as disqualifying. The one query the brief named in advance as
+capable of blocking the migration outright — DSR cursor position — came back clean. Nothing
+found here argues for returning to the engine choice.
