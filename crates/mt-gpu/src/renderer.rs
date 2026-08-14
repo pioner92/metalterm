@@ -2289,7 +2289,7 @@ impl Renderer {
         let alternate = self
             .session
             .as_ref()
-            .is_some_and(|session| session.term().is_alternate_screen());
+            .is_some_and(|session| session.is_alternate_screen());
         let reshape = should_resize_pty(live, self.pty_resize_pending, stale);
         let notify_child =
             should_notify_child(live, self.pty_resize_pending, stale, alternate);
@@ -2738,11 +2738,11 @@ impl Renderer {
         let Some(session) = &self.session else {
             return 0;
         };
-        let term = session.term();
+        let cols = mt_core::GridSource::cols(session);
         let mut text = String::new();
-        for line in term.line_range() {
-            if let Some(line) = term.absolute_line(line) {
-                line.write_text(0, term.cols(), &mut text);
+        for line in session.line_range() {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, cols, &mut text);
                 text.push('\n');
             }
         }
@@ -5867,7 +5867,7 @@ impl Renderer {
         let alternate = self
             .session
             .as_ref()
-            .is_some_and(|session| session.term().is_alternate_screen());
+            .is_some_and(|session| session.is_alternate_screen());
         let notify = should_notify_child(live, self.pty_resize_pending, true, alternate);
         self.resize_session(size, live, notify);
         // A live pass was bounded, so mouse-up still owes the unbounded one. Without this
