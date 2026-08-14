@@ -836,6 +836,31 @@ impl Session {
         self.term.edit_line_revision()
     }
 
+    /// Switches the palette live; see `Term::set_theme` for what moves.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.term.set_theme(theme);
+    }
+
+    /// Bounds the scrollback. Reaches the parked primary too.
+    pub fn set_history_limit(&mut self, lines: usize) {
+        self.term.set_history_limit(lines);
+    }
+
+    /// `⌘K`: clears the screen *and* the history, keeping the caret's row.
+    pub fn clear_screen_and_history(&mut self) {
+        self.term.clear_screen_and_history();
+    }
+
+    /// Takes the layout the last rewrap moved away from, if one is waiting.
+    pub fn take_settle(&mut self) -> Option<crate::screen::Settle> {
+        self.term.take_settle()
+    }
+
+    /// Takes where the last rewrap moved every old `(line, column)` to.
+    pub fn take_reflow_map(&mut self) -> Option<crate::ReflowMap> {
+        self.term.take_reflow_map()
+    }
+
     /// Give up on a block that outlived the renderer's deadline. See
     /// [`TermState::end_synchronized_output`] — the pane has already presented, so the
     /// mode bit must stop claiming otherwise.
@@ -1826,5 +1851,37 @@ mod tests {
         session.pump(1400);
         assert_eq!(session.high_line(), high);
         assert_eq!(session.edit_line_revision(), revision);
+    }
+
+    #[test]
+    fn session_owns_model_mutations() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+
+        // A live theme switch repaints default-coloured text already on screen — proof
+        // the delegation reaches the real `Term::set_theme` rather than a stub.
+        session.feed_bytes(b"\x1b[2J\x1b[H\x1b[0mX");
+        session.pump(1000);
+        let ember = crate::THEMES.iter().find(|t| t.key == "ember").copied().unwrap();
+        session.set_theme(ember);
+        assert_eq!(session.cell(0, 0).unwrap().fg, ember.fg);
+
+        session.set_history_limit(4);
+        // 60 lines comfortably overflows both the 24-row screen and the 4-line cap, so
+        // any shell startup noise sharing the same queue cannot leave the ring under it.
+        let feed: String = (0..60).map(|i| format!("line-{i}\r\n")).collect();
+        session.feed_bytes(feed.as_bytes());
+        session.pump(1100);
+        assert_eq!(session.scrollback_len(), 4);
+
+        // Drained, not read: a second reader would restart an animation, or move
+        // anchors by, a rewrap already half-consumed.
+        session.resize(WinSize { cols: 10, rows: 6, width_px: 800, height_px: 480 }, false);
+        assert!(session.take_settle().is_some());
+        assert!(session.take_settle().is_none());
+        assert!(session.take_reflow_map().is_some());
+        assert!(session.take_reflow_map().is_none());
+
+        session.clear_screen_and_history();
+        assert_eq!(session.scrollback_len(), 0);
     }
 }

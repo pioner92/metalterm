@@ -1735,9 +1735,9 @@ impl Renderer {
             return;
         };
         session.set_shell_theme(theme);
-        session.term_mut().set_theme(theme);
+        session.set_theme(theme);
         if let Some(lines) = scrollback {
-            session.term_mut().set_history_limit(lines.max(0) as usize);
+            session.set_history_limit(lines.max(0) as usize);
         }
     }
 
@@ -1882,7 +1882,7 @@ impl Renderer {
             }
             Field::Scrollback => {
                 if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
-                    session.term_mut().set_history_limit(lines.max(0) as usize);
+                    session.set_history_limit(lines.max(0) as usize);
                 }
             }
             Field::FrameCap => {
@@ -1924,7 +1924,7 @@ impl Renderer {
     /// on the first press.
     pub fn clear_screen(&mut self, now: f64) {
         if let Some(session) = &mut self.session {
-            session.term_mut().clear_screen_and_history();
+            session.clear_screen_and_history();
         }
         self.selection_anchor = None;
         self.selection_head = None;
@@ -1943,7 +1943,7 @@ impl Renderer {
         self.clear_srgb = rgb_bytes(theme.bg);
         if let Some(session) = &mut self.session {
             session.set_shell_theme(theme);
-            session.term_mut().set_theme(theme);
+            session.set_theme(theme);
         }
         // Every element, every overlay and every wash resolves through `Role`, so they
         // follow from here; the cells need the rebuild.
@@ -2092,7 +2092,7 @@ impl Renderer {
             return;
         };
         let alternate = session.is_alternate_screen();
-        let settle = session.term_mut().take_settle();
+        let settle = session.take_settle();
         if live_resizing || !self.motion_enabled || alternate {
             // `EFFECTS` §11: under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
@@ -2186,7 +2186,7 @@ impl Renderer {
         // by a map of a different rewrap — and a map left parked would outlive the
         // transition it describes. The search does not compete for it; it is restarted
         // outright below.
-        let map = session.term_mut().take_reflow_map();
+        let map = session.take_reflow_map();
         if before == after {
             return;
         }
@@ -6731,9 +6731,7 @@ mod selection_tests {
         let mut session = mt_core::Session::spawn(renderer.win_size()).ok()?;
         // Raised only for a fixture that asks for more than the default holds; every
         // other test keeps the limit the app ships with.
-        session.term_mut().set_history_limit(
-            lines.max(mt_core::screen::DEFAULT_SCROLLBACK_LIMIT),
-        );
+        session.set_history_limit(lines.max(mt_core::screen::DEFAULT_SCROLLBACK_LIMIT));
         let mut feed = String::new();
         for line in 0..lines {
             feed.push_str(&format!("line-{line:04}\r\n"));
