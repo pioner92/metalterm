@@ -8890,6 +8890,10 @@ mod tests {
             // a developer with Reduce Motion enabled would otherwise be testing nothing.
             renderer.motion_enabled = true;
             renderer.motion.scale = 1.0;
+            // Never poll the settings file. A reload regrids, and a regrid moves every
+            // pixel this probe measures — which is how four font-size tests in this same
+            // binary used to displace a page the user was reading by up to twelve cells.
+            renderer.last_settings_poll = f64::INFINITY;
             let session = mt_core::Session::spawn(renderer.win_size()).ok()?;
             renderer.session = Some(session);
 
@@ -12604,116 +12608,6 @@ line {line}"));
         assert!(
             found,
             "the shell started somewhere other than $HOME ({want}); the screen read:\n{shown}"
-        );
-    }
-
-    /// `⌘+`/`⌘=`: one press moves the font size by exactly the settings stepper's own
-    /// increment, so the keyboard and the Settings window row can never disagree about
-    /// what "one step" means.
-    #[test]
-    fn grow_font_size_steps_up_by_the_settings_increment() {
-        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-            eprintln!("no Metal device; skipping");
-            return;
-        };
-        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-            eprintln!("no renderer; skipping");
-            return;
-        };
-        renderer.resize(1200.0, 700.0, 2.0);
-        renderer.set_font_size(11.5);
-        let (_, _, step) = mt_core::settings::range(mt_core::Field::FontSize);
-
-        renderer.grow_font_size();
-
-        assert!(
-            (renderer.atlas().font().size() - (11.5 + step)).abs() < f64::EPSILON,
-            "expected {} after one grow, got {}",
-            11.5 + step,
-            renderer.atlas().font().size()
-        );
-    }
-
-    /// `⌘-` shrinks by the same increment, and stops exactly at the row's own floor —
-    /// never past it, the way `set_font_size`'s own clamp already promises the settings
-    /// stepper.
-    #[test]
-    fn shrink_font_size_clamps_at_the_settings_floor() {
-        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-            eprintln!("no Metal device; skipping");
-            return;
-        };
-        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-            eprintln!("no renderer; skipping");
-            return;
-        };
-        renderer.resize(1200.0, 700.0, 2.0);
-        renderer.set_font_size(11.5);
-        let (min, _, _) = mt_core::settings::range(mt_core::Field::FontSize);
-
-        for _ in 0..40 {
-            renderer.shrink_font_size();
-        }
-
-        assert!(
-            (renderer.atlas().font().size() - min).abs() < f64::EPSILON,
-            "expected the floor {min}, got {}",
-            renderer.atlas().font().size()
-        );
-    }
-
-    /// `⌘0`: back to the shipped default, regardless of where `⌘+`/`⌘-` left it.
-    #[test]
-    fn reset_font_size_returns_to_the_shipped_default() {
-        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-            eprintln!("no Metal device; skipping");
-            return;
-        };
-        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-            eprintln!("no renderer; skipping");
-            return;
-        };
-        renderer.resize(1200.0, 700.0, 2.0);
-        renderer.grow_font_size();
-        renderer.grow_font_size();
-        let mt_core::Value::Float(default_size) = mt_core::Field::FontSize.default_value()
-        else {
-            panic!("FontSize's default is not a float");
-        };
-
-        renderer.reset_font_size();
-
-        assert!(
-            (renderer.atlas().font().size() - default_size).abs() < f64::EPSILON,
-            "expected the default {default_size}, got {}",
-            renderer.atlas().font().size()
-        );
-    }
-
-    /// A font-size chord is a settings write like any other: the other windows must be
-    /// told, or a second terminal keeps the old size until something unrelated pokes it.
-    #[test]
-    fn a_font_size_chord_marks_the_change_for_other_windows() {
-        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
-            eprintln!("no Metal device; skipping");
-            return;
-        };
-        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
-            eprintln!("no renderer; skipping");
-            return;
-        };
-        renderer.resize(1200.0, 700.0, 2.0);
-        assert!(!renderer.took_setting_change(), "nothing changed yet");
-
-        renderer.grow_font_size();
-
-        assert!(
-            renderer.took_setting_change(),
-            "grow did not flag the change for the broadcast"
-        );
-        assert!(
-            !renderer.took_setting_change(),
-            "took_setting_change should have cleared the flag"
         );
     }
 }
