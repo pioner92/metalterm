@@ -84,6 +84,34 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
     }
 }
 
+/// Settings this build keeps honouring but offers no row for.
+///
+/// Hidden rather than deleted. A config file that already sets one has to go on parsing and
+/// the renderer has to go on obeying it — dropping the field would turn a line somebody
+/// already wrote into `invalid in file` on their machine, which is a worse thing to ship
+/// than an absent switch.
+///
+/// Listing them is what keeps [`every_field_appears_once`] meaningful: it still fails for a
+/// field nobody wired up, so an omission has to be written down here to be allowed rather
+/// than happening by forgetting.
+///
+/// **TODO(2026-08-14): decide, do not let this list rot.** Each entry is one of two things
+/// and nobody can tell which from here — a feature waiting to be finished, or dead weight.
+/// Hidden on 2026-08-14 for the beta because neither was ready to show. Every machine still
+/// carries the whole implementation behind them:
+///
+/// * `AgentLight` — `mt_gpu::elements::agent`, `variants::AgentLight`.
+/// * `FlashFx` — the diff-flash pass in the renderer.
+///
+/// Either bring the row back, or delete the field along with the code it drives. Leaving it
+/// hidden indefinitely is the one outcome that costs on both sides: the feature is invisible
+/// *and* the code is still maintained.
+// Read only by the test that enforces it, so the compiler calls it dead. It is not: the
+// list is the written record of a decision, and living beside `TABS` is what makes it
+// findable by whoever adds the next setting.
+#[allow(dead_code)]
+pub(crate) const HIDDEN: &[Field] = &[Field::AgentLight, Field::FlashFx];
+
 pub static TABS: &[Tab] = &[
     Tab {
         title: "Appearance",
@@ -306,10 +334,8 @@ pub static TABS: &[Tab] = &[
             &[
                 Row::Wired(Field::Intensity),
                 Row::Wired(Field::MorphFx),
-                Row::Wired(Field::FlashFx),
                 Row::Wired(Field::DecayFx),
                 Row::Wired(Field::BloomFx),
-                Row::Wired(Field::AgentLight),
                 Row::Wired(Field::SubstituteProgress),
                 Row::Wired(Field::SubstituteDiff),
                 Row::Wired(Field::SubstituteSpinner),
@@ -342,12 +368,19 @@ mod tests {
             }
         }
         for field in Field::ALL {
+            if HIDDEN.contains(&field) {
+                assert!(
+                    !seen.contains(&field),
+                    "{field:?} is listed as hidden and still has a row"
+                );
+                continue;
+            }
             assert!(
                 seen.contains(&field),
                 "{field:?} is a real setting with nowhere to change it"
             );
         }
-        assert_eq!(seen.len(), Field::ALL.len());
+        assert_eq!(seen.len(), Field::ALL.len() - HIDDEN.len());
     }
 
     /// A chip stub's selected index has to exist, or the screen draws a selection that is
