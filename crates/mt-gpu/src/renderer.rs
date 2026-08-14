@@ -116,8 +116,10 @@ pub fn theme_bg_srgb() -> [u8; 3] {
     rgb_bytes(default_theme().bg)
 }
 
-/// Default grid font size in points (`LAYOUT_SCALE.md`: 10–20, default 11.5).
-pub const DEFAULT_FONT_SIZE: f64 = 11.5;
+/// Default grid font size in points. `LAYOUT_SCALE.md` puts the range at 10–20; the
+/// default within it (was 11.5) is now 14 — mirrors `Field::FontSize::default_value`,
+/// which is what a fresh install and `⌘0` both resolve to.
+pub const DEFAULT_FONT_SIZE: f64 = 14.0;
 
 /// `MT_CLEAR=rrggbb` overrides the clear colour. Bring-up only: it exists so the
 /// on-screen colour pipeline can be probed with two known points instead of one.
@@ -181,23 +183,24 @@ pub struct ResizeState {
     pub cursor: Option<(u16, u16)>,
 }
 
-/// Whether the child should be told about the window's new geometry now.
+/// Whether the local model needs a reflow at this callback.
 ///
-/// Every distinct `(cols, rows)` — during a drag as much as after one, and for a shell as
-/// much as for a full-screen program. The child sees the window it is actually in, which
-/// is what a terminal owes it.
+/// During a drag only a distinct grid matters. On mouse-up `pending` forces the final
+/// unbounded pass even though the columns and rows already match the bounded live pass.
+fn should_resize_pty(live: bool, pending: bool, stale: bool) -> bool {
+    stale || (!live && pending)
+}
+
+/// Whether a resize that reshapes the local model should also reach the child now.
 ///
-/// This used to hold the shell back for the length of a drag, because each `SIGWINCH` is
-/// a prompt redraw and a wide drag stacked twenty prompts. That was never really about
-/// the signal: the grid was **truncated** rather than rewrapped, so the redraw lost the
-/// cursor's line and the shell drew a fresh prompt below the copy still on screen. With
-/// the rewrap in place (TERMINAL_CORE §5) the redraw lands where it should, and the
-/// coalescing only bought a drag in which nothing moved.
-///
-/// The pixel size is deliberately not part of this. `stale` compares `(cols, rows)`, and
-/// `setFrameSize:` arrives far more often than the column count changes.
-fn should_resize_pty(pending: bool, stale: bool) -> bool {
-    pending || stale
+/// A primary screen is a reflowable transcript, so its child can be coalesced to the
+/// settled geometry. An alternate screen is a coordinate-addressed canvas: once our
+/// local grid changes, withholding `SIGWINCH` leaves the TUI drawing old coordinates
+/// into a new-sized model. At narrow widths that aliases rows/columns and looks like a
+/// shaking or duplicated Neovim frame. Synchronized output still keeps each redraw
+/// atomic when the application supports it.
+fn should_notify_child(live: bool, pending: bool, stale: bool, alternate: bool) -> bool {
+    (live && stale && alternate) || (!live && (pending || stale))
 }
 
 /// Where the cursor's live-screen row lands in the viewport, or `None` when it has been
@@ -1047,7 +1050,10 @@ pub struct Renderer {
     pub last_batch_rewrites: usize,
     pub repaints: u32,
     pub batches: u32,
-    /// While the user is dragging the window edge, the child is not told about it.
+    /// While the user is dragging the window edge, a primary-screen child is coalesced
+    /// to the settled geometry. Alternate-screen TUIs still receive each distinct grid:
+    /// unlike a transcript, their cursor-addressed canvas cannot be locally reflowed
+    /// while the child continues drawing at its old dimensions.
     ///
     /// Each distinct column count during a drag would otherwise be its own
     /// `TIOCSWINSZ`, its own `SIGWINCH`, and its own prompt redraw — a wide drag
@@ -1991,7 +1997,7 @@ impl Renderer {
                 self.mark_dirty();
                 let win = self.win_size();
                 // Not a drag — one geometry change, so it can afford the full pass.
-                self.resize_session(win, false);
+                self.resize_session(win, false, true);
                 // ⌘+/⌘- rewraps exactly as a window drag does, and moves the offset the
                 // same way.
                 self.sync_scroll_to_view();
@@ -1999,6 +2005,38 @@ impl Renderer {
             }
             Err(error) => eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}"),
         }
+    }
+
+    /// `⌘+`/`⌘=`: one settings-stepper increment larger.
+    pub fn grow_font_size(&mut self) {
+        self.step_font_size(1.0);
+    }
+
+    /// `⌘-`: one settings-stepper increment smaller.
+    pub fn shrink_font_size(&mut self) {
+        self.step_font_size(-1.0);
+    }
+
+    /// Moves the font size by `direction` steps of the settings row's own increment,
+    /// clamped to its own range, and writes the result through like any other setting —
+    /// see [`Self::write_setting`]. `set_font_size` does the actual regrid and is where
+    /// the "no smaller than a whole EPSILON" no-op guard lives, so a chord held past
+    /// either end costs nothing beyond the clamp already there.
+    fn step_font_size(&mut self, direction: f64) {
+        let (min, max, step) = mt_core::settings::range(mt_core::Field::FontSize);
+        let current = self.atlas().font().size();
+        let size = (current + direction * step).clamp(min, max);
+        self.set_font_size(size);
+        self.write_setting(mt_core::Field::FontSize, mt_core::Value::Float(size));
+    }
+
+    /// `⌘0`: back to the shipped default, the same one a fresh install starts at.
+    pub fn reset_font_size(&mut self) {
+        let mt_core::Value::Float(size) = mt_core::Field::FontSize.default_value() else {
+            return;
+        };
+        self.set_font_size(size);
+        self.write_setting(mt_core::Field::FontSize, mt_core::Value::Float(size));
     }
 
     /// Applies U to every chrome measurement while leaving T's terminal cell untouched.
@@ -2027,7 +2065,7 @@ impl Renderer {
         self.overlay.touch();
         let win = self.win_size();
         // Not a drag — one geometry change, so it can afford the full pass.
-        self.resize_session(win, false);
+        self.resize_session(win, false, true);
         self.sync_scroll_to_view();
     }
 
@@ -2077,6 +2115,22 @@ impl Renderer {
             view_offset: self.session.as_ref().map_or(0, Session::view_offset),
             cursor: self.session.as_ref().map(Session::cursor),
         }
+    }
+
+    /// Fractional scroll state used by the AppKit resize E2E.
+    ///
+    /// The pair deliberately observes both halves of the visual contract: the animator
+    /// says how far the gesture travelled, while `content_origin` says how far the
+    /// picture travelled. A broken scroll can advance the first while leaving the second
+    /// stationary and merely clipping rows at the viewport edge.
+    #[doc(hidden)]
+    pub fn scroll_probe_for_test(&self) -> (f64, f64, f64) {
+        let dead_zone = self.anchor_gap().0;
+        (
+            self.scroll.visible_position(dead_zone),
+            self.content_origin(),
+            f64::from(self.feed_anchor_shift()),
+        )
     }
 
     /// Takes the layout the rewrap moved away from and starts the settle (`EFFECTS` §9).
@@ -2160,7 +2214,7 @@ impl Renderer {
     /// used to leave the wash on text nobody had chosen.
     ///
     /// [`selection_after_reflow`] owns the decision and is tested on its own.
-    fn resize_session(&mut self, size: WinSize, bounded: bool) {
+    fn resize_session(&mut self, size: WinSize, bounded: bool, notify_child: bool) {
         let Some(session) = &mut self.session else {
             return;
         };
@@ -2178,7 +2232,10 @@ impl Renderer {
                 + u64::from(feed_used_rows(session).saturating_sub(1)),
         };
         let before = describe(session);
-        session.resize(size, bounded);
+        session.resize_model(size, bounded);
+        if notify_child {
+            session.notify_resize(size);
+        }
         let after = describe(session);
         // Claimed here and nowhere else, and before the early return below: it is
         // drain-once (`Term::take_reflow_map`), so a second reader would move the anchors
@@ -2217,10 +2274,9 @@ impl Renderer {
 
     /// Reshapes the session to the layout when the two have drifted apart.
     ///
-    /// Two callers, and they are not redundant: the resize event itself, and the frame
-    /// rebuild — which is where a drag's final unbounded pass lands when mouse-up
-    /// carried no new size, because `set_live_resizing(false)` arms
-    /// `pty_resize_pending` without a size to go with it.
+    /// Called by resize events and by frame rebuilds. Mouse-up also calls it directly:
+    /// the foreground process must receive the final `TIOCSWINSZ` even when no later
+    /// frame or size callback happens to arrive.
     fn flush_pty_resize(&mut self) {
         let size = self.win_size();
         // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
@@ -2230,11 +2286,22 @@ impl Renderer {
             .as_ref()
             .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
         let live = self.live_resizing;
-        if should_resize_pty(self.pty_resize_pending, stale) && self.session.is_some() {
+        let alternate = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.term().is_alternate_screen());
+        let reshape = should_resize_pty(live, self.pty_resize_pending, stale);
+        let notify_child =
+            should_notify_child(live, self.pty_resize_pending, stale, alternate);
+        if (reshape || notify_child) && self.session.is_some() {
             // Mid-drag the history rewrap is bounded to what fills the screen; the
             // pass on mouse-up takes the rest (TERMINAL_CORE §5).
-            self.resize_session(size, live);
-            self.pty_resize_pending = false;
+            self.resize_session(size, live, notify_child);
+            // Keep the final unbounded pass armed until `viewDidEndLiveResize`, no
+            // matter how many intermediate grids AppKit reports. Primary children are
+            // notified there too; an alternate-screen child may already have received
+            // each live grid, but its parked primary still needs this final full reflow.
+            self.pty_resize_pending = live;
             // The rewrap moved `view_offset` on its own. Before the settle:
             // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
             // shift this may have changed.
@@ -2277,18 +2344,23 @@ impl Renderer {
     /// As [`Self::start_session`], starting the shell in `cwd`.
     ///
     /// This is what makes a split, a tab or a window open where the pane it came from
-    /// was: the splitting pane's own [`Self::session_cwd`], which OSC 7 reported. Without
-    /// it every new shell starts in the *app process's* directory — `/` for a bundle
-    /// launched from Finder.
+    /// was: the splitting pane's own [`Self::session_cwd`], which OSC 7 reported.
     ///
-    /// `None` is today's behaviour exactly. A directory that has since gone is not
-    /// checked for here on purpose: `Pty::spawn_in` already treats a failed `chdir` as
-    /// non-fatal — the child keeps the app's directory and the shell still starts — and a
-    /// `Path::exists` ahead of the fork would only add a race between the two.
+    /// `None` — a fresh window with nothing to inherit from, or an inherit that came up
+    /// empty — falls back to `$HOME`, same as every other terminal's new-window default.
+    /// Without that fallback the shell starts in the *app process's* directory, `/` for a
+    /// bundle launched from Finder.
+    ///
+    /// A directory that has since gone is not checked for here on purpose: `Pty::spawn_in`
+    /// already treats a failed `chdir` as non-fatal — the child keeps the app's directory
+    /// and the shell still starts — and a `Path::exists` ahead of the fork would only add
+    /// a race between the two.
     pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
         if self.session.is_some() {
             return;
         }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let cwd = cwd.or(home.as_deref());
         match Session::spawn_in(self.win_size(), self.theme, cwd) {
             Ok(session) => {
                 self.cursor_source_ready = false;
@@ -2628,9 +2700,8 @@ impl Renderer {
     /// the viewport lands exactly where the delta says, fractional lines and all.
     pub fn scroll_drag(&mut self, delta_lines: f64, now: f64) -> bool {
         let max = self.max_scroll();
-        let before = self.scroll.position();
-        self.scroll.drag(delta_lines, max);
-        if (self.scroll.position() - before).abs() < f64::EPSILON {
+        let dead_zone = self.anchor_gap().0;
+        if !self.scroll.drag_visible(delta_lines, dead_zone, max) {
             return false;
         }
         self.apply_scroll(now);
@@ -2641,9 +2712,8 @@ impl Renderer {
     /// so the viewport eases toward it over the next few frames.
     pub fn scroll_glide(&mut self, delta_lines: f64, now: f64) -> bool {
         let max = self.max_scroll();
-        let before = self.scroll.position();
-        self.scroll.glide(delta_lines, max);
-        if !self.scroll.is_animating() && (self.scroll.position() - before).abs() < f64::EPSILON {
+        let dead_zone = self.anchor_gap().0;
+        if !self.scroll.glide_visible(delta_lines, dead_zone, max) {
             return false;
         }
         self.pacer.note_activity(now);
@@ -2656,6 +2726,27 @@ impl Renderer {
         self.session
             .as_ref()
             .map_or(0.0, |s| s.scrollback_len() as f64)
+    }
+
+    /// Counts a marker across history and the live grid.
+    ///
+    /// This is an acceptance-test probe for primary-screen redraws: visible-row checks
+    /// miss exactly the Codex failure, because each stale copy is pushed into scrollback
+    /// before the next repaint appears. No buffer text is retained after the call.
+    #[doc(hidden)]
+    pub fn buffer_occurrences_for_test(&self, needle: &str) -> usize {
+        let Some(session) = &self.session else {
+            return 0;
+        };
+        let term = session.term();
+        let mut text = String::new();
+        for line in term.line_range() {
+            if let Some(line) = term.absolute_line(line) {
+                line.write_text(0, term.cols(), &mut text);
+                text.push('\n');
+            }
+        }
+        text.matches(needle).count()
     }
 
     /// How far back the viewport may travel — history, less what §5's anchor has already
@@ -2690,6 +2781,10 @@ impl Renderer {
     /// and `rebuild_overlays` — reached below through `grid_dirty`, or by the shift on the
     /// cheap path — puts the band back over it wherever it now sits.
     fn apply_scroll(&mut self, now: f64) {
+        // Encoded zero and the far edge of the anchor's dead zone draw the same picture.
+        // A returning wheel glide stops at that far edge so it never animates through an
+        // interval where only the clip changes; fold it back before deriving model rows.
+        self.scroll.normalize_dead_zone(self.anchor_gap().0);
         let placement = self.scroll.placement(self.layout.cell_h);
         let previous_shift = self.scroll_shift;
         // The rows history fills under §5's anchor are view lines like any other: the
@@ -3500,6 +3595,7 @@ impl Renderer {
         if !live {
             self.pty_resize_pending = true;
             self.grid_dirty = true;
+            self.flush_pty_resize();
         }
     }
 
@@ -4034,7 +4130,8 @@ impl Renderer {
     /// §5's bottom anchor: the blank the feed sits on so a nearly-empty session rests on
     /// the input rather than floating at the top.
     fn feed_anchor_shift(&self) -> f32 {
-        (self.anchor_gap().0 * self.layout.cell_h) as f32
+        let (blank, _) = self.anchor_gap();
+        ((blank - self.scroll.position()).max(0.0) * self.layout.cell_h) as f32
     }
 
     /// The anchor split into what stays **blank** and what **history fills**, in rows.
@@ -4085,11 +4182,11 @@ impl Renderer {
             0.0
         };
         let fill = gap.min(available.max(0.0));
-        // The blank rows the anchor holds above the feed are also the first thing a scroll
-        // back through history has to spend, which is what makes that continuous: while
-        // the gap is wider than the scroll the feed does not move at all, and each
-        // recovered line lands in the space above it.
-        let blank = (gap - fill - self.scroll.position()).max(0.0);
+        // This is the whole invisible interval, independent of the current gesture.
+        // `ScrollAnimator::{drag,glide}_visible` jumps across it atomically: encoded zero
+        // uses this translation, while encoded `blank` uses the same number of model rows
+        // and no translation, so both endpoints draw the same picture.
+        let blank = (gap - fill).max(0.0);
         (blank, fill as usize)
     }
 
@@ -5111,7 +5208,11 @@ impl Renderer {
     /// Waiting for the GPU, advancing animation state, rebuilding a crossed scroll row,
     /// and writing shared buffers can all take time. Doing them before command encoding
     /// keeps the callback-to-present critical path explicit and measurable.
-    pub fn prepare_frame(&mut self, now: f64, frame_dt: f64) -> Option<std::time::Instant> {
+    fn prepare_frame_unpaced(
+        &mut self,
+        now: f64,
+        frame_dt: f64,
+    ) -> Option<std::time::Instant> {
         let slot = self.frame_index % FRAMES_IN_FLIGHT;
         self.wait_for_slot(slot);
         let cpu_start = std::time::Instant::now();
@@ -5340,6 +5441,25 @@ impl Renderer {
             .ok()?;
         self.upload_grid(slot).ok()?;
         Some(cpu_start)
+    }
+
+    /// Prepares a frame only when presentation is currently allowed.
+    ///
+    /// This is the entry point for every path that owns a drawable. Keeping the pacing
+    /// decision beside preparation is especially important during live resize: that path
+    /// draws from `setFrameSize:` while the display link is down, but it must still obey
+    /// DEC synchronized output. Presenting between `?2026h` and `?2026l` exposes the
+    /// application's erase and redraw as alternating old/new box borders — exactly the
+    /// resize shimmer synchronized output exists to hide.
+    pub fn prepare_frame(
+        &mut self,
+        now: f64,
+        frame_dt: f64,
+    ) -> Option<std::time::Instant> {
+        if !self.pacer.should_render(now) {
+            return None;
+        }
+        self.prepare_frame_unpaced(now, frame_dt)
     }
 
     /// The overlay's invariant, as two numbers: the highest glyph-table index its text
@@ -5737,8 +5857,22 @@ impl Renderer {
         self.mark_dirty();
         self.chrome_dirty = true;
         let size = self.win_size();
-        // Not a drag — one geometry change, so it can afford the full pass.
-        self.resize_session(size, false);
+        // Not one geometry change: `chrome_wanted` flips whenever the dock band changes
+        // hands — which is every command — and on every alternate-screen transition, so
+        // this runs mid-drag. Forcing the full pass here rewrapped the whole scrollback on
+        // the `setFrameSize:` path and sent a primary child the SIGWINCH the drag exists
+        // to withhold. Same policy as `flush_pty_resize`; the layout just changed, so
+        // `stale` is true by construction.
+        let live = self.live_resizing;
+        let alternate = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.term().is_alternate_screen());
+        let notify = should_notify_child(live, self.pty_resize_pending, true, alternate);
+        self.resize_session(size, live, notify);
+        // A live pass was bounded, so mouse-up still owes the unbounded one. Without this
+        // the grid already matches by then and `should_resize_pty` declines it for good.
+        self.pty_resize_pending = self.pty_resize_pending || live;
         rewrapped
     }
 
@@ -8637,7 +8771,7 @@ mod tests {
         renderer.motion.cursor = variants::CursorMotion::Snap;
         renderer.motion_enabled = true;
 
-        renderer.prepare_frame(0.016, 0.016);
+        renderer.prepare_frame_unpaced(0.016, 0.016);
         assert!(renderer.dock_is_input(), "the dock must own input for this test");
         let settled = renderer.cursor.position()[0];
         assert!(settled > 0.0, "the caret never reached the typed text");
@@ -8649,7 +8783,7 @@ mod tests {
             .unwrap()
             .term_mut()
             .advance(&report("ech"), 0);
-        renderer.prepare_frame(0.032, 0.016);
+        renderer.prepare_frame_unpaced(0.032, 0.016);
 
         assert_eq!(
             renderer.cursor.position()[0],
@@ -8790,7 +8924,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(mt_core::Session::history_joins_screen);
             self.renderer.poll_session(self.now);
-            self.renderer.prepare_frame(self.now, Self::DT);
+            self.renderer.prepare_frame_unpaced(self.now, Self::DT);
             let now_joined = self
                 .renderer
                 .session
@@ -10263,13 +10397,16 @@ mod tests {
         assert_eq!(feed_anchor_rows(&session), None);
     }
 
-    /// Scrolling back out of an anchored screen must not throw the feed a window's height
-    /// in one frame. The blank rows the anchor holds are the first thing the gesture
-    /// spends: while they last the feed does not move at all and each recovered line
-    /// lands above it, and past them scrolling is ordinary. Either way no frame moves the
-    /// feed further than the gesture itself did.
+    /// The Codex resize regression: a width change leaves a sparse primary screen over
+    /// deep, disconnected history. The bottom anchor's blank rows used to consume the
+    /// first part of every gesture, so the scroll position advanced while the content
+    /// stayed still and the top clip looked like a mask moving over it.
+    ///
+    /// Every accepted trackpad step must move the picture immediately in both directions.
+    /// The anchor may change how model lines are selected, but it cannot turn a gesture
+    /// into an invisible dead zone.
     #[test]
-    fn scrolling_back_spends_the_bottom_anchor_instead_of_dropping_it() {
+    fn scrolling_after_a_width_resize_moves_content_not_the_clip_edge() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
             eprintln!("no Metal device; skipping");
             return;
@@ -10294,58 +10431,49 @@ mod tests {
         renderer.session = Some(session);
         renderer.refresh_row_infos();
 
+        // Codex triggers the state by redrawing after a horizontal resize. The new
+        // column count matters here because this is also the path that reflows history
+        // and synchronises the renderer's fractional viewport with the model.
+        renderer.set_live_resizing(true);
+        renderer.resize(900.0, 700.0, 2.0);
+        renderer.set_live_resizing(false);
+        renderer.apply_scroll(1.0);
+
         let cell = renderer.layout.cell_h;
         let history = renderer.scrollback_lines();
         assert!(
             history > 2.0,
             "the setup produced no history to scroll into"
         );
-        // The setup ends in `clear`, so the history behind the screen is history the user
-        // asked to be rid of: it does not fill the gap, and §5's blank is correct here.
-        // What this test is about is that a scroll back through it *spends* that blank
-        // continuously rather than dropping it in one frame.
+        // The setup ends in `clear`, so the history behind the screen does not
+        // automatically fill the anchor. That blank is the exact branch the real Codex
+        // report reaches and the filled-history test below does not.
         let gap = f64::from(renderer.feed_anchor_shift());
         assert!(gap > 2.0 * cell, "the setup left no anchor gap to spend");
 
-        // Where the live screen's first row is drawn: it moves down the grid by one row
-        // per recovered line, so its own y has to come back up by the same amount for the
-        // feed to stand still.
-        let live_y = |renderer: &Renderer| {
-            let row = renderer
-                .applied_scroll_lines
-                .min(renderer.rows.len().saturating_sub(1));
-            f64::from(renderer.rows[row].y)
-        };
-
         const STEP: f64 = 0.25;
-        let mut previous = live_y(&renderer);
-        let mut moved_while_gapped = 0.0f64;
-        for _ in 0..(usize::from(renderer.layout.rows) + 4) * 4 {
-            let gap_before = f64::from(renderer.feed_anchor_shift());
-            renderer.scroll.drag(STEP, history);
-            renderer.apply_scroll(1.0);
-            if renderer.grid_dirty {
-                // What `rebuild_grid` does at the end of a whole-line step.
-                renderer.refresh_row_infos();
-                renderer.grid_dirty = false;
-            }
-            let y = live_y(&renderer);
-            assert!(
-                (y - previous).abs() <= STEP * cell + 1.0,
-                "the feed jumped {:.1} px in one {STEP}-line step",
-                y - previous
-            );
-            if gap_before > STEP * cell {
-                moved_while_gapped += (y - previous).abs();
-            }
-            previous = y;
-            if renderer.applied_scroll_lines >= usize::from(renderer.layout.rows) {
-                break;
+        let mut previous = renderer.content_origin();
+        for direction in [STEP, -STEP] {
+            for index in 0..16 {
+                assert!(
+                    renderer.scroll_drag(direction, 1.0),
+                    "scroll was refused at {direction:+.2}, step {index}"
+                );
+                let origin = renderer.content_origin();
+                let moved = origin - previous;
+                let expected = direction * cell;
+                assert!(
+                    (moved - expected).abs() < 1.0,
+                    "at {direction:+.2}, step {index}, the gesture moved but content moved \
+                     {moved:.1}px instead of {expected:.1}px; the clip edge is moving over \
+                     stationary text"
+                );
+                previous = origin;
             }
         }
         assert!(
-            moved_while_gapped < 1.0,
-            "the feed drifted {moved_while_gapped:.1} px while the anchor still had gap to spend"
+            renderer.scroll.is_at_bottom(),
+            "equal forward/backward gestures did not return to the live bottom"
         );
     }
 
@@ -10724,7 +10852,7 @@ line {line}"));
         for _ in 0..120 {
             now += 0.01;
             renderer.poll_session(now);
-            renderer.prepare_frame(now, 0.01);
+            renderer.prepare_frame_unpaced(now, 0.01);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let stray: Vec<f64> = renderer
@@ -10791,7 +10919,7 @@ line {line}"));
         let mut now = 0.0;
         for _ in 0..60 {
             now += 1.0 / 60.0;
-            renderer.prepare_frame(now, 1.0 / 60.0);
+            renderer.prepare_frame_unpaced(now, 1.0 / 60.0);
         }
         assert!(
             (renderer.reveal_scale - 0.24).abs() < 1e-6,
@@ -10841,7 +10969,7 @@ line {line}"));
             for _ in 0..300 {
                 *now += 0.01;
                 renderer.poll_session(*now);
-                renderer.prepare_frame(*now, 0.01);
+                renderer.prepare_frame_unpaced(*now, 0.01);
                 if until(renderer) {
                     return true;
                 }
@@ -10927,7 +11055,7 @@ line {line}"));
             for _ in 0..400 {
                 *now += 0.01;
                 renderer.poll_session(*now);
-                renderer.prepare_frame(*now, 0.01);
+                renderer.prepare_frame_unpaced(*now, 0.01);
                 if until(renderer) {
                     return true;
                 }
@@ -11424,6 +11552,55 @@ line {line}"));
     /// distance between two layouts, and by the time the drag ends there is none left —
     /// the live rewrap already spent it, one step at a time.
     #[test]
+    fn drawable_paths_do_not_prepare_a_half_drawn_synchronized_frame() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+
+        // Model a TUI redraw split across pty reads: erase first, replacement later.
+        // `setFrameSize:` used to prepare and present the first half directly while the
+        // display-link path correctly held it.
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b[?2026h\x1b[2Jold frame erased");
+        renderer.poll_session(1.0);
+        assert_eq!(
+            renderer.pacer.cadence(1.0),
+            crate::cadence::Cadence::Held,
+            "the parser did not open the synchronized-output gate"
+        );
+        assert!(
+            renderer.prepare_frame(1.0, 0.0).is_none(),
+            "a drawable path prepared the erase half of a TUI redraw"
+        );
+
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b[Hnew complete frame\x1b[?2026l");
+        renderer.poll_session(1.01);
+        assert!(
+            renderer.prepare_frame(1.01, 0.0).is_some(),
+            "closing synchronized output did not release the complete frame"
+        );
+    }
+
+    #[test]
     fn a_real_drag_leaves_the_settle_nothing_to_travel() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
             eprintln!("no Metal device; skipping");
@@ -11612,11 +11789,10 @@ line {line}"));
 
     /// The wiring, not the helper: `resize` is not the only path that reflows.
     ///
-    /// Mouse-up does not always arrive as a resize event — `set_live_resizing(false)`
-    /// arms `pty_resize_pending` with no size to go with it, and the unbounded rewrap
-    /// then happens inside the frame rebuild. A font-size step reflows too, from a third
-    /// place. Both move `view_offset` exactly as a window resize does, so both have to
-    /// hand it to the animator.
+    /// Mouse-up does not always arrive with another resize event, so ending the live
+    /// resize must perform its unbounded pass immediately. A font-size step reflows from
+    /// another place. Both move `view_offset` exactly as a window resize does, so both
+    /// have to hand it to the animator.
     #[test]
     fn the_other_reflow_paths_keep_the_scroll_animator_in_sync() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -11648,13 +11824,12 @@ line {line}"));
         assert!(back > 0.0, "the setup produced no history to scroll into");
         renderer.scroll_drag(back, 0.0);
 
-        // A drag, then mouse-up at the size the drag ended on — so no resize event
-        // follows and the unbounded pass falls to the frame rebuild.
+        // A drag, then mouse-up at the size the drag ended on — no resize event or frame
+        // rebuild follows, so the release itself must finish the reflow.
         renderer.set_live_resizing(true);
         renderer.resize(600.0, 700.0, 2.0);
-        renderer.set_live_resizing(false);
         let before = renderer.session.as_ref().expect("no session").view_offset();
-        renderer.rebuild_grid();
+        renderer.set_live_resizing(false);
         let after = renderer.session.as_ref().expect("no session").view_offset();
         assert_ne!(
             after, before,
@@ -11663,7 +11838,13 @@ line {line}"));
         assert_eq!(
             renderer.scroll.placement(renderer.layout.cell_h).lines,
             after,
-            "the frame rebuild's rewrap left the animator behind"
+            "the mouse-up rewrap left the animator behind"
+        );
+        renderer.rebuild_grid();
+        assert_eq!(
+            renderer.session.as_ref().expect("no session").view_offset(),
+            after,
+            "the next frame repeated the already-flushed mouse-up reflow"
         );
 
         // And the same again through a font-size step, which reflows from a third place.
@@ -11751,19 +11932,51 @@ line {line}"));
         );
     }
 
-    /// The child is told whenever the window's shape actually changed — mid-drag as much
-    /// as after one. The old gate held the shell back for the length of a drag, which
-    /// was a workaround for the grid being truncated rather than rewrapped;
-    /// `a_wide_drag_does_not_duplicate_the_output_behind_it` is what guards the change.
+    /// The model follows every live grid, but a primary-screen child sees only the
+    /// settled geometry. Its transcript is locally reflowable; the ED 3 regression test
+    /// separately guarantees a final authoritative redraw cannot leave stale copies.
     #[test]
-    fn the_child_is_told_whenever_the_shape_actually_changed() {
-        assert!(should_resize_pty(false, true), "out of date");
-        assert!(should_resize_pty(true, false), "a pending flush");
-        assert!(should_resize_pty(true, true));
+    fn a_primary_live_drag_coalesces_child_notifications_until_mouse_up() {
+        assert!(should_resize_pty(true, false, true), "local grid is out of date");
+        assert!(
+            !should_resize_pty(true, true, false),
+            "pending child notification must not repeat a same-grid live reflow"
+        );
+        assert!(should_resize_pty(false, true, false), "mouse-up unbounded pass");
+        assert!(should_resize_pty(false, true, true));
 
         // The one case that sends nothing: `setFrameSize:` arrives far more often than
         // the column count moves, and each of these is an ioctl and a prompt redraw.
-        assert!(!should_resize_pty(false, false), "nothing changed shape");
+        assert!(!should_resize_pty(false, false, false), "nothing changed shape");
+
+        assert!(
+            !should_notify_child(true, false, true, false),
+            "an intermediate live grid must not signal the child"
+        );
+        assert!(
+            should_notify_child(false, true, false, false),
+            "mouse-up must flush the final geometry"
+        );
+        assert!(
+            should_notify_child(false, false, true, false),
+            "a discrete resize must reach the child"
+        );
+    }
+
+    #[test]
+    fn an_alternate_screen_tui_tracks_each_distinct_live_grid() {
+        assert!(
+            should_notify_child(true, false, true, true),
+            "the TUI kept drawing old coordinates into the resized local grid"
+        );
+        assert!(
+            !should_notify_child(true, true, false, true),
+            "a duplicate pixel callback at the same grid sent a redundant SIGWINCH"
+        );
+        assert!(
+            should_notify_child(false, true, false, true),
+            "mouse-up must still settle the final unbounded primary reflow"
+        );
     }
 
     /// Stepping onto a hit that is already on screen must not move the view: the key
@@ -12314,8 +12527,8 @@ line {line}"));
         );
     }
 
-    /// The other half of the same signature: no directory is today's behaviour, and a
-    /// session that never reported one has nothing to hand the next split.
+    /// The other half of the same signature: no directory falls back to `$HOME`, and a
+    /// session that never reported one over OSC 7 has nothing to hand the next split.
     #[test]
     fn a_session_started_without_a_directory_still_starts() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -12341,5 +12554,166 @@ line {line}"));
             "a shell that has not reported yet claimed a directory"
         );
         renderer.close_session();
+    }
+
+    /// A fresh window has no pane to inherit from — `start_session_in(None)` — and should
+    /// still land where every other terminal's new-window default does: `$HOME`, not the
+    /// app process's own directory.
+    #[test]
+    fn a_session_started_without_a_directory_opens_at_home() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("no HOME; skipping");
+            return;
+        };
+        let want = std::fs::canonicalize(&home)
+            .expect("could not resolve HOME")
+            .to_string_lossy()
+            .into_owned();
+
+        renderer.start_session_in(None);
+        let Some(session) = renderer.session.as_mut() else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.write(b"/bin/pwd\r");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let screen = |session: &mt_core::Session| {
+            (0..session.rows())
+                .flat_map(|row| (0..session.cols()).map(move |col| (col, row)))
+                .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+        };
+        let mut found = false;
+        while std::time::Instant::now() < deadline && !found {
+            session.pump(0);
+            found = screen(session).contains(&want);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let shown = screen(session);
+        renderer.close_session();
+        assert!(
+            found,
+            "the shell started somewhere other than $HOME ({want}); the screen read:\n{shown}"
+        );
+    }
+
+    /// `⌘+`/`⌘=`: one press moves the font size by exactly the settings stepper's own
+    /// increment, so the keyboard and the Settings window row can never disagree about
+    /// what "one step" means.
+    #[test]
+    fn grow_font_size_steps_up_by_the_settings_increment() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        let (_, _, step) = mt_core::settings::range(mt_core::Field::FontSize);
+
+        renderer.grow_font_size();
+
+        assert!(
+            (renderer.atlas().font().size() - (11.5 + step)).abs() < f64::EPSILON,
+            "expected {} after one grow, got {}",
+            11.5 + step,
+            renderer.atlas().font().size()
+        );
+    }
+
+    /// `⌘-` shrinks by the same increment, and stops exactly at the row's own floor —
+    /// never past it, the way `set_font_size`'s own clamp already promises the settings
+    /// stepper.
+    #[test]
+    fn shrink_font_size_clamps_at_the_settings_floor() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.set_font_size(11.5);
+        let (min, _, _) = mt_core::settings::range(mt_core::Field::FontSize);
+
+        for _ in 0..40 {
+            renderer.shrink_font_size();
+        }
+
+        assert!(
+            (renderer.atlas().font().size() - min).abs() < f64::EPSILON,
+            "expected the floor {min}, got {}",
+            renderer.atlas().font().size()
+        );
+    }
+
+    /// `⌘0`: back to the shipped default, regardless of where `⌘+`/`⌘-` left it.
+    #[test]
+    fn reset_font_size_returns_to_the_shipped_default() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.grow_font_size();
+        renderer.grow_font_size();
+        let mt_core::Value::Float(default_size) = mt_core::Field::FontSize.default_value()
+        else {
+            panic!("FontSize's default is not a float");
+        };
+
+        renderer.reset_font_size();
+
+        assert!(
+            (renderer.atlas().font().size() - default_size).abs() < f64::EPSILON,
+            "expected the default {default_size}, got {}",
+            renderer.atlas().font().size()
+        );
+    }
+
+    /// A font-size chord is a settings write like any other: the other windows must be
+    /// told, or a second terminal keeps the old size until something unrelated pokes it.
+    #[test]
+    fn a_font_size_chord_marks_the_change_for_other_windows() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        assert!(!renderer.took_setting_change(), "nothing changed yet");
+
+        renderer.grow_font_size();
+
+        assert!(
+            renderer.took_setting_change(),
+            "grow did not flag the change for the broadcast"
+        );
+        assert!(
+            !renderer.took_setting_change(),
+            "took_setting_change should have cleared the flag"
+        );
     }
 }

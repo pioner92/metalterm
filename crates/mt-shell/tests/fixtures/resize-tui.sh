@@ -15,8 +15,14 @@ draw() {
     cols=$2
     redraw=$((redraw + 1))
     printf '%s %s %s\n' "$redraw" "$rows" "$cols" >> "$report"
+    # Real full-screen programs bracket their clear/repaint so a terminal never presents
+    # the first printf without the second. Keeping these as separate writes is deliberate:
+    # the live-resize path must honour the bracket across pty reads just like the display
+    # link does, or old and new TUI rows alternate while the window is dragged.
+    tput Sync 1
     printf '\033[H\033[2Jresize-tui redraw=%s rows=%s cols=%s' "$redraw" "$rows" "$cols"
     printf '\033[%s;1Hbottom rows=%s cols=%s' "$rows" "$rows" "$cols"
+    tput Sync 2
 }
 
 : > "$report"

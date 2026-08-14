@@ -669,19 +669,33 @@ impl Session {
         }
     }
 
-    /// Reshapes the grid and tells the child, in that order.
+    /// Reshapes the terminal model without signalling the child.
     ///
-    /// `bounded` is the drag: rewrap only enough history to fill the screen and leave
-    /// the rest for the pass on mouse-up. The child is told either way — it sees the
-    /// window it is actually in, and the rewrap is what lets it redraw into the right
-    /// place (`should_resize_pty`).
-    pub fn resize(&mut self, size: WinSize, bounded: bool) {
+    /// A live drag uses this at every distinct grid so drawing and hit testing follow
+    /// the window. Child notification is a separate policy: primary transcripts can be
+    /// coalesced until mouse-up, while coordinate-addressed alternate-screen TUIs must
+    /// receive each grid. `bounded` keeps the hot path to the history needed for the
+    /// viewport; the final unbounded pass finishes the scrollback.
+    pub fn resize_model(&mut self, size: WinSize, bounded: bool) {
         if bounded {
             self.term.resize_bounded(size.cols, size.rows);
         } else {
             self.term.resize(size.cols, size.rows);
         }
+    }
+
+    /// Sends the settled grid and pixel geometry to the foreground process.
+    pub fn notify_resize(&self, size: WinSize) {
         let _ = self.pty.resize(size);
+    }
+
+    /// Reshapes the grid and tells the child, in that order.
+    ///
+    /// Kept for discrete resize callers and tests. A live window drag deliberately uses
+    /// [`Self::resize_model`] followed by one [`Self::notify_resize`] at mouse-up.
+    pub fn resize(&mut self, size: WinSize, bounded: bool) {
+        self.resize_model(size, bounded);
+        self.notify_resize(size);
     }
 
     pub fn set_shell_theme(&self, theme: Theme) {
@@ -1377,16 +1391,32 @@ mod tests {
         (0..s.rows()).find(|&row| line(s, row).contains(needle))
     }
 
-    /// Waits until `ps` reports the process stopped (state `T`).
+    /// Waits until the kernel reports the direct child stopped.
+    ///
+    /// `ps` made this a host-tool/permission test rather than a PTY test: a sandbox can
+    /// deny process listing even though the child and `SIGSTOP` are both working. A
+    /// `WUNTRACED` wait consumes only the stop notification, not the child itself; the
+    /// session can still reap its eventual exit through the ordinary path.
     fn wait_until_stopped(pid: libc::pid_t, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Ok(out) = std::process::Command::new("ps")
-                .args(["-o", "state=", "-p", &pid.to_string()])
-                .output()
-                && String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
-            {
-                return true;
+            let mut status = 0;
+            // SAFETY: `pid` is this test's child and `status` is a valid out-pointer.
+            let rc = unsafe {
+                libc::waitpid(
+                    pid,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED,
+                )
+            };
+            if rc == pid {
+                return libc::WIFSTOPPED(status);
+            }
+            if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return false;
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }

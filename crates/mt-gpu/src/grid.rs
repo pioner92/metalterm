@@ -413,7 +413,7 @@ pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 /// The window uses `FullSizeContentView` so the chrome can be ours rather than
 /// AppKit's, which means the content view covers the titlebar too. Without these insets
 /// the first grid row renders under the traffic lights.
-pub const TITLEBAR_POINTS: f64 = 48.0;
+pub const TITLEBAR_POINTS: f64 = 28.0;
 
 /// Product calibration for chrome. A user-facing U of 1.0 intentionally renders at
 /// the former 1.2 geometry; T and the terminal cell are never multiplied by this.
@@ -1313,8 +1313,11 @@ mod tests {
         assert_eq!(base.cell_h, (11.5_f64 * 1.74).round() * 2.0);
         close(base.ui_scale, 1.2);
         close(large.ui_scale, 1.3 * 1.2);
-        close(base.chrome_top, 48.0 * 1.2 * 2.0);
-        close(large.chrome_top, 48.0 * 1.3 * 1.2 * 2.0);
+        // From the constant, not a copy of it: the band's height is a design decision that
+        // has moved once already, and a test that restates the number turns the next move
+        // into a failure that says nothing about what broke.
+        close(base.chrome_top, CHROME_TOP_POINTS * 1.2 * 2.0);
+        close(large.chrome_top, CHROME_TOP_POINTS * 1.3 * 1.2 * 2.0);
         // `pad_x` is the designed inset and nothing else — no share of the cell
         // remainder, which is what kept it still through a drag.
         let inset = |l: &GridLayout, pt: f64| {

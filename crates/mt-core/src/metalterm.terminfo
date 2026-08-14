@@ -5,6 +5,25 @@
 #	is worse than claiming none, because every curses program then falls back to dumb.
 metalterm|Metalterm,
 	use=xterm-256color,
+#	Do not inherit output capabilities the model cannot honour. Silent no-ops are not
+#	harmless here: applications choose redraw/input paths from this contract. Printer
+#	controls and memory locking have no Metalterm subsystem; meta mode cannot change the
+#	AppKit key encoder's UTF-8/ESC-prefix policy; cursor-colour OSC 12 has no model slot;
+#	and palette mutation is intentionally limited to the ANSI 0-15 slots rather than all
+#	256 colours promised by `ccc` + `initc`.
+	flash@,
+	ccc@,
+	initc@,
+	mc5i@,
+	mc0@,
+	mc4@,
+	mc5@,
+	meml@,
+	memu@,
+	smm@,
+	rmm@,
+	Cs@,
+	Cr@,
 #	Truecolor. `RGB` is the ncurses form, `Tc` the one tmux reads.
 	Tc,
 	RGB#8,
@@ -15,6 +34,9 @@ metalterm|Metalterm,
 	Smulx=\E[4:%p1%dm,
 #	Styled-underline flag some of the ecosystem checks instead of Smulx.
 	Su,
+#	DEC synchronized output. Neovim reads this extended capability before every
+#	redraw; parser support for ?2026 alone is inert when the entry never advertises it.
+	Sync=\E[?2026%?%p1%{1}%-%tl%eh,
 #	SGR 53/55 overline.
 	Smol=\E[53m,
 	Rmol=\E[55m,
