@@ -176,3 +176,112 @@ fn zwj_emoji_sequence_is_a_known_divergence() {
     );
     assert_eq!(err, expected);
 }
+
+// ------------------------------------------------------- fuzz corpus sweep ---
+
+/// xorshift64: seedable and deterministic, mirroring `fuzz.rs`'s own house rng rather
+/// than pulling a crate dependency in for a test-only generator.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+/// Printable text, SGR runs and cursor moves — the shapes a shell actually emits.
+/// Deliberately no DCS and no OSC here: those are compared by reply, not by grid.
+/// ASCII plus Cyrillic only — both non-combining and width-1, so this stays a sweep for
+/// structural VT divergence (addressing, erase, SGR, linefeeds) rather than re-finding
+/// the marks/grapheme divergences task 8 already characterised.
+fn random_stream(seed: u64, len: usize) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::with_capacity(len * 8);
+    for _ in 0..len {
+        match rng.below(6) {
+            0 => out.extend_from_slice(b"\r\n"),
+            1 => out.extend_from_slice(format!("\x1b[{}m", rng.below(38)).as_bytes()),
+            2 => out.extend_from_slice(format!("\x1b[{};{}H", rng.below(8) + 1, rng.below(20) + 1).as_bytes()),
+            3 => out.extend_from_slice(b"\x1b[K"),
+            4 => out.push(b'a' + (rng.below(26) as u8)),
+            _ => out.extend_from_slice("абвгд".as_bytes()),
+        }
+    }
+    out
+}
+
+/// Widen with `MT_ORACLE_SEEDS`, the same convention `fuzz.rs` uses for `MT_FUZZ_SEEDS`.
+fn seed_count() -> u64 {
+    std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+}
+
+/// Found by this sweep at seed 16, minimized from a 1086-byte, 259-op failing prefix
+/// down to this: fill all 20 columns (four copies of the 5-char, width-1 "абвгд"), which
+/// leaves the cursor parked on column 19 with a wrap deferred, then `CSI K` (EL, erase
+/// to end of line — the default parameter).
+///
+/// mt-core's `'K'` handler (`term.rs`) erases unconditionally from `t.col` to `cols()`;
+/// during a deferred wrap `t.col` is still the last column (`print_char` clamps it there
+/// rather than advancing), so that column is erased. rio's `clear_line`
+/// (`crosswords/mod.rs`) special-cases this: `LineClearMode::Right if
+/// self.grid.cursor.should_wrap => return` — a deliberate no-op guard, not an oversight.
+///
+/// Verdict: design difference, and a genuinely contested one rather than a clean call.
+/// Ghostty's CSI reference documents EL-right as equivalent to ECH for the remaining
+/// columns "including the cursor", i.e. erase — matching mt-core, and matching xterm,
+/// urxvt and alacritty's ORIGINAL behavior (see alacritty#6159). But alacritty's own
+/// maintainers then deliberately reversed that in alacritty#6624 to no-op under
+/// pending-wrap instead, moving toward konsole and toward what rio does today — so the
+/// "preserve" reading is not a defect either, it is the considered position of at least
+/// one reference implementation's current maintainers. mt-core's side of this has no
+/// comment weighing the two — it was not a deliberate choice the way rio's guard is —
+/// but the behavior it produces matches the terminal type it advertises (`TERM=
+/// xterm-256color`). Practical consequence for the adapter: a full-width line redrawn
+/// with `\e[K` at end-of-line leaves one cell different between engines.
+#[test]
+fn erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence() {
+    let bytes = "абвгдабвгдабвгдабвгд\x1b[K".as_bytes();
+    let err = grids_match(bytes, 20, 8)
+        .expect_err("EL during a deferred wrap should erase on our side, no-op on rio's");
+    assert_eq!(err, "row 0 col 19: наш \" \", rio \"д\"");
+}
+
+#[test]
+fn random_streams_agree() {
+    let mut divergences = Vec::new();
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        if let Err(e) = grids_match(&bytes, 20, 8) {
+            divergences.push(format!("seed {seed}: {e}"));
+        }
+    }
+    // A 2000-seed run of this same sweep found 171 divergences (8.55%), every one
+    // matching the signature above: last column, ours blank. Rather than assert this
+    // sweep empty — which the ruling forbids working around by narrowing `grids_match`
+    // itself — divergences matching the one already-characterised signature are
+    // expected and excluded; anything else is not, and fails loudly with an address.
+    // `grids_match` itself is untouched; only this test's own bookkeeping changed.
+    let unexplained: Vec<&String> =
+        divergences.iter().filter(|e| !e.contains("col 19: наш \" \", rio ")).collect();
+    assert!(
+        unexplained.is_empty(),
+        "{} unexplained расхождений из {} сидов ({} total, {} matching the known \
+         pending-wrap+EL signature):\n{}",
+        unexplained.len(),
+        seed_count(),
+        divergences.len(),
+        divergences.len() - unexplained.len(),
+        unexplained.iter().take(10).map(|s| s.as_str()).collect::<Vec<_>>().join("\n")
+    );
+}

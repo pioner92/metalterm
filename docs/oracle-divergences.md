@@ -2,8 +2,9 @@
 
 Findings from `crates/mt-core/tests/oracle.rs`, the differential oracle comparing
 `mt_core::Term` against `rio-vt`'s `Crosswords` on identical bytes. One line per divergence:
-byte sequence, coordinate, what each side produced, verdict. Task 9 (fuzz corpus) and Task 11
-(recorded frames, resize, final verdict) append to this file; they do not replace it.
+byte sequence, coordinate, what each side produced, verdict. Task 9 (fuzz corpus), Task 10
+(replies to queries) and Task 11 (recorded frames, resize, final verdict) append to this
+file; they do not replace it.
 
 Reported here, not a divergence: `grids_match("e\u{0301}".as_bytes(), 20, 6)` (a lone
 combining accent) **agrees** on both sides — row 0 col 0 is `"e\u{0301}"` on both. Recorded
@@ -38,3 +39,57 @@ because Task 8's fix round predicted this case would diverge and it doesn't; see
    the same input now diverges one cell earlier, at col 0 — under base-char-only comparison
    col 0 happened to agree (both sides' base char is the same first emoji). Not a regression:
    the more complete comparison finds an earlier, more accurate first mismatch.
+
+3. **Sequence:** `"абвгдабвгдабвгдабвгд\x1b[K"` (four copies of the 5-char, width-1 Cyrillic
+   run "абвгд" — exactly fills a 20-column line — followed by `CSI K`, EL with the default
+   parameter). Minimized by op-level ddmin from fuzz seed 16's 1086-byte, 259-op failing
+   prefix (`crates/mt-core/tests/oracle.rs`,
+   `erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence`). **Coordinate:** row 0,
+   col 19 (the last column). **Ours:** `" "` (erased). **Rio:** `"д"` (preserved). **Verdict:**
+   design difference, and a contested one rather than a clean call. After printing the 20th
+   width-1 character on a 20-column line, both engines defer the wrap: the cursor stays
+   parked on column 19 (`wrap_pending` / `should_wrap`) rather than advancing, until the next
+   printable character actually arrives. `CSI K` (EL, "erase cursor to end of line") arrives
+   first instead. mt-core's `'K'` handler (`crates/mt-core/src/term.rs`) is generic — it
+   erases unconditionally from `t.col` (still 19, per `print_char`'s deferred-wrap clamp) to
+   `cols()` — so column 19 is erased. rio's `clear_line` (`rio-vt` 0.5.24,
+   `src/crosswords/mod.rs:4377`) special-cases exactly this: `LineClearMode::Right if
+   self.grid.cursor.should_wrap => return` — a deliberate no-op guard, not an oversight.
+   Real terminals disagree with each other here: Ghostty's CSI reference documents EL-right
+   as equivalent to ECH for the remaining columns "including the cursor" (i.e. erase), and
+   that matches xterm, urxvt, and alacritty's *original* behavior
+   ([alacritty#6159](https://github.com/alacritty/alacritty/issues/6159), which reports the
+   erase as a bug) — matching mt-core. But alacritty's own maintainers then deliberately
+   reversed that in
+   [alacritty#6624](https://github.com/alacritty/alacritty/pull/6624) to no-op under a
+   pending wrap instead, moving to agree with konsole and with what rio does today. So
+   "preserve" is not a defect either — it is the considered position of at least one
+   reference implementation's current maintainers, and rio's guard reads as inherited from
+   that lineage (rio's `Crosswords`/`Grid` architecture is closely related to alacritty's).
+   The asymmetry worth naming: rio's behavior is examined and deliberate (a guard with a
+   clear condition); mt-core's is unexamined — the `'K'` handler has no comment weighing this
+   case at all, unlike almost everything else in that file — but the behavior it happens to
+   produce matches the terminal type mt-core advertises (`TERM=xterm-256color`). Practical
+   consequence for the adapter: a full-width line redrawn with `\e[K` at end-of-line leaves
+   one cell different between engines.
+
+## Fuzz corpus sweep (Task 9)
+
+`crates/mt-core/tests/oracle.rs`'s `random_streams_agree`, generator `random_stream` (ASCII
+letters, Cyrillic `"абвгд"`, SGR 0–37, absolute cursor addressing, EL, CRLF — deliberately no
+combining marks or grapheme clusters, since those are divergences 1–2 above and re-finding
+them thousands of times would tell us nothing new). 400 ops per seed into a 20×8 grid.
+
+- **Default sweep** (`MT_ORACLE_SEEDS` unset, 64 seeds, `0..64`): **5 of 64 diverged (7.8%)**
+  — seeds 16, 22, 26, 50, 53. All five are divergence 3 above (last column, ours blank, rio
+  keeps the character): `seed 16: row 1 col 19`, `seed 22: row 2 col 19`, `seed 26: row 5 col
+  19`, `seed 50: row 3 col 19`, `seed 53: row 6 col 19`.
+- **Widened sweep** (`MT_ORACLE_SEEDS=2000`, seeds `0..2000`): **171 of 2000 diverged
+  (8.55%)**. Checked programmatically, not by eye: every one of the 171 matches divergence
+  3's exact signature (`col 19`, ours `" "`) — zero outliers, so this sweep found exactly one
+  root cause, not several.
+- `random_streams_agree` does not assert the sweep empty (that would mean silently narrowing
+  what it looks for, which the harness rules out). It asserts every divergence found matches
+  the one characterised signature above; anything that doesn't fails loudly with seed and
+  coordinate. `grids_match` itself is unmodified — only this test's bookkeeping accounts for
+  a known, already-recorded divergence instead of re-reporting it as new every run.
