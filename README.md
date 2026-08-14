@@ -96,6 +96,74 @@ or `MT_SETTINGS_WINDOW` — and the app's stdout goes to the system log rather t
 to the shell, so run the binary directly when you want to read the frame report or
 reach either of those two.
 
+## Cutting a release
+
+Six commands, in order. Each one refuses rather than guesses, so a step that prints
+nothing alarming has actually done its job. The reasoning behind every guard is in
+[docs/signing-and-notarization.md](docs/signing-and-notarization.md).
+
+**One-time setup**, needed once per machine and never again:
+
+```bash
+xcrun notarytool store-credentials metalterm-notary
+```
+
+It prompts for each value. Answer the first prompt with the path to an App Store Connect
+`.p8` key, or leave it empty to use an Apple ID with an app-specific password. It validates
+with Apple *before* saving, so a run that prints an error has stored nothing — if a later
+step says the profile is missing, this is why.
+
+Also unpack the Sparkle tarball's `bin/` into `assets/sparkle-tools/` (gitignored; the
+framework itself is vendored, the tools are not).
+
+**Every release**, from a committed tree — a dirty one is refused, because a build stamped
+`-dirty` matches no commit and a crash report from it names nothing:
+
+```bash
+cargo test --workspace
+```
+
+```bash
+MT_SIGN_IDENTITY="Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)" MT_NOTARY_PROFILE=metalterm-notary cargo run -p xtask -- release
+```
+
+Builds release, signs with the hardened runtime, notarizes the app, staples it, builds the
+dmg around the stapled app, notarizes and staples that too, then assesses quarantined
+copies of both. Two submissions to Apple, so expect several minutes. It must end with
+`accepted, source=Notarized Developer ID` twice.
+
+```bash
+MT_APPCAST_DIR=/Users/alex/Documents/metalterm-site cargo run -p xtask -- appcast
+```
+
+Adds the build to the feed, moves the dmg out of the site checkout into `dist/upload/`, and
+rewrites the site's download button and the facts under it from the real artifact.
+
+Then, by hand:
+
+1. Upload `dist/upload/Metalterm-<version>.dmg` to the **`downloads`** release on
+   `metalterm-site`, replacing the previous asset. One rolling tag, never one per version —
+   the appcast takes a single download URL prefix for the whole feed.
+2. Commit and push `appcast.xml` and `index.html` in `metalterm-site`. The feed goes live at
+   `https://metalterm.dev/appcast.xml`; until it does, Check for Updates shows Sparkle's
+   error dialog.
+
+**Verify like a stranger would**, because the build machine is the one place where a broken
+release still works:
+
+```bash
+curl -sS -o /dev/null -w "%{http_code}\n" https://metalterm.dev/appcast.xml
+```
+
+Then download the dmg through a browser — not `curl`, which attaches no quarantine bit —
+drag the app to `/Applications`, and open it. macOS asks once whether to open an app from
+the internet; the answer that matters is the line under it. *"Apple checked it for malicious
+software and none was detected"* means the ticket travelled. *"cannot check it"*, with no
+Open button, means it did not.
+
+Finally, **Metalterm → Check for Updates…**. It should report that this is the newest
+version. A greyed-out menu item means the build shipped with no feed configured.
+
 ## Layout
 
 ```
