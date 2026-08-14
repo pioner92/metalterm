@@ -2826,9 +2826,8 @@ impl TerminalView {
 
     /// As [`Self::start_clock`], with the directory the new shell should start in.
     ///
-    /// `None` keeps the process's own directory, which for a bundle launched from Finder
-    /// is `/` — the reason every new pane used to open there no matter where its parent
-    /// was. The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current.
+    /// The caller passes the *splitting* pane's `cwd`, which OSC 7 keeps current. `None`
+    /// falls back to `$HOME` — see [`mt_gpu::Renderer::start_session_in`].
     pub fn start_clock_in(&self, cwd: Option<&std::path::Path>) {
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();

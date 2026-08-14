@@ -2278,18 +2278,23 @@ impl Renderer {
     /// As [`Self::start_session`], starting the shell in `cwd`.
     ///
     /// This is what makes a split, a tab or a window open where the pane it came from
-    /// was: the splitting pane's own [`Self::session_cwd`], which OSC 7 reported. Without
-    /// it every new shell starts in the *app process's* directory — `/` for a bundle
-    /// launched from Finder.
+    /// was: the splitting pane's own [`Self::session_cwd`], which OSC 7 reported.
     ///
-    /// `None` is today's behaviour exactly. A directory that has since gone is not
-    /// checked for here on purpose: `Pty::spawn_in` already treats a failed `chdir` as
-    /// non-fatal — the child keeps the app's directory and the shell still starts — and a
-    /// `Path::exists` ahead of the fork would only add a race between the two.
+    /// `None` — a fresh window with nothing to inherit from, or an inherit that came up
+    /// empty — falls back to `$HOME`, same as every other terminal's new-window default.
+    /// Without that fallback the shell starts in the *app process's* directory, `/` for a
+    /// bundle launched from Finder.
+    ///
+    /// A directory that has since gone is not checked for here on purpose: `Pty::spawn_in`
+    /// already treats a failed `chdir` as non-fatal — the child keeps the app's directory
+    /// and the shell still starts — and a `Path::exists` ahead of the fork would only add
+    /// a race between the two.
     pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
         if self.session.is_some() {
             return;
         }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let cwd = cwd.or(home.as_deref());
         match Session::spawn_in(self.win_size(), self.theme, cwd) {
             Ok(session) => {
                 self.cursor_source_ready = false;
@@ -12189,8 +12194,8 @@ line {line}"));
         );
     }
 
-    /// The other half of the same signature: no directory is today's behaviour, and a
-    /// session that never reported one has nothing to hand the next split.
+    /// The other half of the same signature: no directory falls back to `$HOME`, and a
+    /// session that never reported one over OSC 7 has nothing to hand the next split.
     #[test]
     fn a_session_started_without_a_directory_still_starts() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -12216,5 +12221,56 @@ line {line}"));
             "a shell that has not reported yet claimed a directory"
         );
         renderer.close_session();
+    }
+
+    /// A fresh window has no pane to inherit from — `start_session_in(None)` — and should
+    /// still land where every other terminal's new-window default does: `$HOME`, not the
+    /// app process's own directory.
+    #[test]
+    fn a_session_started_without_a_directory_opens_at_home() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("no HOME; skipping");
+            return;
+        };
+        let want = std::fs::canonicalize(&home)
+            .expect("could not resolve HOME")
+            .to_string_lossy()
+            .into_owned();
+
+        renderer.start_session_in(None);
+        let Some(session) = renderer.session.as_mut() else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.write(b"/bin/pwd\r");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let screen = |session: &mt_core::Session| {
+            (0..session.rows())
+                .flat_map(|row| (0..session.cols()).map(move |col| (col, row)))
+                .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+        };
+        let mut found = false;
+        while std::time::Instant::now() < deadline && !found {
+            session.pump(0);
+            found = screen(session).contains(&want);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let shown = screen(session);
+        renderer.close_session();
+        assert!(
+            found,
+            "the shell started somewhere other than $HOME ({want}); the screen read:\n{shown}"
+        );
     }
 }
