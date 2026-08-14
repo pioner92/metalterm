@@ -1052,3 +1052,132 @@ fn probe_failing_seed_row() {
         }
     }
 }
+
+// ----------------------------------------------------- A2: cursor position ---
+
+/// Where each engine says the cursor is, as `(col, row)`, zero-based.
+///
+/// This is the axis `readline` stands on: it emits `CSI 6n` to find where a wrapped prompt
+/// landed, and a wrong answer breaks line editing while the grid still looks perfectly
+/// correct. `replies_to_queries_agree` already compares the CPR *reply* for one hand-built
+/// case; this sweeps the underlying position across the whole corpus, and against both
+/// witnesses rather than one.
+fn our_cursor(term: &Term) -> (u16, u16) {
+    term.cursor()
+}
+
+fn rio_cursor(term: &Crosswords<VoidListener>) -> (u16, u16) {
+    let pos = term.grid.cursor.pos;
+    (pos.col.0 as u16, pos.row.0 as u16)
+}
+
+fn wez_cursor(bytes: &[u8], cols: u16, rows: u16) -> (u16, u16) {
+    let mut term = Terminal::new(
+        TerminalSize {
+            rows: rows as usize,
+            cols: cols as usize,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        },
+        Arc::new(OracleConfig),
+        "metalterm-oracle",
+        "0",
+        Box::new(Vec::new()),
+    );
+    term.advance_bytes(b"\x1b[?7h");
+    term.advance_bytes(bytes);
+    let pos = term.cursor_pos();
+    (pos.x as u16, pos.y as u16)
+}
+
+/// A2 under the consensus rule. Unlike the grid axes this is one reading per seed, not one
+/// per cell, so the counts below are seeds rather than cells.
+#[test]
+fn cursor_position_agrees_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut one_sided = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, &bytes);
+
+        let mine = our_cursor(&mine_term);
+        let rio = rio_cursor(&rio_term);
+        let wez = wez_cursor(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        if mine == rio && mine == wez {
+            continue;
+        }
+        if rio != wez {
+            one_sided += 1;
+            continue;
+        }
+        ours_against_both.push(format!(
+            "seed {seed}: наш {mine:?}, оба они {rio:?}  (col, row)"
+        ));
+    }
+
+    eprintln!(
+        "cursor over {} сидов: наших багов {}, односторонних {one_sided}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} сид(ов), где курсор расходится с обоими эталонами при их согласии — по правилу \
+         консенсуса это наш баг. Односторонних: {}.\n{}",
+        ours_against_both.len(),
+        one_sided,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Positive control: a sweep reporting zero divergences because all three readers return a
+/// constant would be indistinguishable from real agreement. Cursor addressing, a wrap, and
+/// the deferred-wrap column — where the three could legitimately differ — read explicitly.
+#[test]
+fn the_cursor_readers_actually_follow_the_cursor() {
+    let cases: &[(&str, &[u8], (u16, u16))] = &[
+        ("home", b"\x1b[H", (0, 0)),
+        ("absolute address", b"\x1b[3;5H", (4, 2)),
+        ("after five characters", b"hello", (5, 0)),
+        ("after a newline", b"hi\r\nx", (1, 1)),
+    ];
+
+    for (name, bytes, want) in cases {
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(bytes, 0);
+        assert_eq!(our_cursor(&mine_term), *want, "{name}: our reader");
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, bytes);
+        assert_eq!(rio_cursor(&rio_term), *want, "{name}: rio's reader");
+
+        assert_eq!(wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS), *want, "{name}: wezterm's reader");
+    }
+}
