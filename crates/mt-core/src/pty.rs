@@ -1546,7 +1546,8 @@ mod tests {
     }
 
     /// The whole point of the entry. A `metalterm` that lacks these is the same as
-    /// `xterm-256color` and the underline styles stay dead. And the entry must not
+    /// `xterm-256color`: underline styles stay dead and Neovim never brackets redraws
+    /// with synchronized output. And the entry must not
     /// claim more than `apply_sgr` implements: `Setulc`/`Setulc1`/`ol` (SGR 58/59
     /// underline colour) have no arm there, so declaring them would make nvim emit
     /// sequences we silently drop — worse than not declaring them at all.
@@ -1555,7 +1556,7 @@ mod tests {
     /// going through `install_terminfo`'s real `~/.terminfo`, purely to stay hermetic
     /// — this test must never touch the developer's real terminfo database.
     #[test]
-    fn the_entry_declares_only_the_capabilities_apply_sgr_implements() {
+    fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
         let dir = std::env::temp_dir().join(format!(
             "mt-terminfo-test-{}-{}",
             std::process::id(),
@@ -1591,13 +1592,35 @@ mod tests {
             .filter(|s| !s.is_empty())
             .map(|s| s.split('=').next().unwrap_or(s))
             .collect();
-        for capability in ["Smulx", "Su", "Tc"] {
+        for capability in ["E3", "Smulx", "Su", "Sync", "Tc"] {
             assert!(tokens.contains(capability), "{capability} missing from the entry");
         }
-        for capability in ["Setulc", "Setulc1", "ol"] {
+        for capability in [
+            "Cr", "Cs", "Setulc", "Setulc1", "ccc", "flash", "initc", "mc0", "mc4", "mc5",
+            "mc5i", "meml", "memu", "ol", "rmm", "smm",
+        ] {
             assert!(
                 !tokens.contains(capability),
-                "{capability} is declared but apply_sgr has no arm for it"
+                "{capability} is advertised but Metalterm does not implement it completely"
+            );
+        }
+        let erase_saved = std::process::Command::new("tput")
+            .env("TERMINFO", &dir)
+            .args(["-T", "metalterm", "E3"])
+            .output()
+            .expect("tput");
+        assert!(erase_saved.status.success(), "tput could not expand E3");
+        assert_eq!(erase_saved.stdout, b"\x1b[3J", "E3 is not ED 3");
+        for (parameter, expected) in [("1", b"\x1b[?2026h"), ("2", b"\x1b[?2026l")] {
+            let expanded = std::process::Command::new("tput")
+                .env("TERMINFO", &dir)
+                .args(["-T", "metalterm", "Sync", parameter])
+                .output()
+                .expect("tput");
+            assert!(expanded.status.success(), "tput could not expand Sync");
+            assert_eq!(
+                expanded.stdout, expected,
+                "Sync {parameter} expanded to the wrong DEC mode edge"
             );
         }
         let _ = fs::remove_dir_all(&dir);
