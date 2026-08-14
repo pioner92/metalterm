@@ -646,7 +646,7 @@ fn close_enough(a: f64, b: f64) -> bool {
 fn describe_resize(snapshot: ResizeSnapshot) -> String {
     format!(
         "{:.0}×{:.0} pt @ {:.0}x → layer {:.0}×{:.0} px, grid {:?}, PTY {:?}, \
-         alt {}, history {}, view {}, cursor {:?}, frames {}/{}",
+         alt {}, history {}, view {}, anchor {:.0}px, cursor {:?}, frames {}/{}",
         snapshot.bounds_points[0],
         snapshot.bounds_points[1],
         snapshot.backing_scale,
@@ -657,6 +657,7 @@ fn describe_resize(snapshot: ResizeSnapshot) -> String {
         snapshot.alternate,
         snapshot.scrollback,
         snapshot.view_offset,
+        snapshot.anchor_blank_pixels,
         snapshot.cursor,
         snapshot.submitted_frames,
         snapshot.display_ticks,
@@ -829,6 +830,60 @@ fn stop_resize_tui(pane: &TerminalView, report: &Path) -> Result<ResizeSnapshot,
             "resize TUI did not leave the alternate screen: {}",
             describe_resize(snapshot)
         ))
+    }
+}
+
+const CODEX_RESIZE_MARKER: &str = "CODEX-RESIZE-MONSTER";
+const CODEX_RESIZE_EXITED: &str = "CODEX-RESIZE-FIXTURE-EXITED";
+
+fn start_codex_resize_fixture(pane: &TerminalView) -> Result<PathBuf, String> {
+    let report = std::env::temp_dir().join(format!(
+        "metal-terminal-resize-codex-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&report);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/resize-codex-primary.sh");
+    insert_text(
+        pane,
+        &format!(
+            "command /bin/sh {} {}\r",
+            shell_quote(&script),
+            shell_quote(&report)
+        ),
+    );
+
+    let entered = wait_until(5.0, || {
+        let snapshot = pane.resize_snapshot();
+        !snapshot.alternate
+            && snapshot.session_grid == Some(snapshot.grid)
+            && tui_saw_grid(&report, snapshot.grid)
+            && pane.buffer_occurrences_for_test(CODEX_RESIZE_MARKER) == 1
+    });
+    if entered {
+        Ok(report)
+    } else {
+        let detail = format!(
+            "Codex-like primary fixture did not draw once: {}; records {:?}; copies {}",
+            describe_resize(pane.resize_snapshot()),
+            tui_records(&report),
+            pane.buffer_occurrences_for_test(CODEX_RESIZE_MARKER)
+        );
+        let _ = std::fs::remove_file(&report);
+        Err(detail)
+    }
+}
+
+fn stop_codex_resize_fixture(pane: &TerminalView, report: &Path) -> Result<(), String> {
+    insert_text(pane, "quit\r");
+    let stopped = wait_until(5.0, || {
+        pane.buffer_occurrences_for_test(CODEX_RESIZE_EXITED) == 1
+    });
+    let _ = std::fs::remove_file(report);
+    if stopped {
+        Ok(())
+    } else {
+        Err("Codex-like primary fixture did not exit".into())
     }
 }
 
@@ -1101,6 +1156,91 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
         outcome
     });
 
+    report.run("scroll after axis resizes moves content, not the viewport edge", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry-scroll-after-resize");
+        let outcome = (|| {
+            fill_shell_buffer(&fixture.pane)?;
+            // Exercise the sparse-screen geometry without ED 3. A real `clear` emits E3
+            // for metalterm and correctly deletes scrollback; this probe deliberately
+            // keeps the transcript while ED 2 disconnects the sparse live screen from it,
+            // leaving the bottom-anchor gap where the clip used to travel over text.
+            insert_text(
+                &fixture.pane,
+                "printf '\\033[2J\\033[HSPARSE-CODEX-VIEW\\r\\n'\r",
+            );
+            if !wait_until(3.0, || {
+                let state = fixture.pane.resize_snapshot();
+                state.scrollback > usize::from(state.grid.1) * 2
+                    && state.anchor_blank_pixels > state.cell_height_pixels * 2.0
+            }) {
+                return Err(format!(
+                    "ED 2 did not produce the sparse Codex viewport shape: {}",
+                    describe_resize(fixture.pane.resize_snapshot())
+                ));
+            }
+
+            let check_scroll = |stage: &str, pane: &TerminalView| -> Result<f64, String> {
+                let mut before = pane.resize_snapshot();
+                if before.anchor_blank_pixels <= before.cell_height_pixels * 2.0 {
+                    return Err(format!(
+                        "{stage}: resize lost the sparse anchor gap: {}",
+                        describe_resize(before)
+                    ));
+                }
+                let clip = before.feed_clip_pixels;
+                let mut travelled = 0.0;
+                const STEP: f64 = 0.25;
+                for direction in [STEP, -STEP] {
+                    for index in 0..16 {
+                        if !pane.scroll_history_for_test(direction) {
+                            return Err(format!(
+                                "{stage}: scroll {direction:+.2} stopped at step {index}: {}",
+                                describe_resize(pane.resize_snapshot())
+                            ));
+                        }
+                        let after = pane.resize_snapshot();
+                        let gesture = after.scroll_position - before.scroll_position;
+                        let picture = after.content_origin_pixels - before.content_origin_pixels;
+                        let expected = direction * after.cell_height_pixels;
+                        if (gesture - direction).abs() > 0.01
+                            || (picture - expected).abs() > 1.0
+                        {
+                            return Err(format!(
+                                "{stage}: requested {direction:+.2} rows, gesture moved \
+                                 {gesture:+.2}, content moved {picture:.1}px (expected \
+                                 {expected:.1}); the clip is moving over stationary content"
+                            ));
+                        }
+                        if after.feed_clip_pixels != clip {
+                            return Err(format!(
+                                "{stage}: feed clip moved {:?} → {:?} during scroll",
+                                clip, after.feed_clip_pixels
+                            ));
+                        }
+                        if direction > 0.0 {
+                            travelled += picture;
+                        }
+                        before = after;
+                    }
+                }
+                Ok(travelled)
+            };
+
+            resize_window(&fixture, NSSize::new(560.0, 760.0))?;
+            let narrow_tall = check_scroll("narrow+tall", &fixture.pane)?;
+
+            resize_window(&fixture, NSSize::new(1040.0, 390.0))?;
+            let wide_short = check_scroll("wide+short", &fixture.pane)?;
+            Ok(format!(
+                "16 quarter-row steps each way moved content {:.0}px after narrow/tall \
+                 and {:.0}px after wide/short resize; clip stayed fixed",
+                narrow_tall, wide_short
+            ))
+        })();
+        fixture.close();
+        outcome
+    });
+
     report.run("rapid live resize over odd widths and heights", || {
         let fixture = Fixture::new(mtm, ctx, "geometry");
         let outcome = (|| {
@@ -1255,22 +1395,38 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
                 NSSize::new(973.0, 613.0),
                 NSSize::new(1041.0, 661.0),
             ];
+            let records_before_live = tui_records(&path).len();
+            let mut records_seen = records_before_live;
             let mut live_grids = Vec::new();
             let mut live_error = None;
             for size in live_sizes {
                 match resize_window(&fixture, size) {
                     Ok(states) => {
                         let state = states[0];
-                        if !state.alternate
-                            || !wait_until(3.0, || tui_saw_grid(&path, state.grid))
-                        {
+                        if !state.alternate || state.session_grid != Some(state.grid) {
                             live_error = Some(format!(
-                                "TUI missed live grid {:?}; records {:?}",
+                                "local TUI grid did not follow live grid {:?}: {}; records {:?}",
+                                state.grid,
+                                describe_resize(state),
+                                tui_records(&path)
+                            ));
+                            break;
+                        }
+                        if !wait_until(3.0, || {
+                            let records = tui_records(&path);
+                            records.len() > records_seen
+                                && records.last().is_some_and(|(_, rows, cols)| {
+                                    (*cols, *rows) == state.grid
+                                })
+                        }) {
+                            live_error = Some(format!(
+                                "the alternate-screen child did not redraw live grid {:?}; records {:?}",
                                 state.grid,
                                 tui_records(&path)
                             ));
                             break;
                         }
+                        records_seen = tui_records(&path).len();
                         live_grids.push(state.grid);
                     }
                     Err(error) => {
@@ -1282,7 +1438,6 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
             unsafe {
                 let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
             }
-            pump(0.5);
             if let Some(error) = live_error {
                 return Err(error);
             }
@@ -1292,6 +1447,22 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
                 return Err(format!(
                     "live TUI drag reached only {} distinct grids: {live_grids:?}",
                     live_grids.len()
+                ));
+            }
+            let final_grid = *live_grids.last().expect("the live drag had no grids");
+            // Every distinct live grid already reached the alternate-screen child. The
+            // final same-size TIOCSWINSZ may produce one last SIGWINCH or be coalesced by
+            // the kernel; either is valid, but a redraw burst is not.
+            if !wait_until(3.0, || {
+                let records = tui_records(&path);
+                (records.len() == records_seen || records.len() == records_seen + 1)
+                    && records.last().is_some_and(|(_, rows, cols)| {
+                        (*cols, *rows) == final_grid
+                    })
+            }) {
+                return Err(format!(
+                    "mouse-up redrew the settled grid {final_grid:?} more than once; records {:?}",
+                    tui_records(&path)
                 ));
             }
 
@@ -1306,8 +1477,83 @@ fn geometry_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut 
                 ));
             }
             Ok(format!(
-                "3 axis grids + {} live grids reached the foreground TUI; shell history {} restored",
+                "3 discrete grids and {} live grids reached the TUI; mouse-up caused at most one settled redraw; shell history {} restored",
                 live_grids.len(), restored.scrollback
+            ))
+        })();
+        if let Some(path) = &report_path {
+            let _ = std::fs::remove_file(path);
+        }
+        fixture.close();
+        outcome
+    });
+
+    report.run("Codex primary redraw stays single across released narrow/wide cycles", || {
+        let fixture = Fixture::new(mtm, ctx, "geometry-codex-primary");
+        let mut report_path = None;
+        let outcome = (|| {
+            resize_window(&fixture, NSSize::new(900.0, 600.0))?;
+            let path = start_codex_resize_fixture(&fixture.pane)?;
+            report_path = Some(path.clone());
+            let records_before = tui_records(&path).len();
+
+            let endpoints = [
+                NSSize::new(420.0, 600.0),
+                NSSize::new(1120.0, 600.0),
+                NSSize::new(420.0, 600.0),
+                NSSize::new(1120.0, 600.0),
+                NSSize::new(420.0, 600.0),
+                NSSize::new(1120.0, 600.0),
+                NSSize::new(420.0, 600.0),
+                NSSize::new(1120.0, 600.0),
+            ];
+            let mut grids = Vec::new();
+            let pane: &objc2_app_kit::NSView = &fixture.pane;
+            for (step, size) in endpoints.into_iter().enumerate() {
+                unsafe {
+                    let _: () = objc2::msg_send![pane, viewWillStartLiveResize];
+                }
+                let state = resize_window(&fixture, size)?[0];
+                grids.push(state.grid);
+                let records_during_live = tui_records(&path);
+                if records_during_live.len() != records_before + step {
+                    unsafe {
+                        let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
+                    }
+                    return Err(format!(
+                        "endpoint {step} redrew before mouse-up: records {records_during_live:?}"
+                    ));
+                }
+                unsafe {
+                    let _: () = objc2::msg_send![pane, viewDidEndLiveResize];
+                }
+                let expected_records = records_before + step + 1;
+                let settled = wait_until(5.0, || {
+                    let records = tui_records(&path);
+                    records.len() == expected_records
+                        && records.last().is_some_and(|(_, rows, cols)| {
+                            (*cols, *rows) == state.grid
+                        })
+                        && fixture
+                            .pane
+                            .buffer_occurrences_for_test(CODEX_RESIZE_MARKER)
+                            == 1
+                });
+                if !settled {
+                    return Err(format!(
+                        "endpoint {step} at {:?} left {} Codex blocks; records {:?}",
+                        state.grid,
+                        fixture
+                            .pane
+                            .buffer_occurrences_for_test(CODEX_RESIZE_MARKER),
+                        tui_records(&path)
+                    ));
+                }
+            }
+            stop_codex_resize_fixture(&fixture.pane, &path)?;
+            Ok(format!(
+                "{} released narrow/wide endpoints each kept one block and one redraw",
+                grids.len()
             ))
         })();
         if let Some(path) = &report_path {

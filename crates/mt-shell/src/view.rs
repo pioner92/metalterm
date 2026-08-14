@@ -335,6 +335,14 @@ pub struct ResizeSnapshot {
     pub scrollback: usize,
     pub view_offset: usize,
     pub cursor: Option<(u16, u16)>,
+    /// Renderer-owned fractional viewport position, in terminal rows.
+    pub scroll_position: f64,
+    /// Pixel origin of the buffer content. A scroll must move this while the clip band
+    /// stays fixed; the inverse is the "viewport edge cuts text" regression.
+    pub content_origin_pixels: f64,
+    pub feed_clip_pixels: [f64; 2],
+    pub cell_height_pixels: f64,
+    pub anchor_blank_pixels: f64,
     pub submitted_frames: u64,
     pub display_ticks: u64,
 }
@@ -1308,6 +1316,9 @@ impl TerminalView {
         let drawable = iv.layer.drawableSize();
         let renderer = iv.renderer.borrow();
         let state = renderer.resize_state();
+        let (scroll_position, content_origin_pixels, anchor_blank_pixels) =
+            renderer.scroll_probe_for_test();
+        let feed_clip = renderer.layout().feed_clip_band();
         let (submitted_frames, display_ticks) = self.frame_counts();
         ResizeSnapshot {
             bounds_points: [bounds.width, bounds.height],
@@ -1320,9 +1331,23 @@ impl TerminalView {
             scrollback: state.scrollback,
             view_offset: state.view_offset,
             cursor: state.cursor,
+            scroll_position,
+            content_origin_pixels,
+            feed_clip_pixels: [feed_clip.0, feed_clip.1],
+            cell_height_pixels: renderer.layout().cell_h,
+            anchor_blank_pixels,
             submitted_frames,
             display_ticks,
         }
+    }
+
+    /// Counts a marker in the complete primary buffer, including scrollback.
+    #[doc(hidden)]
+    pub fn buffer_occurrences_for_test(&self, needle: &str) -> usize {
+        self.ivars()
+            .renderer
+            .borrow()
+            .buffer_occurrences_for_test(needle)
     }
 
     /// Moves the terminal's own history through the same renderer path as a precise
@@ -3289,10 +3314,6 @@ impl TerminalView {
             let string_type = unsafe { NSPasteboardTypeString };
             pasteboard.setString_forType(&NSString::from_str(&text), string_type);
         }
-        if !renderer.pacer.should_render(now) {
-            return;
-        }
-
         // CAMetalDisplayLink already owns this update's drawable. Prepare immediately
         // and commit before its targetTimestamp deadline; keeping this CPU section
         // small is what preserves the one-frame latency requested above.

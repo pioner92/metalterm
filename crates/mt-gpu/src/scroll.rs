@@ -78,6 +78,26 @@ pub struct ScrollPlacement {
 }
 
 impl ScrollAnimator {
+    fn decode_visible(encoded: f64, dead_zone: f64) -> f64 {
+        if encoded <= dead_zone + EPSILON {
+            0.0
+        } else {
+            encoded - dead_zone
+        }
+    }
+
+    fn encode_visible(visible: f64, dead_zone: f64) -> f64 {
+        if visible <= EPSILON {
+            0.0
+        } else {
+            dead_zone + visible
+        }
+    }
+
+    pub(crate) fn visible_position(&self, dead_zone: f64) -> f64 {
+        Self::decode_visible(self.current, dead_zone.max(0.0))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -111,9 +131,80 @@ impl ScrollAnimator {
         self.target = self.current;
     }
 
+    /// A trackpad drag across a renderer-owned invisible interval.
+    ///
+    /// A sparse primary screen can be bottom-anchored several rows below the top while
+    /// the model still has history behind it. Encoded positions `0` and `dead_zone` draw
+    /// the same picture: the former uses the anchor translation, the latter replaces it
+    /// with the same number of model rows. Walking through the interval one fraction at a
+    /// time makes the gesture advance while the picture stands still. Skip that interval
+    /// atomically and apply the user's delta in visible coordinates instead.
+    pub fn drag_visible(
+        &mut self,
+        delta_lines: f64,
+        dead_zone: f64,
+        encoded_max: f64,
+    ) -> bool {
+        let dead_zone = dead_zone.max(0.0).min(encoded_max.max(0.0));
+        let visible_max = (encoded_max - dead_zone).max(0.0);
+        let before = Self::decode_visible(self.current, dead_zone);
+        let after = (before + delta_lines).clamp(0.0, visible_max);
+        if (after - before).abs() <= EPSILON {
+            return false;
+        }
+        self.current = Self::encode_visible(after, dead_zone);
+        self.target = self.current;
+        true
+    }
+
     /// A wheel notch, or anything else with no motion of its own to follow.
     pub fn glide(&mut self, delta_lines: f64, max: f64) {
         self.target = (self.target + delta_lines).clamp(0.0, max);
+    }
+
+    /// Wheel counterpart to [`Self::drag_visible`].
+    ///
+    /// The invisible interval is jumped before an upward glide begins. On the way back,
+    /// the animation lands on its far edge; [`Self::normalize_dead_zone`] then folds that
+    /// visually equivalent rest state back to encoded zero without a frame of movement.
+    pub fn glide_visible(
+        &mut self,
+        delta_lines: f64,
+        dead_zone: f64,
+        encoded_max: f64,
+    ) -> bool {
+        let dead_zone = dead_zone.max(0.0).min(encoded_max.max(0.0));
+        let visible_max = (encoded_max - dead_zone).max(0.0);
+        let before = Self::decode_visible(self.target, dead_zone);
+        let after = (before + delta_lines).clamp(0.0, visible_max);
+        if (after - before).abs() <= EPSILON {
+            return false;
+        }
+
+        if after <= EPSILON {
+            // Animate the visible part to zero. The dead zone itself is not a journey.
+            self.target = dead_zone;
+        } else {
+            if Self::decode_visible(self.current, dead_zone) <= EPSILON {
+                self.current = dead_zone;
+            }
+            self.target = Self::encode_visible(after, dead_zone);
+        }
+        true
+    }
+
+    /// Collapses the far edge of an invisible interval back to the live-bottom state.
+    /// Returns whether the encoded coordinate changed; the picture does not.
+    pub fn normalize_dead_zone(&mut self, dead_zone: f64) -> bool {
+        if dead_zone <= EPSILON
+            || self.is_animating()
+            || (self.current - dead_zone).abs() > EPSILON
+            || (self.target - dead_zone).abs() > EPSILON
+        {
+            return false;
+        }
+        self.jump_to_bottom();
+        true
     }
 
     /// Glides to an absolute position — `⌘⇧P`'s "jump to the top", which is a
@@ -314,6 +405,40 @@ mod tests {
         s.drag(2.5, 100.0);
         assert_eq!(s.position(), 2.5);
         assert!(!s.is_animating(), "a drag must not leave an animation running");
+    }
+
+    #[test]
+    fn a_trackpad_skips_an_invisible_anchor_interval_in_both_directions() {
+        let mut s = ScrollAnimator::new();
+        assert!(s.drag_visible(0.25, 12.0, 100.0));
+        assert_eq!(s.position(), 12.25);
+        assert!(s.drag_visible(-0.25, 12.0, 100.0));
+        assert_eq!(s.position(), 0.0);
+        assert!(s.is_at_bottom());
+    }
+
+    #[test]
+    fn a_wheel_animates_only_the_visible_side_of_an_anchor_interval() {
+        let mut s = ScrollAnimator::new();
+        assert!(s.glide_visible(3.0, 12.0, 100.0));
+        assert_eq!(
+            s.position(),
+            12.0,
+            "the invisible interval should be crossed before the first frame"
+        );
+        assert_eq!(s.target(), 15.0);
+        for _ in 0..60 {
+            s.advance(1.0 / 60.0);
+        }
+        assert!((s.position() - 15.0).abs() < 0.01);
+
+        assert!(s.glide_visible(-3.0, 12.0, 100.0));
+        assert_eq!(s.target(), 12.0);
+        for _ in 0..60 {
+            s.advance(1.0 / 60.0);
+        }
+        assert!(s.normalize_dead_zone(12.0));
+        assert!(s.is_at_bottom());
     }
 
     #[test]

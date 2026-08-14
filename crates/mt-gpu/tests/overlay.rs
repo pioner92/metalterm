@@ -275,6 +275,7 @@ fn a_panel_opened_on_a_quiet_terminal_gets_its_glyphs() {
     let mut now = 0.0;
     for _ in 0..8 {
         now += 1.0 / 60.0;
+        renderer.pacer.note_activity(now);
         renderer.prepare_frame(now, 1.0 / 60.0);
     }
 
@@ -284,6 +285,7 @@ fn a_panel_opened_on_a_quiet_terminal_gets_its_glyphs() {
     // uploads went to, and the one the assertion has to be about.
     for _ in 0..8 {
         now += 1.0 / 60.0;
+        renderer.pacer.note_activity(now);
         renderer.prepare_frame(now, 1.0 / 60.0);
         let (needed, uploaded) = renderer.overlay_glyph_coverage(0);
         assert!(needed > 0, "the palette built no text at all");
