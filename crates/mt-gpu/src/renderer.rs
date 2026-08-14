@@ -2075,7 +2075,7 @@ impl Renderer {
                 .is_some_and(|session| session.is_alternate_screen()),
             scrollback: self.session.as_ref().map_or(0, Session::scrollback_len),
             view_offset: self.session.as_ref().map_or(0, Session::view_offset),
-            cursor: self.session.as_ref().map(|session| session.term().cursor()),
+            cursor: self.session.as_ref().map(Session::cursor),
         }
     }
 
@@ -3033,11 +3033,11 @@ impl Renderer {
             (head, anchor)
         };
         let cols = self.layout.cols;
-        let term = self.session.as_ref()?.term();
+        let session = self.session.as_ref()?;
         // Clamped to what the buffer still holds rather than left to `absolute_line`'s
         // `None`: a selection whose top has fallen out of history would otherwise spin
         // once per line that no longer exists.
-        let range = term.line_range();
+        let range = session.line_range();
         let first = start.line.max(range.start);
         let last = end.line.min(range.end.saturating_sub(1));
         if last < first {
@@ -3052,7 +3052,7 @@ impl Renderer {
         // lose every one of its leading newlines.
         let mut emitted = false;
         for line in first..=last {
-            let Some(row) = term.absolute_line(line) else {
+            let Some(row) = session.absolute_line(line) else {
                 break;
             };
             if emitted {
@@ -4723,7 +4723,6 @@ impl Renderer {
         // The absolute line live row 0 sits on — the origin the model's view offset is
         // measured back from.
         let live_top = session
-            .term()
             .line_range()
             .end
             .saturating_sub(u64::from(mt_core::GridSource::rows(session)));
@@ -4750,7 +4749,7 @@ impl Renderer {
             let (Some(scan), Some(session)) = (self.scan.as_mut(), self.session.as_ref()) else {
                 return;
             };
-            let span = scan.sweep(session.term(), SCAN_LINES_PER_FRAME);
+            let span = scan.sweep(session, SCAN_LINES_PER_FRAME);
             (span, scan.is_complete())
         };
         if !complete {
@@ -4781,7 +4780,7 @@ impl Renderer {
             let (Some(scan), Some(session)) = (self.scan.as_mut(), self.session.as_ref()) else {
                 return;
             };
-            scan.refresh_live(session.term());
+            scan.refresh_live(session);
         }
         let (top, rows, cols) = (self.viewport_top_line(), self.layout.rows, self.layout.cols);
         if rows == 0 || cols == 0 {

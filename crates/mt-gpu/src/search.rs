@@ -381,7 +381,52 @@ pub trait LineSource {
     fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool>;
 }
 
+// Only a test double (a bare model value with no `Session` around it) needs this one —
+// every real caller already has a `Session`, and `mt-gpu/tests/seam.rs` holds it so.
+#[cfg(test)]
 impl LineSource for mt_core::Term {
+    fn cols(&self) -> u16 {
+        mt_core::GridSource::cols(self)
+    }
+
+    fn lines(&self) -> Range<u64> {
+        self.line_range()
+    }
+
+    fn live_start(&self) -> u64 {
+        let range = self.line_range();
+        let rows = u64::from(mt_core::GridSource::rows(self));
+        let mut start = range.end.saturating_sub(rows).max(range.start);
+        // Bounded by a screenful: the walk is `O(1)` a step, but a logical line longer
+        // than the window would otherwise make this a scan of the whole buffer every
+        // frame. Past that bound the boundary splits the line, and the tail is rescanned
+        // while the head stays cached — wrong only for a match spanning more than a
+        // screen, which is not a thing a find bar is used to look for.
+        let mut back = 0u64;
+        while back < rows
+            && start > range.start
+            && self.absolute_line(start - 1).is_some_and(|line| line.wrapped())
+        {
+            start -= 1;
+            back += 1;
+        }
+        start
+    }
+
+    fn alternate(&self) -> bool {
+        self.is_alternate_screen()
+    }
+
+    fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool> {
+        let line = self.absolute_line(line)?;
+        line.write_chars(0, mt_core::GridSource::cols(self), out);
+        Some(line.wrapped())
+    }
+}
+
+/// The production counterpart to the `Term` impl above: the renderer feeds a search its
+/// `Session` directly, never the model inside it.
+impl LineSource for mt_core::Session {
     fn cols(&self) -> u16 {
         mt_core::GridSource::cols(self)
     }

@@ -811,6 +811,16 @@ impl Session {
         self.term.viewport_row(line)
     }
 
+    /// The absolute lines [`Self::absolute_line`] will answer for.
+    pub fn line_range(&self) -> std::ops::Range<u64> {
+        self.term.line_range()
+    }
+
+    /// One line of the buffer by its absolute number, history and live screen alike.
+    pub fn absolute_line(&self, line: u64) -> Option<crate::screen::LineRef<'_>> {
+        self.term.absolute_line(line)
+    }
+
     /// Inline objects placed in this session's output.
     pub fn objects(&self) -> &crate::ObjectTable {
         self.term.objects()
@@ -1851,6 +1861,44 @@ mod tests {
         session.pump(1400);
         assert_eq!(session.high_line(), high);
         assert_eq!(session.edit_line_revision(), revision);
+    }
+
+    /// `line_range`/`absolute_line` reach through to the terminal like every other query
+    /// here. 24 rows absorb lines 0..=22 without scrolling; each of the remaining 7 of
+    /// 30 fed lines pushes the top line into history — so the buffer ends up holding
+    /// absolute lines 0..31, history 0..=6, live 7..=30, and both assertions below
+    /// straddle that boundary rather than sitting safely on one side of it.
+    #[test]
+    fn session_answers_line_range_and_absolute_line_across_the_history_boundary() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        let lines: String = (0..30).map(|i| format!("line{i:02}\r\n")).collect();
+        session.feed_bytes(format!("\x1b[2J\x1b[H{lines}").as_bytes());
+        session.pump(1000);
+
+        let range = session.line_range();
+        assert_eq!(range.start, 0);
+        assert_eq!(range.end, 31);
+
+        let mut oldest = String::new();
+        session
+            .absolute_line(0)
+            .expect("oldest history line missing")
+            .write_text(0, session.cols(), &mut oldest);
+        assert_eq!(oldest, "line00");
+
+        let mut newest_history = String::new();
+        session
+            .absolute_line(6)
+            .expect("newest history line missing")
+            .write_text(0, session.cols(), &mut newest_history);
+        assert_eq!(newest_history, "line06");
+
+        let mut first_live = String::new();
+        session
+            .absolute_line(7)
+            .expect("first live line missing")
+            .write_text(0, session.cols(), &mut first_live);
+        assert_eq!(first_live, "line07");
     }
 
     #[test]
