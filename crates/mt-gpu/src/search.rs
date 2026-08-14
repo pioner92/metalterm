@@ -381,56 +381,8 @@ pub trait LineSource {
     fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool>;
 }
 
-// Only a test double (a bare model value with no `Session` around it) needs this one —
-// every real caller already has a `Session`, and `mt-gpu/tests/seam.rs` holds it so.
-// Hand-kept identical to `impl LineSource for Session` below, method for method — a fix
-// to one (`live_start`'s walk-back, especially) belongs in both.
-#[cfg(test)]
-impl LineSource for mt_core::Term {
-    fn cols(&self) -> u16 {
-        mt_core::GridSource::cols(self)
-    }
-
-    fn lines(&self) -> Range<u64> {
-        self.line_range()
-    }
-
-    fn live_start(&self) -> u64 {
-        let range = self.line_range();
-        let rows = u64::from(mt_core::GridSource::rows(self));
-        let mut start = range.end.saturating_sub(rows).max(range.start);
-        // Bounded by a screenful: the walk is `O(1)` a step, but a logical line longer
-        // than the window would otherwise make this a scan of the whole buffer every
-        // frame. Past that bound the boundary splits the line, and the tail is rescanned
-        // while the head stays cached — wrong only for a match spanning more than a
-        // screen, which is not a thing a find bar is used to look for.
-        let mut back = 0u64;
-        while back < rows
-            && start > range.start
-            && self.absolute_line(start - 1).is_some_and(|line| line.wrapped())
-        {
-            start -= 1;
-            back += 1;
-        }
-        start
-    }
-
-    fn alternate(&self) -> bool {
-        self.is_alternate_screen()
-    }
-
-    fn read_line(&self, line: u64, out: &mut Vec<char>) -> Option<bool> {
-        let line = self.absolute_line(line)?;
-        line.write_chars(0, mt_core::GridSource::cols(self), out);
-        Some(line.wrapped())
-    }
-}
-
-/// The production counterpart to the `Term` impl above: the renderer feeds a search its
-/// `Session` directly, never the model inside it.
-///
-/// Hand-kept identical to `impl LineSource for Term` above, method for method — a fix to
-/// one (`live_start`'s walk-back, especially) belongs in both.
+/// The renderer feeds a search its `Session` directly, never the model inside it — this
+/// is what `sweep`/`refresh_live` actually run against in production.
 impl LineSource for mt_core::Session {
     fn cols(&self) -> u16 {
         mt_core::GridSource::cols(self)
@@ -1197,11 +1149,21 @@ mod tests {
         assert_eq!(scan.index_of((src.first + 1, 0)), None);
     }
 
-    /// The `Term` impl is the one that ships. It has to agree with the model about which
-    /// absolute line a match is on, across history and the live screen alike.
+    /// The `Session` impl is the one that ships. It has to agree with the model about
+    /// which absolute line a match is on, across history and the live screen alike — and
+    /// it has to do that driven by a real spawned session, not the `Buffer` double every
+    /// other test in this file uses, since `Buffer` cannot lie about model behavior it
+    /// never actually asks the model for.
     #[test]
-    fn a_real_term_reports_the_lines_the_model_does() {
-        let mut term = mt_core::Term::new(40, 6);
+    fn a_real_session_reports_the_lines_the_model_does() {
+        let mut session = mt_core::Session::spawn(mt_core::WinSize {
+            cols: 40,
+            rows: 6,
+            width_px: 320,
+            height_px: 120,
+        })
+        .expect("could not spawn a session");
+        let mut feed = String::from("\x1b[2J\x1b[H");
         for i in 0..60 {
             let line = if i == 4 {
                 "a texel in history\r\n".to_string()
@@ -1210,23 +1172,25 @@ mod tests {
             } else {
                 format!("line {i}\r\n")
             };
-            term.advance(line.as_bytes(), 1_000);
+            feed.push_str(&line);
         }
+        session.feed_bytes(feed.as_bytes());
+        session.pump(1_000);
 
         let mut scan = Scan::new("texel", SearchOptions::default());
-        scan.sweep(&term, usize::MAX);
-        scan.refresh_live(&term);
+        scan.sweep(&session, usize::MAX);
+        scan.refresh_live(&session);
         assert!(scan.is_complete());
         let found: Vec<Match> = scan.iter().copied().collect();
         assert_eq!(found.len(), 2, "history and the live screen were not both searched");
 
-        let first = term.line_range().start;
+        let first = session.line_range().start;
         assert_eq!(found[0].line, first + 4);
         assert_eq!(found[1].line, first + 58);
         assert_eq!(cols(&found), vec![2, 2]);
         // The second one is on screen; `viewport_row` is the model's own answer for that.
-        assert!(term.viewport_row(found[1].line).is_some());
-        assert!(term.viewport_row(found[0].line).is_none());
+        assert!(session.viewport_row(found[1].line).is_some());
+        assert!(session.viewport_row(found[0].line).is_none());
     }
 }
 
