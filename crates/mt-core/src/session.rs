@@ -783,6 +783,17 @@ impl Session {
         self.term.state.cwd.as_deref()
     }
 
+    /// Height of the live content, which is not the cursor row: an application may draw
+    /// below the cursor and then move it back (ZLE completion does exactly that).
+    pub fn content_rows(&self) -> u16 {
+        self.term.state.screen.content_rows()
+    }
+
+    /// Which screen is on show. `feed_anchor_rows` keys bottom-anchoring off this.
+    pub fn screen_mode(&self) -> crate::ScreenMode {
+        self.term.state.screen.mode()
+    }
+
     /// Give up on a block that outlived the renderer's deadline. See
     /// [`TermState::end_synchronized_output`] — the pane has already presented, so the
     /// mode bit must stop claiming otherwise.
@@ -1696,5 +1707,28 @@ mod tests {
         assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Underline));
         assert_eq!(session.cursor_blink(), Some(false));
         assert_eq!(session.cwd(), Some("/tmp/work"));
+    }
+
+    #[test]
+    fn session_reports_live_content_height() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        session.feed_bytes(b"\x1b[2J\x1b[Hone\r\ntwo\r\n");
+        session.pump(1100);
+        // Two written rows, whatever the cursor did afterwards.
+        assert_eq!(session.content_rows(), 2);
+        assert_eq!(session.screen_mode(), crate::ScreenMode::Primary);
+
+        session.feed_bytes(b"\x1b[?1049h");
+        session.pump(1200);
+        assert_eq!(session.screen_mode(), crate::ScreenMode::Alternate);
+        // A fresh alternate screen has nothing drawn on it yet — content_rows tracks
+        // the screen actually on show, not stuck on the primary's last answer.
+        assert_eq!(session.content_rows(), 0);
+
+        session.feed_bytes(b"\x1b[?1049l");
+        session.pump(1300);
+        assert_eq!(session.screen_mode(), crate::ScreenMode::Primary);
+        // Leaving the alternate screen restores the primary underneath it.
+        assert_eq!(session.content_rows(), 2);
     }
 }

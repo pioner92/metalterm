@@ -8742,7 +8742,7 @@ mod tests {
                     self.renderer
                         .session
                         .as_ref()
-                        .map_or(0, |s| s.term().state.screen.content_rows()),
+                        .map_or(0, |s| s.content_rows()),
                     self.renderer.scrollback_lines(),
                 );
             }
@@ -8932,7 +8932,7 @@ mod tests {
                     .renderer
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.term().state.screen.content_rows() > 0)
+                    .is_some_and(|s| s.content_rows() > 0)
                 {
                     break;
                 }
@@ -9187,7 +9187,7 @@ mod tests {
                 .renderer
                 .session
                 .as_ref()
-                .map_or(0, |s| s.term().state.screen.content_rows())
+                .map_or(0, |s| s.content_rows())
         };
         println!(
             "after git    content {:2} history {:3.0} joins {}",
@@ -9230,7 +9230,7 @@ mod tests {
                 .renderer
                 .session
                 .as_ref()
-                .map_or(0, |s| s.term().state.screen.content_rows());
+                .map_or(0, |s| s.content_rows());
             println!(
                 "{label:24} rows {:2} content {:2} history {:3.0} anchor {:6.1} \
                  ({:.1} rows) scrollLines {}",
@@ -10814,7 +10814,7 @@ line {line}"));
             renderer
                 .session
                 .as_ref()
-                .map_or(0, |session| session.term().state.screen.content_rows())
+                .map_or(0, |session| session.content_rows())
         };
         let high_line = |renderer: &Renderer| {
             renderer
