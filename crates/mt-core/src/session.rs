@@ -768,6 +768,21 @@ impl Session {
         self.term.state.newline_mode()
     }
 
+    /// DECSCUSR. `None` until an application asks, so the user's setting stands.
+    pub fn cursor_shape(&self) -> Option<crate::CursorShape> {
+        self.term.state.cursor_shape
+    }
+
+    /// DECSCUSR's blink bit, `None` for the same reason.
+    pub fn cursor_blink(&self) -> Option<bool> {
+        self.term.state.cursor_blink
+    }
+
+    /// Working directory last reported by OSC 7.
+    pub fn cwd(&self) -> Option<&str> {
+        self.term.state.cwd.as_deref()
+    }
+
     /// Give up on a block that outlived the renderer's deadline. See
     /// [`TermState::end_synchronized_output`] — the pane has already presented, so the
     /// mode bit must stop claiming otherwise.
@@ -1650,5 +1665,36 @@ mod tests {
         session.pump(1400);
         assert_eq!(session.alternate_scroll_keys(true), Some(&b"\x1b[A"[..]));
         assert_eq!(session.alternate_scroll_keys(false), Some(&b"\x1b[B"[..]));
+    }
+
+    #[test]
+    fn session_reports_cursor_appearance_and_cwd() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        // Untouched by the child, so the user's own setting still stands.
+        assert!(session.cursor_shape().is_none());
+        assert!(session.cursor_blink().is_none());
+        assert!(session.cwd().is_none());
+
+        session.feed_bytes(b"\x1b[5 q");
+        session.pump(1100);
+        assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Bar));
+        assert_eq!(session.cursor_blink(), Some(true));
+        assert!(session.cwd().is_none(), "DECSCUSR alone must not touch cwd");
+
+        // cwd fed apart from the cursor bits, so a mix-up between the two cannot hide.
+        session.feed_bytes(b"\x1b]7;file:///tmp/work\x07");
+        session.pump(1200);
+        assert_eq!(session.cwd(), Some("/tmp/work"));
+        assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Bar));
+        assert_eq!(session.cursor_blink(), Some(true));
+
+        // A second DECSCUSR, different shape *and* the opposite blink bit: proves
+        // cursor_blink reads its own field rather than "a shape is set", and that
+        // neither getter is stuck on the first answer.
+        session.feed_bytes(b"\x1b[4 q");
+        session.pump(1300);
+        assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Underline));
+        assert_eq!(session.cursor_blink(), Some(false));
+        assert_eq!(session.cwd(), Some("/tmp/work"));
     }
 }

@@ -2360,7 +2360,7 @@ impl Renderer {
     /// straight to [`Self::start_session_in`], so nothing needs to own it.
     #[must_use]
     pub fn session_cwd(&self) -> Option<&str> {
-        self.session.as_ref()?.term().state.cwd.as_deref()
+        self.session.as_ref()?.cwd()
     }
 
     /// Ends this terminal's session, for a close the user asked for.
@@ -2837,7 +2837,7 @@ impl Renderer {
                     // against the process cwd made `./src/main.rs` a link that never
                     // opened, or — worse — opened a same-named file somewhere else.
                     None if !bare.starts_with('/') => {
-                        PathBuf::from(session.term().state.cwd.as_deref()?).join(bare)
+                        PathBuf::from(session.cwd()?).join(bare)
                     }
                     None => PathBuf::from(bare),
                 };
@@ -3637,7 +3637,7 @@ impl Renderer {
 
         let mut dock_changed = false;
         if let Some(session) = &self.session {
-            let cwd = session.term().state.cwd.as_deref().unwrap_or("");
+            let cwd = session.cwd().unwrap_or("");
             if cwd != self.status_bar_cwd {
                 self.status_bar_cwd = cwd.to_string();
                 self.chrome_dirty = true;
@@ -5769,7 +5769,7 @@ impl Renderer {
     fn resolved_cursor_shape(&self) -> CursorShape {
         self.session
             .as_ref()
-            .and_then(|s| s.term().state.cursor_shape)
+            .and_then(|s| s.cursor_shape())
             .map_or(self.cursor_shape, |asked| match asked {
                 mt_core::CursorShape::Block => CursorShape::Block,
                 mt_core::CursorShape::Underline => CursorShape::Underline,
@@ -5783,7 +5783,7 @@ impl Renderer {
     fn resolved_cursor_blink(&self) -> bool {
         self.session
             .as_ref()
-            .and_then(|s| s.term().state.cursor_blink)
+            .and_then(|s| s.cursor_blink())
             .unwrap_or(self.cursor_blink)
     }
 
@@ -5791,7 +5791,7 @@ impl Renderer {
     /// test can tell "DECSCUSR asked for solid" apart from "nothing has asked".
     #[doc(hidden)]
     pub fn cursor_blink_for_test(&self) -> Option<bool> {
-        self.session.as_ref().and_then(|s| s.term().state.cursor_blink)
+        self.session.as_ref().and_then(|s| s.cursor_blink())
     }
 
     fn dock_is_input(&self) -> bool {
