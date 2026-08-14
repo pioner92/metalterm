@@ -23,3 +23,7 @@ mt-core = { path = "../mt-core" }
 # cannot be the only witness — agreement between an engine and its own relative proves
 # nothing about either.
 rio-vt = { version = "0.5", default-features = false }
+# `wezterm-term` is not published to crates.io, so it comes from git — pinned to a
+# revision, never a branch. A witness that moves under you cannot be cited: the verdicts in
+# `oracle-divergences.md` name the engine version they were reached against.
+wezterm-term = { git = "https://github.com/wez/wezterm", rev = "fe3006aefcdc4c22924e7bce966b2c430dade4f1" }

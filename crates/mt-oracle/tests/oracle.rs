@@ -1,10 +1,17 @@
-//! Differential oracle: our model against `rio-vt` on the same bytes.
+//! Differential oracle: our model against `rio-vt` and `wezterm-term` on the same bytes.
 //!
-//! Grid comparison only. Replies to queries (DA, DSR) are compared in a separate test —
-//! a matching grid says nothing about what went back to the child.
+//! Two witnesses, not one, and that is the point. `rio-vt`'s `crosswords` carries
+//! alacritty's architecture, so agreement between them proves nothing about either;
+//! `wezterm-term` is an unrelated lineage. Only with both does the consensus rule mean
+//! anything — differ from both while they agree, and the bug is ours.
+//!
+//! The pairwise `rio` comparisons below are per-cell and exact. The three-way section at
+//! the end compares the same cells and applies the rule. Replies to queries (DA, DSR) are a
+//! separate test — a matching grid says nothing about what went back to the child.
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use mt_core::screen::DEFAULT_SCROLLBACK_LIMIT;
 use mt_core::{GridSource, Term};
@@ -14,6 +21,7 @@ use rio_vt::crosswords::grid::Dimensions;
 use rio_vt::crosswords::pos::{Column, Line, Pos};
 use rio_vt::event::{EventListener, RioEvent, VoidListener, WindowId};
 use rio_vt::performer::handler::Processor;
+use wezterm_term::{Terminal, TerminalConfiguration, TerminalSize};
 
 #[derive(Clone, Copy)]
 struct Size {
@@ -513,4 +521,181 @@ fn reflow_after_resize_agrees() {
         }
     }
     assert!(divergences.is_empty(), "{}", divergences.join("\n"));
+}
+
+// ------------------------------------------- consensus: three engines at once ---
+
+/// wezterm asks its embedder for the scrollback cap and the palette. Both are set to match
+/// what the other two engines are given, because an oracle configured into agreement
+/// witnesses nothing.
+#[derive(Debug)]
+struct OracleConfig;
+
+impl TerminalConfiguration for OracleConfig {
+    fn scrollback_size(&self) -> usize {
+        DEFAULT_SCROLLBACK_LIMIT
+    }
+
+    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
+        wezterm_term::color::ColorPalette::default()
+    }
+}
+
+/// The visible grid as one string per cell, row-major — the same shape `ours` and `theirs`
+/// are read in, kept per-cell rather than joined so a signature can name a column.
+fn our_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    (0..rows)
+        .map(|row| (0..cols).map(|col| ours(&term, col, row)).collect())
+        .collect()
+}
+
+fn rio_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    (0..rows)
+        .map(|row| (0..cols).map(|col| theirs(&term, col as usize, row as usize)).collect())
+        .collect()
+}
+
+fn wez_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = Terminal::new(
+        TerminalSize {
+            rows: rows as usize,
+            cols: cols as usize,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        },
+        Arc::new(OracleConfig),
+        "metalterm-oracle",
+        "0",
+        Box::new(Vec::new()),
+    );
+    // wezterm leaves DECAWM to its embedder — its own test harness turns it on by hand —
+    // while the other two wrap by default. Enabling it here equalises the three rather than
+    // biasing one; a corpus that later sends `?7l` still reaches all of them.
+    term.advance_bytes(b"\x1b[?7h");
+    term.advance_bytes(bytes);
+
+    // `Screen::visible_lines` is `#[cfg(test)]` — it exists only inside wezterm's own test
+    // builds, so an embedder reads cell by cell instead. A cell wezterm has never written
+    // reads back as the empty string; the other two spell that blank as a space, so it is
+    // normalised here rather than reported as a disagreement about nothing.
+    let screen = term.screen_mut();
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let text = match screen.get_cell(col as usize, i64::from(row)) {
+                Some(cell) if !cell.str().is_empty() => cell.str().to_string(),
+                _ => " ".to_string(),
+            };
+            line.push(text);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// The row-level spelling of the signature `is_known_pending_wrap_el_divergence` matches per
+/// cell: every column agrees except the last, where we erased and the witness did not.
+fn is_known_pending_wrap_el_row(mine: &[String], witness: &[String]) -> bool {
+    let last = SWEEP_COLS as usize - 1;
+    mine.len() == witness.len()
+        && mine.len() == SWEEP_COLS as usize
+        && mine[..last] == witness[..last]
+        && mine[last] == " "
+        && witness[last] != " "
+}
+
+/// The consensus rule, and the whole reason a second engine is here: **where we differ from
+/// both witnesses and the two of them agree with each other, the bug is ours.** Where we
+/// differ from only one, it is a question rather than a verdict — two conformant terminals
+/// disagree about plenty.
+///
+/// rio cannot pose that question alone. Its `crosswords` carries alacritty's architecture
+/// and vocabulary, so agreement between them is agreement between relatives. wezterm is an
+/// independent lineage, which is the only property that makes a third reading worth
+/// anything.
+///
+/// The one already-characterised signature is excluded here exactly as
+/// `random_streams_agree` excludes it, and for the same reason: a gate that is permanently
+/// red gates nothing. What this sweep established on its first run is recorded in
+/// `oracle-divergences.md` — the deferred-wrap `CSI K` divergence is **not** rio being
+/// idiosyncratic. wezterm reads the same way, from an unrelated lineage, and we are alone.
+#[test]
+fn the_consensus_rule_finds_no_bug_of_ours() {
+    let mut ours_against_both = Vec::new();
+    let mut known = 0usize;
+    let mut one_sided = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        let mine = our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS as usize {
+            if mine[row] == rio[row] && mine[row] == wez[row] {
+                continue;
+            }
+            if rio[row] != wez[row] {
+                one_sided += 1;
+                continue;
+            }
+            if is_known_pending_wrap_el_row(&mine[row], &rio[row]) {
+                known += 1;
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed} row {row}:\n  наш       {:?}\n  оба они   {:?}",
+                mine[row].concat().trim_end(),
+                rio[row].concat().trim_end()
+            ));
+        }
+    }
+
+    // Printed on success too, not only in the failure message: the interesting number here
+    // is `one_sided`. It is how often the two witnesses disagree with each other, which is
+    // the measure of whether they are independent enough for the rule to mean anything.
+    // Visible under `--nocapture`.
+    eprintln!(
+        "consensus over {} сидов: известных расхождений {known}, односторонних {one_sided}, \
+         наших багов {}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и), где мы расходимся с обоими эталонами, а они согласны между собой, и это \
+         не известная сигнатура — по правилу консенсуса это наш баг. Известных расхождений: \
+         {}. Расхождений с одним эталоном: {} — это вопросы, не баги.\n{}",
+        ours_against_both.len(),
+        known,
+        one_sided,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// The consensus rule is only worth stating if the two witnesses are read like with like:
+/// two engines whose readers disagree about how to spell a blank would make every verdict
+/// meaningless before a single seed ran.
+#[test]
+fn the_two_witnesses_are_read_the_same_way() {
+    let bytes = b"hello\r\nworld\x1b[1;32m!\x1b[0m";
+    let rio = rio_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    assert_eq!(rio, wez, "the two witnesses were not read the same way");
 }
