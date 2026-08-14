@@ -699,3 +699,356 @@ fn the_two_witnesses_are_read_the_same_way() {
     let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
     assert_eq!(rio, wez, "the two witnesses were not read the same way");
 }
+
+// ------------------------------------------------- A1: cell attributes ---
+
+/// The attribute axes all three engines store **as flags**, and deliberately nothing else.
+///
+/// Colour is absent on purpose, and so is SGR 7. `mt-core` resolves both at write time: a
+/// cell holds `fg: u32`/`bg: u32` already looked up through the active theme
+/// (`SourceCell`), and SGR 7 is applied by swapping those two as the cell is written
+/// (`term.rs`, "Set by SGR 7; swaps fg and bg at write time"). rio and wezterm store the
+/// instruction instead — a logical `AnsiColor`/`ColorAttribute` plus an INVERSE/reverse bit
+/// — and resolve it at draw time against their own palettes.
+///
+/// So a colour comparison across the three would measure whose default palette is whose,
+/// not whose engine is right, and an inverse comparison would report `false` from us
+/// against `true` from both witnesses on every SGR 7 cell while all three agree about what
+/// the cell actually looks like. Both are recorded in `oracle-divergences.md` as
+/// differences in kind. The six axes below are palette-independent and mean the same thing
+/// in all three engines.
+///
+/// Two more are left out because a witness cannot represent them: rio's `StyleFlags` has no
+/// overline bit (SGR 53) and no blink bit (SGR 5), where `mt-core` carries both and wezterm
+/// exposes `overline()`/`blink()`. Including them would manufacture a permanent one-sided
+/// divergence that says nothing after the first time it is seen.
+#[derive(PartialEq, Eq, Debug, Clone, Copy, Default)]
+struct Attrs {
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    hidden: bool,
+}
+
+fn our_attrs(term: &Term, col: u16, row: u16) -> Attrs {
+    use mt_core::screen::{ext_flags, flags};
+    let Some(cell) = term.cell(col, row) else {
+        return Attrs::default();
+    };
+    Attrs {
+        bold: cell.flags & flags::BOLD != 0,
+        dim: cell.flags & flags::DIM != 0,
+        italic: cell.flags & flags::ITALIC != 0,
+        underline: cell.flags & flags::UNDERLINE != 0,
+        strike: cell.flags & flags::STRIKE != 0,
+        hidden: cell.ext & ext_flags::HIDDEN != 0,
+    }
+}
+
+fn rio_attrs(term: &Crosswords<VoidListener>, col: usize, row: usize) -> Attrs {
+    use rio_vt::crosswords::style::StyleFlags;
+    let square = term.grid[Line(row as i32)][Column(col)];
+    let styles = term.grid.style_set.styles();
+    let Some(style) = styles.get(square.style_id() as usize) else {
+        return Attrs::default();
+    };
+    Attrs {
+        bold: style.flags.contains(StyleFlags::BOLD),
+        dim: style.flags.contains(StyleFlags::DIM),
+        italic: style.flags.contains(StyleFlags::ITALIC),
+        underline: style.flags.intersects(StyleFlags::ALL_UNDERLINES),
+        strike: style.flags.contains(StyleFlags::STRIKEOUT),
+        hidden: style.flags.contains(StyleFlags::HIDDEN),
+    }
+}
+
+fn wez_attrs(cell: &wezterm_term::Cell) -> Attrs {
+    use wezterm_term::{Intensity, Underline};
+    let a = cell.attrs();
+    Attrs {
+        bold: a.intensity() == Intensity::Bold,
+        dim: a.intensity() == Intensity::Half,
+        italic: a.italic(),
+        underline: a.underline() != Underline::None,
+        strike: a.strikethrough(),
+        hidden: a.invisible(),
+    }
+}
+
+fn wez_attr_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
+    let mut term = Terminal::new(
+        TerminalSize {
+            rows: rows as usize,
+            cols: cols as usize,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        },
+        Arc::new(OracleConfig),
+        "metalterm-oracle",
+        "0",
+        Box::new(Vec::new()),
+    );
+    term.advance_bytes(b"\x1b[?7h");
+    term.advance_bytes(bytes);
+
+    let screen = term.screen_mut();
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let attrs = match screen.get_cell(col as usize, i64::from(row)) {
+                Some(cell) => wez_attrs(cell),
+                None => Attrs::default(),
+            };
+            line.push(attrs);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// A1: the attribute axes swept exactly as the text axis is, under the same consensus rule.
+///
+/// Worth stating plainly why this test had to exist: `plain_text_and_sgr_agree` above is
+/// named for SGR, but every comparison it makes goes through `ours`/`theirs`, which read
+/// *text*. It proves the characters survive an SGR sequence, not that the attributes the
+/// sequence set are the ones that landed. Until this sweep, agreement on bold, dim, italic,
+/// underline, strike and conceal was established by nothing at all — one of the nine axes
+/// the hardening plan calls unverified.
+/// The characterised A1 signature: a **blank** cell where we carry no attributes and the
+/// witnesses carry the pen's. Measured, not assumed — `probe_failing_seed_row` dumps the
+/// grid that establishes it. On every cell that holds a character, all three engines agree
+/// bit for bit; the divergence is confined to cells with nothing in them, which a line
+/// scrolling in under a styled pen produces in quantity.
+///
+/// Excluded from the gate for the same reason the deferred-wrap signature is: a permanently
+/// red test gates nothing. Recorded in `oracle-divergences.md` (A1) with a B-stream item —
+/// it is a real difference, narrow and low-severity, not a thing to leave unnamed.
+fn is_known_blank_pen_divergence(text: &str, mine: Attrs, witness: Attrs) -> bool {
+    text.trim().is_empty() && mine == Attrs::default() && witness != Attrs::default()
+}
+
+#[test]
+fn attributes_agree_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut known = 0usize;
+    let mut one_sided = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, &bytes);
+
+        let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS {
+            for col in 0..SWEEP_COLS {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, col as usize, row as usize);
+                let wez = wez[row as usize][col as usize];
+
+                if mine == rio && mine == wez {
+                    continue;
+                }
+                if rio != wez {
+                    one_sided += 1;
+                    continue;
+                }
+                if is_known_blank_pen_divergence(&ours(&mine_term, col, row), mine, rio) {
+                    known += 1;
+                    continue;
+                }
+                ours_against_both.push(format!(
+                    "seed {seed} row {row} col {col}:\n  наш       {mine:?}\n  оба они   {rio:?}"
+                ));
+            }
+        }
+    }
+
+    eprintln!(
+        "attrs over {} сидов: наших багов {}, известных {known}, односторонних {one_sided}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} ячеек(и), где наши атрибуты расходятся с обоими эталонами при их согласии — по \
+         правилу консенсуса это наш баг. Односторонних: {}.\n{}",
+        ours_against_both.len(),
+        one_sided,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// The positive control for the axis above. A sweep that reported zero divergences because
+/// every reader always returned `Attrs::default()` would look exactly like a sweep that
+/// found real agreement, and this whole file exists because that kind of vacuous pass is
+/// what a comparison fails at silently.
+#[test]
+fn the_attribute_readers_actually_see_an_attribute() {
+    let bytes = b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[9mS\x1b[0m\x1b[2mD\x1b[0m";
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(bytes, 0);
+
+    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let mut rio_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut rio_term, bytes);
+
+    let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    // Column 0 bold, 1 italic, 2 underline, 3 strike, 4 dim — read back from all three.
+    for (col, name) in [(0u16, "bold"), (1, "italic"), (2, "underline"), (3, "strike"), (4, "dim")] {
+        let mine = our_attrs(&mine_term, col, 0);
+        let rio = rio_attrs(&rio_term, col as usize, 0);
+        let w = wez[0][col as usize];
+        assert_ne!(mine, Attrs::default(), "our reader saw no {name} at col {col}");
+        assert_ne!(rio, Attrs::default(), "rio's reader saw no {name} at col {col}");
+        assert_ne!(w, Attrs::default(), "wezterm's reader saw no {name} at col {col}");
+        assert_eq!(mine, rio, "{name}: ours vs rio");
+        assert_eq!(mine, w, "{name}: ours vs wezterm");
+    }
+}
+
+/// Diagnostic probe for the attribute divergence, not a gate. Prints all three readings for
+/// hand-built cases where the right answer is known by inspection, so a reader bug and an
+/// engine difference can be told apart.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_attribute_readings() {
+    let cases: &[(&str, &[u8])] = &[
+        ("written italic then plain", b"\x1b[3mAB\x1b[0mCD"),
+        ("underline then erase to end of line", b"\x1b[4m\x1b[K"),
+        ("fill, then underline + EL from col 4", b"XXXXXXXXXX\x1b[1;5H\x1b[4m\x1b[K"),
+        ("italic, then newline onto a fresh row", b"\x1b[3mA\r\nB"),
+        ("italic, then scroll a new row in", b"\x1b[3mA\x1b[8;1H\r\n"),
+    ];
+
+    for (name, bytes) in cases {
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, bytes);
+
+        let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        println!("\n=== {name} ===");
+        for row in 0..3u16 {
+            for col in 0..6u16 {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, col as usize, row as usize);
+                let w = wez[row as usize][col as usize];
+                if mine == rio && mine == w {
+                    continue;
+                }
+                let flags = |a: Attrs| {
+                    let mut s = String::new();
+                    for (on, ch) in [
+                        (a.bold, 'B'),
+                        (a.dim, 'D'),
+                        (a.italic, 'I'),
+                        (a.underline, 'U'),
+                        (a.strike, 'S'),
+                        (a.hidden, 'H'),
+                    ] {
+                        s.push(if on { ch } else { '.' });
+                    }
+                    s
+                };
+                println!(
+                    "  r{row} c{col} текст {:?}: наш {} | rio {} | wez {}",
+                    ours(&mine_term, col, row),
+                    flags(mine),
+                    flags(rio),
+                    flags(w)
+                );
+            }
+        }
+    }
+}
+
+/// Dumps one failing seed's grid in full — every cell, agreeing or not — so a
+/// systematically wrong reader (which looks exactly like a disagreeing engine) can be told
+/// apart from a real divergence.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_failing_seed_row() {
+    let bytes = random_stream(0, 400);
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(&bytes, 0);
+
+    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let mut rio_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut rio_term, &bytes);
+    let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    let flags = |a: Attrs| {
+        let mut s = String::new();
+        for (on, ch) in [
+            (a.bold, 'B'),
+            (a.dim, 'D'),
+            (a.italic, 'I'),
+            (a.underline, 'U'),
+            (a.strike, 'S'),
+            (a.hidden, 'H'),
+        ] {
+            s.push(if on { ch } else { '.' });
+        }
+        s
+    };
+
+    for row in 0..SWEEP_ROWS {
+        println!("--- row {row} ---");
+        for col in 0..6u16 {
+            println!(
+                "  c{col} {:?}: наш {} | rio {} | wez {}",
+                ours(&mine_term, col, row),
+                flags(our_attrs(&mine_term, col, row)),
+                flags(rio_attrs(&rio_term, col as usize, row as usize)),
+                flags(wez[row as usize][col as usize])
+            );
+        }
+    }
+}

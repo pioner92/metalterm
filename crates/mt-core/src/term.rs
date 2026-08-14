@@ -932,8 +932,21 @@ impl TermState {
         while let Some(p) = iter.next() {
             match p.first().copied().unwrap_or(0) {
                 0 => self.pen = Pen::new(&self.theme),
-                1 => self.pen.attrs |= flags::BOLD,
-                2 => self.pen.attrs |= flags::DIM,
+                // Intensity is one axis, not two bits. ECMA-48 spells it as three states —
+                // 1 increased, 2 decreased, 22 normal — and `22` below already clears both,
+                // which only makes sense under that reading. Setting them independently let
+                // `\e[1m\e[2m` leave a cell bold *and* faint at once, a state no terminal
+                // can render and neither of the oracle's two witnesses will produce: rio and
+                // wezterm both hold intensity as a single enum, so the second SGR replaces
+                // the first. Found by `attributes_agree_under_the_consensus_rule`.
+                1 => {
+                    self.pen.attrs |= flags::BOLD;
+                    self.pen.attrs &= !flags::DIM;
+                }
+                2 => {
+                    self.pen.attrs |= flags::DIM;
+                    self.pen.attrs &= !flags::BOLD;
+                }
                 3 => self.pen.attrs |= flags::ITALIC,
                 // `4` alone is a single underline; `4:n` selects a style, and `4:0`
                 // turns it off — which is why this cannot just OR the flag in.
@@ -3140,6 +3153,26 @@ mod osc_and_mouse_tests {
         feed(&mut t, "\x1b[2mx");
         let cell = t.state.screen.cell(0, 0).unwrap();
         assert!(cell.flags & flags::DIM != 0, "SGR 2 set no faint flag");
+    }
+
+    /// Bold and faint are two states of one intensity, not two independent bits. Before
+    /// this, `1` and `2` each OR'd their own flag in and neither cleared the other, so
+    /// `\e[1m\e[2m` produced a cell claiming to be bold *and* faint — a state that has no
+    /// rendering and that neither rio nor wezterm can even represent, both holding
+    /// intensity as a single enum. Found by the differential oracle's attribute sweep, not
+    /// by reading the code: `22` clearing both already implied the intended model.
+    #[test]
+    fn bold_and_faint_replace_each_other_rather_than_stacking() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[1m\x1b[2ma");
+        let faint = t.state.screen.cell(0, 0).unwrap();
+        assert!(faint.flags & flags::DIM != 0, "SGR 2 after SGR 1 set no faint");
+        assert_eq!(faint.flags & flags::BOLD, 0, "SGR 2 left the earlier bold standing");
+
+        feed(&mut t, "\x1b[1mb");
+        let bold = t.state.screen.cell(1, 0).unwrap();
+        assert!(bold.flags & flags::BOLD != 0, "SGR 1 after SGR 2 set no bold");
+        assert_eq!(bold.flags & flags::DIM, 0, "SGR 1 left the earlier faint standing");
     }
 
     /// SGR 5 and SGR 8 were parsed nowhere: `xterm-256color`, which this entry inherits
