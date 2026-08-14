@@ -712,12 +712,14 @@ impl Session {
         self.term.place_object(anchor, InlineObject { kind, rows })
     }
 
-    /// The terminal, mutably — for the settings that reach into the model: the palette,
-    /// the scrollback bound, and clearing history.
+    /// Not part of the public seam — production code must not call this; see `mt-gpu/tests/seam.rs`.
+    #[doc(hidden)]
     pub fn term_mut(&mut self) -> &mut Term {
         &mut self.term
     }
 
+    /// Not part of the public seam — production code must not call this; see `mt-gpu/tests/seam.rs`.
+    #[doc(hidden)]
     pub fn term(&self) -> &Term {
         &self.term
     }
