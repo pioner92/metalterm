@@ -383,6 +383,35 @@ impl TermState {
         (self.col, self.row)
     }
 
+    /// Recolours every place a default foreground can be parked, not only the active
+    /// screen. Alternate-screen entry stores both the primary grid and multiple pen
+    /// save slots; updating just `screen`/`pen` makes leaving a TUI resurrect the old
+    /// palette for both existing shell text and everything printed afterwards.
+    fn retint_default_foreground(&mut self, colour: u32) {
+        let retint_pen = |pen: &mut Pen| {
+            if pen.attrs & flags::DEFAULT_FG != 0 {
+                pen.fg = colour;
+            }
+        };
+
+        retint_pen(&mut self.pen);
+        retint_pen(&mut self.saved_pen);
+        if let Some(pen) = self.alternate_pen.as_mut() {
+            retint_pen(pen);
+        }
+        if let Some((_, pen)) = self.primary_dec_saved.as_mut() {
+            retint_pen(pen);
+        }
+
+        self.screen.retint_default_fg(colour);
+        if let Some(primary) = self.saved_primary.as_mut() {
+            primary.retint_default_fg(colour);
+        }
+        if let Some(alternate) = self.inactive_alternate.as_mut() {
+            alternate.retint_default_fg(colour);
+        }
+    }
+
     /// Drops the reported line buffer, so the pinned input goes back to reading the
     /// screen until a shell reports again.
     fn forget_edit_line(&mut self) {
@@ -1538,8 +1567,15 @@ impl Perform for Performer<'_> {
         self.0.finish_dcs();
     }
 
-    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let t = &mut *self.0;
+        // `vte` marks a CSI ignored after a malformed/overlong parameter or
+        // intermediate run. Guessing from the final byte in that state turns broken or
+        // unsupported protocol probes into real screen mutations, so the parser's
+        // classification is authoritative.
+        if ignore {
+            return;
+        }
         let arg = |n: usize, default: u16| -> u16 {
             params
                 .iter()
@@ -1548,7 +1584,8 @@ impl Perform for Performer<'_> {
                 .filter(|&v| v != 0)
                 .unwrap_or(default)
         };
-        let private = intermediates.first() == Some(&b'?');
+        let standard = intermediates.is_empty();
+        let private = intermediates == b"?";
         let bg = t.pen.resolved(&t.theme).1;
 
         match action {
@@ -1609,42 +1646,46 @@ impl Perform for Performer<'_> {
             // stops a `CUU` at the top margin when the cursor starts inside the region,
             // and this deliberately does not — that rule is independent of DECOM and
             // belongs with a `CUP` that can also start outside, not smuggled in here.
-            'A' => {
+            'A' if standard => {
                 let row = t.row.saturating_sub(arg(0, 1));
                 t.set_row(row);
             }
-            'B' | 'e' => {
+            'B' | 'e' if standard => {
                 let row = t.row.saturating_add(arg(0, 1));
                 t.set_row(row);
             }
-            'C' | 'a' => {
+            'C' | 'a' if standard => {
                 t.col = t
                     .col
                     .saturating_add(arg(0, 1))
                     .min(t.cols().saturating_sub(1));
                 t.wrap_pending = false;
             }
-            'D' => {
+            'D' if standard => {
                 t.col = t.col.saturating_sub(arg(0, 1));
                 t.wrap_pending = false;
             }
-            'G' | '`' => {
+            'G' | '`' if standard => {
                 t.col = (arg(0, 1) - 1).min(t.cols().saturating_sub(1));
                 t.wrap_pending = false;
             }
             // VPA, and CUP/HVP below: the row argument counts from the origin, which
             // DECOM moves to the top margin. `row_origin` is 0 without it, so the
             // absolute case is the same arithmetic rather than a second branch.
-            'd' => {
+            'd' if standard => {
                 let row = t.row_origin().saturating_add(arg(0, 1) - 1);
                 t.set_row(row);
             }
-            'H' | 'f' => {
+            'H' | 'f' if standard => {
                 let row = t.row_origin().saturating_add(arg(0, 1) - 1);
                 t.set_row(row);
                 t.col = (arg(1, 1) - 1).min(t.cols().saturating_sub(1));
             }
-            'J' => {
+            // DECSED/DECSEL (`?`) differ only for protected cells. This model has no
+            // protected-field attribute, so applying the ordinary erase operation is
+            // the correct approximation; every other private/intermediate spelling is
+            // a different protocol and must not alias ED/EL.
+            'J' if standard || private => {
                 let (cols, rows, row, col) = (t.cols(), t.rows(), t.row, t.col);
                 match params
                     .iter()
@@ -1669,16 +1710,19 @@ impl Perform for Performer<'_> {
                             t.screen.erase_cells(r, 0, cols, bg);
                         }
                     }
-                    // ED 3 erases the saved lines, and `clear(1)` sends it ahead of ED 2.
-                    // Deliberately ignored: here `clear` is "clear the viewport" and the
-                    // session stays scrollable behind it, while `⌘K` is the one gesture
-                    // that drops the buffer. A command typed to tidy the screen should not
-                    // be able to throw away output the user has not read. Unknown modes
-                    // are ignored the same way.
+                    // ED 3 erases saved lines and leaves the visible display intact.
+                    // Inline TUIs rely on that distinction after a width change: Codex
+                    // emits `2J 3J` before repainting its one authoritative viewport. If
+                    // 3J is ignored, reflowed copies of the old viewport survive in
+                    // history and appear as duplicate welcome blocks on the first wheel
+                    // tick. `Screen::clear_history` also returns a scrolled-back user to
+                    // the live display, as erasing the rows they were reading requires.
+                    3 => t.screen.clear_history(),
+                    // Unknown modes are ignored.
                     _ => {}
                 }
             }
-            'K' => {
+            'K' if standard || private => {
                 let (cols, row, col) = (t.cols(), t.row, t.col);
                 match params
                     .iter()
@@ -1692,36 +1736,36 @@ impl Perform for Performer<'_> {
                     _ => {}
                 }
             }
-            'L' => {
+            'L' if standard => {
                 let (top, bottom, row, n) = (t.scroll_top, t.scroll_bottom, t.row, arg(0, 1));
                 if row >= top && row <= bottom {
                     t.screen.scroll_down(row, bottom, n, bg);
                 }
             }
-            'M' => {
+            'M' if standard => {
                 let (top, bottom, row, n) = (t.scroll_top, t.scroll_bottom, t.row, arg(0, 1));
                 if row >= top && row <= bottom {
                     t.scroll_up(row, bottom, n, bg);
                 }
             }
-            'P' => {
+            'P' if standard => {
                 let (row, col, n) = (t.row, t.col, arg(0, 1));
                 t.screen.delete_cells(row, col, n, bg);
             }
-            '@' => {
+            '@' if standard => {
                 let (row, col, n) = (t.row, t.col, arg(0, 1));
                 t.screen.insert_cells(row, col, n, bg);
             }
-            'X' => {
+            'X' if standard => {
                 let (row, col, n, cols) = (t.row, t.col, arg(0, 1), t.cols());
                 t.screen
                     .erase_cells(row, col, col.saturating_add(n).min(cols), bg);
             }
-            'S' => {
+            'S' if standard => {
                 let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
                 t.scroll_up(top, bottom, n, bg);
             }
-            'T' => {
+            'T' if standard => {
                 let (top, bottom, n) = (t.scroll_top, t.scroll_bottom, arg(0, 1));
                 t.screen.scroll_down(top, bottom, n, bg);
             }
@@ -1765,14 +1809,14 @@ impl Perform for Performer<'_> {
             // fork on the mode. If margins are ever added, this arm forks with them.
             's' if intermediates.is_empty() => t.save_cursor(),
             'u' if intermediates.is_empty() => t.restore_cursor(),
-            'm' => t.apply_sgr(params),
+            'm' if standard => t.apply_sgr(params),
             // REP: repeats the last character `print()` placed. `last_printed` is only
             // ever set by a print, never cleared by anything else — a cursor move or
             // control byte in between does not reset it, matching real xterm, where
             // `x`, move, `REP` still repeats `x`. `None` — nothing has been printed
             // since the terminal opened — is the one case that's a no-op rather than a
             // fallback to space.
-            'b' => {
+            'b' if standard => {
                 if let Some(ch) = t.last_printed {
                     for _ in 0..arg(0, 1) {
                         t.print_char(ch);
@@ -1785,7 +1829,7 @@ impl Perform for Performer<'_> {
             // that one needs its own bit. Unknown Ps (1, 2 — line/all tabs in an
             // unsupported vertical-tab sense) are ignored, matching how an unknown
             // ED/EL mode is dropped above.
-            'g' => match arg(0, 0) {
+            'g' if standard => match arg(0, 0) {
                 0 => t.tab_stops.retain(|&c| c != t.col),
                 3 => {
                     t.tab_stops.clear();
@@ -1793,13 +1837,13 @@ impl Perform for Performer<'_> {
                 }
                 _ => {}
             },
-            'I' => {
+            'I' if standard => {
                 for _ in 0..arg(0, 1) {
                     t.col = t.next_tab_stop(t.col);
                 }
                 t.wrap_pending = false;
             }
-            'Z' => {
+            'Z' if standard => {
                 for _ in 0..arg(0, 1) {
                     t.col = t.prev_tab_stop(t.col);
                 }
@@ -1822,6 +1866,10 @@ impl Perform for Performer<'_> {
                             t.wrap_pending = false;
                         }
                         7 => t.autowrap = set,
+                        // AT&T 610 / xterm cursor-blink mode. `None` means the user's
+                        // setting still owns the cursor; once an application sends the
+                        // mode, the renderer follows that explicit value.
+                        12 => t.cursor_blink = Some(set),
                         25 => t.cursor_visible = set,
                         // DECNKM: the private-mode spelling of DECKPAM/DECKPNM
                         // (`ESC =` / `ESC >` in `esc_dispatch`). One bit, so the two
@@ -1911,6 +1959,7 @@ impl Perform for Performer<'_> {
                     6 => Some(t.origin_mode),
                     7 => Some(t.autowrap),
                     9 => Some(t.mouse.x10),
+                    12 => t.cursor_blink,
                     25 => Some(t.cursor_visible),
                     47 | 1047 | 1049 => Some(t.alternate_active()),
                     66 => Some(t.application_keypad),
@@ -2007,13 +2056,16 @@ impl Perform for Performer<'_> {
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         let t = &mut *self.0;
+        if ignore {
+            return;
+        }
         match byte {
             // DECSC/DECRC. The slot itself, and SCOSC/SCORC (`CSI s`/`CSI u`) and
             // `?1048` with it — see `save_cursor`.
-            b'7' => t.save_cursor(),
-            b'8' => t.restore_cursor(),
+            b'7' if intermediates.is_empty() => t.save_cursor(),
+            b'8' if intermediates.is_empty() => t.restore_cursor(),
             // DECKPAM / DECKPNM: the keypad in application or numeric mode. `smkx` is
             // `\E[?1h\E=` and `rmkx` is `\E[?1l\E>`, so every curses program on the
             // machine sends one of these on the way in and the other on the way out —
@@ -2027,9 +2079,9 @@ impl Perform for Performer<'_> {
             // shape `newline_mode` and `focus_report` already have.
             b'=' if intermediates.is_empty() => t.application_keypad = true,
             b'>' if intermediates.is_empty() => t.application_keypad = false,
-            b'M' => t.reverse_index(),
-            b'D' => t.line_feed_wrapping(false),
-            b'E' => {
+            b'M' if intermediates.is_empty() => t.reverse_index(),
+            b'D' if intermediates.is_empty() => t.line_feed_wrapping(false),
+            b'E' if intermediates.is_empty() => {
                 t.col = 0;
                 t.line_feed_wrapping(false);
             }
@@ -2060,7 +2112,7 @@ impl Perform for Performer<'_> {
             // split for ⌘K vs. `clear`'s ED 3: a command meant to fix the terminal
             // must not cost the user their history, and `reset` is exactly that kind
             // of command.
-            b'c' => {
+            b'c' if intermediates.is_empty() => {
                 if t.alternate_active() {
                     t.leave_alternate(1047);
                 }
@@ -2204,10 +2256,7 @@ impl Perform for Performer<'_> {
                     && let Some(colour) = parse_colour_spec(spec)
                 {
                     t.theme.fg = colour;
-                    if t.pen.attrs & flags::DEFAULT_FG != 0 {
-                        t.pen.fg = colour;
-                    }
-                    t.screen.retint_default_fg(colour);
+                    t.retint_default_foreground(colour);
                 }
             }
             b"52" => {
@@ -2431,10 +2480,7 @@ impl Term {
         // that means "this follows the palette". Comparing `pen.fg` against the old
         // theme's would also move a `38;2` colour a program had asked for by number that
         // happened to collide with it — which is exactly what THEMES §6 forbids.
-        if self.state.pen.attrs & flags::DEFAULT_FG != 0 {
-            self.state.pen.fg = theme.fg;
-        }
-        self.state.screen.retint_default_fg(theme.fg);
+        self.state.retint_default_foreground(theme.fg);
     }
 
     #[must_use]
@@ -3504,11 +3550,25 @@ mod tests {
     }
 
     #[test]
-    fn erase_scrollback_does_not_clear_the_visible_display() {
+    fn erase_scrollback_drops_saved_lines_without_clearing_the_visible_display() {
         let mut t = term(10, 3);
-        feed(&mut t, "visible");
+        feed(&mut t, "history-1\r\nhistory-2\r\nhistory-3\r\nvisible");
+        assert!(
+            t.state.screen.scrollback_len() >= 1,
+            "the setup produced no saved lines"
+        );
+        let visible = (0..t.rows()).map(|row| line(&t, row)).collect::<Vec<_>>();
         feed(&mut t, "\x1b[3J");
-        assert_eq!(line(&t, 0), "visible");
+        assert_eq!(
+            t.state.screen.scrollback_len(),
+            0,
+            "ED 3 ignored the saved lines"
+        );
+        assert_eq!(
+            (0..t.rows()).map(|row| line(&t, row)).collect::<Vec<_>>(),
+            visible,
+            "ED 3 altered the live display"
+        );
     }
 
     #[test]
@@ -3571,6 +3631,124 @@ mod tests {
         assert_eq!(t.cell(1, 0).unwrap().fg, default_theme().fg);
     }
 
+    /// A CSI is identified by its private/intermediate bytes as well as its final.
+    /// Codex sends this real xterm modifyOtherKeys control during startup. Treating the
+    /// final `m` alone as SGR resets the pen the application was already drawing with.
+    #[test]
+    fn modify_other_keys_is_not_reinterpreted_as_sgr() {
+        let mut t = term(10, 2);
+        feed(&mut t, "\x1b[3;31m\x1b[>4;0mX");
+        let cell = t.cell(0, 0).expect("the marker");
+        assert_eq!(cell.fg, default_theme().ansi()[1]);
+        assert_ne!(cell.flags & flags::ITALIC, 0);
+    }
+
+    /// XTSMGRAPHICS ends in `S`, just like ANSI scroll-up. A capability probe must not
+    /// move the viewport when the terminal does not implement the graphics protocol.
+    #[test]
+    fn a_private_graphics_query_is_not_reinterpreted_as_scroll_up() {
+        let mut t = term(10, 3);
+        feed(&mut t, "one\r\ntwo\r\nthree\x1b[?1;1;0S");
+        assert_eq!(
+            (line(&t, 0), line(&t, 1), line(&t, 2)),
+            ("one".into(), "two".into(), "three".into())
+        );
+    }
+
+    /// ECMA SL has a space intermediate and the same final as ICH. Until SL is
+    /// implemented it must be ignored, not silently insert blanks into a TUI row.
+    #[test]
+    fn shift_left_is_not_reinterpreted_as_insert_character() {
+        let mut t = term(10, 2);
+        feed(&mut t, "abcdef\x1b[1;3H\x1b[2 @");
+        assert_eq!(line(&t, 0), "abcdef");
+        assert_eq!(t.cursor(), (2, 0));
+    }
+
+    /// DECALN is `ESC # 8`; it is not DECRC (`ESC 8`). An unsupported alignment test
+    /// must not jump back to an unrelated saved cursor position.
+    #[test]
+    fn decaln_is_not_reinterpreted_as_restore_cursor() {
+        let mut t = term(10, 4);
+        feed(&mut t, "\x1b[1;1H\x1b7\x1b[3;4H\x1b#8");
+        assert_eq!(t.cursor(), (3, 2));
+    }
+
+    /// Regression net for the whole collision class, not only the four protocols that
+    /// exposed it first. A private marker makes these different controls even when the
+    /// final byte happens to match an ANSI cursor/edit/scroll/SGR operation.
+    #[test]
+    fn unsupported_private_csi_controls_never_alias_standard_screen_operations() {
+        let controls = [
+            "\x1b[>2A",
+            "\x1b[>2B",
+            "\x1b[>2C",
+            "\x1b[>2D",
+            "\x1b[>2G",
+            "\x1b[>2`",
+            "\x1b[>2d",
+            "\x1b[>2;2H",
+            "\x1b[>2;2f",
+            "\x1b[>2J",
+            "\x1b[>2K",
+            "\x1b[>2L",
+            "\x1b[>2M",
+            "\x1b[>2P",
+            "\x1b[>2@",
+            "\x1b[>2X",
+            "\x1b[>2S",
+            "\x1b[>2T",
+            "\x1b[>0m",
+            "\x1b[>2b",
+            "\x1b[>3g",
+            "\x1b[>2I",
+            "\x1b[>2Z",
+        ];
+
+        for control in controls {
+            let mut t = term(10, 4);
+            feed(&mut t, "one\r\ntwo\r\nthree\r\nfour");
+            feed(&mut t, "\x1b[2;4H\x1b[3;31m\x1bH");
+            let before_lines = (0..t.rows()).map(|row| line(&t, row)).collect::<Vec<_>>();
+            let before_cursor = t.cursor();
+            let before_pen = t.state.pen;
+            let before_tabs = t.state.tab_stops.clone();
+            let before_history = t.state.screen.scrollback_len();
+
+            feed(&mut t, control);
+
+            assert_eq!(
+                (0..t.rows()).map(|row| line(&t, row)).collect::<Vec<_>>(),
+                before_lines,
+                "{control:?} changed cells"
+            );
+            assert_eq!(t.cursor(), before_cursor, "{control:?} moved the cursor");
+            assert_eq!(t.state.pen, before_pen, "{control:?} changed SGR state");
+            assert_eq!(
+                t.state.tab_stops, before_tabs,
+                "{control:?} changed tab stops"
+            );
+            assert_eq!(
+                t.state.screen.scrollback_len(),
+                before_history,
+                "{control:?} changed history"
+            );
+        }
+    }
+
+    /// `vte` can still dispatch a final byte after its fixed parameter storage
+    /// overflows, marking the sequence `ignore=true`. The final must not execute with a
+    /// truncated/default parameter list — malformed output is not a cursor command.
+    #[test]
+    fn an_overlong_csi_parameter_list_is_ignored_as_a_whole() {
+        let mut t = term(10, 5);
+        feed(&mut t, "\x1b[4;4H");
+        let before = t.cursor();
+        let sequence = format!("\x1b[{}A", "1;".repeat(64));
+        feed(&mut t, &sequence);
+        assert_eq!(t.cursor(), before);
+    }
+
     /// `⌘K` keeps the prompt row and takes everything else — screen and history both.
     #[test]
     fn clearing_keeps_the_caret_row_and_drops_the_rest() {
@@ -3607,21 +3785,18 @@ mod tests {
         assert_eq!(line(&t, 0), "editor");
     }
 
-    /// `clear(1)` sends ED 3 — *erase the saved lines* — ahead of `\x1b[H\x1b[2J`, and
-    /// this terminal ignores it on purpose: `clear` tidies the viewport and the session
-    /// stays scrollable behind it. `⌘K` is the one gesture that drops the buffer, so a
-    /// command cannot throw away output the user has not read. Pinned because the
-    /// difference between the two is a choice, not an oversight.
+    /// The whole `clear(1)` contract: ED 3 drops saved lines, then CUP + ED 2 clears
+    /// the live display. This used to pin the exact opposite behaviour and let the
+    /// terminfo-advertised E3 sequence be ignored without a failing regression test.
     #[test]
-    fn ed_3_leaves_the_saved_lines_alone() {
+    fn clear_sequence_drops_saved_lines_and_clears_the_display() {
         let mut t = term(20, 3);
         feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
-        let saved = t.state.screen.scrollback_len();
-        assert!(saved > 0, "nothing scrolled off");
+        assert!(t.state.screen.scrollback_len() > 0, "nothing scrolled off");
 
         // The whole of what `clear(1)` sends.
         feed(&mut t, "\x1b[3J\x1b[H\x1b[2J");
-        assert_eq!(t.state.screen.scrollback_len(), saved, "`clear` dropped the history");
+        assert_eq!(t.state.screen.scrollback_len(), 0, "`clear` kept saved lines");
         assert_eq!(line(&t, 0), "", "`clear` left the viewport behind");
         assert_eq!(t.cursor(), (0, 0));
     }
@@ -3701,6 +3876,34 @@ mod tests {
         t.set_theme(ember);
         feed(&mut t, "x");
         assert_eq!(t.cell(0, 0).unwrap().fg, ember.fg);
+    }
+
+    #[test]
+    fn a_theme_change_in_the_alternate_screen_reaches_the_parked_primary() {
+        let ember = crate::THEMES
+            .iter()
+            .find(|t| t.key == "ember")
+            .copied()
+            .unwrap();
+        let mut t = term(20, 3);
+        feed(&mut t, "primary");
+        feed(&mut t, "\x1b[?1049h");
+
+        t.set_theme(ember);
+        feed(&mut t, "\x1b[?1049lX");
+
+        assert_eq!(t.cell(0, 0).unwrap().fg, ember.fg);
+        assert_eq!(t.cell(7, 0).unwrap().fg, ember.fg);
+    }
+
+    #[test]
+    fn osc_10_in_the_alternate_screen_reaches_the_parked_primary() {
+        let mut t = term(20, 3);
+        feed(&mut t, "primary\x1b[?1049h");
+        feed(&mut t, "\x1b]10;#123456\x07\x1b[?1049lX");
+
+        assert_eq!(t.cell(0, 0).unwrap().fg, pack(0x12, 0x34, 0x56));
+        assert_eq!(t.cell(7, 0).unwrap().fg, pack(0x12, 0x34, 0x56));
     }
 
     /// The bit has to survive the trip into history, or a theme change would leave the
@@ -3929,6 +4132,21 @@ mod tests {
         assert!(!t.state.bracketed_paste);
         feed(&mut t, "\x1b[?2004h");
         assert!(t.state.bracketed_paste);
+    }
+
+    /// Inherited `cnorm`/`cvvis` use private mode 12, so terminfo and the renderer must
+    /// agree on its effect instead of advertising a cursor state transition we ignore.
+    #[test]
+    fn private_mode_twelve_controls_cursor_blink() {
+        let mut t = term(20, 3);
+        assert_eq!(t.state.cursor_blink, None);
+        feed(&mut t, "\x1b[?12h");
+        assert_eq!(t.state.cursor_blink, Some(true));
+        feed(&mut t, "\x1b[?12l");
+        assert_eq!(t.state.cursor_blink, Some(false));
+
+        feed(&mut t, "\x1b[?12$p");
+        assert_eq!(t.state.reply, b"\x1b[?12;2$y");
     }
 
     #[test]
