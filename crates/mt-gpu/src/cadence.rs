@@ -683,6 +683,37 @@ mod end_to_end {
         assert_eq!(count(true), 1, "bracketed, the user sees the finished screen");
     }
 
+    /// The resize monster from the Codex and Neovim recordings: a TUI clears the old
+    /// layout, then writes the replacement box a few rows at a time. A live-resize
+    /// drawable used to bypass `Pacer::should_render`, so the clear and every partial
+    /// border became a visible frame even though the program held `?2026` throughout.
+    #[test]
+    fn live_resize_holds_the_erase_and_partial_box_until_the_complete_frame() {
+        let (mut term, mut gate, mut pacer) =
+            (Term::new(80, 24), SyncGate::default(), Pacer::new());
+        let mut t = 1.0;
+
+        for (stage, bytes) in [
+            ("erase", "\x1b[?2026h\x1b[2J\x1b[H"),
+            ("old top", "╭────────────────────╮"),
+            ("new top", "\x1b[8;1H╭────────────────────╮"),
+            ("body", "\x1b[9;1H│ complete TUI frame │"),
+            ("bottom", "\x1b[10;1H╰────────────────────╯"),
+        ] {
+            t += TICK;
+            assert!(
+                !tick(&mut term, &mut gate, &mut pacer, t, bytes),
+                "live resize presented the {stage} stage instead of holding it"
+            );
+        }
+
+        t += TICK;
+        assert!(
+            tick(&mut term, &mut gate, &mut pacer, t, "\x1b[?2026l"),
+            "the completed resized frame was not presented at the close"
+        );
+    }
+
     /// A pane outside a block must pay nothing for the mode existing.
     ///
     /// Not a micro-benchmark — the claim is structural. `SyncGate::update` on a clear bit
