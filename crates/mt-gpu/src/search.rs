@@ -383,6 +383,8 @@ pub trait LineSource {
 
 // Only a test double (a bare model value with no `Session` around it) needs this one —
 // every real caller already has a `Session`, and `mt-gpu/tests/seam.rs` holds it so.
+// Hand-kept identical to `impl LineSource for Session` below, method for method — a fix
+// to one (`live_start`'s walk-back, especially) belongs in both.
 #[cfg(test)]
 impl LineSource for mt_core::Term {
     fn cols(&self) -> u16 {
@@ -426,6 +428,9 @@ impl LineSource for mt_core::Term {
 
 /// The production counterpart to the `Term` impl above: the renderer feeds a search its
 /// `Session` directly, never the model inside it.
+///
+/// Hand-kept identical to `impl LineSource for Term` above, method for method — a fix to
+/// one (`live_start`'s walk-back, especially) belongs in both.
 impl LineSource for mt_core::Session {
     fn cols(&self) -> u16 {
         mt_core::GridSource::cols(self)
