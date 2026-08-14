@@ -193,13 +193,20 @@ impl ScrollAnimator {
         true
     }
 
-    /// Collapses the far edge of an invisible interval back to the live-bottom state.
+    /// Collapses an invisible interval back to the live-bottom state.
     /// Returns whether the encoded coordinate changed; the picture does not.
+    ///
+    /// Anywhere inside the interval, not only its far edge. Every encoded position in
+    /// `(0, dead_zone]` draws the same picture, so folding from within it costs no frame.
+    /// An exact test misses whenever output arriving during the glide moves `dead_zone` —
+    /// it is recomputed from the live row count and the scrollback — and the animator then
+    /// rests somewhere that looks bottomed while `is_at_bottom` says otherwise, which
+    /// stops the terminal following its own output until the user scrolls again.
     pub fn normalize_dead_zone(&mut self, dead_zone: f64) -> bool {
         if dead_zone <= EPSILON
             || self.is_animating()
-            || (self.current - dead_zone).abs() > EPSILON
-            || (self.target - dead_zone).abs() > EPSILON
+            || self.current > dead_zone + EPSILON
+            || self.target > dead_zone + EPSILON
         {
             return false;
         }

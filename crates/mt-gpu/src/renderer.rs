@@ -5863,8 +5863,22 @@ impl Renderer {
         self.mark_dirty();
         self.chrome_dirty = true;
         let size = self.win_size();
-        // Not a drag — one geometry change, so it can afford the full pass.
-        self.resize_session(size, false, true);
+        // Not one geometry change: `chrome_wanted` flips whenever the dock band changes
+        // hands — which is every command — and on every alternate-screen transition, so
+        // this runs mid-drag. Forcing the full pass here rewrapped the whole scrollback on
+        // the `setFrameSize:` path and sent a primary child the SIGWINCH the drag exists
+        // to withhold. Same policy as `flush_pty_resize`; the layout just changed, so
+        // `stale` is true by construction.
+        let live = self.live_resizing;
+        let alternate = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.term().is_alternate_screen());
+        let notify = should_notify_child(live, self.pty_resize_pending, true, alternate);
+        self.resize_session(size, live, notify);
+        // A live pass was bounded, so mouse-up still owes the unbounded one. Without this
+        // the grid already matches by then and `should_resize_pty` declines it for good.
+        self.pty_resize_pending = self.pty_resize_pending || live;
         rewrapped
     }
 
