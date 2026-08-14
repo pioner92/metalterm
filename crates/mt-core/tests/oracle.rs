@@ -74,7 +74,26 @@ fn theirs(term: &Crosswords<VoidListener>, col: usize, row: usize) -> String {
     out
 }
 
-fn grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
+/// One mismatching cell, in the same shape `grids_match`'s error string carries.
+struct Mismatch {
+    row: u16,
+    col: u16,
+    ours: String,
+    theirs: String,
+}
+
+impl Mismatch {
+    fn describe(&self) -> String {
+        format!("row {} col {}: наш {:?}, rio {:?}", self.row, self.col, self.ours, self.theirs)
+    }
+}
+
+/// Every mismatching cell in row-major order — not just the first. `grids_match` stopped
+/// at the first, which is right for a single case but wrong for a sweep: a second,
+/// unrelated divergence hiding behind an already-known one in the same grid would never
+/// be seen (fix round 1, Finding 1). Built once here so `grids_match` and the sweep's
+/// classifier walk the identical comparison and can't drift apart from each other.
+fn all_mismatches(bytes: &[u8], cols: u16, rows: u16) -> Vec<Mismatch> {
     let mut ours_term = Term::new(cols, rows);
     ours_term.advance(bytes, 0);
 
@@ -90,18 +109,29 @@ fn grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
     let mut parser = Processor::default();
     parser.advance(&mut theirs_term, bytes);
 
+    let mut mismatches = Vec::new();
     for row in 0..rows {
         for col in 0..cols {
             let a = ours(&ours_term, col, row);
             let b = theirs(&theirs_term, col as usize, row as usize);
             if a != b {
-                return Err(format!(
-                    "row {row} col {col}: наш {a:?}, rio {b:?}"
-                ));
+                mismatches.push(Mismatch { row, col, ours: a, theirs: b });
             }
         }
     }
-    Ok(())
+    mismatches
+}
+
+/// First mismatch only — right for a single hand-built case, where one clear error beats
+/// an exhaustive dump. Built on `all_mismatches` rather than its own walk (below cost:
+/// grids here are at most 4800 cells, microseconds either way) so the early-return
+/// behavior every existing caller relies on can never silently diverge from what the
+/// sweep sees.
+fn grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
+    match all_mismatches(bytes, cols, rows).into_iter().next() {
+        Some(m) => Err(m.describe()),
+        None => Ok(()),
+    }
 }
 
 #[test]
@@ -240,18 +270,28 @@ fn seed_count() -> u64 {
 /// (`crosswords/mod.rs`) special-cases this: `LineClearMode::Right if
 /// self.grid.cursor.should_wrap => return` — a deliberate no-op guard, not an oversight.
 ///
-/// Verdict: design difference, and a genuinely contested one rather than a clean call.
-/// Ghostty's CSI reference documents EL-right as equivalent to ECH for the remaining
-/// columns "including the cursor", i.e. erase — matching mt-core, and matching xterm,
-/// urxvt and alacritty's ORIGINAL behavior (see alacritty#6159). But alacritty's own
-/// maintainers then deliberately reversed that in alacritty#6624 to no-op under
-/// pending-wrap instead, moving toward konsole and toward what rio does today — so the
-/// "preserve" reading is not a defect either, it is the considered position of at least
-/// one reference implementation's current maintainers. mt-core's side of this has no
-/// comment weighing the two — it was not a deliberate choice the way rio's guard is —
-/// but the behavior it produces matches the terminal type it advertises (`TERM=
-/// xterm-256color`). Practical consequence for the adapter: a full-width line redrawn
-/// with `\e[K` at end-of-line leaves one cell different between engines.
+/// Verdict: design difference, genuinely contested — but NOT symmetric on spec grounds,
+/// and an earlier version of this comment implied the wrong direction. Per DEC STD 070
+/// p. 5-141 (quoted by GitHub user j4james on alacritty#6159): printing a character in
+/// the last column doesn't advance the column, it only sets a "last column" flag — the
+/// deferred-wrap state — and EL at that point is specified to erase the character
+/// sitting there. Erasing (mt-core's behavior) is, in j4james's words, "technically the
+/// correct behavior" per the original DEC standard; alacritty maintainer chrisduerr
+/// agreed and named it as likely why xterm does the same. mt-core produces that answer
+/// by accident of a generic `'K'` handler with no comment on the case at all — not by
+/// deliberately following the standard. rio's no-op guard is the deliberate departure:
+/// chrisduerr called erasing "technically correct and likely the simpler
+/// implementation", then still shipped alacritty#6624 to stop doing it, because real
+/// shells lean on `\e[K` to paint a whole line's background — impossible without knowing
+/// the terminal width otherwise — and strict erasure eats the last visible character out
+/// from under that idiom. kitty makes the same deliberate choice (chrisduerr, same
+/// thread: "`\e[0K` is ignored after the last column"); konsole always did. So: mt-core's
+/// answer is the historically spec-conformant one; rio's is a considered,
+/// usability-motivated departure from that spec, shared with two other current terminal
+/// emulators. Neither reading is a defect and "non-blocking" still stands — but on
+/// spec-conformance specifically, mt-core is the conformant side, not rio. Practical
+/// consequence for the adapter: a full-width line redrawn with `\e[K` at end-of-line
+/// leaves one cell different between engines.
 #[test]
 fn erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence() {
     let bytes = "абвгдабвгдабвгдабвгд\x1b[K".as_bytes();
@@ -260,34 +300,63 @@ fn erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence() {
     assert_eq!(err, "row 0 col 19: наш \" \", rio \"д\"");
 }
 
+/// The sweep's fixed grid — named so the signature check below can reference `cols - 1`
+/// instead of a bare `19` that would silently stop matching if this ever changed
+/// (fix round 1, Minor).
+const SWEEP_COLS: u16 = 20;
+const SWEEP_ROWS: u16 = 8;
+
+/// Structural test for the one characterised signature (deferred-wrap `CSI K`, see
+/// `erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence`): last column,
+/// ours erased it, rio didn't. Checks the parsed `Mismatch` fields rather than a
+/// substring of a formatted string (fix round 1, Minor) — a coordinate or value check
+/// can't be fooled by incidental text inside a different divergence's Debug output the
+/// way a substring match could.
+fn is_known_pending_wrap_el_divergence(m: &Mismatch) -> bool {
+    m.col == SWEEP_COLS - 1 && m.ours == " " && m.theirs != " "
+}
+
 #[test]
 fn random_streams_agree() {
-    let mut divergences = Vec::new();
+    // `all_mismatches`, not `grids_match`: a seed can carry more than one mismatching
+    // cell, and `grids_match`'s first-match-only return would let a second, unrelated
+    // divergence hide behind an already-known one in the same grid — invisible to a
+    // classifier built on `grids_match` alone (fix round 1, Finding 1).
+    let mut seeds_diverged = 0u64;
+    let mut unexplained: Vec<String> = Vec::new();
+    let mut known = 0usize;
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
-        if let Err(e) = grids_match(&bytes, 20, 8) {
-            divergences.push(format!("seed {seed}: {e}"));
+        let mismatches = all_mismatches(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        if mismatches.is_empty() {
+            continue;
+        }
+        seeds_diverged += 1;
+        for m in &mismatches {
+            if is_known_pending_wrap_el_divergence(m) {
+                known += 1;
+            } else {
+                unexplained.push(format!("seed {seed}: {}", m.describe()));
+            }
         }
     }
-    // A 2000-seed run of this same sweep found 171 divergences (8.55%), every one
-    // matching the signature above: last column, ours blank. Rather than assert this
-    // sweep empty — which the ruling forbids working around by narrowing `grids_match`
-    // itself — divergences matching the one already-characterised signature are
-    // expected and excluded; anything else is not, and fails loudly with an address.
-    // `grids_match` itself is untouched; only this test's own bookkeeping changed.
-    // "col 19" is this call's `cols - 1` (20 cols below) — keep the two in sync if the
-    // grid size here ever changes, or the filter stops matching the known divergence.
-    let unexplained: Vec<&String> =
-        divergences.iter().filter(|e| !e.contains("col 19: наш \" \", rio ")).collect();
+    // A 2000-seed run of this same sweep, scanned exhaustively (every cell, not just
+    // the first per seed), found 177 mismatching cells across 171 diverging seeds — five
+    // seeds carry more than one (four with two, one with three) — every one matching the
+    // signature above. Rather than assert this sweep empty — which the ruling forbids
+    // working around by narrowing `grids_match` itself — mismatches matching the one
+    // already-characterised signature are expected and excluded; anything else is not,
+    // and fails loudly with seed and coordinate. `all_mismatches` itself does no
+    // filtering; only this test's own bookkeeping does.
     assert!(
         unexplained.is_empty(),
-        "{} unexplained расхождений из {} сидов ({} total, {} matching the known \
+        "{} unexplained mismatch(es) across {} of {} сидов ({} matching the known \
          pending-wrap+EL signature):\n{}",
         unexplained.len(),
+        seeds_diverged,
         seed_count(),
-        divergences.len(),
-        divergences.len() - unexplained.len(),
-        unexplained.iter().take(10).map(|s| s.as_str()).collect::<Vec<_>>().join("\n")
+        known,
+        unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
     );
 }
 

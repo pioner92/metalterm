@@ -46,32 +46,49 @@ because Task 8's fix round predicted this case would diverge and it doesn't; see
    prefix (`crates/mt-core/tests/oracle.rs`,
    `erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence`). **Coordinate:** row 0,
    col 19 (the last column). **Ours:** `" "` (erased). **Rio:** `"д"` (preserved). **Verdict:**
-   design difference, and a contested one rather than a clean call. After printing the 20th
-   width-1 character on a 20-column line, both engines defer the wrap: the cursor stays
-   parked on column 19 (`wrap_pending` / `should_wrap`) rather than advancing, until the next
-   printable character actually arrives. `CSI K` (EL, "erase cursor to end of line") arrives
-   first instead. mt-core's `'K'` handler (`crates/mt-core/src/term.rs`) is generic — it
-   erases unconditionally from `t.col` (still 19, per `print_char`'s deferred-wrap clamp) to
-   `cols()` — so column 19 is erased. rio's `clear_line` (`rio-vt` 0.5.24,
-   `src/crosswords/mod.rs:4377`) special-cases exactly this: `LineClearMode::Right if
-   self.grid.cursor.should_wrap => return` — a deliberate no-op guard, not an oversight.
-   Real terminals disagree with each other here: Ghostty's CSI reference documents EL-right
-   as equivalent to ECH for the remaining columns "including the cursor" (i.e. erase), and
-   that matches xterm, urxvt, and alacritty's *original* behavior
-   ([alacritty#6159](https://github.com/alacritty/alacritty/issues/6159), which reports the
-   erase as a bug) — matching mt-core. But alacritty's own maintainers then deliberately
-   reversed that in
-   [alacritty#6624](https://github.com/alacritty/alacritty/pull/6624) to no-op under a
-   pending wrap instead, moving to agree with konsole and with what rio does today. So
-   "preserve" is not a defect either — it is the considered position of at least one
-   reference implementation's current maintainers, and rio's guard reads as inherited from
-   that lineage (rio's `Crosswords`/`Grid` architecture is closely related to alacritty's).
-   The asymmetry worth naming: rio's behavior is examined and deliberate (a guard with a
-   clear condition); mt-core's is unexamined — the `'K'` handler has no comment weighing this
-   case at all, unlike almost everything else in that file — but the behavior it happens to
-   produce matches the terminal type mt-core advertises (`TERM=xterm-256color`). Practical
-   consequence for the adapter: a full-width line redrawn with `\e[K` at end-of-line leaves
-   one cell different between engines.
+   design difference, genuinely contested — but **not symmetric on spec-conformance grounds**,
+   corrected here after fix round 1 flagged the first version of this entry as implying the
+   wrong direction. After printing the 20th width-1 character on a 20-column line, both
+   engines defer the wrap: the cursor stays parked on column 19 (`wrap_pending` / `should_wrap`)
+   rather than advancing, until the next printable character actually arrives. `CSI K` (EL,
+   "erase cursor to end of line") arrives first instead. mt-core's `'K'` handler
+   (`crates/mt-core/src/term.rs`) is generic — it erases unconditionally from `t.col` (still
+   19, per `print_char`'s deferred-wrap clamp) to `cols()` — so column 19 is erased. rio's
+   `clear_line` (`rio-vt` 0.5.24, `src/crosswords/mod.rs:4377`) special-cases exactly this:
+   `LineClearMode::Right if self.grid.cursor.should_wrap => return` — a deliberate no-op
+   guard, not an oversight.
+   **Which side is spec-conformant, read from the primary source, not inferred:** GitHub user
+   j4james, on [alacritty#6159](https://github.com/alacritty/alacritty/issues/6159): "if you
+   care about the DEC standards, erasing the `+` is technically the correct behavior. Per DEC
+   STD 070, when a character is output on the last column of the page, it doesn't increment
+   the column number — it just sets the 'last column flag' (this is documented on page
+   5-141). Thus if you execute an EL at that point, it would have to erase that character."
+   Alacritty maintainer chrisduerr, same thread: "Yes, this has been my understanding too.
+   Which is likely why XTerm does this," and later, discussing whether to change it: "The
+   current implementation right now seems technically correct and is likely the simpler
+   implementation." **Erasing — mt-core's behavior — is the behavior DEC STD 070 specifies,
+   and matches xterm, urxvt, and alacritty's original implementation.** mt-core arrives at
+   this answer by accident of a generic `'K'` handler with no comment discussing the case at
+   all, not by deliberately following the standard.
+   rio's no-op is the deliberate departure, not the spec-conformant baseline. Despite agreeing
+   erasing was "technically correct," chrisduerr still shipped
+   [alacritty#6624](https://github.com/alacritty/alacritty/pull/6624) to stop doing it: real
+   shells lean on `\e[K` to paint a whole line's background — the issue's OP notes this is the
+   only way to background-fill a line "without knowing the size of the terminal" — and strict
+   DEC-conformant erasure eats the last visible character out from under that idiom. rio's
+   guard reads as inherited from this same considered position (rio's `Crosswords`/`Grid`
+   architecture is closely related to alacritty's, post-#6624). It is not alone: chrisduerr,
+   same thread, on kitty: "Kitty has the most sensible behavior I think. `\e[0K]` is ignored
+   after the last column" — a third independent implementation making the identical deliberate
+   choice. konsole has preserved the character since before this thread existed.
+   **So:** mt-core's answer is the historically spec-conformant one (DEC STD 070, xterm,
+   urxvt, alacritty-before-#6624); rio's is a considered, usability-motivated departure from
+   that spec, shared with kitty and konsole. Neither reading is a defect and "non-blocking"
+   still stands — if anything this strengthens "genuinely contested" rather than weakening it
+   — but a reader should not take rio's deliberateness here as evidence it is the more
+   *correct* side on spec grounds: on that specific axis, mt-core is. Practical consequence
+   for the adapter: a full-width line redrawn with `\e[K` at end-of-line leaves one cell
+   different between engines.
 
 ## Fuzz corpus sweep (Task 9)
 
@@ -80,19 +97,34 @@ letters, Cyrillic `"абвгд"`, SGR 0–37, absolute cursor addressing, EL, CR
 combining marks or grapheme clusters, since those are divergences 1–2 above and re-finding
 them thousands of times would tell us nothing new). 400 ops per seed into a 20×8 grid.
 
-- **Default sweep** (`MT_ORACLE_SEEDS` unset, 64 seeds, `0..64`): **5 of 64 diverged (7.8%)**
-  — seeds 16, 22, 26, 50, 53. All five are divergence 3 above (last column, ours blank, rio
-  keeps the character): `seed 16: row 1 col 19`, `seed 22: row 2 col 19`, `seed 26: row 5 col
-  19`, `seed 50: row 3 col 19`, `seed 53: row 6 col 19`.
-- **Widened sweep** (`MT_ORACLE_SEEDS=2000`, seeds `0..2000`): **171 of 2000 diverged
-  (8.55%)**. Checked programmatically, not by eye: every one of the 171 matches divergence
-  3's exact signature (`col 19`, ours `" "`) — zero outliers, so this sweep found exactly one
-  root cause, not several.
+- **Default sweep** (`MT_ORACLE_SEEDS` unset, 64 seeds, `0..64`): **5 of 64 seeds diverged
+  (7.8%)**, one mismatching cell each — seeds 16, 22, 26, 50, 53. All five are divergence 3
+  above (last column, ours blank, rio keeps the character): `seed 16: row 1 col 19`, `seed 22:
+  row 2 col 19`, `seed 26: row 5 col 19`, `seed 50: row 3 col 19`, `seed 53: row 6 col 19`.
+- **Widened sweep** (`MT_ORACLE_SEEDS=2000`, seeds `0..2000`), **rescanned exhaustively after
+  fix round 1**: **171 of 2000 seeds diverged (8.55%)**, but that undercounts the actual
+  finding, because `grids_match` — what the sweep originally used — returns on the *first*
+  mismatching cell in row-major order per seed. A second, unrelated divergence hiding behind
+  an already-known one in the same grid would have been invisible to the original filter. A
+  full per-cell scan (`all_mismatches`, added in this fix round, walks every cell instead of
+  stopping at the first) over the same 2000 seeds finds **177 mismatching cells**, not 171 —
+  **five seeds carry more than one**: seed 480 (2), seed 505 (2), seed 1015 (2), seed 1219
+  (3), seed 1272 (2). Checked structurally now, not by string-matching a formatted error:
+  every one of the 177 cells matches divergence 3's exact signature (last column, ours a
+  blank space, rio not) — **zero outliers**, confirmed by an exhaustive scan this time, so
+  this sweep still found exactly one root cause, not several — the headline conclusion is
+  unchanged, but the earlier "171" undercounted what was actually there by 6 cells across 5
+  seeds, and the earlier "confirmed... zero outliers... programmatically" claim was not
+  actually exhaustive when it was written (see fix round 1, `task-91011-report.md`).
 - `random_streams_agree` does not assert the sweep empty (that would mean silently narrowing
-  what it looks for, which the harness rules out). It asserts every divergence found matches
-  the one characterised signature above; anything that doesn't fails loudly with seed and
-  coordinate. `grids_match` itself is unmodified — only this test's bookkeeping accounts for
-  a known, already-recorded divergence instead of re-reporting it as new every run.
+  what it looks for, which the harness rules out). It now scans every cell per seed
+  (`all_mismatches`) and asserts every mismatching cell found matches the one characterised
+  signature above via a structural check (`is_known_pending_wrap_el_divergence`, checking
+  parsed row/col/value rather than a substring of a formatted string); anything that doesn't
+  fails loudly with seed and coordinate. `grids_match` — rebuilt on the same full scan,
+  taking only the first result — is unmodified in its external behavior for every other
+  caller; only the sweep's own bookkeeping accounts for a known, already-recorded divergence
+  instead of re-reporting it as new every run.
 
 ## Replies to queries (Task 10)
 
@@ -161,9 +193,14 @@ the viewport, not a claim that scrollback reflow was checked to the same depth.
 
 ## Verdict
 
-**Seeds:** 2000 swept (`MT_ORACLE_SEEDS=2000`), **171 diverged (8.55%)** — all one root
-cause (divergence 3), confirmed to have zero outliers by checking every divergence's
-signature programmatically, not by sampling.
+**Seeds:** 2000 swept (`MT_ORACLE_SEEDS=2000`), **171 of 2000 seeds diverged (8.55%), 177
+mismatching cells total** (five seeds carry more than one — four with 2, one with 3; see
+"Fuzz corpus sweep" above) — all one root cause (divergence 3). Confirmed exhaustively, not
+by sampling: every cell of every seed's grid was scanned (`all_mismatches`, fix round 1 —
+the original 171-seed count came from a per-seed check that stopped at the first mismatching
+cell and could not see a second one hiding behind it), and every one of the 177 mismatching
+cells matches divergence 3's signature by a structural check on its parsed row, column and
+value, not a substring match on formatted text. Zero cells outside that signature.
 
 **Divergences (3 total, all "design difference," none "our defect" or "their defect"
 outright):**
@@ -177,12 +214,17 @@ outright):**
    capability rio brings, not a neutral difference.
 3. `CSI K` (EL) issued while the cursor is in a deferred wrap at the last column
    (`"абвгд"×4 + "\x1b[K"`, row 0 col 19): ours erases the column, rio preserves it. Found
-   by the fuzz sweep, not hand-written. Genuinely contested among real terminals (xterm,
-   urxvt and alacritty *originally* erased, matching ours; konsole and alacritty *after*
-   alacritty#6624 preserve, matching rio) — not a clean call either way. Non-blocking: it is
-   a single-cell cosmetic difference confined to one specific timing window (line filled to
-   the exact width, then `EL` before any other character arrives), not a broad content or
-   addressing defect, and the 2000-seed sweep found no second root cause alongside it.
+   by the fuzz sweep, not hand-written. Genuinely contested among real terminals — but not
+   symmetric on spec grounds: DEC STD 070 p. 5-141 specifies erasing, and xterm, urxvt and
+   alacritty's *original* implementation follow it, matching ours; rio's no-op is a
+   deliberate, usability-motivated departure from that standard, shared with kitty and
+   konsole and with alacritty's own implementation *after* alacritty#6624 deliberately
+   reversed it. Mt-core is the spec-conformant side here, by accident rather than citation;
+   rio is the considered departure. Non-blocking regardless: each occurrence is one or a
+   few mismatching cells confined to one specific timing window (line filled to the exact
+   width, then `EL` before any other character arrives), not a broad content or addressing
+   defect, and an exhaustive scan of the 2000-seed sweep found no second root cause
+   alongside it (177 mismatching cells, all one signature).
 
 **Replies:** DA1 diverges and is explainable (both engines honestly advertise their real
 capabilities — rio has sixel, ours doesn't). DSR status, DSR cursor position, and DECRQM
