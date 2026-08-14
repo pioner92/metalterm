@@ -5,32 +5,44 @@
 //! holds. Tests may still build a `Term` as a `GridSource`/`LineSource` double — they
 //! exercise the renderer, not the model.
 //!
-//! **What ends the scan of a file, and what doesn't:** a `#[cfg(test)]` immediately
-//! followed by `mod ` ends it — that is a trailing test module, which can run thousands
-//! of lines and contain `format!("…{x}…")`, and a brace counter let loose on that would
-//! desync and silently reclassify test lines as production. A `#[cfg(test)]` on anything
-//! else (a single `fn`, `impl`, …) does **not** end the scan: only that one item's span
-//! is skipped — found by counting braces (ignoring `"…"` string contents and `//`
-//! comments so a stray brace in either can't fool it), or by the item's own `;` if it
-//! never opens a brace at all. Scanning resumes right after the item.
+//! **How a `#[cfg(test)]` span is handled:** every one — whether it gates a single item
+//! (a `fn`, an `impl`, …) or a whole `mod` block — is skipped by finding its brace-balanced
+//! extent, and scanning resumes right after it. This is deliberately *not* "a `mod` ends the
+//! file": a file can have a `#[cfg(test)] mod` that is not its last item, with production
+//! code after it and another gated span — possibly another `mod` — after that, and this scan
+//! has to walk the whole chain. It does, because the outer loop just keeps going: there is
+//! no separate "the rest of the file is test code" branch to get wrong.
 //!
-//! This second case used to not exist: any `#[cfg(test)]` ended the scan, full stop. That
-//! was a Critical review finding — `search.rs` gates `impl LineSource for mt_core::Term`
-//! item-by-item, not inside a module, and everything below it up to the real `mod` (the
-//! production `impl LineSource for Session`, `Scan`, `sweep`, `refresh_live`, …) was
-//! invisible to this test. Proven with a planted `mt_core::Term` reference inside
-//! `Scan::sync` that the old scan never saw.
+//! This found two real gaps on the way to here, both Critical review findings against this
+//! file, neither a mistake in the production code it guards:
 //!
-//! **Limitation:** the item-skip counter is not a real parser — raw strings (`r"…"`) and
-//! block comments (`/* … */`) aren't recognised, so a brace inside either would desync
-//! it. None of this codebase's `#[cfg(test)]` items use either today. And a `mod tests`
-//! gated any other way (a differently named `cfg`, or no `#[cfg(test)]` at column zero)
-//! is still invisible to this scan and would pass unguarded — unchanged from before.
+//! 1. The first version ended the scan at the first `#[cfg(test)]`, full stop — blind to
+//!    everything after it. `search.rs` gates `impl LineSource for mt_core::Term`
+//!    item-by-item, not inside a module, and production code sat right after it
+//!    (`impl LineSource for Session`, `Scan`, `sweep`, `refresh_live`, …).
+//! 2. The next version fixed that for single items but still treated any `#[cfg(test)] mod`
+//!    as the permanent end of the file. `variants.rs` gates `mod decay_scale_tests` at line
+//!    218 — not its last item; `FoldRow`, `impl BlockFold`, `impl NewLine`, `impl Keypress`,
+//!    `bezier`, `duration_scale` all follow it, before the file's real trailing `mod tests`.
+//!
+//! **Never silently skip what it cannot parse.** The brace/string/char/raw-string counter
+//! below is not a real parser. If it ever runs off the end of a file without balancing —
+//! which real Rust source should never do, since it always compiles — that is treated as a
+//! test failure naming the file and line, not as "nothing more to see here." An unscannable
+//! region must be looked at by a person, not silently trusted.
+//!
+//! **What the counter recognises**, so a brace, quote or `//` inside one of these can't
+//! confuse it: `"…"` strings (`\`-escaped, including ones that span lines), raw strings
+//! (`r"…"`, `r#"…"#`, any number of `#`s, also spanning lines), `'x'` char literals
+//! (including `'\u{7f}'`, without mistaking a lifetime like `'a` for one), and `//` line
+//! comments. **What it does not recognise:** block comments (`/* … */`). None exist in
+//! either scanned tree today (checked) — if one is ever added inside a gated span, the
+//! failure mode is the loud one above, not a silent miscount.
 
 use std::fs;
 use std::path::Path;
 
-fn production_lines(path: &Path) -> Vec<(usize, String)> {
+fn production_lines(path: &Path) -> Result<Vec<(usize, String)>, String> {
     let text = fs::read_to_string(path).expect("read source");
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
@@ -38,67 +50,131 @@ fn production_lines(path: &Path) -> Vec<(usize, String)> {
     while i < lines.len() {
         let line = lines[i];
         if line.trim_start().starts_with("#[cfg(test)]") {
-            let mut next = i + 1;
-            while next < lines.len() && lines[next].trim().is_empty() {
-                next += 1;
+            match skip_gated_span(&lines, i) {
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
+                None => {
+                    return Err(format!(
+                        "{}:{}: a #[cfg(test)] span never balanced its braces — the scan \
+                         cannot tell what, if anything, follows it here",
+                        path.display(),
+                        i + 1
+                    ));
+                }
             }
-            if next < lines.len() && lines[next].trim_start().starts_with("mod ") {
-                break;
-            }
-            i = skip_gated_item(&lines, i);
-            continue;
         }
         out.push((i + 1, line.to_string()));
         i += 1;
     }
-    out
+    Ok(out)
 }
 
-/// The line past a `#[cfg(test)]`-gated single item, found by tracking brace depth from
-/// `start` (the attribute's own line) onward. `"…"` string contents and `//` comments are
-/// skipped char-by-char so a brace inside either can't end the item early or late; an
-/// item that never opens a brace (`#[cfg(test)] use …;`) ends at its own top-level `;`.
-fn skip_gated_item(lines: &[&str], start: usize) -> usize {
+/// The line past a `#[cfg(test)]`-gated span — a single item or a whole `mod` block, found
+/// the same way either way: by tracking brace depth from `start` (the attribute's own line)
+/// onward until it returns to zero having been opened, or by the span's own top-level `;`
+/// if it never opens a brace at all (`#[cfg(test)] mod foo;`). `None` means the depth never
+/// balanced by EOF; see the module doc comment for why that is a hard failure, not a skip.
+fn skip_gated_span(lines: &[&str], start: usize) -> Option<usize> {
+    enum Mode {
+        Code,
+        Str,
+        RawStr(usize),
+    }
+    let mut mode = Mode::Code;
     let mut depth: i32 = 0;
     let mut opened = false;
-    let mut in_string = false;
     let mut i = start;
     while i < lines.len() {
-        let mut chars = lines[i].chars().peekable();
-        while let Some(c) = chars.next() {
-            if in_string {
-                match c {
-                    '\\' => {
-                        chars.next(); // an escaped quote must not close the string early
-                    }
-                    '"' => in_string = false,
+        let chars: Vec<char> = lines[i].chars().collect();
+        let mut ci = 0;
+        while ci < chars.len() {
+            let c = chars[ci];
+            match mode {
+                Mode::Str => match c {
+                    '\\' => ci += 1, // the escaped char, whatever it is, isn't the close
+                    '"' => mode = Mode::Code,
                     _ => {}
-                }
-                continue;
-            }
-            match c {
-                '"' => in_string = true,
-                '/' if chars.peek() == Some(&'/') => break, // line comment: rest is text
-                '{' => {
-                    depth += 1;
-                    opened = true;
-                }
-                '}' => {
-                    depth -= 1;
-                    if opened && depth == 0 {
-                        return i + 1;
+                },
+                Mode::RawStr(hashes) => {
+                    if c == '"' {
+                        let mut n = 0;
+                        while n < hashes && chars.get(ci + 1 + n) == Some(&'#') {
+                            n += 1;
+                        }
+                        if n == hashes {
+                            ci += n;
+                            mode = Mode::Code;
+                        }
                     }
                 }
-                ';' if !opened && depth == 0 => return i + 1,
-                _ => {}
+                Mode::Code => match c {
+                    '/' if chars.get(ci + 1) == Some(&'/') => break, // rest of line is text
+                    '"' => mode = Mode::Str,
+                    '\'' => {
+                        // A char literal or a lifetime — only the former closes with `'`.
+                        if chars.get(ci + 1) == Some(&'\\') {
+                            // `\u{…}` is the one escape that can hide a brace; every other
+                            // escape (`\n`, `\\`, `\'`, `\0`, …) is a single char, and
+                            // `\xNN` is that plus two hex digits.
+                            let mut j = ci + 2;
+                            if chars.get(j) == Some(&'u') && chars.get(j + 1) == Some(&'{') {
+                                j += 2;
+                                while j < chars.len() && chars[j] != '}' {
+                                    j += 1;
+                                }
+                                if j < chars.len() {
+                                    j += 1;
+                                }
+                            } else if j < chars.len() {
+                                let escaped = chars[j];
+                                j += 1;
+                                if escaped == 'x' {
+                                    j += 2;
+                                }
+                            }
+                            if chars.get(j) == Some(&'\'') {
+                                ci = j;
+                            }
+                            // Else: not actually a char literal (malformed, or this
+                            // heuristic's edge) — leave `ci` alone, the bare `'` is inert.
+                        } else if chars.get(ci + 2) == Some(&'\'') {
+                            ci += 2; // 'x' — one plain character
+                        }
+                        // Else: a lifetime (`'a`, `'static`, `'_`, …) — leave the `'` bare.
+                    }
+                    'r' if matches!(chars.get(ci + 1), Some('"') | Some('#')) => {
+                        let mut n = 0;
+                        let mut j = ci + 1;
+                        while chars.get(j) == Some(&'#') {
+                            n += 1;
+                            j += 1;
+                        }
+                        if chars.get(j) == Some(&'"') {
+                            mode = Mode::RawStr(n);
+                            ci = j;
+                        }
+                    }
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => {
+                        depth -= 1;
+                        if opened && depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    ';' if !opened && depth == 0 => return Some(i + 1),
+                    _ => {}
+                },
             }
+            ci += 1;
         }
         i += 1;
     }
-    // Never balanced — conservatively skip to EOF rather than guess. Hasn't happened for
-    // any item in this codebase; if it ever does, this scan goes blind for the rest of
-    // the file, same failure mode as the old whole-file cutoff, not a new one.
-    lines.len()
+    None
 }
 
 #[test]
@@ -108,13 +184,18 @@ fn production_code_does_not_reach_through_session_into_term() {
     // (`crates/mt-gpu`) as the working directory, so mt-shell is a sibling step up.
     for dir in ["src", "../mt-shell/src"] {
         for entry in walk(dir) {
-            for (line_no, line) in production_lines(&entry) {
-                if line.contains(".term()") || line.contains(".term_mut()") {
-                    offenders.push(format!("{}:{line_no}: {}", entry.display(), line.trim()));
+            match production_lines(&entry) {
+                Ok(lines) => {
+                    for (line_no, line) in lines {
+                        if line.contains(".term()") || line.contains(".term_mut()") {
+                            offenders.push(format!("{}:{line_no}: {}", entry.display(), line.trim()));
+                        }
+                        if line.contains("mt_core::Term") {
+                            offenders.push(format!("{}:{line_no}: {}", entry.display(), line.trim()));
+                        }
+                    }
                 }
-                if line.contains("mt_core::Term") {
-                    offenders.push(format!("{}:{line_no}: {}", entry.display(), line.trim()));
-                }
+                Err(reason) => offenders.push(format!("UNSCANNABLE: {reason}")),
             }
         }
     }
