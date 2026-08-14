@@ -114,6 +114,13 @@ reading the source alone, though the source was read first (`term.rs`'s `csi_dis
 No blocking divergence found in this pass. The one query that would have blocked the
 migration outright — DSR cursor position — agrees.
 
+**Note for the adapter author:** DA1's divergence has a consequence beyond the reply bytes
+themselves. If the adapter runs rio's model, the child is told sixel (`4`) and OSC-52
+clipboard (`52`) exist, where today mt-core stays silent about both. A program that probes
+DA1 and then emits sixel data on the strength of that answer will send bytes into whatever
+metalterm's own renderer does with them — which is a separate question from whether rio's
+*model* parses sixel, and worth checking explicitly rather than assumed from this test.
+
 ## Recorded fixture and reflow (Task 11)
 
 **Recorded frame.** `recorded_frames_agree` replays `crates/mt-shell/tests/fixtures/
@@ -145,6 +152,12 @@ already-wrapped scrollback, not just a narrower viewport on unwrapped lines. **A
 the pass alone: after the resize, both sides show lines `L037`/`L038`/`L039` (the last three
 of the 40 written) each wrapped across three 20-column rows, with row 9 blank — real,
 non-trivial rewrapped content, not two engines agreeing on an empty grid by coincidence.
+**Scope note:** both engines reflow their *whole* scrollback on resize, but the test only
+reads back the 10-row visible viewport after the resize — the rest of the reflowed history
+above it (roughly 110 more rows, by rough count: 40 lines of 51 columns rewrapped at 20
+columns is close to 3 rows per line, plus the trailing empty line, minus the 10 shown) was
+reflowed by both sides but never compared cell-by-cell. Agreement here is evidence about
+the viewport, not a claim that scrollback reflow was checked to the same depth.
 
 ## Verdict
 

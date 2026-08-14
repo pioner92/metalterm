@@ -275,6 +275,8 @@ fn random_streams_agree() {
     // itself — divergences matching the one already-characterised signature are
     // expected and excluded; anything else is not, and fails loudly with an address.
     // `grids_match` itself is untouched; only this test's own bookkeeping changed.
+    // "col 19" is this call's `cols - 1` (20 cols below) — keep the two in sync if the
+    // grid size here ever changes, or the filter stops matching the known divergence.
     let unexplained: Vec<&String> =
         divergences.iter().filter(|e| !e.contains("col 19: наш \" \", rio ")).collect();
     assert!(
