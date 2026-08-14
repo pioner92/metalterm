@@ -8,8 +8,8 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSScreen, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTabbingMode,
+    NSBackingStoreType, NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -359,6 +359,39 @@ fn frame_slot_name(slot: u32) -> String {
     format!("metalterm-window-{slot}")
 }
 
+/// Nudges the three native traffic lights to sit centred in the rendered titlebar band
+/// instead of where AppKit puts them by default. Measured on a live window
+/// (`standardWindowButton:` → `frame()`): each button is 14×14 pt at `x = 9, 32, 55`, `y`
+/// 9 pt below the window's top edge — off centre for this app's band, which system
+/// defaults are not obliged to match since most titlebars are not this short. Warp's own
+/// spacing (screenshot, `S8`) also wants the group 6 pt further from the left edge.
+///
+/// A one-time reposition after window creation is enough: the group is pinned to the
+/// titlebar's top-left corner, which a resize does not move.
+fn reposition_traffic_lights(window: &NSWindow) {
+    const DX: f64 = 6.0;
+    const BUTTON_POINTS: f64 = 14.0;
+    const DEFAULT_TOP_OFFSET: f64 = 9.0;
+    // `TITLEBAR_POINTS` alone undercounts the rendered band: the chrome draws at
+    // `UI_BASE_SCALE` (1.2×) regardless of the user's own zoom, so the rule under the
+    // fill sits at `28 * 1.2 = 33.6 pt`, not 28 — confirmed against a live window, pixel
+    // row by pixel row, not just this arithmetic. A live `ui_zoom` change is not tracked
+    // here; the buttons are positioned once, at window creation.
+    let band_points = mt_gpu::grid::TITLEBAR_POINTS * mt_gpu::grid::UI_BASE_SCALE;
+    let centred_top_offset = (band_points - BUTTON_POINTS) / 2.0;
+    let dy = DEFAULT_TOP_OFFSET - centred_top_offset;
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind) {
+            let origin = button.frame().origin;
+            button.setFrameOrigin(NSPoint::new(origin.x + DX, origin.y + dy));
+        }
+    }
+}
+
 /// Builds a window, and reports whether it took its geometry from a saved frame.
 ///
 /// `remember` is false for a tab: it takes its parent's geometry, so a saved frame of its
@@ -389,6 +422,7 @@ fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retaine
     // The 48 pt titlebar keeps native traffic lights while Metal paints its themed fill;
     // the chrome that sits in it arrives at S8.
     window.setTitlebarAppearsTransparent(true);
+    reposition_traffic_lights(&window);
     window.setTabbingMode(NSWindowTabbingMode::Preferred);
     window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
     window.setMinSize(NSSize::new(400.0, 240.0));
