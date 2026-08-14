@@ -178,19 +178,50 @@ fn a_combining_mark_agrees_and_is_actually_seen() {
 
 /// A real divergence in the marks Finding 1 made visible — not manufactured to satisfy a
 /// prediction. A lone combining accent (above) agrees on both sides; this one doesn't,
-/// because it is past our own documented limit. `MAX_MARKS = 2` (screen.rs): "a base plus
-/// an accent, or Vietnamese base plus tone plus diacritic. Anything past that is dropped."
-/// rio's `Extras::zerowidth` is an unbounded `Vec<char>`. Three stacked accents exceed our
-/// cap, so the third survives only on rio's side.
+/// because it is past our own documented limit. rio's `Extras::zerowidth` is an unbounded
+/// `Vec<char>`, ours is a fixed array, so past the cap the extra mark survives only on
+/// rio's side.
 ///
-/// Verdict: design difference — our fixed 2-mark cap versus rio's unbounded mark storage.
+/// **Moved from three marks to four (B2, 2026-08-14).** The three-mark case used to sit
+/// here and now agrees: `MAX_MARKS` went 2 → 3 because real text needs three — Biblical
+/// Hebrew with cantillation, measured on Genesis 1:1, where two of eighteen bases carry
+/// three marks. The divergence did not vanish, it moved up by one, which is what a cap
+/// does; the test follows it rather than being deleted, since the *shape* — fixed array
+/// against unbounded vector — is unchanged and still worth a witness.
+///
+/// Verdict: design difference — our fixed cap versus rio's unbounded mark storage.
 /// Recorded in `docs/superpowers/plans/oracle-divergences.md`.
 #[test]
 fn marks_past_our_cap_are_a_known_divergence() {
-    let bytes = "e\u{0300}\u{0301}\u{0302}".as_bytes(); // grave + acute + circumflex: 3 marks
-    let err = grids_match(bytes, 20, 6).expect_err("MAX_MARKS = 2 should drop the third accent on our side, not rio's");
-    let expected = format!("row 0 col 0: наш {:?}, rio {:?}", "e\u{0300}\u{0301}", "e\u{0300}\u{0301}\u{0302}");
+    // grave + acute + circumflex + tilde: four marks, one past the cap.
+    let bytes = "e\u{0300}\u{0301}\u{0302}\u{0303}".as_bytes();
+    let err = grids_match(bytes, 20, 6)
+        .expect_err("the cap should drop the fourth accent on our side, not rio's");
+    let expected = format!(
+        "row 0 col 0: наш {:?}, rio {:?}",
+        "e\u{0300}\u{0301}\u{0302}",
+        "e\u{0300}\u{0301}\u{0302}\u{0303}"
+    );
     assert_eq!(err, expected);
+}
+
+/// The other half of the same change, and the one that makes it worth having: three marks
+/// now **agree** with both witnesses, where before we dropped the third.
+#[test]
+fn three_marks_now_agree_with_both_witnesses() {
+    // The cantillated Hebrew base from Genesis 1:1: shin + shin-dot + hiriq + tipeha.
+    let bytes = "\u{05E9}\u{05C1}\u{05B4}\u{0596}".as_bytes();
+    grids_match(bytes, 20, 6).expect("three marks on one base, ours against rio");
+
+    // Asserted against the sequence itself, not merely against each other: two readers that
+    // both fold marks away would be equal and both wrong, which is the exact failure this
+    // file exists to prevent. `wez_cells`'s reading was checked for single marks in A8 and
+    // never for three.
+    let want = "\u{05E9}\u{05C1}\u{05B4}\u{0596}";
+    let wez = wez_cells(bytes, 20, 6);
+    let mine = our_cells(bytes, 20, 6);
+    assert_eq!(mine[0][0], want, "our reader lost a mark");
+    assert_eq!(wez[0][0], want, "wezterm's reader lost a mark");
 }
 
 /// Finding 2: rio defaults `Mode::GRAPHEME_CLUSTER` on (`crosswords/mod.rs:521` in 0.5.24);

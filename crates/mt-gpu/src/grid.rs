@@ -1028,6 +1028,27 @@ fn fill_row(
 
 #[cfg(test)]
 mod tests {
+
+    /// Two constants in two crates that must move together: a cell keeps `MAX_MARKS`
+    /// combining marks, and the atlas keys a cluster of `MAX_CLUSTER_PARTS` = base plus
+    /// those marks. They cannot be one constant — `mt-atlas` rasterises glyphs and knows
+    /// nothing of the terminal model, and importing `mt-core` there would invert the
+    /// layering — so the pairing is asserted here, in the crate that passes one to the
+    /// other (`cell.marks` into `index_for_cluster`, above).
+    ///
+    /// Left unpaired the failure is silent and one-directional: with the atlas smaller, a
+    /// mark is stored in the cell, survives reflow and history, is copied by a selection,
+    /// and is never drawn. The buffer would hold text the screen does not show.
+    #[test]
+    fn the_two_mark_caps_stay_paired() {
+        assert_eq!(
+            mt_atlas::atlas::MAX_CLUSTER_PARTS,
+            mt_core::screen::MAX_MARKS + 1,
+            "the atlas keys base + marks; raising one cap without the other either drops a \
+             stored mark at the glyph or reserves a part nothing can fill"
+        );
+    }
+
     use super::*;
     use mt_atlas::FontSet;
     use mt_core::StaticGrid;

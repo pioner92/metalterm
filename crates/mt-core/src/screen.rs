@@ -30,10 +30,27 @@ pub const ATTR_MASK: u16 = flags::BOLD
 
 /// How many combining marks one cell keeps.
 ///
-/// Two covers what actually occurs — a base plus an accent, or Vietnamese base plus
-/// tone plus diacritic. Anything past that is dropped rather than paid for on every
-/// cell of every grid.
-pub const MAX_MARKS: usize = 2;
+/// **Three, and the number is measured rather than assumed.** This was two, on the
+/// reasoning that "a base plus an accent, or Vietnamese base plus tone plus diacritic"
+/// covers what occurs. Counted over real text, that holds for almost everything —
+/// Vietnamese in NFD, Thai, Arabic with shadda plus fatha, and Hebrew with ordinary
+/// niqqud all peak at two marks on a base. It fails on **Biblical Hebrew with
+/// cantillation**: Genesis 1:1 needs three on two of its eighteen bases (consonant plus
+/// dagesh plus vowel plus accent), and at two the last one was dropped silently. Nothing
+/// measured needs four.
+///
+/// The cost, since it is paid per cell: `Marks` goes 8 → 12 bytes, and the array is
+/// allocated lazily — a session with no combining mark anywhere pays nothing at all, and
+/// one that has any pays 120 KB rather than 80 KB on a 200×50 grid, plus 1.5× on the
+/// history lines that carry marks.
+///
+/// **Paired with `mt_atlas::MAX_CLUSTER_PARTS`, which must stay `MAX_MARKS + 1`.** Raise
+/// this alone and the extra mark is stored but never drawn — the atlas drops it when it
+/// builds the cluster key, which is worse than the cap, because the cell then claims text
+/// the screen does not show. `mt-gpu`'s `the_two_mark_caps_stay_paired` holds the two
+/// together; the crates cannot share the constant, since `mt-atlas` knows nothing of the
+/// terminal model and should not.
+pub const MAX_MARKS: usize = 3;
 
 /// A cell's combining marks. `'\0'` is the empty slot.
 pub type Marks = [char; MAX_MARKS];
@@ -2439,7 +2456,12 @@ mod combining_tests {
         s.add_combining(0, 0, '\u{0302}');
 
         let cell = s.cell(0, 0).unwrap();
-        assert_eq!(cell.marks, ['\u{0323}', '\u{0302}']);
+        // Written as a prefix rather than a whole-array literal: the array is `MAX_MARKS`
+        // wide, and pinning its width here made the constant unmovable for a reason that
+        // has nothing to do with what this test is about — that a second mark stacks after
+        // the first instead of replacing it.
+        assert_eq!(cell.marks[..2], ['\u{0323}', '\u{0302}']);
+        assert!(cell.marks[2..].iter().all(|c| *c == '\0'), "only two were added");
     }
 
     #[test]
@@ -2522,6 +2544,33 @@ mod combining_tests {
         s.put(0, 0, 'e', FG, 0, 0, 100);
         s.add_combining(0, 0, '\u{0301}');
         assert!(s.mark_storage_bytes() > 0);
+    }
+
+    /// What the mark cap costs, in bytes, pinned so a future change to `MAX_MARKS` shows
+    /// up as a number rather than as a slow drift.
+    ///
+    /// The array is allocated lazily and whole: a grid with no combining mark anywhere
+    /// holds zero, and the first mark anywhere costs the entire grid. That is the shape of
+    /// the trade — the common session pays nothing, a session with any marked text pays
+    /// `cols * rows * size_of::<Marks>()`. At the 200×50 the plan measures against, three
+    /// marks is 120 KB where two was 80 KB.
+    #[test]
+    fn the_mark_cap_costs_this_many_bytes() {
+        assert_eq!(size_of::<Marks>(), MAX_MARKS * size_of::<char>());
+        // The per-frame side of the same cost: `SourceCell` is built for every visible
+        // cell each frame, and it carries `Marks` inline. Measured, not derived — `[char; 3]`
+        // is 12 bytes but where the struct lands depends on field order and padding.
+        assert_eq!(size_of::<crate::SourceCell>(), 32, "was 28 at MAX_MARKS = 2");
+
+        let mut s = screen();
+        assert_eq!(s.mark_storage_bytes(), 0, "no marks, no array");
+        s.put(0, 0, 'e', FG, 0, 0, 100);
+        s.add_combining(0, 0, '\u{0301}');
+        assert_eq!(
+            s.mark_storage_bytes(),
+            10 * 3 * size_of::<Marks>(),
+            "one mark allocates the whole grid, and this is what that grid costs"
+        );
     }
 
     #[test]

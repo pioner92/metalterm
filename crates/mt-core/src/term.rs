@@ -2917,6 +2917,83 @@ mod osc_and_mouse_tests {
         assert!(!params.contains(&"4"), "sixel claimed but not implemented: {reply}");
     }
 
+    /// Three combining marks on one base survive, because real text has them.
+    ///
+    /// The cap was two, on the reasoning that a base plus two marks covers what occurs.
+    /// Counted over real text it very nearly does — Vietnamese in NFD, Thai, Arabic with
+    /// shadda plus fatha, and Hebrew with ordinary niqqud all peak at two. **Biblical
+    /// Hebrew with cantillation does not:** Genesis 1:1 needs three on two of its eighteen
+    /// bases, and the third was dropped silently, which is text corruption the user sees.
+    ///
+    /// The word tested is `שִׁ֖` from that verse: shin, then its right dot, then hiriq,
+    /// then the tipeha accent — one base carrying three marks, in the order the file has
+    /// them.
+    #[test]
+    fn three_combining_marks_survive_on_one_base() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "\u{05E9}\u{05C1}\u{05B4}\u{0596}");
+        let cell = t.cell(0, 0).expect("the base landed on the first cell");
+        assert_eq!(cell.ch, '\u{05E9}', "the base is the shin itself");
+        let kept: Vec<char> = cell.marks.iter().copied().filter(|c| *c != '\0').collect();
+        assert_eq!(
+            kept,
+            vec!['\u{05C1}', '\u{05B4}', '\u{0596}'],
+            "a cantillated Hebrew base lost a mark"
+        );
+    }
+
+    /// A third mark has to survive a **rewrap**, which carries marks by a different path
+    /// than the cell writer: `reflow.rs` moves them as `Option<&[Marks]>` into
+    /// `Option<Vec<Marks>>`. Those are `MAX_MARKS`-wide and so they compile whatever the
+    /// cap is — compiling is not surviving, and the tests around them were written when the
+    /// cap was two.
+    #[test]
+    fn a_third_mark_survives_a_rewrap() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "\u{05E9}\u{05C1}\u{05B4}\u{0596}");
+        t.resize(10, 4);
+        let cell = t.cell(0, 0).expect("the base is still on the first cell");
+        let kept: Vec<char> = cell.marks.iter().copied().filter(|c| *c != '\0').collect();
+        assert_eq!(
+            kept,
+            vec!['\u{05C1}', '\u{05B4}', '\u{0596}'],
+            "a rewrap dropped the third mark"
+        );
+    }
+
+    /// And it has to survive the trip into **history**, which is a third path again:
+    /// `HistoryLine.marks` is an `Option<Box<[Marks]>>` built when the line scrolls off.
+    /// The oracle cannot see a loss here — A3 reads history through `write_chars`, which is
+    /// one char per column and carries no marks at all — so this is the only witness.
+    #[test]
+    fn a_third_mark_survives_the_trip_into_history() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "\u{05E9}\u{05C1}\u{05B4}\u{0596}\r\n");
+        for _ in 0..6 {
+            feed(&mut t, "x\r\n");
+        }
+        let oldest = t.line_range().start;
+        let line = t.absolute_line(oldest).expect("the scrolled-off line is still readable");
+        let mut text = String::new();
+        line.write_text(0, 20, &mut text);
+        assert_eq!(
+            text, "\u{05E9}\u{05C1}\u{05B4}\u{0596}",
+            "history dropped a mark the live grid had kept"
+        );
+    }
+
+    /// The cap is still a cap, and the fourth mark still goes. Pinned rather than left
+    /// implicit: "three" is a measured number, not an absence of a limit, and a reader who
+    /// finds the fourth missing should find it named here rather than guess.
+    #[test]
+    fn a_fourth_combining_mark_is_still_dropped() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "e\u{0300}\u{0301}\u{0302}\u{0303}");
+        let cell = t.cell(0, 0).expect("the base landed on the first cell");
+        let kept = cell.marks.iter().filter(|c| **c != '\0').count();
+        assert_eq!(kept, crate::screen::MAX_MARKS, "the cap is MAX_MARKS, whatever it is");
+    }
+
     /// DECRQM's status `0` is defined as **"not recognized"** — xterm's ctlseqs, on
     /// `CSI ? Ps ; Pm $ y`: 0 not recognized, 1 set, 2 reset, 3 permanently set, 4
     /// permanently reset. So a mode this terminal actually acts on may never answer 0: a
