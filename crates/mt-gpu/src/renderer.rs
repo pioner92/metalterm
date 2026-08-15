@@ -11483,10 +11483,30 @@ line {line}"));
             "the regrid truncated scrollback: {history} lines before, {} after",
             renderer.scrollback_lines()
         );
+        // **The failure message carries what a diagnosis needs, because this failed once on
+        // CI and could not be reproduced here.** Four hypotheses were eliminated by
+        // measurement — the runner's font (the cell derives from the point size, not the
+        // face, and CI logged the same 8.40x24.00), its shell (`SHELL=/bin/bash` passes
+        // here), a race in the wait loop above (releasing it at the first byte and dropping
+        // the settle still passes), and parallel contention (3 of 3 green on the full
+        // suite). What is left untested is that the runner has no display at all.
+        //
+        // So the next occurrence has to arrive with its own evidence rather than one
+        // number. Everything printed here was unavailable when this was diagnosed.
+        let context = format!(
+            "shell {:?}, scrollback {:.0} → {:.0}, rows {rows_before} → {}, cols {}, \
+             caret {line} → {}",
+            std::env::var("SHELL").unwrap_or_default(),
+            history,
+            renderer.scrollback_lines(),
+            renderer.layout.rows,
+            renderer.layout.cols,
+            caret_line(&renderer),
+        );
         assert_eq!(
             caret_line(&renderer),
             line,
-            "the regrid moved the line under the caret"
+            "the regrid moved the line under the caret — {context}"
         );
         assert_eq!(
             row_above_caret(&renderer),
