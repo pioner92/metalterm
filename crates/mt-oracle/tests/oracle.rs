@@ -3135,3 +3135,97 @@ fn probe_ghostty_semantic_zones() {
          exactly as A5 restricted the mode axis to engines whose answer moves."
     );
 }
+
+/// Input rows read by `libghostty` — the third witness, in the shape the other two use.
+#[cfg(feature = "ghostty")]
+fn ghostty_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use libghostty_vt::screen::CellSemanticContent;
+    use libghostty_vt::terminal::{Options, Point, PointCoordinate, Terminal};
+
+    let mut term = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
+        .expect("ghostty terminal");
+    term.vt_write(bytes);
+    (0..rows)
+        .map(|row| {
+            (0..cols).any(|col| {
+                term.grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                    .and_then(|r| r.cell())
+                    .and_then(|c| c.semantic_content())
+                    .is_ok_and(|s| s == CellSemanticContent::Input)
+            })
+        })
+        .collect()
+}
+
+/// The `B` axis with two witnesses instead of one — which is what turns it into a gate.
+///
+/// `input_rows_are_a_question_not_a_verdict` says why it could not be gated: `rio` parses
+/// `133;B` and discards it, so wezterm was the only witness, and one witness cannot convict.
+/// `libghostty` is a second, and a *third lineage* — ghostty rather than alacritty's, which
+/// is the property the consensus rule needs and which `alacritty` itself could never supply.
+///
+/// The consensus rule as everywhere: we differ from both while they agree is our bug. The
+/// known shape is kept out of it explicitly — an empty command puts `B` where the prompt
+/// ended, so `input_start` sits on a row with no Input cell for a per-cell reader to find,
+/// and both witnesses miss it for the same structural reason rather than by accident.
+#[cfg(feature = "ghostty")]
+#[test]
+fn input_rows_agree_under_two_witnesses() {
+    let (mut compared, mut mine_total, mut wez_total, mut ghostty_total) = (0u64, 0u64, 0u64, 0u64);
+    let (mut our_bugs, mut witnesses_differ, mut empty_command) = (0u64, 0u64, 0u64);
+    let mut first_bug: Option<String> = None;
+
+    for seed in 0..seed_count() {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let ghostty = ghostty_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let prompt = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS as usize {
+            compared += 1;
+            mine_total += u64::from(mine[row]);
+            wez_total += u64::from(wez[row]);
+            ghostty_total += u64::from(ghostty[row]);
+
+            if wez[row] != ghostty[row] {
+                witnesses_differ += 1;
+                continue;
+            }
+            if mine[row] == wez[row] {
+                continue;
+            }
+            // The characterised shape, excluded structurally rather than sampled.
+            if mine[row] && (prompt[row] || wrapped_into[row]) {
+                empty_command += 1;
+                continue;
+            }
+            our_bugs += 1;
+            if first_bug.is_none() {
+                first_bug = Some(format!(
+                    "seed {seed} row {row}: наш {}, оба эталона {}",
+                    mine[row], wez[row]
+                ));
+            }
+        }
+    }
+
+    eprintln!(
+        "input rows, два свидетеля, {} сидов: строк сравнено {compared}, у нас {mine_total}, \
+         у wezterm {wez_total}, у libghostty {ghostty_total}; наших багов {our_bugs}, \
+         пустых команд {empty_command}, эталоны расходятся между собой {witnesses_differ}",
+        seed_count()
+    );
+
+    // A11's finding, applied: `Output` is libghostty's default, so only `Input` and `Prompt`
+    // carry information. If this reader stopped producing them the sweep would report
+    // agreement over nothing, exactly as A5's deaf engines did.
+    assert!(ghostty_total > 0, "читатель libghostty не увидел ни одной строки ввода");
+    assert!(wez_total > 0, "читатель wezterm не увидел ни одной строки ввода");
+    assert_eq!(
+        our_bugs, 0,
+        "мы расходимся с обоими свидетелями там, где они согласны — первый: {}",
+        first_bug.unwrap_or_default()
+    );
+}
