@@ -208,6 +208,32 @@ struct DeletionCandidate {
     force: bool,
 }
 
+/// Event-integrity counters (C2 of the hardening plan).
+///
+/// **Always compiled, never behind `debug_assertions`.** They are `u64` increments on paths
+/// that are already writing to memory — unmeasurable next to the write itself — and a
+/// counter that exists only in a debug build cannot answer a question about the build the
+/// user is running. The *assertions* over them are the part worth gating.
+///
+/// They exist for a specific failure and not for curiosity. Both defects found on
+/// 2026-08-15 were one producer and two consumers, where one consumer's invalidation went
+/// missing: the dock repainted while the feed's rows did not, and the terminal forgot the
+/// reported edit line while the shell stayed silent. Neither is a conservation failure —
+/// nothing was lost between two points — so counting bytes in against bytes out would have
+/// seen nothing. What catches that class is a relation *across the seam*: cells changed in
+/// this batch, and did the consumer that has to react rebuild?
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Cells whose content was replaced. Counted at every write site, including the four
+    /// that bypass `replace_cell` for their own row bookkeeping.
+    pub cell_writes: u64,
+    /// Transitions of a row from clean to dirty. Not the number of dirty rows — a row
+    /// already dirty does not count again, so this is damage *events*.
+    pub rows_damaged: u64,
+    /// Parser batches begun. The denominator for the two above.
+    pub batches: u64,
+}
+
 /// What a cell blanked by an erase or a scroll inherits from the pen.
 ///
 /// Background alone used to travel here, and both reference engines carry the attributes
@@ -614,6 +640,7 @@ pub struct Screen {
     mode: ScreenMode,
     /// Rows touched since the last `take_dirty_rows`.
     dirty: Vec<bool>,
+    counters: Counters,
     /// Per live row: this row's logical line continues on the next. One byte a row, and
     /// the only thing that can tell an autowrap from a line feed once the write is over.
     wrapped: Vec<bool>,
@@ -657,6 +684,7 @@ impl Screen {
             default_fg,
             mode: ScreenMode::Primary,
             dirty: vec![false; usize::from(rows)],
+            counters: Counters::default(),
             wrapped: vec![false; usize::from(rows)],
             batch_rewrites: Vec::new(),
             batch_mark: vec![0; count],
@@ -675,6 +703,7 @@ impl Screen {
     /// Opens an update. Everything between here and [`Screen::finish_batch`] is one
     /// unit for the repaint test.
     pub fn begin_batch(&mut self) {
+        self.counters.batches += 1;
         self.batch_rewrites.clear();
         self.deletions.clear();
         self.deletion_candidates.clear();
@@ -1182,6 +1211,31 @@ impl Screen {
     }
 
     #[inline]
+    /// Marks one row damaged, counting the clean → dirty transition.
+    ///
+    /// The counter is on the *transition*, not on the call: a row already dirty this batch
+    /// has already had its damage reported, and counting the call would make the number
+    /// grow with how often a redraw happens to revisit the same row.
+    fn touch_row(&mut self, row: u16) {
+        let slot = &mut self.dirty[usize::from(row)];
+        if !*slot {
+            *slot = true;
+            self.counters.rows_damaged += 1;
+        }
+    }
+
+    /// The same for a span, and for the whole screen when `rows` is the full height.
+    fn touch_rows(&mut self, from: u16, to: u16) {
+        for row in from..to.min(self.rows) {
+            self.touch_row(row);
+        }
+    }
+
+    /// Read-only view of the event-integrity counters — see [`Counters`].
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
     fn replace_cell(&mut self, index: usize, row: u16, cell: Cell) {
         let old_occupied = self.cells[index].occupies_row();
         let new_occupied = cell.occupies_row();
@@ -1204,6 +1258,7 @@ impl Screen {
             }
         }
         self.cells[index] = cell;
+        self.counters.cell_writes += 1;
     }
 
     fn recount_row(&mut self, row: u16) {
@@ -1370,7 +1425,7 @@ impl Screen {
         if offset != self.view_offset {
             self.view_offset = offset;
             // Every visible row now shows different content.
-            self.dirty.fill(true);
+            self.touch_rows(0, self.rows);
         }
         self.view_offset
     }
@@ -1573,7 +1628,7 @@ impl Screen {
         let slot = &mut self.marks[index];
         if let Some(free) = slot.iter_mut().find(|c| **c == '\0') {
             *free = mark;
-            self.dirty[usize::from(row)] = true;
+            self.touch_row(row);
         }
     }
 
@@ -1719,7 +1774,7 @@ impl Screen {
         }
 
         if changed_any {
-            self.dirty[usize::from(row)] = true;
+            self.touch_row(row);
         }
     }
 
@@ -1791,7 +1846,7 @@ impl Screen {
         });
         self.clear_side(i);
         self.note_rewrite(i, morph);
-        self.dirty[usize::from(row)] = true;
+        self.touch_row(row);
     }
 
     /// Which animation a write earns, given what was there before.
@@ -1852,7 +1907,7 @@ impl Screen {
             self.clear_side(i);
         }
         if from_col < to {
-            self.dirty[usize::from(row)] = true;
+            self.touch_row(row);
         }
     }
 
@@ -1885,7 +1940,7 @@ impl Screen {
         let row_end = usize::from(bottom) + 1;
         self.row_content.copy_within(row_src..row_end, usize::from(top));
         self.wrapped.copy_within(row_src..row_end, usize::from(top));
-        self.dirty[usize::from(top)..usize::from(top + moved)].fill(true);
+        self.touch_rows(top, top + moved);
         for row in top + moved..=bottom {
             self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
@@ -1913,7 +1968,7 @@ impl Screen {
             .copy_within(row_src..row_end, usize::from(top + n));
         self.wrapped
             .copy_within(row_src..row_end, usize::from(top + n));
-        self.dirty[usize::from(top + n)..=usize::from(bottom)].fill(true);
+        self.touch_rows(top + n, bottom + 1);
         for row in top..top + n {
             self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
@@ -1942,6 +1997,7 @@ impl Screen {
             // and its marks with it, which `clear_marks_range` below would then miss.
             let kept_bg = self.cells[start].bg;
             self.cells[start] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
+            self.counters.cell_writes += 1;
             self.clear_side(start);
         }
         // The lead of this one is the cell that would otherwise land in the last column
@@ -1956,10 +2012,11 @@ impl Screen {
         self.side_copy_within(start..end - n, start + n);
         for i in start..start + n {
             self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
+            self.counters.cell_writes += 1;
         }
         self.clear_side_range(start..start + n);
         self.recount_row(row);
-        self.dirty[usize::from(row)] = true;
+        self.touch_row(row);
     }
 
     /// Deletes `n` cells at `col`, shifting the rest of the row left.
@@ -1987,6 +2044,7 @@ impl Screen {
         {
             let kept_bg = self.cells[tail].bg;
             self.cells[tail] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
+            self.counters.cell_writes += 1;
             self.clear_side(tail);
         }
         for offset in 0..n {
@@ -1997,12 +2055,13 @@ impl Screen {
         self.side_copy_within(start + n..end, start);
         for i in end - n..end {
             self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
+            self.counters.cell_writes += 1;
         }
         self.clear_side_range(end - n..end);
         self.recount_row(row);
         // The row shifted left, so its last column is blank and nothing continues.
         self.set_wrapped(row, false);
-        self.dirty[usize::from(row)] = true;
+        self.touch_row(row);
     }
 
     pub fn clear(&mut self) {
@@ -2011,13 +2070,13 @@ impl Screen {
         self.last_content_row = None;
         self.marks.clear();
         self.marks.shrink_to_fit();
-        self.dirty.fill(true);
+        self.touch_rows(0, self.rows);
     }
 
     /// Rows changed since the last call.
     /// Marks every row dirty. Used when a whole screen is swapped in.
     pub fn mark_all_dirty(&mut self) {
-        self.dirty.fill(true);
+        self.touch_rows(0, self.rows);
     }
 
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {

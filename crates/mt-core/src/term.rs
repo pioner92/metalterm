@@ -3467,6 +3467,42 @@ mod osc_and_mouse_tests {
         assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
     }
 
+    /// C2: the counters count damage *events*, not calls and not dirty rows.
+    ///
+    /// The distinction is the whole point. A redraw that revisits a row it already dirtied
+    /// this batch has not damaged it twice, and a counter that said otherwise would grow
+    /// with how a program happens to paint rather than with what changed. Asserted both
+    /// ways so neither reading can drift: writing the same row again adds writes and no
+    /// damage; touching a second row adds both.
+    #[test]
+    fn damage_counts_transitions_and_writes_count_cells() {
+        let mut t = term(8, 3);
+        t.state.screen.begin_batch();
+        feed(&mut t, "ab");
+        let first = t.state.screen.counters();
+        assert_eq!(first.batches, 1, "one batch was begun");
+        assert!(first.cell_writes >= 2, "two cells were written");
+        assert_eq!(first.rows_damaged, 1, "one row went from clean to dirty");
+
+        feed(&mut t, "\rcd");
+        let same_row = t.state.screen.counters();
+        assert!(
+            same_row.cell_writes > first.cell_writes,
+            "rewriting the row is more cell writes"
+        );
+        assert_eq!(
+            same_row.rows_damaged, first.rows_damaged,
+            "the row was already dirty, so it was not damaged a second time"
+        );
+
+        feed(&mut t, "\r\nef");
+        assert_eq!(
+            t.state.screen.counters().rows_damaged,
+            first.rows_damaged + 1,
+            "a second row is a second damage event"
+        );
+    }
+
     /// B5: a row a scroll exposes carries the pen, so it is underlined across its width.
     ///
     /// Both reference engines do this and we did not — 15096 cells over 2000 seeds, visible
