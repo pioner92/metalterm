@@ -1,4 +1,4 @@
-//! Four engines, one corpus — the comparison the plan's exit criterion needs and did not have.
+//! Five engines, one corpus — the comparison the plan's exit criterion needs and did not have.
 //!
 //! Section 7 of the hardening plan says stream D is finished when "parsing is not last of
 //! five". The five numbers on record (16 / 60 / 337 / 202 / 197 MB/s) came from a harness
@@ -17,19 +17,29 @@
 //!     -- --ignored --nocapture
 //! ```
 //!
-//! **What this can and cannot settle.** It ranks `mt-core` against alacritty, qwertty and rio
-//! on one corpus of build output. It does not reproduce the recorded table — different bytes,
-//! so the absolute figures will not match it and are not meant to. `libghostty` is absent:
-//! it needs a Zig toolchain and an SDK shim to link, which is a fair amount of setup for a
-//! fifth column, and its absence is stated rather than papered over — "not last of five" is
-//! read here as "not last of the four that can be built from a plain cargo checkout", and
-//! the fifth stays an open item.
+//! **What this can and cannot settle.** It ranks all five on one corpus of build output. It
+//! does not reproduce the recorded table — different bytes, so the absolute figures will not
+//! match it and are not meant to; on this corpus `libghostty` is third rather than first.
+//!
+//! **The fifth column needs a toolchain, so it hangs off `--features ghostty`** and the
+//! output names its absence rather than letting four engines read as a complete comparison:
+//!
+//! ```text
+//! # Zig 0.15.2 exactly — `libghostty-vt-sys` 0.2.1 pins ghostty `a887df42`, and 0.16 is
+//! # rejected by its own `requireZig`. 0.15.2 in turn cannot parse the Tahoe SDK and links a
+//! # zero-byte binary in silence, so `xcrun --show-sdk-path` is shimmed to an SDK it can read.
+//! PATH=<shim>:$PATH LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast \
+//!   cargo test --release --manifest-path crates/mt-oracle/Cargo.toml \
+//!   --features ghostty --test throughput -- --ignored --nocapture
+//! ```
 //!
 //! Each engine is driven the way its own API intends, and each is given the same scrollback
-//! depth. Two traps from the engine survey apply and are handled: `qwertty`'s
-//! `max_scrollback` is documented as lines but is **bytes**, so 10 000 there buys a few
-//! hundred lines rather than ten thousand — it is set by bytes to hold a comparable history;
-//! and `--release` is refused loudly, exactly as `mt-core`'s stand refuses it.
+//! depth. Three traps from the engine survey apply and are handled: `qwertty`'s and
+//! `libghostty`'s `max_scrollback` is documented as lines but is **bytes**, so 10 000 there
+//! buys a few hundred lines rather than ten thousand; `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`
+//! is not optional, because this project's release profile sets `debug = 1` for Instruments
+//! and ghostty's `build.rs` reads that as "build Zig in Debug", which is 60x slower and
+//! perfectly plausible-looking; and `--release` is refused loudly, as `mt-core`'s stand does.
 
 use std::time::Instant;
 
@@ -46,6 +56,9 @@ use rio_vt::crosswords::Crosswords;
 use rio_vt::event::{VoidListener as RioListener, WindowId};
 use rio_vt::performer::handler::Processor as RioProcessor;
 
+#[cfg(feature = "ghostty")]
+use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
 const COLS: u16 = 200;
 const ROWS: u16 = 50;
 const LINES: usize = 20_000;
@@ -55,6 +68,10 @@ const SCROLLBACK_LINES: usize = 10_000;
 /// `qwertty` and `libghostty` count scrollback in bytes despite the documentation; a line of
 /// this corpus is about fifty bytes, so this is the byte budget for the same ten thousand.
 const SCROLLBACK_BYTES: usize = SCROLLBACK_LINES * 64;
+/// The same budget for `libghostty`, which charges far more per row than `qwertty` does:
+/// the recorded measurement is ~16 MB for ~9 000 rows, so this is what ten thousand costs.
+#[cfg(feature = "ghostty")]
+const SCROLLBACK_BYTES_GHOSTTY: usize = 20 * 1024 * 1024;
 
 /// Byte-for-byte the corpus of `mt-core/tests/parse_throughput.rs`.
 ///
@@ -187,6 +204,36 @@ fn qwertty(stream: &[u8], chunked: bool) -> f64 {
     })
 }
 
+/// The fifth engine, present only when the `ghostty` feature is on.
+///
+/// **`max_scrollback` is bytes, not lines, whatever the field's own doc comment says.** It
+/// is documented as "maximum number of lines" and it is not: 10 000 buys about 197 rows.
+/// Feeding it the line count would compare two hundred rows of history against ten
+/// thousand and call the result a parser measurement. The recorded trap, and two more —
+/// `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`, because this project's release profile sets
+/// `debug = 1` for Instruments and `build.rs` reads that as "build Zig in Debug", which is
+/// 60x slower; and damage has to be cleared by the consumer or every row reports dirty
+/// forever — live in the `libghostty-build-on-macos-26` note beside the toolchain recipe.
+#[cfg(feature = "ghostty")]
+fn ghostty(stream: &[u8], chunked: bool) -> f64 {
+    best_of(|| {
+        let mut term = GhosttyTerminal::new(GhosttyOptions {
+            cols: COLS,
+            rows: ROWS,
+            max_scrollback: SCROLLBACK_BYTES_GHOSTTY,
+        })
+        .expect("ghostty terminal");
+        if chunked {
+            for chunk in stream.chunks(CHUNK) {
+                term.vt_write(chunk);
+            }
+        } else {
+            term.vt_write(stream);
+        }
+        std::hint::black_box(&term);
+    })
+}
+
 fn rio(stream: &[u8], chunked: bool) -> f64 {
     best_of(|| {
         let mut term = Crosswords::new(
@@ -227,7 +274,7 @@ fn the_corpus_is_the_one_mt_cores_stand_uses() {
 
 #[test]
 #[ignore = "measurement: run with --release, see this file's header"]
-fn four_engines_one_corpus() {
+fn every_engine_on_one_corpus() {
     assert!(
         !cfg!(debug_assertions),
         "this is a debug build and the numbers would be meaningless — rerun with --release"
@@ -245,6 +292,8 @@ fn four_engines_one_corpus() {
         ("alacritty", alacritty(&stream, false), alacritty(&stream, true)),
         ("qwertty", qwertty(&stream, false), qwertty(&stream, true)),
         ("rio-vt", rio(&stream, false), rio(&stream, true)),
+        #[cfg(feature = "ghostty")]
+        ("libghostty", ghostty(&stream, false), ghostty(&stream, true)),
     ] {
         println!(
             "{name:<12} {:>9.1} MB/s {:>11.1} MB/s",
@@ -252,5 +301,10 @@ fn four_engines_one_corpus() {
             megabytes_per_second(n, chunked)
         );
     }
-    println!("\nlibghostty is not here: it needs a Zig toolchain and an SDK shim to link.");
+    #[cfg(not(feature = "ghostty"))]
+    println!(
+        "\nlibghostty is absent — build with `--features ghostty` and a Zig 0.15.2 toolchain \
+         on PATH. Four columns, not five, and the output says so rather than letting a \
+         missing engine read as a complete comparison."
+    );
 }

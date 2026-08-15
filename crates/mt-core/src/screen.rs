@@ -1742,8 +1742,16 @@ impl Screen {
             self.marks[range.clone()].fill(NO_MARKS);
         }
         if !self.links.is_empty() {
-            self.links[range].fill(NO_LINK);
+            self.links[range.clone()].fill(NO_LINK);
         }
+        // The batch marks say "the cell **currently** at this address has already been
+        // counted this batch", so anything that puts different content at the address has to
+        // retire them — a shift leaves the mark of content that has moved away, and a blank
+        // leaves the mark of content that is gone. Without this a program that inserts cells
+        // and then writes over the gap has that write skipped by the dedup, which
+        // under-counts the batch and makes a repaint less likely to be recognised.
+        self.batch_mark[range.clone()].fill(0);
+        self.deletion_mark[range].fill(0);
     }
 
     #[inline]
@@ -1754,6 +1762,19 @@ impl Screen {
         if !self.links.is_empty() {
             self.links.copy_within(src.clone(), dst);
         }
+        // The per-cell batch marks travel too, and the reason is the one `batch_mark` was
+        // added for. It says "this cell's rewrite has already been counted in this batch",
+        // and the count is what `finish_batch` measures against the repaint threshold. Left
+        // behind, the flag describes whichever cell has moved *into* that address: content
+        // rewritten again after a shift is counted twice, or skipped, depending on what was
+        // there — and inflating that count is exactly the failure `batch_mark` exists to
+        // stop (measured at 4819 % of the grid before it went in).
+        //
+        // Cheap where it was not before. Until the row table, every scroll came through
+        // here; now only `ICH` and `DCH` do, so this is two `u32` copies of at most one
+        // row's width on a path a program takes deliberately.
+        self.batch_mark.copy_within(src.clone(), dst);
+        self.deletion_mark.copy_within(src.clone(), dst);
         self.shift_batch_rewrites(src, dst);
     }
 
@@ -3743,6 +3764,56 @@ mod repaint_tests {
                 );
             }
         }
+    }
+
+    /// The per-cell dedup has to describe the cell that is at the address *now*.
+    ///
+    /// `batch_mark` is the reason a program redrawing one region over and over does not
+    /// inflate the rewrite count until it trips the repaint gate — measured at 4819 % of the
+    /// grid before it existed. It is indexed by cell, so anything that moves cells or blanks
+    /// them has to carry or retire it, and until 2026-08-15 `ICH`/`DCH` did neither.
+    ///
+    /// Twenty cells are rewritten, shifted ten columns right, and rewritten again. Every one
+    /// of the forty writes lands on a cell whose current occupant has already been counted
+    /// or has just been blanked, so the honest count is twenty: ten for the cells that were
+    /// shifted away and rewritten at their new home, ten for the blanks that took their
+    /// place. Left stale, the marks make the second pass look like fresh work.
+    #[test]
+    fn a_shift_carries_the_dedup_marks_with_the_cells() {
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for col in 0..20 {
+            s.put(col, 0, 'b', FG, 0, 0, 5000);
+        }
+        let after_first = s.batch_rewrite_count();
+        assert_eq!(after_first, 20, "twenty cells rewritten");
+
+        s.insert_cells(0, 0, 10, Blank::NONE);
+        // Ten of the twenty recorded rewrites follow their cells to columns 10..20; the ten
+        // that named those columns are dropped, because the shift overwrote the cells they
+        // described. That is `shift_batch_rewrites` (B6) and it leaves the count at ten.
+        assert_eq!(s.batch_rewrite_count(), 10, "the shift carried ten and retired ten");
+
+        for col in 0..20 {
+            s.put(col, 0, 'c', FG, 0, 0, 5000);
+        }
+
+        // Columns 10..19 carry the marks that travelled with them, so rewriting them counts
+        // nothing new. Columns 0..9 are the blanks the shift created; their marks were
+        // retired with the content that left, so those ten are fresh work. Leave the marks
+        // behind and the blanks look already-counted: the second pass adds nothing and the
+        // count stays at ten, under-reporting the batch to the repaint gate.
+        assert_eq!(
+            s.batch_rewrite_count(),
+            20,
+            "the shift left the dedup marks behind — rewriting the blanks it created was \
+             skipped as already counted"
+        );
     }
 
     #[test]
