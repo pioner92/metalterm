@@ -5013,6 +5013,14 @@ impl Renderer {
     }
 
     fn rebuild_grid(&mut self) {
+        // Every instance is about to be written, so every slot owes a full upload — and
+        // this is the only place that can say so. `grid_dirty` is one bool and one frame
+        // consumes it, while staleness is per slot: a caller that set the flag alone left
+        // whichever slots had already been drained holding the grid from before the
+        // rebuild, and they kept it until something else marked them. Mouse-up on a window
+        // drag is exactly that caller — the final unbounded rewrap changes every cell —
+        // and `nvim` shimmered at one frame in three until the next scroll.
+        self.slot_dirty.mark_all();
         if self.needs_warm {
             let buckets =
                 Atlas::reachable_buckets(self.layout.pad_x, self.layout.cell_w, self.layout.cols);
@@ -5039,8 +5047,9 @@ impl Renderer {
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
         }
-        // The return is ignored here on purpose: every row is being rebuilt and every
-        // slot is already marked, so there is nothing left for a moved frame to ask for.
+        // The return is ignored here on purpose: every row is being rebuilt and the
+        // `mark_all` above owes every slot all of them, so there is nothing left for a
+        // moved frame to ask for.
         let _ = self.refresh_frames();
         // Before recolouring, not after: `refresh_row_infos` below is what normally
         // updates the match set, and it runs at the *end* of this function. Recolouring
@@ -11893,6 +11902,51 @@ line {line}"));
             renderer.settle_start.is_some(),
             "the release did not arm the settle"
         );
+    }
+
+    /// Mouse-up runs the final *unbounded* rewrap, so every cell on screen can change and
+    /// `rebuild_grid` rebuilds all of them. Staleness is per slot, though, and the release
+    /// only ever set `grid_dirty` — one bool, consumed by one frame. A drag long enough to
+    /// have drained the tracker therefore left the slots it had already filled holding
+    /// mid-drag content, with nothing that would ever ask them for the rest.
+    #[test]
+    fn the_release_of_a_drag_owes_the_rebuilt_grid_to_every_slot() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.rebuild_grid();
+        // Where a drag of more than `FRAMES_IN_FLIGHT` frames leaves the tracker: every
+        // slot has been given the grid as it stood a moment ago.
+        let drain = |renderer: &mut Renderer| {
+            for slot in 0..FRAMES_IN_FLIGHT {
+                renderer.slot_dirty.clear(slot);
+            }
+        };
+        drain(&mut renderer);
+
+        renderer.set_live_resizing(true);
+        renderer.resize(900.0, 700.0, 2.0);
+        renderer.rebuild_grid();
+        drain(&mut renderer);
+
+        // The release, as `viewDidEndLiveResize` delivers it: no further size callback
+        // follows it, so nothing else is going to mark anything.
+        renderer.set_live_resizing(false);
+        renderer.rebuild_grid();
+
+        for slot in 0..FRAMES_IN_FLIGHT {
+            assert_eq!(
+                renderer.slot_dirty.work(slot),
+                SlotWork::Everything,
+                "slot {slot} was left holding the grid from before the release"
+            );
+        }
     }
 
     /// The animation is only worth anything if the old layout actually reaches the GPU:
