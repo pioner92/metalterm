@@ -1767,13 +1767,17 @@ impl Perform for Performer<'_> {
             }
             'K' if standard || private => {
                 let (cols, row, col) = (t.cols(), t.row, t.col);
+                // A pending wrap parks the cursor on the last column, so erasing from it
+                // would eat the character just printed there. Every mainstream engine
+                // starts one column later — see `oracle-divergences.md`, B3.
+                let from = if t.wrap_pending { (col + 1).min(cols) } else { col };
                 match params
                     .iter()
                     .next()
                     .and_then(|p| p.first().copied())
                     .unwrap_or(0)
                 {
-                    0 => t.screen.erase_cells(row, col, cols, bg),
+                    0 => t.screen.erase_cells(row, from, cols, bg),
                     1 => t.screen.erase_cells(row, 0, col + 1, bg),
                     2 => t.screen.erase_cells(row, 0, cols, bg),
                     _ => {}
@@ -3821,21 +3825,22 @@ mod tests {
         );
     }
 
-    /// B3, characterised rather than decided: `CSI K` on the deferred-wrap column.
+    /// B3, decided 2026-08-15: `CSI K` on the deferred-wrap column keeps the character.
     ///
     /// A program fills the row exactly and then erases to end of line. The cursor has not
     /// wrapped yet — DEC STD 070 leaves it on the last column with the wrap deferred — so
-    /// `EL 0` erases *from* that column, and the character just printed disappears. That
-    /// is what this pins, and it is **spec-conformant**: the oracle's 171 divergences from
-    /// `rio` over 2000 seeds all reduce to this one rule.
+    /// reading the spec literally, `EL 0` erases *from* that column and the character just
+    /// printed disappears. We used to do exactly that, and it was the whole of the oracle's
+    /// 171 divergences from `rio` over 2000 seeds.
     ///
-    /// alacritty deviated deliberately in PR #6624 after a user report (#6159); kitty and
-    /// konsole do as they do. So the choice is compatibility versus the standard, it is
-    /// the single largest disagreement we have with a mature engine, and it is **the
-    /// user's to make** — the test says what we do today, not what we should do. See
-    /// `oracle-divergences.md`, B3.
+    /// **We know, and we chose otherwise.** Seven engines start the erase one column later,
+    /// four of them measured directly rather than taken from a mailing list: `rio` and
+    /// `wezterm` through the oracle, Ghostty and Warp through a probe on the shipped builds
+    /// (`oracle-divergences.md`, B3). None of them is careless about the wrap itself — all
+    /// park the cursor on the last column as the spec says, then special-case `EL`. The
+    /// conformance nobody can observe lost to the eaten character everybody can.
     #[test]
-    fn erase_to_end_of_line_takes_the_deferred_wrap_column_with_it() {
+    fn erase_to_end_of_line_spares_the_deferred_wrap_column() {
         let mut t = Term::new(5, 3);
         feed(&mut t, "abcde");
         // The wrap is deferred: still on row 0, still on the last column.
@@ -3844,10 +3849,25 @@ mod tests {
         feed(&mut t, "\x1b[K");
         let row: String = (0..5).map(|c| t.cell(c, 0).map_or(' ', |x| x.ch)).collect();
         assert_eq!(
-            row, "abcd ",
-            "the 'e' the program printed is gone — this is the symptom alacritty#6159 \
-             reported, and mt-core keeps it on purpose"
+            row, "abcde",
+            "the 'e' the program printed survives — the symptom alacritty#6159 reported, \
+             and mt-core no longer has it"
         );
+    }
+
+    /// The other half of B3: without a pending wrap, `EL 0` still erases from the cursor.
+    ///
+    /// Guards the obvious over-correction — sparing the cursor column unconditionally would
+    /// break every ordinary redraw, and no assertion above would notice.
+    #[test]
+    fn erase_to_end_of_line_still_takes_the_cursor_column_mid_row() {
+        let mut t = Term::new(5, 3);
+        feed(&mut t, "abcde\x1b[1;3H");
+        assert!(!t.state.wrap_pending, "cursor was addressed, so no wrap is pending");
+
+        feed(&mut t, "\x1b[K");
+        let row: String = (0..5).map(|c| t.cell(c, 0).map_or(' ', |x| x.ch)).collect();
+        assert_eq!(row, "ab   ", "erase runs from the cursor column inclusive");
     }
 
     #[test]

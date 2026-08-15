@@ -1,0 +1,3 @@
+# GNU screen as the multiplexer stand-in (tmux is not installed): DECSTR, CUD, reverse-video status
+# /opt/homebrew/bin/screen -c /dev/null -S mtcorpus /usr/bin/less /private/tmp/mt-corpus/lines.txt
+part 100 30 screen-status.0.bytes

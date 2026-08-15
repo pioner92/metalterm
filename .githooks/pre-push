@@ -1,0 +1,46 @@
+#!/bin/sh
+# The half of the gate that a hosted runner may not be able to run at all.
+#
+# NOT INSTALLED. Hooks live in `.git/hooks`, which is not version controlled and — this
+# repository keeps its worktrees under `.claude/worktrees/` — is *shared by every
+# worktree*, so installing one from inside a worktree silently changes the main checkout
+# too. Turn it on deliberately, once, from the main checkout:
+#
+#     git config core.hooksPath .githooks
+#
+# and off with `git config --unset core.hooksPath`.
+#
+# ── Why a hook and not just CI ───────────────────────────────────────────────────────
+#
+# Measured on the developer's machine 2026-08-15, all with a GPU and a window server:
+#
+#     render        796 tests   0 skips
+#     shell-unit    157 tests   0 skips
+#     appkit         47 tests   0 skips   (15 declined by the test program on purpose)
+#
+# and with the GPU context made to fail, the same tree gives 155 skips in `render` alone
+# while cargo still exits 0. Whether a hosted runner has a GPU and a window server was not
+# checkable from where this was written — see .github/workflows/gate.yml. This machine
+# provably has both, so the tier runs here whatever the runner turns out to do.
+#
+# `--waive model:other-shell` is the one declared gap: `mt-core` skips one test with `no
+# fish; skipping` on a machine without fish (crates/mt-core/src/pty.rs:1931). It is scoped
+# to that step on purpose — bare `--waive other-shell` would also cover the five `not zsh`
+# sites in mt-gpu's renderer (renderer.rs:8708, 9355, 9508, 9552, 9615), which sit in a
+# step measured at zero skips and must stay measured. Delete the waiver if you install
+# fish; the gate will then hold you to it.
+#
+# To push past a red gate (a spike, a WIP branch): `git push --no-verify`.
+
+set -e
+
+if [ -n "$MT_SKIP_GATE" ]; then
+    echo "pre-push: MT_SKIP_GATE set — the gate did NOT run" >&2
+    exit 0
+fi
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+echo "pre-push: running the full gate. --no-verify skips it; MT_SKIP_GATE=1 says so louder."
+exec cargo xtask gate --waive model:other-shell

@@ -1,0 +1,4 @@
+# pager over a wrapped scrollback, resized, then quit back to the primary screen
+# /bin/sh -c /opt/homebrew/bin/git -c core.pager=cat -c color.ui=always -C /private/tmp/mt-corpus/repo diff; exec /usr/bin/less /private/tmp/mt-corpus/wide.txt
+part 100 30 pager-over-history.0.bytes
+part 64 24 pager-over-history.1.bytes

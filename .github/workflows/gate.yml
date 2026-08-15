@@ -1,0 +1,107 @@
+# The gate, on a hosted runner.
+#
+# ── Read this before changing a `--waive` list ────────────────────────────────────────
+#
+# `cargo xtask gate` fails on a skip that nothing declared. That is the point of it: with
+# the GPU context made to fail on the developer's machine, `cargo test -p mt-gpu --lib`
+# exited **0 in 20 runs out of 20** while 86 tests returned without testing anything, and
+# cargo's own summary read `test result: ok. 726 passed; 0 failed`. A workflow that runs
+# bare `cargo test` and reads the exit code cannot tell that from a healthy run.
+#
+# So `--waive gpu` here does not "allow" anything — it *declares* that this job is known
+# not to execute the GPU tier, and the gate then prints every test that did not run and
+# ends in PARTIAL rather than PASSED. Removing a waiver makes the job red instead of
+# quiet, which is the correct failure. Adding one is a decision about coverage: say why.
+#
+# ── What has NOT been verified ───────────────────────────────────────────────────────
+#
+# Nobody has run this file. It was written without push access, so every statement about
+# what a GitHub-hosted macOS runner can do is a prediction, not a measurement:
+#
+#   * whether `MTLCreateSystemDefaultDevice()` returns a device there (gpu.rs:73)
+#   * whether `xcrun -sdk macosx metal` exists to build the shaders (mt-gpu/build.rs)
+#   * whether a window server session exists for `makeKeyAndOrderFront:`
+#     (mt-shell/tests/common/mod.rs:91)
+#   * whether the runner image is new enough for this tree's AppKit use
+#
+# The `capabilities` job below exists to answer those from the runner itself rather than
+# from anyone's reasoning. **Read its output before trusting the rest of this file** —
+# and see docs/superpowers/plans/2026-08-15-e1-ci-gates.md for what each answer implies.
+
+name: gate
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # A gate that reports a skip cannot also be told to hide backtraces.
+  RUST_BACKTRACE: 1
+
+jobs:
+  # Answers, from the runner, the questions this file had to guess at. Cheap, and it is
+  # the only honest way to learn them without a person watching a screen.
+  capabilities:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: What is this machine
+        run: |
+          set -x
+          sw_vers
+          uname -m
+          echo "SHELL=$SHELL"; ls -l /bin/zsh /bin/bash
+          xcrun --sdk macosx --show-sdk-version || echo "NO macosx SDK"
+          xcrun -sdk macosx metal --version || echo "NO metal compiler — mt-gpu/build.rs cannot run"
+          system_profiler SPDisplaysDataType || true
+          # A window server session is what mt-shell/tests/common/mod.rs:91 needs. There is
+          # no clean probe for it; the `appkit` gate step failing with an AppKit exception
+          # is the real answer, which is why that step is not in the required job below.
+          launchctl print gui/$(id -u) >/dev/null 2>&1 && echo "GUI session: present" || echo "GUI session: ABSENT or unreadable"
+
+  # Everything measured to need no GPU and no window server on the developer's machine:
+  #   seam    1 test,   0 skips
+  #   model   624 tests, 1 skip  (`no fish` — the only reason a waiver appears below)
+  #   app     7 tests,   0 skips
+  #   oracle  28 tests,  0 skips, 13 diagnostic probes under #[ignore]
+  # Those counts are from that machine. If the runner produces different ones the gate
+  # says so instead of passing quietly.
+  #
+  # The waiver is written `model:other-shell`, not `other-shell`. Scoping matters: bare
+  # `other-shell` would also cover the five `not zsh` sites in mt-gpu's renderer
+  # (renderer.rs:8708, 9355, 9508, 9552, 9615), which live in the `render` step — measured
+  # at zero skips, and it should stay that way whether or not this job waives anything.
+  headless:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The oracle carries its own Cargo.lock and is not a workspace member, so its
+          # tree (263 crates, `wezterm-term` from git) is not in the workspace lock and
+          # will not be cached unless it is named.
+          workspaces: |
+            .
+            crates/mt-oracle
+      - name: gate — seam, model, app, oracle
+        run: cargo xtask gate seam model app oracle --waive model:other-shell
+
+  # Metal and AppKit. Split off because whether a hosted runner can do this is exactly the
+  # thing that could not be checked from here. Left un-waived on purpose: if the runner
+  # has no GPU this job goes red and prints the list of tests that did not run, which is
+  # the information wanted. `continue-on-error` keeps that answer from blocking the branch
+  # while it is still unknown — remove it once the `capabilities` job has been read, in
+  # whichever direction the answer points.
+  gui:
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: gate — render, shell-unit, crash-report, appkit
+        run: cargo xtask gate render shell-unit crash-report appkit

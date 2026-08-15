@@ -1,0 +1,3 @@
+# vim in visual-line mode: DECSTBM, ED 2, reverse-video selection, status line
+# /usr/bin/vim -u NONE -i NONE -n /private/tmp/mt-corpus/lines.txt
+part 100 30 vim-open.0.bytes

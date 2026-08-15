@@ -324,8 +324,9 @@ fn seed_count() -> u64 {
 /// (`crosswords/mod.rs`) special-cases this: `LineClearMode::Right if
 /// self.grid.cursor.should_wrap => return` — a deliberate no-op guard, not an oversight.
 ///
-/// Verdict: design difference, genuinely contested — but NOT symmetric on spec grounds,
-/// and an earlier version of this comment implied the wrong direction. Per DEC STD 070
+/// Verdict as of 2026-08-15: **closed — we joined them.** The history below is kept because
+/// it is what the decision was made on, but the divergence itself is gone; this test now
+/// asserts agreement. Per DEC STD 070
 /// p. 5-141 (quoted by GitHub user j4james on alacritty#6159): printing a character in
 /// the last column doesn't advance the column, it only sets a "last column" flag — the
 /// deferred-wrap state — and EL at that point is specified to erase the character
@@ -339,19 +340,23 @@ fn seed_count() -> u64 {
 /// shells lean on `\e[K` to paint a whole line's background — impossible without knowing
 /// the terminal width otherwise — and strict erasure eats the last visible character out
 /// from under that idiom. kitty makes the same deliberate choice (chrisduerr, same
-/// thread: "`\e[0K` is ignored after the last column"); konsole always did. So: mt-core's
-/// answer is the historically spec-conformant one; rio's is a considered,
-/// usability-motivated departure from that spec, shared with two other current terminal
-/// emulators. Neither reading is a defect and "non-blocking" still stands — but on
-/// spec-conformance specifically, mt-core is the conformant side, not rio. Practical
-/// consequence for the adapter: a full-width line redrawn with `\e[K` at end-of-line
-/// leaves one cell different between engines.
+/// thread: "`\e[0K` is ignored after the last column"); konsole always did.
+///
+/// **What settled it (2026-08-15).** The count of engines on the other side reached seven,
+/// and four of those are measured rather than quoted: rio and wezterm through this oracle,
+/// Ghostty and Warp through a probe on the shipped builds — including a control proving all
+/// of them park the cursor on the last column exactly as the spec says, and then special-case
+/// `EL` anyway. So the departure is not carelessness about the wrap, and "we are precise,
+/// they are sloppy" stopped being available as a reading. The conformance nobody can observe
+/// lost to the eaten character everybody can. Full write-up: `oracle-divergences.md`, B3.
 #[test]
-fn erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence() {
+fn erase_to_right_at_the_deferred_wrap_column_now_agrees_with_rio() {
     let bytes = "абвгдабвгдабвгдабвгд\x1b[K".as_bytes();
-    let err = grids_match(bytes, 20, 8)
-        .expect_err("EL during a deferred wrap should erase on our side, no-op on rio's");
-    assert_eq!(err, "row 0 col 19: наш \" \", rio \"д\"");
+    assert_eq!(
+        grids_match(bytes, 20, 8),
+        Ok(()),
+        "EL during a deferred wrap must now be a no-op on both sides"
+    );
 }
 
 /// The sweep's fixed grid — named so the signature check below can reference `cols - 1`

@@ -1,0 +1,35 @@
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 81f3d9e..12a6ebb 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -1,14 +1,14 @@[m
+ line 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[31m-line 01 revised in commit 1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 02 revised in commit 2 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 03 revised in commit 3 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 04 revised in commit 4 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 05 revised in commit 5 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 06 revised in commit 6 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 07 revised in commit 7 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 08 revised in commit 8 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[32m+[m[32mline 01 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 02 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 03 CHANGED yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy[m
+[32m+[m[32mline 04 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 05 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 06 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 07 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 08 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 09 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[31m-line 10 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 10 CHANGED zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz[m
+ line 11 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 12 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 13 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[36m@@ -28,5 +28,5 @@[m [mline 26 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 27 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 28 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 29 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[31m-long-a abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdef[m
+[32m+[m[32mlong-a bcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefg[m
+ long-b ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEF[m

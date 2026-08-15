@@ -1,0 +1,5 @@
+# resize twice inside vim over a wrapped scrollback, then quit back to it
+# /bin/sh -c /opt/homebrew/bin/git -c core.pager=cat -c color.ui=always -C /private/tmp/mt-corpus/repo diff; exec /usr/bin/vim -u NONE -i NONE -n /private/tmp/mt-corpus/lines.txt
+part 100 30 vim-resize.0.bytes
+part 64 20 vim-resize.1.bytes
+part 110 34 vim-resize.2.bytes

@@ -1,0 +1,4 @@
+# resize while primary-screen output is still arriving
+# /opt/homebrew/bin/git -c core.pager=cat -c color.ui=always -C /private/tmp/mt-corpus/repo log -p --stat
+part 100 30 git-log-resize.0.bytes
+part 60 30 git-log-resize.1.bytes
