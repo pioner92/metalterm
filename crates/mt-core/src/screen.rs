@@ -1693,8 +1693,49 @@ impl Screen {
             self.marks.copy_within(src.clone(), dst);
         }
         if !self.links.is_empty() {
-            self.links.copy_within(src, dst);
+            self.links.copy_within(src.clone(), dst);
         }
+        self.shift_batch_rewrites(src, dst);
+    }
+
+    /// Applies a cell move to the rewrite indices recorded during this batch.
+    ///
+    /// `batch_rewrites` holds absolute cell indices and `finish_batch` writes through them
+    /// to revoke animations. Every mover of cells therefore has to carry them, exactly as
+    /// [`Self::shift_deletion_candidates`] carries its own — and until 2026-08-15 none of
+    /// them did, so a batch that printed and then scrolled revoked the animation of cells
+    /// that were never rewritten while the rewritten ones kept theirs. vim prints and
+    /// inserts lines all day.
+    ///
+    /// It lives here, inside the call every cell move already makes, rather than at the
+    /// four move sites: a list of things that must each remember to do something is how
+    /// this went wrong in the first place.
+    ///
+    /// An index follows its content, because the animation belongs to the content and not
+    /// to the position — the same reason a moved cell keeps its `birth_ms`. An index whose
+    /// cell is about to be overwritten by the move is dropped, because that cell is gone.
+    ///
+    /// **`batch_mark` and `deletion_mark` are deliberately not here.** They are per-cell
+    /// dedup marks indexed the same way and they are stale after a move too, but their
+    /// staleness costs a miscount inside one batch, not a wrong pixel; folding them in
+    /// would add two more array copies to every move and change the counters C2 gates on.
+    /// Separate question, separate measurement.
+    fn shift_batch_rewrites(&mut self, src: std::ops::Range<usize>, dst: usize) {
+        if self.batch_rewrites.is_empty() {
+            return;
+        }
+        let span = src.end - src.start;
+        let overwritten = dst..dst + span;
+        let delta = dst as isize - src.start as isize;
+        self.batch_rewrites.retain_mut(|slot| {
+            let i = *slot as usize;
+            if src.contains(&i) {
+                *slot = (i as isize + delta) as u32;
+                true
+            } else {
+                !overwritten.contains(&i)
+            }
+        });
     }
 
     /// Attaches a zero-width character to the cell that already holds a base character.
@@ -3566,25 +3607,22 @@ mod repaint_tests {
         assert_eq!(animated(&s, 0, 0), 0);
     }
 
-    /// **A defect this suite did not have a reproduction for, and it predates the row ring.**
+    /// B6: a batch that printed and then moved the grid revoked the wrong cells.
     ///
     /// `batch_rewrites` stores absolute cell indices, and every mover of cells — a region
-    /// scroll, `scroll_down`, `insert_cells`, `delete_cells` — `copy_within`s the grid
-    /// without shifting them, the way `shift_deletion_candidates` shifts its own. So
-    /// `finish_batch` writes its revocation through stale indices: cells that were not
-    /// rewritten lose their animation and the rewritten ones keep theirs. vim prints and
-    /// inserts lines all day, so this is not a corner.
+    /// scroll, `scroll_down`, `insert_cells`, `delete_cells` — used to `copy_within` the
+    /// grid without shifting them, the way `shift_deletion_candidates` shifts its own. So
+    /// `finish_batch` wrote its revocation through stale indices: cells that were not
+    /// rewritten lost their animation and the rewritten ones kept theirs. vim prints and
+    /// inserts lines all day, so this was not a corner.
     ///
-    /// Measured to predate the ring rather than argued: with `row_base` at zero `normalize`
-    /// returns immediately and the code that runs here is master's, byte for byte — and it
-    /// fails the same way. Nothing else reaches it, because the oracle does not compare
-    /// animation flags and no other batch in this file spans a scroll.
-    ///
-    /// Ignored rather than deleted: it is the reproduction whoever fixes this wants, and
-    /// `cargo xtask gate` counts an ignored test as `INCOMPLETE` rather than as a pass.
+    /// Found while landing the row ring and measured to predate it rather than argued: with
+    /// `row_base` at zero `normalize` returns immediately and the code that ran here was
+    /// master's, byte for byte, and failed identically. Nothing else in the suite reaches
+    /// it, because the oracle does not compare animation flags and no other batch in this
+    /// file spans a scroll — which is why the assertion sweeps the whole grid rather than
+    /// naming a cell.
     #[test]
-    #[ignore = "records a defect that predates the row ring: batch_rewrites is not shifted \
-                when cells move — see the hardening plan, stream B"]
     fn a_repaint_revoked_across_a_ring_turn_lands_on_the_right_cells() {
         let mut s = screen();
         for row in 0..10 {
