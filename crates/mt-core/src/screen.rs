@@ -261,6 +261,19 @@ impl Blank {
             ext,
         }
     }
+
+    /// The background alone — what an **erase** leaves, as against what a **scroll** does.
+    ///
+    /// The boundary is measured, not reasoned (B5, 2026-08-15). Carrying the pen onto every
+    /// blanked cell put us 13296 cells wrong against both reference engines; carrying it
+    /// only onto rows a scroll exposes closes 4564 divergences and costs none. So `EL`,
+    /// `ED`, `ECH`, `ICH` and `DCH` blank with the background and nothing else, while
+    /// `scroll_up`/`scroll_down` hand the pen through whole. Splitting the change in two and
+    /// running the oracle on each half is what located that line — neither half was
+    /// guessable from the other.
+    pub const fn background_only(self) -> Self {
+        Self::bg(self.bg)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1799,7 +1812,7 @@ impl Screen {
 
     /// Blanks `[from_col, to_col)` on a row.
     pub fn erase_cells(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank) {
-        self.erase_cells_inner(row, from_col, to_col, blank, true);
+        self.erase_cells_inner(row, from_col, to_col, blank.background_only(), true);
     }
 
     fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank, decay: bool) {
@@ -1942,7 +1955,7 @@ impl Screen {
         self.cells.copy_within(start..end - n, start + n);
         self.side_copy_within(start..end - n, start + n);
         for i in start..start + n {
-            self.cells[i] = Cell::erased(self.default_fg, blank);
+            self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
         }
         self.clear_side_range(start..start + n);
         self.recount_row(row);
@@ -1983,7 +1996,7 @@ impl Screen {
         self.cells.copy_within(start + n..end, start);
         self.side_copy_within(start + n..end, start);
         for i in end - n..end {
-            self.cells[i] = Cell::erased(self.default_fg, blank);
+            self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
         }
         self.clear_side_range(end - n..end);
         self.recount_row(row);

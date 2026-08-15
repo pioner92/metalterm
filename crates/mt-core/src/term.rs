@@ -94,17 +94,15 @@ impl Pen {
         }
     }
 
-    /// What an erase or a scroll under this pen leaves behind: **the background only**.
+    /// What a blanking operation under this pen leaves behind.
     ///
-    /// B5 proposed carrying the attributes too, on the plan's record that both reference
-    /// engines do. Measured 2026-08-15 and that record is wider than the truth: carrying
-    /// them everywhere an erase reaches took the oracle from 0 of our bugs to **13296**,
-    /// every one of them us underlining a cell where `rio` and `wezterm` agree there is no
-    /// underline. Whatever they carry, they do not carry it here. The type stays because
-    /// the question is open and the plumbing is what a narrower answer needs — see
-    /// `oracle-divergences.md`, B5.
+    /// Carries the attributes as well as the background, and `Screen` decides which of its
+    /// primitives keeps them: a scroll does, an erase does not
+    /// ([`Blank::background_only`]). That split is measured — B5 in
+    /// `oracle-divergences.md` — and it is not the split the plan described, which said the
+    /// reference engines carry attributes onto blanked cells generally.
     fn blank(self, theme: &Theme) -> Blank {
-        Blank::bg(self.resolved(theme).1)
+        Blank::new(self.resolved(theme).1, self.write_attrs(), self.ext)
     }
 
     fn resolved(self, theme: &Theme) -> (u32, u32) {
@@ -3467,6 +3465,66 @@ mod osc_and_mouse_tests {
         let cell = t.state.screen.cell(0, 0).unwrap();
         assert!(cell.flags & flags::UNDERLINE != 0);
         assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
+    }
+
+    /// B5: a row a scroll exposes carries the pen, so it is underlined across its width.
+    ///
+    /// Both reference engines do this and we did not — 15096 cells over 2000 seeds, visible
+    /// to the eye as a scrolled-in line that should be underlined and is blank.
+    #[test]
+    fn a_row_scrolled_in_under_an_underlining_pen_is_underlined() {
+        let mut t = term(8, 3);
+        // Fill the screen so the next line feed has to scroll it.
+        feed(&mut t, "a\r\nb\r\nc");
+        feed(&mut t, "\x1b[4m\r\n");
+        let exposed = t.rows() - 1;
+        for col in 0..t.cols() {
+            let cell = t.state.screen.cell(col, exposed).unwrap();
+            assert!(
+                cell.flags & flags::UNDERLINE != 0,
+                "column {col} of the scrolled-in row lost the pen's underline"
+            );
+        }
+    }
+
+    /// The other side of B5, and the expensive one: an **erase** must not carry the pen.
+    ///
+    /// Carrying it here as well looked like the same rule and cost 13296 cells against both
+    /// engines — every one of them us underlining where `rio` and `wezterm` agree there is
+    /// no underline. The two halves were separated by running the oracle on each alone.
+    /// The pen sets a background as well as an underline on purpose. `Screen::cell` reports
+    /// `None` for a cell with no glyph, no background and no decoration, so erasing under a
+    /// bare underline would leave nothing to look at and the assertion would pass whatever
+    /// the code did. With a background the cell is there — and the two halves of the answer
+    /// are then visible in one place: the background travelled, the underline did not.
+    #[test]
+    fn an_explicit_erase_carries_the_pens_background_but_not_its_underline() {
+        let mut t = term(8, 3);
+        feed(&mut t, "abcdefgh");
+        feed(&mut t, "\x1b[4;41m\x1b[1;1H\x1b[K");
+        for col in 0..t.cols() {
+            let cell = t
+                .state
+                .screen
+                .cell(col, 0)
+                .unwrap_or_else(|| panic!("column {col} kept no background from the erase"));
+            assert_eq!(
+                cell.flags & flags::UNDERLINE,
+                0,
+                "column {col} took an underline from an erase, which no engine does"
+            );
+        }
+    }
+
+    /// A blank inherits presentation, never structure — the guard against the obvious
+    /// over-correction of reusing `ATTR_MASK`, which carries `WIDE`, `WIDE_TRAIL`,
+    /// `CURSOR_CELL` and `DEFAULT_FG` along with the attributes.
+    #[test]
+    fn a_blank_cannot_inherit_a_structural_bit() {
+        let smuggled = flags::WIDE | flags::WIDE_TRAIL | flags::CURSOR_CELL | flags::DEFAULT_FG;
+        let blank = Blank::new(7, smuggled | flags::UNDERLINE, 0);
+        assert_eq!(blank.flags & smuggled, 0, "a structural bit rode along");
+        assert_ne!(blank.flags & flags::UNDERLINE, 0, "the attribute was dropped");
     }
 
     /// `4:0` is off, not a style — so it cannot simply OR the flag in.
