@@ -25,8 +25,54 @@
 //! No criterion, no divan: `mt-core` has no dev-dependencies at all and that is an invariant
 //! of the workspace, not an oversight. Best-of-N over `Instant` is enough here — the signal
 //! sought is tens of percent, not one.
+//!
+//! # What the second test is for, and why D1's own line needed correcting
+//!
+//! A single throughput number says a change helped or hurt; it does not say what to change.
+//! `where_the_time_goes` decomposes the same corpus, and the first run of it moved stream
+//! D's target. The plan's D1 reads "bulk decoding up to the next control sequence instead of
+//! a per-byte step" — but `vte` already does exactly that: `advance_ground` finds the next
+//! ESC with `memchr` and validates the whole printable run as UTF-8 in one call. Measured
+//! against a no-op `Perform` (in a scratch crate, since `vte` cannot be a dev-dependency
+//! here) that scan runs at **465–943 MB/s** on this corpus: the parser is **~2%** of the
+//! time. The decomposition below reaches the same 2% by subtraction, without needing `vte`.
+//!
+//! Where the time went, and where it goes now — 200x50, M3 Max, release:
+//!
+//! | | before, ms of 110 | after, ms of 17 |
+//! | --- | --- | --- |
+//! | 25 000 line feeds | 89.6 (**84%**) | 7.9 (46%) |
+//! | printing 1 045 000 chars | 13.7 (13%) | 8.5 (50%) |
+//! | the parser itself | ~2 (2%) | ~0.7 (4%) |
+//! | whole stream | **10.3 MB/s** | **63.3 MB/s** |
+//!
+//! A line feed cost **~3.7 µs** because a full-screen scroll moved the grid: 49 rows x 200
+//! cells x 20 B = 196 KB per feed, 4.9 GB over the corpus. `bare copy` below is the control
+//! that said this was the move and not some per-cell pass hiding behind it — a plain
+//! `copy_within` on that exact shape cost 3147 ns against the real scroll's 3721, so 85% of
+//! a scroll was already the irreducible `memmove` at ~62 GB/s. Tuning it could not help; only
+//! not moving the cells could, which is the row ring in `screen.rs` (`row_base`). The control
+//! is kept because it is still the thing that says the scroll is no longer paying for a move:
+//! a feed is now 328 ns against a bare copy's 3300.
+//!
+//! Blanking the row the scroll exposes then became the cost, at ~2.7 ns per column, and that
+//! is the whole-row fast path in `erase_cells_inner`. Printing was then what was left, and
+//! that is what D1 turned out to actually mean: a printable run collected and written in one
+//! pass (`TermState::print_run` → `Screen::put_run`) rather than a character at a time,
+//! 11.4 → 8.1 ns a character.
+//!
+//! 8.1 ns is not an arbitrary stopping point — it is the floor an ablation measured before
+//! the change, by cutting `put_ext` down to a bare cell store and finding printing still cost
+//! 8.1 ns. What is left per character is reading the old cell, comparing it, and writing the
+//! new one. Going below it means changing what a cell costs, not how it is reached.
+//!
+//! Keep both tests honest about each other: they are serialised through `STAND`, because two
+//! timing tests running on the same cores measure the other one as well as themselves.
 
 use mt_core::Term;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// The recorded stand: viewport 200×50, 10 000 lines of history.
@@ -35,6 +81,36 @@ const ROWS: u16 = 50;
 const LINES: usize = 20_000;
 const CHUNK: usize = 64 * 1024;
 const RUNS: u32 = 5;
+
+/// Cargo runs the tests in one binary in parallel, and two benchmarks sharing the cores
+/// report each other's contention as their own cost. Held for the whole of each test.
+static STAND: Mutex<()> = Mutex::new(());
+
+/// Counts allocations, because "and the allocation count" is half of what the plan accepts a
+/// stream D change with, and `Instant` cannot see an allocation that is fast.
+///
+/// Global to the process, so it is only read under `STAND` and only around a section that
+/// allocates on one thread.
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// Twenty thousand lines of build output, deterministic and free of any real path.
 ///
@@ -83,13 +159,26 @@ fn best_of<F: FnMut()>(mut run: F) -> f64 {
     best
 }
 
-#[test]
-#[ignore = "measurement: run with --release, see this file's header"]
-fn parser_throughput() {
+/// Allocations made by one pass, not by the best of N — the count is deterministic where the
+/// timing is not, so averaging it would only hide a change that happens on some runs.
+fn allocations_of<F: FnMut()>(mut run: F) -> usize {
+    let before = ALLOCS.load(Ordering::Relaxed);
+    run();
+    ALLOCS.load(Ordering::Relaxed) - before
+}
+
+fn require_release() {
     assert!(
         !cfg!(debug_assertions),
         "this is a debug build and the number would be meaningless — rerun with --release"
     );
+}
+
+#[test]
+#[ignore = "measurement: run with --release, see this file's header"]
+fn parser_throughput() {
+    require_release();
+    let _stand = STAND.lock().unwrap_or_else(|e| e.into_inner());
 
     let stream = build_output();
     println!("corpus {} bytes over {LINES} lines, grid {COLS}x{ROWS}", stream.len());
@@ -98,8 +187,12 @@ fn parser_throughput() {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&stream, 0);
     });
+    let allocations = allocations_of(|| {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(&stream, 0);
+    });
     println!(
-        "whole stream : {:6.1} MB/s   (recorded 2026-08-14: 16 MB/s)",
+        "whole stream : {:6.1} MB/s   (recorded 2026-08-14: 16 MB/s)   {allocations} allocations",
         megabytes_per_second(stream.len(), whole)
     );
 
@@ -113,4 +206,301 @@ fn parser_throughput() {
         "64 KB chunks : {:6.1} MB/s   (recorded 2026-08-14: 17 MB/s)",
         megabytes_per_second(stream.len(), chunked)
     );
+}
+
+/// The same corpus, taken apart, so a change can be aimed instead of guessed at.
+///
+/// Each part is the whole corpus with everything else removed, not an estimate: the line
+/// feeds alone, the printable characters alone, and a bare `copy_within` of the shape a
+/// full-screen scroll moves. They sum to within a few percent of the whole, and what is left
+/// over is the parser — which is how this stand reports `vte`'s share without being able to
+/// name `vte`.
+#[test]
+#[ignore = "measurement: run with --release, see this file's header"]
+fn where_the_time_goes() {
+    require_release();
+    let _stand = STAND.lock().unwrap_or_else(|e| e.into_inner());
+
+    let stream = build_output();
+    let feed_count = stream.iter().filter(|&&b| b == b'\n').count();
+
+    let whole = best_of(|| {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(&stream, 0);
+    });
+
+    // Scrolling alone. Blank rows carry no cells into history, so this isolates the move
+    // and the blanking without the per-line allocation a line with content also pays.
+    let feeds: Vec<u8> = b"\r\n".repeat(feed_count);
+    let feeds_only = best_of(|| {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(&feeds, 0);
+    });
+    let feed_allocations = allocations_of(|| {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(&feeds, 0);
+    });
+
+    // Printing alone: every escape and control byte stripped, so the same characters are
+    // written but the screen only scrolls when a 200-column row fills. Those wraps are still
+    // scrolls, so they are subtracted below rather than left inside the per-character cost —
+    // uncorrected they inflate it from ~13 ns to ~32.
+    let printable = strip_controls(&stream);
+    let wraps = printable.len() / usize::from(COLS);
+    let printing_and_wraps = best_of(|| {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(&printable, 0);
+    });
+    let printing = printing_and_wraps - feeds_only / feed_count as f64 * wraps as f64;
+
+    let bare = bare_scroll_cost(feed_count);
+
+    println!("corpus {} bytes, {} printable, {feed_count} line feeds", stream.len(), printable.len());
+    println!("whole corpus          : {:7.1} ms", whole * 1e3);
+    println!(
+        "  {feed_count} line feeds   : {:7.1} ms  {:5.1}%  = {:6.0} ns each   ({feed_allocations} allocations)",
+        feeds_only * 1e3,
+        feeds_only / whole * 100.0,
+        feeds_only / feed_count as f64 * 1e9
+    );
+    println!(
+        "  {} chars       : {:7.1} ms  {:5.1}%  = {:6.1} ns each   (wraps subtracted)",
+        printable.len(),
+        printing * 1e3,
+        printing / whole * 100.0,
+        printing / printable.len() as f64 * 1e9
+    );
+    println!(
+        "  parser, by subtraction: {:7.1} ms  {:5.1}%",
+        (whole - feeds_only - printing) * 1e3,
+        (whole - feeds_only - printing) / whole * 100.0
+    );
+    println!(
+        "  bare copy_within control: {:5.1} ms  = {:6.0} ns each, {:.0} GB/s of the {:.0} ns scroll",
+        bare * 1e3,
+        bare / feed_count as f64 * 1e9,
+        (usize::from(ROWS) - 1) as f64 * f64::from(COLS) * 20.0 * feed_count as f64 / bare / 1e9,
+        feeds_only / feed_count as f64 * 1e9
+    );
+
+    // Not a threshold on the numbers — a machine under load must not turn this into a red
+    // suite. The one thing asserted is that the decomposition adds up, because a part that
+    // has stopped measuring what it names is how this plan's worst readings happened.
+    let accounted = feeds_only + printing;
+    assert!(
+        accounted < whole * 1.05,
+        "the parts ({:.1} ms) exceed the whole ({:.1} ms) — one of them is measuring \
+         something the whole corpus does not do",
+        accounted * 1e3,
+        whole * 1e3
+    );
+}
+
+/// What the synthetic corpus is worth as a stand-in for the programs people run.
+///
+/// The corpus above is shaped build output, and it was shaped to exercise the thing stream D
+/// was told to optimise. That makes it a fine before/after ruler and a poor witness to what a
+/// terminal actually receives, so this asks the nine recorded pty streams of the E2 corpus
+/// the one question that decides whether D2 — a fast path for CSI parameters — is worth
+/// writing: **how much of a real stream is escape sequences at all?**
+///
+/// The parser cannot cost more than the bytes it parses. On the synthetic corpus escapes are
+/// a twentieth of the stream and the parser measured 4% of the time, so D2's ceiling there is
+/// a fraction of a fraction. A vim redraw is a different shape — addressing and SGR around
+/// every fragment — and if escapes are a third of those bytes then D2 is a different
+/// proposition. This prints both so the decision is made on the number.
+#[test]
+#[ignore = "measurement: run with --release, see this file's header"]
+fn what_a_real_stream_is_made_of() {
+    require_release();
+    let _stand = STAND.lock().unwrap_or_else(|e| e.into_inner());
+
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mt-shell/tests/fixtures");
+    let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in [
+        "claude-welcome",
+        "vim-open",
+        "vim-resize",
+        "nvim-open",
+        "less-page",
+        "pager-over-history",
+        "screen-status",
+        "git-diff",
+        "git-log-resize",
+    ] {
+        let mut joined = Vec::new();
+        for part in 0..4 {
+            let path = dir.join(format!("{name}.{part}.bytes"));
+            match std::fs::read(&path) {
+                Ok(bytes) => joined.extend_from_slice(&bytes),
+                Err(_) => break,
+            }
+        }
+        // `claude-welcome` is stored without a part number.
+        if joined.is_empty() {
+            if let Ok(bytes) = std::fs::read(dir.join(format!("{name}.bytes"))) {
+                joined = bytes;
+            }
+        }
+        assert!(
+            !joined.is_empty(),
+            "{name}: no bytes found — the corpus moved and this measurement is reading nothing, \
+             which is the failure mode that looks like agreement"
+        );
+        streams.push((name.to_string(), joined));
+    }
+
+    println!("{:<20} {:>8} {:>10} {:>10}", "stream", "bytes", "in escapes", "printable");
+    let (mut all_bytes, mut all_escaped) = (0usize, 0usize);
+    for (name, bytes) in &streams {
+        let escaped = bytes_inside_escapes(bytes);
+        all_bytes += bytes.len();
+        all_escaped += escaped;
+        println!(
+            "{name:<20} {:>8} {:>9.1}% {:>9.1}%",
+            bytes.len(),
+            escaped as f64 / bytes.len() as f64 * 100.0,
+            (bytes.len() - escaped) as f64 / bytes.len() as f64 * 100.0,
+        );
+    }
+
+    let synthetic = build_output();
+    let synthetic_escaped = bytes_inside_escapes(&synthetic);
+    println!(
+        "\n{:<20} {:>8} {:>9.1}%",
+        "recorded streams", all_bytes,
+        all_escaped as f64 / all_bytes as f64 * 100.0
+    );
+    println!(
+        "{:<20} {:>8} {:>9.1}%   <- the corpus the before/after numbers are taken on",
+        "synthetic build",
+        synthetic.len(),
+        synthetic_escaped as f64 / synthetic.len() as f64 * 100.0
+    );
+
+    // Throughput on the real streams, replayed to a comparable size.
+    //
+    // All of them into the same 200x50 grid, *not* the geometry each was captured against:
+    // that makes the columns comparable to each other and to the synthetic corpus, at the
+    // cost of not reproducing each capture's own wrapping. These are rough figures for
+    // orientation — the before/after ruler is the synthetic corpus, which is deterministic.
+    println!();
+    for (name, bytes) in &streams {
+        let repeats = (1 << 20) / bytes.len().max(1);
+        let mut stream = Vec::with_capacity(bytes.len() * repeats);
+        for _ in 0..repeats {
+            stream.extend_from_slice(bytes);
+        }
+        let seconds = best_of(|| {
+            let mut term = Term::new(COLS, ROWS);
+            term.advance(&stream, 0);
+        });
+        println!(
+            "{name:<20} {:>8.1} MB/s",
+            megabytes_per_second(stream.len(), seconds)
+        );
+    }
+}
+
+/// Bytes that are part of an escape sequence rather than text, counting the introducer.
+///
+/// Deliberately crude — it walks ESC to a final byte and treats OSC as running to BEL or ST.
+/// It is measuring a proportion to decide whether an optimisation is worth writing, not
+/// parsing anything, and being a few bytes out on a string terminator cannot change that
+/// answer.
+fn bytes_inside_escapes(stream: &[u8]) -> usize {
+    let mut escaped = 0;
+    let mut i = 0;
+    while i < stream.len() {
+        if stream[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let osc = matches!(stream.get(i), Some(b']') | Some(b'P') | Some(b'^') | Some(b'_'));
+        if osc {
+            while i < stream.len() && stream[i] != 0x07 && stream[i] != 0x1b {
+                i += 1;
+            }
+            // The ST is `ESC \`; step over both when that is how it ended.
+            if stream.get(i) == Some(&0x1b) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            while i < stream.len() && !(0x40..=0x7e).contains(&stream[i]) {
+                i += 1;
+            }
+            i += 1;
+        }
+        escaped += i.min(stream.len()) - start;
+    }
+    escaped
+}
+
+/// The corpus with every escape sequence and control byte removed.
+fn strip_controls(stream: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stream.len());
+    let mut i = 0;
+    while i < stream.len() {
+        match stream[i] {
+            0x1b => {
+                // Every escape in this corpus is a CSI, which ends on its final byte.
+                while i < stream.len() && !(0x40..=0x7e).contains(&stream[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b if b >= 0x20 && b != 0x7f => {
+                out.push(b);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// What a full-screen scroll costs if it does nothing but move the cells.
+///
+/// The control that separates "the scroll is a `memmove`" from "the scroll has a per-cell
+/// pass in it". Both are linear in the column count, so the width sweep alone cannot tell
+/// them apart; this can. The stand-in cell must stay 20 bytes like the real one — a `repr(C)`
+/// here pads to 24 and overstates the move by a fifth.
+fn bare_scroll_cost(feed_count: usize) -> f64 {
+    // Never read: only its size and its move cost are the point.
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct CellShape {
+        ch: char,
+        fg: u32,
+        bg: u32,
+        flags: u16,
+        birth_ms: u32,
+        ext: u8,
+        written: bool,
+    }
+    assert_eq!(
+        std::mem::size_of::<CellShape>(),
+        20,
+        "the control has drifted from the real cell and no longer bounds anything"
+    );
+
+    let cols = usize::from(COLS);
+    let rows = usize::from(ROWS);
+    let filled = CellShape { ch: 'x', fg: 1, bg: 2, flags: 3, birth_ms: 4, ext: 5, written: true };
+    let blanked = CellShape { ch: ' ', fg: 1, bg: 0, flags: 0, birth_ms: 0, ext: 0, written: true };
+    let mut grid = vec![filled; cols * rows];
+    let moved = (rows - 1) * cols;
+
+    best_of(|| {
+        for _ in 0..feed_count {
+            grid.copy_within(cols..cols + moved, 0);
+            grid[moved..].fill(blanked);
+            std::hint::black_box(&mut grid);
+        }
+    })
 }
