@@ -696,9 +696,14 @@ pub struct Screen {
     /// field left: 200x50 is 40 KB either way.
     ///
     /// A history line reads back as `0`, which is not a loss of information but the right
-    /// answer: `0` is older than any batch, so `new_rows_ms` can never match it and a row
-    /// that has scrolled off cannot re-animate — which is what the renderer already relies
-    /// on `birth_ms` for. History is settled by definition.
+    /// answer: `0` is the oldest stamp there is, so a row that has scrolled off reads as
+    /// settled and cannot re-animate — which is what the renderer already relies on
+    /// `birth_ms` for. History is settled by definition.
+    ///
+    /// Not, strictly, "no batch can ever match it": `new_rows_ms` is `Clock::time_ms`,
+    /// which is itself `0` until the first millisecond after `start_clock` is out. Nothing
+    /// comes of it — idle parks `new_rows_from` at `u32::MAX`, and a blank leaves the glyph
+    /// pass before the arrival test — but that is a timing accident, not a rule.
     ///
     /// Indexed like `cells` means it travels with them: `side_copy_within` carries it,
     /// `normalize` permutes it, a resize rebuilds it. The same list B6 had to be taught.
@@ -1288,6 +1293,33 @@ impl Screen {
         self.row_content = vec![0; usize::from(rows)];
         self.wrapped = vec![false; usize::from(rows)];
 
+        // **A rewrap resets the timing, and that is a behaviour change worth naming.**
+        // Before D3 `birth_ms` rode inside the cell, so it crossed a rewrap with it and a
+        // morph already in flight carried on from its original birth. Now every cell reads
+        // as settled the moment the buffer is rewrapped, which cuts an in-flight animation
+        // short.
+        //
+        // Left this way on purpose rather than for want of a mechanism: `OutRow::from`
+        // already records where each cell came from — `record_settle` below reads it — so
+        // the timing could be carried through the same origins. What stops it being worth
+        // the two-geometry bookkeeping is that a rewrap is the same content in a different
+        // shape, `EFFECTS` §9 arms the settle for exactly that, and the whole grid is
+        // re-laying out anyway. `resize_dropping` is a different case and does carry it:
+        // there the cells keep their positions, so cutting their animation would be a loss
+        // with nothing taking over.
+        //
+        // **Beside `cells` rather than after the rows are laid down**, which is where this
+        // sat: all three are indexed like `cells`, and leaving them to the end opened a
+        // window in which `cells` already had the new geometry and they still had the old
+        // one's length. `write_reflowed_row` runs inside that window. It touches none of
+        // them today; the first one that did would read the wrong cell on a grid that
+        // shrank and panic on one that grew. No test can see this — the window closes
+        // before the call returns — so it is held by reading `write_reflowed_row`, and
+        // `a_rewrap_settles_every_cell_and_keeps_the_arrays_in_step` says as much.
+        self.birth = vec![0; self.cells.len()];
+        self.batch_mark = vec![0; self.cells.len()];
+        self.deletion_mark = vec![0; self.cells.len()];
+
         // The settle needs where each live cell *was*, in the old live grid's own
         // coordinates. `from` indexes the input rows, whose first `history_len - head`
         // entries were history: those cells were off screen, so they have no previous
@@ -1322,23 +1354,6 @@ impl Screen {
             self.history.pop_front();
         }
 
-        // **A rewrap resets the timing, and that is a behaviour change worth naming.**
-        // Before D3 `birth_ms` rode inside the cell, so it crossed a rewrap with it and a
-        // morph already in flight carried on from its original birth. Now every cell reads
-        // as settled the moment the buffer is rewrapped, which cuts an in-flight animation
-        // short.
-        //
-        // Left this way on purpose rather than for want of a mechanism: `OutRow::from`
-        // already records where each cell came from — `record_settle` above reads it — so
-        // the timing could be carried through the same origins. What stops it being worth
-        // the two-geometry bookkeeping is that a rewrap is the same content in a different
-        // shape, `EFFECTS` §9 arms the settle for exactly that, and the whole grid is
-        // re-laying out anyway. `resize_dropping` is a different case and does carry it:
-        // there the cells keep their positions, so cutting their animation would be a loss
-        // with nothing taking over.
-        self.birth = vec![0; self.cells.len()];
-        self.batch_mark = vec![0; self.cells.len()];
-        self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
         self.batch_rewrites.clear();
         self.dirty = vec![true; usize::from(rows)];
@@ -1663,8 +1678,9 @@ impl Screen {
 
     /// [`Self::link_span`] at a **viewport** position, which is what a click carries.
     ///
-    /// The same history-or-live split `view_cell` makes, kept beside it so the two cannot
-    /// drift: a hyperlink scrolled above the live screen must still answer a click.
+    /// The same history-or-live split [`Self::view_cell_with_birth`] makes, kept beside it
+    /// so the two cannot drift: a hyperlink scrolled above the live screen must still
+    /// answer a click.
     #[must_use]
     pub fn view_link_span(&self, col: u16, row: u16) -> Option<(u16, u16, LinkId)> {
         if col >= self.cols || row >= self.rows {
@@ -1680,12 +1696,14 @@ impl Screen {
     }
 
     /// The cell at a viewport position, reading history for rows scrolled above the
-    /// live screen.
-    /// As [`Self::view_cell`], plus when the cell was written.
+    /// live screen, and when it was written.
     ///
     /// A history line answers `0` — see [`Self::birth`]: settled by definition, and `0` is
     /// what stops a scrolled-off row re-animating.
     fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, u32)> {
+        // One row past the bottom is addressable: a sub-line scroll offset slides the grid
+        // up by part of a cell and needs the row that comes into view underneath. With the
+        // view at the bottom it resolves to nothing, as it should.
         if col >= self.cols || row > self.rows {
             return None;
         }
@@ -1698,24 +1716,6 @@ impl Screen {
         let live_row = row.checked_sub(offset as u16)?;
         let index = self.index(col, live_row)?;
         Some((self.cells[index], self.marks_at(index), self.birth[index]))
-    }
-
-    fn view_cell(&self, col: u16, row: u16) -> Option<(Cell, Marks)> {
-        // One row past the bottom is addressable: a sub-line scroll offset slides the
-        // grid up by part of a cell and needs the row that comes into view underneath.
-        // With the view at the bottom it resolves to nothing, as it should.
-        if col >= self.cols || row > self.rows {
-            return None;
-        }
-        let offset = self.view_offset;
-        if usize::from(row) < offset {
-            let index = self.history.len() - offset + usize::from(row);
-            let line = self.history.get(index)?;
-            return Some((line.cell(col, self.default_fg), line.marks(col)));
-        }
-        let live_row = row.checked_sub(offset as u16)?;
-        let index = self.index(col, live_row)?;
-        Some((self.cells[index], self.marks_at(index)))
     }
 
     // ---- combining marks -------------------------------------------------------
@@ -2447,6 +2447,9 @@ impl Screen {
         self.side_copy_within(start + n..end, start);
         for i in end - n..end {
             self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
+            // `copy_within` does not clear its source, so without this the vacated tail
+            // keeps the birth of the content that shifted off it — see `insert_cells`.
+            self.birth[i] = 0;
             self.counters.cell_writes += 1;
         }
         self.clear_side_range(end - n..end);
@@ -3471,6 +3474,34 @@ mod tests {
         );
     }
 
+    /// A resize carries the timing with the cell it describes.
+    ///
+    /// The other half of D3, and the one the suite was blind to: rebuilding `birth` empty
+    /// here — which the first version of the change did — reddens **none** of the 521 unit
+    /// tests. It was found by a question about animations, not by a gate, so this is the
+    /// gate. Empty means every cell on screen reads as maximally old the instant the window
+    /// changes size, which the renderer takes for "settled" and animates not at all.
+    ///
+    /// The `trail_cut` branch beside it — a pair straddling the new right edge, whose lead
+    /// is erased rather than carried — deliberately reads 0, on `erasing_a_cell_clears_its_birth`'s
+    /// rule.
+    #[test]
+    fn a_resize_carries_the_birth_with_the_cell() {
+        let mut s = screen();
+        let (cols, rows) = (s.cols, s.rows);
+        s.put(1, rows - 1, 'a', FG, 0, 0, 1000);
+
+        // Narrower *and* a row off the top, so the cell lands at an index it did not leave
+        // from: a carry that only worked in place would pass here by accident.
+        s.resize_dropping(cols / 2, rows, 1);
+        let moved = s.cell(1, rows - 2).expect("the row the drop moved it to");
+        assert_eq!(moved.ch, 'a', "the setup did not move the cell");
+        assert_eq!(
+            moved.birth_ms, 1000,
+            "the resize rebuilt the timing empty and aged every cell on screen"
+        );
+    }
+
     /// A cell shifted by `ICH`/`DCH` keeps the birth it was written with.
     ///
     /// The same hole from the other side: the array is indexed by cell, so a shift has to
@@ -3495,6 +3526,29 @@ mod tests {
         // And back the other way.
         s.delete_cells(0, 0, 2, Blank::NONE);
         assert_eq!(s.cell(0, 0).expect("shifted back").birth_ms, 1000);
+
+        // The tail a delete vacates, which is the one place D3 missed. `copy_within` does
+        // not clear its source, so the last column keeps the birth of the cell that slid
+        // off it.
+        //
+        // **Not the row's entrance animation**, which was the first reading of this and is
+        // wrong: `cell_vertex` returns at its zero-size-glyph branch — which is every
+        // space — before it ever reaches `arrived`, so the equality on `newRowsMs` there is
+        // unreachable for a blank. The pass that does read a stale stamp is the background
+        // one: `cell_bg_vertex` takes `ageSeconds(U, ci.birthMs)` with no arrival gate and
+        // no equality at all, so under the `Glow` new-line variant the blank a `DCH` opens
+        // washes as though it had just been written. A wider window than an exact batch
+        // match, reached through one shipped setting rather than the default.
+        let last = s.cols - 1;
+        s.put(last, 0, 'z', FG, 0, 0, 1000);
+        s.delete_cells(0, 0, 1, Blank::NONE);
+        assert_eq!(
+            s.cell(last - 1, 0).expect("shifted left").birth_ms,
+            1000,
+            "the delete re-birthed the cell it moved"
+        );
+        let tail = s.row_start(0) + usize::from(last);
+        assert_eq!(s.birth[tail], 0, "the tail the delete vacated kept a stale birth");
     }
 
     /// The scrollback is 10 000 lines wide multiplied by this number — a 17th byte is 20
@@ -4305,6 +4359,43 @@ mod reflow_screen_tests {
     use super::*;
 
     const FG: u32 = 0xffff_ffff;
+
+    /// A rewrap settles every cell, and leaves the parallel arrays the length of the grid
+    /// they now describe.
+    ///
+    /// The reset is deliberate — the long note beside it in `reflow` says why — but
+    /// "deliberate" and "still true" are different questions, and nothing was asking the
+    /// second one. A live birth surviving a rewrap re-animates text nobody touched.
+    /// Injection: `vec![1; …]` in place of the reset reddens this test and **only** this
+    /// test, out of 523.
+    ///
+    /// **What this does not witness is the order the three arrays are rebuilt in.** Moving
+    /// them back to after the rows are laid down — reopening the window in which `cells`
+    /// already has the new geometry while they still have the old one's length — leaves
+    /// all 523 green: both orders end with the same lengths and the same zeros, and the
+    /// window is not observable from outside the call. That ordering rests on reading
+    /// `write_reflowed_row`, not on this test.
+    #[test]
+    fn a_rewrap_settles_every_cell_and_keeps_the_arrays_in_step() {
+        let mut s = Screen::new(10, 4, FG);
+        s.write_row(0, "abcdefghij", 1000);
+        s.set_wrapped(0, true);
+        s.write_row(1, "klm", 1000);
+        assert!(s.birth.iter().any(|&b| b != 0), "the setup wrote no birth to lose");
+
+        // Narrower, so the grid it rebuilds is a different size from the one it left.
+        s.reflow(5, 4, (0, 1), None, 0);
+
+        assert_eq!(
+            s.birth.len(),
+            s.cells.len(),
+            "the rewrap left the timing array out of step with the cells"
+        );
+        assert!(
+            s.birth.iter().all(|&b| b == 0),
+            "a rewrap settles the buffer; a live birth here re-animates untouched text"
+        );
+    }
 
     fn line(s: &Screen, row: u16) -> String {
         (0..s.cols())
