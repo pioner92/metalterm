@@ -17,6 +17,17 @@ publish = false
 # comment in `src/lib.rs`. Every value above is spelled out because a crate that is not a
 # member cannot inherit `version.workspace = true` and friends.
 
+[features]
+# Off by default: a plain `cargo test` here must not demand a Zig toolchain.
+ghostty = ["dep:libghostty-vt"]
+
+# The fifth column of the throughput stand. Needs Zig to build — `libghostty-vt-sys` 0.2.1
+# pins ghostty `a887df42`, which requires Zig **exactly** 0.15.2 — so it hangs off a feature
+# and the stand names its absence rather than quietly reporting four engines as five. Cargo
+# does not allow an optional dev-dependency, which is why it sits here.
+[dependencies]
+libghostty-vt = { version = "=0.2.1", optional = true }
+
 [dev-dependencies]
 mt-core = { path = "../mt-core" }
 # The oracles. Two independent lineages: `rio-vt` carries alacritty's architecture, so it
