@@ -141,14 +141,14 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mt-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mt-shell",
 ]
 
 [[package]]
 name = "mt-atlas"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-foundation",
  "core-graphics",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "mt-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "unicode-width",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "mt-gpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mt-atlas",
  "mt-core",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "mt-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mt-atlas",
  "mt-core",
@@ -435,4 +435,4 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
