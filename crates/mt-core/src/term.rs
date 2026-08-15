@@ -3821,6 +3821,35 @@ mod tests {
         );
     }
 
+    /// B3, characterised rather than decided: `CSI K` on the deferred-wrap column.
+    ///
+    /// A program fills the row exactly and then erases to end of line. The cursor has not
+    /// wrapped yet — DEC STD 070 leaves it on the last column with the wrap deferred — so
+    /// `EL 0` erases *from* that column, and the character just printed disappears. That
+    /// is what this pins, and it is **spec-conformant**: the oracle's 171 divergences from
+    /// `rio` over 2000 seeds all reduce to this one rule.
+    ///
+    /// alacritty deviated deliberately in PR #6624 after a user report (#6159); kitty and
+    /// konsole do as they do. So the choice is compatibility versus the standard, it is
+    /// the single largest disagreement we have with a mature engine, and it is **the
+    /// user's to make** — the test says what we do today, not what we should do. See
+    /// `oracle-divergences.md`, B3.
+    #[test]
+    fn erase_to_end_of_line_takes_the_deferred_wrap_column_with_it() {
+        let mut t = Term::new(5, 3);
+        feed(&mut t, "abcde");
+        // The wrap is deferred: still on row 0, still on the last column.
+        assert_eq!((t.state.col, t.state.row), (4, 0));
+
+        feed(&mut t, "\x1b[K");
+        let row: String = (0..5).map(|c| t.cell(c, 0).map_or(' ', |x| x.ch)).collect();
+        assert_eq!(
+            row, "abcd ",
+            "the 'e' the program printed is gone — this is the symptom alacritty#6159 \
+             reported, and mt-core keeps it on purpose"
+        );
+    }
+
     #[test]
     fn backspace_over_a_pending_wrap_stays_on_the_row() {
         let mut t = term(5, 3);
