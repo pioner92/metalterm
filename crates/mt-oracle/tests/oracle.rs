@@ -939,7 +939,8 @@ fn attributes_agree_under_the_consensus_rule() {
                     continue;
                 }
                 ours_against_both.push(format!(
-                    "seed {seed} row {row} col {col}:\n  наш       {mine:?}\n  оба они   {rio:?}"
+                    "seed {seed} row {row} col {col} текст {:?}:\n  наш       {mine:?}\n  оба они   {rio:?}",
+                    ours(&mine_term, col, row)
                 ));
             }
         }
@@ -3449,8 +3450,10 @@ fn probe_which_sgr_the_third_witness_splits_on() {
     use libghostty_vt::terminal::{Options as GO, Terminal as GT};
     // `1;` first, so "21 clears bold" and "21 draws a double underline" are
     // distinguishable: without a bold to clear, both readings look like doing nothing.
-    for code in [1u32, 2, 4, 9, 21, 22, 24, 29] {
-        let bytes = format!("\x1b[1;{code}mx").into_bytes();
+    // `21` first, then each code in turn: what clears the double underline for them and
+    // not for us is the question, and only a follow-on code can answer it.
+    for code in [0u32, 1, 2, 4, 21, 22, 23, 24, 25, 27, 28, 29] {
+        let bytes = format!("\x1b[21m\x1b[{code}mx").into_bytes();
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
         let mut rio_term = Crosswords::new(
