@@ -11413,8 +11413,19 @@ line {line}"));
     /// Deliberately not asserted on the caret's *viewport row index*. A taller cell
     /// leaves fewer rows in the same window, so a caret sitting on the last row of a full
     /// screen must come up one — the index cannot be preserved and is not what §10 asks
-    /// for. What must not move is the line under the caret, which this reads from the
+    /// for. What must not move is the *text* under the caret, which this reads from the
     /// model directly.
+    ///
+    /// **Nor on the caret's absolute line number, and that is the point of the long line
+    /// below.** A bigger cell narrows the grid as well as shortening it, so any logical
+    /// line above the caret that no longer fits costs an extra row — and every line under
+    /// it, the caret's included, is renumbered by exactly that. `TermState::resize` says
+    /// as much: it hands `remap_absolute_lines` an old cursor line and a new one as two
+    /// different numbers. An earlier version of this test asserted they were equal and
+    /// passed here only because nothing in this machine's session straddled the two
+    /// widths; on CI something did, and it failed `128 vs 127` on three runs running.
+    /// So the line is printed on purpose now: the renumbering is the covered case rather
+    /// than the environment's to supply, and what is asserted is the content.
     #[test]
     fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -11432,8 +11443,54 @@ line {line}"));
             eprintln!("no shell; skipping");
             return;
         }
-        renderer.send_input(b"printf 'line %s\\n' $(seq 1 120)\r", 0.0, false);
+        // Wide enough that the narrower grid must break it in two, narrow enough to sit
+        // on one row now — the case the runner had and this machine did not. Printed
+        // first, so it ends up well up in the scrollback rather than under the caret:
+        // a line that rewraps *directly* above the caret leaves its tail there, and that
+        // is the reflow working, not the invariant below breaking.
+        let cols_before = renderer.layout.cols;
+        let wide = usize::from(cols_before).saturating_sub(1);
+        let wide_line = "w".repeat(wide);
+        renderer.send_input(
+            format!("printf '%s\\n' {wide_line}\r").as_bytes(),
+            0.0,
+            false,
+        );
+
+        /// The text of one viewport row, which is what a reflow would slide out from
+        /// under the caret.
+        fn row_text(renderer: &Renderer, row: u16) -> String {
+            let term = renderer.session.as_ref().expect("no session").term();
+            (0..renderer.layout.cols)
+                .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+
+        // Waited for on its own, before the scrollback is piled on top of it. Sending both
+        // commands and only counting lines would leave a green run in which the long line
+        // never arrived — and it is the whole reason this test is shaped this way. The
+        // echo of the command carries the same run of `w`s, so the match is on the row
+        // being that line and nothing else.
         let mut now = 0.0;
+        let landed = |renderer: &Renderer| {
+            (0..renderer.layout.rows).any(|row| row_text(renderer, row) == wide_line)
+        };
+        for _ in 0..600 {
+            now += 0.01;
+            renderer.poll_session(now);
+            if landed(&renderer) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !landed(&renderer) {
+            eprintln!("the shell did not print the long line in time; skipping");
+            return;
+        }
+
+        renderer.send_input(b"printf 'line %s\\n' $(seq 1 120)\r", 0.0, false);
         for _ in 0..600 {
             now += 0.01;
             renderer.poll_session(now);
@@ -11446,76 +11503,82 @@ line {line}"));
             eprintln!("the shell produced no scrollback in time; skipping");
             return;
         }
+        let under_caret = |renderer: &Renderer| row_text(renderer, renderer.cursor_cell().1);
+        let above_caret =
+            |renderer: &Renderer| row_text(renderer, renderer.cursor_cell().1.saturating_sub(1));
 
-        /// The text of the row above the caret — the last line of output, which is what
-        /// a reflow would slide out from under it.
-        fn row_above_caret(renderer: &Renderer) -> String {
-            let term = renderer.session.as_ref().expect("no session").term();
-            let row = renderer.cursor_cell().1.saturating_sub(1);
-            (0..renderer.layout.cols)
-                .map(|col| term.cell(col, row).map_or(' ', |cell| cell.ch))
-                .collect::<String>()
-                .trim_end()
-                .to_string()
+        // The prompt back, before anything is read off the screen. The loop above releases
+        // on a line count, which says nothing about the shell having finished — and a
+        // caret parked on a blank row makes both assertions below compare emptiness to
+        // emptiness. Measured, not supposed: under a full-suite run this test failed
+        // `"❯" vs ""` once in seven, having snapshotted the blank row and then found the
+        // prompt on it.
+        for _ in 0..600 {
+            now += 0.01;
+            renderer.poll_session(now);
+            if !under_caret(&renderer).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let caret_line = |renderer: &Renderer| {
-            renderer
-                .session
-                .as_ref()
-                .expect("no session")
-                .cursor_line()
-        };
+        if under_caret(&renderer).is_empty() {
+            eprintln!("the shell did not come back with a prompt in time; skipping");
+            return;
+        }
 
         let history = renderer.scrollback_lines();
-        let line = caret_line(&renderer);
-        let above = row_above_caret(&renderer);
+        let under = under_caret(&renderer);
+        let above = above_caret(&renderer);
         let rows_before = renderer.layout.rows;
 
+        // **Nothing is polled between here and the assertions, and that is load-bearing.**
+        // The regrid is synchronous — `set_font_size` reshapes the model and signals the
+        // child on the way through — so every reading below describes the rewrap and
+        // nothing else. A poll here would re-open the window the wait above just closed:
+        // the child is signalled `SIGWINCH` by this very call, and a shell that answers it
+        // by redrawing its prompt would land that redraw in the middle of the measurement.
         renderer.set_font_size(13.0);
-        renderer.poll_session(now + 0.1);
 
         assert!(
             renderer.layout.rows < rows_before,
             "the setup did not change the row count, so it is not testing a regrid"
         );
         assert!(
+            wide > usize::from(renderer.layout.cols) && wide <= usize::from(cols_before),
+            "the setup printed a {wide}-column line that fits both grids \
+             ({cols_before} → {}), so nothing above the caret rewraps and the renumbering \
+             this is here to survive never happens",
+            renderer.layout.cols
+        );
+        assert!(
             renderer.scrollback_lines() >= history,
             "the regrid truncated scrollback: {history} lines before, {} after",
             renderer.scrollback_lines()
         );
-        // **The failure message carries what a diagnosis needs, because this failed once on
-        // CI and could not be reproduced here.** Four hypotheses were eliminated by
-        // measurement — the runner's font (the cell derives from the point size, not the
-        // face, and CI logged the same 8.40x24.00), its shell (`SHELL=/bin/bash` passes
-        // here), a race in the wait loop above (releasing it at the first byte and dropping
-        // the settle still passes), and parallel contention (3 of 3 green on the full
-        // suite). What is left untested is that the runner has no display at all.
-        //
-        // So the next occurrence has to arrive with its own evidence rather than one
-        // number. Everything printed here was unavailable when this was diagnosed.
+        // The failure messages carry what a diagnosis needs: this went red on CI and was
+        // unreproducible here for want of exactly these numbers.
         let context = format!(
-            "shell {:?}, scrollback {:.0} → {:.0}, rows {rows_before} → {}, cols {}, \
-             caret {line} → {}",
+            "shell {:?}, scrollback {:.0} → {:.0}, rows {rows_before} → {}, cols \
+             {cols_before} → {}",
             std::env::var("SHELL").unwrap_or_default(),
             history,
             renderer.scrollback_lines(),
             renderer.layout.rows,
             renderer.layout.cols,
-            caret_line(&renderer),
         );
         assert_eq!(
-            caret_line(&renderer),
-            line,
+            under_caret(&renderer),
+            under,
             "the regrid moved the line under the caret — {context}"
         );
         assert_eq!(
-            row_above_caret(&renderer),
+            above_caret(&renderer),
             above,
-            "the regrid reflowed the row above it"
+            "the regrid reflowed the row above it — {context}"
         );
         assert!(
             renderer.cursor_cell().1 < renderer.layout.rows,
-            "the caret was left outside the grid"
+            "the caret was left outside the grid — {context}"
         );
     }
 
