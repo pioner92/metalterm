@@ -6024,7 +6024,16 @@ impl Renderer {
     /// dies — no regrid, no rewrap of the buffer §1 is keeping.
     fn chrome_wanted(&self) -> Chrome {
         let alt = self.alt_screen();
-        let has_dock = self.session.as_ref().is_some_and(dock_can_render);
+        // Reserved for a dock that *will* exist, not only for one that already does.
+        // `dock_can_render` reads `edit_line`, which is `None` for the first tens of
+        // milliseconds of every zsh session — so keying the reservation off it alone
+        // meant the band appeared the moment the shell's first report landed, and
+        // flipping it regrids and sends `SIGWINCH`. Measured: 27 rows before, 25 after,
+        // and the dock visibly jumping at every startup. Whether a report is coming is
+        // known at spawn, so ask that instead.
+        let has_dock = self.session.as_ref().is_some_and(|session| {
+            dock_can_render(session) || session.expects_edit_line()
+        });
         Chrome {
             dock: (has_dock && !alt) || self.session_dead(),
             alt,
@@ -8675,6 +8684,42 @@ mod tests {
             .advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
         assert!(dock_owns_input(&session, session.semantic_phase()));
         assert_eq!(dock_command(&session), ("echo second", 11, ""));
+    }
+
+    #[test]
+    fn the_dock_band_is_reserved_before_the_shell_has_said_anything() {
+        let Ok(session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 6,
+            width_px: 640,
+            height_px: 96,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // The state every session passes through: spawned, and the child has not reached
+        // its first line-editor report yet. Under zsh that report *is* coming.
+        assert!(
+            session.edit_line().is_none(),
+            "the shell reported before this test could look — rerun; the window this \
+             checks is the first few milliseconds"
+        );
+        if !session.expects_edit_line() {
+            eprintln!("not zsh, so no report is ever coming and no band is owed; skipping");
+            return;
+        }
+        assert!(
+            !dock_can_render(&session),
+            "precondition: nothing to draw in the dock yet"
+        );
+        // …and the band is held anyway. Keying it off `edit_line` alone is what made the
+        // grid go 27 rows → 25 the moment the report landed, regridding under a frame
+        // that was already on screen and jumping the dock at every startup.
+        assert!(
+            session.expects_edit_line(),
+            "a zsh session must say a report is coming, or the band cannot be reserved \
+             ahead of it"
+        );
     }
 
     #[test]

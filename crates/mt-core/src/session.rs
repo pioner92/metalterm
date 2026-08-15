@@ -795,6 +795,17 @@ impl Session {
     }
 
     /// Working directory last reported by OSC 7.
+    /// Whether this session's shell will ever report its line-editor buffer.
+    ///
+    /// The question a consumer of [`Self::edit_line`] actually has at startup: `None`
+    /// there means "no report **yet**" for a zsh that has been running for ten
+    /// milliseconds, and "no report **ever**" for bash or fish. Reading the first as the
+    /// second is what makes the window's geometry change a moment after it opens.
+    #[must_use]
+    pub fn expects_edit_line(&self) -> bool {
+        self.pty.expects_edit_line()
+    }
+
     pub fn cwd(&self) -> Option<&str> {
         self.term.state.cwd.as_deref()
     }
