@@ -3053,3 +3053,85 @@ fn hyperlinks_agree_under_the_consensus_rule() {
         first_bug.unwrap_or_default()
     );
 }
+
+// ------------------------------------- A11: libghostty as a third witness ---
+//
+// The oracle has had two witnesses since A8, and the consensus rule leans on their being
+// independent lineages: `rio` carries alacritty's architecture, `wezterm` is its own. A
+// third would strengthen every verdict, and the only candidate that is a *third* lineage is
+// ghostty — `alacritty` itself would be `rio`'s relative and prove nothing.
+//
+// Feature-gated because it needs a Zig toolchain; a plain `cargo test` here must not demand
+// one. See `tests/throughput.rs` for the recipe.
+
+/// What `libghostty` reports for each cell of a shell-shaped OSC 133 stream.
+///
+/// **A probe, not a gate, and deliberately so.** A6 recorded that `C`, `D`, block boundaries,
+/// the exit code and the prompt column are witnessed by nobody: `rio` has no semantic model
+/// and `wezterm`'s default is indistinguishable from its mark. `libghostty` exposes
+/// `CellSemanticContent` with an `Output` state, which *reads* like the missing witness for
+/// `C` — and reading is not measuring. This prints what it actually reports so the question
+/// is settled by the output rather than by the enum's spelling.
+#[cfg(feature = "ghostty")]
+#[test]
+#[ignore = "diagnostic; run explicitly with --features ghostty -- --ignored --nocapture"]
+fn probe_ghostty_semantic_zones() {
+    use libghostty_vt::screen::CellSemanticContent;
+    use libghostty_vt::terminal::{Options, Point, PointCoordinate, Terminal};
+
+    let (cols, rows) = (20u16, 6u16);
+    let mut term = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
+        .expect("ghostty terminal");
+    // One command's worth of the four markers, in the order a shell emits them.
+    term.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07ls -l\r\n");
+    term.vt_write(b"\x1b]133;C\x07file one\r\nfile two\r\n");
+    term.vt_write(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+
+    for row in 0..rows {
+        let mut line = String::new();
+        for col in 0..cols {
+            let cell = term
+                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                .and_then(|r| r.cell());
+            let tag = match cell.and_then(|c| c.semantic_content()) {
+                Ok(CellSemanticContent::Prompt) => 'P',
+                Ok(CellSemanticContent::Input) => 'I',
+                Ok(CellSemanticContent::Output) => 'O',
+                Err(_) => '?',
+            };
+            line.push(tag);
+        }
+        println!("row {row}: {line}");
+    }
+    println!(
+        "P = prompt (133;A), I = input (133;B), O = output (133;C), ? = the reader errored."
+    );
+
+    // **The A5 test, and it is not optional.** `Output` reads like a verdict, but if it is
+    // also what an untouched cell reports then it is a default wearing a verdict's name, and
+    // a witness whose answer never changes is not a witness. Same stream shape, no OSC 133
+    // in it at all.
+    let mut bare = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
+        .expect("ghostty terminal");
+    bare.vt_write(b"$ ls -l\r\nfile one\r\nfile two\r\n$ ");
+    for row in 0..rows {
+        let mut line = String::new();
+        for col in 0..cols {
+            let cell = bare
+                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                .and_then(|r| r.cell());
+            line.push(match cell.and_then(|c| c.semantic_content()) {
+                Ok(CellSemanticContent::Prompt) => 'P',
+                Ok(CellSemanticContent::Input) => 'I',
+                Ok(CellSemanticContent::Output) => 'O',
+                Err(_) => '?',
+            });
+        }
+        println!("no-osc133 row {row}: {line}");
+    }
+    println!(
+        "If these read O as well, `Output` is the default and witnesses nothing on its own — \
+         the comparison must then be restricted to cells that hold text and to the P/I states, \
+         exactly as A5 restricted the mode axis to engines whose answer moves."
+    );
+}
