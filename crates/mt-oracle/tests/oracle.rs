@@ -3688,3 +3688,135 @@ fn probe_which_sgr_the_third_witness_splits_on() {
     }
     println!("★ = кто-то из четверых не согласен; u = underline, b = bold");
 }
+
+/// B7: a logical line whose text ends exactly at the new width, with the caret one past
+/// it on a trailing blank. Narrow the window so it splits, widen it back, and ask each
+/// engine where the caret is.
+///
+/// **This axis is decided by majority, not unanimity, and that is a deliberate departure
+/// from the consensus rule the other axes use.** The witnesses split three to one — rio,
+/// alacritty and qwertty put the caret back at the line's end, wezterm leaves it on the
+/// row below — so "only when they all agree" would leave the case unowned forever. Two
+/// of the three are one lineage (`rio-vt` is alacritty's fork), so by lineage it is two
+/// to one; both countings give the same answer, which is why the departure costs nothing
+/// here. `oracle-divergences.md`, B7, records the whole table.
+#[test]
+fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it() {
+    for (name, body) in [
+        ("last cell printable", "P".repeat(72)),
+        ("last cell a space", format!("{} ", "P".repeat(71))),
+    ] {
+        let bytes = body.as_bytes();
+        const W: u16 = 81;
+        const N: u16 = 71;
+
+        let mut mine = Term::new(W, 13);
+        mine.advance(bytes, 0);
+        mine.resize(N, 11);
+        let mine_narrow = our_cursor(&mine);
+        mine.resize(W, 13);
+        let mine_cursor = our_cursor(&mine);
+        let mine_row0 = (0..W).map(|c| ours(&mine, c, 0)).collect::<Vec<_>>().concat();
+
+        let mut rio = Crosswords::new(
+            Size { cols: W as usize, rows: 13 },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio, bytes);
+        rio.resize::<Size>(Size { cols: N as usize, rows: 11 });
+        let rio_narrow = rio_cursor(&rio);
+        rio.resize::<Size>(Size { cols: W as usize, rows: 13 });
+        let rio_cursor = rio_cursor(&rio);
+        let rio_row0 =
+            (0..W).map(|c| theirs(&rio, c as usize, 0)).collect::<Vec<_>>().concat();
+
+        let mut wez = wez_term(bytes, W, 13);
+        let mut wez_narrow = (0u16, 0u16);
+        for (cols, rows) in [(N, 11u16), (W, 13)] {
+            wez.resize(TerminalSize {
+                rows: rows as usize,
+                cols: cols as usize,
+                pixel_width: 0,
+                pixel_height: 0,
+                dpi: 0,
+            });
+            if cols == N {
+                let p = wez.cursor_pos();
+                wez_narrow = (p.x as u16, p.y as u16);
+            }
+        }
+        let wez_pos = wez.cursor_pos();
+        let wez_row0 = wez_cells_of(&mut wez, W, 1)[0].concat();
+
+        struct Shape(u16, u16);
+        impl alacritty_terminal::grid::Dimensions for Shape {
+            fn total_lines(&self) -> usize { usize::from(self.1) + DEFAULT_SCROLLBACK_LIMIT }
+            fn screen_lines(&self) -> usize { usize::from(self.1) }
+            fn columns(&self) -> usize { usize::from(self.0) }
+        }
+        let mut ala = alacritty_terminal::term::Term::new(
+            alacritty_terminal::term::Config {
+                scrolling_history: DEFAULT_SCROLLBACK_LIMIT,
+                ..Default::default()
+            },
+            &Shape(W, 13),
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut ala_parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        ala_parser.advance(&mut ala, bytes);
+        ala.resize(Shape(N, 11));
+        let ala_narrow = ala.grid().cursor.point;
+        ala.resize(Shape(W, 13));
+        let ala_pos = ala.grid().cursor.point;
+
+        let mut qw = qwertty_term_vt::stream::Stream::new(
+            qwertty_term_vt::stream::TerminalHandler::new(
+                qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
+                    cols: W as _,
+                    rows: 13,
+                    ..Default::default()
+                }),
+            ),
+        );
+        qw.feed(bytes);
+        qw.handler.terminal.resize(N as _, 11);
+        let qw_narrow = (qw.handler.terminal.screen().cursor.x, qw.handler.terminal.screen().cursor.y);
+        qw.handler.terminal.resize(W as _, 13);
+        let qw_cursor = (qw.handler.terminal.screen().cursor.x, qw.handler.terminal.screen().cursor.y);
+
+        let _ = (mine_narrow, rio_narrow, ala_narrow, qw_narrow, wez_narrow, rio_row0, wez_row0);
+        let theirs = [
+            ("rio", (rio_cursor.0, rio_cursor.1)),
+            ("alacritty", (ala_pos.column.0 as u16, ala_pos.line.0 as u16)),
+            ("qwertty", (qw_cursor.0, qw_cursor.1)),
+            ("wezterm", (wez_pos.x as u16, wez_pos.y as u16)),
+        ];
+        eprintln!(
+            "{name}: наш {mine_cursor:?}{}",
+            theirs.iter().map(|(who, p)| format!(", {who} {p:?}")).collect::<String>()
+        );
+        // The majority of the witnesses, and how many hold it.
+        let mut best = (0usize, mine_cursor);
+        for &(_, candidate) in &theirs {
+            let votes = theirs.iter().filter(|&&(_, other)| other == candidate).count();
+            if votes > best.0 {
+                best = (votes, candidate);
+            }
+        }
+        assert_eq!(
+            mine_cursor, best.1,
+            "{name}: {} of the four witnesses put the caret at {:?} and we put it at \
+             {mine_cursor:?}; row0 {:?}",
+            best.0,
+            best.1,
+            mine_row0.trim_end()
+        );
+    }
+}
