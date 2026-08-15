@@ -726,12 +726,14 @@ impl Session {
         self.term.place_object(anchor, InlineObject { kind, rows })
     }
 
-    /// The terminal, mutably — for the settings that reach into the model: the palette,
-    /// the scrollback bound, and clearing history.
+    /// Not part of the public seam — production code must not call this; see `mt-gpu/tests/seam.rs`.
+    #[doc(hidden)]
     pub fn term_mut(&mut self) -> &mut Term {
         &mut self.term
     }
 
+    /// Not part of the public seam — production code must not call this; see `mt-gpu/tests/seam.rs`.
+    #[doc(hidden)]
     pub fn term(&self) -> &Term {
         &self.term
     }
@@ -760,6 +762,155 @@ impl Session {
     /// must not present. Read once per frame by the renderer's gate.
     pub fn synchronized_output(&self) -> bool {
         self.term.state.synchronized_output()
+    }
+
+    /// `?1004`: bytes the child wants as the window takes or loses key status.
+    pub fn focus_report(&self, focused: bool) -> Option<&'static [u8]> {
+        self.term.state.focus_report(focused)
+    }
+
+    /// `?1007`: the wheel over the alternate screen becomes arrow keys.
+    pub fn alternate_scroll_keys(&self, up: bool) -> Option<&'static [u8]> {
+        self.term.state.alternate_scroll_keys(up)
+    }
+
+    /// DECKPAM / DECNKM (`?66`).
+    pub fn application_keypad(&self) -> bool {
+        self.term.state.application_keypad()
+    }
+
+    /// LNM (`CSI 20 h`): a line feed also returns the carriage.
+    pub fn newline_mode(&self) -> bool {
+        self.term.state.newline_mode()
+    }
+
+    /// DECSCUSR. `None` until an application asks, so the user's setting stands.
+    pub fn cursor_shape(&self) -> Option<crate::CursorShape> {
+        self.term.state.cursor_shape
+    }
+
+    /// DECSCUSR's blink bit, `None` for the same reason.
+    pub fn cursor_blink(&self) -> Option<bool> {
+        self.term.state.cursor_blink
+    }
+
+    /// Working directory last reported by OSC 7.
+    /// Whether this session's shell will ever report its line-editor buffer.
+    ///
+    /// The question a consumer of [`Self::edit_line`] actually has at startup: `None`
+    /// there means "no report **yet**" for a zsh that has been running for ten
+    /// milliseconds, and "no report **ever**" for bash or fish. Reading the first as the
+    /// second is what makes the window's geometry change a moment after it opens.
+    #[must_use]
+    pub fn expects_edit_line(&self) -> bool {
+        self.pty.expects_edit_line()
+    }
+
+    pub fn cwd(&self) -> Option<&str> {
+        self.term.state.cwd.as_deref()
+    }
+
+    /// The OSC 8 hyperlink under a viewport cell: the columns it spans on that row, and
+    /// the URI itself.
+    ///
+    /// The whole point of B4 — an explicit hyperlink outranks anything the text scanner
+    /// would find, because the program said what it meant and the visible text need not
+    /// be a URL at all (`\e]8;;https://…\aclick here\e]8;;\a`).
+    ///
+    /// `None` outside a link, which is the common case and costs one array index.
+    #[must_use]
+    pub fn link_at(&self, col: u16, row: u16) -> Option<(u16, u16, &str)> {
+        let (first, last, id) = self.term.state.screen.view_link_span(col, row)?;
+        let uri = self.term.state.links.uri(id)?;
+        Some((first, last, uri))
+    }
+
+    /// Height of the live content, which is not the cursor row: an application may draw
+    /// below the cursor and then move it back (ZLE completion does exactly that).
+    pub fn content_rows(&self) -> u16 {
+        self.term.state.screen.content_rows()
+    }
+
+    /// Which screen is on show. `feed_anchor_rows` keys bottom-anchoring off this.
+    pub fn screen_mode(&self) -> crate::ScreenMode {
+        self.term.state.screen.mode()
+    }
+
+    /// Whether a full-screen program has taken the terminal over.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.term.is_alternate_screen()
+    }
+
+    /// The absolute line shown on visible row `row`, scrollback offset included.
+    pub fn line_at_row(&self, row: u16) -> u64 {
+        self.term.line_at_row(row)
+    }
+
+    /// The visible row an absolute line is on, or `None` when it is off either end.
+    /// The inverse of [`Self::line_at_row`], and the only way a caller holding a
+    /// `SemanticPoint` can find the row to read cells from.
+    pub fn viewport_row(&self, line: u64) -> Option<u16> {
+        self.term.viewport_row(line)
+    }
+
+    /// The absolute lines [`Self::absolute_line`] will answer for.
+    pub fn line_range(&self) -> std::ops::Range<u64> {
+        self.term.line_range()
+    }
+
+    /// One line of the buffer by its absolute number, history and live screen alike.
+    pub fn absolute_line(&self, line: u64) -> Option<crate::screen::LineRef<'_>> {
+        self.term.absolute_line(line)
+    }
+
+    /// Inline objects placed in this session's output.
+    pub fn objects(&self) -> &crate::ObjectTable {
+        self.term.objects()
+    }
+
+    /// The furthest absolute line the output has ever reached on the primary screen.
+    pub fn high_line(&self) -> u64 {
+        self.term.high_line()
+    }
+
+    /// The absolute line the cursor is on.
+    pub fn cursor_line(&self) -> u64 {
+        self.term.cursor_line()
+    }
+
+    /// The shell's line-editor buffer, or `None` when no shell has reported one.
+    pub fn edit_line(&self) -> Option<&crate::EditLine> {
+        self.term.edit_line()
+    }
+
+    /// Bumped whenever [`Self::edit_line`] changes, so a redraw can be gated on it.
+    pub fn edit_line_revision(&self) -> u64 {
+        self.term.edit_line_revision()
+    }
+
+    /// Switches the palette live; see `Term::set_theme` for what moves.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.term.set_theme(theme);
+    }
+
+    /// Bounds the scrollback. Reaches the parked primary too.
+    pub fn set_history_limit(&mut self, lines: usize) {
+        self.term.set_history_limit(lines);
+    }
+
+    /// `⌘K`: clears the screen *and* the history, keeping the caret's row.
+    pub fn clear_screen_and_history(&mut self) {
+        self.term.clear_screen_and_history();
+    }
+
+    /// Takes the layout the last rewrap moved away from, if one is waiting.
+    pub fn take_settle(&mut self) -> Option<crate::screen::Settle> {
+        self.term.take_settle()
+    }
+
+    /// Takes where the last rewrap moved every old `(line, column)` to.
+    pub fn take_reflow_map(&mut self) -> Option<crate::ReflowMap> {
+        self.term.take_reflow_map()
     }
 
     /// Give up on a block that outlived the renderer's deadline. See
@@ -1629,5 +1780,214 @@ mod tests {
             s.take_dirty_rows().is_empty(),
             "dirty rows were not drained"
         );
+    }
+
+    #[test]
+    fn session_reports_terminal_modes_without_exposing_the_term() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        // ?1004 off by default: no focus report to send.
+        assert!(session.focus_report(true).is_none());
+        assert!(session.alternate_scroll_keys(true).is_none());
+        assert!(!session.application_keypad());
+        assert!(!session.newline_mode());
+
+        session.feed_bytes(b"\x1b[?1004h");
+        session.pump(1100);
+        assert_eq!(session.focus_report(true), Some(&b"\x1b[I"[..]));
+
+        // Fed apart: a swap between these two bool methods would still pass if both landed at once.
+        session.feed_bytes(b"\x1b=");
+        session.pump(1200);
+        assert!(session.application_keypad());
+        assert!(!session.newline_mode());
+
+        session.feed_bytes(b"\x1b[20h");
+        session.pump(1300);
+        assert!(session.application_keypad());
+        assert!(session.newline_mode());
+
+        // ?1007 alone claims nothing; needs the alt screen too, and the exact bytes rule out a mix-up with focus_report.
+        session.feed_bytes(b"\x1b[?1007h\x1b[?1049h");
+        session.pump(1400);
+        assert_eq!(session.alternate_scroll_keys(true), Some(&b"\x1b[A"[..]));
+        assert_eq!(session.alternate_scroll_keys(false), Some(&b"\x1b[B"[..]));
+    }
+
+    #[test]
+    fn session_reports_cursor_appearance_and_cwd() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        // Untouched by the child, so the user's own setting still stands.
+        assert!(session.cursor_shape().is_none());
+        assert!(session.cursor_blink().is_none());
+        assert!(session.cwd().is_none());
+
+        session.feed_bytes(b"\x1b[5 q");
+        session.pump(1100);
+        assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Bar));
+        assert_eq!(session.cursor_blink(), Some(true));
+        assert!(session.cwd().is_none(), "DECSCUSR alone must not touch cwd");
+
+        // cwd fed apart from the cursor bits, so a mix-up between the two cannot hide.
+        session.feed_bytes(b"\x1b]7;file:///tmp/work\x07");
+        session.pump(1200);
+        assert_eq!(session.cwd(), Some("/tmp/work"));
+        assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Bar));
+        assert_eq!(session.cursor_blink(), Some(true));
+
+        // A second DECSCUSR, different shape *and* the opposite blink bit: proves
+        // cursor_blink reads its own field rather than "a shape is set", and that
+        // neither getter is stuck on the first answer.
+        session.feed_bytes(b"\x1b[4 q");
+        session.pump(1300);
+        assert_eq!(session.cursor_shape(), Some(crate::CursorShape::Underline));
+        assert_eq!(session.cursor_blink(), Some(false));
+        assert_eq!(session.cwd(), Some("/tmp/work"));
+    }
+
+    #[test]
+    fn session_reports_live_content_height() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        session.feed_bytes(b"\x1b[2J\x1b[Hone\r\ntwo\r\n");
+        session.pump(1100);
+        // Two written rows, whatever the cursor did afterwards.
+        assert_eq!(session.content_rows(), 2);
+        assert_eq!(session.screen_mode(), crate::ScreenMode::Primary);
+
+        session.feed_bytes(b"\x1b[?1049h");
+        session.pump(1200);
+        assert_eq!(session.screen_mode(), crate::ScreenMode::Alternate);
+        // A fresh alternate screen has nothing drawn on it yet — content_rows tracks
+        // the screen actually on show, not stuck on the primary's last answer.
+        assert_eq!(session.content_rows(), 0);
+
+        session.feed_bytes(b"\x1b[?1049l");
+        session.pump(1300);
+        assert_eq!(session.screen_mode(), crate::ScreenMode::Primary);
+        // Leaving the alternate screen restores the primary underneath it.
+        assert_eq!(session.content_rows(), 2);
+    }
+
+    #[test]
+    fn session_answers_model_queries_without_the_term() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        assert!(!session.is_alternate_screen());
+        assert_eq!(session.line_at_row(0), 0);
+        assert_eq!(session.viewport_row(0), Some(0));
+        assert!(session.viewport_row(u64::MAX).is_none());
+        assert!(session.objects().is_empty());
+        assert!(session.edit_line().is_none());
+        let revision = session.edit_line_revision();
+
+        // Drive line_at_row, cursor_line and high_line apart: three same-typed (u64)
+        // getters that would still compile if two of their bodies were swapped.
+        session.feed_bytes(b"\x1b[2J\x1b[H");
+        session.pump(1100);
+        let high_before = session.high_line();
+        assert_eq!(session.cursor_line(), 0);
+        assert_eq!(session.line_at_row(0), 0);
+
+        session.feed_bytes(b"a\r\nb\r\nc\r\nd\r\ne\r\n");
+        session.pump(1200);
+        // `high_line` is a per-batch high-water mark of `cursor_line` (`Term::advance`),
+        // so one feed ending in a trailing newline puts the cursor and the mark on the
+        // same line — moving the cursor back up in its own batch below is what proves
+        // they are not the same getter.
+        assert_eq!(session.cursor_line(), 5);
+        assert_eq!(session.high_line(), high_before.max(5));
+        assert_eq!(session.line_at_row(0), 0, "five lines in a 24-row screen never scrolls");
+
+        // Fed as a separate batch so `cursor_line` moves without `high_line` following:
+        // three distinct values now stand at once, so a swap between any two of
+        // line_at_row/cursor_line/high_line — all `u64`, all `0` at the top of this
+        // test — cannot pass unnoticed.
+        session.feed_bytes(b"\x1b[3A");
+        session.pump(1250);
+        assert_eq!(session.cursor_line(), 2);
+        assert_eq!(
+            session.high_line(),
+            high_before.max(5),
+            "the high-water mark must not chase the cursor back up"
+        );
+        assert_eq!(session.line_at_row(0), 0);
+
+        session.feed_bytes(b"\x1b[?1049h");
+        session.pump(1300);
+        assert!(session.is_alternate_screen());
+        // The alternate screen has no history, so the high-water mark stands still.
+        let high = session.high_line();
+        session.feed_bytes(b"more\r\n");
+        session.pump(1400);
+        assert_eq!(session.high_line(), high);
+        assert_eq!(session.edit_line_revision(), revision);
+    }
+
+    /// `line_range`/`absolute_line` reach through to the terminal like every other query
+    /// here. 24 rows absorb lines 0..=22 without scrolling; each of the remaining 7 of
+    /// 30 fed lines pushes the top line into history — so the buffer ends up holding
+    /// absolute lines 0..31, history 0..=6, live 7..=30, and both assertions below
+    /// straddle that boundary rather than sitting safely on one side of it.
+    #[test]
+    fn session_answers_line_range_and_absolute_line_across_the_history_boundary() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+        let lines: String = (0..30).map(|i| format!("line{i:02}\r\n")).collect();
+        session.feed_bytes(format!("\x1b[2J\x1b[H{lines}").as_bytes());
+        session.pump(1000);
+
+        let range = session.line_range();
+        assert_eq!(range.start, 0);
+        assert_eq!(range.end, 31);
+
+        let mut oldest = String::new();
+        session
+            .absolute_line(0)
+            .expect("oldest history line missing")
+            .write_text(0, session.cols(), &mut oldest);
+        assert_eq!(oldest, "line00");
+
+        let mut newest_history = String::new();
+        session
+            .absolute_line(6)
+            .expect("newest history line missing")
+            .write_text(0, session.cols(), &mut newest_history);
+        assert_eq!(newest_history, "line06");
+
+        let mut first_live = String::new();
+        session
+            .absolute_line(7)
+            .expect("first live line missing")
+            .write_text(0, session.cols(), &mut first_live);
+        assert_eq!(first_live, "line07");
+    }
+
+    #[test]
+    fn session_owns_model_mutations() {
+        let mut session = Session::spawn(size()).expect("could not spawn a session");
+
+        // A live theme switch repaints default-coloured text already on screen — proof
+        // the delegation reaches the real `Term::set_theme` rather than a stub.
+        session.feed_bytes(b"\x1b[2J\x1b[H\x1b[0mX");
+        session.pump(1000);
+        let ember = crate::THEMES.iter().find(|t| t.key == "ember").copied().unwrap();
+        session.set_theme(ember);
+        assert_eq!(session.cell(0, 0).unwrap().fg, ember.fg);
+
+        session.set_history_limit(4);
+        // 60 lines comfortably overflows both the 24-row screen and the 4-line cap, so
+        // any shell startup noise sharing the same queue cannot leave the ring under it.
+        let feed: String = (0..60).map(|i| format!("line-{i}\r\n")).collect();
+        session.feed_bytes(feed.as_bytes());
+        session.pump(1100);
+        assert_eq!(session.scrollback_len(), 4);
+
+        // Drained, not read: a second reader would restart an animation, or move
+        // anchors by, a rewrap already half-consumed.
+        session.resize(WinSize { cols: 10, rows: 6, width_px: 800, height_px: 480 }, false);
+        assert!(session.take_settle().is_some());
+        assert!(session.take_settle().is_none());
+        assert!(session.take_reflow_map().is_some());
+        assert!(session.take_reflow_map().is_none());
+
+        session.clear_screen_and_history();
+        assert_eq!(session.scrollback_len(), 0);
     }
 }

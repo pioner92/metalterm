@@ -378,16 +378,16 @@ fn word_class(c: char) -> WordClass {
 /// authoritative: when the old anchor is absent or stale, hide that row alone. This
 /// keeps the redrawn shell input from appearing above the dock without swallowing the
 /// completion rows between the old prompt and the redraw.
-fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, u16)> {
+fn live_prompt_rows(session: &Session, phase: SemanticPhase) -> Option<(u16, u16)> {
     if phase == SemanticPhase::Output {
         return None;
     }
-    let block = term.command_blocks().back()?;
+    let block = session.command_blocks().next_back()?;
     if block.is_complete() || block.output_start.is_some() {
         return None;
     }
-    let last = term.viewport_row(term.cursor_line())?;
-    let first = term
+    let last = session.viewport_row(session.cursor_line())?;
+    let first = session
         .viewport_row(block.prompt_start.line)
         .filter(|&first| first <= last)
         .unwrap_or(last);
@@ -414,14 +414,15 @@ fn live_prompt_rows(term: &mt_core::Term, phase: SemanticPhase) -> Option<(u16, 
 /// * **No command is running.** `phase == Output` covers everything the alternate screen
 ///   does not: a `read` prompt, an ssh password, `fzf --height`, a REPL. The program is
 ///   reading, so the caret on screen is its own.
-fn dock_owns_input(term: &mt_core::Term, phase: SemanticPhase) -> bool {
-    dock_can_render(term) && !term.is_alternate_screen() && phase != SemanticPhase::Output
+fn dock_owns_input(session: &Session, phase: SemanticPhase) -> bool {
+    dock_can_render(session) && !session.is_alternate_screen() && phase != SemanticPhase::Output
 }
 
 /// The dock is intentionally a single-row input surface. A multiline report must stay
 /// on the terminal grid; flattening it changes both layout and cursor coordinates.
-fn dock_can_render(term: &mt_core::Term) -> bool {
-    term.edit_line()
+fn dock_can_render(session: &Session) -> bool {
+    session
+        .edit_line()
         .is_some_and(|line| !line.text().contains('\n') && !line.text().contains('\r'))
 }
 
@@ -430,8 +431,8 @@ fn dock_can_render(term: &mt_core::Term) -> bool {
 /// One source, always. `dock_owns_input` has already established that a report exists —
 /// the dock is not drawn otherwise — so there is nothing to fall back to and nothing to
 /// choose between.
-fn dock_command(term: &mt_core::Term) -> (&str, usize, &str) {
-    match term.edit_line() {
+fn dock_command(session: &Session) -> (&str, usize, &str) {
+    match session.edit_line() {
         Some(line) => (line.text(), line.cursor(), line.suggestion()),
         None => ("", 0, ""),
     }
@@ -443,11 +444,10 @@ fn dock_command(term: &mt_core::Term) -> (&str, usize, &str) {
 /// the prompt and then restores the cursor to the edit line. `Screen::content_rows` is
 /// maintained with cell mutations, so this stays O(1) and allocation-free on the render
 /// path while retaining every row the shell still draws.
-fn feed_used_rows(term: &mt_core::Term) -> u16 {
-    term.state
-        .screen
+fn feed_used_rows(session: &Session) -> u16 {
+    session
         .content_rows()
-        .max(term.cursor().1.saturating_add(1))
+        .max(session.cursor().1.saturating_add(1))
 }
 
 /// The geometry key for bottom-anchoring a sparse primary screen.
@@ -464,9 +464,8 @@ fn feed_used_rows(term: &mt_core::Term) -> u16 {
 /// every prompt after it floated at the top with the window empty beneath it. A full
 /// screen needs no exception here — `feed_anchor_shift` is already zero when the rows
 /// are all used.
-fn feed_anchor_rows(term: &mt_core::Term) -> Option<u16> {
-    let screen = &term.state.screen;
-    (screen.mode() == mt_core::ScreenMode::Primary).then(|| feed_used_rows(term))
+fn feed_anchor_rows(session: &Session) -> Option<u16> {
+    (session.screen_mode() == mt_core::ScreenMode::Primary).then(|| feed_used_rows(session))
 }
 
 /// Recolours the matched cells' foreground.
@@ -1741,9 +1740,9 @@ impl Renderer {
             return;
         };
         session.set_shell_theme(theme);
-        session.term_mut().set_theme(theme);
+        session.set_theme(theme);
         if let Some(lines) = scrollback {
-            session.term_mut().set_history_limit(lines.max(0) as usize);
+            session.set_history_limit(lines.max(0) as usize);
         }
     }
 
@@ -1888,7 +1887,7 @@ impl Renderer {
             }
             Field::Scrollback => {
                 if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
-                    session.term_mut().set_history_limit(lines.max(0) as usize);
+                    session.set_history_limit(lines.max(0) as usize);
                 }
             }
             Field::FrameCap => {
@@ -1930,7 +1929,7 @@ impl Renderer {
     /// on the first press.
     pub fn clear_screen(&mut self, now: f64) {
         if let Some(session) = &mut self.session {
-            session.term_mut().clear_screen_and_history();
+            session.clear_screen_and_history();
         }
         self.selection_anchor = None;
         self.selection_head = None;
@@ -1949,7 +1948,7 @@ impl Renderer {
         self.clear_srgb = rgb_bytes(theme.bg);
         if let Some(session) = &mut self.session {
             session.set_shell_theme(theme);
-            session.term_mut().set_theme(theme);
+            session.set_theme(theme);
         }
         // Every element, every overlay and every wash resolves through `Role`, so they
         // follow from here; the cells need the rebuild.
@@ -2111,10 +2110,10 @@ impl Renderer {
             alternate: self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.term().is_alternate_screen()),
+                .is_some_and(|session| session.is_alternate_screen()),
             scrollback: self.session.as_ref().map_or(0, Session::scrollback_len),
             view_offset: self.session.as_ref().map_or(0, Session::view_offset),
-            cursor: self.session.as_ref().map(|session| session.term().cursor()),
+            cursor: self.session.as_ref().map(Session::cursor),
         }
     }
 
@@ -2145,8 +2144,8 @@ impl Renderer {
         let Some(session) = &mut self.session else {
             return;
         };
-        let alternate = session.term().is_alternate_screen();
-        let settle = session.term_mut().take_settle();
+        let alternate = session.is_alternate_screen();
+        let settle = session.take_settle();
         if live_resizing || !self.motion_enabled || alternate {
             // `EFFECTS` §11: under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
@@ -2220,17 +2219,17 @@ impl Renderer {
             return;
         };
         let describe = |session: &Session| ReflowBase {
-            top_line: session.term().line_at_row(0),
+            top_line: session.line_at_row(0),
             cols: session.cols(),
             rows: session.rows(),
-            alternate: session.term().is_alternate_screen(),
+            alternate: session.is_alternate_screen(),
             // `line_at_row(0) + view_offset` is live row 0 whatever the view is doing, and
             // `feed_used_rows` is the live rows that hold anything — `O(1)`, the same
             // counter the feed anchor reads. History is above the live screen by
             // definition, so this is the last content line of the whole buffer.
-            content_end: session.term().line_at_row(0)
+            content_end: session.line_at_row(0)
                 + session.view_offset() as u64
-                + u64::from(feed_used_rows(session.term()).saturating_sub(1)),
+                + u64::from(feed_used_rows(session).saturating_sub(1)),
         };
         let before = describe(session);
         session.resize_model(size, bounded);
@@ -2243,7 +2242,7 @@ impl Renderer {
         // by a map of a different rewrap — and a map left parked would outlive the
         // transition it describes. The search does not compete for it; it is restarted
         // outright below.
-        let map = session.term_mut().take_reflow_map();
+        let map = session.take_reflow_map();
         if before == after {
             return;
         }
@@ -2290,7 +2289,7 @@ impl Renderer {
         let alternate = self
             .session
             .as_ref()
-            .is_some_and(|session| session.term().is_alternate_screen());
+            .is_some_and(|session| session.is_alternate_screen());
         let reshape = should_resize_pty(live, self.pty_resize_pending, stale);
         let notify_child =
             should_notify_child(live, self.pty_resize_pending, stale, alternate);
@@ -2432,7 +2431,7 @@ impl Renderer {
     /// straight to [`Self::start_session_in`], so nothing needs to own it.
     #[must_use]
     pub fn session_cwd(&self) -> Option<&str> {
-        self.session.as_ref()?.term().state.cwd.as_deref()
+        self.session.as_ref()?.cwd()
     }
 
     /// Ends this terminal's session, for a close the user asked for.
@@ -2584,7 +2583,7 @@ impl Renderer {
             self.reported_focus = None;
             return false;
         };
-        let Some(bytes) = session.term().state.focus_report(focused) else {
+        let Some(bytes) = session.focus_report(focused) else {
             self.reported_focus = None;
             return false;
         };
@@ -2604,7 +2603,7 @@ impl Renderer {
     /// not claim the wheel; `Some` says it did and whether all bytes entered the queue.
     pub fn alternate_scroll(&mut self, up: bool, lines: usize, now: f64) -> Option<bool> {
         let session = self.session.as_ref()?;
-        let keys = session.term().state.alternate_scroll_keys(up)?;
+        let keys = session.alternate_scroll_keys(up)?;
         let mut out = std::mem::take(&mut self.mouse_scratch);
         out.clear();
         out.reserve(keys.len().saturating_mul(lines));
@@ -2622,7 +2621,7 @@ impl Renderer {
     pub fn alternate_scroll_active(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().state.alternate_scroll_keys(true).is_some())
+            .is_some_and(|session| session.alternate_scroll_keys(true).is_some())
     }
 
     /// The terminal model's grid cursor. UI that needs the caret's visual position must
@@ -2739,11 +2738,11 @@ impl Renderer {
         let Some(session) = &self.session else {
             return 0;
         };
-        let term = session.term();
+        let cols = mt_core::GridSource::cols(session);
         let mut text = String::new();
-        for line in term.line_range() {
-            if let Some(line) = term.absolute_line(line) {
-                line.write_text(0, term.cols(), &mut text);
+        for line in session.line_range() {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, cols, &mut text);
                 text.push('\n');
             }
         }
@@ -2913,6 +2912,13 @@ impl Renderer {
     #[must_use]
     pub fn link_target(&self, cell: (u16, u16)) -> Option<String> {
         let session = self.session.as_ref()?;
+        // An OSC 8 first, and unconditionally: the program named the target, so there is
+        // nothing to detect and nothing to check on disk. It also outranks a scanned URL
+        // deliberately — the *visible* text of an explicit link need not be an address at
+        // all, and where both exist the program's own answer is the right one.
+        if let Some((.., uri)) = session.link_at(cell.0, cell.1) {
+            return Some(uri.to_owned());
+        }
         let (mut chars, mut found) = (Vec::new(), Vec::new());
         detect::links_in_row(session, cell.1, &mut chars, &mut found);
         let link = detect::link_at(&found, cell.0, cell.1)?;
@@ -2932,7 +2938,7 @@ impl Renderer {
                     // against the process cwd made `./src/main.rs` a link that never
                     // opened, or — worse — opened a same-named file somewhere else.
                     None if !bare.starts_with('/') => {
-                        PathBuf::from(session.term().state.cwd.as_deref()?).join(bare)
+                        PathBuf::from(session.cwd()?).join(bare)
                     }
                     None => PathBuf::from(bare),
                 };
@@ -2973,8 +2979,21 @@ impl Renderer {
     }
 
     /// The link under a cell, scanning that row and no other.
+    ///
+    /// An OSC 8 short-circuits the scan entirely: the model already knows the span, so
+    /// this costs one array index instead of a row of text. It takes precedence for the
+    /// same reason [`Self::link_target`] does — and it is expressed as a `detect::Link`
+    /// so the hover underline, the cursor and the click all keep the one code path.
     fn link_under(&mut self, cell: (u16, u16)) -> Option<detect::Link> {
         let session = self.session.as_ref()?;
+        if let Some((first_col, last_col, _)) = session.link_at(cell.0, cell.1) {
+            return Some(detect::Link {
+                row: cell.1,
+                first_col,
+                last_col,
+                kind: detect::LinkKind::Url,
+            });
+        }
         detect::links_in_row(session, cell.1, &mut self.link_chars, &mut self.link_scan);
         detect::link_at(&self.link_scan, cell.0, cell.1)
     }
@@ -3090,13 +3109,13 @@ impl Renderer {
     pub fn application_keypad(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().state.application_keypad())
+            .is_some_and(|session| session.application_keypad())
     }
 
     pub fn newline_mode(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().state.newline_mode())
+            .is_some_and(|session| session.newline_mode())
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -3129,11 +3148,11 @@ impl Renderer {
             (head, anchor)
         };
         let cols = self.layout.cols;
-        let term = self.session.as_ref()?.term();
+        let session = self.session.as_ref()?;
         // Clamped to what the buffer still holds rather than left to `absolute_line`'s
         // `None`: a selection whose top has fallen out of history would otherwise spin
         // once per line that no longer exists.
-        let range = term.line_range();
+        let range = session.line_range();
         let first = start.line.max(range.start);
         let last = end.line.min(range.end.saturating_sub(1));
         if last < first {
@@ -3148,7 +3167,7 @@ impl Renderer {
         // lose every one of its leading newlines.
         let mut emitted = false;
         for line in first..=last {
-            let Some(row) = term.absolute_line(line) else {
+            let Some(row) = session.absolute_line(line) else {
                 break;
             };
             if emitted {
@@ -3276,7 +3295,7 @@ impl Renderer {
     fn viewport_top_line(&self) -> u64 {
         self.session
             .as_ref()
-            .map_or(0, |session| session.term().line_at_row(0))
+            .map_or(0, |session| session.line_at_row(0))
     }
 
     /// A viewport cell as an absolute point. The one place a row becomes a line.
@@ -3303,7 +3322,7 @@ impl Renderer {
     fn on_alternate_screen(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.term().is_alternate_screen())
+            .is_some_and(|session| session.is_alternate_screen())
     }
 
     pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
@@ -3627,7 +3646,7 @@ impl Renderer {
         let feed_anchor_before = self
             .session
             .as_ref()
-            .and_then(|session| feed_anchor_rows(session.term()));
+            .and_then(|session| feed_anchor_rows(session));
         // Which rows the shell's own echo of the input occupies. `pin_input_card` writes
         // that answer into the row buffer, so the buffer goes stale the moment the span
         // moves — and a completion list moves it without touching anything else this
@@ -3638,11 +3657,11 @@ impl Renderer {
         let live_rows_before = self
             .session
             .as_ref()
-            .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()));
+            .and_then(|session| live_prompt_rows(session, session.semantic_phase()));
         // How far the output had reached before this batch. What comes after it is a
         // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
         // about — see `Term::high_line`.
-        let high_before = self.session.as_ref().map(|s| s.term().high_line());
+        let high_before = self.session.as_ref().map(|s| s.high_line());
 
         let mut changed_rows = std::mem::take(&mut self.changed_rows_scratch);
         changed_rows.clear();
@@ -3733,7 +3752,7 @@ impl Renderer {
 
         let mut dock_changed = false;
         if let Some(session) = &self.session {
-            let cwd = session.term().state.cwd.as_deref().unwrap_or("");
+            let cwd = session.cwd().unwrap_or("");
             if cwd != self.status_bar_cwd {
                 self.status_bar_cwd = cwd.to_string();
                 self.chrome_dirty = true;
@@ -3743,7 +3762,7 @@ impl Renderer {
             {
                 watcher.set_cwd(cwd);
             }
-            let dock_revision = session.term().edit_line_revision();
+            let dock_revision = session.edit_line_revision();
             if dock_revision != self.dock_revision {
                 self.dock_revision = dock_revision;
                 self.chrome_dirty = true;
@@ -3801,12 +3820,12 @@ impl Renderer {
         let feed_anchor_now = self
             .session
             .as_ref()
-            .and_then(|session| feed_anchor_rows(session.term()));
+            .and_then(|session| feed_anchor_rows(session));
         let feed_anchor_changed = feed_anchor_now != feed_anchor_before;
         let live_rows_changed = self
             .session
             .as_ref()
-            .and_then(|session| live_prompt_rows(session.term(), session.semantic_phase()))
+            .and_then(|session| live_prompt_rows(session, session.semantic_phase()))
             != live_rows_before;
         if let Some(status) = self.git_watcher.as_ref().and_then(mt_core::GitStatusWatcher::poll) {
             if status != self.git_status {
@@ -4037,11 +4056,11 @@ impl Renderer {
         let Some(session) = &self.session else {
             return;
         };
-        if session.term().objects().is_empty() {
+        if session.objects().is_empty() {
             return;
         }
 
-        let objects = session.term().objects();
+        let objects = session.objects();
         visible_objects(
             &self.rows,
             self.layout.cell_h,
@@ -4061,7 +4080,7 @@ impl Renderer {
         let mut kinds = std::mem::take(&mut self.element_kinds);
         kinds.clear();
         kinds.extend(wanted.iter().filter_map(|placed| {
-            let object = session.term().objects().get(placed.index)?;
+            let object = session.objects().get(placed.index)?;
             Element::from_id(object.kind).map(|element| (element, placed.rect))
         }));
 
@@ -4173,7 +4192,7 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return (0.0, 0);
         };
-        let Some(used_rows) = feed_anchor_rows(session.term()) else {
+        let Some(used_rows) = feed_anchor_rows(session) else {
             return (0.0, 0);
         };
         let gap = f64::from(self.layout.feed_anchor_shift(used_rows, true)) / self.layout.cell_h;
@@ -4371,7 +4390,7 @@ impl Renderer {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some((first, last)) = live_prompt_rows(session.term(), session.semantic_phase()) else {
+        let Some((first, last)) = live_prompt_rows(session, session.semantic_phase()) else {
             return;
         };
         // Every row of the live prompt, not just the one holding the text. With a bare
@@ -4821,10 +4840,9 @@ impl Renderer {
         // The absolute line live row 0 sits on — the origin the model's view offset is
         // measured back from.
         let live_top = session
-            .term()
             .line_range()
             .end
-            .saturating_sub(u64::from(session.term().rows()));
+            .saturating_sub(u64::from(mt_core::GridSource::rows(session)));
         let Some(offset) = reveal_offset(line, self.viewport_top_line(), live_top, rows) else {
             return;
         };
@@ -4848,7 +4866,7 @@ impl Renderer {
             let (Some(scan), Some(session)) = (self.scan.as_mut(), self.session.as_ref()) else {
                 return;
             };
-            let span = scan.sweep(session.term(), SCAN_LINES_PER_FRAME);
+            let span = scan.sweep(session, SCAN_LINES_PER_FRAME);
             (span, scan.is_complete())
         };
         if !complete {
@@ -4879,7 +4897,7 @@ impl Renderer {
             let (Some(scan), Some(session)) = (self.scan.as_mut(), self.session.as_ref()) else {
                 return;
             };
-            scan.refresh_live(session.term());
+            scan.refresh_live(session);
         }
         let (top, rows, cols) = (self.viewport_top_line(), self.layout.rows, self.layout.cols);
         if rows == 0 || cols == 0 {
@@ -5766,10 +5784,7 @@ impl Renderer {
         };
         let m = self.dock_metrics();
 
-        let (command, cursor, suggestion) = self
-            .session
-            .as_ref()
-            .map_or(("", 0, ""), |session| dock_command(session.term()));
+        let (command, cursor, suggestion) = self.session.as_ref().map_or(("", 0, ""), dock_command);
         let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
@@ -5807,16 +5822,15 @@ impl Renderer {
         let (Some(before), Some(session)) = (high_before, self.session.as_ref()) else {
             return 0;
         };
-        let term = session.term();
-        if term.high_line() <= before || term.is_alternate_screen() {
+        if session.high_line() <= before || session.is_alternate_screen() {
             return 0;
         }
         // The first line past the old high-water mark, wherever it now sits on screen.
         // It may have scrolled off the top already in a batch that printed more than a
         // screenful, and then every visible row is new.
-        let first = term.viewport_row(before + 1).unwrap_or(0);
+        let first = session.viewport_row(before + 1).unwrap_or(0);
         self.new_rows = (u32::from(first), self.clock.time_ms());
-        term.high_line() - before
+        session.high_line() - before
     }
 
     /// Hands the dock's band, or the window's padding, to the program — or takes them
@@ -5873,7 +5887,7 @@ impl Renderer {
         let alternate = self
             .session
             .as_ref()
-            .is_some_and(|session| session.term().is_alternate_screen());
+            .is_some_and(|session| session.is_alternate_screen());
         let notify = should_notify_child(live, self.pty_resize_pending, true, alternate);
         self.resize_session(size, live, notify);
         // A live pass was bounded, so mouse-up still owes the unbounded one. Without this
@@ -5903,7 +5917,7 @@ impl Renderer {
     fn resolved_cursor_shape(&self) -> CursorShape {
         self.session
             .as_ref()
-            .and_then(|s| s.term().state.cursor_shape)
+            .and_then(|s| s.cursor_shape())
             .map_or(self.cursor_shape, |asked| match asked {
                 mt_core::CursorShape::Block => CursorShape::Block,
                 mt_core::CursorShape::Underline => CursorShape::Underline,
@@ -5917,7 +5931,7 @@ impl Renderer {
     fn resolved_cursor_blink(&self) -> bool {
         self.session
             .as_ref()
-            .and_then(|s| s.term().state.cursor_blink)
+            .and_then(|s| s.cursor_blink())
             .unwrap_or(self.cursor_blink)
     }
 
@@ -5925,13 +5939,13 @@ impl Renderer {
     /// test can tell "DECSCUSR asked for solid" apart from "nothing has asked".
     #[doc(hidden)]
     pub fn cursor_blink_for_test(&self) -> Option<bool> {
-        self.session.as_ref().and_then(|s| s.term().state.cursor_blink)
+        self.session.as_ref().and_then(|s| s.cursor_blink())
     }
 
     fn dock_is_input(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| dock_owns_input(s.term(), s.semantic_phase()))
+            .is_some_and(|s| dock_owns_input(s, s.semantic_phase()))
     }
 
     /// Whether a full-screen program owns the screen right now.
@@ -5941,7 +5955,7 @@ impl Renderer {
     fn alt_screen(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|s| s.term().is_alternate_screen())
+            .is_some_and(|s| s.is_alternate_screen())
     }
 
     /// Whether the child is gone. `TERMINAL_CORE.md` §1: the window stays, the buffer
@@ -6010,10 +6024,16 @@ impl Renderer {
     /// dies — no regrid, no rewrap of the buffer §1 is keeping.
     fn chrome_wanted(&self) -> Chrome {
         let alt = self.alt_screen();
-        let has_dock = self
-            .session
-            .as_ref()
-            .is_some_and(|session| dock_can_render(session.term()));
+        // Reserved for a dock that *will* exist, not only for one that already does.
+        // `dock_can_render` reads `edit_line`, which is `None` for the first tens of
+        // milliseconds of every zsh session — so keying the reservation off it alone
+        // meant the band appeared the moment the shell's first report landed, and
+        // flipping it regrids and sends `SIGWINCH`. Measured: 27 rows before, 25 after,
+        // and the dock visibly jumping at every startup. Whether a report is coming is
+        // known at spawn, so ask that instead.
+        let has_dock = self.session.as_ref().is_some_and(|session| {
+            dock_can_render(session) || session.expects_edit_line()
+        });
         Chrome {
             dock: (has_dock && !alt) || self.session_dead(),
             alt,
@@ -6248,7 +6268,7 @@ impl Renderer {
         let text = self
             .session
             .as_ref()
-            .and_then(|s| s.term().edit_line())
+            .and_then(|s| s.edit_line())
             .map_or("", mt_core::EditLine::text);
         self.dock_removed.clear();
 
@@ -6866,9 +6886,7 @@ mod selection_tests {
         let mut session = mt_core::Session::spawn(renderer.win_size()).ok()?;
         // Raised only for a fixture that asks for more than the default holds; every
         // other test keeps the limit the app ships with.
-        session.term_mut().set_history_limit(
-            lines.max(mt_core::screen::DEFAULT_SCROLLBACK_LIMIT),
-        );
+        session.set_history_limit(lines.max(mt_core::screen::DEFAULT_SCROLLBACK_LIMIT));
         let mut feed = String::new();
         for line in 0..lines {
             feed.push_str(&format!("line-{line:04}\r\n"));
@@ -7241,8 +7259,8 @@ mod selection_tests {
             return;
         };
         let (top_of_view, oldest) = {
-            let term = renderer.session.as_ref().expect("no session").term();
-            (term.line_at_row(0), term.line_range().start)
+            let session = renderer.session.as_ref().expect("no session");
+            (session.line_at_row(0), session.term().line_range().start)
         };
         let first = oldest + 2;
         assert!(
@@ -8003,16 +8021,30 @@ mod tests {
         let a = mt_atlas::Atlas::new(
             mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"),
         );
-        let mut term = mt_core::Term::new(80, 24);
-        term.advance(b"\x1b[?1049h", 1000);
-        assert!(term.is_alternate_screen(), "1049h did not reach the term");
+        // dock_owns_input now takes &Session, so the term needs a real Session around it;
+        // advanced directly rather than through the pty for the same reason every other
+        // OSC-injection test in this file is: deterministic, no dependency on the shell.
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 24,
+            width_px: 640,
+            height_px: 384,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(b"\x1b[?1049h", 1000);
+        assert!(
+            session.is_alternate_screen(),
+            "1049h did not reach the term"
+        );
         let alt = crate::grid::GridLayout::session(
             &a,
             1600.0,
             1000.0,
             Chrome {
-                dock: dock_owns_input(&term, SemanticPhase::Output),
-                alt: term.is_alternate_screen(),
+                dock: dock_owns_input(&session, SemanticPhase::Output),
+                alt: session.is_alternate_screen(),
             },
             1.0,
         );
@@ -8023,9 +8055,9 @@ mod tests {
         );
         assert!(alt.pad_x < alt.cell_w);
 
-        term.advance(b"\x1b[?1049l", 1000);
+        session.term_mut().advance(b"\x1b[?1049l", 1000);
         assert!(
-            !term.is_alternate_screen(),
+            !session.is_alternate_screen(),
             "1049l did not restore the primary screen"
         );
         // And the geometry comes back exactly. Compared against a dockless layout rather
@@ -8035,8 +8067,8 @@ mod tests {
             1600.0,
             1000.0,
             Chrome {
-                dock: dock_owns_input(&term, SemanticPhase::Output),
-                alt: term.is_alternate_screen(),
+                dock: dock_owns_input(&session, SemanticPhase::Output),
+                alt: session.is_alternate_screen(),
             },
             1.0,
         );
@@ -8059,7 +8091,15 @@ mod tests {
         let a = mt_atlas::Atlas::new(
             mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"),
         );
-        let running = mt_core::Term::new(80, 24);
+        let Ok(running) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 24,
+            width_px: 640,
+            height_px: 384,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
         assert!(
             !dock_owns_input(&running, SemanticPhase::Output),
             "a command is running: the dock has no caret to draw"
@@ -8594,7 +8634,6 @@ mod tests {
             "the grid cursor did not return after terminal state became real"
         );
     }
-    use mt_core::Term;
 
     /// The reason the report exists, replayed: two prompts from a theme that rebuilds
     /// `PROMPT` in its own `precmd`, so the OSC 133 `B` marker rides along on the first
@@ -8602,40 +8641,105 @@ mod tests {
     /// dock from the second prompt on; the report does not care.
     #[test]
     fn the_dock_reads_the_reported_buffer_at_every_prompt() {
-        let mut term = Term::new(80, 6);
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 6,
+            width_px: 640,
+            height_px: 96,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
 
-        term.advance(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07", 0);
-        term.advance(b"\x1b]7784;buf;5;echo hello\x07echo hello", 0);
-        assert!(dock_owns_input(&term, term.semantic_phase()));
-        assert_eq!(dock_command(&term), ("echo hello", 5, ""));
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]133;B\x07", 0);
+        session
+            .term_mut()
+            .advance(b"\x1b]7784;buf;5;echo hello\x07echo hello", 0);
+        assert!(dock_owns_input(&session, session.semantic_phase()));
+        assert_eq!(dock_command(&session), ("echo hello", 5, ""));
 
         // Run it. The buffer is cleared as the line editor hands the command over.
-        term.advance(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07hello\r\n", 0);
+        session
+            .term_mut()
+            .advance(b"\x1b]7784;buf;0;\x07\r\n\x1b]133;C\x07hello\r\n", 0);
         assert!(
-            !dock_owns_input(&term, term.semantic_phase()),
+            !dock_owns_input(&session, session.semantic_phase()),
             "a command is running"
         );
 
         // Second prompt: `A` still arrives — it hangs off `precmd`, which no theme takes
         // away — but `B` does not, because `PROMPT` was rebuilt without it.
-        term.advance(b"\x1b]133;D;0\x07\x1b]133;A\x07\xe2\x9d\xaf ", 0);
-        assert_eq!(term.command_blocks().back().unwrap().input_start, None);
+        session
+            .term_mut()
+            .advance(b"\x1b]133;D;0\x07\x1b]133;A\x07\xe2\x9d\xaf ", 0);
+        assert_eq!(
+            session.command_blocks().next_back().unwrap().input_start,
+            None
+        );
 
-        term.advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
-        assert!(dock_owns_input(&term, term.semantic_phase()));
-        assert_eq!(dock_command(&term), ("echo second", 11, ""));
+        session
+            .term_mut()
+            .advance(b"\x1b]7784;buf;11;echo second\x07echo second", 0);
+        assert!(dock_owns_input(&session, session.semantic_phase()));
+        assert_eq!(dock_command(&session), ("echo second", 11, ""));
+    }
+
+    #[test]
+    fn the_dock_band_is_reserved_before_the_shell_has_said_anything() {
+        let Ok(session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 6,
+            width_px: 640,
+            height_px: 96,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        // The state every session passes through: spawned, and the child has not reached
+        // its first line-editor report yet. Under zsh that report *is* coming.
+        assert!(
+            session.edit_line().is_none(),
+            "the shell reported before this test could look — rerun; the window this \
+             checks is the first few milliseconds"
+        );
+        if !session.expects_edit_line() {
+            eprintln!("not zsh, so no report is ever coming and no band is owed; skipping");
+            return;
+        }
+        assert!(
+            !dock_can_render(&session),
+            "precondition: nothing to draw in the dock yet"
+        );
+        // …and the band is held anyway. Keying it off `edit_line` alone is what made the
+        // grid go 27 rows → 25 the moment the report landed, regridding under a frame
+        // that was already on screen and jumping the dock at every startup.
+        assert!(
+            session.expects_edit_line(),
+            "a zsh session must say a report is coming, or the band cannot be reserved \
+             ahead of it"
+        );
     }
 
     #[test]
     fn a_multiline_report_never_flattens_into_the_single_row_dock() {
-        let mut term = Term::new(80, 6);
-        term.advance(
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 6,
+            width_px: 640,
+            height_px: 96,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(
             b"\x1b]133;A\x07\x1b]7784;buf;8;for x in 1\\ndo echo $x\x07",
             0,
         );
-        assert!(term.edit_line().unwrap().text().contains('\n'));
-        assert!(!dock_can_render(&term));
-        assert!(!dock_owns_input(&term, term.semantic_phase()));
+        assert!(session.edit_line().unwrap().text().contains('\n'));
+        assert!(!dock_can_render(&session));
+        assert!(!dock_owns_input(&session, session.semantic_phase()));
     }
 
     /// A full-screen program owns the terminal — its layout, its scrolling, and its
@@ -8643,20 +8747,30 @@ mod tests {
     /// instead of the two `nvim` used to get.
     #[test]
     fn a_full_screen_program_takes_the_terminal_over() {
-        let mut term = Term::new(80, 6);
-        term.advance(b"\x1b]133;A\x07\x1b]7784;buf;0;\x07", 0);
-        assert!(dock_owns_input(&term, term.semantic_phase()));
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 6,
+            width_px: 640,
+            height_px: 96,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;0;\x07", 0);
+        assert!(dock_owns_input(&session, session.semantic_phase()));
 
         // `nvim`: run the command, then switch to the alternate screen.
-        term.advance(b"\x1b]133;C\x07\x1b[?1049h", 0);
-        assert!(!dock_owns_input(&term, term.semantic_phase()));
+        session.term_mut().advance(b"\x1b]133;C\x07\x1b[?1049h", 0);
+        assert!(!dock_owns_input(&session, session.semantic_phase()));
 
         // Back out of it, and back to a prompt.
-        term.advance(
+        session.term_mut().advance(
             b"\x1b[?1049l\x1b]133;D;0\x07\x1b]133;A\x07\x1b]7784;buf;0;\x07",
             0,
         );
-        assert!(dock_owns_input(&term, term.semantic_phase()));
+        assert!(dock_owns_input(&session, session.semantic_phase()));
     }
 
     /// Everything the alternate screen does not cover: a `read` prompt, an ssh password,
@@ -8664,13 +8778,25 @@ mod tests {
     /// and the dock has no business drawing a second one.
     #[test]
     fn a_program_reading_on_the_primary_screen_keeps_the_cursor() {
-        let mut term = Term::new(80, 6);
-        term.advance(b"\x1b]133;A\x07\x1b]7784;buf;3;ssh\x07ssh", 0);
-        assert!(dock_owns_input(&term, term.semantic_phase()));
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 6,
+            width_px: 640,
+            height_px: 96,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;3;ssh\x07ssh", 0);
+        assert!(dock_owns_input(&session, session.semantic_phase()));
 
-        term.advance(b"\r\n\x1b]133;C\x07password: ", 0);
+        session
+            .term_mut()
+            .advance(b"\r\n\x1b]133;C\x07password: ", 0);
         assert!(
-            !dock_owns_input(&term, term.semantic_phase()),
+            !dock_owns_input(&session, session.semantic_phase()),
             "the dock drew over a program that is reading"
         );
     }
@@ -8880,7 +9006,7 @@ mod tests {
                     self.renderer
                         .session
                         .as_ref()
-                        .map_or(0, |s| s.term().state.screen.content_rows()),
+                        .map_or(0, |s| s.content_rows()),
                     self.renderer.scrollback_lines(),
                 );
             }
@@ -9070,7 +9196,7 @@ mod tests {
                     .renderer
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.term().state.screen.content_rows() > 0)
+                    .is_some_and(|s| s.content_rows() > 0)
                 {
                     break;
                 }
@@ -9090,6 +9216,73 @@ mod tests {
 
         fn rows(&self) -> usize {
             usize::from(self.renderer.layout.rows)
+        }
+
+        /// Runs frames until the child has stopped changing the live screen.
+        ///
+        /// [`Self::new`] pumps ninety frames without sleeping — under twenty milliseconds
+        /// of wall clock, less than a real shell takes to reach its first prompt. So
+        /// whether a probe starts with the prompt on screen or with nothing at all is
+        /// decided by the machine, and the prompt can land in the middle of any later
+        /// measurement. Measured here: with the stock wrapper the screen held **zero**
+        /// rows for the whole 0.11 s of this test, so the shell it spawns never got a word
+        /// in. Waiting for the row count to hold still makes the start state one thing —
+        /// the shell has said everything it is going to say — which is the state §5 is
+        /// about. Bounded either way: a shell that never prints costs the 1.6 s ceiling
+        /// and the test then measures the empty screen it really has.
+        fn settle_shell(&mut self) {
+            self.excluded = true;
+            let mut last = None;
+            let mut stable = 0;
+            for _ in 0..400 {
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                let rows = self
+                    .renderer
+                    .session
+                    .as_ref()
+                    .map(mt_core::Session::content_rows);
+                if rows == last && rows.is_some_and(|rows| rows > 0) {
+                    stable += 1;
+                    if stable >= 25 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
+                    last = rows;
+                }
+            }
+            self.reanchor();
+        }
+
+        /// §5 stated without a slack constant: the anchor holds **every** row the live
+        /// screen is not using, so the feed rests on the dock rather than floating.
+        ///
+        /// The row count is *read*, never assumed. What is on a fresh live screen is
+        /// whatever the developer's own `$SHELL` printed, and this test used to assert
+        /// `gap > rows - 4` — which says "the prompt is under four rows" in the arithmetic
+        /// and says nothing at all in the prose. Measured: with a four-row prompt it
+        /// failed 20/20 and with a one-row prompt passed 20/20, while `blank` was
+        /// `rows - used` and `scroll.position()` was zero in both — the anchor was right
+        /// every time and the constant was wrong. Stating the whole equality instead is
+        /// also strictly tighter: an anchor one row short passed the old form.
+        ///
+        /// It asserts more than the geometry, so know where to call it: the whole gap is
+        /// blank only while **nothing else has spent it**, meaning `anchor_gap`'s `fill`
+        /// is zero — history has none to give, or `history_joins_screen` says it may not —
+        /// and `scroll.position()` is zero. Both hold at the two call sites (a session
+        /// that has never scrolled; a `clear`, which cuts the screen loose from history).
+        /// Somewhere scrolled back, this is the wrong question to ask.
+        fn assert_on_the_dock(&self, what: &str) {
+            let rows = f64::from(self.renderer.layout.rows);
+            let used = f64::from(self.renderer.session.as_ref().map_or(0, feed_used_rows));
+            let gap = f64::from(self.renderer.feed_anchor_shift()) / self.renderer.layout.cell_h;
+            assert!(
+                (gap - (rows - used)).abs() < 0.01,
+                "{what}: the feed is off the dock — {gap:.2} blank rows over {used} live \
+                 of {rows}, so {:.2} rows went somewhere else",
+                rows - used - gap
+            );
         }
 
         /// Output big enough to replace the screen. §2 degrades there by design — nothing
@@ -9325,7 +9518,7 @@ mod tests {
                 .renderer
                 .session
                 .as_ref()
-                .map_or(0, |s| s.term().state.screen.content_rows())
+                .map_or(0, |s| s.content_rows())
         };
         println!(
             "after git    content {:2} history {:3.0} joins {}",
@@ -9368,7 +9561,7 @@ mod tests {
                 .renderer
                 .session
                 .as_ref()
-                .map_or(0, |s| s.term().state.screen.content_rows());
+                .map_or(0, |s| s.content_rows());
             println!(
                 "{label:24} rows {:2} content {:2} history {:3.0} anchor {:6.1} \
                  ({:.1} rows) scrollLines {}",
@@ -9554,14 +9747,14 @@ mod tests {
             eprintln!("no Metal device or no shell; skipping");
             return;
         };
+        // The live screen this measures belongs to the developer's own shell, so wait for
+        // it rather than for ninety unpaced frames. Without this the test asserts against
+        // whichever half-landed prompt the machine happened to produce.
+        probe.settle_shell();
         let rows = probe.rows();
 
         // A session that has never scrolled sits on the dock, gap and all. §5's case.
-        let gap = f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h;
-        assert!(
-            gap > f64::from(rows as u16) - 4.0,
-            "a fresh session lost §5's anchor: {gap:.1} rows"
-        );
+        probe.assert_on_the_dock("a fresh session");
 
         // Fill the screen and push a good deal into history.
         probe.burst(rows * 3);
@@ -9590,11 +9783,7 @@ mod tests {
             probe.renderer.applied_scroll_lines, 0,
             "`clear` put the history it was asked to hide straight back on screen"
         );
-        let gap = f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h;
-        assert!(
-            gap > f64::from(rows as u16) - 4.0,
-            "`clear` left the feed floating instead of on the dock: {gap:.1} rows"
-        );
+        probe.assert_on_the_dock("`clear`");
     }
 
     /// A resize on an empty viewport, then the same commands.
@@ -10161,20 +10350,43 @@ mod tests {
     /// terminal guessing where their prompt ended.
     #[test]
     fn a_shell_that_reports_nothing_gets_no_dock() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
-        assert!(!dock_owns_input(&term, term.semantic_phase()));
-        assert_eq!(dock_command(&term), ("", 0, ""));
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 40,
+            rows: 5,
+            width_px: 320,
+            height_px: 80,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi", 0);
+        assert!(!dock_owns_input(&session, session.semantic_phase()));
+        assert_eq!(dock_command(&session), ("", 0, ""));
     }
 
     /// A powerline prompt is several rows tall and every one of them is the shell's own
     /// chrome — the dock replaces all of it, so all of it has to be hidden.
     #[test]
     fn live_prompt_rows_span_a_multi_line_prompt() {
-        let mut term = Term::new(40, 5);
-        term.advance(b"\x1b]133;A\x07", 100);
-        term.advance(b"user@host ~/src\r\n> \x1b]133;B\x07echo", 110);
-        assert_eq!(live_prompt_rows(&term, SemanticPhase::Input), Some((0, 1)));
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 40,
+            rows: 5,
+            width_px: 320,
+            height_px: 80,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(b"\x1b]133;A\x07", 100);
+        session
+            .term_mut()
+            .advance(b"user@host ~/src\r\n> \x1b]133;B\x07echo", 110);
+        assert_eq!(
+            live_prompt_rows(&session, SemanticPhase::Input),
+            Some((0, 1))
+        );
     }
 
     /// ZLE completion writes candidate rows without starting a new semantic command
@@ -10183,25 +10395,38 @@ mod tests {
     /// candidate rows above it remain available to the grid.
     #[test]
     fn live_prompt_rows_fall_back_to_the_cursor_after_completion_scrolls() {
-        let mut term = Term::new(40, 3);
-        term.advance(
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 40,
+            rows: 3,
+            width_px: 320,
+            height_px: 48,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.term_mut().advance(
             b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]7784;buf;6;git st\x07git st",
             100,
         );
-        term.advance(
+        session.term_mut().advance(
             b"\r\nstash       status      stripspace\r\nmore candidates\r\n$ git st",
             110,
         );
 
-        let prompt_line = term.command_blocks().back().unwrap().prompt_start.line;
+        let prompt_line = session
+            .command_blocks()
+            .next_back()
+            .unwrap()
+            .prompt_start
+            .line;
         assert_eq!(
-            term.viewport_row(prompt_line),
+            session.viewport_row(prompt_line),
             None,
             "the setup did not scroll"
         );
-        let cursor_row = term.viewport_row(term.cursor_line()).unwrap();
+        let cursor_row = session.viewport_row(session.cursor_line()).unwrap();
         assert_eq!(
-            live_prompt_rows(&term, SemanticPhase::Input),
+            live_prompt_rows(&session, SemanticPhase::Input),
             Some((cursor_row, cursor_row))
         );
     }
@@ -10212,30 +10437,40 @@ mod tests {
     /// already disabled sparse anchoring.
     #[test]
     fn sparse_feed_counts_completion_rows_below_the_restored_cursor() {
-        let mut term = Term::new(80, 8);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
-        let anchor_before = feed_anchor_rows(&term);
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 80,
+            rows: 8,
+            width_px: 640,
+            height_px: 128,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
+        let anchor_before = feed_anchor_rows(&session);
         assert_eq!(anchor_before, Some(1));
-        term.advance(
+        session.term_mut().advance(
             b"\r\nls  lsbom  lsm  lsof\r\nlsappinfo  lskg  lsmp\x1b[2A\r$ ls",
             110,
         );
 
         assert_eq!(
-            term.cursor().1,
+            session.cursor().1,
             0,
             "the setup did not restore the ZLE cursor"
         );
-        assert_eq!(term.state.screen.content_rows(), 3);
-        assert_eq!(feed_used_rows(&term), 3);
-        assert_ne!(feed_anchor_rows(&term), anchor_before);
+        assert_eq!(session.content_rows(), 3);
+        assert_eq!(feed_used_rows(&session), 3);
+        assert_ne!(feed_anchor_rows(&session), anchor_before);
 
         // Once ZLE removes the menu, the cached height contracts as well; otherwise
         // fixing the overlap would leave an empty two-row gap above the dock.
-        term.advance(b"\x1b[2J\x1b[H$ ls", 120);
-        assert_eq!(term.state.screen.content_rows(), 1);
-        assert_eq!(feed_used_rows(&term), 1);
-        assert_eq!(feed_anchor_rows(&term), anchor_before);
+        session.term_mut().advance(b"\x1b[2J\x1b[H$ ls", 120);
+        assert_eq!(session.content_rows(), 1);
+        assert_eq!(feed_used_rows(&session), 1);
+        assert_eq!(feed_anchor_rows(&session), anchor_before);
     }
 
     /// A menu taller than the window scrolls lines into history, and ZLE then erases it
@@ -10245,23 +10480,35 @@ mod tests {
     /// after it floated at the top of an otherwise empty window.
     #[test]
     fn history_from_a_transient_menu_does_not_retire_bottom_anchoring() {
-        let mut term = Term::new(40, 4);
-        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
-        assert_eq!(feed_anchor_rows(&term), Some(1));
+        let Ok(mut session) = mt_core::Session::spawn(WinSize {
+            cols: 40,
+            rows: 4,
+            width_px: 320,
+            height_px: 64,
+        }) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls", 100);
+        assert_eq!(feed_anchor_rows(&session), Some(1));
 
-        term.advance(b"\r\nalpha\r\nbravo\r\ncharlie\r\ndelta", 110);
+        session
+            .term_mut()
+            .advance(b"\r\nalpha\r\nbravo\r\ncharlie\r\ndelta", 110);
         assert!(
-            term.state.screen.scrollback_len() > 0,
+            session.scrollback_len() > 0,
             "the setup did not scroll anything into history"
         );
 
         // The same two bytes `clear` sends, which is the other way a session with history
         // ends up with one line on screen: it anchors too, and deliberately — §5 is about
         // what is on screen now, not about what the session has been through.
-        term.advance(b"\x1b[2J\x1b[H$ ", 120);
-        assert_eq!(term.state.screen.content_rows(), 1);
+        session.term_mut().advance(b"\x1b[2J\x1b[H$ ", 120);
+        assert_eq!(session.content_rows(), 1);
         assert_eq!(
-            feed_anchor_rows(&term),
+            feed_anchor_rows(&session),
             Some(1),
             "the menu's history left the feed floating at the top for good"
         );
@@ -10269,11 +10516,17 @@ mod tests {
         // Scrolling back does not retire it either — `Renderer::feed_anchor_shift` spends
         // the gap against the gesture instead, so the feed stays put while the recovered
         // lines fill the space above it. The alternate screen owns the grid outright.
-        term.state.screen.scroll_view(1);
-        assert_eq!(feed_anchor_rows(&term), Some(1));
-        term.state.screen.scroll_to_bottom();
-        term.state.screen.set_mode(mt_core::ScreenMode::Alternate);
-        assert_eq!(feed_anchor_rows(&term), None);
+        session.scroll_view(1);
+        assert_eq!(feed_anchor_rows(&session), Some(1));
+        session.scroll_to_bottom();
+        // No Session wrapper for set_mode; screen.rs is where it's defined, and this
+        // test needs the raw mode flip that only the alternate-screen escape normally does.
+        session
+            .term_mut()
+            .state
+            .screen
+            .set_mode(mt_core::ScreenMode::Alternate);
+        assert_eq!(feed_anchor_rows(&session), None);
     }
 
     /// The Codex resize regression: a width change leaves a sparse primary screen over
@@ -10599,8 +10852,8 @@ line {line}"));
         renderer.refresh_row_infos();
 
         let session = renderer.session.as_ref().expect("no session");
-        let (first, last) = live_prompt_rows(session.term(), session.semantic_phase())
-            .expect("no live prompt found");
+        let (first, last) =
+            live_prompt_rows(session, session.semantic_phase()).expect("no live prompt found");
         for row in first..=last {
             assert_eq!(
                 renderer.rows[usize::from(row)].packed & row_flags::FOLD_ALPHA_MASK,
@@ -10660,13 +10913,13 @@ line {line}"));
         };
         let live = |renderer: &Renderer| {
             let session = renderer.session.as_ref()?;
-            live_prompt_rows(session.term(), session.semantic_phase())
+            live_prompt_rows(session, session.semantic_phase())
         };
         let buffer = |renderer: &Renderer| {
             renderer
                 .session
                 .as_ref()
-                .and_then(|session| session.term().edit_line())
+                .and_then(|session| session.edit_line())
                 .map_or(String::new(), |line| line.text().to_string())
         };
 
@@ -10860,7 +11113,7 @@ line {line}"));
             renderer
                 .session
                 .as_ref()
-                .and_then(|session| session.term().edit_line())
+                .and_then(|session| session.edit_line())
                 .map_or(String::new(), |line| line.text().to_string())
         };
 
@@ -10946,13 +11199,13 @@ line {line}"));
             renderer
                 .session
                 .as_ref()
-                .map_or(0, |session| session.term().state.screen.content_rows())
+                .map_or(0, |session| session.content_rows())
         };
         let high_line = |renderer: &Renderer| {
             renderer
                 .session
                 .as_ref()
-                .map_or(0, |session| session.term().high_line())
+                .map_or(0, |session| session.high_line())
         };
 
         if !settle(&mut renderer, &mut now, &|renderer| {
@@ -11073,7 +11326,6 @@ line {line}"));
                 .session
                 .as_ref()
                 .expect("no session")
-                .term()
                 .cursor_line()
         };
 
@@ -11258,8 +11510,9 @@ line {line}"));
         }
 
         fn occurrences(renderer: &Renderer, needle: &str) -> usize {
-            let term = renderer.session.as_ref().expect("no session").term();
-            let (cols, rows) = (term.cols(), term.rows());
+            let session = renderer.session.as_ref().expect("no session");
+            let term = session.term();
+            let (cols, rows) = (term.cols(), mt_core::GridSource::rows(session));
             (0..rows)
                 .map(|row| {
                     (0..cols)
@@ -11397,7 +11650,7 @@ line {line}"));
             now += 0.01;
             renderer.poll_session(now);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            if renderer.session.as_ref().is_some_and(|s| s.term().cursor_line() > 1) {
+            if renderer.session.as_ref().is_some_and(|s| s.cursor_line() > 1) {
                 break;
             }
         }
@@ -12199,6 +12452,70 @@ line {line}"));
             None,
             "`see` is not a link, whatever the row also holds"
         );
+    }
+
+    /// B4, end to end: an OSC 8 hyperlink is clickable and hoverable.
+    ///
+    /// The visible text is deliberately **not** a URL. That is the whole difference from
+    /// the scanner above and the reason B4 could not be served by it: `click here` is
+    /// prose, and only the program's own `OSC 8` says where it goes. A terminal that
+    /// scans text alone cannot open this link at all, whatever the scan is worth.
+    #[test]
+    fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        const URL: &str = "https://example.dev/ticket/42";
+        session
+            .term_mut()
+            .advance(b"see \x1b]8;;https://example.dev/ticket/42\x07click here\x1b]8;;\x07 ok", 0);
+        renderer.session = Some(session);
+        renderer.rebuild_grid();
+
+        // "see " is columns 0..4, "click here" is 4..14, " ok" follows.
+        assert_eq!(
+            renderer.link_target((6, 0)).as_deref(),
+            Some(URL),
+            "a click inside the link did not reach the program's own target"
+        );
+        assert_eq!(
+            renderer.link_target((1, 0)),
+            None,
+            "`see` is outside the link and must not open it"
+        );
+        assert_eq!(
+            renderer.link_target((15, 0)),
+            None,
+            "the empty OSC 8 closed the link and the text after it is plain"
+        );
+
+        // And the hover underlines exactly the linked run — no scan, the model knew.
+        let underlined = |r: &Renderer| -> Vec<u16> {
+            (0..r.layout.cols)
+                .filter(|&col| {
+                    r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
+                })
+                .collect()
+        };
+        assert!(renderer.set_link_hover(Some((6, 0)), 0.0));
+        assert_eq!(
+            underlined(&renderer),
+            (4..14).collect::<Vec<u16>>(),
+            "the hover underlined something other than the link's own cells"
+        );
+        assert!(!renderer.set_link_hover(Some((1, 0)), 0.0));
+        assert!(underlined(&renderer).is_empty());
     }
 
     /// SGR 8, end to end: the parser's `ext` bit, through the instance builder, to a cell

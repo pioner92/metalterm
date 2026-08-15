@@ -1,0 +1,2836 @@
+//! Differential oracle: our model against `rio-vt` and `wezterm-term` on the same bytes.
+//!
+//! Two witnesses, not one, and that is the point. `rio-vt`'s `crosswords` carries
+//! alacritty's architecture, so agreement between them proves nothing about either;
+//! `wezterm-term` is an unrelated lineage. Only with both does the consensus rule mean
+//! anything — differ from both while they agree, and the bug is ours.
+//!
+//! The pairwise `rio` comparisons below are per-cell and exact. The three-way section at
+//! the end compares the same cells and applies the rule. Replies to queries (DA, DSR) are a
+//! separate test — a matching grid says nothing about what went back to the child.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use mt_core::screen::DEFAULT_SCROLLBACK_LIMIT;
+use mt_core::{GridSource, Term};
+use rio_vt::ansi::CursorShape;
+use rio_vt::crosswords::Crosswords;
+use rio_vt::crosswords::grid::Dimensions;
+use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::event::{EventListener, RioEvent, VoidListener, WindowId};
+use rio_vt::performer::handler::Processor;
+use wezterm_term::{Terminal, TerminalConfiguration, TerminalSize};
+
+#[derive(Clone, Copy)]
+struct Size {
+    cols: usize,
+    rows: usize,
+}
+
+impl Dimensions for Size {
+    /// The trait doc says "includes scrollback and visible lines". rio's own reference
+    /// impl, `CrosswordsSize` (`crosswords/mod.rs:5438`), returns `screen_lines()` here too
+    /// — but that struct is a resize *target* with no fixed scrollback to report. Ours is
+    /// different: it's 1:1 with a `Crosswords::new(..., scrollback_lines)` call that always
+    /// passes the same cap, so we can give the honest answer instead of copying the same
+    /// gap. Confirmed inert either way — neither `Crosswords::new` nor `Crosswords::resize`
+    /// (nor `Graphics::new`/`resize`, which they call) reads `.total_lines()` off the
+    /// `Dimensions` argument in 0.5.24; only `.columns()`, `.screen_lines()`, and the square
+    /// dimensions. The dependency is a caret range, and a version that starts reading it
+    /// should get the real cap, not the screen size.
+    fn total_lines(&self) -> usize {
+        self.rows + DEFAULT_SCROLLBACK_LIMIT
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// A cell's full text: base character plus combining marks. Comparing `.ch`/`c()` alone
+/// (the original version of this function) drops marks silently — both engines could
+/// disagree about a combining accent and this comparison would never see it. A blank base
+/// folds to a space; marks, which never occur without one, pass through unchanged.
+fn ours(term: &Term, col: u16, row: u16) -> String {
+    let mut out = String::new();
+    match term.cell(col, row) {
+        Some(cell) if cell.ch != '\0' => {
+            out.push(cell.ch);
+            out.extend(cell.marks.into_iter().filter(|&m| m != '\0'));
+        }
+        _ => out.push(' '),
+    }
+    out
+}
+
+/// As `ours`, via `Grid::cell_text` rather than `Square::c()` — `c()`'s own doc comment
+/// says combining marks, ZWJ joiners and variation selectors live in `Extras::zerowidth`
+/// and reading only `c()` drops them. `cell_text` yields the base char followed by those
+/// marks and already guards the bg-only/extras-id aliasing `Square::extras_id` warns about.
+///
+/// `row` is rio's own `Line` index and is signed on purpose: `0` is the top visible row and
+/// a negative row reaches into scrollback, `-1` being the line directly above the viewport.
+/// A3 reads history through this same function rather than a second one, so the visible grid
+/// and the history behind it can never drift apart in how a cell is spelled. Rio's
+/// `Storage::compute_index` carries a `debug_assert` on the far end, so callers must stay
+/// within `-grid.history_size()..grid.screen_lines()`.
+fn theirs(term: &Crosswords<VoidListener>, col: usize, row: i32) -> String {
+    let mut chars = term.grid.cell_text(Pos::new(Line(row), Column(col)));
+    let mut out = String::new();
+    match chars.next() {
+        Some(c) if c != '\0' => out.push(c),
+        _ => out.push(' '),
+    }
+    out.extend(chars);
+    out
+}
+
+/// One mismatching cell, in the same shape `grids_match`'s error string carries.
+struct Mismatch {
+    row: u16,
+    col: u16,
+    ours: String,
+    theirs: String,
+}
+
+impl Mismatch {
+    fn describe(&self) -> String {
+        format!("row {} col {}: наш {:?}, rio {:?}", self.row, self.col, self.ours, self.theirs)
+    }
+}
+
+/// Every mismatching cell in row-major order — not just the first. `grids_match` stopped
+/// at the first, which is right for a single case but wrong for a sweep: a second,
+/// unrelated divergence hiding behind an already-known one in the same grid would never
+/// be seen (fix round 1, Finding 1). Built once here so `grids_match` and the sweep's
+/// classifier walk the identical comparison and can't drift apart from each other.
+fn all_mismatches(bytes: &[u8], cols: u16, rows: u16) -> Vec<Mismatch> {
+    let mut ours_term = Term::new(cols, rows);
+    ours_term.advance(bytes, 0);
+
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut theirs_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs_term, bytes);
+
+    let mut mismatches = Vec::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let a = ours(&ours_term, col, row);
+            let b = theirs(&theirs_term, col as usize, i32::from(row));
+            if a != b {
+                mismatches.push(Mismatch { row, col, ours: a, theirs: b });
+            }
+        }
+    }
+    mismatches
+}
+
+/// First mismatch only — right for a single hand-built case, where one clear error beats
+/// an exhaustive dump. Built on `all_mismatches` rather than its own walk (below cost:
+/// grids here are at most 4800 cells, microseconds either way) so the early-return
+/// behavior every existing caller relies on can never silently diverge from what the
+/// sweep sees.
+fn grids_match(bytes: &[u8], cols: u16, rows: u16) -> Result<(), String> {
+    match all_mismatches(bytes, cols, rows).into_iter().next() {
+        Some(m) => Err(m.describe()),
+        None => Ok(()),
+    }
+}
+
+#[test]
+fn plain_text_and_sgr_agree() {
+    let cases: &[&[u8]] = &[
+        b"hello world",
+        b"\x1b[1;32mgreen bold\x1b[0m plain",
+        b"one\r\ntwo\r\nthree",
+        b"abc\x1b[2Dx",
+    ];
+    for case in cases {
+        grids_match(case, 20, 6).unwrap_or_else(|e| panic!("{:?}: {e}", String::from_utf8_lossy(case)));
+    }
+}
+
+/// Fix round 1, Finding 1's positive check: the original `ours`/`theirs` compared only the
+/// base character, so a divergence confined to marks was invisible — `grids_match` could
+/// not tell a matching accent from a missing one. Proof it now can: both sides carry the
+/// mark (measured directly, not inferred from `grids_match` alone, since two blanks would
+/// also agree), and the byte sequence still matches end to end.
+#[test]
+fn a_combining_mark_agrees_and_is_actually_seen() {
+    let bytes = "e\u{0301}".as_bytes(); // e + combining acute
+    let mut term = Term::new(20, 6);
+    term.advance(bytes, 0);
+    assert_eq!(ours(&term, 0, 0), "e\u{0301}", "the comparison must read the mark, not just the base char");
+    grids_match(bytes, 20, 6).expect("base + one combining accent, both sides");
+}
+
+/// A real divergence in the marks Finding 1 made visible — not manufactured to satisfy a
+/// prediction. A lone combining accent (above) agrees on both sides; this one doesn't,
+/// because it is past our own documented limit. rio's `Extras::zerowidth` is an unbounded
+/// `Vec<char>`, ours is a fixed array, so past the cap the extra mark survives only on
+/// rio's side.
+///
+/// **Moved from three marks to four (B2, 2026-08-14).** The three-mark case used to sit
+/// here and now agrees: `MAX_MARKS` went 2 → 3 because real text needs three — Biblical
+/// Hebrew with cantillation, measured on Genesis 1:1, where two of eighteen bases carry
+/// three marks. The divergence did not vanish, it moved up by one, which is what a cap
+/// does; the test follows it rather than being deleted, since the *shape* — fixed array
+/// against unbounded vector — is unchanged and still worth a witness.
+///
+/// Verdict: design difference — our fixed cap versus rio's unbounded mark storage.
+/// Recorded in `docs/superpowers/plans/oracle-divergences.md`.
+#[test]
+fn marks_past_our_cap_are_a_known_divergence() {
+    // grave + acute + circumflex + tilde: four marks, one past the cap.
+    let bytes = "e\u{0300}\u{0301}\u{0302}\u{0303}".as_bytes();
+    let err = grids_match(bytes, 20, 6)
+        .expect_err("the cap should drop the fourth accent on our side, not rio's");
+    let expected = format!(
+        "row 0 col 0: наш {:?}, rio {:?}",
+        "e\u{0300}\u{0301}\u{0302}",
+        "e\u{0300}\u{0301}\u{0302}\u{0303}"
+    );
+    assert_eq!(err, expected);
+}
+
+/// The other half of the same change, and the one that makes it worth having: three marks
+/// now **agree** with both witnesses, where before we dropped the third.
+#[test]
+fn three_marks_now_agree_with_both_witnesses() {
+    // The cantillated Hebrew base from Genesis 1:1: shin + shin-dot + hiriq + tipeha.
+    let bytes = "\u{05E9}\u{05C1}\u{05B4}\u{0596}".as_bytes();
+    grids_match(bytes, 20, 6).expect("three marks on one base, ours against rio");
+
+    // Asserted against the sequence itself, not merely against each other: two readers that
+    // both fold marks away would be equal and both wrong, which is the exact failure this
+    // file exists to prevent. `wez_cells`'s reading was checked for single marks in A8 and
+    // never for three.
+    let want = "\u{05E9}\u{05C1}\u{05B4}\u{0596}";
+    let wez = wez_cells(bytes, 20, 6);
+    let mine = our_cells(bytes, 20, 6);
+    assert_eq!(mine[0][0], want, "our reader lost a mark");
+    assert_eq!(wez[0][0], want, "wezterm's reader lost a mark");
+}
+
+/// Finding 2: rio defaults `Mode::GRAPHEME_CLUSTER` on (`crosswords/mod.rs:521` in 0.5.24);
+/// mt-core has no clustering, only per-codepoint width (`width.rs`). Ruling: do not disable
+/// rio's clustering to make this agree — two engines segmenting Unicode differently is a
+/// real difference the migration has to account for, so this test characterises it instead.
+///
+/// mt-core treats each emoji as its own wide cell and glues a following ZWJ onto it as a
+/// mark; rio folds the whole 4-emoji/3-ZWJ family sequence into one grapheme cluster at a
+/// single cell. Divergence starts at cell 0 itself, not where the emoji "should" continue:
+/// rio's cell 0 carries the entire cluster's text via `Extras::zerowidth`, ours carries only
+/// the first emoji plus its one attached mark.
+///
+/// Coordinate moved from the review's own proof (row 0 col 2, on the pre-fix base-char-only
+/// comparison) to col 0 here: under `.ch`/`c()` alone, col 0 happened to agree — both engines'
+/// base char there is the same first emoji — so the old comparison's first visible mismatch
+/// was col 2, where our second emoji and rio's blank cell differ by base char alone. Comparing
+/// full text catches the real divergence one cell earlier, at the cluster itself. Not a
+/// regression; a more complete comparison finding an earlier disagreement.
+///
+/// Verdict: design difference — rio clusters graphemes, mt-core does not. Recorded in
+/// `docs/superpowers/plans/oracle-divergences.md`.
+#[test]
+fn zwj_emoji_sequence_is_a_known_divergence() {
+    let bytes = "👨\u{200D}👩\u{200D}👧\u{200D}👦".as_bytes(); // family: man, woman, girl, boy
+    let err = grids_match(bytes, 20, 6).expect_err("rio should cluster the sequence, mt-core should not");
+    let expected = format!(
+        "row 0 col 0: наш {:?}, rio {:?}",
+        "👨\u{200D}",
+        "👨\u{200D}👩\u{200D}👧\u{200D}👦"
+    );
+    assert_eq!(err, expected);
+}
+
+// ------------------------------------------------------- fuzz corpus sweep ---
+
+/// xorshift64: seedable and deterministic, mirroring `fuzz.rs`'s own house rng rather
+/// than pulling a crate dependency in for a test-only generator.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+/// Printable text, SGR runs and cursor moves — the shapes a shell actually emits.
+/// Deliberately no DCS and no OSC here: those are compared by reply, not by grid.
+/// ASCII plus Cyrillic only — both non-combining and width-1, so this stays a sweep for
+/// structural VT divergence (addressing, erase, SGR, linefeeds) rather than re-finding
+/// the marks/grapheme divergences task 8 already characterised.
+fn random_stream(seed: u64, len: usize) -> Vec<u8> {
+    random_ops(seed, len).concat()
+}
+
+/// The same stream, still one op at a time — the shape a minimizer needs, since dropping a
+/// byte from the middle of a CSI sequence turns one op into a different one rather than
+/// removing it. `random_stream` is this concatenated, so the corpus is unchanged by the
+/// split: every sweep number recorded in `oracle-divergences.md` reproduces across it.
+fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(match rng.below(6) {
+            0 => b"\r\n".to_vec(),
+            1 => format!("\x1b[{}m", rng.below(38)).into_bytes(),
+            2 => format!("\x1b[{};{}H", rng.below(8) + 1, rng.below(20) + 1).into_bytes(),
+            3 => b"\x1b[K".to_vec(),
+            4 => vec![b'a' + (rng.below(26) as u8)],
+            _ => "абвгд".as_bytes().to_vec(),
+        });
+    }
+    out
+}
+
+/// Widen with `MT_ORACLE_SEEDS`, the same convention `fuzz.rs` uses for `MT_FUZZ_SEEDS`.
+fn seed_count() -> u64 {
+    std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
+}
+
+/// Found by this sweep at seed 16, minimized from a 1086-byte, 259-op failing prefix
+/// down to this: fill all 20 columns (four copies of the 5-char, width-1 "абвгд"), which
+/// leaves the cursor parked on column 19 with a wrap deferred, then `CSI K` (EL, erase
+/// to end of line — the default parameter).
+///
+/// mt-core's `'K'` handler (`term.rs`) erases unconditionally from `t.col` to `cols()`;
+/// during a deferred wrap `t.col` is still the last column (`print_char` clamps it there
+/// rather than advancing), so that column is erased. rio's `clear_line`
+/// (`crosswords/mod.rs`) special-cases this: `LineClearMode::Right if
+/// self.grid.cursor.should_wrap => return` — a deliberate no-op guard, not an oversight.
+///
+/// Verdict: design difference, genuinely contested — but NOT symmetric on spec grounds,
+/// and an earlier version of this comment implied the wrong direction. Per DEC STD 070
+/// p. 5-141 (quoted by GitHub user j4james on alacritty#6159): printing a character in
+/// the last column doesn't advance the column, it only sets a "last column" flag — the
+/// deferred-wrap state — and EL at that point is specified to erase the character
+/// sitting there. Erasing (mt-core's behavior) is, in j4james's words, "technically the
+/// correct behavior" per the original DEC standard; alacritty maintainer chrisduerr
+/// agreed and named it as likely why xterm does the same. mt-core produces that answer
+/// by accident of a generic `'K'` handler with no comment on the case at all — not by
+/// deliberately following the standard. rio's no-op guard is the deliberate departure:
+/// chrisduerr called erasing "technically correct and likely the simpler
+/// implementation", then still shipped alacritty#6624 to stop doing it, because real
+/// shells lean on `\e[K` to paint a whole line's background — impossible without knowing
+/// the terminal width otherwise — and strict erasure eats the last visible character out
+/// from under that idiom. kitty makes the same deliberate choice (chrisduerr, same
+/// thread: "`\e[0K` is ignored after the last column"); konsole always did. So: mt-core's
+/// answer is the historically spec-conformant one; rio's is a considered,
+/// usability-motivated departure from that spec, shared with two other current terminal
+/// emulators. Neither reading is a defect and "non-blocking" still stands — but on
+/// spec-conformance specifically, mt-core is the conformant side, not rio. Practical
+/// consequence for the adapter: a full-width line redrawn with `\e[K` at end-of-line
+/// leaves one cell different between engines.
+#[test]
+fn erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence() {
+    let bytes = "абвгдабвгдабвгдабвгд\x1b[K".as_bytes();
+    let err = grids_match(bytes, 20, 8)
+        .expect_err("EL during a deferred wrap should erase on our side, no-op on rio's");
+    assert_eq!(err, "row 0 col 19: наш \" \", rio \"д\"");
+}
+
+/// The sweep's fixed grid — named so the signature check below can reference `cols - 1`
+/// instead of a bare `19` that would silently stop matching if this ever changed
+/// (fix round 1, Minor).
+const SWEEP_COLS: u16 = 20;
+const SWEEP_ROWS: u16 = 8;
+
+/// Structural test for the one characterised signature (deferred-wrap `CSI K`, see
+/// `erase_to_right_at_the_deferred_wrap_column_is_a_known_divergence`): last column,
+/// ours erased it, rio didn't. Checks the parsed `Mismatch` fields rather than a
+/// substring of a formatted string (fix round 1, Minor) — a coordinate or value check
+/// can't be fooled by incidental text inside a different divergence's Debug output the
+/// way a substring match could.
+fn is_known_pending_wrap_el_divergence(m: &Mismatch) -> bool {
+    m.col == SWEEP_COLS - 1 && m.ours == " " && m.theirs != " "
+}
+
+#[test]
+fn random_streams_agree() {
+    // `all_mismatches`, not `grids_match`: a seed can carry more than one mismatching
+    // cell, and `grids_match`'s first-match-only return would let a second, unrelated
+    // divergence hide behind an already-known one in the same grid — invisible to a
+    // classifier built on `grids_match` alone (fix round 1, Finding 1).
+    let mut seeds_diverged = 0u64;
+    let mut unexplained: Vec<String> = Vec::new();
+    let mut known = 0usize;
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        let mismatches = all_mismatches(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        if mismatches.is_empty() {
+            continue;
+        }
+        seeds_diverged += 1;
+        for m in &mismatches {
+            if is_known_pending_wrap_el_divergence(m) {
+                known += 1;
+            } else {
+                unexplained.push(format!("seed {seed}: {}", m.describe()));
+            }
+        }
+    }
+    // A 2000-seed run of this same sweep, scanned exhaustively (every cell, not just
+    // the first per seed), found 177 mismatching cells across 171 diverging seeds — five
+    // seeds carry more than one (four with two, one with three) — every one matching the
+    // signature above. Rather than assert this sweep empty — which the ruling forbids
+    // working around by narrowing `grids_match` itself — mismatches matching the one
+    // already-characterised signature are expected and excluded; anything else is not,
+    // and fails loudly with seed and coordinate. `all_mismatches` itself does no
+    // filtering; only this test's own bookkeeping does.
+    assert!(
+        unexplained.is_empty(),
+        "{} unexplained mismatch(es) across {} of {} сидов ({} matching the known \
+         pending-wrap+EL signature):\n{}",
+        unexplained.len(),
+        seeds_diverged,
+        seed_count(),
+        known,
+        unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+// ---------------------------------------------------------- reply oracle ---
+
+/// Collects what the model wants to write back to the child. rio delivers pty replies
+/// through `EventListener::send_event`, boxed as `RioEvent::PtyWrite(route_id, text)` —
+/// there is no `state.reply`-shaped field to read on rio's side, so this stands in for one.
+#[derive(Clone, Default)]
+struct Collector(Rc<RefCell<Vec<u8>>>);
+
+impl EventListener for Collector {
+    fn send_event(&self, event: RioEvent, _id: WindowId) {
+        if let RioEvent::PtyWrite(_route, text) = event {
+            self.0.borrow_mut().extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+fn replies_match(bytes: &[u8]) -> Result<(), String> {
+    let mut ours = Term::new(20, 6);
+    ours.advance(bytes, 0);
+    let ours_reply = ours.state.reply.clone();
+
+    let collector = Collector::default();
+    let mut theirs = Crosswords::new(
+        Size { cols: 20, rows: 6 },
+        CursorShape::Block,
+        collector.clone(),
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs, bytes);
+    let theirs_reply = collector.0.borrow().clone();
+
+    if ours_reply == theirs_reply {
+        Ok(())
+    } else {
+        Err(format!(
+            "наш {:?}, rio {:?}",
+            String::from_utf8_lossy(&ours_reply),
+            String::from_utf8_lossy(&theirs_reply)
+        ))
+    }
+}
+
+/// Four query/reply pairs, each read from both sides before writing its assertion —
+/// `term.rs`'s `csi_dispatch` (`'c'`, `'n'`, `'p'` arms) against rio's `identify_terminal`,
+/// `device_status` and `report_private_mode` (`crosswords/mod.rs`).
+///
+/// **DA1** (`CSI c`, primary device attributes) is the one accepted divergence: the two
+/// engines honestly advertise different capabilities, which is the entire point of the
+/// query. Ours answers VT220 + ANSI colour only (`'c' if intermediates.is_empty()`) —
+/// deliberately no `4` (sixel) or `9`: "claiming a capability we have not implemented is
+/// worse than staying quiet — the program then sends sequences we drop on the floor." Rio
+/// answers VT220 + sixel(4) + selective erase(6) + ANSI colour(22) + OSC-52 clipboard(52)
+/// (`identify_terminal`, `crosswords/mod.rs:3904`) — it implements sixel, so it says so.
+/// Pinned via `expect_err` rather than asserted away, the same way divergences 1–3 in
+/// `oracle-divergences.md` are.
+///
+/// **DSR status** (`CSI 5n`, "are you OK") agrees: both sides answer the fixed `\x1b[0n`
+/// (`term.rs`; `device_status`, `crosswords/mod.rs:3991`).
+///
+/// **DSR cursor position** (`CSI 6n`, CPR) is the blocking case, not just another data
+/// point: `readline` sends it to work out where a wrapped prompt landed, and a wrong
+/// answer breaks line editing while the grid still looks correct — see `TermState::reply`'s
+/// own doc comment in `term.rs`. It agrees: both format `\x1b[{row+1};{col+1}R` off the
+/// live cursor position (`term.rs`; `device_status`, `crosswords/mod.rs:3996`), and after
+/// "hello" both cursors are at the same place. That agreement holds only as far as the
+/// cursor itself tracks identically between engines — which is what the grid sweep (Task 9)
+/// already stress-tests for the structural cases (addressing, wrapping) that would move it.
+///
+/// **DECRQM autowrap** (`CSI ?7$p`, "is DECAWM set") agrees: default autowrap is on on both
+/// sides, so both answer "set" — ours `\x1b[?7;1$y` (`'p' if intermediates == b"?$"`, mode 7
+/// → `t.autowrap`, `Some(true) => 1`), rio `\x1b[?7;1$y` (`report_private_mode`; mode 7 is
+/// `NamedPrivateMode::LineWrap`, `ansi/mode.rs:58,110`; `ModeState::Set as u8 == 1`).
+#[test]
+fn replies_to_queries_agree() {
+    let da1 = replies_match(b"\x1b[c")
+        .expect_err("DA1 should still diverge — both engines honestly advertise real capabilities");
+    let expected_da1 = format!("наш {:?}, rio {:?}", "\x1b[?62;22c", "\x1b[?62;4;6;22;52c");
+    assert_eq!(da1, expected_da1);
+
+    replies_match(b"\x1b[5n").expect("DSR status (\"are you OK\") must agree");
+    replies_match(b"hello\x1b[6n").expect(
+        "DSR cursor position must agree: readline uses it to find where a wrapped prompt \
+         landed, and a wrong answer breaks line editing while the grid looks perfect",
+    );
+    replies_match(b"\x1b[?7$p").expect("DECRQM autowrap must agree");
+}
+
+// ------------------------------------------------------ recorded fixtures ---
+
+/// A real Claude Code welcome frame, already used by `mt-gpu`'s golden test
+/// (`claude_welcome_replay_has_a_continuous_rounded_frame`, `crates/mt-gpu/tests/golden.rs`).
+///
+/// The brief for this task names the fixture path as `crates/mt-gpu/tests/claude-
+/// welcome.bytes` and the dimensions as 100×30 — neither is right. The file lives at
+/// `crates/mt-shell/tests/fixtures/claude-welcome.bytes` (confirmed: `find` for
+/// `claude-welcome.bytes` across the whole worktree returns exactly this one path, nothing
+/// under `mt-gpu/tests`). The dimensions are 120×40, confirmed three independent ways: (1)
+/// `golden.rs`'s own `const COLS: u16 = 120; const ROWS: u16 = 40;` for this exact fixture,
+/// (2) commit fa7948e's message, "replayed 6263 bytes at 120x40", and (3) `wc -c` on the
+/// fixture file itself reports exactly 6263 bytes, matching (2). Feeding the wrong grid
+/// size would measure this test's own choice of dimensions, not the two engines — a replay
+/// this deep into cursor addressing and SGR state depends on the same column width the
+/// original recording wrapped against.
+#[test]
+fn recorded_frames_agree() {
+    let bytes = include_bytes!("../../mt-shell/tests/fixtures/claude-welcome.bytes");
+    grids_match(bytes, 120, 40).expect("claude welcome frame");
+}
+
+/// Both engines reflow their whole scrollback on resize: `Term::resize` on ours,
+/// `Crosswords::resize::<Size>` on rio's (rio's scrollback limit is a line count, same
+/// unit `DEFAULT_SCROLLBACK_LIMIT` already uses elsewhere in this file). 40 lines of
+/// 51-column content into a 40-column screen is 2 visible rows of history per input line
+/// before the resize, so this exercises real rewrapping, not just a narrower viewport.
+#[test]
+fn reflow_after_resize_agrees() {
+    let mut bytes = Vec::new();
+    for i in 0..40 {
+        bytes.extend_from_slice(
+            format!("L{i:03}-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghij\r\n").as_bytes(),
+        );
+    }
+    let mut ours_term = Term::new(40, 10);
+    ours_term.advance(&bytes, 0);
+    ours_term.resize(20, 10);
+
+    let size = Size { cols: 40, rows: 10 };
+    let mut theirs_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut theirs_term, &bytes);
+    theirs_term.resize::<Size>(Size { cols: 20, rows: 10 });
+
+    let mut divergences = Vec::new();
+    for row in 0..10u16 {
+        for col in 0..20u16 {
+            let a = ours(&ours_term, col, row);
+            let b = theirs(&theirs_term, col as usize, i32::from(row));
+            if a != b {
+                divergences.push(format!("row {row} col {col}: наш {a:?}, rio {b:?}"));
+            }
+        }
+    }
+    assert!(divergences.is_empty(), "{}", divergences.join("\n"));
+}
+
+// ------------------------------------------- consensus: three engines at once ---
+
+/// wezterm asks its embedder for the scrollback cap and the palette. Both are set to match
+/// what the other two engines are given, because an oracle configured into agreement
+/// witnesses nothing.
+#[derive(Debug)]
+struct OracleConfig;
+
+impl TerminalConfiguration for OracleConfig {
+    fn scrollback_size(&self) -> usize {
+        DEFAULT_SCROLLBACK_LIMIT
+    }
+
+    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
+        wezterm_term::color::ColorPalette::default()
+    }
+}
+
+/// The visible grid as one string per cell, row-major — the same shape `ours` and `theirs`
+/// are read in, kept per-cell rather than joined so a signature can name a column.
+fn our_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    (0..rows)
+        .map(|row| (0..cols).map(|col| ours(&term, col, row)).collect())
+        .collect()
+}
+
+fn rio_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    (0..rows)
+        .map(|row| (0..cols).map(|col| theirs(&term, col as usize, i32::from(row))).collect())
+        .collect()
+}
+
+/// A wezterm terminal fed `bytes`, built the single way every axis in this file must build
+/// one.
+///
+/// The `?7h` below is a **belt**, and the comment that used to be here was wrong about why.
+/// It read "wezterm leaves DECAWM to its embedder … while the other two wrap by default",
+/// generalised from wezterm's own tests sending `?7h` by hand. Measured at rev `fe3006ae`
+/// (`probe_wez_autowrap_default`, A5): wezterm **wraps by default** — 25 characters into a
+/// 20-column screen fill row 1 with no `?7h` at all — and answers DECRQM `?7` with "set"
+/// before anything is sent. So the line corrects nothing today; it is kept because a witness
+/// that silently changed this default would bias every grid axis at once, and one byte is
+/// cheap insurance against that. Keeping it in one function is what stops a new reader from
+/// omitting it and comparing three engines under two different wrap rules.
+fn wez_term(bytes: &[u8], cols: u16, rows: u16) -> Terminal {
+    let mut term = wez_term_raw(cols, rows, Box::new(Vec::new()));
+    term.advance_bytes(b"\x1b[?7h");
+    term.advance_bytes(bytes);
+    term
+}
+
+/// The bare constructor: nothing fed, **no equaliser**, and the caller's own writer.
+///
+/// Split out for A5, where `wez_term`'s `?7h` would stop being a correction and become the
+/// measurement itself — the mode axis asks what DECAWM's default *is*, and injecting it
+/// first would have all three answer "set" and call the harness's own byte an agreement.
+fn wez_term_raw(cols: u16, rows: u16, writer: Box<dyn std::io::Write + Send>) -> Terminal {
+    Terminal::new(
+        TerminalSize {
+            rows: rows as usize,
+            cols: cols as usize,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        },
+        Arc::new(OracleConfig),
+        "metalterm-oracle",
+        "0",
+        writer,
+    )
+}
+
+fn wez_cells(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = wez_term(bytes, cols, rows);
+    wez_cells_of(&mut term, cols, rows)
+}
+
+/// The reading half, split from the feeding half so a test can read an engine it has already
+/// resized (see `our_history_of`).
+fn wez_cells_of(term: &mut Terminal, cols: u16, rows: u16) -> Vec<Vec<String>> {
+    // `Screen::visible_lines` is `#[cfg(test)]` — it exists only inside wezterm's own test
+    // builds, so an embedder reads cell by cell instead. A cell wezterm has never written
+    // reads back as the empty string; the other two spell that blank as a space, so it is
+    // normalised here rather than reported as a disagreement about nothing.
+    let screen = term.screen_mut();
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let text = match screen.get_cell(col as usize, i64::from(row)) {
+                Some(cell) if !cell.str().is_empty() => cell.str().to_string(),
+                _ => " ".to_string(),
+            };
+            line.push(text);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// The row-level spelling of the signature `is_known_pending_wrap_el_divergence` matches per
+/// cell: every column agrees except the last, where we erased and the witness did not.
+fn is_known_pending_wrap_el_row(mine: &[String], witness: &[String]) -> bool {
+    let last = SWEEP_COLS as usize - 1;
+    mine.len() == witness.len()
+        && mine.len() == SWEEP_COLS as usize
+        && mine[..last] == witness[..last]
+        && mine[last] == " "
+        && witness[last] != " "
+}
+
+/// The consensus rule, and the whole reason a second engine is here: **where we differ from
+/// both witnesses and the two of them agree with each other, the bug is ours.** Where we
+/// differ from only one, it is a question rather than a verdict — two conformant terminals
+/// disagree about plenty.
+///
+/// rio cannot pose that question alone. Its `crosswords` carries alacritty's architecture
+/// and vocabulary, so agreement between them is agreement between relatives. wezterm is an
+/// independent lineage, which is the only property that makes a third reading worth
+/// anything.
+///
+/// The one already-characterised signature is excluded here exactly as
+/// `random_streams_agree` excludes it, and for the same reason: a gate that is permanently
+/// red gates nothing. What this sweep established on its first run is recorded in
+/// `oracle-divergences.md` — the deferred-wrap `CSI K` divergence is **not** rio being
+/// idiosyncratic. wezterm reads the same way, from an unrelated lineage, and we are alone.
+#[test]
+fn the_consensus_rule_finds_no_bug_of_ours() {
+    let mut ours_against_both = Vec::new();
+    let mut known = 0usize;
+    let mut one_sided = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        let mine = our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS as usize {
+            if mine[row] == rio[row] && mine[row] == wez[row] {
+                continue;
+            }
+            if rio[row] != wez[row] {
+                one_sided += 1;
+                continue;
+            }
+            if is_known_pending_wrap_el_row(&mine[row], &rio[row]) {
+                known += 1;
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed} row {row}:\n  наш       {:?}\n  оба они   {:?}",
+                mine[row].concat().trim_end(),
+                rio[row].concat().trim_end()
+            ));
+        }
+    }
+
+    // Printed on success too, not only in the failure message: the interesting number here
+    // is `one_sided`. It is how often the two witnesses disagree with each other, which is
+    // the measure of whether they are independent enough for the rule to mean anything.
+    // Visible under `--nocapture`.
+    eprintln!(
+        "consensus over {} сидов: известных расхождений {known}, односторонних {one_sided}, \
+         наших багов {}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и), где мы расходимся с обоими эталонами, а они согласны между собой, и это \
+         не известная сигнатура — по правилу консенсуса это наш баг. Известных расхождений: \
+         {}. Расхождений с одним эталоном: {} — это вопросы, не баги.\n{}",
+        ours_against_both.len(),
+        known,
+        one_sided,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// The consensus rule is only worth stating if the two witnesses are read like with like:
+/// two engines whose readers disagree about how to spell a blank would make every verdict
+/// meaningless before a single seed ran.
+#[test]
+fn the_two_witnesses_are_read_the_same_way() {
+    let bytes = b"hello\r\nworld\x1b[1;32m!\x1b[0m";
+    let rio = rio_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    assert_eq!(rio, wez, "the two witnesses were not read the same way");
+}
+
+// ------------------------------------------------- A1: cell attributes ---
+
+/// The attribute axes all three engines store **as flags**, and deliberately nothing else.
+///
+/// Colour is absent on purpose, and so is SGR 7. `mt-core` resolves both at write time: a
+/// cell holds `fg: u32`/`bg: u32` already looked up through the active theme
+/// (`SourceCell`), and SGR 7 is applied by swapping those two as the cell is written
+/// (`term.rs`, "Set by SGR 7; swaps fg and bg at write time"). rio and wezterm store the
+/// instruction instead — a logical `AnsiColor`/`ColorAttribute` plus an INVERSE/reverse bit
+/// — and resolve it at draw time against their own palettes.
+///
+/// So a colour comparison across the three would measure whose default palette is whose,
+/// not whose engine is right, and an inverse comparison would report `false` from us
+/// against `true` from both witnesses on every SGR 7 cell while all three agree about what
+/// the cell actually looks like. Both are recorded in `oracle-divergences.md` as
+/// differences in kind. The six axes below are palette-independent and mean the same thing
+/// in all three engines.
+///
+/// Two more are left out because a witness cannot represent them: rio's `StyleFlags` has no
+/// overline bit (SGR 53) and no blink bit (SGR 5), where `mt-core` carries both and wezterm
+/// exposes `overline()`/`blink()`. Including them would manufacture a permanent one-sided
+/// divergence that says nothing after the first time it is seen.
+#[derive(PartialEq, Eq, Debug, Clone, Copy, Default)]
+struct Attrs {
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    hidden: bool,
+}
+
+fn our_attrs(term: &Term, col: u16, row: u16) -> Attrs {
+    use mt_core::screen::{ext_flags, flags};
+    let Some(cell) = term.cell(col, row) else {
+        return Attrs::default();
+    };
+    Attrs {
+        bold: cell.flags & flags::BOLD != 0,
+        dim: cell.flags & flags::DIM != 0,
+        italic: cell.flags & flags::ITALIC != 0,
+        underline: cell.flags & flags::UNDERLINE != 0,
+        strike: cell.flags & flags::STRIKE != 0,
+        hidden: cell.ext & ext_flags::HIDDEN != 0,
+    }
+}
+
+fn rio_attrs(term: &Crosswords<VoidListener>, col: usize, row: usize) -> Attrs {
+    use rio_vt::crosswords::style::StyleFlags;
+    let square = term.grid[Line(row as i32)][Column(col)];
+    let styles = term.grid.style_set.styles();
+    let Some(style) = styles.get(square.style_id() as usize) else {
+        return Attrs::default();
+    };
+    Attrs {
+        bold: style.flags.contains(StyleFlags::BOLD),
+        dim: style.flags.contains(StyleFlags::DIM),
+        italic: style.flags.contains(StyleFlags::ITALIC),
+        underline: style.flags.intersects(StyleFlags::ALL_UNDERLINES),
+        strike: style.flags.contains(StyleFlags::STRIKEOUT),
+        hidden: style.flags.contains(StyleFlags::HIDDEN),
+    }
+}
+
+fn wez_attrs(cell: &wezterm_term::Cell) -> Attrs {
+    use wezterm_term::{Intensity, Underline};
+    let a = cell.attrs();
+    Attrs {
+        bold: a.intensity() == Intensity::Bold,
+        dim: a.intensity() == Intensity::Half,
+        italic: a.italic(),
+        underline: a.underline() != Underline::None,
+        strike: a.strikethrough(),
+        hidden: a.invisible(),
+    }
+}
+
+fn wez_attr_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let attrs = match screen.get_cell(col as usize, i64::from(row)) {
+                Some(cell) => wez_attrs(cell),
+                None => Attrs::default(),
+            };
+            line.push(attrs);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// A1: the attribute axes swept exactly as the text axis is, under the same consensus rule.
+///
+/// Worth stating plainly why this test had to exist: `plain_text_and_sgr_agree` above is
+/// named for SGR, but every comparison it makes goes through `ours`/`theirs`, which read
+/// *text*. It proves the characters survive an SGR sequence, not that the attributes the
+/// sequence set are the ones that landed. Until this sweep, agreement on bold, dim, italic,
+/// underline, strike and conceal was established by nothing at all — one of the nine axes
+/// the hardening plan calls unverified.
+/// The characterised A1 signature: a **blank** cell where we carry no attributes and the
+/// witnesses carry the pen's. Measured, not assumed — `probe_failing_seed_row` dumps the
+/// grid that establishes it. On every cell that holds a character, all three engines agree
+/// bit for bit; the divergence is confined to cells with nothing in them, which a line
+/// scrolling in under a styled pen produces in quantity.
+///
+/// Excluded from the gate for the same reason the deferred-wrap signature is: a permanently
+/// red test gates nothing. Recorded in `oracle-divergences.md` (A1) with a B-stream item —
+/// it is a real difference, narrow and low-severity, not a thing to leave unnamed.
+fn is_known_blank_pen_divergence(text: &str, mine: Attrs, witness: Attrs) -> bool {
+    text.trim().is_empty() && mine == Attrs::default() && witness != Attrs::default()
+}
+
+#[test]
+fn attributes_agree_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut known = 0usize;
+    let mut one_sided = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, &bytes);
+
+        let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS {
+            for col in 0..SWEEP_COLS {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, col as usize, row as usize);
+                let wez = wez[row as usize][col as usize];
+
+                if mine == rio && mine == wez {
+                    continue;
+                }
+                if rio != wez {
+                    one_sided += 1;
+                    continue;
+                }
+                if is_known_blank_pen_divergence(&ours(&mine_term, col, row), mine, rio) {
+                    known += 1;
+                    continue;
+                }
+                ours_against_both.push(format!(
+                    "seed {seed} row {row} col {col}:\n  наш       {mine:?}\n  оба они   {rio:?}"
+                ));
+            }
+        }
+    }
+
+    eprintln!(
+        "attrs over {} сидов: наших багов {}, известных {known}, односторонних {one_sided}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} ячеек(и), где наши атрибуты расходятся с обоими эталонами при их согласии — по \
+         правилу консенсуса это наш баг. Односторонних: {}.\n{}",
+        ours_against_both.len(),
+        one_sided,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// The positive control for the axis above. A sweep that reported zero divergences because
+/// every reader always returned `Attrs::default()` would look exactly like a sweep that
+/// found real agreement, and this whole file exists because that kind of vacuous pass is
+/// what a comparison fails at silently.
+#[test]
+fn the_attribute_readers_actually_see_an_attribute() {
+    let bytes = b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[9mS\x1b[0m\x1b[2mD\x1b[0m";
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(bytes, 0);
+
+    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let mut rio_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut rio_term, bytes);
+
+    let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    // Column 0 bold, 1 italic, 2 underline, 3 strike, 4 dim — read back from all three.
+    for (col, name) in [(0u16, "bold"), (1, "italic"), (2, "underline"), (3, "strike"), (4, "dim")] {
+        let mine = our_attrs(&mine_term, col, 0);
+        let rio = rio_attrs(&rio_term, col as usize, 0);
+        let w = wez[0][col as usize];
+        assert_ne!(mine, Attrs::default(), "our reader saw no {name} at col {col}");
+        assert_ne!(rio, Attrs::default(), "rio's reader saw no {name} at col {col}");
+        assert_ne!(w, Attrs::default(), "wezterm's reader saw no {name} at col {col}");
+        assert_eq!(mine, rio, "{name}: ours vs rio");
+        assert_eq!(mine, w, "{name}: ours vs wezterm");
+    }
+}
+
+/// Diagnostic probe for the attribute divergence, not a gate. Prints all three readings for
+/// hand-built cases where the right answer is known by inspection, so a reader bug and an
+/// engine difference can be told apart.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_attribute_readings() {
+    let cases: &[(&str, &[u8])] = &[
+        ("written italic then plain", b"\x1b[3mAB\x1b[0mCD"),
+        ("underline then erase to end of line", b"\x1b[4m\x1b[K"),
+        ("fill, then underline + EL from col 4", b"XXXXXXXXXX\x1b[1;5H\x1b[4m\x1b[K"),
+        ("italic, then newline onto a fresh row", b"\x1b[3mA\r\nB"),
+        ("italic, then scroll a new row in", b"\x1b[3mA\x1b[8;1H\r\n"),
+    ];
+
+    for (name, bytes) in cases {
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, bytes);
+
+        let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        println!("\n=== {name} ===");
+        for row in 0..3u16 {
+            for col in 0..6u16 {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, col as usize, row as usize);
+                let w = wez[row as usize][col as usize];
+                if mine == rio && mine == w {
+                    continue;
+                }
+                let flags = |a: Attrs| {
+                    let mut s = String::new();
+                    for (on, ch) in [
+                        (a.bold, 'B'),
+                        (a.dim, 'D'),
+                        (a.italic, 'I'),
+                        (a.underline, 'U'),
+                        (a.strike, 'S'),
+                        (a.hidden, 'H'),
+                    ] {
+                        s.push(if on { ch } else { '.' });
+                    }
+                    s
+                };
+                println!(
+                    "  r{row} c{col} текст {:?}: наш {} | rio {} | wez {}",
+                    ours(&mine_term, col, row),
+                    flags(mine),
+                    flags(rio),
+                    flags(w)
+                );
+            }
+        }
+    }
+}
+
+/// Dumps one failing seed's grid in full — every cell, agreeing or not — so a
+/// systematically wrong reader (which looks exactly like a disagreeing engine) can be told
+/// apart from a real divergence.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_failing_seed_row() {
+    let bytes = random_stream(0, 400);
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(&bytes, 0);
+
+    let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+    let mut rio_term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut rio_term, &bytes);
+    let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    let flags = |a: Attrs| {
+        let mut s = String::new();
+        for (on, ch) in [
+            (a.bold, 'B'),
+            (a.dim, 'D'),
+            (a.italic, 'I'),
+            (a.underline, 'U'),
+            (a.strike, 'S'),
+            (a.hidden, 'H'),
+        ] {
+            s.push(if on { ch } else { '.' });
+        }
+        s
+    };
+
+    for row in 0..SWEEP_ROWS {
+        println!("--- row {row} ---");
+        for col in 0..6u16 {
+            println!(
+                "  c{col} {:?}: наш {} | rio {} | wez {}",
+                ours(&mine_term, col, row),
+                flags(our_attrs(&mine_term, col, row)),
+                flags(rio_attrs(&rio_term, col as usize, row as usize)),
+                flags(wez[row as usize][col as usize])
+            );
+        }
+    }
+}
+
+// ----------------------------------------------------- A2: cursor position ---
+
+/// Where each engine says the cursor is, as `(col, row)`, zero-based.
+///
+/// This is the axis `readline` stands on: it emits `CSI 6n` to find where a wrapped prompt
+/// landed, and a wrong answer breaks line editing while the grid still looks perfectly
+/// correct. `replies_to_queries_agree` already compares the CPR *reply* for one hand-built
+/// case; this sweeps the underlying position across the whole corpus, and against both
+/// witnesses rather than one.
+fn our_cursor(term: &Term) -> (u16, u16) {
+    term.cursor()
+}
+
+fn rio_cursor(term: &Crosswords<VoidListener>) -> (u16, u16) {
+    let pos = term.grid.cursor.pos;
+    (pos.col.0 as u16, pos.row.0 as u16)
+}
+
+fn wez_cursor(bytes: &[u8], cols: u16, rows: u16) -> (u16, u16) {
+    let term = wez_term(bytes, cols, rows);
+    let pos = term.cursor_pos();
+    (pos.x as u16, pos.y as u16)
+}
+
+/// A2 under the consensus rule. Unlike the grid axes this is one reading per seed, not one
+/// per cell, so the counts below are seeds rather than cells.
+#[test]
+fn cursor_position_agrees_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut one_sided = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, &bytes);
+
+        let mine = our_cursor(&mine_term);
+        let rio = rio_cursor(&rio_term);
+        let wez = wez_cursor(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        if mine == rio && mine == wez {
+            continue;
+        }
+        if rio != wez {
+            one_sided += 1;
+            continue;
+        }
+        ours_against_both.push(format!(
+            "seed {seed}: наш {mine:?}, оба они {rio:?}  (col, row)"
+        ));
+    }
+
+    eprintln!(
+        "cursor over {} сидов: наших багов {}, односторонних {one_sided}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} сид(ов), где курсор расходится с обоими эталонами при их согласии — по правилу \
+         консенсуса это наш баг. Односторонних: {}.\n{}",
+        ours_against_both.len(),
+        one_sided,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Positive control: a sweep reporting zero divergences because all three readers return a
+/// constant would be indistinguishable from real agreement. Cursor addressing, a wrap, and
+/// the deferred-wrap column — where the three could legitimately differ — read explicitly.
+#[test]
+fn the_cursor_readers_actually_follow_the_cursor() {
+    let cases: &[(&str, &[u8], (u16, u16))] = &[
+        ("home", b"\x1b[H", (0, 0)),
+        ("absolute address", b"\x1b[3;5H", (4, 2)),
+        ("after five characters", b"hello", (5, 0)),
+        ("after a newline", b"hi\r\nx", (1, 1)),
+    ];
+
+    for (name, bytes, want) in cases {
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(bytes, 0);
+        assert_eq!(our_cursor(&mine_term), *want, "{name}: our reader");
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, bytes);
+        assert_eq!(rio_cursor(&rio_term), *want, "{name}: rio's reader");
+
+        assert_eq!(wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS), *want, "{name}: wezterm's reader");
+    }
+}
+
+// --------------------------------------- A3: scrollback behind the viewport ---
+
+/// The lines that have scrolled off the top, oldest first, one string per column.
+///
+/// Every axis above this one stops at the viewport: `our_cells`, `rio_cells`, `wez_cells`
+/// and `wez_attr_grid` all walk `0..rows`. What scrolled off was compared by nothing at
+/// all — and it is not a lesser part of the buffer. It is what a search reads, what a
+/// selection taller than the window copies, and what the user scrolls back to. It is also
+/// reached by a different code path than the live grid: a line is written on screen and
+/// *moved* into history afterwards, so a divergence in the move itself is invisible to
+/// every axis measured so far, however green they are.
+///
+/// One deliberate narrowing, stated so it is not mistaken for coverage. Combining marks are
+/// not folded in here the way `ours` folds them: `LineRef` hands a history line back one
+/// `char` per column (`write_chars`), which is the shape that keeps a column number
+/// meaningful against the witnesses. Its sibling `write_text` does carry marks, but drops
+/// continuation columns and trims, so its offsets are text offsets rather than columns. The
+/// sweep generator emits no combining marks by construction, so nothing this corpus produces
+/// goes unseen; a corpus that does emit them needs a per-cell reader on `LineRef` before
+/// this axis can say anything about marks in history.
+fn our_history(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    our_history_of(&term, cols)
+}
+
+/// The reading half, split from the feeding half so a test can read an engine it has already
+/// resized — a rewrap is the one thing that cannot be expressed as "feed these bytes".
+fn our_history_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
+    // `line_range` spans history *and* the live screen; the live rows are the last `rows`
+    // of it, so history ends where they begin.
+    let range = term.line_range();
+    let history_end = range.end.saturating_sub(u64::from(term.rows()));
+
+    let mut chars = Vec::with_capacity(cols as usize);
+    let mut out = Vec::new();
+    for number in range.start..history_end {
+        let line = term
+            .absolute_line(number)
+            .expect("absolute_line answers over exactly the domain line_range names");
+        chars.clear();
+        line.write_chars(0, cols, &mut chars);
+        out.push(
+            chars
+                .iter()
+                .map(|&c| if c == '\0' { " ".to_string() } else { c.to_string() })
+                .collect(),
+        );
+    }
+    out
+}
+
+fn rio_history(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    rio_history_of(&term, cols)
+}
+
+fn rio_history_of(term: &Crosswords<VoidListener>, cols: u16) -> Vec<Vec<String>> {
+    // `Line(-1)` is the line directly above the viewport and `Line(-history_size)` the
+    // oldest, so counting down from the far end yields oldest-first — the order the other
+    // two readers produce. `history_size` comes off the `Dimensions` trait: rio's own
+    // `total_lines() - screen_lines()`, not a count this file keeps for itself.
+    let history = term.grid.history_size();
+    (1..=history)
+        .rev()
+        .map(|back| {
+            let row = -(back as i32);
+            (0..cols).map(|col| theirs(term, col as usize, row)).collect()
+        })
+        .collect()
+}
+
+fn wez_history(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = wez_term(bytes, cols, rows);
+    wez_history_of(&mut term, cols)
+}
+
+fn wez_history_of(term: &mut Terminal, cols: u16) -> Vec<Vec<String>> {
+    let screen = term.screen_mut();
+
+    // wezterm keeps history and screen in one deque with the visible rows at the end, and
+    // `get_cell` — what every other wezterm reader here uses — cannot reach past the
+    // viewport at all: `phys_row` clamps a negative row to zero, so asking for "one line
+    // above the top" silently answers with the top line itself. History is read by physical
+    // index instead, `0` being the oldest line still held.
+    let count = screen.scrollback_rows().saturating_sub(screen.physical_rows);
+    let mut out = Vec::with_capacity(count);
+    for phys in 0..count {
+        let line = screen.line_mut(phys);
+        out.push(
+            (0..cols)
+                .map(|col| match line.get_cell(col as usize) {
+                    // A cell wezterm never wrote reads back as the empty string; the other
+                    // two spell that blank as a space, as `wez_cells` also normalises.
+                    Some(cell) if !cell.str().is_empty() => cell.str().to_string(),
+                    _ => " ".to_string(),
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+/// Rows of per-column strings as one trimmed line each — for eyeballing a failure and for
+/// the control below, never for the comparison itself, which stays per column.
+fn rows_as_text(rows: &[Vec<String>]) -> Vec<String> {
+    rows.iter().map(|row| row.concat().trim_end().to_string()).collect()
+}
+
+/// A3 under the consensus rule, over the same corpus and the same grid as every axis before
+/// it. Two things are measured, not one: what the shared lines say, and how many lines each
+/// engine has.
+#[test]
+fn scrollback_agrees_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut depth_ours_against_both = Vec::new();
+    let mut known = 0usize;
+    let mut one_sided = 0usize;
+    let mut depth_one_sided = 0usize;
+    let mut lines_compared = 0usize;
+    let mut full_width_agreeing = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        let mine = our_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        // Depth is an axis of its own, and the one a per-line comparison cannot see: three
+        // engines can agree on every line they share and still disagree about how many
+        // lines the same stream produced.
+        if mine.len() != rio.len() || mine.len() != wez.len() {
+            if rio.len() != wez.len() {
+                depth_one_sided += 1;
+            } else {
+                depth_ours_against_both.push(format!(
+                    "seed {seed}: у нас {} строк(и) истории, у обоих них {}",
+                    mine.len(),
+                    rio.len()
+                ));
+            }
+        }
+
+        // Bottom-aligned. The newest history line sits directly above the viewport in all
+        // three, and that is the only end that lines up without first assuming the depths
+        // match; aligning from the top would report a one-line offset as a content
+        // divergence on every line at once.
+        let depth = mine.len().min(rio.len()).min(wez.len());
+        for back in 1..=depth {
+            let mine = &mine[mine.len() - back];
+            let rio = &rio[rio.len() - back];
+            let wez = &wez[wez.len() - back];
+            lines_compared += 1;
+
+            if mine == rio && mine == wez {
+                // A line whose last column holds a character, kept by all three. Counted
+                // because the known signature below cannot be trusted without it: our
+                // history trims a line's blank tail on the way in (`HistoryLine`), so a
+                // trim that ate a real trailing character would produce *exactly* the same
+                // shape as the deferred-wrap `CSI K` divergence — ours blank in the last
+                // column, the witnesses not. The two are told apart by whether full-width
+                // lines survive at all, which is what this counts.
+                if mine[SWEEP_COLS as usize - 1] != " " {
+                    full_width_agreeing += 1;
+                }
+                continue;
+            }
+            if rio != wez {
+                one_sided += 1;
+                continue;
+            }
+            // The same deferred-wrap `CSI K` signature the visible grid carries: a line
+            // erased at the last column does not stop being that line once it scrolls off.
+            if is_known_pending_wrap_el_row(mine, rio) {
+                known += 1;
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed}, {back}-я строка от низа истории:\n  наш       {:?}\n  оба они   {:?}",
+                mine.concat().trim_end(),
+                rio.concat().trim_end()
+            ));
+        }
+    }
+
+    // `lines_compared` is printed for the same reason `one_sided` is: a sweep that compared
+    // nothing looks exactly like a sweep that found agreement. Visible under `--nocapture`.
+    eprintln!(
+        "scrollback over {} сидов: строк истории сравнено {lines_compared}, наших багов {}, \
+         известных {known}, односторонних {one_sided}, полноширинных совпавших \
+         {full_width_agreeing}; глубина: наших багов {}, односторонних {depth_one_sided}",
+        seed_count(),
+        ours_against_both.len(),
+        depth_ours_against_both.len()
+    );
+
+    // Not decoration: this is the discriminator for the exclusion above. If the known
+    // signature were standing in for a general loss of the last column on the way into
+    // history, no full-width line would ever survive and this would read zero.
+    assert!(
+        full_width_agreeing > 0,
+        "ни одной полноширинной строки истории, совпавшей у всех трёх: тогда исключение по \
+         известной сигнатуре нечем отличить от общей потери последней колонки при уходе \
+         строки в историю"
+    );
+
+    assert!(
+        depth_ours_against_both.is_empty(),
+        "{} сид(ов), где история у нас другой глубины, чем у обоих эталонов при их согласии \
+         — по правилу консенсуса это наш баг. Односторонних по глубине: {}.\n{}",
+        depth_ours_against_both.len(),
+        depth_one_sided,
+        depth_ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и) истории, где мы расходимся с обоими эталонами при их согласии, и это не \
+         известная сигнатура — по правилу консенсуса это наш баг. Известных: {}. \
+         Односторонних: {}. Сравнено строк: {}.\n{}",
+        ours_against_both.len(),
+        known,
+        one_sided,
+        lines_compared,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// The positive control this axis cannot go without. Three readers that quietly return
+/// nothing produce a sweep with zero divergences and zero lines compared, and only the
+/// second number gives that away — so here is a case where the right answer is countable by
+/// hand: twelve numbered lines into an eight-row screen. Eleven linefeeds, the first seven
+/// of which only walk the cursor down to the last row, so four lines scroll off. History
+/// must be exactly `L00..L03` and the screen exactly `L04..L11`, in all three engines.
+///
+/// The screen half is asserted too, not just history: it is what proves the two halves meet
+/// without a gap or an overlap. A reader off by one line would still produce twelve lines
+/// in total.
+#[test]
+fn the_scrollback_readers_actually_reach_past_the_viewport() {
+    let mut bytes = Vec::new();
+    for i in 0..12u32 {
+        if i > 0 {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(format!("L{i:02}").as_bytes());
+    }
+
+    let want_history: Vec<String> = (0..4).map(|i| format!("L{i:02}")).collect();
+    let want_screen: Vec<String> = (4..12).map(|i| format!("L{i:02}")).collect();
+
+    let readings = [
+        (
+            "наш",
+            our_history(&bytes, SWEEP_COLS, SWEEP_ROWS),
+            our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS),
+        ),
+        (
+            "rio",
+            rio_history(&bytes, SWEEP_COLS, SWEEP_ROWS),
+            rio_cells(&bytes, SWEEP_COLS, SWEEP_ROWS),
+        ),
+        (
+            "wezterm",
+            wez_history(&bytes, SWEEP_COLS, SWEEP_ROWS),
+            wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS),
+        ),
+    ];
+
+    for (name, history, screen) in &readings {
+        assert_eq!(rows_as_text(history), want_history, "{name}: история");
+        assert_eq!(rows_as_text(screen), want_screen, "{name}: экран");
+    }
+}
+
+/// The second control, and the one the sweep's own bookkeeping leans on. Our history trims
+/// a line's blank tail on the way in (`HistoryLine`: "10 000 lines at 200 columns would be
+/// 40 MB of mostly spaces"), and `write_chars` pads the trimmed tail back with blanks — so a
+/// trim that ate a *real* trailing character would be indistinguishable from the known
+/// deferred-wrap `CSI K` divergence, which the sweep excludes by exactly that shape.
+///
+/// Here the shape is produced deliberately, without any `CSI K` involved: fill all twenty
+/// columns, then scroll the line off with eight linefeeds. All three engines must show the
+/// full twenty characters in history, last column included.
+#[test]
+fn a_full_width_line_keeps_its_last_column_in_history() {
+    let filled = "абвгд".repeat(4);
+    assert_eq!(filled.chars().count(), SWEEP_COLS as usize, "the case must fill the line exactly");
+    let mut bytes = filled.clone().into_bytes();
+    bytes.extend(std::iter::repeat_n(b"\r\n", SWEEP_ROWS as usize).flatten());
+
+    let want = vec![filled];
+    for (name, history) in [
+        ("наш", our_history(&bytes, SWEEP_COLS, SWEEP_ROWS)),
+        ("rio", rio_history(&bytes, SWEEP_COLS, SWEEP_ROWS)),
+        ("wezterm", wez_history(&bytes, SWEEP_COLS, SWEEP_ROWS)),
+    ] {
+        assert_eq!(rows_as_text(&history), want, "{name}: полноширинная строка в истории");
+    }
+}
+
+/// Diagnostic probe for the axis above, not a gate. Prints depth and the bottom of history
+/// from all three engines side by side, agreeing lines included — the discipline the
+/// hardening plan spells out after A1: dump the whole thing before calling anything a bug,
+/// because "we lose the line" and "the witnesses keep a line we never had" look identical in
+/// a diff of mismatches alone.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_history_readings() {
+    for seed in 0..4 {
+        let bytes = random_stream(seed, 400);
+        let mine = our_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        println!(
+            "seed {seed}: глубина наш {} | rio {} | wez {}",
+            mine.len(),
+            rio.len(),
+            wez.len()
+        );
+
+        let mine = rows_as_text(&mine);
+        let rio = rows_as_text(&rio);
+        let wez = rows_as_text(&wez);
+        let depth = mine.len().min(rio.len()).min(wez.len());
+        for back in (1..=depth.min(6)).rev() {
+            println!("  -{back:<3} наш {:?}", mine[mine.len() - back]);
+            println!("       rio {:?}", rio[rio.len() - back]);
+            println!("       wez {:?}", wez[wez.len() - back]);
+        }
+    }
+}
+
+// ----------------------------------------------- A4: the per-row wrap flag ---
+
+/// Whether each line continues onto the next one — history first, oldest line of it first,
+/// then the live rows. One `bool` per line, in the order the buffer holds them.
+///
+/// The axis reflow stands on, and one that no amount of agreement about *content* can
+/// stand in for: two engines can hold identical characters and still disagree about where a
+/// logical line begins. Get it wrong and a resize rewraps the wrong lines together, a copy
+/// puts a newline in the middle of a sentence or joins two lines the program meant to keep
+/// apart, and a search for a phrase that straddles a wrap finds nothing. `mt-core` pays 80 KB
+/// over a full 10 000-line scrollback to store the answer (`HistoryLine::wrapped`), which is
+/// worth checking against someone.
+///
+/// The three spell it in three places: ours is a flag on the line
+/// (`LineRef::wrapped`), rio's is `WRAPLINE` on the row's **last cell** — deliberately kept
+/// there so it survives a clear-to-end-of-line (`square.rs`) — and wezterm's is the `wrapped`
+/// attribute of the last cell the line actually holds (`Line::last_cell_was_wrapped`).
+fn our_wraps(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    term.line_range()
+        .map(|number| {
+            term.absolute_line(number)
+                .expect("absolute_line answers over exactly the domain line_range names")
+                .wrapped()
+        })
+        .collect()
+}
+
+fn rio_wraps(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+
+    let history = term.grid.history_size() as i32;
+    (-history..i32::from(rows))
+        .map(|row| term.grid[Line(row)][Column(cols as usize - 1)].wrapline())
+        .collect()
+}
+
+fn wez_wraps(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    // The deque is history followed by the visible rows, so its physical order is already
+    // the order the other two are read in.
+    (0..screen.scrollback_rows()).map(|phys| screen.line_mut(phys).last_cell_was_wrapped()).collect()
+}
+
+/// The characterised A4 signature, hand-built rather than quoted from a seed: a wrapped row
+/// whose **last column is overwritten**, its continuation left untouched. We keep the flag,
+/// both witnesses drop it — and that follows from where each engine keeps the answer rather
+/// than from any decision about what a logical line is. Theirs rides on the last cell
+/// (`WRAPLINE` in rio, the `wrapped` attribute in wezterm), so writing that cell replaces the
+/// flag with the pen's; ours is a bit on the row (`Screen::wrapped`), cleared where content
+/// is erased through the last column (`erase_cells_inner`) and nowhere else.
+///
+/// Neither reading is a defect. By our own definition — "this line's logical line continues
+/// on the next one" — the continuation is still sitting there, unerased, so `true` is the
+/// consistent answer; by theirs the claim belonged to a cell that no longer exists. The
+/// asymmetry it creates is what the sweep leans on: a cell-borne flag can only be *lost*
+/// relative to a row-borne one, never gained.
+#[test]
+fn overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence() {
+    // 21 characters into 20 columns: row 0 wraps, row 1 holds the 21st. Then a single
+    // character is written over row 0's last column, and nothing else is touched.
+    let bytes = format!("{}\x1b[1;20HZ", "a".repeat(SWEEP_COLS as usize + 1)).into_bytes();
+
+    let mine = our_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    // The continuation is still there — without it this would be a different case.
+    assert_eq!(rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS))[1], "a");
+    assert!(mine[0], "our flag should survive an overwrite of the row's last column");
+    assert!(!rio[0], "rio's flag rides on that cell and should have gone with it");
+    assert!(!wez[0], "wezterm's flag rides on that cell and should have gone with it");
+}
+
+/// A4 under the consensus rule. Bottom-aligned like A3, and for the same reason: the last
+/// live row is the one end that lines up in all three without first assuming the buffers are
+/// the same depth.
+///
+/// The gate is **directional**, and that is the whole content of the test. Where both
+/// witnesses hold the flag and we alone dropped it, we have lost a fact about the line that
+/// two other engines kept — that direction is the gate, and it is what caught the line-feed
+/// defect above. The other direction is the characterised signature pinned by
+/// `overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence`: a flag kept on the
+/// last cell cannot survive that cell being rewritten, and a flag kept on the row can.
+///
+/// The exclusion names the mechanism, not just the direction. Being rewritten means the last
+/// column now holds a character, so a row we call wrapped whose last column is **blank** is
+/// excused by nothing and still fails — which is exactly `erase_cells_inner`'s own rule ("a
+/// row whose final cell is blank has no continuation") and exactly what a regression there
+/// would look like. Note for a future corpus: this generator never writes a literal space, so
+/// a corpus that does will need this signature revisited — an overwrite *with* a blank would
+/// clear the witnesses' flag while landing on the blank side of this check.
+#[test]
+fn the_wrap_flag_agrees_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut we_hold_it_alone = 0usize;
+    let mut one_sided = 0usize;
+    let mut lines_compared = 0usize;
+    let mut wrapped_seen = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        let mine = our_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        // Our own buffer as text in the same order and length `our_wraps` walks it, so the
+        // exclusion below can ask what a line's last column actually holds.
+        let mut text = our_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        text.extend(our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+        assert_eq!(mine.len(), text.len(), "seed {seed}: флаги и текст разошлись по длине");
+
+        let depth = mine.len().min(rio.len()).min(wez.len());
+        for back in 1..=depth {
+            let last_column_written = text[text.len() - back][SWEEP_COLS as usize - 1] != " ";
+            let mine = mine[mine.len() - back];
+            let rio = rio[rio.len() - back];
+            let wez = wez[wez.len() - back];
+            lines_compared += 1;
+            if mine {
+                wrapped_seen += 1;
+            }
+
+            if mine == rio && mine == wez {
+                continue;
+            }
+            if rio != wez {
+                one_sided += 1;
+                continue;
+            }
+            if mine && !rio && last_column_written {
+                we_hold_it_alone += 1;
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed}, {back}-я строка от низа буфера: наш {mine}, оба они {rio}"
+            ));
+        }
+    }
+
+    // `wrapped_seen` is the plausibility number here: a corpus where nothing ever wrapped
+    // would agree on every line while measuring nothing at all.
+    eprintln!(
+        "wrap flag over {} сидов: строк сравнено {lines_compared}, из них перенесённых у нас \
+         {wrapped_seen}, наших багов {}, известных (держим мы одни) {we_hold_it_alone}, \
+         односторонних {one_sided}",
+        seed_count(),
+        ours_against_both.len()
+    );
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и), где оба эталона держат флаг переноса, а мы его потеряли — по правилу \
+         консенсуса это наш баг. Известных (держим мы одни): {}. Односторонних: {}. \
+         Сравнено строк: {}.\n{}",
+        ours_against_both.len(),
+        we_hold_it_alone,
+        one_sided,
+        lines_compared,
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Positive control. A reader stuck on `false` — the easy failure, since most lines do not
+/// wrap — would agree with the other two everywhere and witness nothing; a reader stuck on
+/// `true` would do the same on a corpus of long lines. Both are ruled out here: a line long
+/// enough to wrap must read `true` and its continuation `false`, and two short lines ended
+/// by the program must read `false` on both.
+#[test]
+fn the_wrap_readers_actually_see_a_wrap() {
+    let long = "a".repeat(SWEEP_COLS as usize + 5);
+    let cases: &[(&str, &[u8], &[bool])] = &[
+        ("перенос и его продолжение", long.as_bytes(), &[true, false]),
+        ("две строки, законченные программой", b"abc\r\ndef", &[false, false]),
+    ];
+
+    for (name, bytes, want) in cases {
+        for (engine, flags) in [
+            ("наш", our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)),
+            ("rio", rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)),
+            ("wezterm", wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)),
+        ] {
+            // Nothing has scrolled in these cases, so the buffer is the live screen alone
+            // and the rows the case speaks about are its first ones.
+            assert_eq!(&flags[..want.len()], *want, "{name}: {engine}");
+        }
+    }
+}
+
+/// Diagnostic probe for the wrap flag, not a gate. Hand-built sequences where the right
+/// answer is arguable rather than obvious — which is the point: the sweep says we disagree,
+/// and these separate "we never set the flag" from "we clear it where they keep it".
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wrap_flag_readings() {
+    let a20 = "a".repeat(20);
+    let a25 = "a".repeat(25);
+    let cases: &[(&str, Vec<u8>)] = &[
+        ("перенос 25 символов", a25.clone().into_bytes()),
+        ("ровно 20, отложенный перенос", a20.clone().into_bytes()),
+        ("ровно 20 и CRLF", format!("{a20}\r\n").into_bytes()),
+        ("перенос, затем EL в начале строки 0", format!("{a25}\x1b[1;1H\x1b[K").into_bytes()),
+        ("перенос, затем EL в середине строки 0", format!("{a25}\x1b[1;5H\x1b[K").into_bytes()),
+        ("перенос, затем EL на строке 1", format!("{a25}\x1b[2;1H\x1b[K").into_bytes()),
+        ("20 символов, затем EL", format!("{a20}\x1b[K").into_bytes()),
+        ("перенос, затем ED снизу", format!("{a25}\x1b[2;1H\x1b[J").into_bytes()),
+        ("перенос, затем перезапись начала", format!("{a25}\x1b[1;1Hbbb").into_bytes()),
+        ("перенос, затем прокрутка вниз", format!("{a25}\x1b[8;1H\r\n\r\n").into_bytes()),
+        ("перенос, CUP на неё и CRLF", format!("{a25}\x1b[1;1H\r\n").into_bytes()),
+        ("перенос, CUP на неё и CR", format!("{a25}\x1b[1;1H\r").into_bytes()),
+        ("перенос, CUP на неё и LF", format!("{a25}\x1b[1;1H\n").into_bytes()),
+        ("перенос, CUP в её середину и LF", format!("{a25}\x1b[1;7H\n").into_bytes()),
+        ("перенос, LF со второй строки", format!("{a25}\n").into_bytes()),
+    ];
+
+    for (name, bytes) in cases {
+        let mine = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let take = |v: &[bool]| v.iter().take(3).map(|b| if *b { 'W' } else { '.' }).collect::<String>();
+        println!(
+            "{name:38} наш {} | rio {} | wez {}   (первые 3 строки буфера, W = перенос)",
+            take(&mine),
+            take(&rio),
+            take(&wez)
+        );
+    }
+}
+
+/// The first line, counting from the bottom of the buffer, where our wrap flag differs from
+/// both witnesses while they agree — the consensus rule's own question, as a function so a
+/// minimizer can ask it.
+fn wrap_divergence(bytes: &[u8]) -> Option<usize> {
+    let mine = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let depth = mine.len().min(rio.len()).min(wez.len());
+    (1..=depth).find(|back| {
+        let (m, r, w) = (mine[mine.len() - back], rio[rio.len() - back], wez[wez.len() - back]);
+        m != r && r == w
+    })
+}
+
+/// Minimizes a failing seed down to the shortest op sequence that still diverges, then dumps
+/// the buffer around it with all three readings. Kept because the answer it produced is a
+/// characterisation, and the next axis will need the same tool.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_minimal_wrap_divergence() {
+    // The first seed that still diverges, so the probe stays useful after a fix moves the
+    // finding somewhere else instead of pointing at a seed that has since gone quiet.
+    let seed = (0..seed_count())
+        .find(|&seed| wrap_divergence(&random_stream(seed, 400)).is_some())
+        .expect("no seed diverges on the wrap flag; nothing to minimize");
+    let full = random_ops(seed, 400);
+
+    // Shortest prefix that still diverges: prefixes are nested, so this is a plain scan.
+    let prefix = (1..=full.len())
+        .find(|&n| wrap_divergence(&full[..n].concat()).is_some())
+        .expect("seed 0 diverges at 400 ops, so some prefix must be the first");
+    let mut ops: Vec<Vec<u8>> = full[..prefix].to_vec();
+    println!("сид {seed}: первое расхождение на префиксе в {prefix} операций");
+
+    // Greedy ddmin at op granularity: drop an op, keep the drop if it still diverges.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < ops.len() {
+            let mut candidate = ops.clone();
+            candidate.remove(i);
+            if wrap_divergence(&candidate.concat()).is_some() {
+                ops = candidate;
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let bytes = ops.concat();
+    println!(
+        "минимум: {} операций, {} байт: {:?}",
+        ops.len(),
+        bytes.len(),
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let mine = our_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let text = our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let history = our_history(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    let all_text: Vec<String> =
+        rows_as_text(&history).into_iter().chain(rows_as_text(&text)).collect();
+
+    println!("буфер целиком (перенос: наш / rio / wez):");
+    for i in 0..mine.len() {
+        let flag = |b: bool| if b { 'W' } else { '.' };
+        println!(
+            "  {i:>3} {} {} {}  {:?}",
+            flag(mine[i]),
+            flag(rio[i]),
+            flag(wez[i]),
+            all_text.get(i).map_or("", String::as_str)
+        );
+    }
+}
+
+/// The regression guard the A4 fix needs, and the one the corpus cannot give it.
+///
+/// Removing the line feed's unconditional `set_wrapped(row, false)` left exactly one rule
+/// for clearing the flag: erasing through the last column. Every path that *recycles* a row
+/// has to reach that rule, or a fresh blank row inherits a wrap it never earned. `scroll_up`
+/// does (its blanked rows go through `erase_cells_inner`), and so does `scroll_down` — which
+/// is the one `ESC M` (reverse index) and `CSI L` (insert line) use. Neither appears in the
+/// sweep generator, so no number in this file would notice if that stopped being true.
+///
+/// Both cases wrap a line first, then push a blank row into the place a wrapped row held.
+#[test]
+fn a_recycled_row_does_not_inherit_a_wrap_flag() {
+    let wrapped_then = |tail: &str| {
+        // 21 characters wrap row 0 into row 1; the cursor then goes home and `tail` inserts
+        // a blank row at the top, so the wrapped content moves down and row 0 is new.
+        format!("{}\x1b[1;1H{tail}", "a".repeat(SWEEP_COLS as usize + 1)).into_bytes()
+    };
+    for (name, bytes) in [
+        ("reverse index", wrapped_then("\x1bM")),
+        ("insert line", wrapped_then("\x1b[L")),
+    ] {
+        let mine = our_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_wraps(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        assert!(!mine[0], "{name}: свежая пустая строка унаследовала флаг переноса");
+        assert_eq!(mine[0], rio[0], "{name}: наш флаг против rio");
+        assert_eq!(mine[0], wez[0], "{name}: наш флаг против wezterm");
+        // And the row that really did wrap kept its flag through the shift.
+        assert!(mine[1], "{name}: перенесённая строка потеряла флаг при сдвиге вниз");
+        assert_eq!(mine[1], rio[1], "{name}: сдвинутая строка, наш флаг против rio");
+        assert_eq!(mine[1], wez[1], "{name}: сдвинутая строка, наш флаг против wezterm");
+    }
+}
+
+/// The flag is only worth comparing because of what it does, and this is that: the exact
+/// input that exposed the A4 defect, rewrapped narrower in all three engines.
+///
+/// `reflow_after_resize_agrees` cannot stand in for it. Its lines are written as text
+/// followed by CRLF, so every line feed lands on the row the writer had just filled — never
+/// on an older wrapped row, which is the only case the fix changed. This case is the
+/// minimized 19-op sequence from `probe_minimal_wrap_divergence`, where a line feed is aimed
+/// at a row two above the cursor's own.
+///
+/// **What this establishes, and what it does not.** Measured (`probe_rewrap_dump`): after
+/// the narrowing our buffer is 8 rows ending `"абвгд"`, wezterm's is the same 8, and rio's
+/// is 9 — it carries an extra trailing blank row. The witnesses disagree *with each other*
+/// about this rewrap, so every line where they do falls into the one-sided branch and the
+/// consensus rule rules nothing here. This test therefore reports agreement where the two
+/// agree, and no more. The guard that actually holds the fix's consequence is
+/// `a_line_feed_does_not_split_a_wrapped_line_at_the_next_rewrap` in `term.rs`, which asserts
+/// our own rewrap outright and was checked by putting the defect back.
+#[test]
+fn the_rewrap_of_the_wrap_flag_case_agrees() {
+    let bytes = "\x1b[2;20H\r\n\r\n\r\nабвгдабвгдабвгдабвгдjygабвгдvwbабвгдабвгд\x1b[6;1H\r\n"
+        .as_bytes();
+    const NARROW: u16 = 12;
+
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(bytes, 0);
+    mine_term.resize(NARROW, SWEEP_ROWS);
+
+    let mut rio_term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut rio_term, bytes);
+    rio_term.resize::<Size>(Size { cols: NARROW as usize, rows: SWEEP_ROWS as usize });
+
+    let mut wez_term = wez_term(bytes, SWEEP_COLS, SWEEP_ROWS);
+    wez_term.resize(TerminalSize {
+        rows: SWEEP_ROWS as usize,
+        cols: NARROW as usize,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    });
+
+    // The whole rewrapped buffer, not the viewport alone. The viewport is where this test
+    // started, and it agreed with the defect still in place: the rows the flag changed had
+    // already scrolled above it, so a screenful of the tail measured nothing. History is
+    // where a rewrap puts the lines it joined.
+    let mut mine = our_history_of(&mine_term, NARROW);
+    mine.extend((0..SWEEP_ROWS).map(|row| {
+        (0..NARROW).map(|col| ours(&mine_term, col, row)).collect::<Vec<_>>()
+    }));
+    let mut rio = rio_history_of(&rio_term, NARROW);
+    rio.extend((0..SWEEP_ROWS).map(|row| {
+        (0..NARROW).map(|col| theirs(&rio_term, col as usize, i32::from(row))).collect::<Vec<_>>()
+    }));
+    let mut wez = wez_history_of(&mut wez_term, NARROW);
+    wez.extend(wez_cells_of(&mut wez_term, NARROW, SWEEP_ROWS));
+
+    let mine = rows_as_text(&mine);
+    let rio = rows_as_text(&rio);
+    let wez = rows_as_text(&wez);
+
+    // A rewrap that produced an empty buffer would agree with anything.
+    let non_blank = mine.iter().filter(|line| !line.is_empty()).count();
+    assert!(non_blank >= 4, "перевёртка дала почти пустой буфер: {non_blank} непустых строк");
+
+    // Depth first, and it is the sharper of the two questions: joining two rows into one
+    // logical line and rewrapping it produces a different number of rows than rewrapping
+    // them separately, and a bottom-aligned comparison would leave that difference sitting
+    // above the shortest buffer where it is invisible.
+    assert!(
+        !(mine.len() != rio.len() && rio.len() == wez.len()),
+        "после перевёртки у нас {} строк(и), у обоих эталонов {} — по правилу консенсуса это \
+         наш баг\nнаш: {:?}\nrio: {:?}",
+        mine.len(),
+        rio.len(),
+        mine,
+        rio
+    );
+
+    let depth = mine.len().min(rio.len()).min(wez.len());
+    let mut divergences = Vec::new();
+    for back in 1..=depth {
+        let (m, r, w) = (&mine[mine.len() - back], &rio[rio.len() - back], &wez[wez.len() - back]);
+        if m == r && m == w {
+            continue;
+        }
+        if r != w {
+            continue; // a question, not a verdict — the same rule the sweeps apply
+        }
+        divergences.push(format!("{back}-я строка от низа: наш {m:?}, оба они {r:?}"));
+    }
+    assert!(
+        divergences.is_empty(),
+        "{} строк(и) расходятся с обоими эталонами после перевёртки (глубина буфера: наш {}, \
+         rio {}, wez {}):\n{}",
+        divergences.len(),
+        mine.len(),
+        rio.len(),
+        wez.len(),
+        divergences.join("\n")
+    );
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_rewrap_dump() {
+    let bytes = "\x1b[2;20H\r\n\r\n\r\nабвгдабвгдабвгдабвгдjygабвгдvwbабвгдабвгд\x1b[6;1H\r\n"
+        .as_bytes();
+    let mut term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    term.advance(bytes, 0);
+    let flags: String = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)
+        .iter()
+        .map(|w| if *w { 'W' } else { '.' })
+        .collect();
+    println!("до ресайза, флаги по буферу: {flags}");
+    term.resize(12, SWEEP_ROWS);
+    let mut after = our_history_of(&term, 12);
+    after.extend((0..SWEEP_ROWS).map(|row| {
+        (0..12u16).map(|col| ours(&term, col, row)).collect::<Vec<_>>()
+    }));
+    println!("после ресайза на 12 колонок, {} строк:", after.len());
+    {
+        let mut rio_term = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, bytes);
+        rio_term.resize::<Size>(Size { cols: 12, rows: SWEEP_ROWS as usize });
+        let mut rio = rio_history_of(&rio_term, 12);
+        rio.extend((0..SWEEP_ROWS).map(|row| {
+            (0..12u16).map(|col| theirs(&rio_term, col as usize, i32::from(row))).collect::<Vec<_>>()
+        }));
+        let mut w = wez_term(bytes, SWEEP_COLS, SWEEP_ROWS);
+        w.resize(TerminalSize { rows: SWEEP_ROWS as usize, cols: 12, pixel_width: 0, pixel_height: 0, dpi: 0 });
+        let mut wez = wez_history_of(&mut w, 12);
+        wez.extend(wez_cells_of(&mut w, 12, SWEEP_ROWS));
+        println!("глубины после ресайза: наш {} | rio {} | wez {}", after.len(), rio.len(), wez.len());
+        println!("rio хвост: {:?}", rows_as_text(&rio).last().cloned().unwrap_or_default());
+        println!("wez хвост: {:?}", rows_as_text(&wez).last().cloned().unwrap_or_default());
+    }
+    for (i, line) in rows_as_text(&after).iter().enumerate() {
+        println!("  {i:>2} {line:?}");
+    }
+}
+
+// ------------------------------------------------------------ A5: mode state ---
+
+/// A writer wezterm can answer into. Its replies go to the `Box<dyn Write>` given to
+/// `Terminal::new`, and `wez_term` passes a `Vec` it drops — right for the grid axes,
+/// useless for one that reads answers.
+#[derive(Clone, Default)]
+struct WezReplies(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WezReplies {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the writer thread is the only other holder").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a DECRQM answer says, with each state's two spellings folded together.
+///
+/// Folding is not tidiness: wezterm answers **3** ("permanently set") where we and rio only
+/// ever say 1 or 2, so comparing reply bytes would call one state in two words a divergence.
+/// `Unrecognized` (status 0) stays apart from both — it is DA1's case, an engine honestly
+/// saying it does not implement a mode. `Silent` is worse than either: a program that probes
+/// and waits gets nothing.
+#[derive(PartialEq, Eq, Debug, Clone)]
+enum ModeAnswer {
+    Silent,
+    Unrecognized,
+    Set,
+    Reset,
+    Other(String),
+}
+
+fn parse_mode_answer(reply: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    if reply.is_empty() {
+        return ModeAnswer::Silent;
+    }
+    let text = String::from_utf8_lossy(reply).into_owned();
+    let prefix = if private { format!("\x1b[?{mode};") } else { format!("\x1b[{mode};") };
+    match text.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix("$y")) {
+        Some("0") => ModeAnswer::Unrecognized,
+        Some("1" | "3") => ModeAnswer::Set,
+        Some("2" | "4") => ModeAnswer::Reset,
+        _ => ModeAnswer::Other(text),
+    }
+}
+
+fn our_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    let mut term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    term.advance(bytes, 0);
+    parse_mode_answer(&term.state.reply, mode, private)
+}
+
+fn rio_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    let collector = Collector::default();
+    let mut term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        collector.clone(),
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    let reply = collector.0.borrow().clone();
+    parse_mode_answer(&reply, mode, private)
+}
+
+/// Built through `wez_term_raw`, never `wez_term`: the `?7h` that equalises autowrap for the
+/// grid axes would, on this axis, *be* the measurement — mode 7's default row would report
+/// three engines agreeing on a byte the harness had just sent.
+fn wez_mode_answer(bytes: &[u8], mode: u16, private: bool) -> ModeAnswer {
+    parse_mode_answer(&wez_reply(bytes), mode, private)
+}
+
+/// What wezterm sent back, once it has actually sent it.
+///
+/// **wezterm's replies are asynchronous, and this is the trap of the whole axis.** Its writer
+/// is a `BufWriter<ThreadedWriter>`: every answer is handed to a background thread over a
+/// channel, and nothing joins that thread. Read the buffer straight after `advance_bytes` and
+/// you usually get nothing — measured, not feared: the first version of this reader returned
+/// `Silent` for all 66 questions, the gate filed every row as "the witnesses disagree" and
+/// passed while measuring nothing at all on a third of the evidence. That is the section-4
+/// failure exactly: a green run over three readers, one of which sees nothing.
+///
+/// The fix is not a sleep. A DA1 request is appended after the real one, and the buffer is
+/// waited on until its answer lands. The channel is FIFO and one thread drains it, so the
+/// sentinel's answer arriving proves everything the real request was going to produce has
+/// already arrived — **including nothing**, which is the honest answer for a mode wezterm
+/// does not report. DA1 is safe as a sentinel because it changes no state, and its answer is
+/// the only one here that ends in `c`.
+fn wez_reply(bytes: &[u8]) -> Vec<u8> {
+    let replies = WezReplies::default();
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+    term.advance_bytes(bytes);
+    term.advance_bytes(b"\x1b[c");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        {
+            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            if buf.ends_with(b"c") {
+                // Cut at the last escape: what is left is what the real request produced.
+                let cut = buf.iter().rposition(|&b| b == 0x1b).unwrap_or(buf.len());
+                return buf[..cut].to_vec();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wezterm never answered the DA1 sentinel — the reply thread is not running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// Every DEC-private mode `mt-core`'s own DECRQM arm answers for, plus two it does not
+/// (`1005`, `2027`). Those two are the control for the classifier itself: without a row where
+/// the engines really differ in what they implement, the "support" bucket would be one
+/// nothing ever lands in, and its counter would prove nothing.
+const PRIVATE_MODES: &[(u16, &str)] = &[
+    (1, "DECCKM, курсорные клавиши"),
+    (6, "DECOM, origin"),
+    (7, "DECAWM, автоперенос"),
+    (9, "мышь X10"),
+    (12, "мигание курсора"),
+    (25, "DECTCEM, курсор виден"),
+    (47, "альтернативный буфер"),
+    (66, "DECNKM, прикладной keypad"),
+    (1000, "мышь: кнопки"),
+    (1002, "мышь: протяжка"),
+    (1003, "мышь: любое движение"),
+    (1004, "события фокуса"),
+    (1005, "мышь UTF-8 — у нас нет"),
+    (1006, "мышь SGR"),
+    (1007, "альтернативная прокрутка"),
+    (1047, "альт. буфер без сохранения курсора"),
+    (1049, "альт. буфер с сохранением курсора"),
+    (2004, "скобочная вставка"),
+    (2026, "синхронный вывод"),
+    (2027, "кластеры графем — у нас нет"),
+];
+
+/// The ANSI (non-private) form, `CSI Pm $ p` with no `?` — a separate arm in every engine and
+/// easy to leave untested. IRM and LNM are the two a program sets with the plain form, and a
+/// terminal that tracks a mode but cannot report it is a real gap.
+const ANSI_MODES: &[(u16, &str)] = &[(4, "IRM, вставка"), (20, "LNM, перевод строки")];
+
+/// Puts a mode in a known state, then asks about it. An empty `setter` asks without touching
+/// it — the only way to compare **defaults**, which is the state a program finds before it
+/// sets anything and the one most likely to differ between engines.
+fn mode_probe(mode: u16, private: bool, setter: &str) -> Vec<u8> {
+    let p = if private { "?" } else { "" };
+    let mut bytes = Vec::new();
+    if !setter.is_empty() {
+        bytes.extend_from_slice(format!("\x1b[{p}{mode}{setter}").as_bytes());
+    }
+    bytes.extend_from_slice(format!("\x1b[{p}{mode}$p").as_bytes());
+    bytes
+}
+
+/// A5 under the consensus rule, read the way a program reads a mode: by asking.
+///
+/// **Why the reply and not the field.** Reading each engine's flags would need public getters
+/// on `mt-core` written for a test, and would compare three private vocabularies. DECRQM is
+/// one unit all three already speak, and it is what reaches a program — `term.rs` notes that
+/// tmux and neovim probe `?2026` before using it, so the answer *is* the behaviour.
+///
+/// **Three readings per mode**, and the third is what makes the first two mean anything: a
+/// terminal whose reporting is stuck answers the same after `h` and after `l`, which reads
+/// exactly like a mode it does not track unless both are asked.
+///
+/// **Exhaustive, and the corpus is left alone.** Mode state is small and enumerable, so every
+/// mode is asked in every state instead of hoping a random stream hits it. Adding mode ops to
+/// `random_ops` would have moved every number recorded for A8, A1, A3 and A4 — a high price
+/// for a worse measurement.
+#[test]
+fn mode_state_agrees_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut one_sided = Vec::new();
+    let mut support = Vec::new();
+    let mut agreed = 0usize;
+    let mut asked = 0usize;
+
+    let mut deaf = Vec::new();
+    let mut deaf_modes = Vec::new();
+
+    for (private, table) in [(true, PRIVATE_MODES), (false, ANSI_MODES)] {
+        for &(mode, name) in table {
+            let answers = |setter: &str| {
+                let bytes = mode_probe(mode, private, setter);
+                (
+                    our_mode_answer(&bytes, mode, private),
+                    rio_mode_answer(&bytes, mode, private),
+                    wez_mode_answer(&bytes, mode, private),
+                )
+            };
+            let default = answers("");
+            let after_h = answers("h");
+            let after_l = answers("l");
+            let named = format!("{}{mode} ({name})", if private { "?" } else { "" });
+
+            // An engine whose answer is the same after `h` and after `l` is not reporting
+            // this mode's state — it is answering a constant, and a constant cannot witness
+            // anything. Measured, not assumed: wezterm answers `?2026` from a hard-coded
+            // `false` with a source comment saying so ("handled in wezterm's mux; if we get
+            // here, then it isn't enabled, so we always report false"), and rio's model does
+            // not carry 2026 at all. Two engines answering the same constant look exactly
+            // like two engines agreeing, and the consensus rule would have called our
+            // correct answer a bug — the section-4 trap with the witnesses, not the reader,
+            // as the thing that sees nothing. This is the third reading earning its keep:
+            // without asking both `h` and `l`, a constant is indistinguishable from a state.
+            let responds = |i: usize| match i {
+                0 => after_h.0 != after_l.0,
+                1 => after_h.1 != after_l.1,
+                _ => after_h.2 != after_l.2,
+            };
+            // The rule needs *both* witnesses live. With one constant among them there is no
+            // consensus to appeal to — only a single engine's opinion, which the plan calls a
+            // question rather than a verdict. The mirror case needs no special arm: if both
+            // of them track a mode and we do not, our answers differ from theirs case by
+            // case, and the ordinary gate below says so with the detail attached.
+            if !(responds(1) && responds(2)) {
+                deaf.push(format!(
+                    "{named}: следит за модой наш {}, rio {}, wez {} — эталон-константа \
+                     свидетелем быть не может",
+                    responds(0),
+                    responds(1),
+                    responds(2)
+                ));
+                deaf_modes.push(mode);
+                continue;
+            }
+
+            for (case, (mine, rio, wez)) in
+                [("по умолчанию", default), ("после h", after_h), ("после l", after_l)]
+            {
+                asked += 1;
+                let at = format!("{named}, {case}");
+                if mine == rio && mine == wez {
+                    agreed += 1;
+                    continue;
+                }
+                if rio != wez {
+                    one_sided.push(format!("{at}: наш {mine:?}, rio {rio:?}, wez {wez:?}"));
+                    continue;
+                }
+                // One side does not implement the mode at all — DA1's case, an engine
+                // advertising what it really has, not a disagreement about state.
+                if mine == ModeAnswer::Unrecognized || rio == ModeAnswer::Unrecognized {
+                    support.push(format!("{at}: наш {mine:?}, оба они {rio:?}"));
+                    continue;
+                }
+                ours_against_both.push(format!("{at}: наш {mine:?}, оба они {rio:?}"));
+            }
+        }
+    }
+
+    eprintln!(
+        "modes: спрошено {asked}, согласны {agreed}, наших багов {}, различий в поддержке {}, \
+         односторонних {}, мод без живого свидетеля {}",
+        ours_against_both.len(),
+        support.len(),
+        one_sided.len(),
+        deaf.len()
+    );
+    for line in deaf.iter().chain(support.iter()).chain(one_sided.iter()) {
+        eprintln!("  {line}");
+    }
+
+    // The control for the guard itself, and this axis needs one more than the others do: the
+    // guard decides *which modes are gated at all*, so a version of it that excluded
+    // everything would still print "наших багов 0" and pass. The list is pinned by name
+    // rather than counted, because `rio-vt = "0.5"` is a caret range — a bump that quietly
+    // stopped reporting one more mode would shrink the gate instead of failing.
+    deaf_modes.sort_unstable();
+    assert_eq!(
+        deaf_modes,
+        vec![9, 12, 47, 66, 1007, 1047, 1049, 2026, 2027],
+        "изменился набор мод, по которым эталоны отвечают константой. Это не обязательно \
+         поломка — но гейт стал охватывать другое множество мод, и пока список здесь не \
+         обновлён осознанно, счёт «наших багов 0» относится не к тому, к чему относился"
+    );
+    assert!(asked > 0, "гейт не задал ни одного вопроса");
+
+    assert!(
+        ours_against_both.is_empty(),
+        "{} мод(ы), где наш ответ расходится с обоими эталонами при их согласии, и обе стороны \
+         моду знают — по правилу консенсуса это наш баг. Различий в поддержке: {}. \
+         Односторонних: {}.\n{}",
+        ours_against_both.len(),
+        support.len(),
+        one_sided.len(),
+        ours_against_both.join("\n")
+    );
+}
+
+/// Positive control. The vacuous pass on this axis is an **empty reply**: a capturing writer
+/// wired to the wrong buffer gives wezterm `Silent` for everything, and three readers all
+/// answering `Silent` would agree perfectly while measuring nothing. So one mode that
+/// certainly flips is asked in both states, and every answer must be a real one.
+#[test]
+fn the_mode_readers_actually_see_a_mode_flip() {
+    for (setter, want) in [("h", ModeAnswer::Set), ("l", ModeAnswer::Reset)] {
+        let bytes = mode_probe(25, true, setter);
+        for (engine, got) in [
+            ("наш", our_mode_answer(&bytes, 25, true)),
+            ("rio", rio_mode_answer(&bytes, 25, true)),
+            ("wezterm", wez_mode_answer(&bytes, 25, true)),
+        ] {
+            assert_ne!(got, ModeAnswer::Silent, "{engine}: молчит на DECRQM ?25{setter}");
+            assert_eq!(got, want, "{engine}: ?25{setter}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wez_replies() {
+    for (name, bytes) in [
+        ("DA1", &b"\x1b[c"[..]),
+        ("DSR 5n", &b"\x1b[5n"[..]),
+        ("DSR 6n", &b"\x1b[6n"[..]),
+        ("DECRQM ?25", &b"\x1b[?25$p"[..]),
+    ] {
+        let replies = WezReplies::default();
+        let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+        term.advance_bytes(bytes);
+        let got = replies.0.lock().expect("single-threaded test").clone();
+        eprintln!("{name:12} -> {:?}", String::from_utf8_lossy(&got));
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wez_autowrap_default() {
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    term.advance_bytes(&"a".repeat(SWEEP_COLS as usize + 5).into_bytes());
+    let screen = term.screen_mut();
+    let row1: String = (0..SWEEP_COLS)
+        .map(|c| screen.get_cell(c as usize, 1).map_or(' ', |x| x.str().chars().next().unwrap_or(' ')))
+        .collect();
+    eprintln!("без ?7h: строка 1 = {:?}", row1.trim_end());
+    eprintln!("DECRQM ?7 по умолчанию = {:?}", wez_mode_answer(b"\x1b[?7$p", 7, true));
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_wez_alt_screen() {
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    term.advance_bytes(b"primary\x1b[?1049h");
+    term.advance_bytes(b"alternate");
+    let read = |term: &mut Terminal| {
+        let screen = term.screen_mut();
+        (0..8u16)
+            .map(|c| screen.get_cell(c as usize, 0).map_or(' ', |x| x.str().chars().next().unwrap_or(' ')))
+            .collect::<String>()
+    };
+    let on_alt = read(&mut term);
+    term.advance_bytes(b"\x1b[?1049l");
+    let after = read(&mut term);
+    eprintln!("на альтернативном экране {on_alt:?}, после выхода {after:?}");
+    eprintln!("DECRQM ?1049 после h = {:?}", wez_mode_answer(b"\x1b[?1049h\x1b[?1049$p", 1049, true));
+}
+
+// ------------------------------------------ A6: semantic zones (OSC 133) ---
+
+/// Whether each visible row is a **prompt row** — and that is the only question all three
+/// engines can answer, which the survey below establishes before any comparison is built.
+///
+/// | движок | форма | классы |
+/// | --- | --- | --- |
+/// | наш | на строку, из блоков (`RowSemantic`) | PROMPT, INPUT, OUTPUT + состояние блока |
+/// | rio | на строку (`Row::semantic_prompt`) | None, Prompt, PromptContinuation |
+/// | wezterm | на ячейку (перо) плюс зоны | Output (умолчание), Input, Prompt |
+///
+/// rio parses `133;A` and `133;P` and **ignores `B`, `C` and `D` outright** (`performer/osc.rs`,
+/// `_ => None`), so it has no notion of input or output at all. wezterm has all three, but its
+/// `SemanticType` **defaults to `Output`**, so "output" from it is a default rather than an
+/// observation — after `133;C` its reading is byte-identical to a cell that was never marked,
+/// and a comparison there could confirm but never discriminate. So: prompt rows are gated
+/// three ways; input and output are wezterm's word alone, recorded as questions.
+///
+/// The mapping is 1:1 on the gated axis, checked in both engines rather than assumed: ours
+/// sets `PROMPT` on exactly `block.prompt_start.line`, rio marks exactly the cursor's row when
+/// `A` arrives.
+fn our_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    (0..rows)
+        .map(|row| term.row_semantic(row).flags & mt_core::row_flags::PROMPT != 0)
+        .collect()
+}
+
+fn rio_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use rio_vt::crosswords::grid::row::SemanticPrompt;
+    let size = Size { cols: cols as usize, rows: rows as usize };
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut term, bytes);
+    (0..rows)
+        .map(|row| term.grid[Line(i32::from(row))].semantic_prompt != SemanticPrompt::None)
+        .collect()
+}
+
+fn wez_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use wezterm_term::SemanticType;
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    (0..rows)
+        .map(|row| {
+            (0..cols).any(|col| {
+                screen
+                    .get_cell(col as usize, i64::from(row))
+                    .is_some_and(|cell| cell.attrs().semantic_type() == SemanticType::Prompt)
+            })
+        })
+        .collect()
+}
+
+/// A shell session's shape, which is the only way OSC 133 appears in the wild: prompt (`A`),
+/// what the user typed (`B`), the command's output (`C`), and the exit status (`D`).
+///
+/// Its own generator and its own seed knob, for the reason A5 gives: `random_ops` emits no
+/// OSC 133 at all, and adding it there would move every count recorded for A8, A1, A3, A4.
+///
+/// Lengths vary so the corpus reaches the cases that actually separate the engines — a prompt
+/// long enough to wrap onto a second row, output long enough to scroll the marked rows off the
+/// top. `?1049` is deliberately absent: `Term::row_semantic` returns the default outright on
+/// the alternate screen while both witnesses keep their marks, so a corpus that switched
+/// screens would manufacture a divergence of our own making rather than find one.
+fn prompt_stream(seed: u64, commands: usize) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::new();
+    for _ in 0..commands {
+        out.extend_from_slice(b"\x1b]133;A\x07");
+        // Deliberately able to exceed the 20-column grid: a prompt that wraps onto a second
+        // row is where a per-row mark and a per-cell mark must part company, and a corpus
+        // that never reaches it would report agreement it never tested.
+        let prompt = "user@host:~/work$ ".repeat(2);
+        out.extend_from_slice(&prompt.as_bytes()[..4 + rng.below(30)]);
+        out.extend_from_slice(b"\x1b]133;B\x07");
+        for _ in 0..rng.below(12) {
+            out.push(b'a' + (rng.below(26) as u8));
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(b"\x1b]133;C\x07");
+        for _ in 0..rng.below(3) {
+            for _ in 0..rng.below(25) {
+                out.push(b'x');
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+        let status = if rng.below(4) == 0 { 1 } else { 0 };
+        out.extend_from_slice(format!("\x1b]133;D;{status}\x07").as_bytes());
+    }
+    out
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_prompt_rows() {
+    // 0 — обычный случай; 37 и 62 — продолжение промпта на строке 0, чья первая строка уехала
+    // за верхний край: та самая форма, на которой первая версия сигнатуры сломалась.
+    for seed in [0u64, 37, 62] {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let text = rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+        eprintln!("--- сид {seed} ---");
+        for row in 0..SWEEP_ROWS as usize {
+            let f = |b: bool| if b { 'P' } else { '.' };
+            eprintln!(
+                "  {row} {} {} {}  {:?}",
+                f(mine[row]),
+                f(rio[row]),
+                f(wez[row]),
+                text[row]
+            );
+        }
+    }
+}
+
+/// The row after a prompt row, where wezterm's per-cell mark shows through and the two
+/// per-row engines' does not: a prompt that wrapped wrote cells on this row, so wezterm calls
+/// it prompt, while ours and rio mark only the row `A` arrived on. Characterised so a second,
+/// unrelated one-sided cause cannot hide inside the same counter.
+fn is_wrapped_prompt_continuation(
+    row: usize,
+    mine: &[bool],
+    rio: &[bool],
+    wez: &[bool],
+    wrapped_into: &[bool],
+) -> bool {
+    wez[row] && !mine[row] && !rio[row] && wrapped_into[row]
+}
+
+/// For each visible row, whether the line before it wrapped **into** it.
+///
+/// The first version of the signature above asked whether the row above was marked as a
+/// prompt, which is not the mechanism and broke at the top edge: a prompt whose first row has
+/// scrolled off leaves its continuation on row 0 with nothing above it to test, and three
+/// seeds landed there. This asks the real question instead, and row 0's predecessor is the
+/// last line of history — which is why it cannot be read off the viewport alone.
+///
+/// The flags come from A4, our own — sound here because that axis measured them against both
+/// witnesses over 53 398 lines with no divergence of ours, and because this is a statement
+/// about the shape of the input, not about the semantics being compared.
+///
+/// **The coupling is worth naming where it lives, not only in the write-up: if
+/// `the_wrap_flag_agrees_under_the_consensus_rule` goes red, every signature built on this is
+/// void** — a wrong wrap flag would quietly reclassify real divergences on A6 as known ones.
+/// Fix A4 first; do not touch the signatures here.
+fn wrapped_into_row(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    let flags = our_wraps(bytes, cols, rows);
+    let first = flags.len().saturating_sub(rows as usize);
+    (0..rows as usize).map(|row| first + row > 0 && flags[first + row - 1]).collect()
+}
+
+/// A6: prompt rows under the consensus rule, input as a question, output not at all.
+#[test]
+fn prompt_rows_agree_under_the_consensus_rule() {
+    let mut ours_against_both = Vec::new();
+    let mut continuation = 0usize;
+    let mut one_sided = Vec::new();
+    let mut marked = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let rio = rio_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS as usize {
+            if mine[row] {
+                marked += 1;
+            }
+            if mine[row] == rio[row] && mine[row] == wez[row] {
+                continue;
+            }
+            if rio[row] != wez[row] {
+                if is_wrapped_prompt_continuation(row, &mine, &rio, &wez, &wrapped_into) {
+                    continuation += 1;
+                } else {
+                    one_sided.push(format!(
+                        "seed {seed} row {row}: наш {}, rio {}, wez {}",
+                        mine[row], rio[row], wez[row]
+                    ));
+                }
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed} row {row}: наш {}, оба они {}",
+                mine[row], rio[row]
+            ));
+        }
+    }
+
+    // `marked` is the plausibility number: a corpus that stopped emitting OSC 133, or a
+    // reader that stopped seeing it, would agree on every row while measuring nothing.
+    eprintln!(
+        "prompt rows over {} сидов: строк промпта у нас {marked}, наших багов {}, \
+         продолжений перенесённого промпта (wez один) {continuation}, прочих односторонних {}",
+        seed_count(),
+        ours_against_both.len(),
+        one_sided.len()
+    );
+
+    assert!(marked > 0, "корпус не дал ни одной строки промпта — сравнивать было нечего");
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и), где мы расходимся с обоими эталонами при их согласии — по правилу \
+         консенсуса это наш баг. Продолжений: {}. Прочих односторонних: {}.\n{}",
+        ours_against_both.len(),
+        continuation,
+        one_sided.len(),
+        ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+    assert!(
+        one_sided.is_empty(),
+        "{} односторонних расхождений вне описанной сигнатуры переноса — это вопросы, но \
+         неописанные, и молча их считать нельзя.\n{}",
+        one_sided.len(),
+        one_sided.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// How many command blocks a seed's session runs. Named so the gate and the probe that has to
+/// reproduce its failures cannot drift apart — they did, and a dump of a different stream than
+/// the one that failed is worse than no dump.
+const PROMPT_COMMANDS: usize = 6;
+
+/// Rows our engine calls **input** — what the user typed, before output began.
+///
+/// `RowSemantic` sets `INPUT` on every row from `input_start` on, and `OUTPUT` from
+/// `output_start` on, so a row past the output marker carries both. "Input" as wezterm means
+/// it is the first without the second.
+fn our_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use mt_core::row_flags::{INPUT, OUTPUT};
+    let mut term = Term::new(cols, rows);
+    term.advance(bytes, 0);
+    (0..rows)
+        .map(|row| {
+            let flags = term.row_semantic(row).flags;
+            flags & INPUT != 0 && flags & OUTPUT == 0
+        })
+        .collect()
+}
+
+fn wez_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use wezterm_term::SemanticType;
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    (0..rows)
+        .map(|row| {
+            (0..cols).any(|col| {
+                screen
+                    .get_cell(col as usize, i64::from(row))
+                    .is_some_and(|cell| cell.attrs().semantic_type() == SemanticType::Input)
+            })
+        })
+        .collect()
+}
+
+/// Input rows: measured, printed, and deliberately **not gated**.
+///
+/// rio parses `133;B` and throws it away (`performer/osc.rs` maps only `A` and `P`), so this
+/// axis has exactly one witness, and one witness is a question rather than a verdict — the
+/// plan's own rule. What is asserted is only that neither side is silent, because a pair of
+/// readers that both saw nothing would print perfect agreement.
+///
+/// Output is not compared at all, and that is a finding rather than an omission: wezterm's
+/// `SemanticType` **defaults to `Output`**, so a cell after `133;C` reads exactly like a cell
+/// that was never marked. Such a comparison could confirm agreement and never discriminate,
+/// which is the same vacuous shape A5's deaf witnesses had.
+#[test]
+fn input_rows_are_a_question_not_a_verdict() {
+    let (mut both, mut empty_command, mut wez_only, mut mine_total, mut wez_total) = (0, 0, 0, 0, 0);
+    let mut unexplained = Vec::new();
+
+    for seed in 0..seed_count() {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let prompt = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        for row in 0..SWEEP_ROWS as usize {
+            mine_total += usize::from(mine[row]);
+            wez_total += usize::from(wez[row]);
+            match (mine[row], wez[row]) {
+                (true, true) => both += 1,
+                // The empty-command shape, checked structurally rather than sampled: `B`
+                // landed where the prompt ended and nothing was typed, so `input_start` sits
+                // on a row where wezterm painted no Input cell to find. Two rows can be that
+                // one — the prompt's own, or, when the prompt wrapped, its continuation, which
+                // we do not count as a prompt row. The first version of this check named only
+                // the former and left 199 of 545 unexplained, which is exactly what an
+                // unstructured "I looked at one case" would have missed.
+                (true, false) if prompt[row] || wrapped_into[row] => empty_command += 1,
+                (true, false) => unexplained.push(format!("seed {seed} row {row}")),
+                (false, true) => wez_only += 1,
+                (false, false) => {}
+            }
+        }
+    }
+
+    eprintln!(
+        "input rows over {} сидов: у нас {mine_total}, у wezterm {wez_total}, совпало {both}, \
+         только наших {empty_command} (все — пустая команда), только его {wez_only}, \
+         необъяснённых {} (свидетель один — это вопрос, не гейт)",
+        seed_count(),
+        unexplained.len()
+    );
+    assert!(mine_total > 0, "наш читатель ввода не увидел ни одной строки");
+    assert!(wez_total > 0, "читатель wezterm не увидел ни одной строки ввода");
+    // Not a consensus gate — one witness cannot convict. But an *uncharacterised* difference
+    // is not the same as a characterised one, and the write-up may only claim the shape it
+    // can count.
+    assert!(
+        unexplained.is_empty(),
+        "{} строк(и), где мы говорим «ввод», wezterm нет, и это не строка приглашения — \
+         значит причина вторая, и её надо назвать.\n{}",
+        unexplained.len(),
+        unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_empty_command_input_row() {
+    for (name, command) in [("пустая команда", ""), ("непустая команда", "ls")] {
+        let bytes = format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07"
+        )
+        .into_bytes();
+        eprintln!(
+            "{name:20} наш ввод {:?}, wezterm ввод {:?}",
+            &our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS)[..3],
+            &wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS)[..3]
+        );
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_input_row_second_cause() {
+    for seed in [21u64, 62] {
+        let bytes = prompt_stream(seed, PROMPT_COMMANDS);
+        let mine = our_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let prompt = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let text = rows_as_text(&our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+        eprintln!("--- сид {seed} (наш ввод / wez ввод / наш промпт / перенос в строку) ---");
+        for row in 0..SWEEP_ROWS as usize {
+            let f = |b: bool, c: char| if b { c } else { '.' };
+            eprintln!(
+                "  {row} {} {} {} {}  {:?}",
+                f(mine[row], 'I'),
+                f(wez[row], 'i'),
+                f(prompt[row], 'P'),
+                f(wrapped_into[row], '>'),
+                text[row]
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_our_mode_answers() {
+    for (private, table) in [(true, PRIVATE_MODES), (false, ANSI_MODES)] {
+        for &(mode, name) in table {
+            let ask = |setter: &str| our_mode_answer(&mode_probe(mode, private, setter), mode, private);
+            eprintln!(
+                "{}{mode:<5} умолчание {:<13?} после h {:<13?} после l {:<13?}  {name}",
+                if private { "?" } else { " " },
+                ask(""),
+                ask("h"),
+                ask("l")
+            );
+        }
+    }
+}

@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
-use crate::screen::{Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
+use crate::screen::{LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
-use crate::inline::{InlineObject, ObjectTable, row_tag_for};
+use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
 use crate::mouse::{MouseEvent, Tracking};
@@ -271,13 +271,17 @@ pub struct TermState {
     /// to reading the screen only in the first case.
     pub edit_line: Option<EditLine>,
     edit_line_revision: u64,
-    /// The hyperlink OSC 8 last opened, or `None` between links.
+    /// The URIs this session's cells point at; see [`LinkTable`].
+    pub links: LinkTable,
+    /// The hyperlink the pen is inside, as an id into [`Self::links`], or
+    /// [`NO_LINK`](crate::screen::NO_LINK) between links.
     ///
-    /// Tracked but not yet stored per cell: that needs an id in `Cell` or a side table
-    /// that moves with scrolling the way combining marks do, and without it there is
-    /// nothing to hit-test a click against. Parsing it here at least keeps the sequence
-    /// from being mistaken for text.
-    pub link: Option<String>,
+    /// Part of the pen in every way that matters — every printed cell takes it, an empty
+    /// `OSC 8` closes it, and it survives wraps and scrolling because it rides the cell,
+    /// exactly as a combining mark does. It is *not* in [`Pen`] itself: `Pen` is saved and
+    /// restored by DECSC/DECRC and copied to the alternate screen, and a link is a
+    /// property of the text being written, not of the SGR state a program stashes.
+    pub link_id: LinkId,
     pub bracketed_paste: bool,
     /// DECCKM: cursor keys use SS3 instead of CSI while set.
     pub application_cursor: bool,
@@ -360,7 +364,8 @@ impl TermState {
             cwd: None,
             edit_line: None,
             edit_line_revision: 0,
-            link: None,
+            links: LinkTable::default(),
+            link_id: NO_LINK,
             bracketed_paste: false,
             application_cursor: false,
             insert_mode: false,
@@ -587,14 +592,28 @@ impl TermState {
     }
 
     /// Moves to the next line. `wrapped` records *why*: an autowrap continues the
-    /// logical line, an explicit line feed ends it.
+    /// logical line, an explicit line feed does not.
     ///
     /// Passing the answer in — rather than setting the flag around the call — is what
     /// stops a later caller silently inheriting the wrong one. The flag is set before
     /// the scroll because at the bottom of the region this row is about to become
     /// history, and `push_history` reads it.
+    ///
+    /// Only the autowrap writes here, and an explicit line feed leaves the flag alone. It
+    /// used to write `false`, which read as "a line feed ends the logical line" — true of
+    /// the row the program has just been writing, false of any other. A program that
+    /// addresses the cursor back onto an older wrapped row and feeds a line changes
+    /// nothing about that row's content, and the flag belongs to the content: the row is
+    /// still full and the next row still holds its continuation. Clearing it there split
+    /// one logical line in two, which a resize then declined to rewrap and a copy broke
+    /// with a newline in the middle. Clearing is `erase_cells_inner`'s job — "a row whose
+    /// final cell is blank has no continuation", where EL, ED and both scrolls already
+    /// converge. Found by the oracle's A4 sweep: 86 lines in 64 seeds where both witnesses
+    /// held the flag and we alone had dropped it.
     fn line_feed_wrapping(&mut self, wrapped: bool) {
-        self.screen.set_wrapped(self.row, wrapped);
+        if wrapped {
+            self.screen.set_wrapped(self.row, true);
+        }
         if self.row == self.scroll_bottom {
             let (top, bottom, bg) = (
                 self.scroll_top,
@@ -857,6 +876,15 @@ impl TermState {
             self.screen.put_ext(col, row, c, fg, bg, attrs, ext, now);
         }
 
+        // The pen's open OSC 8, onto the cells it just wrote. After the `put`, which
+        // clears the side arrays for the cell it replaces — writing the id first would
+        // have the character's own write throw it away. A wide character claims both of
+        // its columns so a click on the trail resolves too.
+        self.screen.set_link(col, row, self.link_id);
+        if wide {
+            self.screen.set_link(col + 1, row, self.link_id);
+        }
+
         if self.col + advance < self.cols() {
             self.col += advance;
         } else {
@@ -932,8 +960,21 @@ impl TermState {
         while let Some(p) = iter.next() {
             match p.first().copied().unwrap_or(0) {
                 0 => self.pen = Pen::new(&self.theme),
-                1 => self.pen.attrs |= flags::BOLD,
-                2 => self.pen.attrs |= flags::DIM,
+                // Intensity is one axis, not two bits. ECMA-48 spells it as three states —
+                // 1 increased, 2 decreased, 22 normal — and `22` below already clears both,
+                // which only makes sense under that reading. Setting them independently let
+                // `\e[1m\e[2m` leave a cell bold *and* faint at once, a state no terminal
+                // can render and neither of the oracle's two witnesses will produce: rio and
+                // wezterm both hold intensity as a single enum, so the second SGR replaces
+                // the first. Found by `attributes_agree_under_the_consensus_rule`.
+                1 => {
+                    self.pen.attrs |= flags::BOLD;
+                    self.pen.attrs &= !flags::DIM;
+                }
+                2 => {
+                    self.pen.attrs |= flags::DIM;
+                    self.pen.attrs &= !flags::BOLD;
+                }
                 3 => self.pen.attrs |= flags::ITALIC,
                 // `4` alone is a single underline; `4:n` selects a style, and `4:0`
                 // turns it off — which is why this cannot just OR the flag in.
@@ -2193,11 +2234,21 @@ impl Perform for Performer<'_> {
                 }
             }
             b"8" => {
-                // `OSC 8 ; params ; uri ST`. The uri is remembered as the pen's link
-                // and cleared by an empty one, exactly like an SGR attribute — which is
-                // what makes it survive line wraps and scrolling for free.
-                let uri = params.get(2).map(|u| String::from_utf8_lossy(u).into_owned());
-                t.link = uri.filter(|u| !u.is_empty());
+                // `OSC 8 ; params ; uri ST`. The uri is interned and the pen carries its
+                // id, which every printed cell then takes — that is what makes a link
+                // survive line wraps, scrolling and a rewrap for free, and what gives a
+                // click something to hit-test against. An empty uri closes the link.
+                //
+                // A uri that is not valid UTF-8 closes the link rather than opening one on
+                // a lossily-decoded address: `from_utf8_lossy` would hand the opener a
+                // string with U+FFFD where bytes were, and that is not the link anyone
+                // wrote.
+                t.link_id = params
+                    .get(2)
+                    .and_then(|u| std::str::from_utf8(u).ok())
+                    .filter(|u| !u.is_empty())
+                    .and_then(|uri| t.links.intern(uri))
+                    .unwrap_or(NO_LINK);
             }
             // `OSC 4 ; index ; spec [; index ; spec …]`. Sets a palette entry; `spec`
             // of `?` queries it. Real programs (base16-shell and friends) set the
@@ -2890,6 +2941,159 @@ mod osc_and_mouse_tests {
         assert!(!params.contains(&"4"), "sixel claimed but not implemented: {reply}");
     }
 
+    /// Three combining marks on one base survive, because real text has them.
+    ///
+    /// The cap was two, on the reasoning that a base plus two marks covers what occurs.
+    /// Counted over real text it very nearly does — Vietnamese in NFD, Thai, Arabic with
+    /// shadda plus fatha, and Hebrew with ordinary niqqud all peak at two. **Biblical
+    /// Hebrew with cantillation does not:** Genesis 1:1 needs three on two of its eighteen
+    /// bases, and the third was dropped silently, which is text corruption the user sees.
+    ///
+    /// The word tested is `שִׁ֖` from that verse: shin, then its right dot, then hiriq,
+    /// then the tipeha accent — one base carrying three marks, in the order the file has
+    /// them.
+    #[test]
+    fn three_combining_marks_survive_on_one_base() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "\u{05E9}\u{05C1}\u{05B4}\u{0596}");
+        let cell = t.cell(0, 0).expect("the base landed on the first cell");
+        assert_eq!(cell.ch, '\u{05E9}', "the base is the shin itself");
+        let kept: Vec<char> = cell.marks.iter().copied().filter(|c| *c != '\0').collect();
+        assert_eq!(
+            kept,
+            vec!['\u{05C1}', '\u{05B4}', '\u{0596}'],
+            "a cantillated Hebrew base lost a mark"
+        );
+    }
+
+    /// A third mark has to survive a **rewrap**, which carries marks by a different path
+    /// than the cell writer: `reflow.rs` moves them as `Option<&[Marks]>` into
+    /// `Option<Vec<Marks>>`. Those are `MAX_MARKS`-wide and so they compile whatever the
+    /// cap is — compiling is not surviving, and the tests around them were written when the
+    /// cap was two.
+    #[test]
+    fn a_third_mark_survives_a_rewrap() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "\u{05E9}\u{05C1}\u{05B4}\u{0596}");
+        t.resize(10, 4);
+        let cell = t.cell(0, 0).expect("the base is still on the first cell");
+        let kept: Vec<char> = cell.marks.iter().copied().filter(|c| *c != '\0').collect();
+        assert_eq!(
+            kept,
+            vec!['\u{05C1}', '\u{05B4}', '\u{0596}'],
+            "a rewrap dropped the third mark"
+        );
+    }
+
+    /// And it has to survive the trip into **history**, which is a third path again:
+    /// `HistoryLine.marks` is an `Option<Box<[Marks]>>` built when the line scrolls off.
+    /// The oracle cannot see a loss here — A3 reads history through `write_chars`, which is
+    /// one char per column and carries no marks at all — so this is the only witness.
+    #[test]
+    fn a_third_mark_survives_the_trip_into_history() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "\u{05E9}\u{05C1}\u{05B4}\u{0596}\r\n");
+        for _ in 0..6 {
+            feed(&mut t, "x\r\n");
+        }
+        let oldest = t.line_range().start;
+        let line = t.absolute_line(oldest).expect("the scrolled-off line is still readable");
+        let mut text = String::new();
+        line.write_text(0, 20, &mut text);
+        assert_eq!(
+            text, "\u{05E9}\u{05C1}\u{05B4}\u{0596}",
+            "history dropped a mark the live grid had kept"
+        );
+    }
+
+    /// The cap is still a cap, and the fourth mark still goes. Pinned rather than left
+    /// implicit: "three" is a measured number, not an absence of a limit, and a reader who
+    /// finds the fourth missing should find it named here rather than guess.
+    #[test]
+    fn a_fourth_combining_mark_is_still_dropped() {
+        let mut t = Term::new(20, 4);
+        feed(&mut t, "e\u{0300}\u{0301}\u{0302}\u{0303}");
+        let cell = t.cell(0, 0).expect("the base landed on the first cell");
+        let kept = cell.marks.iter().filter(|c| **c != '\0').count();
+        assert_eq!(kept, crate::screen::MAX_MARKS, "the cap is MAX_MARKS, whatever it is");
+    }
+
+    /// DECRQM's status `0` is defined as **"not recognized"** — xterm's ctlseqs, on
+    /// `CSI ? Ps ; Pm $ y`: 0 not recognized, 1 set, 2 reset, 3 permanently set, 4
+    /// permanently reset. So a mode this terminal actually acts on may never answer 0: a
+    /// program that asks before touching it is told the mode does not exist. The `'p'` arm's
+    /// own note says what that costs — "tmux and neovim both probe for `?2026` before they
+    /// use it, and read `0` as 'not supported'".
+    ///
+    /// **No hardcoded list of implemented modes**, deliberately: a list here would drift from
+    /// the `'h'`/`'l'` arm the first time someone added a mode, and drift is exactly what this
+    /// is meant to catch. Which modes we act on is derived instead — a mode whose reported
+    /// status differs after `h` from after `l` is one we track.
+    ///
+    /// This is what the oracle could not check. Both reference engines answer `?12` from a
+    /// constant, so the differential sweep filed it as "no live witness" (A5 in
+    /// `oracle-divergences.md`); the specification is the witness, and it needs no engine.
+    #[test]
+    fn decrqm_never_calls_a_mode_we_act_on_unrecognized() {
+        fn status(mode: u16, setter: &str) -> Option<u8> {
+            let mut t = Term::new(20, 8);
+            if !setter.is_empty() {
+                feed(&mut t, &format!("\x1b[?{mode}{setter}"));
+            }
+            feed(&mut t, &format!("\x1b[?{mode}$p"));
+            let reply = String::from_utf8(t.state.reply.clone()).ok()?;
+            reply
+                .strip_prefix(&format!("\x1b[?{mode};"))?
+                .strip_suffix("$y")?
+                .parse()
+                .ok()
+        }
+
+        let mut unowned = Vec::new();
+        let mut answered = Vec::new();
+        for mode in 1..=2100u16 {
+            if status(mode, "h") != Some(0) || status(mode, "l") != Some(0) {
+                answered.push(mode);
+            }
+            // Nothing to be honest about on a mode we do not track.
+            if status(mode, "h") == status(mode, "l") {
+                continue;
+            }
+            if status(mode, "") == Some(0) {
+                unowned.push(mode);
+            }
+        }
+
+        // The derived check above has one blind spot, found by injecting the defect rather
+        // than by reasoning: delete a mode's DECRQM arm *entirely* and it answers 0 in every
+        // state, which is indistinguishable from a mode we never implemented — `h` and `l`
+        // agree, so the loop skips it. Pinning the answered set is what catches that. A mode
+        // added or dropped here is a deliberate act and should require updating this line.
+        assert_eq!(
+            answered,
+            vec![
+                1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049,
+                2004, 2026
+            ],
+            "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
+             add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \
+             arm stayed — the shape this test exists to catch"
+        );
+
+        // `?12` is the one deviation, and it is a design question rather than an oversight:
+        // `cursor_blink` is `Option<bool>` because `None` means the user's own setting still
+        // owns the cursor, and DECRQM has no status for "no application has claimed this".
+        // Recorded rather than quietly fixed — the cost of the current answer is that the
+        // same program gets "unsupported" before it touches the mode and "supported" after,
+        // so capability appears to change mid-session. See `oracle-divergences.md`, A9.
+        assert_eq!(
+            unowned,
+            vec![12],
+            "modes we act on but report as unrecognized. `?12` is the known, recorded one; \
+             anything else is a mode whose DECRQM arm was forgotten when it was implemented"
+        );
+    }
+
     #[test]
     fn secondary_da_reports_a_terminal_id_and_a_version() {
         let mut t = term(80, 24);
@@ -3142,6 +3346,26 @@ mod osc_and_mouse_tests {
         assert!(cell.flags & flags::DIM != 0, "SGR 2 set no faint flag");
     }
 
+    /// Bold and faint are two states of one intensity, not two independent bits. Before
+    /// this, `1` and `2` each OR'd their own flag in and neither cleared the other, so
+    /// `\e[1m\e[2m` produced a cell claiming to be bold *and* faint — a state that has no
+    /// rendering and that neither rio nor wezterm can even represent, both holding
+    /// intensity as a single enum. Found by the differential oracle's attribute sweep, not
+    /// by reading the code: `22` clearing both already implied the intended model.
+    #[test]
+    fn bold_and_faint_replace_each_other_rather_than_stacking() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[1m\x1b[2ma");
+        let faint = t.state.screen.cell(0, 0).unwrap();
+        assert!(faint.flags & flags::DIM != 0, "SGR 2 after SGR 1 set no faint");
+        assert_eq!(faint.flags & flags::BOLD, 0, "SGR 2 left the earlier bold standing");
+
+        feed(&mut t, "\x1b[1mb");
+        let bold = t.state.screen.cell(1, 0).unwrap();
+        assert!(bold.flags & flags::BOLD != 0, "SGR 1 after SGR 2 set no bold");
+        assert_eq!(bold.flags & flags::DIM, 0, "SGR 1 left the earlier faint standing");
+    }
+
     /// SGR 5 and SGR 8 were parsed nowhere: `xterm-256color`, which this entry inherits
     /// from, declares `blink` and `invis`, so programs emit both and the terminal was
     /// dropping them on the floor.
@@ -3306,7 +3530,7 @@ mod osc_and_mouse_tests {
         let mut t = Term::new(40, 5);
         feed(&mut t, "\x1b]8;;https://example.com\x07text\x1b]8;;\x07");
 
-        assert_eq!(t.state.link, None, "the empty uri closes the link");
+        assert_eq!(t.state.link_id, NO_LINK, "the empty uri closes the link");
         let line: String = (0..4)
             .map(|c| t.cell(c, 0).map_or(' ', |x| x.ch))
             .collect();
@@ -3317,7 +3541,90 @@ mod osc_and_mouse_tests {
     fn osc_8_remembers_the_uri_while_the_link_is_open() {
         let mut t = Term::new(40, 5);
         feed(&mut t, "\x1b]8;;https://example.com\x07");
-        assert_eq!(t.state.link.as_deref(), Some("https://example.com"));
+        let id = t.state.link_id;
+        assert_ne!(id, NO_LINK);
+        assert_eq!(t.state.links.uri(id), Some("https://example.com"));
+    }
+
+    /// B4: the link has to reach the **cell**, not just the parser.
+    ///
+    /// Everything else here is downstream of this one property — a click has nothing to
+    /// hit-test until the cells under the text know which link they belong to.
+    #[test]
+    fn osc_8_puts_its_link_on_the_cells_it_covers() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "a\x1b]8;;https://example.com\x07link\x1b]8;;\x07b");
+
+        // Column 0 is the 'a' before the sequence, columns 1..5 are "link", column 5 the
+        // 'b' after it closed.
+        assert_eq!(t.state.screen.link_span(0, 0), None, "text before the link");
+        assert_eq!(t.state.screen.link_span(5, 0), None, "text after it closed");
+        let (first, last, id) = t
+            .state
+            .screen
+            .link_span(2, 0)
+            .expect("a cell inside the link belongs to it");
+        assert_eq!((first, last), (1, 4), "the run covers exactly \"link\"");
+        assert_eq!(t.state.links.uri(id), Some("https://example.com"));
+    }
+
+    /// Overwriting linked text must take the link with it — otherwise the click opens a
+    /// URL for characters that are no longer on the screen.
+    #[test]
+    fn overwriting_a_linked_cell_drops_its_link() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+        assert!(t.state.screen.link_span(0, 0).is_some());
+
+        feed(&mut t, "\r\x1b[Kplain");
+        assert_eq!(
+            t.state.screen.link_span(0, 0),
+            None,
+            "the erased row kept a link to text it no longer shows"
+        );
+    }
+
+    /// A hyperlink survives the resize that rewraps the line it sits on.
+    ///
+    /// This is the case that actually broke while B4 was being written, and it broke
+    /// silently: `reflow` empties both side arrays before laying the rewrapped rows back
+    /// down, and `write_reflowed_row` restored the marks but not the ids. The text came
+    /// back looking perfect with every link on the screen dead — and the model's own URI
+    /// table still listed them, so nothing anywhere said a thing was wrong. A resize is
+    /// not an exotic event; it is what happens when the window is dragged.
+    #[test]
+    fn a_hyperlink_survives_the_resize_that_rewraps_its_line() {
+        let mut t = Term::new(20, 5);
+        feed(&mut t, "\x1b]8;;https://example.com/a\x07one two three four\x1b]8;;\x07");
+        let before = t.state.screen.link_span(0, 0).expect("the link was written");
+
+        // Narrow enough that the line has to wrap, which is what makes this a rewrap
+        // rather than a truncation.
+        t.resize(10, 5);
+
+        let (_, _, id) = t
+            .state
+            .screen
+            .link_span(0, 0)
+            .expect("the rewrap dropped the link off the first row");
+        assert_eq!(t.state.links.uri(id), Some("https://example.com/a"));
+        assert_eq!(id, before.2, "the same link, not a re-interned one");
+        // And the half that moved onto the next row kept it too.
+        let (_, _, wrapped) = t
+            .state
+            .screen
+            .link_span(0, 1)
+            .expect("the continuation row lost the link");
+        assert_eq!(wrapped, id);
+    }
+
+    /// The lazy half: a session that never sees OSC 8 pays nothing for the feature.
+    #[test]
+    fn a_session_without_links_allocates_nothing_for_them() {
+        let mut t = Term::new(200, 50);
+        feed(&mut t, "ordinary output\r\nand more of it\r\n");
+        assert_eq!(t.state.screen.link_storage_bytes(), 0);
+        assert!(t.state.links.is_empty());
     }
 }
 
@@ -3511,6 +3818,35 @@ mod tests {
             line(&t, 2),
             "",
             "LF applied both deferred wrap and line feed"
+        );
+    }
+
+    /// B3, characterised rather than decided: `CSI K` on the deferred-wrap column.
+    ///
+    /// A program fills the row exactly and then erases to end of line. The cursor has not
+    /// wrapped yet — DEC STD 070 leaves it on the last column with the wrap deferred — so
+    /// `EL 0` erases *from* that column, and the character just printed disappears. That
+    /// is what this pins, and it is **spec-conformant**: the oracle's 171 divergences from
+    /// `rio` over 2000 seeds all reduce to this one rule.
+    ///
+    /// alacritty deviated deliberately in PR #6624 after a user report (#6159); kitty and
+    /// konsole do as they do. So the choice is compatibility versus the standard, it is
+    /// the single largest disagreement we have with a mature engine, and it is **the
+    /// user's to make** — the test says what we do today, not what we should do. See
+    /// `oracle-divergences.md`, B3.
+    #[test]
+    fn erase_to_end_of_line_takes_the_deferred_wrap_column_with_it() {
+        let mut t = Term::new(5, 3);
+        feed(&mut t, "abcde");
+        // The wrap is deferred: still on row 0, still on the last column.
+        assert_eq!((t.state.col, t.state.row), (4, 0));
+
+        feed(&mut t, "\x1b[K");
+        let row: String = (0..5).map(|c| t.cell(c, 0).map_or(' ', |x| x.ch)).collect();
+        assert_eq!(
+            row, "abcd ",
+            "the 'e' the program printed is gone — this is the symptom alacritty#6159 \
+             reported, and mt-core keeps it on purpose"
         );
     }
 
@@ -5755,6 +6091,65 @@ mod resize_tests {
         assert!(
             !t.screen().is_wrapped(0),
             "a row that happens to be full is not a row that wrapped"
+        );
+    }
+
+    /// The flag belongs to the row's content, and the two ways of finding that out.
+    ///
+    /// A line feed on a row the program is not writing changes nothing about it, so the
+    /// wrap survives; an erase through the last column blanks the cell that was
+    /// continuing, so it does not. Both witnesses in the oracle read it this way, and we
+    /// read the first case the other way until A4 measured it (`oracle-divergences.md`).
+    #[test]
+    fn a_line_feed_on_a_wrapped_row_does_not_unwrap_it() {
+        let mut t = Term::new(5, 4);
+        t.advance(b"abcdefgh", 1000);
+        assert!(t.screen().is_wrapped(0), "abcde ran out of columns");
+
+        t.advance(b"\x1b[1;1H\n", 1000);
+        assert!(
+            t.screen().is_wrapped(0),
+            "a line feed unwrapped a row whose content it never touched"
+        );
+
+        t.advance(b"\x1b[1;1H\x1b[K", 1000);
+        assert!(
+            !t.screen().is_wrapped(0),
+            "erasing to the end of the row left it claiming a continuation"
+        );
+    }
+
+    /// What the flag is *for*, on the case that exposed the defect above.
+    ///
+    /// The oracle can compare the flag three ways but cannot gate its consequence here:
+    /// measured, the two witnesses rewrap this input to different depths (rio 9 rows to
+    /// wezterm's 8, rio carrying an extra trailing blank), so the consensus rule lands in
+    /// its "the witnesses disagree" branch and rules nothing. This is the assertion that
+    /// does hold it: 21 characters wrap, a line feed is aimed at the row they start on —
+    /// a row the program is not writing — and the narrowing afterwards must rewrap one
+    /// logical line of 21, not two lines of 20 and 1.
+    #[test]
+    fn a_line_feed_does_not_split_a_wrapped_line_at_the_next_rewrap() {
+        let mut t = Term::new(20, 8);
+        t.advance(&"a".repeat(20).into_bytes(), 1000);
+        t.advance(b"b", 1000);
+        t.advance(b"\x1b[1;1H\n", 1000);
+        t.resize(12, 8);
+
+        let mut got = Vec::new();
+        for number in t.line_range() {
+            let mut text = String::new();
+            t.absolute_line(number)
+                .expect("line_range's own domain")
+                .write_text(0, 12, &mut text);
+            if !text.is_empty() {
+                got.push(text);
+            }
+        }
+        assert_eq!(
+            got,
+            ["aaaaaaaaaaaa", "aaaaaaaab"],
+            "the line feed split one wrapped line into two before the rewrap saw it"
         );
     }
 }

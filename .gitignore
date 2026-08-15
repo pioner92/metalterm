@@ -1,4 +1,9 @@
 /target
+# `crates/mt-oracle` is excluded from the workspace and is its own workspace root, so it
+# builds into a second target directory of its own. Its `Cargo.lock` *is* versioned: it
+# records which engine versions the divergences in
+# `docs/superpowers/plans/oracle-divergences.md` were measured against.
+/crates/mt-oracle/target
 /dist
 **/*.rs.bk
 .DS_Store

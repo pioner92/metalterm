@@ -41,7 +41,14 @@ pub struct GlyphKey {
 
 /// A base character plus the combining marks it can carry. Mirrors
 /// `mt_core::screen::MAX_MARKS` plus the base.
-pub const MAX_CLUSTER_PARTS: usize = 3;
+///
+/// The mirroring is load-bearing and cannot be expressed as a shared constant: this crate
+/// rasterises glyphs and knows nothing about the terminal model, and inverting that to
+/// import `mt-core` would be the wrong dependency. So the pairing is asserted from the crate
+/// that sees both — `mt-gpu`'s `the_two_mark_caps_stay_paired`. Left smaller than
+/// `MAX_MARKS + 1`, a mark is kept in the cell and silently dropped here, so the screen shows
+/// less than the buffer holds.
+pub const MAX_CLUSTER_PARTS: usize = 4;
 
 /// A composed cluster: the base and its marks, each as (font, glyph), zero-padded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -656,6 +663,31 @@ mod tests {
 
     fn atlas() -> Atlas {
         Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    /// The third combining mark has to reach a **glyph**, not merely a cell.
+    ///
+    /// `MAX_MARKS` and `MAX_CLUSTER_PARTS` are two constants in two crates that must move
+    /// together, and the failure when they do not is silent: the cell keeps a mark the
+    /// cluster key drops, so the buffer holds text the screen never shows. A test on the
+    /// cell alone would pass in exactly that state, which is why this one asks the atlas.
+    ///
+    /// Distinctness is the property, not the index's value: three stacked accents must
+    /// rasterise to something other than the same base with two, or the third was thrown
+    /// away somewhere between the cell and the texture.
+    #[test]
+    fn a_third_combining_mark_reaches_the_atlas() {
+        let mut atlas = atlas();
+        let two = atlas.index_for_cluster('e', &['\u{0300}', '\u{0301}'], Style::Regular, 0);
+        let three =
+            atlas.index_for_cluster('e', &['\u{0300}', '\u{0301}', '\u{0302}'], Style::Regular, 0);
+        assert_ne!(two, BLANK_INDEX, "base plus two marks drew nothing");
+        assert_ne!(three, BLANK_INDEX, "base plus three marks drew nothing");
+        assert_ne!(
+            two, three,
+            "base+3 rasterised to the same picture as base+2 — the third mark never reached \
+             the cluster key (MAX_CLUSTER_PARTS too small for MAX_MARKS + 1)"
+        );
     }
 
     /// Box drawing must not reach the font cascade at all. The check is on the entry's

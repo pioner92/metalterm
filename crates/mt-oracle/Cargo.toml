@@ -1,0 +1,29 @@
+# Its own workspace root, which is what actually keeps it out. `exclude` in the root
+# manifest states the intent, but cargo walks *up* from this directory until a manifest
+# claims the package — and this project keeps its git worktrees under `.claude/worktrees/`,
+# inside the repository, so the walk sails past the excluding manifest and reaches the main
+# checkout's. An empty table ends the walk wherever the crate is checked out.
+[workspace]
+
+[package]
+name = "mt-oracle"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+# Deliberately outside the workspace — see `exclude` in the root manifest and the doc
+# comment in `src/lib.rs`. Every value above is spelled out because a crate that is not a
+# member cannot inherit `version.workspace = true` and friends.
+
+[dev-dependencies]
+mt-core = { path = "../mt-core" }
+# The oracles. Two independent lineages: `rio-vt` carries alacritty's architecture, so it
+# cannot be the only witness — agreement between an engine and its own relative proves
+# nothing about either.
+rio-vt = { version = "0.5", default-features = false }
+# `wezterm-term` is not published to crates.io, so it comes from git — pinned to a
+# revision, never a branch. A witness that moves under you cannot be cited: the verdicts in
+# `oracle-divergences.md` name the engine version they were reached against.
+wezterm-term = { git = "https://github.com/wez/wezterm", rev = "fe3006aefcdc4c22924e7bce966b2c430dade4f1" }

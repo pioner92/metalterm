@@ -20,6 +20,14 @@ pub struct Pty {
     /// The child is reaped exactly once. A second `waitpid` on a reaped pid returns a
     /// stale or wrong answer, and skipping it entirely leaves a zombie.
     reaped: bool,
+    /// Whether this shell is one that will report its line-editor buffer.
+    ///
+    /// Known at spawn, which is the whole point: `edit_line` stays `None` for the first
+    /// tens of milliseconds of *every* session, and a consumer that reads "no report yet"
+    /// as "no report ever" changes the window's geometry the moment the first one lands.
+    /// Only zsh reports — bash and fish have no per-keystroke hook to report from — so
+    /// this is exactly `zsh_integration.is_some()`, recorded rather than re-derived.
+    expects_edit_line: bool,
 }
 
 /// Grid geometry the child needs, including pixel dimensions — the inline-graphics
@@ -33,6 +41,16 @@ pub struct WinSize {
 }
 
 impl Pty {
+    /// Whether the shell this pty runs will ever report its line-editor buffer.
+    ///
+    /// Answerable at spawn, and that is what makes it useful: `edit_line` is `None` for
+    /// the first tens of milliseconds of every session, and a consumer that reads that as
+    /// "this shell never will" flips its geometry when the first report lands.
+    #[must_use]
+    pub fn expects_edit_line(&self) -> bool {
+        self.expects_edit_line
+    }
+
     /// Spawns the user's `$SHELL` as a **login shell** in its own session, with the pty
     /// slave as its controlling terminal.
     pub fn spawn(size: WinSize) -> io::Result<Self> {
@@ -177,6 +195,7 @@ impl Pty {
                     child,
                     theme_file: exec.theme_file,
                     reaped: false,
+                    expects_edit_line: exec.expects_edit_line,
                 };
                 // FD_CLOEXEC stops a later spawn in *this* process (opening another
                 // tab) from inheriting it into the new child's fd table. A failure
@@ -487,6 +506,7 @@ struct ShellExec {
     /// whether `--posix` goes on the command line.
     rcfile: Option<PathBuf>,
     theme_file: Option<PathBuf>,
+    expects_edit_line: bool,
 }
 
 /// The program a new session starts: `$SHELL` when it names an absolute path, else the
@@ -520,6 +540,8 @@ impl ShellExec {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell name contains NUL"))?;
 
         let zsh_integration = (name == b"zsh").then(prepare_zsh_integration).transpose()?;
+        // Recorded before the fork, like everything else here.
+        let zsh_reports = zsh_integration.is_some();
         // bash and fish each get their integration by a route the shell already offers,
         // rather than by editing anything of the user's: bash through an rcfile that
         // sources theirs first, fish through the vendor `conf.d` it reads from
@@ -646,6 +668,7 @@ impl ShellExec {
             env,
             rcfile: bash_rcfile,
             theme_file,
+            expects_edit_line: zsh_reports,
         })
     }
 }

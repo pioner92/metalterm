@@ -8,6 +8,10 @@ members = [
     "crates/mt-app",
     "xtask",
 ]
+# `mt-oracle` compares this project's model against foreign terminal engines. Those engines
+# are heavier than the whole workspace, and a root `cargo build` must never resolve one, so
+# the crate stays out of the graph entirely. Run it from its own directory.
+exclude = ["crates/mt-oracle"]
 
 [workspace.package]
 version = "0.1.0"
