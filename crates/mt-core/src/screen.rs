@@ -3413,6 +3413,70 @@ mod tests {
         Screen::new(20, 4, FG)
     }
 
+    /// An erased cell reports no birth, and nothing was testing it.
+    ///
+    /// Before D3 this was free: `Cell::erased` set `birth_ms: 0` as part of the literal, so
+    /// the value could not drift from the cell. With the timing in a parallel array it has
+    /// to be cleared by hand at every blanking site, and an injection that removed all of
+    /// them reddened **nothing** — the whole suite was blind to it. A stale birth on an
+    /// erased cell is a cell that animates as though it still held the character that was
+    /// wiped.
+    #[test]
+    fn erasing_a_cell_clears_its_birth() {
+        let mut s = screen();
+        s.put(0, 0, 'x', FG, 0, 0, 1000);
+        assert_eq!(s.cell(0, 0).expect("written").birth_ms, 1000);
+
+        s.erase_cells(0, 0, 1, Blank::NONE);
+        // An erased cell holds a space and reports nothing to draw, so read the array directly.
+        assert_eq!(s.birth[0], 0, "the erase left a stale birth on the cell it wiped");
+
+        // The whole-row fast path is a separate site, and the public `erase_cells` cannot
+        // reach it — it passes `decay: true`, which the fast path excludes. Only a scroll's
+        // blanking goes there, so that is what this drives. Getting this wrong the first
+        // time is why the injection is worth running twice: the test passed and still
+        // witnessed nothing.
+        // The row a scroll exposes at the bottom is the row that was at the **top** — the
+        // ring turns, the cells stay. So the birth that must be cleared is the one written
+        // to row 0, and checking any other row reads a cell that was zero anyway, which is
+        // how the first version of this passed while witnessing nothing.
+        let last = s.rows - 1;
+        s.put(3, 0, 'y', FG, 0, 0, 2000);
+        let exposed = s.row_start(0) + 3;
+        assert_eq!(s.birth[exposed], 2000);
+        s.scroll_up(0, last, 1, Blank::NONE);
+        assert_eq!(
+            s.birth[exposed], 0,
+            "the row the scroll exposed kept the birth of the content that left it"
+        );
+    }
+
+    /// A cell shifted by `ICH`/`DCH` keeps the birth it was written with.
+    ///
+    /// The same hole from the other side: the array is indexed by cell, so a shift has to
+    /// carry it exactly as it carries `marks` and `links`. Removing that copy reddened
+    /// nothing either. Text that slides sideways under an insert must not re-animate — it
+    /// did not change, it moved, which is the rule `scroll_up` states for the same reason.
+    #[test]
+    fn a_shifted_cell_keeps_its_birth() {
+        let mut s = screen();
+        s.put(0, 0, 'a', FG, 0, 0, 1000);
+        s.put(1, 0, 'b', FG, 0, 0, 1000);
+
+        s.insert_cells(0, 0, 2, Blank::NONE);
+        assert_eq!(s.cell(2, 0).expect("shifted").ch, 'a', "the setup did not shift");
+        assert_eq!(
+            s.cell(2, 0).expect("shifted").birth_ms,
+            1000,
+            "the shift re-birthed the cell it moved"
+        );
+        assert_eq!(s.birth[0], 0, "the gap the shift opened kept a stale birth");
+
+        // And back the other way.
+        s.delete_cells(0, 0, 2, Blank::NONE);
+        assert_eq!(s.cell(0, 0).expect("shifted back").birth_ms, 1000);
+    }
+
     /// The scrollback is 10 000 lines wide multiplied by this number — a 17th byte is 20
     /// after alignment, a quarter more memory. `ext` is deliberately in the padding the
     /// struct already had; anything that pushes past it has to go somewhere else instead.
