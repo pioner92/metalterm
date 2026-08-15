@@ -337,6 +337,23 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     printf '\e]7784;buf;0;;\a'
   }
 
+  # A new prompt must report even when nothing changed. `term.rs` drops the reported buffer
+  # on every OSC 133 `A` — the shell drawing this prompt may not be the one that drew the
+  # last, and `exec bash` keeps the marker while losing the reports — and its comment states
+  # the assumption this restores: a shell that reports re-establishes it immediately. The
+  # dedupe below cannot, because "empty again" equals "empty", which is every Ctrl+C at an
+  # empty prompt: measured 2026-08-15 against a real zsh, `A` arrives and no report follows,
+  # so the dock has nothing to draw until a keystroke changes the buffer.
+  #
+  # Costs one report per prompt. The dedupe exists for redraws — highlighting, suggestions,
+  # keymap changes — and those still hit it.
+  _metalterm_report_line_init() {
+    _metalterm_reported_cursor=-1
+    _metalterm_reported_buffer=
+    _metalterm_reported_suggestion=
+    _metalterm_report_buffer
+  }
+
   # `add-zle-hook-widget` appends to a list the dispatcher walks, so this composes with
   # powerlevel10k and zsh-syntax-highlighting whichever order they load in. Capturing
   # `widgets[zle-line-init]` and rebinding it — what this file used to do — does not: a
@@ -371,7 +388,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       (( _metalterm_owns_suggestion )) \
         && add-zle-hook-widget line-pre-redraw _metalterm_history_suggest
       add-zle-hook-widget line-pre-redraw _metalterm_report_buffer
-      add-zle-hook-widget line-init _metalterm_report_buffer
+      add-zle-hook-widget line-init _metalterm_report_line_init
       add-zle-hook-widget line-finish _metalterm_report_done
     else
       if [[ ${widgets[zle-line-pre-redraw]-} == user:* ]]; then
