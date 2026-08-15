@@ -3712,13 +3712,26 @@ mod repaint_tests {
         s.finish_batch();
 
         s.begin_batch();
-        for row in 0..4 {
+        // Rows 1..=3 carry the batch past the fifty-cell repaint threshold on their own.
+        for row in 1..4 {
             s.write_row(row, "cccccccccccccccccccc", 5000);
         }
-        // Turns the ring: the cells stay put and the rows move around them.
-        s.scroll_up(0, 9, 1, Blank::NONE);
-        // Unwinds it, moving every cell out from under the indices recorded above.
-        s.scroll_down(0, 4, 1, Blank::NONE);
+        // Row 0 is rewritten in its **left half only**, so the indices recorded for it are
+        // columns 0..10 and nothing beyond.
+        for col in 0..10 {
+            s.put(col, 0, 'c', FG, 0, 0, 5000);
+        }
+        // **The mover has to carry those cells outside the recorded set, and that is the
+        // whole point of this shape.** This test used to scroll here, which was the right
+        // mover when it was written — but the row table turned every scroll into a rotation
+        // of row indices, so no cell moves and the stored indices stay valid. It went on
+        // passing with the fix removed: a test that had quietly stopped measuring what it
+        // names. `ICH` still shifts cells inside a row, and shifting row 0 right by ten puts
+        // every animated cell on a column this batch never recorded. Rewriting the whole row
+        // instead would hide the bug again — the shifted cells would land on indices that
+        // are in the list anyway, which is exactly why the first rewrite of this test failed
+        // to bite.
+        s.insert_cells(0, 0, 10, Blank::NONE);
 
         assert!(s.finish_batch(), "well past the 50-cell threshold");
         for row in 0..10 {
