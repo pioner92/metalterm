@@ -296,6 +296,151 @@ fn where_the_time_goes() {
     );
 }
 
+/// What the synthetic corpus is worth as a stand-in for the programs people run.
+///
+/// The corpus above is shaped build output, and it was shaped to exercise the thing stream D
+/// was told to optimise. That makes it a fine before/after ruler and a poor witness to what a
+/// terminal actually receives, so this asks the nine recorded pty streams of the E2 corpus
+/// the one question that decides whether D2 — a fast path for CSI parameters — is worth
+/// writing: **how much of a real stream is escape sequences at all?**
+///
+/// The parser cannot cost more than the bytes it parses. On the synthetic corpus escapes are
+/// a twentieth of the stream and the parser measured 4% of the time, so D2's ceiling there is
+/// a fraction of a fraction. A vim redraw is a different shape — addressing and SGR around
+/// every fragment — and if escapes are a third of those bytes then D2 is a different
+/// proposition. This prints both so the decision is made on the number.
+#[test]
+#[ignore = "measurement: run with --release, see this file's header"]
+fn what_a_real_stream_is_made_of() {
+    require_release();
+    let _stand = STAND.lock().unwrap_or_else(|e| e.into_inner());
+
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mt-shell/tests/fixtures");
+    let mut streams: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in [
+        "claude-welcome",
+        "vim-open",
+        "vim-resize",
+        "nvim-open",
+        "less-page",
+        "pager-over-history",
+        "screen-status",
+        "git-diff",
+        "git-log-resize",
+    ] {
+        let mut joined = Vec::new();
+        for part in 0..4 {
+            let path = dir.join(format!("{name}.{part}.bytes"));
+            match std::fs::read(&path) {
+                Ok(bytes) => joined.extend_from_slice(&bytes),
+                Err(_) => break,
+            }
+        }
+        // `claude-welcome` is stored without a part number.
+        if joined.is_empty() {
+            if let Ok(bytes) = std::fs::read(dir.join(format!("{name}.bytes"))) {
+                joined = bytes;
+            }
+        }
+        assert!(
+            !joined.is_empty(),
+            "{name}: no bytes found — the corpus moved and this measurement is reading nothing, \
+             which is the failure mode that looks like agreement"
+        );
+        streams.push((name.to_string(), joined));
+    }
+
+    println!("{:<20} {:>8} {:>10} {:>10}", "stream", "bytes", "in escapes", "printable");
+    let (mut all_bytes, mut all_escaped) = (0usize, 0usize);
+    for (name, bytes) in &streams {
+        let escaped = bytes_inside_escapes(bytes);
+        all_bytes += bytes.len();
+        all_escaped += escaped;
+        println!(
+            "{name:<20} {:>8} {:>9.1}% {:>9.1}%",
+            bytes.len(),
+            escaped as f64 / bytes.len() as f64 * 100.0,
+            (bytes.len() - escaped) as f64 / bytes.len() as f64 * 100.0,
+        );
+    }
+
+    let synthetic = build_output();
+    let synthetic_escaped = bytes_inside_escapes(&synthetic);
+    println!(
+        "\n{:<20} {:>8} {:>9.1}%",
+        "recorded streams", all_bytes,
+        all_escaped as f64 / all_bytes as f64 * 100.0
+    );
+    println!(
+        "{:<20} {:>8} {:>9.1}%   <- the corpus the before/after numbers are taken on",
+        "synthetic build",
+        synthetic.len(),
+        synthetic_escaped as f64 / synthetic.len() as f64 * 100.0
+    );
+
+    // Throughput on the real streams, replayed to a comparable size.
+    //
+    // All of them into the same 200x50 grid, *not* the geometry each was captured against:
+    // that makes the columns comparable to each other and to the synthetic corpus, at the
+    // cost of not reproducing each capture's own wrapping. These are rough figures for
+    // orientation — the before/after ruler is the synthetic corpus, which is deterministic.
+    println!();
+    for (name, bytes) in &streams {
+        let repeats = (1 << 20) / bytes.len().max(1);
+        let mut stream = Vec::with_capacity(bytes.len() * repeats);
+        for _ in 0..repeats {
+            stream.extend_from_slice(bytes);
+        }
+        let seconds = best_of(|| {
+            let mut term = Term::new(COLS, ROWS);
+            term.advance(&stream, 0);
+        });
+        println!(
+            "{name:<20} {:>8.1} MB/s",
+            megabytes_per_second(stream.len(), seconds)
+        );
+    }
+}
+
+/// Bytes that are part of an escape sequence rather than text, counting the introducer.
+///
+/// Deliberately crude — it walks ESC to a final byte and treats OSC as running to BEL or ST.
+/// It is measuring a proportion to decide whether an optimisation is worth writing, not
+/// parsing anything, and being a few bytes out on a string terminator cannot change that
+/// answer.
+fn bytes_inside_escapes(stream: &[u8]) -> usize {
+    let mut escaped = 0;
+    let mut i = 0;
+    while i < stream.len() {
+        if stream[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let osc = matches!(stream.get(i), Some(b']') | Some(b'P') | Some(b'^') | Some(b'_'));
+        if osc {
+            while i < stream.len() && stream[i] != 0x07 && stream[i] != 0x1b {
+                i += 1;
+            }
+            // The ST is `ESC \`; step over both when that is how it ended.
+            if stream.get(i) == Some(&0x1b) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            while i < stream.len() && !(0x40..=0x7e).contains(&stream[i]) {
+                i += 1;
+            }
+            i += 1;
+        }
+        escaped += i.min(stream.len()) - start;
+    }
+    escaped
+}
+
 /// The corpus with every escape sequence and control byte removed.
 fn strip_controls(stream: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(stream.len());
