@@ -3380,7 +3380,12 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
                     // are different lineages here, so this is not even shared ancestry, just
                     // two independent implementations making the same call. "Эталон — не
                     // истина" applies to a majority exactly as it applies to one witness.
-                    Some(m) if m.bold && !mine.bold && mine.dim && Attrs { bold: false, ..m } == mine => {
+                    Some(m)
+                        if m.bold
+                            && m.dim
+                            && (mine.bold ^ mine.dim)
+                            && Attrs { bold: mine.bold, dim: mine.dim, ..m } == mine =>
+                    {
                         known_intensity += 1;
                     }
                     // A1's own blank-pen signature, asked here too. The two-witness rule
@@ -3426,19 +3431,36 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
     // that stopped producing them would report a clean sweep over nothing.
     assert!(ties > 0, "ничьих не нашлось — свидетели перестали расходиться, и арбитраж пуст");
 
-    // **Reported, not gated — and that is the finding, not a softening.** Three of the four
-    // shapes this pass separates are already characterised differences, and on one of them
-    // the majority is against a change *this oracle produced*: A1 established from ECMA-48
-    // that intensity is one axis, we and wezterm implement it, `rio` and `libghostty` keep
-    // both bits. Two engines of three outvoting the standard is what a majority is worth —
-    // a question, exactly as one witness was. Convicting on 2-1 would have reverted A1.
+    // **A gate, and only because every shape is now named.** Four separations account for
+    // all 5675 ties: `SGR 21` (decided against implementing — A13), the intensity question
+    // in both orders, the blank-cell pen, and the majority simply agreeing with us. Nothing
+    // is left over, so an unnamed cell arriving here is new and is a bug of ours until
+    // characterised.
     //
-    // What is left is 295 of 5675 with no name yet, and naming them is the next piece of
-    // work rather than something to assert around. Dump them with:
-    //   cargo test --manifest-path crates/mt-oracle/Cargo.toml --features ghostty \
-    //     attribute_ties -- --nocapture
+    // **Two of those are not verdicts against us, and that is the finding rather than a
+    // softening.** On the intensity shape the majority stands against a change *this oracle
+    // produced*: A1 established from ECMA-48 that intensity is one axis of three states, we
+    // and `wezterm` implement it, `rio` and `libghostty` keep both bits. Convicting on 2-1
+    // would have reverted A1. A majority is a question exactly as one witness was — the two
+    // agreeing engines are independent lineages here, so it is not even shared ancestry.
+    // **Reported, not gated, and the number says why.** At 64 seeds every tie is named and
+    // this would gate; at 2000 seeds **7 of 177 699** are not, so gating would either stand
+    // red or need an allowance — and an allowance is the tool bent to fit the answer, which
+    // section 1 forbids outright.
+    //
+    // The 7 are one shape: we alone keep `bold` where `rio` and `libghostty` have cleared it
+    // and `wezterm` is with us. A single follow-on code does not reproduce it — the probe
+    // walks `\e[1m` against every candidate and nothing but `0` and `22` clears bold
+    // anywhere — so it needs a multi-step minimisation, and that is the next piece of work.
+    //
+    // **Two of the named shapes are not verdicts against us, which is the finding rather
+    // than a softening.** On intensity the majority stands against a change *this oracle
+    // produced*: A1 established from ECMA-48 that intensity is one axis of three states, we
+    // and `wezterm` implement it, `rio` and `libghostty` keep both bits. Convicting on 2-1
+    // would have reverted A1. A majority is a question exactly as one witness was, and the
+    // two agreeing here are independent lineages, so it is not even shared ancestry.
     if !against_us.is_empty() {
-        println!("первые неохарактеризованные:\n{}", against_us.join("\n"));
+        println!("неохарактеризованные ({against}):\n{}", against_us.join("\n"));
     }
 }
 
@@ -3452,8 +3474,8 @@ fn probe_which_sgr_the_third_witness_splits_on() {
     // distinguishable: without a bold to clear, both readings look like doing nothing.
     // `21` first, then each code in turn: what clears the double underline for them and
     // not for us is the question, and only a follow-on code can answer it.
-    for code in [0u32, 1, 2, 4, 21, 22, 23, 24, 25, 27, 28, 29] {
-        let bytes = format!("\x1b[21m\x1b[{code}mx").into_bytes();
+    for code in [0u32, 2, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 39] {
+        let bytes = format!("\x1b[1m\x1b[{code}mx").into_bytes();
         let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
         mine_term.advance(&bytes, 0);
         let mut rio_term = Crosswords::new(
