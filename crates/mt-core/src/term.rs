@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
-use crate::screen::{LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
+use crate::screen::{
+    Blank, LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags,
+};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
@@ -90,6 +92,19 @@ impl Pen {
         } else {
             self.attrs
         }
+    }
+
+    /// What an erase or a scroll under this pen leaves behind: **the background only**.
+    ///
+    /// B5 proposed carrying the attributes too, on the plan's record that both reference
+    /// engines do. Measured 2026-08-15 and that record is wider than the truth: carrying
+    /// them everywhere an erase reaches took the oracle from 0 of our bugs to **13296**,
+    /// every one of them us underlining a cell where `rio` and `wezterm` agree there is no
+    /// underline. Whatever they carry, they do not carry it here. The type stays because
+    /// the question is open and the plumbing is what a narrower answer needs — see
+    /// `oracle-divergences.md`, B5.
+    fn blank(self, theme: &Theme) -> Blank {
+        Blank::bg(self.resolved(theme).1)
     }
 
     fn resolved(self, theme: &Theme) -> (u32, u32) {
@@ -618,7 +633,7 @@ impl TermState {
             let (top, bottom, bg) = (
                 self.scroll_top,
                 self.scroll_bottom,
-                self.pen.resolved(&self.theme).1,
+                self.pen.blank(&self.theme),
             );
             self.scroll_up(top, bottom, 1, bg);
         } else if self.row + 1 < self.rows() {
@@ -626,7 +641,7 @@ impl TermState {
         }
     }
 
-    fn scroll_up(&mut self, top: u16, bottom: u16, count: u16, bg: u32) {
+    fn scroll_up(&mut self, top: u16, bottom: u16, count: u16, bg: Blank) {
         self.screen.scroll_up(top, bottom, count, bg);
         if self.screen.mode() == ScreenMode::Primary
             && top == 0
@@ -642,7 +657,7 @@ impl TermState {
             let (top, bottom, bg) = (
                 self.scroll_top,
                 self.scroll_bottom,
-                self.pen.resolved(&self.theme).1,
+                self.pen.blank(&self.theme),
             );
             self.screen.scroll_down(top, bottom, 1, bg);
         } else if self.row > 0 {
@@ -867,7 +882,7 @@ impl TermState {
         // of its columns; whatever runs off the right edge is dropped, exactly as `ICH`
         // drops it, because insert mode shifts within a row and never wraps.
         if self.insert_mode {
-            self.screen.insert_cells(row, col, advance, bg);
+            self.screen.insert_cells(row, col, advance, self.pen.blank(&self.theme));
         }
 
         if wide {
@@ -1629,7 +1644,7 @@ impl Perform for Performer<'_> {
         };
         let standard = intermediates.is_empty();
         let private = intermediates == b"?";
-        let bg = t.pen.resolved(&t.theme).1;
+        let bg = t.pen.blank(&t.theme);
 
         match action {
             // Primary DA. We answer as a VT220 that does ANSI colour and nothing we
@@ -2200,7 +2215,7 @@ impl Perform for Performer<'_> {
                 // later `ESC 8` resurrect exactly the stuck state RIS just cleared.
                 t.saved_cursor = (0, 0);
                 t.saved_pen = t.pen;
-                let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.resolved(&t.theme).1);
+                let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.blank(&t.theme));
                 for r in 0..rows {
                     t.screen.erase_cells(r, 0, cols, bg);
                 }
@@ -2504,7 +2519,7 @@ impl Term {
         if self.state.screen.mode() == ScreenMode::Alternate {
             return;
         }
-        let bg = self.state.pen.resolved(&self.state.theme).1;
+        let bg = self.state.pen.blank(&self.state.theme);
         let (cols, rows) = (self.state.cols(), self.state.rows());
         let row = self.state.row;
         if row > 0 {
