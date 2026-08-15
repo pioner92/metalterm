@@ -1976,6 +1976,40 @@ impl Screen {
             self.set_wrapped(row, false);
         }
         let to = to_col.min(self.cols);
+        // Blanking a whole row, in one pass instead of a call per column.
+        //
+        // This is what a line feed costs once the row ring has taken the grid move away:
+        // measured at ~2.7 ns per column, 540 ns of a 662 ns feed on a 200-column screen.
+        // Nothing in the general path below applies to a full row — there is no cell
+        // outside the range for a pair to straddle, `note_deletion` is skipped anyway when
+        // `decay` is false, and `row_content` goes to zero in one step rather than being
+        // decremented two hundred times.
+        if from_col == 0 && to == self.cols && !decay {
+            let erased = Cell::erased(self.default_fg, blank);
+            let at = self.row_start(row);
+            let end = at + usize::from(self.cols);
+            self.cells[at..end].fill(erased);
+            self.clear_side_range(at..end);
+            self.counters.cell_writes += u64::from(self.cols);
+            // **A blank is not always empty**, and assuming it was is what the oracle
+            // caught where 514 unit tests did not: erased with a background — a scroll
+            // under a coloured pen — still occupies its row, and zeroing the count there
+            // makes the next write to the row decrement from zero. The cells are
+            // identical, so the answer is the same for all of them and costs one call.
+            let count = if erased.occupies_row() { self.cols } else { 0 };
+            self.row_content[usize::from(row)] = count;
+            if count != 0 {
+                self.last_content_row =
+                    Some(self.last_content_row.map_or(row, |last| last.max(row)));
+            } else if self.last_content_row == Some(row) {
+                self.last_content_row = self.row_content[..usize::from(row)]
+                    .iter()
+                    .rposition(|&count| count != 0)
+                    .map(|row| row as u16);
+            }
+            self.touch_row(row);
+            return;
+        }
         // A range can clip a pair at either end. The half hanging outside the range has
         // to go too — only the two boundary columns can straddle it.
         if from_col < to {
@@ -2385,6 +2419,40 @@ mod scrollback_tests {
     /// scroll does not. The last two assertions are the other half: a region scroll and a
     /// resize both unwind the ring, and a screen that unwound it wrongly reads scrambled
     /// rather than empty.
+    /// A scroll under a coloured pen: the exposed row is blank but not empty.
+    ///
+    /// The whole-row fast path in `erase_cells_inner` fills the row in one call and has to
+    /// decide the row's content count in one step too. Zeroing it unconditionally is wrong
+    /// — a cell erased to a background still occupies its row — and the next write to that
+    /// row then decrements a count that is already zero.
+    ///
+    /// **Found by the oracle, not here, and that is the point of the fixture.** All 514
+    /// unit tests passed over the defect; the random sweep tripped the debug assertion on
+    /// six axes at once. Every bug the oracle finds is supposed to become a permanent
+    /// fixture in the corpus that missed it — this is that.
+    #[test]
+    fn a_row_exposed_by_a_scroll_under_a_background_still_counts_as_content() {
+        let mut s = screen();
+        fill(&mut s, &["one", "two", "three"]);
+
+        // The blank a scroll under a coloured pen leaves behind.
+        s.scroll_up(0, 2, 1, Blank::bg(0x00ff_00ff));
+        assert_content_index(&s);
+        assert_eq!(
+            s.content_rows(),
+            3,
+            "a row of coloured background is content, not an empty row"
+        );
+
+        // The write that used to decrement the count below zero.
+        s.write_row(2, "four", 200);
+        assert_content_index(&s);
+
+        // And the same row erased to nothing really does empty out.
+        s.scroll_up(0, 2, 1, Blank::NONE);
+        assert_content_index(&s);
+    }
+
     #[test]
     fn the_row_ring_survives_more_scrolls_than_the_screen_is_tall() {
         let mut s = screen();
