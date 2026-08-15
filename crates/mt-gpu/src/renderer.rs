@@ -3658,6 +3658,17 @@ impl Renderer {
             .session
             .as_ref()
             .and_then(|session| live_prompt_rows(session, session.semantic_phase()));
+        // Whether the dock owns input, which is what decides if `pin_input_card` hides that
+        // span at all. It flips on the reported edit line appearing or going away, and
+        // nothing else here watches that: `edit_line_revision` arms `chrome_dirty` only, so
+        // the dock repaints while the row keeps the alpha it was built with. `A` forgets the
+        // buffer and the report re-establishes it, so a burst split across two pumps leaves
+        // the row visible under a dock drawing the same text — the duplicate reported
+        // 2026-08-15, intermittent because pty chunking decides the split.
+        //
+        // The flip, not the revision: keying this to `edit_line_revision` would rebuild
+        // every row on every keystroke.
+        let dock_owned_before = self.dock_is_input();
         // How far the output had reached before this batch. What comes after it is a
         // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
         // about — see `Term::high_line`.
@@ -3876,7 +3887,12 @@ impl Renderer {
                 self.pacer.note_animation(now, 0.48);
             }
         }
-        if semantic_changed || committed_block.is_some() || feed_anchor_changed || live_rows_changed
+        let dock_ownership_changed = self.dock_is_input() != dock_owned_before;
+        if semantic_changed
+            || committed_block.is_some()
+            || feed_anchor_changed
+            || live_rows_changed
+            || dock_ownership_changed
         {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
