@@ -9153,6 +9153,73 @@ mod tests {
             usize::from(self.renderer.layout.rows)
         }
 
+        /// Runs frames until the child has stopped changing the live screen.
+        ///
+        /// [`Self::new`] pumps ninety frames without sleeping — under twenty milliseconds
+        /// of wall clock, less than a real shell takes to reach its first prompt. So
+        /// whether a probe starts with the prompt on screen or with nothing at all is
+        /// decided by the machine, and the prompt can land in the middle of any later
+        /// measurement. Measured here: with the stock wrapper the screen held **zero**
+        /// rows for the whole 0.11 s of this test, so the shell it spawns never got a word
+        /// in. Waiting for the row count to hold still makes the start state one thing —
+        /// the shell has said everything it is going to say — which is the state §5 is
+        /// about. Bounded either way: a shell that never prints costs the 1.6 s ceiling
+        /// and the test then measures the empty screen it really has.
+        fn settle_shell(&mut self) {
+            self.excluded = true;
+            let mut last = None;
+            let mut stable = 0;
+            for _ in 0..400 {
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                let rows = self
+                    .renderer
+                    .session
+                    .as_ref()
+                    .map(mt_core::Session::content_rows);
+                if rows == last && rows.is_some_and(|rows| rows > 0) {
+                    stable += 1;
+                    if stable >= 25 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
+                    last = rows;
+                }
+            }
+            self.reanchor();
+        }
+
+        /// §5 stated without a slack constant: the anchor holds **every** row the live
+        /// screen is not using, so the feed rests on the dock rather than floating.
+        ///
+        /// The row count is *read*, never assumed. What is on a fresh live screen is
+        /// whatever the developer's own `$SHELL` printed, and this test used to assert
+        /// `gap > rows - 4` — which says "the prompt is under four rows" in the arithmetic
+        /// and says nothing at all in the prose. Measured: with a four-row prompt it
+        /// failed 20/20 and with a one-row prompt passed 20/20, while `blank` was
+        /// `rows - used` and `scroll.position()` was zero in both — the anchor was right
+        /// every time and the constant was wrong. Stating the whole equality instead is
+        /// also strictly tighter: an anchor one row short passed the old form.
+        ///
+        /// It asserts more than the geometry, so know where to call it: the whole gap is
+        /// blank only while **nothing else has spent it**, meaning `anchor_gap`'s `fill`
+        /// is zero — history has none to give, or `history_joins_screen` says it may not —
+        /// and `scroll.position()` is zero. Both hold at the two call sites (a session
+        /// that has never scrolled; a `clear`, which cuts the screen loose from history).
+        /// Somewhere scrolled back, this is the wrong question to ask.
+        fn assert_on_the_dock(&self, what: &str) {
+            let rows = f64::from(self.renderer.layout.rows);
+            let used = f64::from(self.renderer.session.as_ref().map_or(0, feed_used_rows));
+            let gap = f64::from(self.renderer.feed_anchor_shift()) / self.renderer.layout.cell_h;
+            assert!(
+                (gap - (rows - used)).abs() < 0.01,
+                "{what}: the feed is off the dock — {gap:.2} blank rows over {used} live \
+                 of {rows}, so {:.2} rows went somewhere else",
+                rows - used - gap
+            );
+        }
+
         /// Output big enough to replace the screen. §2 degrades there by design — nothing
         /// the eye was following is still on it — so the burst itself is excluded and what
         /// is asserted is that everything *after* it is smooth again.
@@ -9615,14 +9682,14 @@ mod tests {
             eprintln!("no Metal device or no shell; skipping");
             return;
         };
+        // The live screen this measures belongs to the developer's own shell, so wait for
+        // it rather than for ninety unpaced frames. Without this the test asserts against
+        // whichever half-landed prompt the machine happened to produce.
+        probe.settle_shell();
         let rows = probe.rows();
 
         // A session that has never scrolled sits on the dock, gap and all. §5's case.
-        let gap = f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h;
-        assert!(
-            gap > f64::from(rows as u16) - 4.0,
-            "a fresh session lost §5's anchor: {gap:.1} rows"
-        );
+        probe.assert_on_the_dock("a fresh session");
 
         // Fill the screen and push a good deal into history.
         probe.burst(rows * 3);
@@ -9651,11 +9718,7 @@ mod tests {
             probe.renderer.applied_scroll_lines, 0,
             "`clear` put the history it was asked to hide straight back on screen"
         );
-        let gap = f64::from(probe.renderer.feed_anchor_shift()) / probe.renderer.layout.cell_h;
-        assert!(
-            gap > f64::from(rows as u16) - 4.0,
-            "`clear` left the feed floating instead of on the dock: {gap:.1} rows"
-        );
+        probe.assert_on_the_dock("`clear`");
     }
 
     /// A resize on an empty viewport, then the same commands.
