@@ -1107,6 +1107,19 @@ pub struct Renderer {
     /// the anchor now shrinks as that same gesture spends it — so the delta has to carry
     /// both halves or the feed drifts by whatever the anchor gave up.
     applied_anchor_shift: f32,
+    /// C2. What [`Self::dock_is_input`] answered when `self.rows` was last built.
+    ///
+    /// The row buffer records whether the dock owned input, because `pin_input_card` hides
+    /// the shell's echo only when it did — so a buffer built under one answer and drawn
+    /// under the other is stale, and the stale half is visible: the same text in the feed
+    /// and in the dock at once. That is the defect fixed in `af4e1af`, and this is it
+    /// expressed as state rather than as a race, so a test can ask the question directly
+    /// instead of reproducing pty chunking.
+    rows_dock_owning: bool,
+    /// How many times the row buffer has been rebuilt. Diagnostic rather than gate: it
+    /// says whether a scenario exercised the path at all, which is what tells a silent
+    /// pass from a real one.
+    row_info_rebuilds: u64,
     /// The atlas generation this terminal's glyph tables and instance buffer describe.
     ///
     /// The atlas is shared, so the terminal that repacks it is not necessarily the one
@@ -1336,6 +1349,9 @@ impl Renderer {
         let mut renderer = Self {
             ctx,
             atlas_handle: handle,
+            // No session yet, so the dock owns nothing — and the empty row buffer agrees.
+            rows_dock_owning: false,
+            row_info_rebuilds: 0,
             pacer: Pacer::new(),
             sync_gate: SyncGate::default(),
             hud: Hud::new(),
@@ -4117,9 +4133,28 @@ impl Renderer {
         self.placed = wanted;
     }
 
+    /// Whether `self.rows` was built under a different answer than the one that holds now.
+    ///
+    /// C2's invariant, and the one both of 2026-08-15's defects would have tripped. Not an
+    /// equality between counters: ordinary typing writes cells without moving any geometry,
+    /// so "cells changed, therefore rebuild" would fire on every keystroke and gate
+    /// nothing. Staleness is the property that actually matters — the buffer disagreeing
+    /// with the predicate it was built from.
+    pub fn rows_are_stale(&self) -> bool {
+        self.dock_is_input() != self.rows_dock_owning
+    }
+
+    /// How many times the rows have been rebuilt — see [`Self::row_info_rebuilds`].
+    #[doc(hidden)]
+    pub fn row_info_rebuilds_for_test(&self) -> u64 {
+        self.row_info_rebuilds
+    }
+
     fn refresh_row_infos(&mut self) {
         self.fold_transition = None;
         self.fold_seam = None;
+        self.row_info_rebuilds += 1;
+        self.rows_dock_owning = self.dock_is_input();
         let mut rows = std::mem::take(&mut self.rows);
         self.build_row_infos_into(&mut rows);
         if self
@@ -5790,6 +5825,16 @@ impl Renderer {
             self.dock_geometry = None;
             return;
         }
+        // C2. The dock is about to draw the edit line; `pin_input_card` was supposed to
+        // have hidden the shell's own echo of it. It only does that inside a row rebuild,
+        // so if the buffer was built while the dock did not own input, both copies are on
+        // screen. Behind `debug_assertions`, which is every `cargo test` — the counters
+        // themselves are always compiled, the assertions over them are not.
+        debug_assert!(
+            !self.rows_are_stale(),
+            "the dock is drawing the edit line over rows built without it, so the shell's \
+             echo is still visible underneath — see C2 and af4e1af"
+        );
         // Computed before the borrows below, which take `self`'s fields apart.
         let (top, height) = self.layout.card_band();
         let rect = crate::elements::kit::Rect {
@@ -10171,6 +10216,12 @@ mod tests {
         session.term_mut().advance(b"\x1b]133;A\x07", 0);
         session.term_mut().advance(&report("echo hi"), 0);
         renderer.session = Some(session);
+        // Production never draws between a model change and a row rebuild — `poll_session`
+        // does both — and C2's staleness assert in `draw_input_dock` now says so out loud.
+        // These tests advance the `Term` directly, so they have to do the rebuild the pump
+        // would have done; without it the row buffer really is stale and the assert is
+        // right to complain.
+        renderer.refresh_row_infos();
         renderer.diff_dock_text();
         assert!(
             renderer.dock_is_input(),
@@ -10262,6 +10313,12 @@ mod tests {
         session.term_mut().advance(b"\x1b]133;A\x07", 0);
         session.term_mut().advance(&report("git"), 0);
         renderer.session = Some(session);
+        // Production never draws between a model change and a row rebuild — `poll_session`
+        // does both — and C2's staleness assert in `draw_input_dock` now says so out loud.
+        // These tests advance the `Term` directly, so they have to do the rebuild the pump
+        // would have done; without it the row buffer really is stale and the assert is
+        // right to complain.
+        renderer.refresh_row_infos();
         renderer.diff_dock_text();
 
         // This is the real race: the line-finish report is drawable before C arrives.
@@ -10834,6 +10891,70 @@ line {line}"));
             (renderer.content_origin() - before + STEP * renderer.layout.cell_h).abs() < 1.0,
             "after the resize a {STEP}-line step moved the content {:.1} px",
             renderer.content_origin() - before
+        );
+    }
+
+    /// C2: the staleness measure must be able to say "stale", or it gates nothing.
+    ///
+    /// The instrument's own positive control. A measure that always answers "fine" is
+    /// indistinguishable from a codebase with no defect, which is the failure this plan
+    /// keeps meeting — a reader returning `Default`, a probe skipping without a device, a
+    /// corpus that cannot go red. So this drives the buffer into the stale state on
+    /// purpose, checks it is reported, and checks a rebuild clears it.
+    #[test]
+    fn the_row_buffer_reports_itself_stale_when_dock_ownership_moves_under_it() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        eprintln!("mt-gpu: staleness probe running for real");
+
+        session.term_mut().advance(
+            b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]7784;buf;7;echo hi\x07echo hi",
+            0,
+        );
+        renderer.session = Some(session);
+        renderer.refresh_row_infos();
+        let built = renderer.row_info_rebuilds_for_test();
+        assert!(
+            renderer.dock_is_input(),
+            "the reported buffer should have made the dock the input surface"
+        );
+        assert!(!renderer.rows_are_stale(), "freshly built rows cannot be stale");
+
+        // `7784;off` retires the report, so the dock stops owning input — and nothing has
+        // rebuilt the rows, which is exactly the window af4e1af lived in.
+        renderer
+            .session
+            .as_mut()
+            .expect("no session")
+            .term_mut()
+            .advance(b"\x1b]7784;off\x07", 0);
+        assert!(
+            !renderer.dock_is_input(),
+            "retiring the report should have taken input away from the dock"
+        );
+        assert!(
+            renderer.rows_are_stale(),
+            "ownership moved under the row buffer and the measure did not notice — it \
+             cannot gate anything it cannot detect"
+        );
+
+        renderer.refresh_row_infos();
+        assert!(!renderer.rows_are_stale(), "a rebuild must clear it");
+        assert_eq!(
+            renderer.row_info_rebuilds_for_test(),
+            built + 1,
+            "one rebuild, counted"
         );
     }
 
