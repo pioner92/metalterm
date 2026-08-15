@@ -134,11 +134,21 @@ impl ReflowMap {
 ///
 /// `base_old` / `base_new` are the absolute display line each sequence starts at, so the
 /// returned map speaks the caller's coordinates rather than its own.
+///
+/// `cursor` is `(row index into `rows`, column)` when the cursor stands on one of them.
+/// It is here for one reason, and it is not cosmetic: **the trailing blanks a line is
+/// trimmed of are content when the cursor is standing past them.** A prompt of 71
+/// characters and a space is 72 columns with the cursor at 72; trim the space and the
+/// line is exactly 71 wide, fits the narrowed row with no wrap flag, and the two halves
+/// are no longer one logical line — so widening the window back never rejoins them and
+/// the caret is left a row below its prompt for good. Measured against four engines
+/// (`oracle-divergences.md`, B7): rio, alacritty and qwertty all bring the caret back.
 pub(crate) fn rewrap(
     rows: &[SourceRow<'_>],
     new_cols: u16,
     base_old: u64,
     base_new: u64,
+    cursor: Option<(usize, u16)>,
 ) -> (Vec<OutRow>, ReflowMap) {
     let new_cols = new_cols.max(1);
     let width = usize::from(new_cols);
@@ -173,11 +183,18 @@ pub(crate) fn rewrap(
         // by definition, and trimming it would drop spaces a program meant to keep.
         // `WIDE_TRAIL` counts as content for the same reason it does in `occupies_row`:
         // trimming a pair's second column hands the walk below a lead with no trail.
-        let last_len = rows[end]
+        let mut last_len = rows[end]
             .cells
             .iter()
             .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & flags::WIDE_TRAIL != 0)
             .map_or(0, |i| i + 1);
+        // Nothing behind the cursor is trailing — see the note on `cursor` above. Only the
+        // last row is trimmed at all, so only a cursor standing on *it* can hold blanks.
+        if let Some((row, col)) = cursor
+            && row == end
+        {
+            last_len = last_len.max(usize::from(col)).min(rows[end].cells.len());
+        }
 
         // Every logical line begins on a fresh row.
         out.push(OutRow {
@@ -342,7 +359,7 @@ mod tests {
     fn a_wrapped_pair_rejoins_and_splits_at_the_new_width() {
         let a = row("abcde", 5);
         let b = row("fgh", 5);
-        let (out, _) = rewrap(&[src(&a, true), src(&b, false)], 4, 0, 0);
+        let (out, _) = rewrap(&[src(&a, true), src(&b, false)], 4, 0, 0, None);
         assert_eq!(out.len(), 2);
         assert_eq!(text_of(&out[0]), "abcd");
         assert_eq!(text_of(&out[1]), "efgh");
@@ -355,7 +372,7 @@ mod tests {
         let a = row("abcde", 5);
         let b = row("fgh", 5);
         // Same two rows, but `a` ended its logical line.
-        let (out, _) = rewrap(&[src(&a, false), src(&b, false)], 10, 0, 0);
+        let (out, _) = rewrap(&[src(&a, false), src(&b, false)], 10, 0, 0, None);
         assert_eq!(out.len(), 2, "widening must not merge two separate lines");
         assert_eq!(text_of(&out[0]), "abcde");
         assert_eq!(text_of(&out[1]), "fgh");
@@ -364,14 +381,14 @@ mod tests {
     #[test]
     fn narrowing_then_widening_restores_the_original() {
         let a = row("abcdefghij", 10);
-        let narrowed = rewrap(&[src(&a, false)], 3, 0, 0).0;
+        let narrowed = rewrap(&[src(&a, false)], 3, 0, 0, None).0;
         let cells: Vec<Vec<Cell>> = narrowed.iter().map(|r| r.cells.clone()).collect();
         let again: Vec<SourceRow<'_>> = cells
             .iter()
             .zip(&narrowed)
             .map(|(cells, r)| src(cells, r.wrapped))
             .collect();
-        let (out, _) = rewrap(&again, 10, 0, 0);
+        let (out, _) = rewrap(&again, 10, 0, 0, None);
         assert_eq!(out.len(), 1);
         assert_eq!(text_of(&out[0]), "abcdefghij");
     }
@@ -384,7 +401,7 @@ mod tests {
         cells[2].flags |= flags::WIDE;
         cells[3].ch = ' ';
         cells[3].flags |= flags::WIDE_TRAIL;
-        let (out, _) = rewrap(&[src(&cells, false)], 3, 0, 0);
+        let (out, _) = rewrap(&[src(&cells, false)], 3, 0, 0, None);
         assert_eq!(out.len(), 2, "the pair could not fit beside 'ab'");
         assert_eq!(out[0].cells[2].ch, ' ', "column vacated for the pair");
         assert_eq!(out[0].cells[2].flags & flags::WIDE, 0);
@@ -406,7 +423,7 @@ mod tests {
             links: None,
             wrapped: false,
         }];
-        let (out, _) = rewrap(&rows, 3, 0, 0);
+        let (out, _) = rewrap(&rows, 3, 0, 0, None);
         assert_eq!(text_of(&out[1]), "de");
         assert_eq!(out[1].marks.as_ref().unwrap()[1][0], '\u{0301}');
     }
@@ -427,7 +444,7 @@ mod tests {
             links: Some(&links),
             wrapped: false,
         }];
-        let (out, _) = rewrap(&rows, 3, 0, 0);
+        let (out, _) = rewrap(&rows, 3, 0, 0, None);
         assert_eq!(text_of(&out[0]), "abc");
         assert_eq!(text_of(&out[1]), "de");
         assert_eq!(
@@ -452,7 +469,7 @@ mod tests {
             links: None,
             wrapped: false,
         }];
-        let (out, _) = rewrap(&rows, 3, 0, 0);
+        let (out, _) = rewrap(&rows, 3, 0, 0, None);
         assert!(out.iter().all(|row| row.links.is_none()));
     }
 
@@ -460,7 +477,7 @@ mod tests {
     fn the_map_follows_a_point_into_the_middle_of_a_rewrapped_line() {
         let a = row("abcde", 5);
         let b = row("fgh", 5);
-        let (_, map) = rewrap(&[src(&a, true), src(&b, false)], 4, 0, 0);
+        let (_, map) = rewrap(&[src(&a, true), src(&b, false)], 4, 0, 0, None);
         // 'a' is old (0,0) → new (0,0).
         assert_eq!(map.point(0, 0), (0, 0));
         // 'e' is old (0,4) → new (1,0).
@@ -472,7 +489,7 @@ mod tests {
     #[test]
     fn the_map_offsets_both_ends_by_their_base() {
         let a = row("abcde", 5);
-        let (_, map) = rewrap(&[src(&a, false)], 5, 700, 40);
+        let (_, map) = rewrap(&[src(&a, false)], 5, 700, 40, None);
         assert_eq!(map.point(700, 2), (40, 2));
     }
 
@@ -481,13 +498,13 @@ mod tests {
         // What a bounded pass relies on: the untouched history above the window keeps
         // its own numbers.
         let a = row("abcde", 5);
-        let (_, map) = rewrap(&[src(&a, false)], 5, 700, 700);
+        let (_, map) = rewrap(&[src(&a, false)], 5, 700, 700, None);
         assert_eq!(map.point(12, 3), (12, 3));
     }
 
     #[test]
     fn a_blank_buffer_rewraps_to_nothing() {
-        let (out, map) = rewrap(&[], 10, 0, 0);
+        let (out, map) = rewrap(&[], 10, 0, 0, None);
         assert!(out.is_empty());
         assert_eq!(map.rows(), 0);
         assert_eq!(
@@ -516,7 +533,7 @@ mod tests {
         };
         // Must not panic; a wide cell that cannot fit a 1-column row is dropped/blanked,
         // not written out of bounds.
-        let (out, _map) = rewrap(&[row], 1, 0, 0);
+        let (out, _map) = rewrap(&[row], 1, 0, 0, None);
         assert_eq!(out.len(), 1, "no extra blank row from the guard");
         assert_eq!(out[0].cells.len(), 1);
         assert_eq!(
@@ -538,7 +555,7 @@ mod tests {
         cells[1].flags |= flags::WIDE;
         cells[2].flags |= flags::WIDE_TRAIL;
         cells[3].ch = 'b';
-        let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0);
+        let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0, None);
         assert_eq!(out.len(), 2, "'a' and 'b' survive, one per row");
         assert_eq!(out[0].cells[0].ch, 'a');
         assert_eq!(out[1].cells[0].ch, 'b');
@@ -565,7 +582,7 @@ mod tests {
         cells[3].flags |= flags::WIDE_TRAIL;
         cells[4].flags |= flags::WIDE;
         cells[5].flags |= flags::WIDE_TRAIL;
-        let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0);
+        let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0, None);
         assert_eq!(out.len(), 4);
         assert_eq!(text_of(&out[0]), "ab", "the pair could not fit beside 'ab'");
 
@@ -588,7 +605,7 @@ mod tests {
         let mut cells = row("ab中 c", 5);
         cells[2].flags |= flags::WIDE;
         cells[3].flags |= flags::WIDE_TRAIL;
-        let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0);
+        let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0, None);
         // Before the waste: identical to the old linear answer, to the column.
         assert_eq!(map.point(0, 0), (0, 0));
         assert_eq!(map.point(0, 1), (0, 1));
@@ -607,7 +624,7 @@ mod tests {
         cells[2].flags |= flags::WIDE;
         cells[3].flags |= flags::WIDE_TRAIL;
         let next = row("xyz", 3);
-        let (out, map) = rewrap(&[src(&cells, false), src(&next, false)], 3, 0, 0);
+        let (out, map) = rewrap(&[src(&cells, false), src(&next, false)], 3, 0, 0, None);
         assert_eq!(map.point(1, 2), landed_at(&out, 1, 2));
         assert_eq!(map.point(1, 2), (2, 2));
     }
@@ -622,7 +639,7 @@ mod tests {
         let mut tail = row("中 x", 3);
         tail[0].flags |= flags::WIDE;
         tail[1].flags |= flags::WIDE_TRAIL;
-        let (out, map) = rewrap(&[src(&head, true), src(&tail, false)], 4, 0, 0);
+        let (out, map) = rewrap(&[src(&head, true), src(&tail, false)], 4, 0, 0, None);
         assert_eq!(out.len(), 2);
         assert_eq!(text_of(&out[0]), "abc", "the pair could not fit beside 'abc'");
 
@@ -643,7 +660,7 @@ mod tests {
         let mut cells = row("漢 b", 3);
         cells[0].flags |= flags::WIDE;
         cells[1].flags |= flags::WIDE_TRAIL;
-        let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0);
+        let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0, None);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].cells[0].ch, 'b');
         // The old formula answered (2, 0): two rows below the one row that exists.
@@ -660,7 +677,7 @@ mod tests {
         cells[1].flags |= flags::WIDE;
         cells[2].ch = ' ';
         cells[2].flags |= flags::WIDE_TRAIL;
-        let (out, _) = rewrap(&[src(&cells, false)], 2, 0, 0);
+        let (out, _) = rewrap(&[src(&cells, false)], 2, 0, 0, None);
         assert_eq!(out.len(), 2, "'a' alone, then the pair on its own row");
         assert_eq!(out[0].cells[0].ch, 'a');
         assert_eq!(out[1].cells[0].ch, '漢');

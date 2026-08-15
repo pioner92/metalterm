@@ -6140,6 +6140,52 @@ mod resize_tests {
         );
     }
 
+    /// The user-visible bug: narrow the window until the prompt wraps, widen it back, and
+    /// the prompt stays broken with the caret stranded on the row below it.
+    ///
+    /// A prompt of 71 characters and a trailing space is 72 columns with the caret at 72.
+    /// The rewrap trims trailing blanks off a logical line's last row — so at 71 columns
+    /// the line became exactly 71 wide, fitted the row with no wrap flag, and the two
+    /// halves stopped being one line. Nothing could put them back. Measured against four
+    /// engines (`oracle-divergences.md`, B7): rio, alacritty and qwertty all bring the
+    /// caret home, wezterm does not, and the majority is what this now follows.
+    ///
+    /// Blanks behind the caret are not trailing. That is the whole fix.
+    #[test]
+    fn a_prompt_that_ends_exactly_at_the_new_width_comes_back_when_it_widens() {
+        for (name, body) in [
+            ("last cell printable", "P".repeat(72)),
+            ("last cell a space", format!("{} ", "P".repeat(71))),
+        ] {
+            let mut t = Term::new(81, 13);
+            t.advance(body.as_bytes(), 1000);
+            assert_eq!(t.cursor(), (72, 0), "{name}: the setup did not put the caret at 72");
+
+            t.resize(71, 11);
+            assert!(
+                t.screen().is_wrapped(0),
+                "{name}: the narrowing split the line without recording that it did, so \
+                 nothing can rejoin it"
+            );
+
+            t.resize(81, 13);
+            assert_eq!(
+                t.cursor(),
+                (72, 0),
+                "{name}: widening left the caret where the narrow grid put it"
+            );
+            assert_eq!(
+                line(&t, 0).trim_end(),
+                body.trim_end(),
+                "{name}: widening did not put the line back together"
+            );
+            assert!(
+                line(&t, 1).is_empty(),
+                "{name}: the line's tail was left on a row of its own"
+            );
+        }
+    }
+
     #[test]
     fn shrinking_discards_the_oldest_rows_not_the_newest() {
         let mut t = Term::new(20, 5);

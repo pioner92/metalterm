@@ -1172,7 +1172,22 @@ impl Screen {
         // Rewraps the whole buffer and lays it back down against a new geometry; the ring
         // has no meaning across that, and the rows it writes back start at logical zero.
         self.normalize();
-        let live_used = self.content_rows();
+        // A row that *continues* a wrapped line is part of that line whatever it holds:
+        // a prompt of 71 characters and a space, narrowed to 71 columns, leaves its
+        // trailing space alone on the next row, and `content_rows` does not count a lone
+        // blank. Left out of the sources, that row is not rewrapped, the line it belongs
+        // to is one column short of itself, and widening the window back can never put
+        // the two halves together again — the caret stays a row under its own prompt.
+        // Four engines out of five bring it back (`oracle-divergences.md`, B7).
+        let live_used = {
+            let used = self.content_rows();
+            // `cursor.0 > 0` is the whole of the narrowing: only a cursor standing *past*
+            // cells on that row has anything for the trim to lose. At column 0 the row
+            // holds nothing behind it — that is a caret on a fresh line after a wrapped
+            // one, which is below the content and must keep being treated as such.
+            let continues = cursor.0 > 0 && cursor.1 > 0 && self.is_wrapped(cursor.1 - 1);
+            if continues { used.max(cursor.1 + 1) } else { used }
+        };
         let history_len = self.history.len();
 
         // A bounded pass still has to begin where a logical line begins: a window
@@ -1221,7 +1236,12 @@ impl Screen {
             });
         }
 
-        let (out, map) = rewrap(&sources, cols, base, base);
+        // The cursor's own source row, so the rewrap knows which trailing blanks are not
+        // trailing at all. History rows come first, so the live row `cursor.1` sits that
+        // many entries in.
+        let cursor_source = (!cursor_below)
+            .then(|| (history_len - head + usize::from(cursor.1), cursor.0));
+        let (out, map) = rewrap(&sources, cols, base, base, cursor_source);
         drop(sources);
 
         // Where the cursor's own row landed, in absolute lines.
