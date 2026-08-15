@@ -23,6 +23,12 @@ mt-core = { path = "../mt-core" }
 # cannot be the only witness — agreement between an engine and its own relative proves
 # nothing about either.
 rio-vt = { version = "0.5", default-features = false }
+# Two more engines, for `tests/throughput.rs` only. They are witnesses to a *number*, not to
+# behaviour — the differential oracle above deliberately keeps two lineages and no more — so
+# they are pinned to the versions the engine survey measured, or the column headings in that
+# survey stop meaning anything.
+alacritty_terminal = "=0.26.0"
+qwertty-term-vt = "=0.4.0"
 # `wezterm-term` is not published to crates.io, so it comes from git — pinned to a
 # revision, never a branch. A witness that moves under you cannot be cited: the verdicts in
 # `oracle-divergences.md` name the engine version they were reached against.
