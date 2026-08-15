@@ -235,13 +235,18 @@ fn dump_every_fixture() {
     for fixture in corpus() {
         let term = fixture.replay();
         println!("======== {} ({} bytes)", fixture.name, fixture.bytes());
+        // `content_rows` is here because it is the quiet one. It feeds the bottom anchor
+        // and the dock band, and `Cell::occupies_row` counts a blank cell as content when
+        // it carries a background or an underline — so any change to what an erased cell
+        // inherits can move the layout without moving a single visible glyph.
         println!(
-            "size {}x{} cursor {:?} alternate {} lines {:?}",
+            "size {}x{} cursor {:?} alternate {} lines {:?} content_rows {}",
             term.cols(),
             term.rows(),
             term.cursor(),
             term.is_alternate_screen(),
             term.line_range(),
+            term.screen().content_rows(),
         );
         for (row, text) in screen_text(&term).iter().enumerate() {
             let wrapped = if term.screen().is_wrapped(row as u16) { 'W' } else { '.' };
