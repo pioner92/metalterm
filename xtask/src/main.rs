@@ -4,6 +4,8 @@
 //! A bundle is not optional cosmetics: an unbundled binary gets no dock icon, no
 //! activation policy that sticks, and no `Contents/Resources` for the `.metallib`.
 
+mod gate;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::{env, fs};
@@ -35,8 +37,10 @@ fn main() -> ExitCode {
         "run" => bundle(release).and_then(|app| launch(&app)),
         "release" => cut_release(),
         "appcast" => appcast(),
+        "gate" => gate::gate(&env::args().skip(2).collect::<Vec<_>>()),
         _ => {
-            eprintln!("usage: cargo xtask <bundle|run|release|appcast> [--release]");
+            eprintln!("usage: cargo xtask <bundle|run|release|appcast|gate> [--release]");
+            eprintln!("       cargo xtask gate --list");
             return ExitCode::FAILURE;
         }
     };
