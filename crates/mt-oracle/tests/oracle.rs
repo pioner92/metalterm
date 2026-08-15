@@ -2039,6 +2039,188 @@ fn the_rewrap_of_the_wrap_flag_case_agrees() {
     );
 }
 
+/// How far down the buffer the cursor sits — history rows plus its own row — before and
+/// after a narrowing. The one quantity in this file that all three engines can name about
+/// a rewrap *and* that our absolute line numbers are made of: `cursor_line` is exactly
+/// this offset from the oldest line held.
+///
+/// **Why this axis exists.** `a_regrid_keeps_the_scrollback_and_the_line_under_the_caret`
+/// in `mt-gpu` went red on CI for asserting that a rewrap leaves the cursor's absolute
+/// line alone. It does not, and must not: a line above the cursor that no longer fits
+/// costs a row, and everything under it is renumbered by that much. `term.rs` asserts
+/// our own arithmetic (`a_rewrap_moves_the_cursor_line_by_what_the_lines_above_it_cost`);
+/// this asks whether the two other lineages move their cursors down the buffer by the
+/// same amount, which is the half no self-assertion can reach.
+///
+/// The consensus rule as everywhere else: only where both witnesses agree with each other
+/// and we differ is it our bug.
+#[test]
+fn the_rewrap_moves_the_cursor_down_the_buffer_as_far_as_the_oracles_move_theirs() {
+    const NARROW: u16 = 12;
+
+    /// Ten short lines and a prompt, optionally under one line that fits the wide grid
+    /// and not the narrow one — 16 columns is one row at 20 and two at 12, so the rewrap
+    /// owes exactly one row.
+    fn feed(straddling: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if straddling {
+            bytes.extend_from_slice("ABCDEFGHIJKLMNOP\r\n".as_bytes());
+        }
+        for i in 0..10 {
+            bytes.extend_from_slice(format!("s{i}\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"prompt$ ");
+        bytes
+    }
+
+    /// alacritty asks for the grid shape through a trait, and the narrowing is expressed
+    /// by handing `resize` a different one.
+    struct AlacrittyShape(u16, u16);
+    impl alacritty_terminal::grid::Dimensions for AlacrittyShape {
+        fn total_lines(&self) -> usize {
+            usize::from(self.1) + DEFAULT_SCROLLBACK_LIMIT
+        }
+        fn screen_lines(&self) -> usize {
+            usize::from(self.1)
+        }
+        fn columns(&self) -> usize {
+            usize::from(self.0)
+        }
+    }
+
+    let mut one_sided = Vec::new();
+    let mut ours_against_the_rest = Vec::new();
+    for (name, straddling, owed) in
+        [("одна строка не влезает", true, 1i64), ("переворачивать нечего", false, 0i64)]
+    {
+        let bytes = feed(straddling);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+        let mine_before =
+            our_history_of(&mine_term, SWEEP_COLS).len() as i64 + i64::from(our_cursor(&mine_term).1);
+        mine_term.resize(NARROW, SWEEP_ROWS);
+        let mine =
+            our_history_of(&mine_term, NARROW).len() as i64 + i64::from(our_cursor(&mine_term).1)
+                - mine_before;
+
+        let mut rio_term = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, &bytes);
+        let rio_before =
+            rio_history_of(&rio_term, SWEEP_COLS).len() as i64 + i64::from(rio_cursor(&rio_term).1);
+        rio_term.resize::<Size>(Size { cols: NARROW as usize, rows: SWEEP_ROWS as usize });
+        let rio = rio_history_of(&rio_term, NARROW).len() as i64
+            + i64::from(rio_cursor(&rio_term).1)
+            - rio_before;
+
+        let mut wez_term = wez_term(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez_before = wez_history_of(&mut wez_term, SWEEP_COLS).len() as i64
+            + wez_term.cursor_pos().y as i64;
+        wez_term.resize(TerminalSize {
+            rows: SWEEP_ROWS as usize,
+            cols: NARROW as usize,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        });
+        let wez = wez_history_of(&mut wez_term, NARROW).len() as i64
+            + wez_term.cursor_pos().y as i64
+            - wez_before;
+
+        // The third and fourth witnesses. alacritty is rio's own ancestor, so it is not an
+        // independent lineage and cannot break a tie by itself — it is here because a fork
+        // that has drifted from its parent is worth seeing. `qwertty` is the one that adds
+        // a lineage: a page-list engine of ghostty's architecture, with a reflow of its
+        // own (`pagelist/reflow.rs`), and no relation to the other three.
+        let mut ala_term = alacritty_terminal::term::Term::new(
+            alacritty_terminal::term::Config {
+                scrolling_history: DEFAULT_SCROLLBACK_LIMIT,
+                ..Default::default()
+            },
+            &AlacrittyShape(SWEEP_COLS, SWEEP_ROWS),
+            alacritty_terminal::event::VoidListener,
+        );
+        let mut ala_parser: alacritty_terminal::vte::ansi::Processor<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        > = alacritty_terminal::vte::ansi::Processor::new();
+        ala_parser.advance(&mut ala_term, &bytes);
+        let ala_above = |term: &alacritty_terminal::term::Term<
+            alacritty_terminal::event::VoidListener,
+        >| {
+            use alacritty_terminal::grid::Dimensions as _;
+            term.grid().history_size() as i64 + i64::from(term.grid().cursor.point.line.0)
+        };
+        let ala_before = ala_above(&ala_term);
+        ala_term.resize(AlacrittyShape(NARROW, SWEEP_ROWS));
+        let ala = ala_above(&ala_term) - ala_before;
+
+        let mut qw = qwertty_term_vt::stream::Stream::new(
+            qwertty_term_vt::stream::TerminalHandler::new(qwertty_term_vt::terminal::Terminal::new(
+                qwertty_term_vt::terminal::Options {
+                    cols: SWEEP_COLS as _,
+                    rows: SWEEP_ROWS as _,
+                    ..Default::default()
+                },
+            )),
+        );
+        qw.feed(&bytes);
+        let qw_above = |term: &qwertty_term_vt::terminal::Terminal| {
+            // `scrollback_len` is the engine's own count of the rows above the active
+            // area, and `cursor.y` is the row within it — the same two numbers the other
+            // four are read as.
+            term.snapshot().scrollback_len() as i64 + i64::from(term.screen().cursor.y)
+        };
+        let qw_before = qw_above(&qw.handler.terminal);
+        qw.handler.terminal.resize(NARROW as _, SWEEP_ROWS as _);
+        let qwertty = qw_above(&qw.handler.terminal) - qw_before;
+
+        eprintln!(
+            "{name}: наш {mine:+}, rio {rio:+}, wezterm {wez:+}, alacritty {ala:+}, \
+             qwertty {qwertty:+} (перенос стоит {owed:+})"
+        );
+        let witnesses = [("rio", rio), ("wezterm", wez), ("alacritty", ala), ("qwertty", qwertty)];
+        if witnesses.iter().all(|&(_, theirs)| theirs == mine) {
+            continue;
+        }
+        // The consensus rule, widened to four: only a verdict when every witness agrees
+        // with every other and we are the one standing apart. Any disagreement among them
+        // is a question — and with two lineages on one side (rio, alacritty) a majority
+        // would be a count of relatives, not of opinions.
+        let agreed = witnesses[0].1;
+        if witnesses.iter().any(|&(_, theirs)| theirs != agreed) {
+            one_sided.push(format!(
+                "{name}: наш {mine:+}, а они {}— расходятся между собой, это вопрос, а не \
+                 приговор",
+                witnesses
+                    .iter()
+                    .map(|(who, theirs)| format!("{who} {theirs:+}, "))
+                    .collect::<String>()
+            ));
+            continue;
+        }
+        ours_against_the_rest.push(format!(
+            "{name}: каретка уехала вниз по буферу на {mine:+} строк(и), у всех четырёх \
+             эталонов {agreed:+}"
+        ));
+    }
+    for line in &one_sided {
+        eprintln!("односторонний: {line}");
+    }
+    assert!(
+        ours_against_the_rest.is_empty(),
+        "перевёртка двигает нашу каретку по буферу не так, как у всех четырёх эталонов:\n{}",
+        ours_against_the_rest.join("\n")
+    );
+}
+
 #[test]
 #[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
 fn probe_rewrap_dump() {

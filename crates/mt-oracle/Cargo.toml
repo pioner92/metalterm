@@ -34,10 +34,13 @@ mt-core = { path = "../mt-core" }
 # cannot be the only witness — agreement between an engine and its own relative proves
 # nothing about either.
 rio-vt = { version = "0.5", default-features = false }
-# Two more engines, for `tests/throughput.rs` only. They are witnesses to a *number*, not to
-# behaviour — the differential oracle above deliberately keeps two lineages and no more — so
-# they are pinned to the versions the engine survey measured, or the column headings in that
-# survey stop meaning anything.
+# Two more engines. They began as witnesses to a *number* in `tests/throughput.rs`, and the
+# rewrap axis (`oracle-divergences.md`, B6) also reads them as witnesses to *behaviour*:
+# `qwertty-term-vt` is the third lineage — a page-list engine of ghostty's architecture with
+# a reflow of its own — while `alacritty_terminal` is `rio-vt`'s own ancestor and therefore
+# cannot break a tie, only show whether the fork has drifted from its parent. Pinned for two
+# reasons now: the column headings in the engine survey, and the rule above that a verdict
+# names the version it was reached against.
 alacritty_terminal = "=0.26.0"
 qwertty-term-vt = "=0.4.0"
 # `wezterm-term` is not published to crates.io, so it comes from git — pinned to a
