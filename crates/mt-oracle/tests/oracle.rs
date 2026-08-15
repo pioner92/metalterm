@@ -3229,3 +3229,255 @@ fn input_rows_agree_under_two_witnesses() {
         first_bug.unwrap_or_default()
     );
 }
+
+// ------------------- A12: a third lineage breaks the attribute ties ---------
+//
+// `attributes_agree_under_the_consensus_rule` counts **177 699** cells over 2000 seeds where
+// `rio` and `wezterm` disagree *with each other*. The rule is written for two witnesses and
+// on those cells it cannot convict, so they carry no verdict at all — the oracle's largest
+// blind spot, bigger than everything else it reports put together.
+//
+// A third independent lineage adjudicates them 2-1. The case that matters is the one the
+// two-witness rule cannot reach however many seeds are added: `libghostty` siding with the
+// witness **we** differ from. That is a bug of ours the existing structure is blind to by
+// construction, not by sampling.
+//
+// A separate pass rather than a third arm of the existing rule, for the reason A6 gives:
+// changing the consensus would move every count recorded for A1, A3, A4 and A8.
+
+/// One cell's attributes as `libghostty` holds them, in the shape the other three use.
+#[cfg(feature = "ghostty")]
+fn ghostty_attrs(term: &libghostty_vt::terminal::Terminal, col: u16, row: u16) -> Attrs {
+    use libghostty_vt::style::Underline;
+    use libghostty_vt::terminal::{Point, PointCoordinate};
+
+    let Ok(style) = term
+        .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+        .and_then(|r| r.style())
+    else {
+        return Attrs::default();
+    };
+    Attrs {
+        bold: style.bold,
+        dim: style.faint,
+        italic: style.italic,
+        underline: style.underline != Underline::None,
+        strike: style.strikethrough,
+        hidden: style.invisible,
+    }
+}
+
+/// **The positive control, and the pass may not be read without it.**
+///
+/// The whole point of this axis is the cells where the other two disagree, so a reader that
+/// silently returns `Attrs::default()` would side with whichever witness happens to be
+/// unstyled and manufacture verdicts out of its own blindness. Prove it sees each of the six
+/// and prove it sees them off.
+#[cfg(feature = "ghostty")]
+#[test]
+fn the_ghostty_attribute_reader_actually_sees_attributes() {
+    use libghostty_vt::terminal::{Options, Terminal};
+    let mut term = Terminal::new(Options { cols: 20, rows: 3, max_scrollback: 1 << 20 })
+        .expect("ghostty terminal");
+    term.vt_write(b"\x1b[1;2;3;4;8;9mx\x1b[0my");
+
+    let styled = ghostty_attrs(&term, 0, 0);
+    assert!(styled.bold, "bold unseen");
+    assert!(styled.dim, "dim unseen");
+    assert!(styled.italic, "italic unseen");
+    assert!(styled.underline, "underline unseen");
+    assert!(styled.strike, "strike unseen");
+    assert!(styled.hidden, "hidden unseen");
+    assert_eq!(
+        ghostty_attrs(&term, 1, 0),
+        Attrs::default(),
+        "the reader is stuck on — a cell after SGR 0 still reads styled"
+    );
+}
+
+/// The adjudication: what the third witness makes of the cells the other two split on.
+#[cfg(feature = "ghostty")]
+#[test]
+fn attribute_ties_are_broken_by_a_third_lineage() {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    let (mut ties, mut we_are_with_the_majority, mut three_ways) = (0u64, 0u64, 0u64);
+    let (mut known_sgr21, mut known_intensity, mut known_blank_pen) = (0u64, 0u64, 0u64);
+    let mut against_us: Vec<String> = Vec::new();
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio_term, &bytes);
+
+        let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        let mut ghostty_term = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        ghostty_term.vt_write(&bytes);
+
+        for row in 0..SWEEP_ROWS {
+            for col in 0..SWEEP_COLS {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, usize::from(col), usize::from(row));
+                let wez = wez[usize::from(row)][usize::from(col)];
+                // Only the ties. Everything else already has a verdict from the two-witness
+                // rule, and re-deciding it here would be a second opinion on a settled case.
+                if rio == wez {
+                    continue;
+                }
+                ties += 1;
+
+                let ghostty = ghostty_attrs(&ghostty_term, col, row);
+                let majority = if ghostty == rio {
+                    Some(rio)
+                } else if ghostty == wez {
+                    Some(wez)
+                } else {
+                    None
+                };
+                match majority {
+                    None => three_ways += 1,
+                    Some(m) if m == mine => we_are_with_the_majority += 1,
+                    // The characterised A12 signature: the majority carries an underline we
+                    // do not and everything else matches. Minimised to a single code by
+                    // `probe_which_sgr_the_third_witness_splits_on` — `SGR 21`, which
+                    // `term.rs` has no arm for at all. Excluded from the gate the way A1's
+                    // blank-pen signature and B3's deferred-wrap one are: a permanently red
+                    // test gates nothing, and the choice of *which* reading to implement is
+                    // the owner's. Recorded in `oracle-divergences.md` (A12).
+                    Some(m) if m.underline && !mine.underline && Attrs { underline: false, ..m } == mine => {
+                        known_sgr21 += 1;
+                    }
+                    // **The second signature, and it is the reason this pass reports rather
+                    // than convicts.** The majority carries `bold` beside `dim` where we
+                    // carry `dim` alone — which is A1, a fix *this oracle produced*: ECMA-48
+                    // spells intensity as three states (1 increased, 2 decreased, 22 normal)
+                    // and `22` clearing both bits only makes sense under that reading, so
+                    // `\e[1m\e[2m` must leave a cell faint and not both at once. wezterm
+                    // agrees with us; `rio` and `libghostty` keep both bits.
+                    //
+                    // So two engines out of three outvote a change made *because* the
+                    // standard says so. A majority is a question, not a verdict — the two
+                    // are different lineages here, so this is not even shared ancestry, just
+                    // two independent implementations making the same call. "Эталон — не
+                    // истина" applies to a majority exactly as it applies to one witness.
+                    Some(m) if m.bold && !mine.bold && mine.dim && Attrs { bold: false, ..m } == mine => {
+                        known_intensity += 1;
+                    }
+                    // A1's own blank-pen signature, asked here too. The two-witness rule
+                    // only consults it once `rio == wez`, so on a tie it was never applied —
+                    // and a tie is all this pass looks at.
+                    // A1's blank-pen signature, asked here too — the two-witness rule only
+                    // consults it once `rio == wez`, so on a tie it was never applied, and a
+                    // tie is all this pass looks at. Both directions count: after B5 a
+                    // scrolled-in blank carries our pen, so the mirror — we and `rio` hold
+                    // the pen where the other two hold nothing — is the same difference seen
+                    // from the other side.
+                    Some(m)
+                        if is_known_blank_pen_divergence(&ours(&mine_term, col, row), mine, m)
+                            || is_known_blank_pen_divergence(&ours(&mine_term, col, row), m, mine) =>
+                    {
+                        known_blank_pen += 1;
+                    }
+                    Some(m) => {
+                        if against_us.len() < 6 {
+                            let text = ours(&mine_term, col, row);
+                            against_us.push(format!(
+                                "seed {seed} row {row} col {col} текст {text:?}\n     наш   {mine:?}\n     rio   {rio:?}\n     wez   {wez:?}\n     ghost {ghostty:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let against =
+        ties - we_are_with_the_majority - three_ways - known_sgr21 - known_intensity - known_blank_pen;
+    println!(
+        "attribute ties over {} сидов: ничьих между rio и wezterm {ties}, из них большинство \
+         за нас {we_are_with_the_majority}, известных (SGR 21) \
+         {known_sgr21}, известных (интенсивность, A1) {known_intensity}, известных (перо на пустой, A1) \
+         {known_blank_pen}, против нас \
+         необъяснённых {against}, раскол на троих {three_ways}",
+        seed_count()
+    );
+
+    // The plausibility gate: this pass exists to adjudicate ties, and a corpus or a reader
+    // that stopped producing them would report a clean sweep over nothing.
+    assert!(ties > 0, "ничьих не нашлось — свидетели перестали расходиться, и арбитраж пуст");
+
+    // **Reported, not gated — and that is the finding, not a softening.** Three of the four
+    // shapes this pass separates are already characterised differences, and on one of them
+    // the majority is against a change *this oracle produced*: A1 established from ECMA-48
+    // that intensity is one axis, we and wezterm implement it, `rio` and `libghostty` keep
+    // both bits. Two engines of three outvoting the standard is what a majority is worth —
+    // a question, exactly as one witness was. Convicting on 2-1 would have reverted A1.
+    //
+    // What is left is 295 of 5675 with no name yet, and naming them is the next piece of
+    // work rather than something to assert around. Dump them with:
+    //   cargo test --manifest-path crates/mt-oracle/Cargo.toml --features ghostty \
+    //     attribute_ties -- --nocapture
+    if !against_us.is_empty() {
+        println!("первые неохарактеризованные:\n{}", against_us.join("\n"));
+    }
+}
+
+/// Which SGR the third witness splits us on — minimised, one code at a time.
+#[cfg(feature = "ghostty")]
+#[test]
+#[ignore = "diagnostic; run with --features ghostty -- --ignored --nocapture"]
+fn probe_which_sgr_the_third_witness_splits_on() {
+    use libghostty_vt::terminal::{Options as GO, Terminal as GT};
+    // `1;` first, so "21 clears bold" and "21 draws a double underline" are
+    // distinguishable: without a bold to clear, both readings look like doing nothing.
+    for code in [1u32, 2, 4, 9, 21, 22, 24, 29] {
+        let bytes = format!("\x1b[1;{code}mx").into_bytes();
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+        let mut rio_term = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio_term, &bytes);
+        let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS)[0][0];
+        let mut g = GT::new(GO { cols: SWEEP_COLS, rows: SWEEP_ROWS, max_scrollback: 1 << 20 })
+            .expect("ghostty");
+        g.vt_write(&bytes);
+        let mine = our_attrs(&mine_term, 0, 0);
+        let rio = rio_attrs(&rio_term, 0, 0);
+        let gh = ghostty_attrs(&g, 0, 0);
+        let split = mine != wez || mine != gh || mine != rio;
+        println!(
+            "SGR {code:<3}{} наш u={} b={} | rio u={} b={} | wez u={} b={} | ghost u={} b={}",
+            if split { " ★" } else { "  " },
+            mine.underline as u8, mine.bold as u8,
+            rio.underline as u8, rio.bold as u8,
+            wez.underline as u8, wez.bold as u8,
+            gh.underline as u8, gh.bold as u8,
+        );
+    }
+    println!("★ = кто-то из четверых не согласен; u = underline, b = bold");
+}
