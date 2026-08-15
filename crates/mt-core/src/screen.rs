@@ -1082,6 +1082,7 @@ impl Screen {
         let count = usize::from(cols) * usize::from(rows);
         let mut next = vec![Cell::blank(self.default_fg); count];
         let mut next_row_content = vec![0u16; usize::from(rows)];
+        let mut next_birth = vec![0u32; count];
         let mut next_marks = if self.marks.is_empty() {
             Vec::new()
         } else {
@@ -1116,6 +1117,11 @@ impl Screen {
                 if !next_links.is_empty() {
                     next_links[dst] = if trail_cut { NO_LINK } else { self.links[src] };
                 }
+                // The timing travels with the cell it describes, exactly as the marks and
+                // the links above do. Before D3 this was free — it rode inside `Cell` — and
+                // rebuilding the array empty here would have made every cell on screen read
+                // as maximally old the instant the window was resized.
+                next_birth[dst] = if trail_cut { 0 } else { self.birth[src] };
             }
         }
         self.cells = next;
@@ -1126,7 +1132,7 @@ impl Screen {
         self.row_content = next_row_content;
         self.marks = next_marks;
         self.links = next_links;
-        self.birth = vec![0; self.cells.len()];
+        self.birth = next_birth;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
@@ -1316,6 +1322,20 @@ impl Screen {
             self.history.pop_front();
         }
 
+        // **A rewrap resets the timing, and that is a behaviour change worth naming.**
+        // Before D3 `birth_ms` rode inside the cell, so it crossed a rewrap with it and a
+        // morph already in flight carried on from its original birth. Now every cell reads
+        // as settled the moment the buffer is rewrapped, which cuts an in-flight animation
+        // short.
+        //
+        // Left this way on purpose rather than for want of a mechanism: `OutRow::from`
+        // already records where each cell came from — `record_settle` above reads it — so
+        // the timing could be carried through the same origins. What stops it being worth
+        // the two-geometry bookkeeping is that a rewrap is the same content in a different
+        // shape, `EFFECTS` §9 arms the settle for exactly that, and the whole grid is
+        // re-laying out anyway. `resize_dropping` is a different case and does carry it:
+        // there the cells keep their positions, so cutting their animation would be a loss
+        // with nothing taking over.
         self.birth = vec![0; self.cells.len()];
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
