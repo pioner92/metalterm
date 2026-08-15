@@ -10,7 +10,9 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
-use crate::screen::{LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
+use crate::screen::{
+    Blank, LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags,
+};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
@@ -90,6 +92,17 @@ impl Pen {
         } else {
             self.attrs
         }
+    }
+
+    /// What a blanking operation under this pen leaves behind.
+    ///
+    /// Carries the attributes as well as the background, and `Screen` decides which of its
+    /// primitives keeps them: a scroll does, an erase does not
+    /// ([`Blank::background_only`]). That split is measured — B5 in
+    /// `oracle-divergences.md` — and it is not the split the plan described, which said the
+    /// reference engines carry attributes onto blanked cells generally.
+    fn blank(self, theme: &Theme) -> Blank {
+        Blank::new(self.resolved(theme).1, self.write_attrs(), self.ext)
     }
 
     fn resolved(self, theme: &Theme) -> (u32, u32) {
@@ -618,7 +631,7 @@ impl TermState {
             let (top, bottom, bg) = (
                 self.scroll_top,
                 self.scroll_bottom,
-                self.pen.resolved(&self.theme).1,
+                self.pen.blank(&self.theme),
             );
             self.scroll_up(top, bottom, 1, bg);
         } else if self.row + 1 < self.rows() {
@@ -626,7 +639,7 @@ impl TermState {
         }
     }
 
-    fn scroll_up(&mut self, top: u16, bottom: u16, count: u16, bg: u32) {
+    fn scroll_up(&mut self, top: u16, bottom: u16, count: u16, bg: Blank) {
         self.screen.scroll_up(top, bottom, count, bg);
         if self.screen.mode() == ScreenMode::Primary
             && top == 0
@@ -642,7 +655,7 @@ impl TermState {
             let (top, bottom, bg) = (
                 self.scroll_top,
                 self.scroll_bottom,
-                self.pen.resolved(&self.theme).1,
+                self.pen.blank(&self.theme),
             );
             self.screen.scroll_down(top, bottom, 1, bg);
         } else if self.row > 0 {
@@ -867,7 +880,7 @@ impl TermState {
         // of its columns; whatever runs off the right edge is dropped, exactly as `ICH`
         // drops it, because insert mode shifts within a row and never wraps.
         if self.insert_mode {
-            self.screen.insert_cells(row, col, advance, bg);
+            self.screen.insert_cells(row, col, advance, self.pen.blank(&self.theme));
         }
 
         if wide {
@@ -1629,7 +1642,7 @@ impl Perform for Performer<'_> {
         };
         let standard = intermediates.is_empty();
         let private = intermediates == b"?";
-        let bg = t.pen.resolved(&t.theme).1;
+        let bg = t.pen.blank(&t.theme);
 
         match action {
             // Primary DA. We answer as a VT220 that does ANSI colour and nothing we
@@ -2200,7 +2213,7 @@ impl Perform for Performer<'_> {
                 // later `ESC 8` resurrect exactly the stuck state RIS just cleared.
                 t.saved_cursor = (0, 0);
                 t.saved_pen = t.pen;
-                let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.resolved(&t.theme).1);
+                let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.blank(&t.theme));
                 for r in 0..rows {
                     t.screen.erase_cells(r, 0, cols, bg);
                 }
@@ -2504,7 +2517,7 @@ impl Term {
         if self.state.screen.mode() == ScreenMode::Alternate {
             return;
         }
-        let bg = self.state.pen.resolved(&self.state.theme).1;
+        let bg = self.state.pen.blank(&self.state.theme);
         let (cols, rows) = (self.state.cols(), self.state.rows());
         let row = self.state.row;
         if row > 0 {
@@ -3452,6 +3465,102 @@ mod osc_and_mouse_tests {
         let cell = t.state.screen.cell(0, 0).unwrap();
         assert!(cell.flags & flags::UNDERLINE != 0);
         assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
+    }
+
+    /// C2: the counters count damage *events*, not calls and not dirty rows.
+    ///
+    /// The distinction is the whole point. A redraw that revisits a row it already dirtied
+    /// this batch has not damaged it twice, and a counter that said otherwise would grow
+    /// with how a program happens to paint rather than with what changed. Asserted both
+    /// ways so neither reading can drift: writing the same row again adds writes and no
+    /// damage; touching a second row adds both.
+    #[test]
+    fn damage_counts_transitions_and_writes_count_cells() {
+        let mut t = term(8, 3);
+        t.state.screen.begin_batch();
+        feed(&mut t, "ab");
+        let first = t.state.screen.counters();
+        assert_eq!(first.batches, 1, "one batch was begun");
+        assert!(first.cell_writes >= 2, "two cells were written");
+        assert_eq!(first.rows_damaged, 1, "one row went from clean to dirty");
+
+        feed(&mut t, "\rcd");
+        let same_row = t.state.screen.counters();
+        assert!(
+            same_row.cell_writes > first.cell_writes,
+            "rewriting the row is more cell writes"
+        );
+        assert_eq!(
+            same_row.rows_damaged, first.rows_damaged,
+            "the row was already dirty, so it was not damaged a second time"
+        );
+
+        feed(&mut t, "\r\nef");
+        assert_eq!(
+            t.state.screen.counters().rows_damaged,
+            first.rows_damaged + 1,
+            "a second row is a second damage event"
+        );
+    }
+
+    /// B5: a row a scroll exposes carries the pen, so it is underlined across its width.
+    ///
+    /// Both reference engines do this and we did not — 15096 cells over 2000 seeds, visible
+    /// to the eye as a scrolled-in line that should be underlined and is blank.
+    #[test]
+    fn a_row_scrolled_in_under_an_underlining_pen_is_underlined() {
+        let mut t = term(8, 3);
+        // Fill the screen so the next line feed has to scroll it.
+        feed(&mut t, "a\r\nb\r\nc");
+        feed(&mut t, "\x1b[4m\r\n");
+        let exposed = t.rows() - 1;
+        for col in 0..t.cols() {
+            let cell = t.state.screen.cell(col, exposed).unwrap();
+            assert!(
+                cell.flags & flags::UNDERLINE != 0,
+                "column {col} of the scrolled-in row lost the pen's underline"
+            );
+        }
+    }
+
+    /// The other side of B5, and the expensive one: an **erase** must not carry the pen.
+    ///
+    /// Carrying it here as well looked like the same rule and cost 13296 cells against both
+    /// engines — every one of them us underlining where `rio` and `wezterm` agree there is
+    /// no underline. The two halves were separated by running the oracle on each alone.
+    /// The pen sets a background as well as an underline on purpose. `Screen::cell` reports
+    /// `None` for a cell with no glyph, no background and no decoration, so erasing under a
+    /// bare underline would leave nothing to look at and the assertion would pass whatever
+    /// the code did. With a background the cell is there — and the two halves of the answer
+    /// are then visible in one place: the background travelled, the underline did not.
+    #[test]
+    fn an_explicit_erase_carries_the_pens_background_but_not_its_underline() {
+        let mut t = term(8, 3);
+        feed(&mut t, "abcdefgh");
+        feed(&mut t, "\x1b[4;41m\x1b[1;1H\x1b[K");
+        for col in 0..t.cols() {
+            let cell = t
+                .state
+                .screen
+                .cell(col, 0)
+                .unwrap_or_else(|| panic!("column {col} kept no background from the erase"));
+            assert_eq!(
+                cell.flags & flags::UNDERLINE,
+                0,
+                "column {col} took an underline from an erase, which no engine does"
+            );
+        }
+    }
+
+    /// A blank inherits presentation, never structure — the guard against the obvious
+    /// over-correction of reusing `ATTR_MASK`, which carries `WIDE`, `WIDE_TRAIL`,
+    /// `CURSOR_CELL` and `DEFAULT_FG` along with the attributes.
+    #[test]
+    fn a_blank_cannot_inherit_a_structural_bit() {
+        let smuggled = flags::WIDE | flags::WIDE_TRAIL | flags::CURSOR_CELL | flags::DEFAULT_FG;
+        let blank = Blank::new(7, smuggled | flags::UNDERLINE, 0);
+        assert_eq!(blank.flags & smuggled, 0, "a structural bit rode along");
+        assert_ne!(blank.flags & flags::UNDERLINE, 0, "the attribute was dropped");
     }
 
     /// `4:0` is off, not a style — so it cannot simply OR the flag in.

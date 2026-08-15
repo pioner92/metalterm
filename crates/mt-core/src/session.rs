@@ -831,6 +831,16 @@ impl Session {
         self.term.state.screen.content_rows()
     }
 
+    /// Event-integrity counters — see [`crate::screen::Counters`].
+    ///
+    /// Exposed on `Session` rather than reached through `Term`, because the renderer is not
+    /// allowed to reach through `Session` into `Term` at all: `crates/mt-gpu/tests/seam.rs`
+    /// fails if it does. The consumer that needs to compare its own work against the
+    /// model's is exactly the renderer.
+    pub fn counters(&self) -> crate::screen::Counters {
+        self.term.state.screen.counters()
+    }
+
     /// Which screen is on show. `feed_anchor_rows` keys bottom-anchoring off this.
     pub fn screen_mode(&self) -> crate::ScreenMode {
         self.term.state.screen.mode()

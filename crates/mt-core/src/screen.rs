@@ -208,6 +208,100 @@ struct DeletionCandidate {
     force: bool,
 }
 
+/// Event-integrity counters (C2 of the hardening plan).
+///
+/// **Always compiled, never behind `debug_assertions`.** They are `u64` increments on paths
+/// that are already writing to memory — unmeasurable next to the write itself — and a
+/// counter that exists only in a debug build cannot answer a question about the build the
+/// user is running. The *assertions* over them are the part worth gating.
+///
+/// They exist for a specific failure and not for curiosity. Both defects found on
+/// 2026-08-15 were one producer and two consumers, where one consumer's invalidation went
+/// missing: the dock repainted while the feed's rows did not, and the terminal forgot the
+/// reported edit line while the shell stayed silent. Neither is a conservation failure —
+/// nothing was lost between two points — so counting bytes in against bytes out would have
+/// seen nothing. What catches that class is a relation *across the seam*: cells changed in
+/// this batch, and did the consumer that has to react rebuild?
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Cells whose content was replaced. Counted at every write site, including the four
+    /// that bypass `replace_cell` for their own row bookkeeping.
+    pub cell_writes: u64,
+    /// Transitions of a row from clean to dirty. Not the number of dirty rows — a row
+    /// already dirty does not count again, so this is damage *events*.
+    pub rows_damaged: u64,
+    /// Parser batches begun. The denominator for the two above.
+    pub batches: u64,
+}
+
+/// What a cell blanked by an erase or a scroll inherits from the pen.
+///
+/// Background alone used to travel here, and both reference engines carry the attributes
+/// too: a row scrolled in under an underlining pen is underlined across its width in `rio`
+/// and `wezterm` and was clean in ours (B5, 15096 cells over 2000 seeds).
+///
+/// Deliberately **not** `ATTR_MASK`. That set includes the structural bits, and an erased
+/// cell must inherit none of them: `WIDE`/`WIDE_TRAIL` describe a glyph that is no longer
+/// there, `CURSOR_CELL` belongs to the cursor's position rather than the pen, and
+/// `DEFAULT_FG` records where `fg` came from — which `Cell::erased` is told separately, so
+/// carrying the pen's copy would let the two disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Blank {
+    pub bg: u32,
+    pub flags: u16,
+    pub ext: u8,
+}
+
+impl Blank {
+    /// The pen attributes an erased cell keeps. Presentation only.
+    pub const PEN_MASK: u16 = flags::BOLD
+        | flags::DIM
+        | flags::ITALIC
+        | flags::UNDERLINE
+        | flags::UNDERLINE_STYLE_MASK
+        | flags::STRIKE
+        | flags::OVERLINE;
+
+    /// A blank carrying nothing — the default pen, and what every test that does not care
+    /// about attributes wants.
+    pub const NONE: Self = Self {
+        bg: 0,
+        flags: 0,
+        ext: 0,
+    };
+
+    /// Background only, for callers that have no pen to hand.
+    pub const fn bg(bg: u32) -> Self {
+        Self {
+            bg,
+            flags: 0,
+            ext: 0,
+        }
+    }
+
+    /// Masks on the way in, so no caller can smuggle a structural bit through.
+    pub const fn new(bg: u32, flags: u16, ext: u8) -> Self {
+        Self {
+            bg,
+            flags: flags & Self::PEN_MASK,
+            ext,
+        }
+    }
+
+    /// The background alone — what an **erase** leaves, as against what a **scroll** does.
+    ///
+    /// The boundary is measured, not reasoned (B5, 2026-08-15). Carrying the pen onto every
+    /// blanked cell put us 13296 cells wrong against both reference engines; carrying it
+    /// only onto rows a scroll exposes closes 4564 divergences and costs none. So `EL`,
+    /// `ED`, `ECH`, `ICH` and `DCH` blank with the background and nothing else, while
+    /// `scroll_up`/`scroll_down` hand the pen through whole. Splitting the change in two and
+    /// running the oracle on each half is what located that line — neither half was
+    /// guessable from the other.
+    pub const fn background_only(self) -> Self {
+        Self::bg(self.bg)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub(crate) ch: char,
@@ -245,14 +339,14 @@ impl Cell {
     /// it — every write then looked like text appearing for the first time, took the
     /// 150 ms staggered morph, and was exempt from the gate. Measured: the largest
     /// update classified 1 cell out of 3406 as a rewrite.
-    const fn erased(fg: u32, bg: u32) -> Self {
+    const fn erased(fg: u32, blank: Blank) -> Self {
         Self {
             ch: ' ',
             fg,
-            bg,
-            flags: 0,
+            bg: blank.bg,
+            flags: blank.flags,
             birth_ms: 0,
-            ext: 0,
+            ext: blank.ext,
             written: true,
         }
     }
@@ -546,6 +640,7 @@ pub struct Screen {
     mode: ScreenMode,
     /// Rows touched since the last `take_dirty_rows`.
     dirty: Vec<bool>,
+    counters: Counters,
     /// Per live row: this row's logical line continues on the next. One byte a row, and
     /// the only thing that can tell an autowrap from a line feed once the write is over.
     wrapped: Vec<bool>,
@@ -589,6 +684,7 @@ impl Screen {
             default_fg,
             mode: ScreenMode::Primary,
             dirty: vec![false; usize::from(rows)],
+            counters: Counters::default(),
             wrapped: vec![false; usize::from(rows)],
             batch_rewrites: Vec::new(),
             batch_mark: vec![0; count],
@@ -607,6 +703,7 @@ impl Screen {
     /// Opens an update. Everything between here and [`Screen::finish_batch`] is one
     /// unit for the repaint test.
     pub fn begin_batch(&mut self) {
+        self.counters.batches += 1;
         self.batch_rewrites.clear();
         self.deletions.clear();
         self.deletion_candidates.clear();
@@ -853,7 +950,7 @@ impl Screen {
                 // alternate screen, which is truncated rather than rewrapped.)
                 let trail_cut = col + 1 == cols && cell.flags & flags::WIDE != 0;
                 if trail_cut {
-                    cell = Cell::erased(self.default_fg, cell.bg);
+                    cell = Cell::erased(self.default_fg, Blank::bg(cell.bg));
                 }
                 next[dst] = cell;
                 next_row_content[usize::from(row)] += u16::from(next[dst].occupies_row());
@@ -1114,6 +1211,31 @@ impl Screen {
     }
 
     #[inline]
+    /// Marks one row damaged, counting the clean → dirty transition.
+    ///
+    /// The counter is on the *transition*, not on the call: a row already dirty this batch
+    /// has already had its damage reported, and counting the call would make the number
+    /// grow with how often a redraw happens to revisit the same row.
+    fn touch_row(&mut self, row: u16) {
+        let slot = &mut self.dirty[usize::from(row)];
+        if !*slot {
+            *slot = true;
+            self.counters.rows_damaged += 1;
+        }
+    }
+
+    /// The same for a span, and for the whole screen when `rows` is the full height.
+    fn touch_rows(&mut self, from: u16, to: u16) {
+        for row in from..to.min(self.rows) {
+            self.touch_row(row);
+        }
+    }
+
+    /// Read-only view of the event-integrity counters — see [`Counters`].
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
     fn replace_cell(&mut self, index: usize, row: u16, cell: Cell) {
         let old_occupied = self.cells[index].occupies_row();
         let new_occupied = cell.occupies_row();
@@ -1136,6 +1258,7 @@ impl Screen {
             }
         }
         self.cells[index] = cell;
+        self.counters.cell_writes += 1;
     }
 
     fn recount_row(&mut self, row: u16) {
@@ -1302,7 +1425,7 @@ impl Screen {
         if offset != self.view_offset {
             self.view_offset = offset;
             // Every visible row now shows different content.
-            self.dirty.fill(true);
+            self.touch_rows(0, self.rows);
         }
         self.view_offset
     }
@@ -1505,7 +1628,7 @@ impl Screen {
         let slot = &mut self.marks[index];
         if let Some(free) = slot.iter_mut().find(|c| **c == '\0') {
             *free = mark;
-            self.dirty[usize::from(row)] = true;
+            self.touch_row(row);
         }
     }
 
@@ -1600,7 +1723,7 @@ impl Screen {
             return;
         };
         let bg = self.cells[partner_index].bg;
-        self.replace_cell(partner_index, row, Cell::erased(self.default_fg, bg));
+        self.replace_cell(partner_index, row, Cell::erased(self.default_fg, Blank::bg(bg)));
         self.clear_side(partner_index);
     }
 
@@ -1651,7 +1774,7 @@ impl Screen {
         }
 
         if changed_any {
-            self.dirty[usize::from(row)] = true;
+            self.touch_row(row);
         }
     }
 
@@ -1723,7 +1846,7 @@ impl Screen {
         });
         self.clear_side(i);
         self.note_rewrite(i, morph);
-        self.dirty[usize::from(row)] = true;
+        self.touch_row(row);
     }
 
     /// Which animation a write earns, given what was there before.
@@ -1743,11 +1866,11 @@ impl Screen {
     }
 
     /// Blanks `[from_col, to_col)` on a row.
-    pub fn erase_cells(&mut self, row: u16, from_col: u16, to_col: u16, bg: u32) {
-        self.erase_cells_inner(row, from_col, to_col, bg, true);
+    pub fn erase_cells(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank) {
+        self.erase_cells_inner(row, from_col, to_col, blank.background_only(), true);
     }
 
-    fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, bg: u32, decay: bool) {
+    fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank, decay: bool) {
         if row >= self.rows {
             return;
         }
@@ -1780,11 +1903,11 @@ impl Screen {
             let Some(i) = self.index(col, row) else {
                 continue;
             };
-            self.replace_cell(i, row, Cell::erased(self.default_fg, bg));
+            self.replace_cell(i, row, Cell::erased(self.default_fg, blank));
             self.clear_side(i);
         }
         if from_col < to {
-            self.dirty[usize::from(row)] = true;
+            self.touch_row(row);
         }
     }
 
@@ -1792,7 +1915,7 @@ impl Screen {
     ///
     /// Moved cells keep their `birth_ms`: they did not change, they moved. Re-birthing
     /// them would make every scroll re-animate the whole screen.
-    pub fn scroll_up(&mut self, top: u16, bottom: u16, n: u16, bg: u32) {
+    pub fn scroll_up(&mut self, top: u16, bottom: u16, n: u16, blank: Blank) {
         if n == 0 || top > bottom || bottom >= self.rows {
             return;
         }
@@ -1817,15 +1940,15 @@ impl Screen {
         let row_end = usize::from(bottom) + 1;
         self.row_content.copy_within(row_src..row_end, usize::from(top));
         self.wrapped.copy_within(row_src..row_end, usize::from(top));
-        self.dirty[usize::from(top)..usize::from(top + moved)].fill(true);
+        self.touch_rows(top, top + moved);
         for row in top + moved..=bottom {
-            self.erase_cells_inner(row, 0, self.cols, bg, false);
+            self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
         self.refresh_last_content_row();
     }
 
     /// Scrolls `[top, bottom]` down by `n` rows.
-    pub fn scroll_down(&mut self, top: u16, bottom: u16, n: u16, bg: u32) {
+    pub fn scroll_down(&mut self, top: u16, bottom: u16, n: u16, blank: Blank) {
         if n == 0 || top > bottom || bottom >= self.rows {
             return;
         }
@@ -1845,15 +1968,15 @@ impl Screen {
             .copy_within(row_src..row_end, usize::from(top + n));
         self.wrapped
             .copy_within(row_src..row_end, usize::from(top + n));
-        self.dirty[usize::from(top + n)..=usize::from(bottom)].fill(true);
+        self.touch_rows(top + n, bottom + 1);
         for row in top..top + n {
-            self.erase_cells_inner(row, 0, self.cols, bg, false);
+            self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
         self.refresh_last_content_row();
     }
 
     /// Inserts `n` blank cells at `col`, shifting the rest of the row right.
-    pub fn insert_cells(&mut self, row: u16, col: u16, n: u16, bg: u32) {
+    pub fn insert_cells(&mut self, row: u16, col: u16, n: u16, blank: Blank) {
         if row >= self.rows || col >= self.cols || n == 0 {
             return;
         }
@@ -1873,7 +1996,8 @@ impl Screen {
             // This half survives the shift, so retire it before the copy carries it —
             // and its marks with it, which `clear_marks_range` below would then miss.
             let kept_bg = self.cells[start].bg;
-            self.cells[start] = Cell::erased(self.default_fg, kept_bg);
+            self.cells[start] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
+            self.counters.cell_writes += 1;
             self.clear_side(start);
         }
         // The lead of this one is the cell that would otherwise land in the last column
@@ -1887,15 +2011,16 @@ impl Screen {
         self.cells.copy_within(start..end - n, start + n);
         self.side_copy_within(start..end - n, start + n);
         for i in start..start + n {
-            self.cells[i] = Cell::erased(self.default_fg, bg);
+            self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
+            self.counters.cell_writes += 1;
         }
         self.clear_side_range(start..start + n);
         self.recount_row(row);
-        self.dirty[usize::from(row)] = true;
+        self.touch_row(row);
     }
 
     /// Deletes `n` cells at `col`, shifting the rest of the row left.
-    pub fn delete_cells(&mut self, row: u16, col: u16, n: u16, bg: u32) {
+    pub fn delete_cells(&mut self, row: u16, col: u16, n: u16, blank: Blank) {
         if row >= self.rows || col >= self.cols || n == 0 {
             return;
         }
@@ -1918,7 +2043,8 @@ impl Screen {
             .filter(|&i| self.cells[i].flags & flags::WIDE_TRAIL != 0)
         {
             let kept_bg = self.cells[tail].bg;
-            self.cells[tail] = Cell::erased(self.default_fg, kept_bg);
+            self.cells[tail] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
+            self.counters.cell_writes += 1;
             self.clear_side(tail);
         }
         for offset in 0..n {
@@ -1928,13 +2054,14 @@ impl Screen {
         self.cells.copy_within(start + n..end, start);
         self.side_copy_within(start + n..end, start);
         for i in end - n..end {
-            self.cells[i] = Cell::erased(self.default_fg, bg);
+            self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
+            self.counters.cell_writes += 1;
         }
         self.clear_side_range(end - n..end);
         self.recount_row(row);
         // The row shifted left, so its last column is blank and nothing continues.
         self.set_wrapped(row, false);
-        self.dirty[usize::from(row)] = true;
+        self.touch_row(row);
     }
 
     pub fn clear(&mut self) {
@@ -1943,13 +2070,13 @@ impl Screen {
         self.last_content_row = None;
         self.marks.clear();
         self.marks.shrink_to_fit();
-        self.dirty.fill(true);
+        self.touch_rows(0, self.rows);
     }
 
     /// Rows changed since the last call.
     /// Marks every row dirty. Used when a whole screen is swapped in.
     pub fn mark_all_dirty(&mut self) {
-        self.dirty.fill(true);
+        self.touch_rows(0, self.rows);
     }
 
     pub fn take_dirty_rows(&mut self) -> Vec<u16> {
@@ -2081,7 +2208,7 @@ mod scrollback_tests {
 
         // Erasure keeps `Cell::written` for morph classification, but the row is no
         // longer visible and must stop reserving sparse-feed height.
-        s.erase_cells(2, 0, 1, 0);
+        s.erase_cells(2, 0, 1, Blank::NONE);
         assert_eq!(s.content_rows(), 0);
     }
 
@@ -2092,17 +2219,17 @@ mod scrollback_tests {
         assert_eq!(s.content_rows(), 4);
         assert_content_index(&s);
 
-        s.scroll_up(0, 3, 1, 0);
+        s.scroll_up(0, 3, 1, Blank::NONE);
         assert_eq!(s.content_rows(), 3);
         assert_content_index(&s);
 
-        s.scroll_down(0, 3, 1, 0);
+        s.scroll_down(0, 3, 1, Blank::NONE);
         assert_eq!(s.content_rows(), 4);
         assert_content_index(&s);
 
         s.write_row(0, "abc", 120);
-        s.insert_cells(0, 0, 2, 0);
-        s.delete_cells(0, 1, 3, 0);
+        s.insert_cells(0, 0, 2, Blank::NONE);
+        s.delete_cells(0, 1, 3, Blank::NONE);
         assert_content_index(&s);
 
         s.resize_dropping(10, 2, 2);
@@ -2120,7 +2247,7 @@ mod scrollback_tests {
         fill(&mut s, &["one", "two", "three"]);
         assert_eq!(s.scrollback_len(), 0);
 
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         assert_eq!(s.scrollback_len(), 1);
         assert_eq!(line(&s, 0), "two", "the live screen shifted up");
     }
@@ -2129,7 +2256,7 @@ mod scrollback_tests {
     fn scrolling_the_view_back_shows_the_kept_line() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
 
         assert_eq!(s.scroll_view(1), 1, "one line of history to show");
         assert_eq!(line(&s, 0), "one", "the scrolled-off line is back on screen");
@@ -2141,7 +2268,7 @@ mod scrollback_tests {
     fn the_view_cannot_scroll_past_the_oldest_line() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
 
         assert_eq!(s.scroll_view(100), 1, "clamped to what history exists");
         assert_eq!(s.view_offset(), 1);
@@ -2151,7 +2278,7 @@ mod scrollback_tests {
     fn scrolling_forward_returns_to_the_live_screen() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.scroll_view(1);
 
         s.scroll_view(-1);
@@ -2166,11 +2293,11 @@ mod scrollback_tests {
     fn new_output_leaves_a_scrolled_view_on_the_same_content() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.scroll_view(1);
         assert_eq!(line(&s, 0), "one");
 
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         assert_eq!(
             line(&s, 0),
             "one",
@@ -2185,14 +2312,14 @@ mod scrollback_tests {
         s.set_scrollback_limit(4);
         for i in 0..12 {
             s.write_row(2, &format!("line-{i}"), 100);
-            s.scroll_up(0, 2, 1, 0);
+            s.scroll_up(0, 2, 1, Blank::NONE);
         }
         assert_eq!(s.scrollback_len(), 4, "the ring never reached its cap");
         s.set_view_lines(1);
         let anchored = line(&s, 0);
 
         s.write_row(2, "new-output", 200);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
 
         assert_eq!(s.scrollback_len(), 4, "the ring length should stay constant");
         assert_eq!(line(&s, 0), anchored, "a full ring made the viewport drift");
@@ -2203,7 +2330,7 @@ mod scrollback_tests {
     fn returning_to_the_bottom_is_one_call() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.scroll_view(1);
         s.scroll_to_bottom();
         assert!(s.is_at_bottom());
@@ -2217,7 +2344,7 @@ mod scrollback_tests {
         let mut s = screen();
         s.set_mode(ScreenMode::Alternate);
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
 
         assert_eq!(s.scrollback_len(), 0);
         assert_eq!(s.scroll_view(5), 0, "nothing to scroll back to");
@@ -2229,7 +2356,7 @@ mod scrollback_tests {
         s.set_scrollback_limit(4);
         for i in 0..20 {
             s.write_row(2, &format!("l{i}"), 100);
-            s.scroll_up(0, 2, 1, 0);
+            s.scroll_up(0, 2, 1, Blank::NONE);
         }
         assert_eq!(s.scrollback_len(), 4);
 
@@ -2248,7 +2375,7 @@ mod scrollback_tests {
     fn a_stored_line_does_not_keep_its_trailing_blanks() {
         let mut wide = Screen::new(200, 3, FG);
         wide.write_row(0, "hi", 100);
-        wide.scroll_up(0, 2, 1, 0);
+        wide.scroll_up(0, 2, 1, Blank::NONE);
         assert_eq!(wide.scrollback_cells(), 2, "the blank tail was stored");
     }
 
@@ -2256,7 +2383,7 @@ mod scrollback_tests {
     fn a_decorated_trailing_space_survives_history_and_grid_source() {
         let mut s = Screen::new(10, 3, FG);
         s.put(9, 0, ' ', FG, 0, flags::OVERLINE, 100);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.set_view_lines(1);
 
         let cell = GridSource::cell(&s, 9, 0).expect("overlined space was trimmed");
@@ -2269,7 +2396,7 @@ mod scrollback_tests {
         s.put_wide(0, 0, '中', FG, 0, 0, 100);
         s.put(2, 0, 'e', FG, 0, 0, 100);
         s.add_combining(2, 0, '\u{0301}');
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.scroll_view(1);
 
         assert_eq!(s.cell(0, 0).unwrap().ch, '中');
@@ -2285,7 +2412,7 @@ mod scrollback_tests {
     fn damage_while_scrolled_back_is_reported_against_what_is_on_screen() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.scroll_view(1);
         s.take_dirty_rows();
 
@@ -2326,7 +2453,7 @@ mod scrollback_tests {
     fn a_resize_clamps_a_view_that_no_longer_fits() {
         let mut s = screen();
         fill(&mut s, &["one", "two", "three"]);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         s.scroll_view(1);
         s.resize(10, 3);
         assert!(s.view_offset() <= s.scrollback_len());
@@ -2394,7 +2521,7 @@ mod wide_tests {
     fn erasing_the_continuation_of_a_pair_erases_its_lead() {
         let mut s = screen();
         s.put_wide(4, 0, '中', FG, 0, 0, 100);
-        s.erase_cells(0, 5, 6, 0);
+        s.erase_cells(0, 5, 6, Blank::NONE);
         assert_eq!(s.cell(4, 0), None);
         assert_eq!(s.cell(5, 0), None);
     }
@@ -2403,7 +2530,7 @@ mod wide_tests {
     fn erasing_the_lead_of_a_pair_erases_its_continuation() {
         let mut s = screen();
         s.put_wide(4, 0, '中', FG, 0, 0, 100);
-        s.erase_cells(0, 4, 5, 0);
+        s.erase_cells(0, 4, 5, Blank::NONE);
         assert_eq!(s.cell(4, 0), None);
         assert_eq!(s.cell(5, 0), None);
     }
@@ -2418,7 +2545,7 @@ mod wide_tests {
         s.put_wide(6, 0, '字', FG, 0, 0, 100);
 
         // Starts on the continuation of the first pair, ends on the lead of the last.
-        s.erase_cells(0, 1, 7, 0);
+        s.erase_cells(0, 1, 7, Blank::NONE);
 
         for col in 0..8 {
             assert_eq!(s.cell(col, 0), None, "column {col} survived the erase");
@@ -2430,7 +2557,7 @@ mod wide_tests {
         let mut s = screen();
         s.put_wide(4, 0, '中', FG, 0, 0, 100);
         s.put(6, 0, 'z', FG, 0, 0, 100);
-        s.erase_cells(0, 4, 5, 0);
+        s.erase_cells(0, 4, 5, Blank::NONE);
         assert_eq!(s.cell(6, 0).unwrap().ch, 'z', "an innocent neighbour was hit");
     }
 
@@ -2465,7 +2592,7 @@ mod wide_tests {
         s.put(2, 0, 'a', FG, 0, 0, 100);
         dump(&s, 0, "insert mid-pair  before");
 
-        s.insert_cells(0, 1, 1, 0);
+        s.insert_cells(0, 1, 1, Blank::NONE);
         dump(&s, 0, "insert mid-pair  after ");
 
         assert_eq!(s.cell(0, 0), None, "the lead lost its continuation");
@@ -2490,7 +2617,7 @@ mod wide_tests {
         s.put_wide(4, 0, '中', FG, 0, 0, 100);
         dump(&s, 0, "insert at edge   before");
 
-        s.insert_cells(0, 0, 1, 0);
+        s.insert_cells(0, 0, 1, Blank::NONE);
         dump(&s, 0, "insert at edge   after ");
 
         assert_eq!(s.cell(0, 0), None, "the opened column is blank");
@@ -2516,7 +2643,7 @@ mod wide_tests {
         s.put_wide(4, 0, '中', FG, 0, 0, 100);
         s.set_wrapped(0, true);
 
-        s.insert_cells(0, 0, 1, 0);
+        s.insert_cells(0, 0, 1, Blank::NONE);
 
         assert_eq!(s.cell(5, 0), None, "the retired lead left the last column blank");
         assert!(
@@ -2533,7 +2660,7 @@ mod wide_tests {
         for n in 1..=2u16 {
             let mut s = screen();
             s.put_wide(2, 0, '中', FG, 0, 0, 100);
-            s.insert_cells(0, 2, n, 0);
+            s.insert_cells(0, 2, n, Blank::NONE);
             dump(&s, 0, "insert at lead   after ");
 
             let lead = s.cell(2 + n, 0).expect("the pair moved as a unit");
@@ -2555,7 +2682,7 @@ mod wide_tests {
         s.put(2, 0, 'a', FG, 0, 0, 100);
         dump(&s, 0, "delete trail     before");
 
-        s.delete_cells(0, 1, 1, 0);
+        s.delete_cells(0, 1, 1, Blank::NONE);
         dump(&s, 0, "delete trail     after ");
 
         assert_eq!(s.cell(0, 0), None, "the lead lost its continuation");
@@ -2571,7 +2698,7 @@ mod wide_tests {
         s.put(2, 0, 'a', FG, 0, 0, 100);
         dump(&s, 0, "delete lead      before");
 
-        s.delete_cells(0, 0, 1, 0);
+        s.delete_cells(0, 0, 1, Blank::NONE);
         dump(&s, 0, "delete lead      after ");
 
         assert_eq!(
@@ -2588,13 +2715,13 @@ mod wide_tests {
     fn deleting_to_the_end_of_the_row_does_not_index_past_it() {
         let mut s = screen();
         s.put_wide(8, 0, '中', FG, 0, 0, 100);
-        s.delete_cells(0, 8, 4, 0);
+        s.delete_cells(0, 8, 4, Blank::NONE);
         assert_eq!(s.cell(8, 0), None);
         assert_eq!(s.cell(9, 0), None);
 
         let mut s = screen();
         s.put_wide(8, 2, '中', FG, 0, 0, 100);
-        s.delete_cells(2, 9, 1, 0);
+        s.delete_cells(2, 9, 1, Blank::NONE);
         assert_eq!(s.cell(8, 2), None, "the lead lost its continuation");
     }
 }
@@ -2656,7 +2783,7 @@ mod combining_tests {
         let mut s = screen();
         s.put(0, 0, 'e', FG, 0, 0, 100);
         s.add_combining(0, 0, '\u{0301}');
-        s.erase_cells(0, 0, 1, 0);
+        s.erase_cells(0, 0, 1, Blank::NONE);
         s.put(0, 0, 'o', FG, 0, 0, 200);
 
         assert_eq!(s.cell(0, 0).unwrap().marks[0], '\0');
@@ -2669,7 +2796,7 @@ mod combining_tests {
         let mut s = screen();
         s.put(0, 1, 'e', FG, 0, 0, 100);
         s.add_combining(0, 1, '\u{0301}');
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
 
         assert_eq!(s.cell(0, 0).unwrap().marks[0], '\u{0301}');
         assert_eq!(s.cell(0, 1), None, "the source row was blanked");
@@ -2680,7 +2807,7 @@ mod combining_tests {
         let mut s = screen();
         s.put(0, 0, 'e', FG, 0, 0, 100);
         s.add_combining(0, 0, '\u{0301}');
-        s.insert_cells(0, 0, 2, 0);
+        s.insert_cells(0, 0, 2, Blank::NONE);
 
         assert_eq!(s.cell(2, 0).unwrap().marks[0], '\u{0301}');
         assert_eq!(s.cell(0, 0), None);
@@ -2691,7 +2818,7 @@ mod combining_tests {
         let mut s = screen();
         s.put(3, 0, 'e', FG, 0, 0, 100);
         s.add_combining(3, 0, '\u{0301}');
-        s.delete_cells(0, 0, 2, 0);
+        s.delete_cells(0, 0, 2, Blank::NONE);
 
         assert_eq!(s.cell(1, 0).unwrap().marks[0], '\u{0301}');
     }
@@ -2711,7 +2838,7 @@ mod combining_tests {
     fn a_screen_with_no_marks_allocates_nothing_for_them() {
         let mut s = screen();
         s.put(0, 0, 'a', FG, 0, 0, 100);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         assert_eq!(s.mark_storage_bytes(), 0);
 
         s.put(0, 0, 'e', FG, 0, 0, 100);
@@ -2979,7 +3106,7 @@ mod tests {
         s.write_row(1, "two", 1000);
         s.write_row(2, "three", 1000);
 
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
 
         assert_eq!(s.cell(0, 0).unwrap().ch, 't');
         assert_eq!(s.cell(0, 1).unwrap().ch, 't');
@@ -2994,7 +3121,7 @@ mod tests {
             s.write_row(1, "two", 1000);
             s.write_row(2, "three", 1000);
 
-            s.scroll_up(0, 2, amount, 0);
+            s.scroll_up(0, 2, amount, Blank::NONE);
 
             for row in 0..3 {
                 assert_eq!(s.cell(0, row), None, "row {row} survived scroll {amount}");
@@ -3203,8 +3330,8 @@ mod deletion_tests {
         s.finish_batch();
 
         s.begin_batch();
-        s.erase_cells(1, 0, 80, 0);
-        s.scroll_up(0, 23, 1, 0);
+        s.erase_cells(1, 0, 80, Blank::NONE);
+        s.scroll_up(0, 23, 1, Blank::NONE);
         s.finish_batch();
         let deletions = s.deletions();
         assert!(!deletions.is_empty(), "the erase recorded no deletion");
@@ -3221,8 +3348,8 @@ mod deletion_tests {
         s.finish_batch();
 
         s.begin_batch();
-        s.erase_cells(0, 0, 80, 0);
-        s.scroll_up(0, 23, 1, 0);
+        s.erase_cells(0, 0, 80, Blank::NONE);
+        s.scroll_up(0, 23, 1, Blank::NONE);
         s.finish_batch();
         assert!(
             s.deletions().is_empty(),
@@ -3327,8 +3454,8 @@ mod deletion_tests {
         s.finish_batch();
 
         s.begin_batch();
-        s.erase_cells(0, 0, 1, 0);
-        s.delete_cells(0, 1, 1, 0);
+        s.erase_cells(0, 0, 1, Blank::NONE);
+        s.delete_cells(0, 1, 1, Blank::NONE);
         s.finish_batch();
 
         assert!(s.deletions().contains(&Deletion {
@@ -3352,7 +3479,7 @@ mod deletion_tests {
         s.finish_batch();
 
         s.begin_batch();
-        s.erase_cells(0, 0, 1, 0);
+        s.erase_cells(0, 0, 1, Blank::NONE);
         s.put(0, 0, 'a', FG, 0, 0, 2000);
         s.finish_batch();
         assert!(s.deletions().is_empty());
@@ -3366,7 +3493,7 @@ mod deletion_tests {
         s.finish_batch();
 
         s.begin_batch();
-        s.scroll_up(0, 3, 1, 0);
+        s.scroll_up(0, 3, 1, Blank::NONE);
         s.finish_batch();
         assert!(s.deletions().is_empty());
     }
@@ -3391,9 +3518,9 @@ mod wrap_flag_tests {
         let mut s = Screen::new(10, 3, FG);
         s.set_wrapped(0, true);
         // Stopping short of the last column leaves the continuation intact.
-        s.erase_cells(0, 0, 9, 0);
+        s.erase_cells(0, 0, 9, Blank::NONE);
         assert!(s.is_wrapped(0));
-        s.erase_cells(0, 0, 10, 0);
+        s.erase_cells(0, 0, 10, Blank::NONE);
         assert!(!s.is_wrapped(0), "the final cell is blank, so nothing continues");
     }
 
@@ -3401,7 +3528,7 @@ mod wrap_flag_tests {
     fn a_scroll_carries_the_flag_with_its_row() {
         let mut s = Screen::new(10, 3, FG);
         s.set_wrapped(1, true);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         assert!(s.is_wrapped(0), "row 1 became row 0 and kept its flag");
         assert!(!s.is_wrapped(2), "the row exposed at the bottom is blank");
     }
@@ -3410,7 +3537,7 @@ mod wrap_flag_tests {
     fn scrolling_down_carries_the_flag_the_other_way() {
         let mut s = Screen::new(10, 3, FG);
         s.set_wrapped(0, true);
-        s.scroll_down(0, 2, 1, 0);
+        s.scroll_down(0, 2, 1, Blank::NONE);
         assert!(s.is_wrapped(1));
         assert!(!s.is_wrapped(0));
     }
@@ -3420,7 +3547,7 @@ mod wrap_flag_tests {
         let mut s = Screen::new(10, 3, FG);
         s.write_row(0, "abcdefghij", 100);
         s.set_wrapped(0, true);
-        s.delete_cells(0, 0, 1, 0);
+        s.delete_cells(0, 0, 1, Blank::NONE);
         assert!(!s.is_wrapped(0), "the last column is blank now");
     }
 
@@ -3429,7 +3556,7 @@ mod wrap_flag_tests {
         let mut s = Screen::new(10, 3, FG);
         s.write_row(0, "abcdefghij", 100);
         s.set_wrapped(0, true);
-        s.insert_cells(0, 0, 1, 0);
+        s.insert_cells(0, 0, 1, Blank::NONE);
         assert!(
             s.is_wrapped(0),
             "content is pushed off the edge; the row is still full"
@@ -3441,7 +3568,7 @@ mod wrap_flag_tests {
         let mut s = Screen::new(10, 3, FG);
         s.write_row(0, "abcdefghij", 100);
         s.set_wrapped(0, true);
-        s.scroll_up(0, 2, 1, 0);
+        s.scroll_up(0, 2, 1, Blank::NONE);
         assert_eq!(s.scrollback_len(), 1);
         assert!(s.history[0].wrapped);
     }
@@ -3475,7 +3602,7 @@ mod reflow_screen_tests {
         for (text, wrapped) in [("abcde", true), ("fghij", true), ("klmno", false)] {
             s.write_row(0, text, 100);
             s.set_wrapped(0, wrapped);
-            s.scroll_up(0, 1, 1, 0);
+            s.scroll_up(0, 1, 1, Blank::NONE);
         }
         s
     }
@@ -3577,7 +3704,7 @@ mod reflow_screen_tests {
         let mut s = Screen::new(10, 2, FG);
         for i in 0..6 {
             s.write_row(0, &format!("row{i}"), 100);
-            s.scroll_up(0, 1, 1, 0);
+            s.scroll_up(0, 1, 1, Blank::NONE);
         }
         s.scroll_view(3);
         let anchored = line(&s, 0);
@@ -3639,10 +3766,10 @@ mod reflow_screen_tests {
             for _ in 0..12 {
                 screen.write_row(0, "abcde", 100);
                 screen.set_wrapped(0, true);
-                screen.scroll_up(0, 1, 1, 0);
+                screen.scroll_up(0, 1, 1, Blank::NONE);
             }
             screen.write_row(0, "end", 100);
-            screen.scroll_up(0, 1, 1, 0);
+            screen.scroll_up(0, 1, 1, Blank::NONE);
             screen
         };
         let mut bounded = build();
