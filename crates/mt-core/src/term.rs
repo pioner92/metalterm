@@ -6069,6 +6069,77 @@ mod resize_tests {
         );
     }
 
+    /// What the cursor's *absolute* line owes a rewrap, which is the thing a test one
+    /// crate up got wrong: it asserted the number never moves, and went red on a machine
+    /// whose history happened to hold a line that straddled the two widths.
+    ///
+    /// The number is not preserved and must not be. It moves by exactly what the lines
+    /// above it cost at the new width — no more, which would be an invented row, and no
+    /// less, which would be a lost one. Swept across every width either side of both
+    /// grids, because the one that breaks is the one nobody thought to write down.
+    #[test]
+    fn a_rewrap_moves_the_cursor_line_by_what_the_lines_above_it_cost() {
+        let (wide, narrow) = (81u16, 71u16);
+        let mut wrong = Vec::new();
+        for width in 1..=180usize {
+            let mut t = Term::new(wide, 13);
+            t.advance(format!("{}\r\n", "x".repeat(width)).as_bytes(), 1000);
+            // Enough below it to put the long line in history and the cursor at the end.
+            for i in 0..20 {
+                t.advance(format!("line{i}\r\n").as_bytes(), 1000);
+            }
+            t.advance(b"prompt$ ", 1000);
+
+            let before = t.cursor_line();
+            t.resize(narrow, 11);
+            let moved = t.cursor_line() as i64 - before as i64;
+
+            let rows_at = |cols: u16| width.div_ceil(usize::from(cols)) as i64;
+            let owed = rows_at(narrow) - rows_at(wide);
+            if moved != owed {
+                wrong.push(format!("a {width}-column line: owed {owed}, moved {moved}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the rewrap renumbered by something other than what it re-laid:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    /// The other half of the same contract: with nothing above it wide enough to rewrap,
+    /// a pure change of row count must leave the number alone.
+    #[test]
+    fn a_regrid_that_rewraps_nothing_leaves_the_cursor_line_alone() {
+        let mut short = Term::new(81, 13);
+        for i in 0..120 {
+            short.advance(format!("line {i}\r\n").as_bytes(), 1000);
+        }
+        // The cursor on a prompt, with text under it.
+        short.advance(b"prompt$ ", 1000);
+        let before = short.cursor_line();
+        short.resize(71, 11);
+        assert_eq!(
+            short.cursor_line(),
+            before,
+            "a regrid that re-laid every line the same way still renumbered the cursor"
+        );
+
+        // And on an empty row below the content, which is the other branch of the
+        // rewrap's cursor arithmetic (`Screen::reflow`, `cursor_below`).
+        let mut below = Term::new(81, 13);
+        for i in 0..120 {
+            below.advance(format!("line {i}\r\n").as_bytes(), 1000);
+        }
+        let before = below.cursor_line();
+        below.resize(71, 11);
+        assert_eq!(
+            below.cursor_line(),
+            before,
+            "a cursor below the content was renumbered by a regrid that rewrapped nothing"
+        );
+    }
+
     #[test]
     fn shrinking_discards_the_oldest_rows_not_the_newest() {
         let mut t = Term::new(20, 5);
