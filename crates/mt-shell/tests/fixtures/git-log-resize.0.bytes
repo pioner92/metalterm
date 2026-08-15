@@ -1,0 +1,182 @@
+[33mcommit a75746f75f06c71d7b67aaa002914ca70292e005[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmaster[m[33m)[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 8
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 48b2f3a..81f3d9e 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -6,7 +6,7 @@[m [mline 04 revised in commit 4 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 05 revised in commit 5 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 06 revised in commit 6 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 07 revised in commit 7 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 08 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 08 revised in commit 8 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 09 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 10 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 11 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit 6efeb24aed81244df8c3bec8f81b701349ee19b7[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 7
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 5aae394..48b2f3a 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -5,7 +5,7 @@[m [mline 03 revised in commit 3 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 04 revised in commit 4 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 05 revised in commit 5 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 06 revised in commit 6 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 07 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 07 revised in commit 7 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 08 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 09 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 10 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit a55409530562d29bd89da345a5b76fd4736114b8[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 6
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 3901d45..5aae394 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -4,7 +4,7 @@[m [mline 02 revised in commit 2 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 03 revised in commit 3 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 04 revised in commit 4 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 05 revised in commit 5 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 06 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 06 revised in commit 6 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 07 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 08 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 09 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit 91e31dc9c6cad69362b78876ce797af040657087[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 5
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 22940c0..3901d45 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -3,7 +3,7 @@[m [mline 01 revised in commit 1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 02 revised in commit 2 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 03 revised in commit 3 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 04 revised in commit 4 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 05 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 05 revised in commit 5 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 06 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 07 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 08 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit eb8868142a28c0063776bdd0ca429a095a141596[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 4
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 801b596..22940c0 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -2,7 +2,7 @@[m [mline 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 01 revised in commit 1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 02 revised in commit 2 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 03 revised in commit 3 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 04 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 04 revised in commit 4 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 05 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 06 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 07 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit 9b83a10df195fbb665b18c091a10a21f64e11287[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 3
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 8056c4c..801b596 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -1,7 +1,7 @@[m
+ line 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 01 revised in commit 1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 02 revised in commit 2 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 03 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 03 revised in commit 3 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 04 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 05 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 06 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit 7b36e3dc341ab187a987fe0aaac9acd66308628b[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 2
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 8e2a97d..8056c4c 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -1,6 +1,6 @@[m
+ line 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 01 revised in commit 1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+[31m-line 02 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 02 revised in commit 2 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 03 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 04 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 05 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit e4f284a3148f5618b31310fb845db8dd1fc5ca20[m
+Author: Tester <tester@example.invalid>
+Date:   Sat Aug 15 12:28:47 2026 +0200
+
+    revise line 1
+---
+ src.txt | 2 [32m+[m[31m-[m
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+[1mdiff --git a/src.txt b/src.txt[m
+[1mindex 04001e2..8e2a97d 100644[m
+[1m--- a/src.txt[m
+[1m+++ b/src.txt[m
+[36m@@ -1,5 +1,5 @@[m
+ line 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[31m-line 01 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+[32m+[m[32mline 01 revised in commit 1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq[m
+ line 02 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 03 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+ line 04 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx[m
+
+[33mcommit 16c814acbbd25e75dfb00eb8f70a2fd4c403395b

@@ -1,0 +1,3 @@
+# git diff in colour on the primary screen; two 247-column lines wrap
+# /opt/homebrew/bin/git -c core.pager=cat -c color.ui=always -C /private/tmp/mt-corpus/repo diff
+part 100 30 git-diff.0.bytes

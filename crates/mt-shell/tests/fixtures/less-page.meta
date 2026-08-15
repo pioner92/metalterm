@@ -1,0 +1,3 @@
+# less paging forward then to the end: scroll region, status line, EL
+# /usr/bin/less /private/tmp/mt-corpus/lines.txt
+part 100 30 less-page.0.bytes

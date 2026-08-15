@@ -1,0 +1,6 @@
+# Claude Code's startup frame, captured before this manifest format existed, so its one
+# part keeps the original file name instead of the `.0.bytes` the recorder now writes.
+# 120x40 is confirmed three ways: golden.rs's own consts for this fixture, commit fa7948e
+# ("replayed 6263 bytes at 120x40"), and `wc -c` on the file.
+# claude
+part 120 40 claude-welcome.bytes
