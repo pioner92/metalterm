@@ -799,6 +799,21 @@ impl Session {
         self.term.state.cwd.as_deref()
     }
 
+    /// The OSC 8 hyperlink under a viewport cell: the columns it spans on that row, and
+    /// the URI itself.
+    ///
+    /// The whole point of B4 — an explicit hyperlink outranks anything the text scanner
+    /// would find, because the program said what it meant and the visible text need not
+    /// be a URL at all (`\e]8;;https://…\aclick here\e]8;;\a`).
+    ///
+    /// `None` outside a link, which is the common case and costs one array index.
+    #[must_use]
+    pub fn link_at(&self, col: u16, row: u16) -> Option<(u16, u16, &str)> {
+        let (first, last, id) = self.term.state.screen.view_link_span(col, row)?;
+        let uri = self.term.state.links.uri(id)?;
+        Some((first, last, uri))
+    }
+
     /// Height of the live content, which is not the cursor row: an application may draw
     /// below the cursor and then move it back (ZLE completion does exactly that).
     pub fn content_rows(&self) -> u16 {

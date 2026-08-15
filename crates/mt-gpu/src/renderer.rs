@@ -2912,6 +2912,13 @@ impl Renderer {
     #[must_use]
     pub fn link_target(&self, cell: (u16, u16)) -> Option<String> {
         let session = self.session.as_ref()?;
+        // An OSC 8 first, and unconditionally: the program named the target, so there is
+        // nothing to detect and nothing to check on disk. It also outranks a scanned URL
+        // deliberately — the *visible* text of an explicit link need not be an address at
+        // all, and where both exist the program's own answer is the right one.
+        if let Some((.., uri)) = session.link_at(cell.0, cell.1) {
+            return Some(uri.to_owned());
+        }
         let (mut chars, mut found) = (Vec::new(), Vec::new());
         detect::links_in_row(session, cell.1, &mut chars, &mut found);
         let link = detect::link_at(&found, cell.0, cell.1)?;
@@ -2972,8 +2979,21 @@ impl Renderer {
     }
 
     /// The link under a cell, scanning that row and no other.
+    ///
+    /// An OSC 8 short-circuits the scan entirely: the model already knows the span, so
+    /// this costs one array index instead of a row of text. It takes precedence for the
+    /// same reason [`Self::link_target`] does — and it is expressed as a `detect::Link`
+    /// so the hover underline, the cursor and the click all keep the one code path.
     fn link_under(&mut self, cell: (u16, u16)) -> Option<detect::Link> {
         let session = self.session.as_ref()?;
+        if let Some((first_col, last_col, _)) = session.link_at(cell.0, cell.1) {
+            return Some(detect::Link {
+                row: cell.1,
+                first_col,
+                last_col,
+                kind: detect::LinkKind::Url,
+            });
+        }
         detect::links_in_row(session, cell.1, &mut self.link_chars, &mut self.link_scan);
         detect::link_at(&self.link_scan, cell.0, cell.1)
     }
@@ -12387,6 +12407,70 @@ line {line}"));
             None,
             "`see` is not a link, whatever the row also holds"
         );
+    }
+
+    /// B4, end to end: an OSC 8 hyperlink is clickable and hoverable.
+    ///
+    /// The visible text is deliberately **not** a URL. That is the whole difference from
+    /// the scanner above and the reason B4 could not be served by it: `click here` is
+    /// prose, and only the program's own `OSC 8` says where it goes. A terminal that
+    /// scans text alone cannot open this link at all, whatever the scan is worth.
+    #[test]
+    fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        const URL: &str = "https://example.dev/ticket/42";
+        session
+            .term_mut()
+            .advance(b"see \x1b]8;;https://example.dev/ticket/42\x07click here\x1b]8;;\x07 ok", 0);
+        renderer.session = Some(session);
+        renderer.rebuild_grid();
+
+        // "see " is columns 0..4, "click here" is 4..14, " ok" follows.
+        assert_eq!(
+            renderer.link_target((6, 0)).as_deref(),
+            Some(URL),
+            "a click inside the link did not reach the program's own target"
+        );
+        assert_eq!(
+            renderer.link_target((1, 0)),
+            None,
+            "`see` is outside the link and must not open it"
+        );
+        assert_eq!(
+            renderer.link_target((15, 0)),
+            None,
+            "the empty OSC 8 closed the link and the text after it is plain"
+        );
+
+        // And the hover underlines exactly the linked run — no scan, the model knew.
+        let underlined = |r: &Renderer| -> Vec<u16> {
+            (0..r.layout.cols)
+                .filter(|&col| {
+                    r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
+                })
+                .collect()
+        };
+        assert!(renderer.set_link_hover(Some((6, 0)), 0.0));
+        assert_eq!(
+            underlined(&renderer),
+            (4..14).collect::<Vec<u16>>(),
+            "the hover underlined something other than the link's own cells"
+        );
+        assert!(!renderer.set_link_hover(Some((1, 0)), 0.0));
+        assert!(underlined(&renderer).is_empty());
     }
 
     /// SGR 8, end to end: the parser's `ext` bit, through the instance builder, to a cell

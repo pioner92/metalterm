@@ -10,9 +10,9 @@ use std::collections::VecDeque;
 use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
-use crate::screen::{Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
+use crate::screen::{LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags};
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
-use crate::inline::{InlineObject, ObjectTable, row_tag_for};
+use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
 use crate::mouse::{MouseEvent, Tracking};
@@ -271,13 +271,17 @@ pub struct TermState {
     /// to reading the screen only in the first case.
     pub edit_line: Option<EditLine>,
     edit_line_revision: u64,
-    /// The hyperlink OSC 8 last opened, or `None` between links.
+    /// The URIs this session's cells point at; see [`LinkTable`].
+    pub links: LinkTable,
+    /// The hyperlink the pen is inside, as an id into [`Self::links`], or
+    /// [`NO_LINK`](crate::screen::NO_LINK) between links.
     ///
-    /// Tracked but not yet stored per cell: that needs an id in `Cell` or a side table
-    /// that moves with scrolling the way combining marks do, and without it there is
-    /// nothing to hit-test a click against. Parsing it here at least keeps the sequence
-    /// from being mistaken for text.
-    pub link: Option<String>,
+    /// Part of the pen in every way that matters — every printed cell takes it, an empty
+    /// `OSC 8` closes it, and it survives wraps and scrolling because it rides the cell,
+    /// exactly as a combining mark does. It is *not* in [`Pen`] itself: `Pen` is saved and
+    /// restored by DECSC/DECRC and copied to the alternate screen, and a link is a
+    /// property of the text being written, not of the SGR state a program stashes.
+    pub link_id: LinkId,
     pub bracketed_paste: bool,
     /// DECCKM: cursor keys use SS3 instead of CSI while set.
     pub application_cursor: bool,
@@ -360,7 +364,8 @@ impl TermState {
             cwd: None,
             edit_line: None,
             edit_line_revision: 0,
-            link: None,
+            links: LinkTable::default(),
+            link_id: NO_LINK,
             bracketed_paste: false,
             application_cursor: false,
             insert_mode: false,
@@ -869,6 +874,15 @@ impl TermState {
             self.screen.put_wide_ext(col, row, c, fg, bg, attrs, ext, now);
         } else {
             self.screen.put_ext(col, row, c, fg, bg, attrs, ext, now);
+        }
+
+        // The pen's open OSC 8, onto the cells it just wrote. After the `put`, which
+        // clears the side arrays for the cell it replaces — writing the id first would
+        // have the character's own write throw it away. A wide character claims both of
+        // its columns so a click on the trail resolves too.
+        self.screen.set_link(col, row, self.link_id);
+        if wide {
+            self.screen.set_link(col + 1, row, self.link_id);
         }
 
         if self.col + advance < self.cols() {
@@ -2220,11 +2234,21 @@ impl Perform for Performer<'_> {
                 }
             }
             b"8" => {
-                // `OSC 8 ; params ; uri ST`. The uri is remembered as the pen's link
-                // and cleared by an empty one, exactly like an SGR attribute — which is
-                // what makes it survive line wraps and scrolling for free.
-                let uri = params.get(2).map(|u| String::from_utf8_lossy(u).into_owned());
-                t.link = uri.filter(|u| !u.is_empty());
+                // `OSC 8 ; params ; uri ST`. The uri is interned and the pen carries its
+                // id, which every printed cell then takes — that is what makes a link
+                // survive line wraps, scrolling and a rewrap for free, and what gives a
+                // click something to hit-test against. An empty uri closes the link.
+                //
+                // A uri that is not valid UTF-8 closes the link rather than opening one on
+                // a lossily-decoded address: `from_utf8_lossy` would hand the opener a
+                // string with U+FFFD where bytes were, and that is not the link anyone
+                // wrote.
+                t.link_id = params
+                    .get(2)
+                    .and_then(|u| std::str::from_utf8(u).ok())
+                    .filter(|u| !u.is_empty())
+                    .and_then(|uri| t.links.intern(uri))
+                    .unwrap_or(NO_LINK);
             }
             // `OSC 4 ; index ; spec [; index ; spec …]`. Sets a palette entry; `spec`
             // of `?` queries it. Real programs (base16-shell and friends) set the
@@ -3506,7 +3530,7 @@ mod osc_and_mouse_tests {
         let mut t = Term::new(40, 5);
         feed(&mut t, "\x1b]8;;https://example.com\x07text\x1b]8;;\x07");
 
-        assert_eq!(t.state.link, None, "the empty uri closes the link");
+        assert_eq!(t.state.link_id, NO_LINK, "the empty uri closes the link");
         let line: String = (0..4)
             .map(|c| t.cell(c, 0).map_or(' ', |x| x.ch))
             .collect();
@@ -3517,7 +3541,90 @@ mod osc_and_mouse_tests {
     fn osc_8_remembers_the_uri_while_the_link_is_open() {
         let mut t = Term::new(40, 5);
         feed(&mut t, "\x1b]8;;https://example.com\x07");
-        assert_eq!(t.state.link.as_deref(), Some("https://example.com"));
+        let id = t.state.link_id;
+        assert_ne!(id, NO_LINK);
+        assert_eq!(t.state.links.uri(id), Some("https://example.com"));
+    }
+
+    /// B4: the link has to reach the **cell**, not just the parser.
+    ///
+    /// Everything else here is downstream of this one property — a click has nothing to
+    /// hit-test until the cells under the text know which link they belong to.
+    #[test]
+    fn osc_8_puts_its_link_on_the_cells_it_covers() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "a\x1b]8;;https://example.com\x07link\x1b]8;;\x07b");
+
+        // Column 0 is the 'a' before the sequence, columns 1..5 are "link", column 5 the
+        // 'b' after it closed.
+        assert_eq!(t.state.screen.link_span(0, 0), None, "text before the link");
+        assert_eq!(t.state.screen.link_span(5, 0), None, "text after it closed");
+        let (first, last, id) = t
+            .state
+            .screen
+            .link_span(2, 0)
+            .expect("a cell inside the link belongs to it");
+        assert_eq!((first, last), (1, 4), "the run covers exactly \"link\"");
+        assert_eq!(t.state.links.uri(id), Some("https://example.com"));
+    }
+
+    /// Overwriting linked text must take the link with it — otherwise the click opens a
+    /// URL for characters that are no longer on the screen.
+    #[test]
+    fn overwriting_a_linked_cell_drops_its_link() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+        assert!(t.state.screen.link_span(0, 0).is_some());
+
+        feed(&mut t, "\r\x1b[Kplain");
+        assert_eq!(
+            t.state.screen.link_span(0, 0),
+            None,
+            "the erased row kept a link to text it no longer shows"
+        );
+    }
+
+    /// A hyperlink survives the resize that rewraps the line it sits on.
+    ///
+    /// This is the case that actually broke while B4 was being written, and it broke
+    /// silently: `reflow` empties both side arrays before laying the rewrapped rows back
+    /// down, and `write_reflowed_row` restored the marks but not the ids. The text came
+    /// back looking perfect with every link on the screen dead — and the model's own URI
+    /// table still listed them, so nothing anywhere said a thing was wrong. A resize is
+    /// not an exotic event; it is what happens when the window is dragged.
+    #[test]
+    fn a_hyperlink_survives_the_resize_that_rewraps_its_line() {
+        let mut t = Term::new(20, 5);
+        feed(&mut t, "\x1b]8;;https://example.com/a\x07one two three four\x1b]8;;\x07");
+        let before = t.state.screen.link_span(0, 0).expect("the link was written");
+
+        // Narrow enough that the line has to wrap, which is what makes this a rewrap
+        // rather than a truncation.
+        t.resize(10, 5);
+
+        let (_, _, id) = t
+            .state
+            .screen
+            .link_span(0, 0)
+            .expect("the rewrap dropped the link off the first row");
+        assert_eq!(t.state.links.uri(id), Some("https://example.com/a"));
+        assert_eq!(id, before.2, "the same link, not a re-interned one");
+        // And the half that moved onto the next row kept it too.
+        let (_, _, wrapped) = t
+            .state
+            .screen
+            .link_span(0, 1)
+            .expect("the continuation row lost the link");
+        assert_eq!(wrapped, id);
+    }
+
+    /// The lazy half: a session that never sees OSC 8 pays nothing for the feature.
+    #[test]
+    fn a_session_without_links_allocates_nothing_for_them() {
+        let mut t = Term::new(200, 50);
+        feed(&mut t, "ordinary output\r\nand more of it\r\n");
+        assert_eq!(t.state.screen.link_storage_bytes(), 0);
+        assert!(t.state.links.is_empty());
     }
 }
 

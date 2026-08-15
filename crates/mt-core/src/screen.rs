@@ -58,6 +58,21 @@ pub type Marks = [char; MAX_MARKS];
 /// The empty mark set, and what a cell without marks reports.
 pub const NO_MARKS: Marks = ['\0'; MAX_MARKS];
 
+/// A cell's OSC 8 hyperlink, as an index into the session's table of URIs.
+///
+/// An index rather than the string: the URI is one per link, the cells under it are
+/// dozens, and `ls --hyperlink` puts one on every filename in a directory listing. Two
+/// bytes a cell in a lazily-allocated parallel array is the whole per-cell cost, against
+/// the eight an `Option<Arc<str>>` would spend on every cell in the grid whether or not
+/// anything is linked — which is what alacritty pays for the same feature.
+pub type LinkId = u16;
+
+/// The id carried by a cell that is not inside a hyperlink.
+///
+/// Zero on purpose: it makes the array's lazy `vec![0; len]` fill already mean "nothing
+/// here", so allocating it costs no second pass.
+pub const NO_LINK: LinkId = 0;
+
 pub mod flags {
     /// Newly written: 150 ms resolve with a per-column stagger (EFFECTS §1).
     pub const MORPH: u16 = 1 << 0;
@@ -295,11 +310,40 @@ pub const DEFAULT_SCROLLBACK_LIMIT: usize = 10_000;
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryLine {
     pub(crate) cells: Box<[Cell]>,
-    /// Allocated only for lines that actually carry combining marks.
-    pub(crate) marks: Option<Box<[Marks]>>,
-    /// This line's logical line continues on the next one. Measured: the struct goes
-    /// 32 → 40 bytes, so a full 10 000-line scrollback pays 80 KB for the answer.
+    /// What only some lines carry; see [`LineExtras`]. `None` for the overwhelming
+    /// majority, and that case costs one null pointer.
+    pub(crate) extras: Option<Box<LineExtras>>,
+    /// This line's logical line continues on the next one. Free: it lives in padding the
+    /// struct was already carrying.
     pub(crate) wrapped: bool,
+}
+
+/// The optional half of a history line — the per-cell side arrays only some lines have.
+///
+/// Behind **one thin pointer** rather than a field each, and that is the whole reason it
+/// exists. `Option<Box<[Marks]>>` is a *fat* pointer: sixteen bytes on every line in the
+/// scrollback whether or not that line has a single mark, and the same again for every
+/// further side array. Boxing a struct instead spends eight bytes once and takes the next
+/// array for nothing. Measured: `HistoryLine` 40 → 32 bytes, so a full 10 000-line history
+/// keeps **80 KB** it used to spend on absent marks.
+///
+/// What a line that *does* carry something pays: one small allocation, and one extra
+/// dereference — **per line, not per cell**. [`LineRef`] takes the slice once when it is
+/// built and indexes it directly after, so the render path gains no per-cell work.
+#[derive(Debug, Clone)]
+pub(crate) struct LineExtras {
+    /// Combining marks, indexed exactly like the line's cells.
+    pub(crate) marks: Option<Box<[Marks]>>,
+    /// OSC 8 hyperlink ids, indexed exactly like the line's cells.
+    pub(crate) links: Option<Box<[LinkId]>>,
+}
+
+impl LineExtras {
+    /// Wraps what a line carries, or `None` when it carries nothing — which is what keeps
+    /// the common line free of the allocation.
+    fn pack(marks: Option<Box<[Marks]>>, links: Option<Box<[LinkId]>>) -> Option<Box<Self>> {
+        (marks.is_some() || links.is_some()).then(|| Box::new(Self { marks, links }))
+    }
 }
 
 /// One line of the buffer, borrowed where it sits — a history line or a live row.
@@ -312,6 +356,7 @@ pub(crate) struct HistoryLine {
 pub struct LineRef<'a> {
     cells: &'a [Cell],
     marks: Option<&'a [Marks]>,
+    links: Option<&'a [LinkId]>,
     wrapped: bool,
 }
 
@@ -452,9 +497,18 @@ impl HistoryLine {
             .unwrap_or_else(|| Cell::blank(default_fg))
     }
 
+    /// This line's marks, taken once so the caller can index them per cell.
+    fn marks_slice(&self) -> Option<&[Marks]> {
+        self.extras.as_ref().and_then(|e| e.marks.as_deref())
+    }
+
+    /// This line's hyperlink ids, taken once, for the same reason.
+    fn links_slice(&self) -> Option<&[LinkId]> {
+        self.extras.as_ref().and_then(|e| e.links.as_deref())
+    }
+
     fn marks(&self, col: u16) -> Marks {
-        self.marks
-            .as_ref()
+        self.marks_slice()
             .and_then(|m| m.get(usize::from(col)).copied())
             .unwrap_or(NO_MARKS)
     }
@@ -477,6 +531,15 @@ pub struct Screen {
     /// operation is the same `copy_within` applied twice instead of a hash lookup per
     /// cell in the render path.
     marks: Vec<Marks>,
+    /// OSC 8 hyperlink ids, indexed exactly like `cells`. `NO_LINK` is "not part of one".
+    ///
+    /// Parallel and lazy for the same reasons as `marks`, and it shares their whole
+    /// lifecycle — a link's cells are moved, cleared and rewrapped by the very same calls.
+    /// That is why the helpers below take both arrays at once rather than one each:
+    /// leaving a link id on a cell whose character was replaced would hand the user a
+    /// click target that is no longer there, and a separate helper per array is an
+    /// invitation to update one of them.
+    links: Vec<u16>,
     cols: u16,
     rows: u16,
     default_fg: u32,
@@ -520,6 +583,7 @@ impl Screen {
             row_content: vec![0; usize::from(rows)],
             last_content_row: None,
             marks: Vec::new(),
+            links: Vec::new(),
             cols,
             rows,
             default_fg,
@@ -770,6 +834,12 @@ impl Screen {
         } else {
             vec![NO_MARKS; count]
         };
+        // Paired with the marks at every step below, for the reason `clear_side` exists.
+        let mut next_links = if self.links.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_LINK; count]
+        };
         let copy_rows = rows.min(self.rows.saturating_sub(drop_top));
         for row in 0..copy_rows {
             let src_row = row + drop_top;
@@ -790,6 +860,9 @@ impl Screen {
                 if !next_marks.is_empty() {
                     next_marks[dst] = if trail_cut { NO_MARKS } else { self.marks[src] };
                 }
+                if !next_links.is_empty() {
+                    next_links[dst] = if trail_cut { NO_LINK } else { self.links[src] };
+                }
             }
         }
         self.cells = next;
@@ -799,6 +872,7 @@ impl Screen {
             .map(|row| row as u16);
         self.row_content = next_row_content;
         self.marks = next_marks;
+        self.links = next_links;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
@@ -860,7 +934,8 @@ impl Screen {
         for line in self.history.iter().skip(head) {
             sources.push(SourceRow {
                 cells: &line.cells,
-                marks: line.marks.as_deref(),
+                marks: line.marks_slice(),
+                links: line.links_slice(),
                 wrapped: line.wrapped,
             });
         }
@@ -870,6 +945,7 @@ impl Screen {
             sources.push(SourceRow {
                 cells: &self.cells[at..at + stride],
                 marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
+                links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
                 wrapped: self.wrapped[usize::from(row)],
             });
         }
@@ -939,6 +1015,7 @@ impl Screen {
         self.rows = rows;
         self.cells = vec![Cell::blank(self.default_fg); usize::from(cols) * usize::from(rows)];
         self.marks = Vec::new();
+        self.links = Vec::new();
         self.row_content = vec![0; usize::from(rows)];
         self.wrapped = vec![false; usize::from(rows)];
 
@@ -958,7 +1035,10 @@ impl Screen {
             if at < live_start {
                 self.history.push_back(HistoryLine {
                     cells: trim_trailing(&row.cells).into_boxed_slice(),
-                    marks: row.marks.map(Vec::into_boxed_slice),
+                    extras: LineExtras::pack(
+                        row.marks.map(Vec::into_boxed_slice),
+                        row.links.map(Vec::into_boxed_slice),
+                    ),
                     wrapped: row.wrapped,
                 });
             } else if let Ok(live) = u16::try_from(at - live_start)
@@ -1009,6 +1089,17 @@ impl Screen {
             }
             let n = marks.len().min(stride);
             self.marks[at..at + n].copy_from_slice(&marks[..n]);
+        }
+        // The link ids, on the same terms. Leaving this out is not a missing feature but a
+        // silent loss: `reflow` empties both side arrays before laying the rows back down,
+        // so a row that came back without its ids has been stripped of links the model
+        // still lists in its table — text intact, every hyperlink on the screen dead.
+        if let Some(links) = &source.links {
+            if self.links.is_empty() {
+                self.links = vec![NO_LINK; self.cells.len()];
+            }
+            let n = links.len().min(stride);
+            self.links[at..at + n].copy_from_slice(&links[..n]);
         }
         self.wrapped[usize::from(row)] = source.wrapped;
         self.row_content[usize::from(row)] = self.cells[at..at + stride]
@@ -1100,7 +1191,8 @@ impl Screen {
         if let Some(line) = self.history.get(index) {
             return Some(LineRef {
                 cells: &line.cells,
-                marks: line.marks.as_deref(),
+                marks: line.marks_slice(),
+                links: line.links_slice(),
                 wrapped: line.wrapped,
             });
         }
@@ -1113,6 +1205,7 @@ impl Screen {
         Some(LineRef {
             cells: &self.cells[at..at + stride],
             marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
+            links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
             wrapped: self.wrapped[row],
         })
     }
@@ -1235,6 +1328,11 @@ impl Screen {
 
         let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
             .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
+        // Same test for the same reason: a line that scrolls off with no link in it must
+        // not carry an array of zeroes down the whole scrollback.
+        let links = (!self.links.is_empty()
+            && self.links[base..base + keep].iter().any(|id| *id != NO_LINK))
+        .then(|| self.links[base..base + keep].to_vec().into_boxed_slice());
 
         // A line leaving the top for history makes the two contiguous again: the screen
         // now continues exactly what was just pushed.
@@ -1244,7 +1342,7 @@ impl Screen {
         }
         self.history.push_back(HistoryLine {
             cells: full[..keep].to_vec().into_boxed_slice(),
-            marks,
+            extras: LineExtras::pack(marks, links),
             wrapped: self.wrapped[usize::from(row)],
         });
         // Reading history while output arrives must not yank the view: hold the same
@@ -1252,6 +1350,24 @@ impl Screen {
         if self.view_offset > 0 {
             self.view_offset = (self.view_offset + 1).min(self.history.len());
         }
+    }
+
+    /// [`Self::link_span`] at a **viewport** position, which is what a click carries.
+    ///
+    /// The same history-or-live split `view_cell` makes, kept beside it so the two cannot
+    /// drift: a hyperlink scrolled above the live screen must still answer a click.
+    #[must_use]
+    pub fn view_link_span(&self, col: u16, row: u16) -> Option<(u16, u16, LinkId)> {
+        if col >= self.cols || row >= self.rows {
+            return None;
+        }
+        let offset = self.view_offset;
+        let line = if usize::from(row) < offset {
+            self.history.len().checked_sub(offset)? + usize::from(row)
+        } else {
+            self.history.len() + usize::from(row) - offset
+        };
+        self.link_span(col, line)
     }
 
     /// The cell at a viewport position, reading history for rows scrolled above the
@@ -1284,33 +1400,90 @@ impl Screen {
         self.marks.len() * size_of::<Marks>()
     }
 
+    /// Bytes held by the hyperlink-id table. Zero until the first OSC 8 arrives.
+    pub fn link_storage_bytes(&self) -> usize {
+        self.links.len() * size_of::<LinkId>()
+    }
+
+    /// Marks one cell as part of hyperlink `id`, allocating the table on first use.
+    ///
+    /// Called for every printed cell while an OSC 8 is open, so the common case — no link
+    /// open, `id == NO_LINK`, table empty — must cost nothing, and does: one comparison.
+    #[inline]
+    pub fn set_link(&mut self, col: u16, row: u16, id: LinkId) {
+        if id == NO_LINK && self.links.is_empty() {
+            return;
+        }
+        let Some(index) = self.index(col, row) else {
+            return;
+        };
+        if self.links.is_empty() {
+            self.links = vec![NO_LINK; self.cells.len()];
+        }
+        self.links[index] = id;
+    }
+
+    /// The hyperlink id under a cell, in buffer coordinates, plus the columns the run
+    /// covers on that line — `None` when the cell is not inside one.
+    ///
+    /// The extent comes from walking the id array out from the cell rather than from a
+    /// stored span, which is what lets the ids ride the rewrap unchanged. `O(cols)` at
+    /// worst, and it runs on a click or a hover, never per frame.
+    #[must_use]
+    pub fn link_span(&self, col: u16, line: usize) -> Option<(u16, u16, LinkId)> {
+        let row = self.line(line)?;
+        let ids = row.links?;
+        let at = usize::from(col);
+        let id = *ids.get(at)?;
+        if id == NO_LINK {
+            return None;
+        }
+        let first = ids[..at].iter().rposition(|&other| other != id).map_or(0, |i| i + 1);
+        let last = ids[at..]
+            .iter()
+            .position(|&other| other != id)
+            .map_or(ids.len() - 1, |n| at + n - 1);
+        Some((first as u16, last as u16, id))
+    }
+
     #[inline]
     fn marks_at(&self, index: usize) -> Marks {
         self.marks.get(index).copied().unwrap_or(NO_MARKS)
     }
 
-    /// Drops the marks on one cell. Called wherever a cell's character is replaced.
+    /// Drops everything the side arrays hold for one cell — its marks and its link.
+    ///
+    /// Both, from one call, at every site where a cell's character is replaced. Splitting
+    /// this in two is how a cell ends up carrying a link to text that was overwritten:
+    /// the click then opens a URL the screen no longer shows.
     #[inline]
-    fn clear_marks(&mut self, index: usize) {
+    fn clear_side(&mut self, index: usize) {
         if let Some(slot) = self.marks.get_mut(index) {
             *slot = NO_MARKS;
         }
+        if let Some(slot) = self.links.get_mut(index) {
+            *slot = NO_LINK;
+        }
     }
 
     #[inline]
-    fn clear_marks_range(&mut self, range: std::ops::Range<usize>) {
-        if self.marks.is_empty() {
-            return;
+    fn clear_side_range(&mut self, range: std::ops::Range<usize>) {
+        if !self.marks.is_empty() {
+            self.marks[range.clone()].fill(NO_MARKS);
         }
-        self.marks[range].fill(NO_MARKS);
+        if !self.links.is_empty() {
+            self.links[range].fill(NO_LINK);
+        }
     }
 
     #[inline]
-    fn marks_copy_within(&mut self, src: std::ops::Range<usize>, dst: usize) {
-        if self.marks.is_empty() {
-            return;
+    fn side_copy_within(&mut self, src: std::ops::Range<usize>, dst: usize) {
+        if !self.marks.is_empty() {
+            self.marks.copy_within(src.clone(), dst);
         }
-        self.marks.copy_within(src, dst);
+        if !self.links.is_empty() {
+            self.links.copy_within(src, dst);
+        }
     }
 
     /// Attaches a zero-width character to the cell that already holds a base character.
@@ -1428,7 +1601,7 @@ impl Screen {
         };
         let bg = self.cells[partner_index].bg;
         self.replace_cell(partner_index, row, Cell::erased(self.default_fg, bg));
-        self.clear_marks(partner_index);
+        self.clear_side(partner_index);
     }
 
     /// Writes a row, giving a fresh `birth_ms` **only** to cells whose content changed.
@@ -1548,7 +1721,7 @@ impl Screen {
             ext,
             written: true,
         });
-        self.clear_marks(i);
+        self.clear_side(i);
         self.note_rewrite(i, morph);
         self.dirty[usize::from(row)] = true;
     }
@@ -1608,7 +1781,7 @@ impl Screen {
                 continue;
             };
             self.replace_cell(i, row, Cell::erased(self.default_fg, bg));
-            self.clear_marks(i);
+            self.clear_side(i);
         }
         if from_col < to {
             self.dirty[usize::from(row)] = true;
@@ -1639,7 +1812,7 @@ impl Screen {
         let src = usize::from(top + n) * cols;
         let moved_cells = usize::from(moved) * cols;
         self.cells.copy_within(src..src + moved_cells, dst);
-        self.marks_copy_within(src..src + moved_cells, dst);
+        self.side_copy_within(src..src + moved_cells, dst);
         let row_src = usize::from(top + n);
         let row_end = usize::from(bottom) + 1;
         self.row_content.copy_within(row_src..row_end, usize::from(top));
@@ -1665,7 +1838,7 @@ impl Screen {
         let dst = usize::from(top + n) * cols;
         let moved_cells = usize::from(moved) * cols;
         self.cells.copy_within(src..src + moved_cells, dst);
-        self.marks_copy_within(src..src + moved_cells, dst);
+        self.side_copy_within(src..src + moved_cells, dst);
         let row_src = usize::from(top);
         let row_end = usize::from(top + moved);
         self.row_content
@@ -1701,7 +1874,7 @@ impl Screen {
             // and its marks with it, which `clear_marks_range` below would then miss.
             let kept_bg = self.cells[start].bg;
             self.cells[start] = Cell::erased(self.default_fg, kept_bg);
-            self.clear_marks(start);
+            self.clear_side(start);
         }
         // The lead of this one is the cell that would otherwise land in the last column
         // alone; the continuation anchoring the call is discarded by the shift, exactly
@@ -1712,11 +1885,11 @@ impl Screen {
         }
         let n = usize::from(n);
         self.cells.copy_within(start..end - n, start + n);
-        self.marks_copy_within(start..end - n, start + n);
+        self.side_copy_within(start..end - n, start + n);
         for i in start..start + n {
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
-        self.clear_marks_range(start..start + n);
+        self.clear_side_range(start..start + n);
         self.recount_row(row);
         self.dirty[usize::from(row)] = true;
     }
@@ -1746,18 +1919,18 @@ impl Screen {
         {
             let kept_bg = self.cells[tail].bg;
             self.cells[tail] = Cell::erased(self.default_fg, kept_bg);
-            self.clear_marks(tail);
+            self.clear_side(tail);
         }
         for offset in 0..n {
             self.note_deletion(col + offset, row, true);
         }
         let n = usize::from(n);
         self.cells.copy_within(start + n..end, start);
-        self.marks_copy_within(start + n..end, start);
+        self.side_copy_within(start + n..end, start);
         for i in end - n..end {
             self.cells[i] = Cell::erased(self.default_fg, bg);
         }
-        self.clear_marks_range(end - n..end);
+        self.clear_side_range(end - n..end);
         self.recount_row(row);
         // The row shifted left, so its last column is blank and nothing continues.
         self.set_wrapped(row, false);
@@ -2600,6 +2773,20 @@ mod tests {
     fn the_cell_stays_twenty_bytes() {
         assert_eq!(size_of::<Cell>(), 20);
         assert_eq!(align_of::<Cell>(), 4);
+    }
+
+    /// The second number the scrollback multiplies, and the one nothing pinned until now.
+    ///
+    /// A byte here is 10 KB across a full 10 000-line history, on top of the ~1.57 KB of
+    /// cells each line already carries. It was **40** while the marks lived in the line as
+    /// their own `Option<Box<[Marks]>>` — a fat pointer paid by every line in the history,
+    /// almost none of which has a mark. Behind [`LineExtras`]' thin pointer it is 32, and
+    /// the next side array joins it for nothing. 80 KB back on a full scrollback.
+    #[test]
+    fn the_history_line_header_stays_this_wide() {
+        assert_eq!(size_of::<HistoryLine>(), 32, "was 40 with marks inline");
+        // The thin pointer is the whole mechanism: assert it rather than trust it.
+        assert_eq!(size_of::<Option<Box<LineExtras>>>(), 8);
     }
 
     /// A cell that only changed its extended attributes still changed. Without `ext` in

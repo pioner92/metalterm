@@ -5,7 +5,7 @@
 //! line — are properties of the rewrap itself, and testing them through a screen would
 //! only add ways to be wrong.
 
-use crate::screen::{Cell, Marks, NO_MARKS, flags};
+use crate::screen::{Cell, LinkId, Marks, NO_LINK, NO_MARKS, flags};
 
 /// One row going in.
 ///
@@ -14,6 +14,8 @@ use crate::screen::{Cell, Marks, NO_MARKS, flags};
 pub(crate) struct SourceRow<'a> {
     pub cells: &'a [Cell],
     pub marks: Option<&'a [Marks]>,
+    /// OSC 8 hyperlink ids, indexed like `cells`.
+    pub links: Option<&'a [LinkId]>,
     /// This row's logical line continues on the next.
     pub wrapped: bool,
 }
@@ -22,6 +24,7 @@ pub(crate) struct SourceRow<'a> {
 pub(crate) struct OutRow {
     pub cells: Vec<Cell>,
     pub marks: Option<Vec<Marks>>,
+    pub links: Option<Vec<LinkId>>,
     pub wrapped: bool,
     /// Where each cell of this row sat before the rewrap, as an index into the input
     /// rows and a column, packed. [`NO_SOURCE`] for a column nothing landed in.
@@ -150,6 +153,8 @@ pub(crate) fn rewrap(
         .find_map(|row| row.cells.first().map(|cell| cell.fg))
         .unwrap_or(0xffff_ffff);
     let any_marks = rows.iter().any(|row| row.marks.is_some());
+    // Same lazy rule as the marks: a rewrap of link-free content allocates no id array.
+    let any_links = rows.iter().any(|row| row.links.is_some());
 
     // Cursor into the row currently being filled. Set when the first row is opened.
     let mut col: usize;
@@ -178,6 +183,7 @@ pub(crate) fn rewrap(
         out.push(OutRow {
             cells: vec![Cell::blank(default_fg); width],
             marks: any_marks.then(|| vec![NO_MARKS; width]),
+            links: any_links.then(|| vec![NO_LINK; width]),
             wrapped: false,
             from: vec![NO_SOURCE; width],
         });
@@ -227,6 +233,7 @@ pub(crate) fn rewrap(
                     out.push(OutRow {
                         cells: vec![Cell::blank(default_fg); width],
                         marks: any_marks.then(|| vec![NO_MARKS; width]),
+                        links: any_links.then(|| vec![NO_LINK; width]),
                         wrapped: false,
                         from: vec![NO_SOURCE; width],
                     });
@@ -241,6 +248,10 @@ pub(crate) fn rewrap(
                 if let (Some(dst), Some(src)) = (target.marks.as_mut(), source.marks) {
                     dst[col] = src.get(i).copied().unwrap_or(NO_MARKS);
                 }
+
+                if let (Some(dst), Some(src)) = (target.links.as_mut(), source.links) {
+                    dst[col] = src.get(i).copied().unwrap_or(NO_LINK);
+                }
                 col += 1;
                 i += 1;
                 // The trail rides with its lead, always into the next column.
@@ -249,6 +260,10 @@ pub(crate) fn rewrap(
                     target.from[col] = pack_source(start + n, i);
                     if let (Some(dst), Some(src)) = (target.marks.as_mut(), source.marks) {
                         dst[col] = src.get(i).copied().unwrap_or(NO_MARKS);
+                    }
+
+                    if let (Some(dst), Some(src)) = (target.links.as_mut(), source.links) {
+                        dst[col] = src.get(i).copied().unwrap_or(NO_LINK);
                     }
                     col += 1;
                     i += 1;
@@ -292,6 +307,7 @@ mod tests {
         SourceRow {
             cells,
             marks: None,
+            links: None,
             wrapped,
         }
     }
@@ -387,11 +403,57 @@ mod tests {
         let rows = [SourceRow {
             cells: &cells,
             marks: Some(&marks),
+            links: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0);
         assert_eq!(text_of(&out[1]), "de");
         assert_eq!(out[1].marks.as_ref().unwrap()[1][0], '\u{0301}');
+    }
+
+    /// A hyperlink split across a narrower window is still one link on both halves.
+    ///
+    /// The id rides the cell, exactly as a mark does, so a rewrap that puts "cd" on the
+    /// first row and "e" on the second must leave every one of those cells pointing at
+    /// the same entry. Storing spans per row instead is what would need recomputing here.
+    #[test]
+    fn a_hyperlink_travels_with_its_cells_through_a_rewrap() {
+        let cells = row("abcde", 5);
+        // "cde" is the link; "ab" is plain text beside it.
+        let links = vec![NO_LINK, NO_LINK, 7, 7, 7];
+        let rows = [SourceRow {
+            cells: &cells,
+            marks: None,
+            links: Some(&links),
+            wrapped: false,
+        }];
+        let (out, _) = rewrap(&rows, 3, 0, 0);
+        assert_eq!(text_of(&out[0]), "abc");
+        assert_eq!(text_of(&out[1]), "de");
+        assert_eq!(
+            out[0].links.as_ref().unwrap()[..3],
+            [NO_LINK, NO_LINK, 7],
+            "the link's first cell stayed on the first row"
+        );
+        assert_eq!(
+            out[1].links.as_ref().unwrap()[..2],
+            [7, 7],
+            "and the rest of it followed onto the second"
+        );
+    }
+
+    /// The lazy half of the same rule: link-free content allocates no id array at all.
+    #[test]
+    fn a_rewrap_with_no_links_allocates_no_ids() {
+        let cells = row("abcde", 5);
+        let rows = [SourceRow {
+            cells: &cells,
+            marks: None,
+            links: None,
+            wrapped: false,
+        }];
+        let (out, _) = rewrap(&rows, 3, 0, 0);
+        assert!(out.iter().all(|row| row.links.is_none()));
     }
 
     #[test]
@@ -449,6 +511,7 @@ mod tests {
         let row = SourceRow {
             cells: &[wide_cell, trail],
             marks: None,
+            links: None,
             wrapped: false,
         };
         // Must not panic; a wide cell that cannot fit a 1-column row is dropped/blanked,

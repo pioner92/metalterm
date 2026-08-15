@@ -42,6 +42,70 @@ pub struct ObjectTable {
     entries: Vec<(u64, InlineObject)>,
 }
 
+/// How many distinct OSC 8 URIs one session interns.
+///
+/// Past this a link is still parsed — it just does not become clickable. That is the
+/// deliberate half of the trade: the alternative is recycling ids, and a recycled id makes
+/// a cell that has been on screen for an hour open **someone else's URL** on the next
+/// click. A cap that stops adding is a limit; a cap that reuses is a defect.
+///
+/// 16 384 is chosen against `ls --hyperlink` on a large tree, which is what actually
+/// produces thousands of distinct links, and costs at most ~1.3 MB of URIs — paid only by
+/// a session that really opened that many, since the table starts empty.
+pub const MAX_LINKS: usize = 16_384;
+
+/// The OSC 8 URIs a session has seen, addressed by the [`LinkId`](crate::screen::LinkId)
+/// its cells carry.
+///
+/// Interned rather than stored per cell: one URI covers every cell of the run, and
+/// `ls --hyperlink` gives a whole directory listing one link per filename.
+#[derive(Debug, Default, Clone)]
+pub struct LinkTable {
+    /// Index `n` holds the URI of id `n + 1`; id 0 is
+    /// [`NO_LINK`](crate::screen::NO_LINK).
+    uris: Vec<std::sync::Arc<str>>,
+    /// URI → id, so a program that reopens the same link a thousand times spends one
+    /// entry rather than a thousand. Without it the cap above is reached by repetition
+    /// instead of by variety.
+    index: std::collections::HashMap<std::sync::Arc<str>, u16>,
+}
+
+impl LinkTable {
+    /// The id for `uri`, interning it on first sight. `None` once the table is full.
+    pub fn intern(&mut self, uri: &str) -> Option<u16> {
+        if let Some(&id) = self.index.get(uri) {
+            return Some(id);
+        }
+        if self.uris.len() >= MAX_LINKS {
+            return None;
+        }
+        let uri: std::sync::Arc<str> = std::sync::Arc::from(uri);
+        // Ids start at 1 so that zero can mean "no link" and the lazily-zeroed id array
+        // needs no second pass to initialise.
+        let id = self.uris.len() as u16 + 1;
+        self.uris.push(std::sync::Arc::clone(&uri));
+        self.index.insert(uri, id);
+        Some(id)
+    }
+
+    /// The URI behind an id, or `None` for `NO_LINK` and for anything never interned.
+    #[must_use]
+    pub fn uri(&self, id: u16) -> Option<&str> {
+        self.uris.get(usize::from(id).checked_sub(1)?).map(AsRef::as_ref)
+    }
+
+    /// Distinct URIs held. Zero for any session that never met an OSC 8.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.uris.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.uris.is_empty()
+    }
+}
+
 impl ObjectTable {
     /// Anchors `object` at absolute line `line`, replacing any object already anchored
     /// there. Returns its index.

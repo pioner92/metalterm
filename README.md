@@ -30,10 +30,13 @@ renderer. It is a view onto `~/.config/metalterm/settings.toml`, which is the so
 truth and is re-read when an editor writes it. Plan:
 [`docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`](docs/superpowers/plans/2026-08-10-command-palette-and-settings.md).
 
+OSC 8 hyperlinks reach the cell: the id rides the cell the way a combining mark does, so
+a link survives a wrap, a scroll into history and a window resize, and ⌘-hover underlines
+exactly the run the program marked. An explicit link outranks the plain-text URL/path
+scanner, which still finds the addresses nobody marked up.
+
 Not yet built: DCS (so XTGETTCAP, DECRQSS, and tmux control-mode passthrough are
-dropped), SGR blink and hidden, clickable per-cell hyperlinks (OSC 8 is parsed but
-never reaches a cell, so nothing is clickable from it — a separate plain-text
-URL/path scanner is what you can click today), `?2026` synchronized output, the Kitty
+dropped), SGR blink and hidden, `?2026` synchronized output, the Kitty
 keyboard protocol, splitting a window any way but side by side (no pane sits above or
 below another), and most of the settings surface — no font family, background
 opacity, key rebinding, default shell, startup command, or working directory. The
