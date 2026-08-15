@@ -1627,14 +1627,21 @@ mod tests {
         eprintln!("shutdown returned after {elapsed:?}");
         assert!(reaped, "the child was never reaped");
         // The design bound is ~300 ms: the 200 ms SIGHUP grace before SIGKILL, plus at
-        // most one 50 ms poll for each of the two joins. A second is generous enough to
-        // ride out a loaded machine and still fails on anything that has started waiting
-        // on the child again — the `recv_timeout` above only catches a total hang, and a
-        // shutdown that took nine seconds would beachball the app on tab close just the
-        // same, because this runs from `Drop` on the main thread.
+        // most one 50 ms poll for each of the two joins. What the assertion is for is a
+        // shutdown that has started *waiting on the child again* — that costs seconds, and
+        // it would beachball the app on tab close, because this runs from `Drop` on the
+        // main thread. The `recv_timeout` above only catches a total hang.
+        //
+        // **Three seconds, not one, and the number is measured rather than padded.** One
+        // second held on the developer's machine — 20 runs of 20 at ~250 ms — and failed
+        // twice on a GitHub-hosted macOS runner at 1.498 s and 1.650 s, which is the same
+        // work on a slower and far more contended box, not a different shutdown. Three
+        // still discriminates: it is under a third of the ten-second hang the failure mode
+        // produces, and nearly double the worst the runner has shown.
         assert!(
-            elapsed < Duration::from_secs(1),
-            "shutdown took {elapsed:?} on a stuck writer, expected ~300ms"
+            elapsed < Duration::from_secs(3),
+            "shutdown took {elapsed:?} on a stuck writer, expected ~300ms — the bound is 3s \
+             for a hosted runner, so this is a shutdown waiting on the child, not slow hardware"
         );
     }
 
