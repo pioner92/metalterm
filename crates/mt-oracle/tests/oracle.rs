@@ -2839,3 +2839,217 @@ fn probe_our_mode_answers() {
         }
     }
 }
+
+// ------------------------------------------------ A10: OSC 8 hyperlinks ---
+//
+// The twelfth axis of fifteen, and the last one where all three sides are ready: `rio` keeps
+// a `Hyperlink` in the cell's extras, `wezterm` keeps one in `CellAttributes`, and since B4
+// we carry an id on the cell that resolves through `LinkTable`. Nothing had ever compared
+// them.
+//
+// **Why it is worth an axis even though the corpus will not help.** The exit-criterion
+// measurement (section 7 of the plan) says the E2 corpus catches none of the eight bugs the
+// oracle has found, so a new axis buys correctness rather than a step towards retiring the
+// witnesses. What makes this one the pick anyway is that B4 is the newest carrier in the
+// core and the least witnessed: the id has to survive an autowrap, a scroll into history, a
+// rewrap on resize and a `put` that replaces the character under it — four places to come
+// off, and B4 itself shipped after finding one of them (`write_reflowed_row` was not laying
+// the ids back down, so the text survived a resize and every link on the screen was dead).
+
+/// A stream that actually contains hyperlinks, with its own seed knob.
+///
+/// Its own generator for the reason A5 and A6 give: `random_ops` emits no OSC 8 at all, and
+/// adding it there would move every count recorded for A1, A3, A4 and A8.
+///
+/// Shaped for the places an id can come off the cell rather than for variety: runs long
+/// enough to wrap onto the next row, enough line feeds to push marked rows off the top into
+/// history, the same URI reopened so interning is exercised, and plain text between runs so
+/// a reader that simply returns the last URI it saw disagrees with one that reads the cell.
+fn link_stream(seed: u64, runs: usize) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::new();
+    for i in 0..runs {
+        // Two URIs, alternating, so the corpus covers both a fresh intern and a repeat.
+        let uri = if i % 3 == 0 { "https://example.com/a" } else { "file:///tmp/b" };
+        out.extend_from_slice(b"\x1b]8;;");
+        out.extend_from_slice(uri.as_bytes());
+        out.push(0x07);
+        // Deliberately able to exceed the grid width: a run that wraps is where a per-cell
+        // id and a per-run span must agree, and a corpus that never reached it would report
+        // an agreement it never tested.
+        for _ in 0..1 + rng.below(28) {
+            out.push(b'a' + (rng.below(26) as u8));
+        }
+        // The empty URI closes the run — the sequence every real emitter sends.
+        out.extend_from_slice(b"\x1b]8;;\x07");
+        // Unlinked text after the close: a reader that keeps the pen's link instead of
+        // reading the cell will claim these are linked too.
+        for _ in 0..rng.below(10) {
+            out.push(b'.');
+        }
+        if rng.below(3) == 0 {
+            out.extend_from_slice(b"\r\n");
+        }
+        // Address the cursor back onto what was just linked and print over it. This is the
+        // case B4 exists for — the id rides the cell, so replacing the character has to take
+        // the link with it — and without it the sweep only ever asks whether a link is
+        // written, never whether it dies.
+        if rng.below(4) == 0 {
+            let col = 1 + rng.below(9);
+            out.extend_from_slice(format!("\x1b[{col}G").as_bytes());
+            for _ in 0..1 + rng.below(5) {
+                out.push(b'#');
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out
+}
+
+/// The URI on one viewport cell, ours.
+fn our_link(term: &Term, col: u16, row: u16) -> Option<String> {
+    let (_, _, id) = term.screen().view_link_span(col, row)?;
+    term.state.links.uri(id).map(str::to_string)
+}
+
+/// The URI on one viewport cell, rio's.
+///
+/// `is_bg_only` is the filter rio's own `cell_text` carries and the comment there explains
+/// why: a background-only cell reuses the extras-id bits for its colour, so reading
+/// `extras_id()` on one yields a colour channel rather than an id. Without it this reader
+/// invents links out of background colours.
+fn rio_link(term: &Crosswords<VoidListener>, col: usize, row: i32) -> Option<String> {
+    let square = term.grid[Pos::new(Line(row), Column(col))];
+    square
+        .extras_id()
+        .filter(|_| !square.is_bg_only())
+        .and_then(|id| term.grid.extras_table.get(id))
+        .and_then(|extras| extras.hyperlink.as_ref())
+        .map(|link| link.uri().to_string())
+}
+
+/// The URI on one viewport cell, wezterm's.
+fn wez_link(term: &mut Terminal, col: u16, row: u16) -> Option<String> {
+    term.screen_mut()
+        .get_cell(usize::from(col), i64::from(row))
+        .and_then(|cell| cell.attrs().hyperlink().map(|link| link.uri().to_string()))
+}
+
+/// **The positive control, and this axis may not be read without it.**
+///
+/// Section 4's first rule: a sweep in which all three readers silently return `None` is
+/// indistinguishable from perfect agreement, and it is the single most expensive trap this
+/// plan has collected. So before any sweep, prove each reader sees a link on a case whose
+/// right answer is visible by eye — and prove it sees the *absence* of one, or a reader
+/// stuck at "yes" would pass just as quietly.
+#[test]
+fn the_link_readers_actually_see_a_link() {
+    let bytes = b"\x1b]8;;https://example.com/a\x07link\x1b]8;;\x07plain";
+    let (cols, rows) = (20u16, 3u16);
+
+    let mut ours = Term::new(cols, rows);
+    ours.advance(bytes, 0);
+    let mut rio = Crosswords::new(
+        Size { cols: cols as usize, rows: rows as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    let mut parser = Processor::default();
+    parser.advance(&mut rio, bytes);
+    let mut wez = wez_term(bytes, cols, rows);
+
+    // Column 0 is inside the run, column 8 is the unlinked text after the close.
+    let expected = "https://example.com/a";
+    assert_eq!(our_link(&ours, 0, 0).as_deref(), Some(expected), "our reader sees nothing");
+    assert_eq!(rio_link(&rio, 0, 0).as_deref(), Some(expected), "the rio reader sees nothing");
+    assert_eq!(wez_link(&mut wez, 0, 0).as_deref(), Some(expected), "the wez reader sees nothing");
+
+    assert_eq!(our_link(&ours, 8, 0), None, "our reader links unlinked text");
+    assert_eq!(rio_link(&rio, 8, 0), None, "the rio reader links unlinked text");
+    assert_eq!(wez_link(&mut wez, 8, 0), None, "the wez reader links unlinked text");
+}
+
+/// The sweep: every viewport cell of every seed, three ways.
+///
+/// The consensus rule as everywhere else — we differ from both while they agree is our bug,
+/// we differ from one is a question, they differ from each other is a case for
+/// investigation. What is reported beside it is the plausibility number section 4 asks for:
+/// **how many cells carry a link at all**. A corpus that stopped emitting OSC 8, or readers
+/// that all went blind, would report perfect agreement over zero linked cells, and that is
+/// the shape of false green this axis is most exposed to.
+#[test]
+fn hyperlinks_agree_under_the_consensus_rule() {
+    let (cols, rows) = (20u16, 6u16);
+    let (mut compared, mut ours_linked, mut rio_linked, mut wez_linked) = (0u64, 0u64, 0u64, 0u64);
+    let (mut our_bugs, mut one_sided, mut witnesses_differ) = (0u64, 0u64, 0u64);
+    let mut first_bug: Option<String> = None;
+
+    for seed in 0..seed_count() {
+        let bytes = link_stream(seed, 12);
+
+        let mut ours = Term::new(cols, rows);
+        ours.advance(&bytes, 0);
+        let mut rio = Crosswords::new(
+            Size { cols: cols as usize, rows: rows as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut rio, &bytes);
+        let mut wez = wez_term(&bytes, cols, rows);
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let a = our_link(&ours, col, row);
+                let b = rio_link(&rio, usize::from(col), i32::from(row));
+                let c = wez_link(&mut wez, col, row);
+                compared += 1;
+                ours_linked += u64::from(a.is_some());
+                rio_linked += u64::from(b.is_some());
+                wez_linked += u64::from(c.is_some());
+
+                if a == b && b == c {
+                    continue;
+                }
+                if b == c {
+                    our_bugs += 1;
+                    if first_bug.is_none() {
+                        first_bug = Some(format!(
+                            "seed {seed}, row {row} col {col}: наш {a:?}, оба эталона {b:?}"
+                        ));
+                    }
+                } else if a == b || a == c {
+                    one_sided += 1;
+                } else {
+                    witnesses_differ += 1;
+                }
+            }
+        }
+    }
+
+    println!(
+        "hyperlinks over {} сидов: ячеек сравнено {compared}, со ссылкой у нас {ours_linked}, \
+         у rio {rio_linked}, у wez {wez_linked}; наших багов {our_bugs}, односторонних \
+         {one_sided}, эталоны расходятся между собой {witnesses_differ}",
+        seed_count()
+    );
+
+    // The plausibility gate, not a formality: without it every assertion below passes on a
+    // corpus that carries no links at all.
+    assert!(
+        ours_linked > compared / 20,
+        "only {ours_linked} of {compared} cells carry a link — the corpus or the reader has \
+         stopped producing them, and agreement over nothing is not agreement"
+    );
+    assert_eq!(
+        our_bugs, 0,
+        "we differ from both witnesses where they agree — first: {}",
+        first_bug.unwrap_or_default()
+    );
+}
