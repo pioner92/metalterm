@@ -800,9 +800,14 @@ fn max_rss_bytes() -> u64 {
     if cfg!(target_os = "macos") { raw } else { raw * 1024 }
 }
 
-/// A ceiling, not the exact figure: `Cell` is crate-private, and 24 is comfortably above
-/// what it costs today (20 bytes), which is all a bound needs.
-const CELL_BYTES: usize = 24;
+/// A ceiling, not the exact figure: `Cell` is crate-private, so this cannot be
+/// `size_of::<Cell>()` and has to be kept in step by hand.
+///
+/// **20 since D3 took `birth_ms` out of the cell**, which left it at 16 bytes. It was 24
+/// against a 20-byte cell; leaving it there would have had this file reporting half again
+/// as much memory as the scrollback actually holds, and the whole point of the figure it
+/// prints is to be comparable across a change that moves it.
+const CELL_BYTES: usize = 20;
 
 fn history_bytes(term: &Term) -> usize {
     term.screen().scrollback_cells() * CELL_BYTES + term.screen().mark_storage_bytes()

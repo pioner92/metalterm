@@ -308,7 +308,6 @@ pub(crate) struct Cell {
     pub(crate) fg: u32,
     pub(crate) bg: u32,
     pub(crate) flags: u16,
-    pub(crate) birth_ms: u32,
     /// [`ext_flags`]: the attributes `flags` had no bit left for. Free — it sits in the
     /// padding byte the struct was already carrying.
     pub(crate) ext: u8,
@@ -325,7 +324,6 @@ impl Cell {
             fg,
             bg: 0,
             flags: 0,
-            birth_ms: 0,
             ext: 0,
             written: false,
         }
@@ -345,7 +343,6 @@ impl Cell {
             fg,
             bg: blank.bg,
             flags: blank.flags,
-            birth_ms: 0,
             ext: blank.ext,
             written: true,
         }
@@ -690,6 +687,22 @@ pub struct Screen {
     /// else has to know. Only a wholesale rebuild of the grid — resize, reflow, `clear` —
     /// needs the rows physically in order, and calls [`Self::normalize`] to get it.
     row_map: Vec<u16>,
+    /// When each live cell was last written, indexed exactly like `cells`.
+    ///
+    /// Out of the cell so that a **history** line does not carry it: `HistoryLine.cells` is
+    /// the same `Box<[Cell]>`, and the scrollback is the terminal's memory — 10 000 lines
+    /// against one screen. Four bytes a cell off a 20-byte cell is 20% of it, and the live
+    /// grid pays nothing for the split because this array replaces exactly the space the
+    /// field left: 200x50 is 40 KB either way.
+    ///
+    /// A history line reads back as `0`, which is not a loss of information but the right
+    /// answer: `0` is older than any batch, so `new_rows_ms` can never match it and a row
+    /// that has scrolled off cannot re-animate — which is what the renderer already relies
+    /// on `birth_ms` for. History is settled by definition.
+    ///
+    /// Indexed like `cells` means it travels with them: `side_copy_within` carries it,
+    /// `normalize` permutes it, a resize rebuilds it. The same list B6 had to be taught.
+    birth: Vec<u32>,
 }
 
 impl Screen {
@@ -720,6 +733,7 @@ impl Screen {
             history_joins_screen: true,
             batch_animations: BatchAnimations::default(),
             row_map: (0..rows).collect(),
+            birth: vec![0; count],
         }
     }
 
@@ -760,6 +774,7 @@ impl Screen {
         let mut marks = if self.marks.is_empty() { Vec::new() } else { vec![NO_MARKS; self.marks.len()] };
         let mut links = if self.links.is_empty() { Vec::new() } else { vec![NO_LINK; self.links.len()] };
         // Indexed exactly like `cells`, so they travel with the cell they describe.
+        let mut birth = vec![0u32; self.birth.len()];
         let mut batch_mark = vec![0u32; self.batch_mark.len()];
         let mut deletion_mark = vec![0u32; self.deletion_mark.len()];
         // Where each cell ends up, so the stored indices can follow their content.
@@ -775,6 +790,7 @@ impl Screen {
             if !links.is_empty() {
                 links[to..to + cols].copy_from_slice(&self.links[from..from + cols]);
             }
+            birth[to..to + cols].copy_from_slice(&self.birth[from..from + cols]);
             batch_mark[to..to + cols].copy_from_slice(&self.batch_mark[from..from + cols]);
             deletion_mark[to..to + cols].copy_from_slice(&self.deletion_mark[from..from + cols]);
             for col in 0..cols {
@@ -789,6 +805,7 @@ impl Screen {
         if !links.is_empty() {
             self.links = links;
         }
+        self.birth = birth;
         self.batch_mark = batch_mark;
         self.deletion_mark = deletion_mark;
         for (logical, slot) in self.row_map.iter_mut().enumerate() {
@@ -1109,6 +1126,7 @@ impl Screen {
         self.row_content = next_row_content;
         self.marks = next_marks;
         self.links = next_links;
+        self.birth = vec![0; self.cells.len()];
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
@@ -1298,6 +1316,7 @@ impl Screen {
             self.history.pop_front();
         }
 
+        self.birth = vec![0; self.cells.len()];
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
         self.batch_id = 0;
@@ -1642,6 +1661,25 @@ impl Screen {
 
     /// The cell at a viewport position, reading history for rows scrolled above the
     /// live screen.
+    /// As [`Self::view_cell`], plus when the cell was written.
+    ///
+    /// A history line answers `0` — see [`Self::birth`]: settled by definition, and `0` is
+    /// what stops a scrolled-off row re-animating.
+    fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, u32)> {
+        if col >= self.cols || row > self.rows {
+            return None;
+        }
+        let offset = self.view_offset;
+        if usize::from(row) < offset {
+            let index = self.history.len() - offset + usize::from(row);
+            let line = self.history.get(index)?;
+            return Some((line.cell(col, self.default_fg), line.marks(col), 0));
+        }
+        let live_row = row.checked_sub(offset as u16)?;
+        let index = self.index(col, live_row)?;
+        Some((self.cells[index], self.marks_at(index), self.birth[index]))
+    }
+
     fn view_cell(&self, col: u16, row: u16) -> Option<(Cell, Marks)> {
         // One row past the bottom is addressable: a sub-line scroll offset slides the
         // grid up by part of a cell and needs the row that comes into view underneath.
@@ -1773,6 +1811,7 @@ impl Screen {
         // Cheap where it was not before. Until the row table, every scroll came through
         // here; now only `ICH` and `DCH` do, so this is two `u32` copies of at most one
         // row's width on a path a program takes deliberately.
+        self.birth.copy_within(src.clone(), dst);
         self.batch_mark.copy_within(src.clone(), dst);
         self.deletion_mark.copy_within(src.clone(), dst);
         self.shift_batch_rewrites(src, dst);
@@ -1933,6 +1972,7 @@ impl Screen {
         };
         let bg = self.cells[partner_index].bg;
         self.replace_cell(partner_index, row, Cell::erased(self.default_fg, Blank::bg(bg)));
+        self.birth[partner_index] = 0;
         self.clear_side(partner_index);
     }
 
@@ -1975,10 +2015,10 @@ impl Screen {
                 fg,
                 bg,
                 flags: morph,
-                birth_ms: now_ms,
                 ext: 0,
                 written: true,
             });
+            self.birth[i] = now_ms;
             self.note_rewrite(i, morph);
         }
 
@@ -2049,10 +2089,10 @@ impl Screen {
             fg,
             bg,
             flags: morph | attrs,
-            birth_ms: now_ms,
             ext,
             written: true,
         });
+        self.birth[i] = now_ms;
         self.clear_side(i);
         self.note_rewrite(i, morph);
         self.touch_row(row);
@@ -2123,10 +2163,10 @@ impl Screen {
                 fg,
                 bg,
                 flags: morph | attrs,
-                birth_ms: now_ms,
                 ext,
                 written: true,
             });
+            self.birth[i] = now_ms;
             // `clear_side`, not the two stores open-coded: this function's whole contract
             // is that it is `put_ext` cell for cell, and a second copy of that logic is
             // how the two drift apart. It is two branches and it is not what the run
@@ -2190,6 +2230,7 @@ impl Screen {
             let at = self.row_start(row);
             let end = at + usize::from(self.cols);
             self.cells[at..end].fill(erased);
+            self.birth[at..end].fill(0);
             self.clear_side_range(at..end);
             self.counters.cell_writes += u64::from(self.cols);
             // **A blank is not always empty**, and assuming it was is what the oracle
@@ -2227,6 +2268,7 @@ impl Screen {
                 continue;
             };
             self.replace_cell(i, row, Cell::erased(self.default_fg, blank));
+            self.birth[i] = 0;
             self.clear_side(i);
         }
         if from_col < to {
@@ -2324,6 +2366,7 @@ impl Screen {
             // and its marks with it, which `clear_marks_range` below would then miss.
             let kept_bg = self.cells[start].bg;
             self.cells[start] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
+            self.birth[start] = 0;
             self.counters.cell_writes += 1;
             self.clear_side(start);
         }
@@ -2339,6 +2382,7 @@ impl Screen {
         self.side_copy_within(start..end - n, start + n);
         for i in start..start + n {
             self.cells[i] = Cell::erased(self.default_fg, blank.background_only());
+            self.birth[i] = 0;
             self.counters.cell_writes += 1;
         }
         self.clear_side_range(start..start + n);
@@ -2371,6 +2415,7 @@ impl Screen {
         {
             let kept_bg = self.cells[tail].bg;
             self.cells[tail] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
+            self.birth[tail] = 0;
             self.counters.cell_writes += 1;
             self.clear_side(tail);
         }
@@ -2396,6 +2441,7 @@ impl Screen {
         // to zero underneath them — put the rows back in order first.
         self.normalize();
         self.cells.fill(Cell::blank(self.default_fg));
+        self.birth.fill(0);
         self.row_content.fill(0);
         self.last_content_row = None;
         self.marks.clear();
@@ -2459,7 +2505,7 @@ impl GridSource for Screen {
     }
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
-        let (cell, marks) = self.view_cell(col, row)?;
+        let (cell, marks, birth) = self.view_cell_with_birth(col, row)?;
         // "Nothing here" means no glyph, no background, no decoration, and not a
         // continuation column:
         //
@@ -2476,7 +2522,7 @@ impl GridSource for Screen {
             bg: cell.bg,
             flags: cell.flags,
             ext: cell.ext,
-            birth_ms: cell.birth_ms,
+            birth_ms: birth,
             marks,
         })
     }
@@ -3367,13 +3413,19 @@ mod tests {
         Screen::new(20, 4, FG)
     }
 
-    /// The scrollback is 10 000 lines wide multiplied by this number — a 21st byte is
-    /// 24 after alignment, which is a fifth more memory for two flag bits. `ext` is
-    /// deliberately in the padding the struct already had; anything that pushes past it
-    /// has to go somewhere else instead.
+    /// The scrollback is 10 000 lines wide multiplied by this number — a 17th byte is 20
+    /// after alignment, a quarter more memory. `ext` is deliberately in the padding the
+    /// struct already had; anything that pushes past it has to go somewhere else instead.
+    ///
+    /// **Sixteen since D3, and the four bytes that left were `birth_ms`.** It is a property
+    /// of a *live* cell — when it was last written — and a history line has no use for it:
+    /// settled by definition, and the renderer needs `0` there anyway so a scrolled-off row
+    /// cannot re-animate. It lives in `Screen::birth` now, indexed like `cells`, which costs
+    /// the live grid nothing (the array is exactly the space the field left) and takes 20%
+    /// off the scrollback, which is 10 000 lines against one screen.
     #[test]
-    fn the_cell_stays_twenty_bytes() {
-        assert_eq!(size_of::<Cell>(), 20);
+    fn the_cell_stays_sixteen_bytes() {
+        assert_eq!(size_of::<Cell>(), 16);
         assert_eq!(align_of::<Cell>(), 4);
     }
 
