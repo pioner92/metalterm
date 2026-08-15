@@ -2006,12 +2006,12 @@ impl Screen {
                 ext,
                 written: true,
             });
-            if marked {
-                self.marks[i] = NO_MARKS;
-            }
-            if !self.links.is_empty() {
-                self.links[i] = NO_LINK;
-            }
+            // `clear_side`, not the two stores open-coded: this function's whole contract
+            // is that it is `put_ext` cell for cell, and a second copy of that logic is
+            // how the two drift apart. It is two branches and it is not what the run
+            // saved — the per-column questions this hoists are the row's base address, the
+            // side arrays' existence and the damage flag.
+            self.clear_side(i);
             self.note_rewrite(i, morph);
         }
         self.touch_row(row);
