@@ -3410,6 +3410,44 @@ mod combining_tests {
         assert!(s.mark_storage_bytes() > 0);
     }
 
+    /// Timing probe for the mark cap, not a gate: reading a viewport is the axis the plan
+    /// measures at 2.2 ns/cell, and `SourceCell` carries `Marks` inline, so widening the
+    /// array is the one way this change could cost frame time. Best of N, never the mean —
+    /// the mean measures the machine's other load.
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn probe_viewport_read_cost() {
+        let (cols, rows) = (200u16, 50u16);
+        let mut s = Screen::new(cols, rows, FG);
+        for row in 0..rows {
+            for col in 0..cols {
+                s.put(col, row, 'a', FG, 0, 0, 100);
+            }
+        }
+        let cells = usize::from(cols) * usize::from(rows);
+        let mut best = f64::MAX;
+        for _ in 0..40 {
+            let start = std::time::Instant::now();
+            let mut sink = 0u32;
+            for row in 0..rows {
+                for col in 0..cols {
+                    if let Some(cell) = s.cell(col, row) {
+                        sink = sink.wrapping_add(cell.ch as u32).wrapping_add(cell.fg);
+                    }
+                }
+            }
+            let ns = start.elapsed().as_nanos() as f64 / cells as f64;
+            std::hint::black_box(sink);
+            best = best.min(ns);
+        }
+        eprintln!(
+            "чтение вьюпорта {cols}×{rows}: {best:.2} нс/ячейку, MAX_MARKS = {}, \
+             SourceCell = {} Б",
+            MAX_MARKS,
+            size_of::<crate::SourceCell>()
+        );
+    }
+
     /// What the mark cap costs, in bytes, pinned so a future change to `MAX_MARKS` shows
     /// up as a number rather than as a slow drift.
     ///
