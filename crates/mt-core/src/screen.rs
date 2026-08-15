@@ -1937,6 +1937,86 @@ impl Screen {
         self.touch_row(row);
     }
 
+    /// Writes a run of narrow characters into consecutive columns of one row.
+    ///
+    /// Cell for cell this is exactly [`Self::put_ext`] — the same skip for an unchanged
+    /// cell, the same morph decision, the same deletion note for a blanked character, the
+    /// same side-array clear. What it does not do is ask the same questions once per
+    /// column: the row's base address, whether the side arrays exist, and the row's damage
+    /// flag are settled once for the whole run.
+    ///
+    /// The caller guarantees every character is one column wide and that the run fits
+    /// inside the row, because both are the conditions under which the general path has
+    /// nothing extra to say. Anything else — a wide character, insert mode, an open
+    /// hyperlink, a pending wrap — goes through `put_ext` a character at a time.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_run(
+        &mut self,
+        col: u16,
+        row: u16,
+        chars: &[char],
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        now_ms: u32,
+    ) {
+        debug_assert!(usize::from(col) + chars.len() <= usize::from(self.cols));
+        if row >= self.rows || chars.is_empty() {
+            return;
+        }
+        let attrs = attrs & ATTR_MASK;
+        let base = self.row_start(row) + usize::from(col);
+        let marked = !self.marks.is_empty();
+
+        for (offset, &ch) in chars.iter().enumerate() {
+            let i = base + offset;
+            let old = self.cells[i];
+            // Same test as `put_ext`, and for the same reasons — marks count as content,
+            // and `ext` belongs in it as much as `attrs` do.
+            if old.written
+                && old.ch == ch
+                && old.fg == fg
+                && old.bg == bg
+                && (old.flags & ATTR_MASK) == attrs
+                && old.ext == ext
+                && (!marked || self.marks[i] == NO_MARKS)
+            {
+                continue;
+            }
+
+            let column = col + offset as u16;
+            // A narrow character landing on either half of a pair destroys the pair, and
+            // the partner can sit outside this run — so this is the one thing here that
+            // cannot be hoisted or skipped.
+            if old.flags & (flags::WIDE | flags::WIDE_TRAIL) != 0 {
+                self.break_pair(column, row);
+            }
+
+            let morph = self.morph_flags(&old, ch);
+            if ch == ' ' {
+                self.note_deletion(column, row, false);
+            }
+            self.replace_cell(i, row, Cell {
+                ch,
+                fg,
+                bg,
+                flags: morph | attrs,
+                birth_ms: now_ms,
+                ext,
+                written: true,
+            });
+            if marked {
+                self.marks[i] = NO_MARKS;
+            }
+            if !self.links.is_empty() {
+                self.links[i] = NO_LINK;
+            }
+            self.note_rewrite(i, morph);
+        }
+        self.touch_row(row);
+    }
+
     /// Which animation a write earns, given what was there before.
     fn morph_flags(&self, old: &Cell, ch: char) -> u16 {
         if self.mode == ScreenMode::Alternate {

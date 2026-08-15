@@ -39,12 +39,12 @@
 //!
 //! Where the time went, and where it goes now — 200x50, M3 Max, release:
 //!
-//! | | before, ms of 110 | after, ms of 21 |
+//! | | before, ms of 110 | after, ms of 17 |
 //! | --- | --- | --- |
-//! | 25 000 line feeds | 89.6 (**84%**) | 8.2 (38%) |
-//! | printing 1 045 000 chars | 13.7 (13%) | 11.9 (**56%**) |
-//! | the parser itself | ~2 (2%) | ~1.2 (6%) |
-//! | whole stream | **10.0 MB/s** | **51.1 MB/s** |
+//! | 25 000 line feeds | 89.6 (**84%**) | 7.9 (46%) |
+//! | printing 1 045 000 chars | 13.7 (13%) | 8.5 (50%) |
+//! | the parser itself | ~2 (2%) | ~0.7 (4%) |
+//! | whole stream | **10.3 MB/s** | **63.3 MB/s** |
 //!
 //! A line feed cost **~3.7 µs** because a full-screen scroll moved the grid: 49 rows x 200
 //! cells x 20 B = 196 KB per feed, 4.9 GB over the corpus. `bare copy` below is the control
@@ -56,8 +56,15 @@
 //! a feed is now 328 ns against a bare copy's 3300.
 //!
 //! Blanking the row the scroll exposes then became the cost, at ~2.7 ns per column, and that
-//! is the whole-row fast path in `erase_cells_inner`. Printing is what is left, and it is
-//! what D1 turned out to actually mean.
+//! is the whole-row fast path in `erase_cells_inner`. Printing was then what was left, and
+//! that is what D1 turned out to actually mean: a printable run collected and written in one
+//! pass (`TermState::print_run` → `Screen::put_run`) rather than a character at a time,
+//! 11.4 → 8.1 ns a character.
+//!
+//! 8.1 ns is not an arbitrary stopping point — it is the floor an ablation measured before
+//! the change, by cutting `put_ext` down to a bare cell store and finding printing still cost
+//! 8.1 ns. What is left per character is reading the old cell, comparing it, and writing the
+//! new one. Going below it means changing what a cell costs, not how it is reached.
 //!
 //! Keep both tests honest about each other: they are serialised through `STAND`, because two
 //! timing tests running on the same cores measure the other one as well as themselves.

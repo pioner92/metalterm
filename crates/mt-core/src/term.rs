@@ -23,6 +23,14 @@ use crate::width::char_width;
 /// A transparent background means "the grid clear already painted this".
 const DEFAULT_BG: u32 = 0;
 
+/// How many characters a printable run may collect before it is written out anyway.
+///
+/// A bound on memory, not on correctness — see [`TermState::print_run`]. Twenty rows of a
+/// wide terminal, which is far past the length at which the per-run work has paid for
+/// itself, so the cap costs throughput nothing and stops a program that never sends a
+/// control byte from buying a `char` for every byte it prints.
+const PRINT_RUN_CAP: usize = 4096;
+
 /// Decodes standard base64, rejecting anything malformed rather than guessing.
 ///
 /// Written out rather than pulled in: it is twenty lines, it is on the path of data an
@@ -295,6 +303,20 @@ pub struct TermState {
     /// restored by DECSC/DECRC and copied to the alternate screen, and a link is a
     /// property of the text being written, not of the SGR state a program stashes.
     pub link_id: LinkId,
+    /// Printable characters seen since the last thing that was not one.
+    ///
+    /// D1. `vte` hands the terminal one `print` call per character, and the per-character
+    /// work above the cell write — resolving the pen, reading the charset, the wrap test —
+    /// is the same answer every time inside a run. Buffering the run lets it be computed
+    /// once. Measured floor before this: 11.4 ns a character, of which only 3.3 is the
+    /// cell write's own bookkeeping.
+    ///
+    /// **The buffer is only ever non-empty inside [`Term::advance`].** Every `Perform`
+    /// method that is not `print` flushes it first, and `advance` flushes before it
+    /// returns, so nothing outside can observe a terminal with text still pending. A
+    /// missed flush point shows up as text in the wrong order, which is what the oracle's
+    /// 2000-seed sweep is for.
+    print_run: Vec<char>,
     pub bracketed_paste: bool,
     /// DECCKM: cursor keys use SS3 instead of CSI while set.
     pub application_cursor: bool,
@@ -379,6 +401,7 @@ impl TermState {
             edit_line_revision: 0,
             links: LinkTable::default(),
             link_id: NO_LINK,
+            print_run: Vec::new(),
             bracketed_paste: false,
             application_cursor: false,
             insert_mode: false,
@@ -842,6 +865,102 @@ impl TermState {
         } else {
             (((u32::from(col) - 1) / 8) * 8) as u16
         }
+    }
+
+    /// Writes the buffered printable run and empties the buffer.
+    ///
+    /// The body is what `Perform::print` used to do per character, with everything that
+    /// cannot change inside a run lifted out of the loop: the charset in effect, and the
+    /// pen's resolved colours, write attributes and extended flags. None of those can move
+    /// while a run is being collected, because every sequence that would move them —
+    /// `SGR`, `SCS`, `SO`/`SI` — arrives through a `Perform` method that flushes first.
+    ///
+    /// `mem::take` rather than a clone or an index loop: it costs no allocation, it ends
+    /// the borrow of `self` that iterating the field would hold, and putting the buffer
+    /// back at the end keeps its capacity for the next run.
+    fn flush_print_run(&mut self) {
+        if self.print_run.is_empty() {
+            return;
+        }
+        let run = std::mem::take(&mut self.print_run);
+
+        // Whichever of G0/G1 `shifted_out` currently has GL pointed at (G0 unless an
+        // `SO` has shifted it), if SCS named *that* one the DEC line-drawing set, an
+        // ASCII byte in its range draws a box-drawing glyph instead of the letter.
+        // GL is G0 with no shift needed — the reason `smacs=\E(0` alone works without
+        // ever sending `SO` — so this cannot just gate on `shifted_out` being true.
+        let dec_graphics = if self.shifted_out {
+            self.g1_is_dec_graphics
+        } else {
+            self.g0_is_dec_graphics
+        };
+
+        // The pen cannot move inside a run, so its answers are taken once. This is the
+        // whole point of collecting the run: `print_char` asked all of these per character.
+        let (fg, bg) = self.pen.resolved(&self.theme);
+        let attrs = self.pen.write_attrs();
+        let ext = self.pen.ext;
+        // What makes a character ordinary enough for the bulk path. Insert mode shifts the
+        // row per character, an open hyperlink has to be stamped onto each cell, and the
+        // line-drawing set replaces the character — all three are rare and all three are
+        // left to the path that has always handled them.
+        let plain_state = !self.insert_mode && self.link_id == NO_LINK && !dec_graphics;
+
+        let mut i = 0;
+        while i < run.len() {
+            // The width test comes before anything else touches the cursor. A combining
+            // mark arriving on a column with a deferred wrap attaches to the cell that is
+            // already there, so flushing the wrap first would carry it onto the next row —
+            // which is exactly what `a_mark_on_the_last_column_attaches_before_the_pending_wrap`
+            // caught here.
+            if plain_state && char_width(run[i]) == 1 {
+                self.flush_wrap();
+                let room = usize::from(self.cols().saturating_sub(self.col));
+                let span = run[i..]
+                    .iter()
+                    .take(room)
+                    .take_while(|&&c| char_width(c) == 1)
+                    .count();
+                if span > 0 {
+                    let (col, row, now) = (self.col, self.row, self.now_ms);
+                    self.screen
+                        .put_run(col, row, &run[i..i + span], fg, bg, attrs, ext, now);
+                    // The same arithmetic the per-character path does on its last write:
+                    // a run that stops short simply advances, a run that reaches the last
+                    // column leaves the cursor on it with the wrap deferred.
+                    if span < room {
+                        self.col += span as u16;
+                    } else {
+                        self.col = self.cols().saturating_sub(1);
+                        self.wrap_pending = self.autowrap;
+                    }
+                    self.last_printed = Some(run[i + span - 1]);
+                    i += span;
+                    continue;
+                }
+            }
+
+            let c = run[i];
+            i += 1;
+            // A combining mark claims no column. Writing one into its own cell is what
+            // pushes the remainder of an accented line one column right of where the
+            // program that drew it believes it is. Checked on the untranslated codepoint —
+            // DEC special graphics only remaps printable ASCII, so this can never disagree
+            // with the translated form.
+            if char_width(c) == 0 {
+                self.add_combining(c);
+                continue;
+            }
+            let c = if dec_graphics {
+                dec_special_graphics(c).unwrap_or(c)
+            } else {
+                c
+            };
+            self.print_char(c);
+        }
+
+        self.print_run = run;
+        self.print_run.clear();
     }
 
     /// Places one printable, already-charset-translated character at the cursor and
@@ -1478,40 +1597,23 @@ impl TermState {
 struct Performer<'a>(&'a mut TermState);
 
 impl Perform for Performer<'_> {
+    /// Collects only. The write happens in [`TermState::flush_print_run`].
+    ///
+    /// The cap is memory, not correctness: a program emitting a megabyte of unbroken text
+    /// would otherwise buy a megabyte of `char` before anything was drawn. Four thousand
+    /// is twenty rows of a wide terminal — far past the point where the per-run work has
+    /// been amortised, and it costs one flush.
     fn print(&mut self, c: char) {
         let t = &mut *self.0;
-
-        // A combining mark claims no column. Writing one into its own cell is what
-        // pushes the remainder of an accented line one column right of where the
-        // program that drew it believes it is. Checked on the untranslated codepoint —
-        // DEC special graphics only remaps printable ASCII, so this can never disagree
-        // with the translated form.
-        if char_width(c) == 0 {
-            t.add_combining(c);
-            return;
+        t.print_run.push(c);
+        if t.print_run.len() >= PRINT_RUN_CAP {
+            t.flush_print_run();
         }
-
-        // Whichever of G0/G1 `shifted_out` currently has GL pointed at (G0 unless an
-        // `SO` has shifted it), if SCS named *that* one the DEC line-drawing set, an
-        // ASCII byte in its range draws a box-drawing glyph instead of the letter.
-        // GL is G0 with no shift needed — the reason `smacs=\E(0` alone works without
-        // ever sending `SO` — so this cannot just gate on `shifted_out` being true.
-        let active_is_dec_graphics = if t.shifted_out {
-            t.g1_is_dec_graphics
-        } else {
-            t.g0_is_dec_graphics
-        };
-        let c = if active_is_dec_graphics {
-            dec_special_graphics(c).unwrap_or(c)
-        } else {
-            c
-        };
-
-        t.print_char(c);
     }
 
     fn execute(&mut self, byte: u8) {
         let t = &mut *self.0;
+        t.flush_print_run();
         match byte {
             b'\n' | 0x0b | 0x0c => {
                 // A control character cancels deferred autowrap. Flushing it first and
@@ -1585,6 +1687,7 @@ impl Perform for Performer<'_> {
     /// so it cannot be classified at all and must not be guessed at.
     fn hook(&mut self, _params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let t = &mut *self.0;
+        t.flush_print_run();
         // Cleared on open, not only on close. A program that opens a DCS and never
         // terminates it never reaches `unhook`, and its bytes would otherwise still be
         // sitting here to prepend themselves onto the next, well-formed request.
@@ -1604,6 +1707,7 @@ impl Perform for Performer<'_> {
     /// sixel frame or a tmux passthrough is consumed here at zero cost and never stored.
     fn put(&mut self, byte: u8) {
         let t = &mut *self.0;
+        t.flush_print_run();
         if !matches!(t.dcs, Some(Dcs::GetTcap | Dcs::Rqss)) {
             return;
         }
@@ -1620,11 +1724,13 @@ impl Perform for Performer<'_> {
     }
 
     fn unhook(&mut self) {
+        self.0.flush_print_run();
         self.0.finish_dcs();
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         let t = &mut *self.0;
+        t.flush_print_run();
         // `vte` marks a CSI ignored after a malformed/overlong parameter or
         // intermediate run. Guessing from the final byte in that state turns broken or
         // unsupported protocol probes into real screen mutations, so the parser's
@@ -2118,6 +2224,7 @@ impl Perform for Performer<'_> {
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         let t = &mut *self.0;
+        t.flush_print_run();
         if ignore {
             return;
         }
@@ -2224,6 +2331,7 @@ impl Perform for Performer<'_> {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         let t = &mut *self.0;
+        t.flush_print_run();
         let Some(kind) = params.first() else { return };
         match *kind {
             b"0" | b"1" | b"2" => {
@@ -2416,6 +2524,10 @@ impl Term {
         self.state.now_ms = now_ms;
         let mut performer = Performer(&mut self.state);
         self.parser.advance(&mut performer, bytes);
+        // The run the stream ended on. Nothing outside `advance` may see text still
+        // pending, and a batch boundary is not a sequence, so `Perform` never hears about
+        // it — this is the one flush point that is not one of its methods.
+        self.state.flush_print_run();
         // Once per batch, not once per scrolled line — see `trim_objects`.
         self.trim_objects();
         // Once per batch as well, and for the same reason. The cursor ends a batch at or
@@ -3879,6 +3991,58 @@ mod tests {
 
     fn term(cols: u16, rows: u16) -> Term {
         Term::new(cols, rows)
+    }
+
+    /// Every way out of a printable run, each checked to have taken the run with it.
+    ///
+    /// D1 collects printed characters and writes them in one pass, which is only correct
+    /// if every `Perform` method that is not `print` empties the buffer before it does
+    /// anything. There are seven of them plus the end of `advance`, and a missed one does
+    /// not crash — it silently reorders, applying a sequence to the screen as it was
+    /// before the text that preceded it. Each case below is built so that order is the
+    /// only thing it can be measuring.
+    #[test]
+    fn a_printable_run_is_written_before_anything_that_is_not_one() {
+        // `execute` — the run has to land before the line feed moves off it.
+        let mut t = term(20, 4);
+        t.advance(b"abc\r\ndef", 0);
+        assert_eq!(line(&t, 0), "abc", "execute");
+        assert_eq!(line(&t, 1), "def", "execute");
+
+        // `csi_dispatch` — an erase applied to a screen that has not seen the text yet
+        // would leave all six characters standing.
+        let mut t = term(20, 4);
+        t.advance(b"abcdef\x1b[3D\x1b[K", 0);
+        assert_eq!(line(&t, 0), "abc", "csi_dispatch");
+
+        // `esc_dispatch` — DECSC saves a cursor that must already be past the text.
+        let mut t = term(20, 4);
+        t.advance(b"abc\x1b7\r\nxyz\x1b8Q", 0);
+        assert_eq!(line(&t, 0), "abcQ", "esc_dispatch");
+
+        // `osc_dispatch` — the title carries no screen change, so what is asserted is that
+        // the text either side of it is not reordered across it.
+        let mut t = term(20, 4);
+        t.advance(b"abc\x1b]0;title\x07def", 0);
+        assert_eq!(line(&t, 0), "abcdef", "osc_dispatch");
+
+        // `hook` / `put` / `unhook` — a DCS between two runs, same question.
+        let mut t = term(20, 4);
+        t.advance(b"abc\x1bP0;1|junk\x1b\\def", 0);
+        assert_eq!(line(&t, 0), "abcdef", "dcs");
+
+        // The end of `advance`, which is not a `Perform` method at all: a run that the
+        // stream simply stopped on has to be on the screen when `advance` returns.
+        let mut t = term(20, 4);
+        t.advance(b"abc", 0);
+        assert_eq!(line(&t, 0), "abc", "end of advance");
+
+        // And a run split across two `advance` calls joins up, since the buffer is emptied
+        // at the boundary rather than carried over it.
+        let mut t = term(20, 4);
+        t.advance(b"ab", 0);
+        t.advance(b"cd", 0);
+        assert_eq!(line(&t, 0), "abcd", "across a batch boundary");
     }
 
     /// The plain text of a row, trailing blanks trimmed.
