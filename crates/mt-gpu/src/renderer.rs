@@ -11503,32 +11503,88 @@ line {line}"));
             eprintln!("the shell produced no scrollback in time; skipping");
             return;
         }
-        let under_caret = |renderer: &Renderer| row_text(renderer, renderer.cursor_cell().1);
-        let above_caret =
-            |renderer: &Renderer| row_text(renderer, renderer.cursor_cell().1.saturating_sub(1));
+        /// Every logical line the viewport holds — the rows an autowrap split one across,
+        /// joined back — each with the row it starts on.
+        ///
+        /// **The screen row is the wrong unit here, and CI is what settled that.** With
+        /// the assertion written on rows this failed on the runner `"" vs "…:~ runner$"`:
+        /// that machine's hostname is 61 characters, so its prompt is 72 columns — one row
+        /// at 81 and two at 71. Nothing moved out from under the caret; the line it sits
+        /// on was laid out in a new shape, which is what a rewrap is *for*.
+        ///
+        /// Nor is the caret's own position the unit. A line whose last cell is a blank and
+        /// whose text ends exactly at the new width leaves the caret on the row *after*
+        /// it, and the engines disagree about that: measured on the oracle stand, rio,
+        /// alacritty and qwertty put the caret back at the line's end while wezterm and we
+        /// leave it below (`oracle-divergences.md`, B7). A test of §10 must not be a
+        /// hostage to which of those a shell's prompt happens to trigger.
+        fn logical_lines(renderer: &Renderer) -> Vec<(String, u16)> {
+            let (cols, rows) = (renderer.layout.cols, renderer.layout.rows);
+            let term = renderer.session.as_ref().expect("no session").term();
+            let mut out = Vec::new();
+            let mut row = 0;
+            while row < rows {
+                let start = row;
+                let mut text = String::new();
+                loop {
+                    text.extend((0..cols).map(|col| term.cell(col, row).map_or(' ', |c| c.ch)));
+                    if !term.screen().is_wrapped(row) || row + 1 >= rows {
+                        break;
+                    }
+                    row += 1;
+                }
+                out.push((text.trim_end().to_string(), start));
+                row += 1;
+            }
+            out
+        }
+
+        /// The last two logical lines that hold anything, newest last — `line 120` and the
+        /// prompt. This is what §10's "the row under the caret stays under the caret"
+        /// amounts to once the row is dropped as the unit: the text at the bottom of the
+        /// buffer, in the same order, still one logical line each.
+        fn tail(renderer: &Renderer) -> Vec<String> {
+            let lines = logical_lines(renderer);
+            let mut tail: Vec<String> =
+                lines.iter().filter(|(text, _)| !text.is_empty()).rev().take(2).cloned().map(|(text, _)| text).collect();
+            tail.reverse();
+            tail
+        }
+
+        /// Where the last non-empty logical line begins — the caret must not be dragged
+        /// above it, which is what a reflow losing the cursor looks like.
+        fn last_line_start(renderer: &Renderer) -> u16 {
+            logical_lines(renderer)
+                .iter()
+                .filter(|(text, _)| !text.is_empty())
+                .next_back()
+                .map_or(0, |&(_, start)| start)
+        }
 
         // The prompt back, before anything is read off the screen. The loop above releases
-        // on a line count, which says nothing about the shell having finished — and a
-        // caret parked on a blank row makes both assertions below compare emptiness to
-        // emptiness. Measured, not supposed: under a full-suite run this test failed
-        // `"❯" vs ""` once in seven, having snapshotted the blank row and then found the
-        // prompt on it.
+        // on a line count, which says nothing about the shell having finished — and the
+        // output's own last line is `line 120`, so the prompt arriving is exactly the
+        // moment something else takes that place. Measured, not supposed: under a
+        // full-suite run this test failed `"❯" vs ""` once in seven, having snapshotted
+        // the half-drawn bottom and then found the prompt on it.
+        let prompt_back = |renderer: &Renderer| {
+            tail(renderer).last().is_some_and(|line| line != "line 120")
+        };
         for _ in 0..600 {
             now += 0.01;
             renderer.poll_session(now);
-            if !under_caret(&renderer).is_empty() {
+            if prompt_back(&renderer) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if under_caret(&renderer).is_empty() {
+        if !prompt_back(&renderer) {
             eprintln!("the shell did not come back with a prompt in time; skipping");
             return;
         }
 
         let history = renderer.scrollback_lines();
-        let under = under_caret(&renderer);
-        let above = above_caret(&renderer);
+        let bottom = tail(&renderer);
         let rows_before = renderer.layout.rows;
 
         // **Nothing is polled between here and the assertions, and that is load-bearing.**
@@ -11567,14 +11623,13 @@ line {line}"));
             renderer.layout.cols,
         );
         assert_eq!(
-            under_caret(&renderer),
-            under,
-            "the regrid moved the line under the caret — {context}"
+            tail(&renderer),
+            bottom,
+            "the regrid lost or reflowed the two lines at the bottom of the buffer — {context}"
         );
-        assert_eq!(
-            above_caret(&renderer),
-            above,
-            "the regrid reflowed the row above it — {context}"
+        assert!(
+            renderer.cursor_cell().1 >= last_line_start(&renderer),
+            "the regrid left the caret above the last line of the buffer — {context}"
         );
         assert!(
             renderer.cursor_cell().1 < renderer.layout.rows,
