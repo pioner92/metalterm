@@ -668,6 +668,19 @@ pub struct Screen {
     view_offset: usize,
     /// See [`Self::history_joins_screen`].
     history_joins_screen: bool,
+    /// Which physical row of `cells` currently holds logical row 0.
+    ///
+    /// A full-screen scroll is what a terminal spends its life doing, and moving the grid
+    /// for one is what made this the slowest of five parsers: 49 rows × 200 columns × 20 B
+    /// is 196 KB memmoved per line feed, measured at 3.7 µs of which 3.1 µs is already the
+    /// bare `copy_within` running at the machine's 62 GB/s. There is nothing to tune there,
+    /// so the rows are not moved at all — this rotates instead and the cells stay put.
+    ///
+    /// Every other operation is unaffected because they all reach cells through
+    /// [`Self::index`] or [`Self::row_start`]. The two that cannot — a scroll of a *region*,
+    /// whose rows are no longer contiguous once this is non-zero, and any wholesale rebuild
+    /// of the grid — call [`Self::normalize`] first and then run the code they always ran.
+    row_base: u16,
 }
 
 impl Screen {
@@ -697,6 +710,68 @@ impl Screen {
             view_offset: 0,
             history_joins_screen: true,
             batch_animations: BatchAnimations::default(),
+            row_base: 0,
+        }
+    }
+
+    /// Where logical `row` starts in the cell arrays.
+    ///
+    /// The single place the ring is applied. `row` is a logical row of the live screen and
+    /// the caller has already bounded it; `row_base` is always below `rows`, so the wrap is
+    /// one comparison rather than a division.
+    #[inline]
+    fn row_start(&self, row: u16) -> usize {
+        let rows = usize::from(self.rows);
+        let physical = usize::from(row) + usize::from(self.row_base);
+        let physical = if physical >= rows { physical - rows } else { physical };
+        physical * usize::from(self.cols)
+    }
+
+    /// Puts logical row 0 back at physical row 0, so code that needs the rows contiguous
+    /// can have them.
+    ///
+    /// Costs one rotation of the grid — exactly what a scroll used to cost every time. The
+    /// callers are the operations that were never on the hot path: a scroll of a region, a
+    /// resize, a reflow. `rotate_left` allocates nothing.
+    fn normalize(&mut self) {
+        if self.row_base == 0 {
+            return;
+        }
+        let at = usize::from(self.row_base) * usize::from(self.cols);
+        self.cells.rotate_left(at);
+        if !self.marks.is_empty() {
+            self.marks.rotate_left(at);
+        }
+        if !self.links.is_empty() {
+            self.links.rotate_left(at);
+        }
+        // Indexed exactly like `cells`, so they travel with the cell they describe.
+        self.batch_mark.rotate_left(at);
+        self.deletion_mark.rotate_left(at);
+        self.row_base = 0;
+        // Everything holding a cell index is stale now, and there are exactly two such
+        // things — the rest is either a parallel array rotated above or logical (row, col).
+        //
+        // `deletion_candidates` carries the row it belongs to, so it can be recomputed.
+        let cols = usize::from(self.cols);
+        for candidate in &mut self.deletion_candidates {
+            candidate.index =
+                usize::from(candidate.deletion.row) * cols + usize::from(candidate.deletion.col);
+        }
+        // `batch_rewrites` carries nothing but the index, so it is shifted the way the
+        // rotation shifted the cells: what sat at `i` now sits at `i - at`, wrapping.
+        //
+        // **This corrects the rotation and nothing more.** The stored indices are stale
+        // after *any* movement of cells, and the movers that were here before the ring —
+        // a region scroll, `scroll_down`, `insert_cells`, `delete_cells` — never shifted
+        // them either, so a caller that normalises and then moves the grid is left as
+        // wrong as it always was. The defect is real and reproduced, in the ignored
+        // `a_repaint_revoked_across_a_ring_turn_lands_on_the_right_cells`; fixing it is
+        // stream B's, not this change's. What this loop buys is that the ring does not
+        // add a *new* way to get there.
+        let len = self.cells.len();
+        for rewrite in &mut self.batch_rewrites {
+            *rewrite = ((*rewrite as usize + len - at) % len) as u32;
         }
     }
 
@@ -813,7 +888,15 @@ impl Screen {
         if n == 0 || self.deletion_candidates.is_empty() {
             return;
         }
+        // Read out before the closure borrows `self`. The ring has to be applied here too:
+        // the stored index is physical, and after a rotation the same logical row lives
+        // somewhere else in the array.
         let cols = usize::from(self.cols);
+        let (rows, base) = (usize::from(self.rows), usize::from(self.row_base));
+        let row_start = |row: u16| {
+            let physical = usize::from(row) + base;
+            (if physical >= rows { physical - rows } else { physical }) * cols
+        };
         self.deletion_candidates.retain_mut(|candidate| {
             let row = candidate.deletion.row;
             if row < top || row > bottom {
@@ -835,7 +918,7 @@ impl Screen {
                 row.saturating_add(n)
             };
             candidate.deletion.row = moved;
-            candidate.index = usize::from(moved) * cols + usize::from(candidate.deletion.col);
+            candidate.index = row_start(moved) + usize::from(candidate.deletion.col);
             true
         });
     }
@@ -923,6 +1006,9 @@ impl Screen {
         if (cols, rows) == (self.cols, self.rows) && drop_top == 0 {
             return;
         }
+        // Rebuilds the arrays row by row against the old geometry, so the old geometry has
+        // to be the plain one. Also leaves `row_base` at zero, which the new grid needs.
+        self.normalize();
         let count = usize::from(cols) * usize::from(rows);
         let mut next = vec![Cell::blank(self.default_fg); count];
         let mut next_row_content = vec![0u16; usize::from(rows)];
@@ -998,6 +1084,9 @@ impl Screen {
         first_line: u64,
     ) -> Reflowed {
         let (cols, rows) = (cols.max(1), rows.max(1));
+        // Rewraps the whole buffer and lays it back down against a new geometry; the ring
+        // has no meaning across that, and the rows it writes back start at logical zero.
+        self.normalize();
         let live_used = self.content_rows();
         let history_len = self.history.len();
 
@@ -1038,7 +1127,7 @@ impl Screen {
         }
         let stride = usize::from(self.cols);
         for row in 0..live_used {
-            let at = usize::from(row) * stride;
+            let at = self.row_start(row);
             sources.push(SourceRow {
                 cells: &self.cells[at..at + stride],
                 marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
@@ -1177,7 +1266,7 @@ impl Screen {
     /// Lays one rewrapped row into the live grid.
     fn write_reflowed_row(&mut self, row: u16, source: &OutRow) {
         let stride = usize::from(self.cols);
-        let at = usize::from(row) * stride;
+        let at = self.row_start(row);
         let count = source.cells.len().min(stride);
         self.cells[at..at + count].copy_from_slice(&source.cells[..count]);
         if let Some(marks) = &source.marks {
@@ -1206,8 +1295,7 @@ impl Screen {
     }
 
     fn index(&self, col: u16, row: u16) -> Option<usize> {
-        (col < self.cols && row < self.rows)
-            .then(|| usize::from(row) * usize::from(self.cols) + usize::from(col))
+        (col < self.cols && row < self.rows).then(|| self.row_start(row) + usize::from(col))
     }
 
     #[inline]
@@ -1266,7 +1354,7 @@ impl Screen {
             return;
         }
         let cols = usize::from(self.cols);
-        let start = usize::from(row) * cols;
+        let start = self.row_start(row);
         let count = self.cells[start..start + cols]
             .iter()
             .filter(|cell| cell.occupies_row())
@@ -1324,7 +1412,7 @@ impl Screen {
             return None;
         }
         let stride = usize::from(self.cols);
-        let at = row * stride;
+        let at = self.row_start(row as u16);
         Some(LineRef {
             cells: &self.cells[at..at + stride],
             marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
@@ -1440,7 +1528,7 @@ impl Screen {
         if self.mode == ScreenMode::Alternate || self.history_limit == 0 {
             return;
         }
-        let base = usize::from(row) * usize::from(self.cols);
+        let base = self.row_start(row);
         let full = &self.cells[base..base + usize::from(self.cols)];
         // A cell is worth keeping if it draws anything: a character, a background, or a
         // decoration. `written` is not enough — an erased cell is written but blank.
@@ -1919,27 +2007,51 @@ impl Screen {
         if n == 0 || top > bottom || bottom >= self.rows {
             return;
         }
-        let cols = usize::from(self.cols);
         let height = bottom - top + 1;
         let n = n.min(height);
         // Only a scroll of the whole screen makes history. A scroll inside a region is
         // an application moving its own content around.
-        if top == 0 && bottom == self.rows - 1 {
+        let whole_screen = top == 0 && bottom == self.rows - 1;
+        if whole_screen {
             for row in 0..n {
                 self.push_history(row);
             }
         }
-        self.shift_deletion_candidates(top, bottom, n, true);
         let moved = height - n;
-        let dst = usize::from(top) * cols;
-        let src = usize::from(top + n) * cols;
-        let moved_cells = usize::from(moved) * cols;
-        self.cells.copy_within(src..src + moved_cells, dst);
-        self.side_copy_within(src..src + moved_cells, dst);
-        let row_src = usize::from(top + n);
-        let row_end = usize::from(bottom) + 1;
-        self.row_content.copy_within(row_src..row_end, usize::from(top));
-        self.wrapped.copy_within(row_src..row_end, usize::from(top));
+        if whole_screen {
+            // The ring. Nothing in the grid moves: the rows that were at the top are now
+            // the rows at the bottom, and blanking those is the only cell traffic a line
+            // feed costs. This is the whole of the 3.7 µs → ~80 ns.
+            self.row_base =
+                ((usize::from(self.row_base) + usize::from(n)) % usize::from(self.rows)) as u16;
+            self.shift_deletion_candidates(top, bottom, n, true);
+            // **Rotated, not copied, and the difference is not cosmetic.** The move below
+            // leaves the bottom `n` entries stale, and they are *right* stale: the cells
+            // there are a duplicate of what was copied away, so their counts still describe
+            // them and the erase decrements from a true figure. Under the ring those rows
+            // hold the rows that came round from the top instead, whose counts are the
+            // first `n` entries — leaving the old tail there makes `replace_cell` decrement
+            // a count belonging to some other row, which is the `*count > 0` assertion
+            // firing in 26 tests. `rotate_left` puts each count under its own cells.
+            self.row_content.rotate_left(usize::from(n));
+            self.wrapped.rotate_left(usize::from(n));
+        } else {
+            // A region's rows are not contiguous while the ring is turned, and this is not
+            // a path worth a second implementation: put the grid back in order and run the
+            // move that has always been here.
+            self.normalize();
+            self.shift_deletion_candidates(top, bottom, n, true);
+            let cols = usize::from(self.cols);
+            let dst = usize::from(top) * cols;
+            let src = usize::from(top + n) * cols;
+            let moved_cells = usize::from(moved) * cols;
+            self.cells.copy_within(src..src + moved_cells, dst);
+            self.side_copy_within(src..src + moved_cells, dst);
+            let row_src = usize::from(top + n);
+            let row_end = usize::from(bottom) + 1;
+            self.row_content.copy_within(row_src..row_end, usize::from(top));
+            self.wrapped.copy_within(row_src..row_end, usize::from(top));
+        }
         self.touch_rows(top, top + moved);
         for row in top + moved..=bottom {
             self.erase_cells_inner(row, 0, self.cols, blank, false);
@@ -1952,6 +2064,10 @@ impl Screen {
         if n == 0 || top > bottom || bottom >= self.rows {
             return;
         }
+        // No ring path here on purpose. Scrolling down is reverse index and `IL` — a
+        // program moving its own canvas, not the thing a terminal does 25 000 times while
+        // a build runs — so it gets the plain move and the ring is unwound for it.
+        self.normalize();
         let cols = usize::from(self.cols);
         let height = bottom - top + 1;
         let n = n.min(height);
@@ -1981,7 +2097,7 @@ impl Screen {
             return;
         }
         let n = n.min(self.cols - col);
-        let base = usize::from(row) * usize::from(self.cols);
+        let base = self.row_start(row);
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
         // A shift splits at most two pairs, and only ever on a continuation column: the
@@ -2025,7 +2141,7 @@ impl Screen {
             return;
         }
         let n = n.min(self.cols - col);
-        let base = usize::from(row) * usize::from(self.cols);
+        let base = self.row_start(row);
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
         // The same two splits as `insert_cells`, mirrored. The pair straddling `col`
@@ -2065,6 +2181,9 @@ impl Screen {
     }
 
     pub fn clear(&mut self) {
+        // `links` and the batch marks survive a clear, so the ring cannot simply be reset
+        // to zero underneath them — put the rows back in order first.
+        self.normalize();
         self.cells.fill(Cell::blank(self.default_fg));
         self.row_content.fill(0);
         self.last_content_row = None;
@@ -2176,18 +2295,34 @@ mod scrollback_tests {
         }
     }
 
+    /// One row's cells, addressed the way the screen itself addresses them.
+    ///
+    /// Chunking `cells` in storage order is a different question once the ring is turned:
+    /// physical row 0 holds whichever logical row `row_base` names. The check below is the
+    /// same check — `row_content[r]` against the cells actually on row `r` — asked of the
+    /// right cells; reading storage order instead reports a scrolled screen's rows shuffled.
+    fn row_cells(s: &Screen, row: u16) -> &[Cell] {
+        let at = s.row_start(row);
+        &s.cells[at..at + usize::from(s.cols)]
+    }
+
     fn scanned_content_rows(s: &Screen) -> u16 {
-        s.cells
-            .chunks(usize::from(s.cols))
-            .rposition(|row| row.iter().any(|cell| cell.occupies_row()))
-            .map_or(0, |row| row as u16 + 1)
+        (0..s.rows)
+            .rev()
+            .find(|&row| row_cells(s, row).iter().any(|cell| cell.occupies_row()))
+            .map_or(0, |row| row + 1)
     }
 
     fn assert_content_index(s: &Screen) {
         assert_eq!(s.content_rows(), scanned_content_rows(s));
-        for (row, cells) in s.cells.chunks(usize::from(s.cols)).enumerate() {
-            let expected = cells.iter().filter(|cell| cell.occupies_row()).count() as u16;
-            assert_eq!(s.row_content[row], expected, "bad content count for row {row}");
+        for row in 0..s.rows {
+            let expected =
+                row_cells(s, row).iter().filter(|cell| cell.occupies_row()).count() as u16;
+            assert_eq!(
+                s.row_content[usize::from(row)],
+                expected,
+                "bad content count for row {row}"
+            );
         }
     }
 
@@ -2239,6 +2374,55 @@ mod scrollback_tests {
 
         s.clear();
         assert_content_index(&s);
+    }
+
+    /// The seam the row ring introduces, driven past the point where it wraps.
+    ///
+    /// A full-screen scroll no longer moves the grid — it turns `row_base` — so every row
+    /// of a screen that has scrolled is at a physical address the arithmetic has to reach
+    /// for. Scrolling three rows more than ten times takes the base round the array three
+    /// times, which is the case a mapping that forgot to wrap gets wrong and a single
+    /// scroll does not. The last two assertions are the other half: a region scroll and a
+    /// resize both unwind the ring, and a screen that unwound it wrongly reads scrambled
+    /// rather than empty.
+    #[test]
+    fn the_row_ring_survives_more_scrolls_than_the_screen_is_tall() {
+        let mut s = screen();
+        for i in 0..10 {
+            s.write_row(2, &format!("line{i}"), 100);
+            s.scroll_up(0, 2, 1, Blank::NONE);
+        }
+
+        // Two blanks — the rows the screen started with — then everything that scrolled off.
+        assert_eq!(s.scrollback_len(), 10);
+        for i in 0..8 {
+            let stored = s.line(i + 2).expect("history line");
+            let text: String = stored.cells.iter().map(|c| c.ch).collect();
+            assert_eq!(text.trim_end(), format!("line{i}"), "history line {i}");
+        }
+        assert_eq!(line(&s, 0), "line8");
+        assert_eq!(line(&s, 1), "line9");
+        assert_eq!(line(&s, 2), "");
+        assert_eq!(s.content_rows(), 2);
+        assert_content_index(&s);
+
+        // A region scroll takes the normalising path. The rows it leaves behind must be the
+        // same rows, in the same order.
+        s.scroll_up(0, 1, 1, Blank::NONE);
+        assert_eq!(line(&s, 0), "line9");
+        assert_eq!(line(&s, 1), "");
+        assert_eq!(s.scrollback_len(), 10, "a region scroll makes no history");
+        assert_content_index(&s);
+
+        // And so does a resize, from a base this test has already turned.
+        for i in 0..4 {
+            s.write_row(2, &format!("more{i}"), 100);
+            s.scroll_up(0, 2, 1, Blank::NONE);
+        }
+        s.resize(10, 3);
+        assert_content_index(&s);
+        assert_eq!(line(&s, 0), "more2");
+        assert_eq!(line(&s, 1), "more3");
     }
 
     #[test]
@@ -3232,6 +3416,53 @@ mod repaint_tests {
         }
         assert!(s.finish_batch(), "80 of 200 cells should be a repaint");
         assert_eq!(animated(&s, 0, 0), 0);
+    }
+
+    /// **A defect this suite did not have a reproduction for, and it predates the row ring.**
+    ///
+    /// `batch_rewrites` stores absolute cell indices, and every mover of cells — a region
+    /// scroll, `scroll_down`, `insert_cells`, `delete_cells` — `copy_within`s the grid
+    /// without shifting them, the way `shift_deletion_candidates` shifts its own. So
+    /// `finish_batch` writes its revocation through stale indices: cells that were not
+    /// rewritten lose their animation and the rewritten ones keep theirs. vim prints and
+    /// inserts lines all day, so this is not a corner.
+    ///
+    /// Measured to predate the ring rather than argued: with `row_base` at zero `normalize`
+    /// returns immediately and the code that runs here is master's, byte for byte — and it
+    /// fails the same way. Nothing else reaches it, because the oracle does not compare
+    /// animation flags and no other batch in this file spans a scroll.
+    ///
+    /// Ignored rather than deleted: it is the reproduction whoever fixes this wants, and
+    /// `cargo xtask gate` counts an ignored test as `INCOMPLETE` rather than as a pass.
+    #[test]
+    #[ignore = "records a defect that predates the row ring: batch_rewrites is not shifted \
+                when cells move — see the hardening plan, stream B"]
+    fn a_repaint_revoked_across_a_ring_turn_lands_on_the_right_cells() {
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for row in 0..4 {
+            s.write_row(row, "cccccccccccccccccccc", 5000);
+        }
+        // Turns the ring: the cells stay put and the rows move around them.
+        s.scroll_up(0, 9, 1, Blank::NONE);
+        // Unwinds it, moving every cell out from under the indices recorded above.
+        s.scroll_down(0, 4, 1, Blank::NONE);
+
+        assert!(s.finish_batch(), "well past the 50-cell threshold");
+        for row in 0..10 {
+            for col in 0..20 {
+                assert_eq!(
+                    animated(&s, col, row) & (flags::MORPH_SHORT | flags::FLASH),
+                    0,
+                    "cell ({col},{row}) kept a rewrite animation the repaint revoked"
+                );
+            }
+        }
     }
 
     #[test]
