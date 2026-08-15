@@ -40,6 +40,21 @@ pub struct CommandBlock {
     pub exit_code: Option<i32>,
 }
 
+impl SemanticPoint {
+    /// The later of two points, ordered by line then column.
+    ///
+    /// Not `Ord`: `SemanticPoint` is a coordinate, and a general ordering on it would
+    /// invite comparisons between points on different screens, where the answer is
+    /// meaningless. This is only ever used to hold one block's markers in sequence.
+    fn max_of(self, other: Self) -> Self {
+        if (other.line, other.col) > (self.line, self.col) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 impl CommandBlock {
     pub fn duration_ms(&self) -> Option<u32> {
         Some(self.finished_ms?.wrapping_sub(self.started_ms?))
@@ -47,6 +62,28 @@ impl CommandBlock {
 
     pub fn is_complete(&self) -> bool {
         self.finished_at.is_some()
+    }
+
+    /// The furthest point this block has reached so far.
+    ///
+    /// A9: the OSC 133 markers are a sequence — prompt, input, output, finished — so within
+    /// one block their points cannot run backwards. The shell reports each one wherever the
+    /// cursor happens to be, and a program that repaints upwards before the shell says the
+    /// command is done puts `D` above `C`. Nothing in the spec licenses that, and neither
+    /// reference engine can be asked: `rio` has no such markers and `wezterm`'s default is
+    /// indistinguishable from the marked state (A6). So the specification is the witness,
+    /// and this is the floor every later marker is held to.
+    fn furthest(&self) -> SemanticPoint {
+        [self.input_start, self.output_start, self.finished_at]
+            .into_iter()
+            .flatten()
+            .fold(self.prompt_start, |best, p| {
+                if (p.line, p.col) > (best.line, best.col) {
+                    p
+                } else {
+                    best
+                }
+            })
     }
 }
 
@@ -111,6 +148,7 @@ impl SemanticTracker {
             b'A' => self.prompt(point),
             b'B' => {
                 let block = self.current_or_insert(point);
+                let point = block.furthest().max_of(point);
                 // First `B` of a block wins. A prompt gets redrawn — zsh's syntax
                 // highlighting and autosuggestions repaint the line on every keystroke,
                 // and a redraw re-expands `PROMPT` and re-emits whatever it carries. Let
@@ -122,6 +160,7 @@ impl SemanticTracker {
             }
             b'C' => {
                 let block = self.current_or_insert(point);
+                let point = block.furthest().max_of(point);
                 let first_output = block.output_start.is_none();
                 block.output_start = Some(point);
                 block.started_ms.get_or_insert(now_ms);
@@ -136,6 +175,7 @@ impl SemanticTracker {
             }
             b'D' => {
                 let block = self.current_or_insert(point);
+                let point = block.furthest().max_of(point);
                 block.finished_at = Some(point);
                 block.finished_ms = Some(now_ms);
                 block.exit_code = status;
@@ -193,6 +233,46 @@ mod tests {
 
     fn point(line: u64, col: u16) -> SemanticPoint {
         SemanticPoint { line, col }
+    }
+
+    /// A9, the OSC 133 half: the spec is the only witness available for `C`, `D` and block
+    /// boundaries, because neither reference engine models them (A6 — `rio` has no such
+    /// markers, and `wezterm`'s default is indistinguishable from the marked state).
+    ///
+    /// The invariant it gives is an ordering. `A` opens the prompt, `B` ends it and starts
+    /// the input, `C` starts the output, `D` finishes the command — so within one block the
+    /// four points cannot run backwards. A block whose output starts before its input, or
+    /// which finishes at a point above where it began, has an inverted span, and every
+    /// consumer that measures from one to the other reads it as garbage.
+    ///
+    /// Measured before it was asserted, and it does **not** hold today: nothing stops `D`
+    /// from recording wherever the cursor happens to be.
+    #[test]
+    fn a_blocks_points_never_run_backwards() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(10, 0), 100, None);
+        tracker.marker(b'B', point(10, 2), 110, None);
+        tracker.marker(b'C', point(11, 0), 120, None);
+        // A program that moves the cursor up before the shell reports the command done —
+        // a TUI restoring the screen, `tput cuu`, anything that repaints upwards.
+        tracker.marker(b'D', point(3, 0), 130, Some(0));
+
+        let block = tracker.blocks().back().unwrap();
+        let ordered = |a: Option<SemanticPoint>, b: Option<SemanticPoint>| match (a, b) {
+            (Some(first), Some(second)) => (first.line, first.col) <= (second.line, second.col),
+            _ => true,
+        };
+        assert!(
+            ordered(Some(block.prompt_start), block.input_start)
+                && ordered(block.input_start, block.output_start)
+                && ordered(block.output_start, block.finished_at),
+            "a block's points ran backwards: prompt {:?}, input {:?}, output {:?}, \
+             finished {:?}",
+            block.prompt_start,
+            block.input_start,
+            block.output_start,
+            block.finished_at
+        );
     }
 
     /// A redrawn prompt re-emits whatever `PROMPT` carries, so `B` arrives again — with
