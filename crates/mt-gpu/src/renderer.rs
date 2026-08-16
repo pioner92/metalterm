@@ -3976,7 +3976,8 @@ impl Renderer {
         if self.dock_is_input() {
             deletions.clear();
         } else {
-            deletions.retain(|deletion| !self.row_is_hidden(deletion.row));
+            let caret_row = self.session.as_ref().map(|s| s.cursor().1);
+            self.retain_input_deletions(&mut deletions, caret_row);
         }
         // Screen mutations alone never authorize this effect. Match at most one
         // visible deletion to each recent physical Backspace/Forward Delete key.
@@ -4280,6 +4281,25 @@ impl Renderer {
         settled_lines * cell_h
             + f64::from(self.feed_anchor_shift())
             + (self.scroll_shift - self.scroll.feed_offset() * cell_h)
+    }
+
+    /// Where the buffer's first line is drawn **right now**, lift included.
+    ///
+    /// `content_origin` is its settled sibling — the measurement §2 arms itself from, which
+    /// must not be able to see the lift. Anything that has to sit on the text as drawn wants
+    /// this one instead. The three terms are exactly what `build_row_infos_into` put into
+    /// every row's `y`, with the anchor read from `applied_anchor_shift` — what the rows
+    /// were actually built with — rather than recomputed, so this cannot disagree with the
+    /// picture on a frame where the two would differ.
+    ///
+    /// Whole lines are in it as well as pixels: the sparse anchor's history fill moves
+    /// `applied_scroll_lines` while every row keeps its `y`, so a burst that tracked only
+    /// the pixel shift would come loose exactly when the anchor opens.
+    fn feed_origin(&self) -> f64 {
+        let settled_lines = self.applied_scroll_lines as f64 - self.scrollback_lines();
+        settled_lines * self.layout.cell_h
+            + f64::from(self.applied_anchor_shift)
+            + self.scroll_shift
     }
 
     /// Builds the row buffer into `rows`, reusing its allocation.
@@ -6231,7 +6251,8 @@ impl Renderer {
                 self.layout.scale as f32,
                 linear_rgba(self.theme.accent),
                 linear_rgba(self.theme.dim),
-            );
+            )
+            .with_feed_shift(self.decay.feed_shift(self.feed_origin()));
             draw_calls += self.text.encode_decay(&enc, slot, &du);
         }
 
@@ -6490,6 +6511,10 @@ impl Renderer {
                     birth_ms: now_ms,
                     colour,
                     motion_scale: self.motion.scale,
+                    // The dock is measured in the dock's own space, which the feed sliding
+                    // under it does not move.
+                    feed_origin: 0.0,
+                    pinned: true,
                 },
                 // One glyph left, so only a character-scale mode can describe it
                 // (`DECAY.md` §1.1). A row-scale front or collapse would be `n = 1`
@@ -6636,30 +6661,73 @@ impl Renderer {
         );
     }
 
+    /// Keeps only the deletions a Backspace can honestly claim: the ones on the caret's own
+    /// row, and only where a glyph was actually drawn.
+    ///
+    /// A program that draws its own prompt rewrites its whole frame on every keystroke, so
+    /// one batch blanks the caret's cell *and* whatever else the redraw moved. Measured with
+    /// `claude`: a single backspace reported the caret's cell plus fifty cells of a footer
+    /// four rows below it. The permit is spent on `deletions[0]` — whichever the byte stream
+    /// erased first — so with the erased line *above* the input, the user gets a glyph they
+    /// never deleted coming apart above the box they are typing in. That is the 2026-08-16
+    /// report.
+    ///
+    /// The row, not the cell: a delete in the middle of a line leaves the *trailing* cell
+    /// blank while the caret sits where the text closed up, and the trailing cell is where a
+    /// character visibly went away.
+    fn retain_input_deletions(&self, deletions: &mut Vec<Deletion>, caret_row: Option<u16>) {
+        deletions.retain(|deletion| {
+            // Both rows come from the model, so they are compared in the model's own space.
+            // The fold test is the one that needs the viewport's.
+            caret_row == Some(deletion.row)
+                && cursor_view_row(
+                    f64::from(deletion.row),
+                    self.applied_scroll_lines,
+                    self.layout.rows,
+                )
+                .is_some_and(|view_row| !self.row_is_hidden(view_row as u16))
+        });
+    }
+
     fn spawn_decay(&mut self, now: f64, deletions: &[Deletion]) {
         let l = self.layout;
         let time_ms = self.clock.time_ms();
         let scale = l.scale as f32;
+        // Read once for the whole batch: it is the same feed for every deletion in it.
+        let feed_origin = self.feed_origin();
 
         let mut longest = 0.0f32;
         for deletion in deletions {
             let (col, row, ch) = (deletion.col, deletion.row, deletion.ch);
-            if col >= l.cols || row >= l.rows {
+            if col >= l.cols {
                 continue;
             }
+            // The model reports the deletion against the **live screen**; the row buffer is
+            // indexed by viewport row, and the two are the same only when nothing is
+            // scrolled back. §5's sparse anchor makes that an everyday difference rather
+            // than a scrollback-only one: it hands part of the gap to history, which is
+            // `applied_scroll_lines` of view offset with the view still at the live bottom.
+            // Measured under `claude` at 1 or 2 for most of a session — a burst one or two
+            // rows above the character, standing still, on every Backspace. The caret has
+            // always mapped through here; the burst did not.
+            let Some(view_row) = cursor_view_row(f64::from(row), self.applied_scroll_lines, l.rows)
+            else {
+                continue;
+            };
+            let view_row = view_row as u16;
             // A hidden row draws no glyph, so it has none to scatter. Backspacing in the
             // input hit this every time: the row is the live prompt, which the dock has
             // taken over (§6), and the fragments appeared above the dock at the grid's
             // own columns — a glyph coming apart where no glyph had been.
-            if self.row_is_hidden(row) {
+            if self.row_is_hidden(view_row) {
                 continue;
             }
             let (pen_x, bucket) = Atlas::split_pen(l.column_x(col));
             let glyph = self.atlas_mut().index_for(ch, Style::Regular, bucket);
             let row_y = self
                 .rows
-                .get(usize::from(row))
-                .map_or_else(|| l.row_y(row), |info| f64::from(info.y));
+                .get(usize::from(view_row))
+                .map_or_else(|| l.row_y(view_row), |info| f64::from(info.y));
             longest = longest.max(self.decay.spawn_mode(
                 DecaySpawn {
                     origins: DecayOrigins {
@@ -6672,6 +6740,8 @@ impl Renderer {
                     birth_ms: time_ms,
                     colour: linear_rgba(deletion.fg),
                     motion_scale: self.motion.scale,
+                    feed_origin,
+                    pinned: false,
                 },
                 // One glyph left, so only a character-scale mode can describe it
                 // (`DECAY.md` §1.1). A row-scale front or collapse would be `n = 1`
@@ -10295,6 +10365,104 @@ mod tests {
         assert!(
             renderer.decay.live_until > 1.0,
             "the pool was not kept alive"
+        );
+    }
+
+    /// The 2026-08-16 report, as the three things that were wrong with it.
+    ///
+    /// A program drawing its own prompt rewrites its whole frame on every keystroke, so one
+    /// Backspace batch blanks the caret's cell *and* whatever else the redraw moved; the
+    /// permit went to `deletions[0]`, so an erase higher up the screen took it. The row was
+    /// then looked up in the viewport's index with the *model's* number, which §5's sparse
+    /// anchor puts one or two rows out. And the burst was frozen on the glass while §2's
+    /// lift kept sliding the rows under it.
+    #[test]
+    fn a_burst_takes_the_carets_row_and_then_rides_the_feed() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+        // As the dock test above: set explicitly rather than inherited from the developer's
+        // own settings file.
+        renderer.flags_mask |= fx::DECAY;
+        renderer.motion_enabled = true;
+
+        let term = renderer.session.as_mut().unwrap().term_mut();
+        term.advance(b"\x1b[3;1Habcd\x1b[6;1Hwxyz", 0);
+        // One batch that erases a cell on each line: the footer first, exactly as an Ink
+        // frame written top-down reaches the parser, and the caret's own cell second. It
+        // ends parked on row 2, which is what a Backspace leaves behind. The batch has to be
+        // opened and closed by hand — `advance` is not a batch boundary, `Session::pump` is,
+        // and a deletion only becomes one at `finish_batch`.
+        term.state.screen.begin_batch();
+        term.advance(b"\x1b[6;2H\x1b[X\x1b[3;4H\x1b[X", 0);
+        term.state.screen.finish_batch();
+        assert!(
+            renderer.session.as_ref().unwrap().deletions().len() >= 2,
+            "the setup produced no competing deletion, so the gate is untested"
+        );
+        assert_eq!(
+            renderer.session.as_ref().unwrap().cursor().1,
+            2,
+            "the caret is not on the row the delete is supposed to belong to"
+        );
+        renderer.refresh_row_infos();
+        // §5's sparse anchor hands part of its gap to history, which is view offset with the
+        // view still at the live bottom — measured at 1 or 2 under `claude` for most of a
+        // session. The model's row 2 is therefore drawn as view row 4, and the caret has
+        // always mapped through `cursor_view_row` to find that out.
+        const FILL: usize = 2;
+        renderer.applied_scroll_lines = FILL;
+        renderer.input_decay.arm(1.0);
+        renderer.poll_session(1.0);
+
+        let ghost = renderer
+            .decay
+            .particles()
+            .iter()
+            .find(|p| p.glyph != 0)
+            .copied()
+            .expect("the deleted character scattered nothing");
+        let baseline = renderer.layout.baseline;
+        let row_y = |renderer: &Renderer, r: usize| f64::from(renderer.rows[r].y);
+        let drawn = |renderer: &Renderer, ghost: &crate::Particle| {
+            f64::from(ghost.origin[1])
+                + f64::from(renderer.decay.feed_shift(renderer.feed_origin()))
+        };
+        // The caret's row, in the space the rows are indexed in.
+        let expected = 2 + FILL;
+        assert!(
+            (drawn(&renderer, &ghost) - (row_y(&renderer, expected) + baseline)).abs() < 0.5,
+            "the burst landed at {}: view row {expected}'s baseline is {}, the unmapped \
+             row 2's is {} and the competing row's is {}",
+            drawn(&renderer, &ghost),
+            row_y(&renderer, expected) + baseline,
+            row_y(&renderer, 2) + baseline,
+            row_y(&renderer, 5 + FILL) + baseline
+        );
+
+        // Now §2's lift, as `apply_scroll`'s cheap path applies it: one number on every row,
+        // and the same number in the feed's origin.
+        let delta = -renderer.layout.cell_h * 1.5;
+        renderer.scroll_shift += delta;
+        for row in &mut renderer.rows {
+            row.y += delta as f32;
+        }
+        assert!(
+            (drawn(&renderer, &ghost) - (row_y(&renderer, expected) + baseline)).abs() < 0.5,
+            "the feed moved {delta} and the burst stayed at {} while its row went to {}",
+            drawn(&renderer, &ghost),
+            row_y(&renderer, expected) + baseline
         );
     }
 

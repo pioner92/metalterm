@@ -769,6 +769,8 @@ fn every_decay_variant_reaches_the_framebuffer() {
                 birth_ms: birth,
                 colour: [1.0; 4],
                 motion_scale: 1.0,
+                feed_origin: 0.0,
+                pinned: false,
             },
             mode,
         );
@@ -795,6 +797,123 @@ fn every_decay_variant_reaches_the_framebuffer() {
         });
         let pixels = h.target.read_bgra8();
         assert!(h.total_ink(&pixels) > 0, "{mode:?} produced no pixels");
+    }
+}
+
+/// **In pixels: a burst is one body.** The feed sliding must move the whole picture or
+/// none of it — never half.
+///
+/// The pool test of the same name says the particles agree; this says the shader honours
+/// them, which is the half that broke. The flag lives in the high bit of the glyph index,
+/// and every untextured piece — Iris's second, Sublime's last eight, all fourteen Shatter
+/// fragments — replaces that index with 0. Folded in at the wrong place it went with them:
+/// the ghost held still while the fragments rode the feed, and no CPU-side assertion about
+/// a mask would have shown it. Two renders and a translated compare do.
+#[test]
+fn a_feed_slide_moves_the_whole_burst_or_none_of_it() {
+    let Some(mut h) = text_harness_at(7.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let (pen_x, bucket) = Atlas::split_pen(h.layout.column_x(0));
+    let glyph = h.atlas.index_for('M', mt_atlas::Style::Regular, bucket);
+    h.flush_atlas();
+    h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
+
+    // A whole number of device pixels, so a slid burst is the same rasterization one row
+    // of pixels lower rather than a resampled one.
+    const SLIDE: usize = 8;
+    let modes = [
+        Decay::Iris,
+        Decay::Undertow,
+        Decay::Echo,
+        Decay::Bleed,
+        Decay::Unravel,
+        Decay::Recede,
+        Decay::Sublime,
+        Decay::Reverse,
+        Decay::Sweep,
+        Decay::Drain,
+        Decay::Dissolve,
+        Decay::Shatter,
+        Decay::Collapse,
+        Decay::Gravity,
+    ];
+    let mut pool = DecayPool::new();
+    for (n, mode) in modes.into_iter().enumerate() {
+        for pinned in [false, true] {
+            pool.clear();
+            let birth = 1_000 + n as u32 * 1_000;
+            let duration = pool.spawn_mode(
+                DecaySpawn {
+                    origins: DecayOrigins {
+                        glyph: [pen_x as f32, (h.layout.row_y(0) + h.layout.baseline) as f32],
+                        fragments: [h.layout.column_x(0) as f32, h.layout.row_y(0) as f32],
+                    },
+                    cell: [h.layout.cell_w as f32, h.layout.cell_h as f32],
+                    display_scale: h.layout.scale as f32,
+                    glyph,
+                    birth_ms: birth,
+                    colour: [1.0; 4],
+                    motion_scale: 1.0,
+                    feed_origin: 0.0,
+                    pinned,
+                },
+                mode,
+            );
+            h.text.sync_particles(0, pool.particles(), pool.generation());
+            // Early in the burst, so every mode still has ink near its origin: `Gravity`
+            // has left the compared band entirely by the halfway point.
+            let time = birth + (duration * 120.0) as u32;
+            let draw = |shift: f32| {
+                let u = DecayUniforms::new(
+                    [TEXT_W as f32, TEXT_H as f32],
+                    time,
+                    1.0,
+                    true,
+                    h.layout.scale as f32,
+                    [1.0, 0.5, 0.2, 1.0],
+                    [0.4, 0.4, 0.4, 1.0],
+                )
+                .with_feed_shift(shift);
+                h.target.render(&h.gpu, black(), |enc| {
+                    h.text.encode_decay(enc, 0, &u);
+                });
+                h.target.read_bgra8()
+            };
+            let still = draw(0.0);
+            let slid = draw(SLIDE as f32);
+
+            // The band that has a counterpart in both images. Asserted non-empty first: a
+            // burst that drew nothing here would make every comparison below vacuous.
+            let ink = |pixels: &[u8], rows: std::ops::Range<usize>| -> u64 {
+                rows.flat_map(|y| (0..TEXT_W).map(move |x| (x, y)))
+                    .map(|(x, y)| {
+                        let p = h.target.pixel(pixels, x, y);
+                        u64::from(p.0) + u64::from(p.1) + u64::from(p.2)
+                    })
+                    .sum()
+            };
+            assert!(
+                ink(&still, 0..TEXT_H - SLIDE) > 0,
+                "{mode:?} (pinned {pinned}) drew nothing in the compared band"
+            );
+
+            for y in 0..TEXT_H - SLIDE {
+                for x in 0..TEXT_W {
+                    // A pinned burst must be the same picture; an unpinned one must be
+                    // the same picture `SLIDE` rows lower.
+                    let want = h.target.pixel(&still, x, y);
+                    let got = h.target.pixel(&slid, x, if pinned { y } else { y + SLIDE });
+                    assert_eq!(
+                        want, got,
+                        "{mode:?} (pinned {pinned}): pixel ({x}, {y}) did not {} with the \
+                         rest of the burst",
+                        if pinned { "hold still" } else { "slide" }
+                    );
+                }
+            }
+        }
     }
 }
 

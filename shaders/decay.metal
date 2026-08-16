@@ -15,6 +15,8 @@ struct DecayUniforms {
     float  intensity;
     uint   enabled;
     float  gravity;
+    float  feedShift;     // device pixels the feed has moved since the pool's epoch
+    uint   _pad;
     float4 accent;
     float4 dim;
 };
@@ -106,20 +108,29 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
     const float q = saturate(t / max(duration, 0.001));
     const float deviceScale = U.gravity / 52.0;
 
-    float2 pos = p.origin;
+    // Origins are stored in the feed's own space, so the burst rides the grid instead of
+    // being frozen on the glass. The redraw that deleted the character is usually the one
+    // that moves the feed — §2's lift then slides every row for another 200–500 ms of a
+    // ~700 ms burst, and debris that stayed put ended up rows away from the text it came
+    // from. One select and one add, before any mode's own motion, so every variant
+    // inherits it; the high bit of the glyph index marks a burst that belongs to the
+    // bottom-pinned input dock, which the feed does not move.
+    const uint glyphIndex = p.glyph & 0x7fffffffu;
+    const float feedShift = (p.glyph & 0x80000000u) != 0u ? 0.0 : U.feedShift;
+    float2 pos = p.origin + float2(0.0, feedShift);
     float2 quad = 0.0;
     float2 uvOrigin = 0.0;
     float2 uvSize = 0.0;
     float alpha = 1.0;
     float4 colour = p.colour;
     float soften = 0.0;
-    bool textured = p.glyph != 0u;
+    bool textured = glyphIndex != 0u;
 
     if (mode == DM_SHATTER) {
         // Closed-form ballistic position. Gravity is +y because the grid's y runs down.
         pos += p.velocity * t + float2(0.0, 0.5 * U.gravity * t * t);
         if (textured) {
-            GlyphEntry g = glyphs[p.glyph];
+            GlyphEntry g = glyphs[glyphIndex];
             quad = g.size;
             pos += g.offset;
             uvOrigin = g.uv;
@@ -147,7 +158,7 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
         }
         colour = U.accent;
     } else {
-        GlyphEntry g = glyphs[p.glyph];
+        GlyphEntry g = glyphs[glyphIndex];
         pos += g.offset;
         quad = g.size;
         uvOrigin = g.uv;
