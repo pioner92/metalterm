@@ -6,10 +6,10 @@
 use crate::elements::kit::{Kit, Rect, Role, rule};
 use crate::shape::ShapeInstance;
 
-/// §7: "padding 0 / 16", "14 pt gaps", "everything 10 pt mono".
+/// §7: "padding 0 / 16", "14 pt gaps", "everything 10 pt mono" — text bumped to 11 pt.
 const PAD_X_PT: f64 = 16.0;
 const GAP_PT: f64 = 12.0;
-const TEXT_PT: f64 = 10.0;
+const TEXT_PT: f64 = 11.0;
 const TEXT_WEIGHT: f64 = 0.0;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -150,8 +150,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
         square_corners: 0,
     });
 
-    // "everything 10 pt mono", centred in the 28 pt band — not the grid's own size, which
-    // is what `Kit::body` draws and what made this bar read a size and a half too large.
+    // 12 pt mono (spec called for 10), centred in the 28 pt band — not the grid's own size,
+    // which is what `Kit::body` draws and what made this bar read a size and a half too large.
     let (baseline, line_h) = kit.text_metrics(TEXT_PT, TEXT_WEIGHT);
     let y = rect.y + ((rect.h - line_h) * 0.5).max(0.0) + baseline;
     let left = rect.x + pad;
