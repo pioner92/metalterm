@@ -5195,10 +5195,16 @@ impl Renderer {
         // the program draws itself — never for program output, which is `morph`'s (§2.3).
         // `note_typed_cells` is the whole classification; the shader matches the pair.
         u.keypress_variant = self.motion.keypress.code();
-        // Scrollback moves the cells but not the event: the run was recorded in live
-        // rows, and the shader compares against a view row. They agree only here.
-        if let Some(run) = self.typed_run.filter(|_| self.applied_scroll_lines == 0) {
-            u.typed_row = u32::from(run.row);
+        // Scrollback moves the cells but not the event: the run is recorded in live rows and
+        // the shader compares against a view row, so the conversion happens here, on the
+        // frame, rather than being baked in when the run was claimed. That is what keeps the
+        // entrance on its own text while the view offset changes underneath it — the sparse
+        // anchor's fill moves by a row without anything else on screen moving at all.
+        if let Some(run) = self.typed_run
+            && let Some(view_row) =
+                cursor_view_row(f64::from(run.row), self.applied_scroll_lines, self.layout.rows)
+        {
+            u.typed_row = view_row as u32;
             u.typed_col_from = u32::from(run.from);
             u.typed_col_to = u32::from(run.to);
             u.typed_ms = run.since_ms;
@@ -6607,9 +6613,7 @@ impl Renderer {
         if !live || self.alt_screen() || self.dock_is_input() {
             return;
         }
-        // Only while the view is at the bottom: the shader's `row` is a *view* row, and
-        // the model's caret row is a live one. They are the same row only here.
-        if changed_rows.is_empty() || self.applied_scroll_lines != 0 {
+        if changed_rows.is_empty() {
             return;
         }
         let Some((col, row)) = self.session.as_ref().map(Session::cursor) else {
@@ -6620,7 +6624,23 @@ impl Renderer {
         let Some(col) = col.checked_sub(1) else {
             return;
         };
-        if !changed_rows.contains(&row) || self.row_is_hidden(row) {
+        // The shader's `row` is a *view* row and the caret's is a live one, so the two have
+        // to be converted, exactly as `cursor_quad` converts them. This used to be a refusal
+        // — the event was withheld whenever `applied_scroll_lines` was not zero — and that
+        // is not the rare scrolled-back case it reads as: §5's sparse anchor hands part of
+        // its gap to history, which is view offset with the view still at the live bottom.
+        // Measured against a real `claude`: the offset was 1 on every keystroke and §4's
+        // Keypress fired on **none** of them, while the same run with the offset forced to
+        // zero fired on all five. The default variant is `Extrude`, so what the refusal
+        // withheld was a feature that ships on.
+        //
+        // A row the offset has pushed off the bottom is still withheld: it is not on screen,
+        // and `cursor_view_row` is the one place that decides so.
+        let Some(view_row) = cursor_view_row(f64::from(row), self.applied_scroll_lines, self.layout.rows)
+        else {
+            return;
+        };
+        if !changed_rows.contains(&row) || self.row_is_hidden(view_row as u16) {
             return;
         }
         if self.input_typed.take(now, 1) == 0 {
@@ -8649,13 +8669,37 @@ mod tests {
             "a batch that missed the caret's row took the keypress entrance"
         );
 
-        // Scrolled back, the shader's view rows and the model's live rows disagree, so
-        // the event is withheld rather than landing on whatever row now sits there.
+        // With a view offset, the shader's view rows and the model's live rows disagree —
+        // and they are converted rather than the event being withheld. The refusal that
+        // used to stand here read as a scrolled-back edge case and was not one: §5's sparse
+        // anchor holds the offset at 1 or 2 with the view at the live bottom, and a real
+        // `claude` session fired Keypress on none of five keystrokes because of it.
+        renderer.typed_run = None;
         renderer.applied_scroll_lines = 4;
         renderer.input_typed.arm(now);
         renderer.note_typed_cells(now, &[row]);
-        assert!(renderer.typed_run.is_none());
+        let run = renderer
+            .typed_run
+            .expect("the offset withheld the entrance instead of converting it");
+        assert_eq!(run.row, row, "the run is kept in the model's own space");
+        assert_eq!(
+            renderer.uniforms().typed_row,
+            u32::from(row) + 4,
+            "the uniform must name the view row the cells are actually drawn in"
+        );
+
+        // Pushed off the bottom by the same offset, it is withheld: there is no row to
+        // animate, and `cursor_view_row` is the one place that decides that.
+        renderer.typed_run = None;
+        renderer.applied_scroll_lines = usize::from(renderer.layout.rows);
+        renderer.input_typed.arm(now);
+        renderer.note_typed_cells(now, &[row]);
+        assert!(
+            renderer.typed_run.is_none(),
+            "a row scrolled off the bottom still took the entrance"
+        );
         renderer.applied_scroll_lines = 0;
+        renderer.typed_run = None;
 
         // §1.2's cap is eight, not one: consecutive keystrokes extend the run, so several
         // entrances are live at once — which is what `Heat`'s gradient along the line and
@@ -10366,6 +10410,90 @@ mod tests {
             renderer.decay.live_until > 1.0,
             "the pool was not kept alive"
         );
+    }
+
+    /// A measurement, not an assertion: does §4's Keypress ever fire in a real TUI?
+    ///
+    /// `note_typed_cells` and the uniform both refuse whenever `applied_scroll_lines != 0`,
+    /// because the run is recorded in live rows and the shader compares a view row. §5's
+    /// sparse anchor makes that offset non-zero at the live bottom, so the question is
+    /// empirical: how often is it zero while a program that draws its own prompt is up?
+    #[test]
+    #[ignore = "spawns a real program; a probe, not an assertion"]
+    fn does_the_keypress_animation_ever_fire_in_a_tui() {
+        // SAFETY: single-threaded test process, set before the renderer reads it.
+        unsafe { std::env::set_var("MT_INPUT", "claude\\n") };
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        renderer.resize(1600.0, 1300.0, 2.0);
+        renderer.flags_mask |= fx::DECAY;
+        renderer.motion_enabled = true;
+        let epoch = std::time::Instant::now();
+        renderer.start_session_in(None);
+        let pump = |renderer: &mut Renderer, seconds: f64| {
+            let start = std::time::Instant::now();
+            while start.elapsed().as_secs_f64() < seconds {
+                let now = epoch.elapsed().as_secs_f64();
+                renderer.poll_session(now);
+                renderer.prepare_frame(now, 1.0 / 60.0);
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        };
+        pump(&mut renderer, 12.0);
+
+        // **Both arms sample identically.** The run is cleared by `prepare_frame` once the
+        // keypress animation's own duration has elapsed, so "is it set 300 ms later" asks a
+        // different question from "did it ever get set" — the first version of this probe
+        // compared one arm against the other and reported a difference that was the
+        // sampling, not the feature.
+        let mut sample = |renderer: &mut Renderer, byte: u8, force_zero: bool| -> (bool, usize) {
+            renderer.typed_run = None;
+            renderer.send_input(&[byte], epoch.elapsed().as_secs_f64(), false);
+            let start = std::time::Instant::now();
+            let mut seen = false;
+            let mut offset = renderer.applied_scroll_lines;
+            while start.elapsed().as_secs_f64() < 0.30 {
+                let now = epoch.elapsed().as_secs_f64();
+                if force_zero {
+                    renderer.applied_scroll_lines = 0;
+                }
+                offset = renderer.applied_scroll_lines;
+                renderer.poll_session(now);
+                seen |= renderer.typed_run.is_some();
+                renderer.prepare_frame(now, 1.0 / 60.0);
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            (seen, offset)
+        };
+
+        let mut fired = 0;
+        let mut offsets = Vec::new();
+        for byte in b"abcde" {
+            let (seen, offset) = sample(&mut renderer, *byte, false);
+            offsets.push(offset);
+            fired += usize::from(seen);
+        }
+        eprintln!("KEYPRESS fired on {fired} of 5 keystrokes; applied_scroll_lines {offsets:?}");
+
+        let mut forced = 0;
+        for byte in b"fghij" {
+            let (seen, _) = sample(&mut renderer, *byte, true);
+            forced += usize::from(seen);
+        }
+        eprintln!("KEYPRESS with the offset forced to zero: fired on {forced} of 5");
+        eprintln!(
+            "KEYPRESS dock_is_input={} alt={}",
+            renderer.dock_is_input(),
+            renderer.alt_screen()
+        );
+        renderer.send_input(b"\x03\x03\x04", epoch.elapsed().as_secs_f64(), false);
+        pump(&mut renderer, 0.5);
     }
 
     /// The 2026-08-16 report, as the three things that were wrong with it.
