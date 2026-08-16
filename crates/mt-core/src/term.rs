@@ -329,8 +329,9 @@ pub struct TermState {
     /// status. See [`Self::focus_report`] for the bytes and for who is expected to send
     /// them — this model never observes a window.
     focus_events: bool,
-    /// `?1007`: the wheel over the alternate screen becomes arrow keys. See
-    /// [`Self::alternate_scroll_keys`], which owns the whole predicate.
+    /// `?1007`: the wheel over the alternate screen becomes arrow keys. **On by
+    /// default** — a program turns it off, it does not turn it on. See
+    /// [`Self::alternate_scroll_keys`], which owns the whole predicate and the reasoning.
     alternate_scroll: bool,
     /// `?2026`: the child is assembling a screen and no frame may be presented until it
     /// says otherwise. Purely a mode bit here — the model keeps applying every byte, and
@@ -407,7 +408,7 @@ impl TermState {
             insert_mode: false,
             newline_mode: false,
             focus_events: false,
-            alternate_scroll: false,
+            alternate_scroll: true,
             synchronized_output: false,
             application_keypad: false,
             title: String::new(),
@@ -802,11 +803,19 @@ impl TermState {
     ///
     /// Three conditions, and each is the mode's point:
     ///
-    /// * `?1007` is set. A program has to ask; unasked arrow keys would arrive in a
-    ///   shell's line editor as history recall.
+    /// * `?1007` is not *reset*. It defaults **on**, and that is the load-bearing part:
+    ///   `less`, `man`, `git log` and every other pager enter the alternate screen and
+    ///   never send `?1007h`, so a wheel that waits to be asked never turns. Requiring
+    ///   the request was xterm's default and nobody else's — alacritty and rio carry
+    ///   `ALTERNATE_SCROLL` in `TermMode::default()`, ghostty's mode table (and its
+    ///   `qwertty-term-vt` port) defaults `mouse_alternate_scroll` to `true`, and wezterm
+    ///   does not model the mode at all because its wheel handling never needed it. A
+    ///   program that wants the wheel back sends `?1007l`.
     /// * the alternate screen is up. The primary screen has real scrollback and the
     ///   wheel belongs to it; the alternate screen has none, which is why the wheel over
-    ///   `less`, `man` or `git log` does nothing at all without this.
+    ///   `less`, `man` or `git log` does nothing at all without this. This is also the
+    ///   condition that keeps synthesised arrows out of a shell's line editor, where they
+    ///   would read as history recall — the reason the mode used to demand a request.
     /// * the child is **not** tracking the mouse. 1000/1002/1003 already deliver the
     ///   wheel as a button 4/5 report (`Tracking::wants(MouseEvent::Wheel)`), and a
     ///   program that asked to see the pointer scrolls itself off that report — synthesising
@@ -2184,7 +2193,9 @@ impl Perform for Performer<'_> {
                 t.insert_mode = false;
                 t.newline_mode = false;
                 t.focus_events = false;
-                t.alternate_scroll = false;
+                // Back to the *default*, not to zero — a reset that cleared this would
+                // leave the wheel dead for every pager started afterwards.
+                t.alternate_scroll = true;
                 // A block left open is the definitive wedged mode: the pane shows nothing
                 // until the renderer's deadline fires. Both resets exist to unstick
                 // exactly this, so neither may leave it holding.
@@ -2289,7 +2300,9 @@ impl Perform for Performer<'_> {
                 t.insert_mode = false;
                 t.newline_mode = false;
                 t.focus_events = false;
-                t.alternate_scroll = false;
+                // Back to the *default*, not to zero — a reset that cleared this would
+                // leave the wheel dead for every pager started afterwards.
+                t.alternate_scroll = true;
                 // A block left open is the definitive wedged mode: the pane shows nothing
                 // until the renderer's deadline fires. Both resets exist to unstick
                 // exactly this, so neither may leave it holding.
@@ -5626,11 +5639,66 @@ mod tests {
         );
     }
 
+    /// Exactly the bytes `less` sends on the way in: `?1049h` for the alternate screen
+    /// and `?1h` for `smkx`. It never asks for `?1007` — and neither does `man`, `git
+    /// log` or any other pager — so a wheel that waits to be asked never turns at all.
     #[test]
-    fn the_wheel_is_the_terminals_own_until_a_program_asks_for_alternate_scroll() {
+    fn a_pager_gets_the_wheel_without_asking_for_alternate_scroll() {
         let mut t = term(20, 5);
-        feed(&mut t, "\x1b[?1049h");
+        feed(&mut t, "\x1b[?1049h\x1b[?1h");
+        assert_eq!(t.state.alternate_scroll_keys(true), Some(&b"\x1bOA"[..]));
+        assert_eq!(t.state.alternate_scroll_keys(false), Some(&b"\x1bOB"[..]));
+    }
+
+    /// The hazard the mode's first condition used to guard, now guarded by its second:
+    /// arrows synthesised at a shell prompt arrive in the line editor as history recall.
+    /// `alternate_active()` is the only thing keeping them out, so it is asserted on its
+    /// own — including with `?1007` explicitly set, which is the case a reader would
+    /// otherwise assume the default was doing the work for.
+    #[test]
+    fn the_wheel_is_the_terminals_own_on_the_primary_screen() {
+        let mut t = term(20, 5);
         assert_eq!(t.state.alternate_scroll_keys(true), None);
+        feed(&mut t, "\x1b[?1007h");
+        assert_eq!(
+            t.state.alternate_scroll_keys(true),
+            None,
+            "the primary screen keeps its own scrollback even when asked"
+        );
+    }
+
+    /// Defaulting the mode on is only defensible while a program can still say no.
+    #[test]
+    fn a_program_can_refuse_alternate_scroll() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?1049h\x1b[?1007l");
+        assert_eq!(t.state.alternate_scroll_keys(true), None);
+
+        feed(&mut t, "\x1b[?1007h");
+        assert_eq!(
+            t.state.alternate_scroll_keys(true),
+            Some(&b"\x1b[A"[..]),
+            "and take it back"
+        );
+    }
+
+    /// Both resets restore the mode's *default*, not zero — the shape alacritty
+    /// (`mode.insert(TermMode::default())`) and qwertty (`ModeState::reset` from
+    /// `self.default`) both have. A soft reset that cleared it instead would leave the
+    /// wheel dead for every pager launched afterwards, with nothing on screen to say why.
+    #[test]
+    fn a_reset_leaves_alternate_scroll_at_its_default() {
+        for reset in ["\x1b[!p", "\x1bc"] {
+            let mut t = term(20, 5);
+            feed(&mut t, "\x1b[?1007l");
+            feed(&mut t, reset);
+            feed(&mut t, "\x1b[?1049h");
+            assert_eq!(
+                t.state.alternate_scroll_keys(true),
+                Some(&b"\x1b[A"[..]),
+                "{reset:?} left the wheel dead"
+            );
+        }
     }
 
     /// `less` sends `smkx` on the way in, which sets DECCKM. An arrow in the CSI form
@@ -5726,10 +5794,13 @@ mod tests {
 
     // --- resets cover the modes added above ---
 
+    /// `?1007` is deliberately not asserted here: it is the one mode in both resets whose
+    /// cleared state is its default rather than off, so it is measured on its own in
+    /// `a_reset_leaves_alternate_scroll_at_its_default` — for DECSTR and RIS alike.
     #[test]
-    fn a_soft_reset_clears_insert_focus_and_alternate_scroll() {
+    fn a_soft_reset_clears_insert_focus_and_synchronized_output() {
         let mut t = term(20, 5);
-        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h\x1b[?2026h");
+        feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?2026h");
         feed(&mut t, "\x1b[!p"); // DECSTR
         feed(&mut t, "abcd\rX");
         assert_eq!(line(&t, 0), "Xbcd", "DECSTR must leave insert mode");
@@ -5739,8 +5810,6 @@ mod tests {
             "DECSTR is what a wedged program's successor sends; a block left open is \
              exactly the wedge it must clear"
         );
-        feed(&mut t, "\x1b[?1049h");
-        assert_eq!(t.state.alternate_scroll_keys(true), None);
     }
 
     #[test]

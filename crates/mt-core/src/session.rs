@@ -1804,6 +1804,8 @@ mod tests {
         let mut session = Session::spawn(size()).expect("could not spawn a session");
         // ?1004 off by default: no focus report to send.
         assert!(session.focus_report(true).is_none());
+        // Not because ?1007 is off — it defaults on — but because a fresh session is on
+        // the primary screen, which owns its own wheel.
         assert!(session.alternate_scroll_keys(true).is_none());
         assert!(!session.application_keypad());
         assert!(!session.newline_mode());

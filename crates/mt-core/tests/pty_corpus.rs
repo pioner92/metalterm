@@ -627,3 +627,57 @@ fn an_exact_xterm256_colour_survives_the_replay() {
          (#a8a8a8) — the grey ramp is not resolving to its published value"
     );
 }
+
+/// The wheel over a recorded pager becomes arrow keys, and over a program that asked to
+/// see the mouse does not.
+///
+/// This is the corpus answering the question `?1007` used to answer wrong. `less`, `vim`
+/// and `screen` all enter the alternate screen and none of them sends `?1007h` — grep the
+/// three `.bytes` files and the sequence is not there — so a mode that waits to be asked
+/// leaves the wheel dead over every one of them. The lists below are read off
+/// `capture-corpus.sh`, not off the replayed grid: which fixture ends on the alternate
+/// screen is a property of what the script told the program to do (`--do 'send:q'` quits
+/// back, `core.pager=cat` never leaves the primary screen), so asking `alternate_active()`
+/// here would be comparing the model against itself.
+///
+/// **Injected and observed.** `TermState::default`, `alternate_scroll: true` → `false` —
+/// the pre-fix default — and all three pagers go `None`. The mirror defect, deleting the
+/// `mouse.wants(MouseEvent::Wheel)` arm from `alternate_scroll_keys`, reddens `nvim-open`
+/// alone: neovim enables `mouse=nvi` on startup, so it is the corpus's only witness that
+/// tracking still wins.
+#[test]
+fn a_replayed_pager_hands_the_wheel_to_the_program() {
+    /// Alternate screen at the end of the stream, mouse untouched: the wheel is the
+    /// program's, delivered as cursor keys. All three send `smkx`, hence the SS3 form.
+    const PAGES_ON_THE_WHEEL: &[&str] = &["less-page", "vim-open", "screen-status"];
+    /// Alternate screen, but neovim asked for mouse reports and gets them instead.
+    const TRACKS_THE_MOUSE: &[&str] = &["nvim-open"];
+    /// Never left the primary screen, or quit back to it — the terminal keeps its own
+    /// scrollback and the wheel with it.
+    const KEEPS_ITS_HISTORY: &[&str] =
+        &["claude-welcome", "git-diff", "git-log-resize", "pager-over-history", "vim-resize"];
+
+    let mut wrong = Vec::new();
+    for name in PAGES_ON_THE_WHEEL {
+        let term = load(name).replay();
+        for (up, want) in [(true, &b"\x1bOA"[..]), (false, &b"\x1bOB"[..])] {
+            let got = term.state.alternate_scroll_keys(up);
+            if got != Some(want) {
+                wrong.push(format!("{name}: wheel up={up} gave {got:?}, wanted {want:?}"));
+            }
+        }
+    }
+    for name in TRACKS_THE_MOUSE.iter().chain(KEEPS_ITS_HISTORY) {
+        let term = load(name).replay();
+        let got = term.state.alternate_scroll_keys(true);
+        if got.is_some() {
+            wrong.push(format!("{name}: wheel gave {got:?}, but this stream never claimed it"));
+        }
+    }
+
+    // The lists together are the corpus, so a fixture added without a verdict here is a
+    // gap rather than a silent pass.
+    let claimed = PAGES_ON_THE_WHEEL.len() + TRACKS_THE_MOUSE.len() + KEEPS_ITS_HISTORY.len();
+    assert_eq!(claimed, CORPUS.len(), "a capture has no verdict on this axis");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

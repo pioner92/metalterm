@@ -2566,6 +2566,85 @@ fn mode_state_agrees_under_the_consensus_rule() {
     );
 }
 
+/// `?1007`'s **default**, which the consensus sweep above cannot reach.
+///
+/// The sweep files 1007 as "no live witness" and skips it, and the reason is worth stating
+/// precisely, because it is not the usual one: `rio` reports the mode perfectly. It is
+/// `wezterm` that abstains — `wezterm-escape-parser`'s `DecPrivateModeCode` has no 1007 at
+/// all, so its wheel handling never passes through the VT layer. The sweep needs *both*
+/// witnesses live and therefore drops the row; here the question is narrow enough that one
+/// live reply plus two engines read directly is a measurement rather than an opinion.
+///
+/// **Read, not cited.** Each default comes off a constructed engine — rio through the same
+/// DECRQM path a program would use, alacritty and qwertty off the mode word of a terminal
+/// that has been fed nothing. Quoting `crosswords/mod.rs:145` would prove only that the
+/// line was read correctly on the day it was read.
+///
+/// **Two lineages, not three engines.** `rio` carries alacritty's architecture, so their
+/// agreement is one vote; `qwertty-term-vt` is ghostty's mode table and is the second.
+/// They agree, and they are also the two that say what a *reset* restores — both go back
+/// to the default rather than to zero, which is why `mt-core`'s DECSTR and RIS arms set
+/// this to `true` and not to `false`.
+#[test]
+fn alternate_scroll_defaults_on_in_every_engine_that_models_it() {
+    let probe = mode_probe(1007, true, "");
+
+    // The live reply, and the one that carries the verdict.
+    assert_eq!(
+        our_mode_answer(&probe, 1007, true),
+        ModeAnswer::Set,
+        "наш ?1007 по умолчанию"
+    );
+    assert_eq!(
+        rio_mode_answer(&probe, 1007, true),
+        ModeAnswer::Set,
+        "rio: ?1007 по умолчанию"
+    );
+
+    // Recorded, not asserted away: wezterm does not model the mode, so it can neither
+    // confirm nor contradict. Pinned so a version that starts answering stops being read
+    // here as an abstention.
+    assert_eq!(
+        wez_mode_answer(&probe, 1007, true),
+        ModeAnswer::Unrecognized,
+        "wezterm вдруг начал отвечать про ?1007 — он больше не воздерживается, и его \
+         ответ нужно учитывать"
+    );
+
+    struct Shape(u16, u16);
+    impl alacritty_terminal::grid::Dimensions for Shape {
+        fn total_lines(&self) -> usize {
+            usize::from(self.1) + DEFAULT_SCROLLBACK_LIMIT
+        }
+        fn screen_lines(&self) -> usize {
+            usize::from(self.1)
+        }
+        fn columns(&self) -> usize {
+            usize::from(self.0)
+        }
+    }
+    let ala = alacritty_terminal::term::Term::new(
+        alacritty_terminal::term::Config::default(),
+        &Shape(SWEEP_COLS, SWEEP_ROWS),
+        alacritty_terminal::event::VoidListener,
+    );
+    assert!(
+        ala.mode()
+            .contains(alacritty_terminal::term::TermMode::ALTERNATE_SCROLL),
+        "alacritty: ALTERNATE_SCROLL в TermMode по умолчанию"
+    );
+
+    let qw = qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
+        cols: SWEEP_COLS as _,
+        rows: SWEEP_ROWS as _,
+        ..Default::default()
+    });
+    assert!(
+        qw.modes.get(qwertty_term_vt::modes::Mode::MouseAlternateScroll),
+        "qwertty (родословная ghostty): mouse_alternate_scroll по умолчанию"
+    );
+}
+
 /// Positive control. The vacuous pass on this axis is an **empty reply**: a capturing writer
 /// wired to the wrong buffer gives wezterm `Silent` for everything, and three readers all
 /// answering `Silent` would agree perfectly while measuring nothing. So one mode that
