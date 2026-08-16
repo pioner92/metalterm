@@ -93,9 +93,8 @@ pub(crate) const STEPPER_GAP: f64 = 8.0;
 /// How much room a stub's control reserves. They are drawn at a fixed size because none of
 /// them has a value that can change.
 pub(crate) const STUB_W: f64 = 190.0;
-/// §2's theme grid.
+/// §2's theme grid. Height lives in `cards.rs`, next to the drawing it has to match.
 pub(crate) const CARD_W: f64 = 168.0;
-pub(crate) const CARD_H: f64 = 92.0;
 pub(crate) const CARD_GAP: f64 = 10.0;
 
 /// `UI scale`, as a multiplier on every measurement this screen draws.

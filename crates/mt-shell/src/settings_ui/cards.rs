@@ -15,8 +15,24 @@ use mt_core::THEMES;
 use mt_core::settings::{Field, Value};
 
 use super::palette::{Palette, fonts};
-use super::{CARD_GAP, CARD_H, CARD_W, draw_text, read, sc, text_width, write};
+use super::{CARD_GAP, CARD_W, draw_text, read, sc, text_width, write};
 use crate::view::guard;
+
+/// Card padding — same 10pt on all four sides, top/bottom/left/right alike.
+const CARD_PAD: f64 = 10.0;
+/// Gap between the name and the swatch row, and between the swatches and the note.
+const CARD_ROW_GAP: f64 = 8.0;
+const CARD_SWATCH: f64 = 10.0;
+/// Content height, derived from the exact spacing `draw()` uses below — name
+/// (`fonts::LABEL_PT`) + gap + swatch row + gap + note (`fonts::SUBLABEL_PT`), padded
+/// equally top and bottom.
+const CARD_H: f64 = CARD_PAD
+    + fonts::LABEL_PT
+    + CARD_ROW_GAP
+    + CARD_SWATCH
+    + CARD_ROW_GAP
+    + fonts::SUBLABEL_PT
+    + CARD_PAD;
 
 pub struct CardsIvars {
     palette: RefCell<Palette>,
@@ -121,7 +137,11 @@ impl CardsView {
             path.setLineWidth(if selected { 1.5 } else { 1.0 });
             path.stroke();
 
-            let pad = 12.0;
+            // `rect` was built from `sc(CARD_H)`/`sc(CARD_GAP)` in `frame_of`, so every
+            // offset placed inside it has to go through `sc()` too — otherwise the box
+            // grows with `UI scale` while the content stacked inside it does not, and the
+            // gap between the two piles up as slack under the note.
+            let pad = sc(CARD_PAD);
             draw_text(
                 theme.name,
                 NSPoint::new(rect.origin.x + pad, rect.origin.y + pad),
@@ -135,7 +155,7 @@ impl CardsView {
                     text,
                     NSPoint::new(
                         rect.origin.x + rect.size.width - pad - w,
-                        rect.origin.y + pad + 1.0,
+                        rect.origin.y + pad + sc(1.0),
                     ),
                     &note_font,
                     &palette.accent,
@@ -144,9 +164,9 @@ impl CardsView {
 
             // §2's five swatches. Read from the theme, so a card is a real preview of what
             // picking it does rather than a decoration.
-            let swatch = 10.0;
-            let gap = 5.0;
-            let y = rect.origin.y + pad + fonts::LABEL_PT + 12.0;
+            let swatch = sc(CARD_SWATCH);
+            let gap = sc(5.0);
+            let y = rect.origin.y + pad + sc(fonts::LABEL_PT) + sc(CARD_ROW_GAP);
             for (slot, packed) in [theme.bg_up(), theme.fg, theme.dim, theme.accent, theme.warn]
                 .into_iter()
                 .enumerate()
@@ -165,7 +185,7 @@ impl CardsView {
 
             draw_text(
                 theme.note,
-                NSPoint::new(rect.origin.x + pad, y + swatch + 10.0),
+                NSPoint::new(rect.origin.x + pad, y + swatch + sc(CARD_ROW_GAP)),
                 &note_font,
                 &palette.tier(0.38),
             );
