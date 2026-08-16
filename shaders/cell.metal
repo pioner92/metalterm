@@ -86,6 +86,10 @@ struct Uniforms {
     // window for each transition, so both sides have to read the same clock. 1 whenever
     // nothing is blinking, and under Reduce Motion.
     float  blinkAlpha;
+    // Device pixels past the last column that belong to the program rather than to the
+    // window, so its background covers them. `GridLayout::bleed_right` decides; 0 on the
+    // primary screen, where that strip is the designed inset.
+    float  bleedRight;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -784,7 +788,12 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     float fromX0 = ci.prevCol == 0xFFFF ? toX0 : U.padX + float(ci.prevCol) * U.cellW;
     float x0 = mix(fromX0, toX0, U.reflowP) + ri.dx;
     float y0 = mix(ri.prevY, ri.y, U.reflowP);
-    float2 p = float2(x0, y0) + corner * float2(U.cellW, U.cellH);
+    // The last column covers the strip the grid could not divide into columns, when that
+    // strip belongs to the program: `GridLayout::bleed_right` is where that is decided and
+    // why. Zero for every other column and for the whole primary screen, so this is one
+    // multiply-add on a pass that is already running.
+    float cellW = U.cellW + U.bleedRight * float(col + 1u == U.cols);
+    float2 p = float2(x0, y0) + corner * float2(cellW, U.cellH);
     float2 pivot = float2(x0 + U.cellW * 0.5, y0 + U.cellH * 0.5);
     p = entrancePoint(p, pivot, y0 + U.baseline, entrance, shear);
 

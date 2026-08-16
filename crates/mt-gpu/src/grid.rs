@@ -380,6 +380,11 @@ pub struct Uniforms {
     /// Free: `typed_ms` ends at 212 and the struct is padded to 216 for its `float2`
     /// alignment either way, so this costs 0 bytes of the ≤ 256 B upload budget.
     pub blink_alpha: f32,
+
+    /// Device pixels between the last column's right edge and the surface's, which the
+    /// last column's **background** covers. [`GridLayout::bleed_right`] owns the policy
+    /// and is where the reasoning lives; 0 means the strip is the window's.
+    pub bleed_right: f32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -725,6 +730,41 @@ impl GridLayout {
         usize::from(self.cols) * usize::from(self.rows)
     }
 
+    /// The strip between the last column and the right edge of the surface, device pixels.
+    ///
+    /// A grid is a whole number of columns, so the surface is almost never an exact
+    /// multiple of one: up to a full cell is left over. Where it lands is settled by
+    /// `with_chrome_ui` — the right, because splitting it moves column zero with the
+    /// window's width and that shudders through a drag. What it *is* is settled here.
+    ///
+    /// On the primary screen it lands inside the designed right inset: padding, the
+    /// window's own, and it keeps the window's colour. The alternate screen stands that
+    /// inset down because a full-screen program owns the surface — and then the same
+    /// strip is no longer padding but a piece of the program's canvas that it was never
+    /// given, showing the terminal's background against the window border. Measured 4
+    /// device pixels wide under `nvim`, which reads as a seam.
+    ///
+    /// So the program gets it: the background pass covers this with the last column's
+    /// own background. A cell whose background is the default one draws nothing at all,
+    /// and the strip stays the clear colour — which is the same colour, so the case
+    /// answers itself. This is `window-padding-color = extend` in Ghostty, restricted to
+    /// the surface whose padding is already stood down.
+    ///
+    /// The vertical axis needs no equivalent, and gets none: `pad_y` anchors the lattice
+    /// to `feed_bottom`, so the last row ends exactly on the surface's bottom edge and
+    /// the whole remainder is above row zero — against the chrome band, drawn in this
+    /// same background. Both halves of that are asserted beside this function. A top
+    /// bleed would also be wasted work: `feed_clip_band` scissors the grid to
+    /// `row_y(0)..grid_bottom`, so anything drawn above row zero is clipped away. The
+    /// band constrains no columns, which is why this one reaches the glass.
+    #[must_use]
+    pub fn bleed_right(&self) -> f64 {
+        if !self.chrome.alt {
+            return 0.0;
+        }
+        (self.viewport[0] - self.pad_x - f64::from(self.cols) * self.cell_w).max(0.0)
+    }
+
     /// Unsnapped left edge of a column, device pixels.
     pub fn column_x(&self, col: u16) -> f64 {
         self.pad_x + f64::from(col) * self.cell_w
@@ -837,6 +877,7 @@ impl GridLayout {
             // Full ink until a clock says otherwise: the derived `Default` would be 0,
             // and a caller that never runs the blink would hide the cells instead.
             blink_alpha: 1.0,
+            bleed_right: self.bleed_right() as f32,
             ..Default::default()
         }
     }
@@ -1566,8 +1607,9 @@ mod tests {
         // actually arrived, 200 with §9's settle progress, 216 once §4's Keypress reached
         // the cells a TUI echoes into. Still inside the ≤ 256 byte budget the doc claims,
         // and still 216 with SGR 5's alpha: it took the padding the struct's `float2`
-        // alignment was already spending.
-        assert_eq!(size_of::<Uniforms>(), 216);
+        // alignment was already spending. 224 once the alternate screen's right-hand
+        // bleed became a number the layout hands over rather than one the shader infers.
+        assert_eq!(size_of::<Uniforms>(), 224);
         assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
         assert_eq!(align_of::<Uniforms>(), 8);
         assert_eq!(size_of::<Uniforms>() % 8, 0);
@@ -1641,6 +1683,67 @@ mod tests {
         );
         // And one more column would not.
         assert!(l.column_x(l.cols) + l.cell_w > limit);
+    }
+
+    /// Who owns the strip the columns could not divide: the program on the alternate
+    /// screen, whose insets are stood down and for whom the strip is unpainted canvas,
+    /// and the window everywhere else, where the same strip is inside a designed inset.
+    #[test]
+    fn only_the_alternate_screen_hands_its_leftover_strip_to_the_program() {
+        let a = atlas();
+        let alt = Chrome { dock: false, alt: true };
+        // A width the columns cannot divide. One that they can would make every
+        // assertion below true of a layout with nothing to give away.
+        let width = (2480..2560)
+            .map(f64::from)
+            .find(|&w| {
+                let l = GridLayout::session(&a, w, 1544.0, alt, 1.0);
+                w - f64::from(l.cols) * l.cell_w >= 2.0
+            })
+            .expect("no width in range leaves a sub-cell strip");
+
+        let l = GridLayout::session(&a, width, 1544.0, alt, 1.0);
+        assert_eq!(l.pad_x, 0.0, "the alternate screen keeps no left inset");
+        assert!(
+            l.bleed_right() > 0.0 && l.bleed_right() < l.cell_w,
+            "the leftover is under one cell by construction, got {}",
+            l.bleed_right()
+        );
+        assert!(
+            (l.column_x(l.cols - 1) + l.cell_w + l.bleed_right() - width).abs() < 1e-6,
+            "the last column plus its bleed must reach the surface's edge exactly"
+        );
+
+        for chrome in [Chrome::SESSION, Chrome::PLAIN] {
+            let l = GridLayout::session(&a, width, 1544.0, chrome, 1.0);
+            assert_eq!(
+                l.bleed_right(),
+                0.0,
+                "{chrome:?} gave away an inset the window draws"
+            );
+        }
+
+        // Why there is no vertical twin: the row lattice is anchored to the bottom, so
+        // the surface's bottom edge is a row boundary and the whole remainder is above
+        // row zero, where the chrome band is already this colour. A height whose rows
+        // divide it exactly would assert nothing, so search for one that does not.
+        let height = (1544..1600)
+            .map(f64::from)
+            .find(|&h| {
+                let l = GridLayout::session(&a, width, h, alt, 1.0);
+                l.row_y(0) - l.chrome_top.round() >= 2.0
+            })
+            .expect("no height in range leaves a sub-row strip");
+        let l = GridLayout::session(&a, width, height, alt, 1.0);
+        assert_eq!(
+            l.row_y(l.rows),
+            height,
+            "the last row must end on the surface's bottom edge"
+        );
+        assert!(
+            l.row_y(0) - l.chrome_top.round() < l.cell_h,
+            "the vertical remainder is under one row by construction"
+        );
     }
 
     #[test]

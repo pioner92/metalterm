@@ -874,6 +874,74 @@ fn text_after_a_double_width_character_keeps_its_column() {
     );
 }
 
+/// A grid is a whole number of columns, so up to one cell of the window is left over past
+/// the last one. On the primary screen it falls inside the designed right inset and is
+/// invisible; the alternate screen stands that inset down, and the leftover became a strip
+/// of the terminal's own background between a full-screen program's last column and the
+/// window edge — measured at 4 device pixels under `nvim`, which reads as a seam rather
+/// than as padding. The program owns every pixel of the canvas it was given, so the last
+/// column's background covers it.
+///
+/// Both halves matter: the primary screen's inset is padding by design and must keep the
+/// window's colour, or this fix has quietly eaten it.
+#[test]
+fn the_alternate_screen_covers_the_strip_past_its_last_column() {
+    use mt_gpu::grid::Chrome;
+
+    let Ok(gpu) = Gpu::new() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    const HEIGHT: usize = 200;
+    let atlas = Atlas::new(FontSet::new(7.0, 2.0).unwrap());
+    // A width the columns cannot divide. The leftover is the whole subject, so a width
+    // that happens to have none would make this test assert nothing.
+    let alt = Chrome { dock: false, alt: true };
+    let width = (TEXT_W..TEXT_W + 32)
+        .find(|&w| {
+            let l = GridLayout::session(&atlas, w as f64, HEIGHT as f64, alt, 1.0);
+            w as f64 - f64::from(l.cols) * l.cell_w >= 2.0
+        })
+        .expect("no width in range leaves a sub-cell strip");
+    let Some(target) = Offscreen::new(&gpu, width, HEIGHT, DRAWABLE_FORMAT) else {
+        eprintln!("no offscreen target; skipping");
+        return;
+    };
+    let Some(mut h) = text_harness_from(gpu, target, atlas) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // A colourscheme's `Normal`: every cell carries its own background, so nothing on
+    // screen is the window's colour except what no cell reaches.
+    let paint = |h: &mut TextHarness| {
+        let mut term = Term::new(h.layout.cols, h.layout.rows);
+        let row = format!("\x1b[48;2;122;0;0m{}", "X".repeat(usize::from(h.layout.cols)));
+        term.advance(row.as_bytes(), 0);
+        h.draw_source(&term, SETTLED_MS)
+    };
+    let strip_x = width - 1;
+    let sample_y = |h: &TextHarness| (h.layout.row_y(0) + h.layout.cell_h * 0.5) as usize;
+
+    h.layout = GridLayout::session(&h.atlas, width as f64, HEIGHT as f64, alt, 1.0);
+    let pixels = paint(&mut h);
+    let covered = h.target.pixel(&pixels, strip_x, sample_y(&h));
+    assert!(
+        covered.0 > 40 && u32::from(covered.1) + u32::from(covered.2) < 60,
+        "the strip past the last column is {covered:?}, not the program's background"
+    );
+
+    // The same width on the primary screen: here the strip is the window's own padding.
+    h.layout = GridLayout::session(&h.atlas, width as f64, HEIGHT as f64, Chrome::PLAIN, 1.0);
+    let pixels = paint(&mut h);
+    let padding = h.target.pixel(&pixels, strip_x, sample_y(&h));
+    assert_eq!(
+        (padding.0, padding.1, padding.2),
+        (0, 0, 0),
+        "the primary screen's right inset was painted over by the program's background"
+    );
+}
+
 /// A combining mark claims no column: the character after it must not shift right.
 #[test]
 fn a_combining_mark_does_not_displace_the_text_after_it() {
