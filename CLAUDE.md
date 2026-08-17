@@ -1,12 +1,21 @@
 # Documentation routing
 
-This repo's Markdown is large: `audit/LEDGER.md` alone is 284 KB over 821 lines (~346 B/line, with
-single table rows reaching 4 KB), and `docs/superpowers/` holds four more documents over 74 KB each.
-Opening one of them to learn two rows costs tens of thousands of tokens of session context.
+This repo's Markdown is large: `audit/LEDGER.md` alone is 443 KB, `audit/BACKLOG-CLOSED.md` is
+142 KB, and `docs/superpowers/` holds several documents over 74 KB each. Opening one of them to
+learn two rows costs tens of thousands of tokens of session context.
 
 | About to do | Use instead | Read directly when |
 | --- | --- | --- |
-| Read `audit/*.md`, `audit-correctness/passes/*.md`, `docs/**/*.md` for what they *say* | **`doc-reader` subagent** — Agent tool, `subagent_type: doc-reader`. Returns verbatim extracts with `path:line` anchors, never a paraphrase of evidence | `audit/METHOD.md` in full at session start, as the protocol requires; your own session's prompt block from `SESSIONS.md` / `audit/README.md`; and whenever you are **editing** a document rather than reading it |
+| Read `audit/*.md`, `audit-correctness/passes/*.md`, `docs/**/*.md` for what they *say* | **`doc-reader` subagent** — Agent tool, `subagent_type: doc-reader`. Returns verbatim extracts with `path:line` anchors, never a paraphrase of evidence | the four files a remediation session is *required* to read (below); and whenever you are **editing** a document rather than reading it |
+
+**A remediation session reads these four directly and in full — they are sized for it:**
+`audit/METHOD.md` (7.7 KB, the protocol requires it), `audit/REMEDIATION.md` (30 KB, the rules),
+its own block in `audit/SESSIONS-R.md`, and its own rows in `audit/BACKLOG.md`. Everything else
+— `LEDGER.md`, `BACKLOG-CLOSED.md`, `SESSIONS.md`, the `docs/` plans — goes through `doc-reader`.
+
+`audit/BACKLOG-CLOSED.md` is a **verbatim archive and is never edited**. Rows move into it from
+`BACKLOG.md` when they close; they are not copied and not summarised, and their ids never change
+because open rows cite them.
 
 The ledger is authoritative only in the main checkout —
 `/Users/alex/Documents/metal-terminal/audit/LEDGER.md`. `.claude/worktrees/*/audit/LEDGER.md` is a
