@@ -244,8 +244,8 @@ pub(crate) fn current_theme() -> mt_core::Theme {
         .unwrap_or_else(mt_core::default_theme)
 }
 
-/// §2's frame, in the design's own units.
-const DESIGN_SIZE: NSSize = NSSize::new(1180.0, 800.0);
+/// §2's frame, in the design's own units. Ships at 1120×780, not §2's 1180×800.
+const DESIGN_SIZE: NSSize = NSSize::new(1120.0, 780.0);
 const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
 
 /// One of the two sizes above, scaled like everything else and then held to the screen.

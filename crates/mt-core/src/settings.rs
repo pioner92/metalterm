@@ -296,24 +296,28 @@ impl Field {
             // screen cannot silently retheme a terminal the first time it is opened —
             // which a hardcoded "graphite" here did.
             Self::Theme => Value::Text(String::from(crate::theme::DEFAULT_THEME_KEY)),
-            Self::CommandGutter | Self::BlockDepth => Value::Bool(true),
+            // Ship off; SETTINGS.md's shipped default is on.
+            Self::CommandGutter | Self::BlockDepth => Value::Bool(false),
             // §1: both default to 1.0, and `sh = 0` must stay a legal window.
             Self::Grain | Self::Sheen => Value::Float(1.0),
             // §8: "never a Metalterm-only opinion" — the shipped value follows the
             // system, and the screen offers on/off as an override.
             Self::ReduceMotion => Value::Text(String::from("system")),
-            // MOTION_SETTINGS §1–§6 each name one default, and each says why.
+            // MOTION_SETTINGS §1–§6 each name one default; new line, keypress and erase
+            // ship a different one here.
             Self::BlockFold => Value::Text(String::from("height")),
-            Self::NewLine => Value::Text(String::from("stagger")),
+            Self::NewLine => Value::Text(String::from("slide")),
             Self::Commit => Value::Text(String::from("carry")),
-            Self::Keypress => Value::Text(String::from("extrude")),
+            Self::Keypress => Value::Text(String::from("rise")),
             Self::CursorMotion => Value::Text(String::from("ease")),
-            Self::DecayMode => Value::Text(String::from("auto")),
-            // §9: 260 ms, because above ~320 ms the terminal feels slow at 120 Hz.
-            Self::Duration => Value::Int(260),
+            Self::DecayMode => Value::Text(String::from("shatter")),
+            // §9's ceiling is ~320 ms, above which it reads slow at 120 Hz; ships at 240,
+            // under §9's own 260.
+            Self::Duration => Value::Int(240),
             Self::Intensity => Value::Float(1.0),
-            Self::MorphFx | Self::FlashFx | Self::DecayFx => Value::Bool(true),
-            Self::BloomFx => Value::Bool(true),
+            Self::DecayFx => Value::Bool(true),
+            // Ship off; SETTINGS.md's shipped default is on.
+            Self::MorphFx | Self::FlashFx | Self::BloomFx => Value::Bool(false),
             Self::FontSize => Value::Float(14.0),
             Self::UiZoom => Value::Float(1.0),
             // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
