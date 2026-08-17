@@ -1113,6 +1113,7 @@ define_class!(
                     && let Some(window) = object.downcast_ref::<NSWindow>()
                 {
                     crate::app::release_window(window.windowNumber());
+                    crate::tabmenu::forget(window.windowNumber());
                 }
             });
         }
@@ -2940,6 +2941,14 @@ impl TerminalView {
         // PTY output may have toggled DECSET 1003 in this pump.
         self.sync_mouse_moved_events();
         self.sync_window_title();
+        // Here rather than only on a focus change, because a tab bar is not built until a
+        // run loop turn *after* the group forms — a window that becomes key in the same turn
+        // it is tabbed finds no bar and would never look again. `install` gates itself on the
+        // group being two windows deep and on not having succeeded for this window already,
+        // so the steady state is one `tabGroup` call per pump and no view walk at all.
+        if let Some(window) = self.window() {
+            crate::tabmenu::install(&window);
+        }
         self.schedule_model_pump();
     }
 
@@ -3129,7 +3138,16 @@ impl TerminalView {
         let wanted = {
             let renderer = iv.renderer.borrow();
             let last = iv.last_title.borrow();
-            match title_update(self.is_key_pane(), renderer.title(), None, last.as_deref()) {
+            let folder = renderer
+                .session_cwd()
+                .and_then(|cwd| folder_label(cwd, home_dir()));
+            match title_update(
+                self.is_key_pane(),
+                renderer.title(),
+                None,
+                folder,
+                last.as_deref(),
+            ) {
                 TitleUpdate::Unchanged => return,
                 TitleUpdate::Forget => None,
                 TitleUpdate::Set(title) => Some(title.to_owned()),
@@ -4259,16 +4277,56 @@ fn scroll_page_lines(grid_rows: u16) -> f64 {
 /// user sees first, before any shell has set a title of its own.
 pub(crate) const DEFAULT_TITLE: &str = "Metalterm";
 
+/// `$HOME`, read once.
+///
+/// `sync_window_title` runs 20 times a second per pane, and asking the environment on each
+/// of those for something that cannot change within a process is waste with a lock in it.
+fn home_dir() -> Option<&'static str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").ok()).as_deref()
+}
+
+/// What a tab calls the directory the shell is in.
+///
+/// The folder's *name*, not its path: a tab in a group of four is about 200 pt wide, and a
+/// path spends all of it on the leading part every tab shares — `~/Doc…/metal-terminal` says
+/// less than `metal-terminal` in the same space. Home is `~` for the same reason a shell
+/// prompt writes it that way.
+///
+/// Borrowed from `cwd`, so this costs nothing per pump; `"~"` and `"/"` are literals, which
+/// outlive any `cwd`.
+fn folder_label<'a>(cwd: &'a str, home: Option<&str>) -> Option<&'a str> {
+    let trimmed = cwd.trim_end_matches('/');
+    if trimmed.is_empty() {
+        // `/` trims away to nothing, and the root is a directory like any other.
+        return cwd.starts_with('/').then_some("/");
+    }
+    if home.is_some_and(|home| home.trim_end_matches('/') == trimmed) {
+        return Some("~");
+    }
+    trimmed.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
 /// The title a window wears, in the order `TERMINAL_CORE.md` §9 gives it: what the program
-/// set, then the foreground process's name, then the app's own.
+/// set, then the foreground process's name, then — before the app's own name — the folder
+/// the shell is in.
+///
+/// The folder tier is what a user actually sees, because the shipped integrations emit
+/// OSC 7 on every prompt and OSC 0/2 never: a plain shell reaches this tier, and a program
+/// that names itself (`vim README.md`) still wins, which is the point of leaving it fourth.
 ///
 /// Trimmed before it is judged, and whitespace counts as nothing: a program *clears* its
 /// title by sending an empty or blank OSC 0/2, and honouring that literally would leave the
 /// tab strip showing a blank label rather than falling through to a name.
-fn window_title<'a>(osc: Option<&'a str>, foreground: Option<&'a str>) -> &'a str {
+fn window_title<'a>(
+    osc: Option<&'a str>,
+    foreground: Option<&'a str>,
+    folder: Option<&'a str>,
+) -> &'a str {
     let named = |s: Option<&'a str>| s.map(str::trim).filter(|t| !t.is_empty());
     named(osc)
         .or_else(|| named(foreground))
+        .or_else(|| named(folder))
         .unwrap_or(DEFAULT_TITLE)
 }
 
@@ -4296,12 +4354,13 @@ fn title_update<'a>(
     key_pane: bool,
     osc: Option<&'a str>,
     foreground: Option<&'a str>,
+    folder: Option<&'a str>,
     last_set: Option<&str>,
 ) -> TitleUpdate<'a> {
     if !key_pane {
         return TitleUpdate::Forget;
     }
-    let wanted = window_title(osc, foreground);
+    let wanted = window_title(osc, foreground, folder);
     if last_set == Some(wanted) {
         TitleUpdate::Unchanged
     } else {
@@ -4543,7 +4602,7 @@ mod tests {
         selection_origin_at, settle_dividers, split_placement, tab_step, titlebar_contains_y,
         wants_mouse_moved,
     };
-    use super::{DEFAULT_TITLE, TitleUpdate, title_update, window_title};
+    use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title};
     use crate::keys::{Modifiers, vk};
     use mt_core::ChildExit;
     use mt_core::mouse::Tracking;
@@ -5734,41 +5793,114 @@ mod tests {
     #[test]
     fn a_title_the_program_set_is_the_one_the_window_wears() {
         assert_eq!(
-            window_title(Some("vim README.md"), Some("vim")),
+            window_title(Some("vim README.md"), Some("vim"), Some("src")),
             "vim README.md"
         );
     }
 
     #[test]
     fn without_a_title_the_window_takes_the_foreground_process_name() {
-        assert_eq!(window_title(None, Some("zsh")), "zsh");
+        assert_eq!(window_title(None, Some("zsh"), Some("src")), "zsh");
     }
 
     /// The state a bare `zsh` is in: no OSC 0/2 ever arrives and nothing has answered for
-    /// the process either.
+    /// the process either. This is the tier the shipped integrations actually reach — they
+    /// emit OSC 7 on every prompt and OSC 0/2 never — so it is what a tab normally reads.
     #[test]
-    fn with_neither_the_window_keeps_the_apps_own_name() {
-        assert_eq!(window_title(None, None), DEFAULT_TITLE);
+    fn with_neither_the_window_takes_the_folder_it_is_in() {
+        assert_eq!(
+            window_title(None, None, Some("metal-terminal")),
+            "metal-terminal"
+        );
+    }
+
+    /// Before the first prompt: the shell has started but has not reported a directory yet.
+    #[test]
+    fn with_nothing_at_all_the_window_keeps_the_apps_own_name() {
+        assert_eq!(window_title(None, None, None), DEFAULT_TITLE);
+    }
+
+    /// The folder loses to a program that names itself — which is the reason it is fourth
+    /// and not first. A tab reading `metal-terminal` while `vim README.md` is up would have
+    /// thrown away the more specific answer.
+    #[test]
+    fn a_program_that_names_itself_still_beats_the_folder() {
+        assert_eq!(
+            window_title(Some("vim README.md"), None, Some("metal-terminal")),
+            "vim README.md"
+        );
+    }
+
+    #[test]
+    fn a_folder_is_named_by_its_last_component_not_its_path() {
+        assert_eq!(
+            folder_label("/Users/alex/Documents/metal-terminal", Some("/Users/alex")),
+            Some("metal-terminal")
+        );
+    }
+
+    /// `~`, the way a prompt writes it — not `alex`, which names the account rather than
+    /// the place, and not the whole path.
+    #[test]
+    fn the_home_directory_is_a_tilde() {
+        assert_eq!(folder_label("/Users/alex", Some("/Users/alex")), Some("~"));
+        assert_eq!(folder_label("/Users/alex/", Some("/Users/alex")), Some("~"));
+        assert_eq!(folder_label("/Users/alex", Some("/Users/alex/")), Some("~"));
+    }
+
+    /// A subdirectory of home is *not* home, however much of the prefix it shares.
+    #[test]
+    fn a_directory_below_home_is_not_the_home_directory() {
+        assert_eq!(
+            folder_label("/Users/alexander", Some("/Users/alex")),
+            Some("alexander")
+        );
+    }
+
+    /// The root trims away to an empty string, and a tab labelled with nothing is the bug
+    /// this branch exists to prevent.
+    #[test]
+    fn the_root_directory_is_named_by_its_slash() {
+        assert_eq!(folder_label("/", None), Some("/"));
+        assert_eq!(folder_label("///", None), Some("/"));
+    }
+
+    /// OSC 7 with a relative or empty path is malformed. Answering `None` sends the title
+    /// down to the app's own name rather than putting nonsense in the tab.
+    #[test]
+    fn a_path_that_is_not_a_path_names_nothing() {
+        assert_eq!(folder_label("", None), None);
+    }
+
+    /// `$HOME` unset — a launchd job, a stripped environment — must not make every folder
+    /// look like home, and must not panic.
+    #[test]
+    fn a_missing_home_leaves_every_folder_named_normally() {
+        assert_eq!(
+            folder_label("/Users/alex", None),
+            Some("alex"),
+            "with no $HOME to compare against, home is just another directory"
+        );
     }
 
     /// Programs clear a title by sending an empty one, so this is the ordinary case and not
     /// a malformed sequence.
     #[test]
     fn an_empty_title_falls_through_to_the_process_name() {
-        assert_eq!(window_title(Some(""), Some("zsh")), "zsh");
+        assert_eq!(window_title(Some(""), Some("zsh"), None), "zsh");
     }
 
     /// The one `Renderer::title`'s own emptiness filter does not catch: a blank label is
     /// indistinguishable from no label in a tab strip.
     #[test]
     fn a_blank_title_is_no_title_either() {
-        assert_eq!(window_title(Some("   \t "), Some("zsh")), "zsh");
-        assert_eq!(window_title(Some(" \n"), None), DEFAULT_TITLE);
+        assert_eq!(window_title(Some("   \t "), Some("zsh"), None), "zsh");
+        assert_eq!(window_title(Some(" \n"), None, None), DEFAULT_TITLE);
     }
 
     #[test]
     fn surrounding_space_is_trimmed_off_a_title_that_has_one() {
-        assert_eq!(window_title(Some("  vim  "), None), "vim");
+        assert_eq!(window_title(Some("  vim  "), None, None), "vim");
     }
 
     /// The performance argument in one assertion: a pump that finds the same title asks
@@ -5776,7 +5908,7 @@ mod tests {
     #[test]
     fn a_title_that_has_not_changed_is_not_set_again() {
         assert_eq!(
-            title_update(true, Some("vim"), None, Some("vim")),
+            title_update(true, Some("vim"), None, None, Some("vim")),
             TitleUpdate::Unchanged
         );
     }
@@ -5784,7 +5916,7 @@ mod tests {
     #[test]
     fn a_title_that_changed_is_handed_on() {
         assert_eq!(
-            title_update(true, Some("less"), None, Some("vim")),
+            title_update(true, Some("less"), None, None, Some("vim")),
             TitleUpdate::Set("less")
         );
     }
@@ -5792,7 +5924,7 @@ mod tests {
     #[test]
     fn the_first_pump_sets_the_title_it_finds() {
         assert_eq!(
-            title_update(true, None, Some("zsh"), None),
+            title_update(true, None, Some("zsh"), None, None),
             TitleUpdate::Set("zsh")
         );
     }
@@ -5801,7 +5933,7 @@ mod tests {
     #[test]
     fn an_unfocused_pane_neither_sets_nor_remembers_a_title() {
         assert_eq!(
-            title_update(false, Some("vim"), None, Some("vim")),
+            title_update(false, Some("vim"), None, None, Some("vim")),
             TitleUpdate::Forget
         );
     }
@@ -5812,7 +5944,7 @@ mod tests {
     #[test]
     fn focus_coming_back_re_sets_a_title_that_never_changed() {
         assert_eq!(
-            title_update(true, Some("vim"), None, None),
+            title_update(true, Some("vim"), None, None, None),
             TitleUpdate::Set("vim")
         );
     }

@@ -10,6 +10,8 @@ pub mod menu;
 pub mod settings_ui;
 pub mod settings_window;
 pub mod split;
+pub mod tabmenu;
+pub mod tabwindow;
 pub mod updater;
 pub mod view;
 
