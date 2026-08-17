@@ -2416,3 +2416,1013 @@ fn l1_l3_l4_which_events_each_mode_reports() {
     assert!(mt_mouse(drag, MtMouse::Motion, Button::Left, 3, 4, MouseModifiers::default()).is_empty(), "?1002 does not report button-free motion");
     assert!(mt_mouse(buttons, MtMouse::Drag, Button::Left, 3, 4, MouseModifiers::default()).is_empty(), "?1000 does not report drag");
 }
+
+// ==================================================== G. SGR / rendition ===
+// **Session R4a — Pass 2 completion, group G.** Fifteen rows: G1–G5, G7–G11, G13–G16, G19.
+// `SEM-C:1198` lists every one of them as *"covered by `oracle.rs`'s grid / SGR / cursor /
+// mode / scrollback comparisons, to the extent those comparisons reach them"*, and says in the
+// same breath that the membership is **inferred from what `oracle.rs` compares, not from a
+// per-row check**. Doing the per-row check is what this section is.
+//
+// **Eight of the fifteen are reached by nothing, and `oracle.rs` says so itself.** Its `Attrs`
+// — now `tests/attrs/mod.rs`, moved there under R4-02 — carries six axes and its doc comment
+// names the exclusions as deliberate: colour (because the three engines resolve it at
+// different times, so a naive comparison measures whose default palette is whose), SGR 7
+// (same reason, from the other side), and blink and overline (because rio's `StyleFlags` can
+// represent neither). Those exclusions are correct engineering. They are also, one for one,
+// **G13 G14 G15 G16 G8 G7 G11** plus G19's background half. `grep -in colo tests/oracle.rs`
+// returns the wezterm palette config and three doc comments and nothing else: no comparison in
+// this repository reads a cell's colour.
+//
+// So this section does not widen `Attrs`. Widening it would reintroduce exactly the artifact
+// its comment records. It builds **aimed, cell-local, palette-independent** readers instead:
+//
+// - an *equivalence-class* reading of colour — "which cells in this row share an ink" — which
+//   every engine can answer in its own palette, and which therefore compares across three;
+// - a *literal* RGB reading, admissible for **G15 only**, where all three carry the triple;
+// - an underline-*kind* reading, because all three distinguish `4:n` and the shared `Attrs`
+//   provably folds them to a bool;
+// - blink and overline read from ours and wezterm, with rio recorded as **unable to witness**
+//   rather than counted as agreeing.
+//
+// **The `G` column of the matrix is unavailable to this session** — `libghostty-vt` needs Zig
+// exactly 0.15.2 and the feature is off (decision **D-08**), so where a row below says "three
+// engines" it means mt-core, rio and wezterm, and where it says "one witness" it means one.
+//
+// `mod attrs;` is declared **at the end of this file on purpose**: `audit/ADDENDUM.md` cites
+// eight `semantics.rs:<line>` anchors written the day before this session, and a declaration
+// at the top would have shifted every one of them silently. Nothing above this banner moved.
+
+mod attrs;
+use attrs::{Attrs, our_attrs, rio_attrs, wez_attrs};
+
+// ------------------------------------------------------ the flag axes ---
+
+/// The shared `Attrs` readers over a whole grid, through **this file's** wezterm constructor.
+///
+/// `oracle.rs` has a walker of the same name built on its own `wez_term`, which injects `?7h`.
+/// This one does not, for the reason stated at `wez_term_raw`: it must not be the harness that
+/// decides an autowrap question. That is why the walkers are per-file and only the readers are
+/// shared — R4-02 asks for the readers not to be duplicated, and they are not.
+fn wez_attr_grid_raw(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
+    let mut term = wez_term_raw(cols, rows, Box::new(Vec::new()));
+    term.advance_bytes(bytes);
+    let screen = term.screen_mut();
+    (0..rows)
+        .map(|row| {
+            (0..cols)
+                .map(|col| match screen.get_cell(col as usize, i64::from(row)) {
+                    Some(cell) => wez_attrs(cell),
+                    None => Attrs::default(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The six shared flag axes of one cell, on three engines.
+fn three_attrs(bytes: &[u8], col: u16, row: u16) -> Three<Attrs> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    let wez = wez_attr_grid_raw(bytes, SWEEP_COLS, SWEEP_ROWS);
+    Three {
+        mt: our_attrs(&mine, col, row),
+        rio: rio_attrs(&rio, col as usize, row as usize),
+        wez: wez[row as usize][col as usize],
+    }
+}
+
+// --------------------------------------------------- the underline kind ---
+
+/// Which underline, not whether. All three engines distinguish the `4:n` styles — we in three
+/// bits (`flags::UNDERLINE_STYLE_SHIFT`), rio in five separate `StyleFlags`, wezterm in an
+/// `Underline` enum — and the shared `Attrs` folds all of that to one bool
+/// (`style.flags.intersects(ALL_UNDERLINES)`), which is why G5 needed a reader of its own.
+///
+/// There is deliberately no `Other` variant. An earlier draft carried one for `4:9` — a style
+/// none of the three names — on the assumption that some engine would report it distinctly.
+/// Measured, none does: all three fold an unnamed style to `Single`, so a seventh variant
+/// would have been an enum arm no reader could ever produce, which is the shape of a witness
+/// that cannot say a thing and is never noticed for it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum UnderKind {
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+fn our_under(term: &Term, col: u16, row: u16) -> UnderKind {
+    use mt_core::screen::{UnderlineStyle, flags};
+    let Some(cell) = term.cell(col, row) else {
+        return UnderKind::None;
+    };
+    if cell.flags & flags::UNDERLINE == 0 {
+        return UnderKind::None;
+    }
+    match UnderlineStyle::from_flags(cell.flags) {
+        UnderlineStyle::Single => UnderKind::Single,
+        UnderlineStyle::Double => UnderKind::Double,
+        UnderlineStyle::Curly => UnderKind::Curly,
+        UnderlineStyle::Dotted => UnderKind::Dotted,
+        UnderlineStyle::Dashed => UnderKind::Dashed,
+    }
+}
+
+fn rio_under(term: &Crosswords<VoidListener>, col: usize, row: usize) -> UnderKind {
+    use rio_vt::crosswords::style::StyleFlags;
+    let square = term.grid[Line(row as i32)][Column(col)];
+    let styles = term.grid.style_set.styles();
+    let Some(style) = styles.get(square.style_id() as usize) else {
+        return UnderKind::None;
+    };
+    let f = style.flags;
+    if f.contains(StyleFlags::DOUBLE_UNDERLINE) {
+        UnderKind::Double
+    } else if f.contains(StyleFlags::UNDERCURL) {
+        UnderKind::Curly
+    } else if f.contains(StyleFlags::DOTTED_UNDERLINE) {
+        UnderKind::Dotted
+    } else if f.contains(StyleFlags::DASHED_UNDERLINE) {
+        UnderKind::Dashed
+    } else if f.contains(StyleFlags::UNDERLINE) {
+        UnderKind::Single
+    } else {
+        UnderKind::None
+    }
+}
+
+fn wez_under(cell: &wezterm_term::Cell) -> UnderKind {
+    use wezterm_term::Underline;
+    match cell.attrs().underline() {
+        Underline::None => UnderKind::None,
+        Underline::Single => UnderKind::Single,
+        Underline::Double => UnderKind::Double,
+        Underline::Curly => UnderKind::Curly,
+        Underline::Dotted => UnderKind::Dotted,
+        Underline::Dashed => UnderKind::Dashed,
+    }
+}
+
+fn three_under(bytes: &[u8], col: u16, row: u16) -> Three<UnderKind> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    let wez_kind = match wez.screen_mut().get_cell(col as usize, i64::from(row)) {
+        Some(cell) => wez_under(cell),
+        None => UnderKind::None,
+    };
+    Three { mt: our_under(&mine, col, row), rio: rio_under(&rio, col as usize, row as usize), wez: wez_kind }
+}
+
+// ---------------------------------------------------------- the ink axis ---
+
+/// **The instrument group G needed and this repository did not have.**
+///
+/// A cell's colour cannot be compared across the three directly, and `attrs/mod.rs` explains
+/// why: we store `fg`/`bg` already resolved through the active theme, rio stores an
+/// `AnsiColor` and wezterm a `ColorAttribute`, both resolved at draw time against a palette of
+/// their own. Comparing the values measures whose defaults are whose.
+///
+/// What *is* comparable is the **partition**: which cells of a row carry the same ink as which
+/// other cells. Every engine can answer that inside its own representation, and the answer is
+/// a sequence of small integers with no palette in it. `[0, 0, 1, 0]` means "cells 0, 1 and 3
+/// share an ink and cell 2 does not", and that sentence is true or false independently of what
+/// the ink actually is.
+///
+/// The one thing it cannot see is two *distinct* SGR spellings that resolve to the same value
+/// — `\e[31m` and a `38;2` triple that happens to equal the theme's red would be one class for
+/// us and two for the witnesses. That is a real difference and it is `i9`'s subject, not this
+/// reader's; the probes below never mix spellings inside one row for exactly that reason.
+fn classes<T: PartialEq>(keys: &[T]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut seen: Vec<&T> = Vec::new();
+    for k in keys {
+        let id = match seen.iter().position(|s| *s == k) {
+            Some(i) => i,
+            None => {
+                seen.push(k);
+                seen.len() - 1
+            }
+        };
+        out.push(id);
+    }
+    out
+}
+
+/// One row's `(foreground, background)` pairs, spelled in each engine's own vocabulary. Only
+/// ever consumed by [`classes`] — the strings are compared with each other, never across
+/// engines.
+fn our_inks(term: &Term, cols: u16, row: u16) -> Vec<String> {
+    (0..cols)
+        .map(|col| match term.cell(col, row) {
+            Some(cell) => format!("{:08x}/{:08x}", cell.fg, cell.bg),
+            None => "none/none".to_string(),
+        })
+        .collect()
+}
+
+fn rio_inks(term: &Crosswords<VoidListener>, cols: u16, row: u16) -> Vec<String> {
+    (0..cols)
+        .map(|col| {
+            let square = term.grid[Line(i32::from(row))][Column(col as usize)];
+            let styles = term.grid.style_set.styles();
+            match styles.get(square.style_id() as usize) {
+                Some(style) => format!("{:?}/{:?}", style.fg, style.bg),
+                None => "none/none".to_string(),
+            }
+        })
+        .collect()
+}
+
+fn wez_inks(term: &mut Terminal, cols: u16, row: u16) -> Vec<String> {
+    let screen = term.screen_mut();
+    (0..cols)
+        .map(|col| match screen.get_cell(col as usize, i64::from(row)) {
+            Some(cell) => format!("{:?}/{:?}", cell.attrs().foreground(), cell.attrs().background()),
+            None => "none/none".to_string(),
+        })
+        .collect()
+}
+
+/// The ink partition of one row, on three engines — the shape every colour row below reads.
+fn three_ink_classes(bytes: &[u8], row: u16) -> Three<Vec<usize>> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    Three {
+        mt: classes(&our_inks(&mine, SWEEP_COLS, row)),
+        rio: classes(&rio_inks(&rio, SWEEP_COLS, row)),
+        wez: classes(&wez_inks(&mut wez, SWEEP_COLS, row)),
+    }
+}
+
+/// Whether two named cells carry the same ink, asked of each engine **inside its own
+/// representation**. The partition reader above answers this for one row; G19 needs it across
+/// rows, because the cell a scroll blanks and the cell that records what the pen was are not
+/// on the same line.
+fn three_same_ink(bytes: &[u8], a: (u16, u16), b: (u16, u16)) -> Three<bool> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    Three {
+        mt: our_inks(&mine, SWEEP_COLS, a.1)[a.0 as usize] == our_inks(&mine, SWEEP_COLS, b.1)[b.0 as usize],
+        rio: rio_inks(&rio, SWEEP_COLS, a.1)[a.0 as usize] == rio_inks(&rio, SWEEP_COLS, b.1)[b.0 as usize],
+        wez: wez_inks(&mut wez, SWEEP_COLS, a.1)[a.0 as usize] == wez_inks(&mut wez, SWEEP_COLS, b.1)[b.0 as usize],
+    }
+}
+
+/// The literal triple, admissible for **G15 and nothing else**: `38;2`/`48;2` is the one
+/// spelling all three carry as an RGB value rather than as an index into a palette of their
+/// own, so here — and only here — the values themselves can be compared.
+fn three_rgb(bytes: &[u8], col: u16, row: u16) -> Three<Option<(u8, u8, u8)>> {
+    use rio_vt::config::colors::AnsiColor;
+    use wezterm_term::color::ColorAttribute;
+
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    // `fg` is RGBA8 packed `(r << 24) | (g << 16) | (b << 8) | a` — `term.rs`'s `rgba`.
+    let mt = mine.cell(col, row).map(|c| {
+        ((c.fg >> 24) as u8, ((c.fg >> 16) & 0xff) as u8, ((c.fg >> 8) & 0xff) as u8)
+    });
+
+    let mut rio_t = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio_t, bytes);
+    let square = rio_t.grid[Line(i32::from(row))][Column(col as usize)];
+    let styles = rio_t.grid.style_set.styles();
+    let rio = styles.get(square.style_id() as usize).and_then(|s| match s.fg {
+        AnsiColor::Spec(rgb) => Some((rgb.r, rgb.g, rgb.b)),
+        _ => None,
+    });
+
+    let mut wez_t = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez_t.advance_bytes(bytes);
+    let wez = wez_t.screen_mut().get_cell(col as usize, i64::from(row)).and_then(|c| {
+        match c.attrs().foreground() {
+            ColorAttribute::TrueColorWithDefaultFallback(t)
+            | ColorAttribute::TrueColorWithPaletteFallback(t, _) => {
+                let (r, g, b, _) = t.to_srgb_u8();
+                Some((r, g, b))
+            }
+            _ => None,
+        }
+    });
+
+    Three { mt, rio, wez }
+}
+
+// ------------------------------------------- the two one-witness axes ---
+
+/// SGR 5/6 blink and SGR 53 overline, as **ours and wezterm** — and rio's inability to
+/// represent either, stated rather than counted.
+///
+/// `attrs/mod.rs` leaves both out because rio's `StyleFlags` has no bit for them. That is the
+/// right call for a grid sweep and it is also the reason G7 and G11 have never been measured
+/// at all. Here they are measured with the witness that exists, and the row's confidence is
+/// written down as what one witness buys — the same shape `SEM-C:993-1000` uses for the mouse
+/// rows, which have wezterm and nobody else.
+///
+/// `blink` is wezterm's three-valued `Blink`, kept three-valued on purpose: we fold SGR 6 into
+/// SGR 5's bit and the matrix's G7 row says so, so a bool here would hide the one thing worth
+/// measuring.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct Rare {
+    blink_slow: bool,
+    blink_rapid: bool,
+    overline: bool,
+}
+
+fn our_rare(term: &Term, col: u16, row: u16) -> Rare {
+    use mt_core::screen::{ext_flags, flags};
+    let Some(cell) = term.cell(col, row) else {
+        return Rare { blink_slow: false, blink_rapid: false, overline: false };
+    };
+    Rare {
+        // One bit for both, by design — SGR 6 sets the same flag SGR 5 does.
+        blink_slow: cell.ext & ext_flags::BLINK != 0,
+        blink_rapid: false,
+        overline: cell.flags & flags::OVERLINE != 0,
+    }
+}
+
+fn wez_rare(cell: &wezterm_term::Cell) -> Rare {
+    use wezterm_term::Blink;
+    let a = cell.attrs();
+    Rare {
+        blink_slow: a.blink() == Blink::Slow,
+        blink_rapid: a.blink() == Blink::Rapid,
+        overline: a.overline(),
+    }
+}
+
+/// Ours and wezterm's reading of the two axes rio cannot represent. Deliberately **not** a
+/// `Three`: there is no third value to put in it, and a `Three` with a default in the rio slot
+/// is precisely the constant-answering witness METHOD §6 is about.
+fn two_rare(bytes: &[u8], col: u16, row: u16) -> (Rare, Rare) {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    let theirs = match wez.screen_mut().get_cell(col as usize, i64::from(row)) {
+        Some(cell) => wez_rare(cell),
+        None => Rare { blink_slow: false, blink_rapid: false, overline: false },
+    };
+    (our_rare(&mine, col, row), theirs)
+}
+
+// =========================================== positive controls, group G ===
+// METHOD §6, once per reader. Each must be shown able to say **both** things.
+
+/// **The mirrored control R4-02 asks for.** `oracle.rs`'s
+/// `the_attribute_readers_actually_see_an_attribute` proves the shared readers see an
+/// attribute under *that* file's harness — the one with the `?7h` equaliser. This file builds
+/// wezterm differently, so the same readers need the same proof here, or every "they agree"
+/// below could be three readers agreeing on `Attrs::default()`.
+#[test]
+fn control_the_shared_attribute_readers_see_an_attribute_here_too() {
+    let bytes = b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[9mS\x1b[0m\x1b[2mD\x1b[0m";
+    for (col, name) in [(0u16, "bold"), (1, "italic"), (2, "underline"), (3, "strike"), (4, "dim")] {
+        let three = three_attrs(bytes, col, 0);
+        assert_ne!(three.mt, Attrs::default(), "our reader saw no {name} at col {col}");
+        assert_ne!(three.rio, Attrs::default(), "rio's reader saw no {name} at col {col}");
+        assert_ne!(three.wez, Attrs::default(), "wezterm's reader saw no {name} at col {col}");
+        assert!(three.unanimous(), "{name}: the three disagreed — {three:?}");
+    }
+    // The other half: an untouched cell must read back as nothing on all three, or the
+    // readers are stuck at "some attribute".
+    let plain = three_attrs(b"x", 0, 0);
+    assert_eq!(plain.mt, Attrs::default(), "our reader invents an attribute on plain text");
+    assert!(plain.unanimous(), "plain text disagreed: {plain:?}");
+}
+
+/// The underline-kind reader can tell the kinds apart, and is not answering `Single` to
+/// everything. Both halves matter: a reader that collapsed `4:3` to `Single` would make G5
+/// pass while measuring exactly what the shared `Attrs` already measures.
+#[test]
+fn control_the_underline_kind_reader_can_tell_two_kinds_apart() {
+    let single = three_under(b"\x1b[4mU", 0, 0);
+    let curly = three_under(b"\x1b[4:3mU", 0, 0);
+    assert_eq!(single.mt, UnderKind::Single, "our reader cannot see a plain underline");
+    assert_eq!(curly.mt, UnderKind::Curly, "our reader folds 4:3 into a plain underline");
+    assert_ne!(single.rio, curly.rio, "rio's reader answers one kind for two");
+    assert_ne!(single.wez, curly.wez, "wezterm's reader answers one kind for two");
+    let none = three_under(b"U", 0, 0);
+    assert_eq!(
+        (none.mt, none.rio, none.wez),
+        (UnderKind::None, UnderKind::None, UnderKind::None),
+        "an unstyled cell is not underlined on any engine"
+    );
+}
+
+/// The ink reader can say **same** and **different**, on each engine separately. Without the
+/// first half a partition of all-zeroes would look like agreement; without the second, a
+/// reader that gave every cell its own class would too.
+#[test]
+fn control_the_ink_class_reader_can_say_same_and_different() {
+    // Three cells: red, default, red again. Same-different-same, on every engine.
+    let three = three_ink_classes(b"\x1b[31mA\x1b[39mB\x1b[31mC", 0);
+    for (name, row) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
+        assert_eq!(row[0], row[2], "{name}: two cells written under one SGR read as two inks");
+        assert_ne!(row[0], row[1], "{name}: a coloured cell and a default cell read as one ink");
+    }
+    // And the flat case: four cells, one ink, no partition at all.
+    let flat = three_ink_classes(b"\x1b[31mABCD", 0);
+    for (name, row) in [("mt", &flat.mt), ("rio", &flat.rio), ("wez", &flat.wez)] {
+        assert_eq!(&row[..4], &[0, 0, 0, 0], "{name}: one SGR run came back partitioned");
+    }
+}
+
+/// The literal-triple reader reads the triple that was set, on all three, and answers `None`
+/// where no triple was set — the half that stops "all three agree" from meaning "all three
+/// returned `None`".
+#[test]
+fn control_the_truecolour_reader_reads_the_triple_and_knows_when_there_is_none() {
+    let set = three_rgb(b"\x1b[38;2;17;34;51mX", 0, 0);
+    assert_eq!(
+        (set.mt, set.rio, set.wez),
+        (Some((17, 34, 51)), Some((17, 34, 51)), Some((17, 34, 51))),
+        "the truecolour reader did not read back what was set: {set:?}"
+    );
+    let unset = three_rgb(b"\x1b[31mX", 0, 0);
+    assert_eq!(unset.rio, None, "rio reported a triple for an indexed colour");
+    assert_eq!(unset.wez, None, "wezterm reported a triple for an indexed colour");
+}
+
+/// The blink and overline readers are not stuck, on either engine that has them.
+#[test]
+fn control_the_blink_and_overline_readers_are_not_stuck() {
+    let (mt_on, wez_on) = two_rare(b"\x1b[5m\x1b[53mX", 0, 0);
+    assert!(mt_on.blink_slow && mt_on.overline, "our reader sees neither blink nor overline");
+    assert!(wez_on.blink_slow && wez_on.overline, "wezterm's reader sees neither");
+    let (mt_off, wez_off) = two_rare(b"X", 0, 0);
+    assert!(!mt_off.blink_slow && !mt_off.overline, "our reader is stuck on");
+    assert!(!wez_off.blink_slow && !wez_off.overline, "wezterm's reader is stuck on");
+}
+
+// ================================================== the fifteen G rows ===
+
+/// One row of cells, cell *i* written under `sgrs[i]` — the shape every ink-partition probe
+/// below reads. The character is the same everywhere on purpose: the partition is about ink.
+fn ink_row(sgrs: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in sgrs {
+        out.extend_from_slice(format!("\x1b[{s}mX").as_bytes());
+    }
+    out
+}
+
+/// **G1 — SGR 0 reset, and the matrix's "also on empty params".**
+///
+/// Every axis this session can read is set at once and then cleared two ways: `\e[0m`, and the
+/// empty-parameter `\e[m` the row's note names. A reset that missed one axis on one engine is
+/// the whole question, so the probe asserts on the full `Attrs`, on the underline *kind*, on
+/// the ink partition and on the two one-witness axes rather than on any single bit.
+#[test]
+fn g1_sgr_0_and_the_empty_parameter_reset_every_axis() {
+    let all = "1;2;3;4:3;5;7;8;9;53;31;41";
+    for (name, reset) in [("SGR 0", "0"), ("empty params", "")] {
+        let bytes = ink_row(&[all, reset]);
+        let three = three_attrs(&bytes, 1, 0);
+        assert_eq!(three.mt, Attrs::default(), "{name}: our flags survived the reset — {three:?}");
+        assert!(three.unanimous(), "{name}: the three disagree after a reset — {three:?}");
+        assert_eq!(three_under(&bytes, 1, 0).mt, UnderKind::None, "{name}: our underline survived");
+
+        let (mine, wez) = two_rare(&bytes, 1, 0);
+        assert_eq!(mine, wez, "{name}: blink/overline disagree with wezterm after a reset");
+        assert!(!mine.blink_slow && !mine.overline, "{name}: our blink or overline survived");
+
+        // The ink half: a reset cell must share its ink with an untouched one, on all three.
+        let with_plain = ink_row(&[all, reset, "39;49"]);
+        let ink = three_ink_classes(&with_plain, 0);
+        for (engine, row) in [("mt", &ink.mt), ("rio", &ink.rio), ("wez", &ink.wez)] {
+            assert_eq!(row[1], row[2], "{name}: {engine} — a reset cell does not carry default ink");
+            assert_ne!(row[0], row[1], "{name}: {engine} — the reader saw no colour to reset");
+        }
+    }
+}
+
+/// **G2 — intensity as one axis (1 / 2 / 22), and the row's own note is too strong.**
+///
+/// `MATRIX:253` reads *"Bold clears dim and vice-versa — aligned to both witnesses after
+/// `attributes_agree_under_the_consensus_rule`"*. Measured at the boundary that alignment did
+/// not name — **both intensities live at once** — the two witnesses do not agree with each
+/// other: wezterm carries a three-valued `Intensity` and takes the later code, rio carries
+/// `BOLD` and `DIM` as independent bits and ends up holding both. We are with wezterm.
+///
+/// So the consensus rule has nothing to convict us with (`witnesses_split`), and this is
+/// recorded as a split rather than as agreement — a witness answering for a reason of its own
+/// is not a witness, which is the whole of METHOD §6.
+#[test]
+fn g2_intensity_is_one_axis_where_the_witnesses_allow_the_question() {
+    // The unambiguous half: one intensity at a time, and `22` clearing whichever stands.
+    for (name, sgr, want) in [
+        ("bold alone", "1", (true, false)),
+        ("dim alone", "2", (false, true)),
+        ("bold then 22", "1;22", (false, false)),
+        ("dim then 22", "2;22", (false, false)),
+    ] {
+        let three = three_attrs(&ink_row(&[sgr]), 0, 0);
+        assert_eq!((three.mt.bold, three.mt.dim), want, "{name}: ours — {three:?}");
+        assert!(three.unanimous(), "{name}: the three disagree — {three:?}");
+    }
+
+    // The half the row's note asserts and the witnesses will not settle. Both spellings are
+    // asked, because "one SGR with two parameters" and "two SGRs" reach the intensity state
+    // by different routes and an engine may treat them differently.
+    for (name, sgr) in [
+        ("bold then dim, one SGR", "1;2"),
+        ("dim then bold, one SGR", "2;1"),
+        ("bold then dim, two SGRs", "1m\x1b[2"),
+        ("dim then bold, two SGRs", "2m\x1b[1"),
+    ] {
+        let three = three_attrs(&ink_row(&[sgr]), 0, 0);
+        println!(
+            "G2 {name}: mt ({}, {}) rio ({}, {}) wez ({}, {})  [bold, dim]",
+            three.mt.bold, three.mt.dim, three.rio.bold, three.rio.dim, three.wez.bold, three.wez.dim
+        );
+        assert!(
+            three.witnesses_split(),
+            "{name}: the witnesses agreed after all — this probe's premise, and the verdict \
+             filed against it, need re-taking: {three:?}"
+        );
+        assert!(!three.ours_alone(), "{name}: the consensus rule convicts us — {three:?}");
+        assert_eq!(three.mt, three.wez, "{name}: we no longer side with the one-axis engine — {three:?}");
+        assert!(
+            three.mt.bold ^ three.mt.dim,
+            "{name}: ours holds both intensities, which is the thing the row says it does not"
+        );
+        assert!(three.rio.bold && three.rio.dim, "{name}: rio no longer holds both — {three:?}");
+    }
+}
+
+/// **G3 italic, G4 underline, G9 hidden, G10 strike** — the four axes the shared `Attrs`
+/// reaches directly, each set and each cleared by its own reset code. Four rows in one probe
+/// because they share a shape and nothing about them interacts.
+#[test]
+fn g3_g4_g9_g10_the_simple_axes_set_and_clear() {
+    let axes: [(&str, &str, &str, fn(&Attrs) -> bool); 4] = [
+        ("G3 italic", "3", "23", |a| a.italic),
+        ("G4 underline", "4", "24", |a| a.underline),
+        ("G9 hidden", "8", "28", |a| a.hidden),
+        ("G10 strike", "9", "29", |a| a.strike),
+    ];
+    for (row, set, clear, read) in axes {
+        let on = three_attrs(&ink_row(&[set]), 0, 0);
+        assert!(read(&on.mt), "{row}: ours did not set it — {on:?}");
+        assert!(on.unanimous(), "{row}: the three disagree once set — {on:?}");
+
+        let off = three_attrs(&ink_row(&[&format!("{set};{clear}")]), 0, 0);
+        assert!(!read(&off.mt), "{row}: ours did not clear it — {off:?}");
+        assert_eq!(off.mt, Attrs::default(), "{row}: clearing it disturbed another axis — {off:?}");
+        assert!(off.unanimous(), "{row}: the three disagree once cleared — {off:?}");
+    }
+}
+
+/// **G5 — the `4:n` underline styles**, the row the shared `Attrs` provably cannot witness:
+/// it folds every kind into one bool (`intersects(ALL_UNDERLINES)`), so until this probe the
+/// only thing established about `4:3` was that it underlines *something*.
+///
+/// Five named styles, plus the two boundaries that matter: `4:0` is "off" and not a style, and
+/// `4:9` is a style nobody names — where the matrix's own G5 note ("`UnderlineStyle` in 3
+/// bits") meets an engine that has an enum instead.
+#[test]
+fn g5_underline_styles_are_distinguished_not_folded() {
+    for (param, want) in [
+        ("4", UnderKind::Single),
+        ("4:1", UnderKind::Single),
+        ("4:2", UnderKind::Double),
+        ("4:3", UnderKind::Curly),
+        ("4:4", UnderKind::Dotted),
+        ("4:5", UnderKind::Dashed),
+    ] {
+        let three = three_under(&ink_row(&[param]), 0, 0);
+        assert_eq!(three.mt, want, "{param}: ours read the wrong kind — {three:?}");
+        assert!(three.unanimous(), "{param}: the three read different kinds — {three:?}");
+        // And the shared `Attrs` sees the same cell as a plain bool, which is the point.
+        assert!(three_attrs(&ink_row(&[param]), 0, 0).mt.underline, "{param}: not underlined at all");
+    }
+
+    // `4:0` turns it off; it is not a sixth style.
+    let off = three_under(&ink_row(&["4:3;4:0"]), 0, 0);
+    assert_eq!(off.mt, UnderKind::None, "4:0 left an underline standing — {off:?}");
+    assert!(off.unanimous(), "4:0 read differently across the three — {off:?}");
+
+    // `24` clears a styled underline, not just a plain one.
+    let cleared = three_under(&ink_row(&["4:5;24"]), 0, 0);
+    assert_eq!(cleared.mt, UnderKind::None, "SGR 24 did not clear a dashed underline — {cleared:?}");
+    assert!(cleared.unanimous(), "SGR 24 read differently across the three — {cleared:?}");
+
+    // An unnamed style. `mt-core` documents "an unknown style still underlines"; measured, all
+    // three go further and agree on *which* — they fold it to a plain single underline.
+    let unknown = three_under(&ink_row(&["4:9"]), 0, 0);
+    assert_ne!(unknown.mt, UnderKind::None, "4:9 dropped the underline entirely on ours");
+    assert_eq!(unknown.mt, UnderKind::Single, "4:9 is no longer folded to a plain underline");
+    assert!(unknown.unanimous(), "4:9 is no longer read alike by the three — {unknown:?}");
+}
+
+/// **G7 — blink 5 / 6 / 25, with one witness.** rio's `StyleFlags` has no blink bit at all
+/// (`attrs/mod.rs` says so and that is why the shared reader omits the axis), so this row has
+/// **wezterm and nobody else** — the same one-witness shape `SEM-C` records for the L rows,
+/// and it is written down here rather than implied.
+///
+/// The measurable question is the matrix's own G7 note, "5 and 6 folded to one bit": wezterm
+/// carries a three-valued `Blink`, we carry one flag. The fold is a real difference and this
+/// probe pins its exact extent.
+#[test]
+fn g7_blink_folds_slow_and_rapid_where_wezterm_separates_them() {
+    let (slow_mt, slow_wez) = two_rare(&ink_row(&["5"]), 0, 0);
+    assert!(slow_mt.blink_slow, "SGR 5 did not set our blink bit");
+    assert!(slow_wez.blink_slow, "SGR 5 is not slow blink on wezterm");
+
+    let (rapid_mt, rapid_wez) = two_rare(&ink_row(&["6"]), 0, 0);
+    assert!(rapid_mt.blink_slow, "SGR 6 must set the same one bit SGR 5 does");
+    assert!(!rapid_mt.blink_rapid, "we have no rapid bit to set");
+    assert!(rapid_wez.blink_rapid, "SGR 6 is rapid blink on wezterm");
+    println!(
+        "G7 the fold, measured: SGR 6 → mt {{slow {} rapid {}}} · wez {{slow {} rapid {}}}",
+        rapid_mt.blink_slow, rapid_mt.blink_rapid, rapid_wez.blink_slow, rapid_wez.blink_rapid
+    );
+
+    // SGR 25 clears both spellings, on both engines.
+    for set in ["5", "6"] {
+        let (mt, wez) = two_rare(&ink_row(&[&format!("{set};25")]), 0, 0);
+        assert!(!mt.blink_slow, "SGR 25 did not clear our blink after SGR {set}");
+        assert!(!wez.blink_slow && !wez.blink_rapid, "SGR 25 did not clear wezterm's after SGR {set}");
+    }
+}
+
+/// **G8 — inverse 7 / 27, a difference in kind that no grid comparison can state.**
+///
+/// `attrs/mod.rs` excludes SGR 7 from the shared axes because we apply it at write time — the
+/// cell is stored with its foreground and background already exchanged — while rio and wezterm
+/// store a bit and exchange at draw time. So the two representations disagree by construction
+/// and neither is wrong; what has to be established is that the **observable result** is the
+/// same, and that is what the ink partition can say and a bit comparison cannot.
+///
+/// Read: an inverse cell's `(fg, bg)` must equal the swap of a plain cell's, and `27` must put
+/// it back. On the witnesses the same fact appears as a flag, so both spellings are asserted.
+#[test]
+fn g8_inverse_is_resolved_at_write_time_and_the_result_matches() {
+    let bytes = ink_row(&["31;44", "7", "27"]);
+
+    // Ours: cell 1 is the swap of cell 0, cell 2 is cell 0 again.
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(&bytes, 0);
+    let plain = mine.cell(0, 0).expect("cell 0");
+    let inverse = mine.cell(1, 0).expect("cell 1");
+    let back = mine.cell(2, 0).expect("cell 2");
+    assert_eq!(
+        (inverse.fg, inverse.bg),
+        (plain.bg, plain.fg),
+        "SGR 7 did not exchange the pair at write time"
+    );
+    assert_eq!((back.fg, back.bg), (plain.fg, plain.bg), "SGR 27 did not put the pair back");
+    assert_ne!(plain.fg, plain.bg, "the probe needs a pen whose two halves differ");
+
+    // The witnesses: same fact, spelled as a bit, and their stored ink is *unchanged* — which
+    // is exactly why the ink partition below reads differently on us than on them.
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, &bytes);
+    let rio_flag = |col: usize| {
+        use rio_vt::crosswords::style::StyleFlags;
+        let square = rio.grid[Line(0)][Column(col)];
+        rio.grid.style_set.styles()[square.style_id() as usize].flags.contains(StyleFlags::INVERSE)
+    };
+    assert!(!rio_flag(0) && rio_flag(1) && !rio_flag(2), "rio's INVERSE bit does not follow 7/27");
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(&bytes);
+    let screen = wez.screen_mut();
+    let wez_flag: Vec<bool> =
+        (0..3).map(|col| screen.get_cell(col, 0).map(|c| c.attrs().reverse()).unwrap_or(false)).collect();
+    assert_eq!(wez_flag, [false, true, false], "wezterm's reverse bit does not follow 7/27");
+
+    // And the difference in kind, stated as a measurement rather than as a claim: ours
+    // partitions the row into two inks, the witnesses into one.
+    let ink = three_ink_classes(&bytes, 0);
+    assert_eq!(ink.mt[..3], [0, 1, 0], "ours must show the exchange as a different ink");
+    assert_eq!(ink.rio[..3], [0, 0, 0], "rio stores one ink and a bit");
+    assert_eq!(ink.wez[..3], [0, 0, 0], "wezterm stores one ink and a bit");
+}
+
+/// **G11 — overline 53 / 55, with one witness.** rio has no overline bit either. Same shape
+/// as G7 and the same caveat: one witness, and it is named.
+#[test]
+fn g11_overline_has_exactly_one_witness_and_agrees_with_it() {
+    let (on_mt, on_wez) = two_rare(&ink_row(&["53"]), 0, 0);
+    assert!(on_mt.overline, "SGR 53 did not set our overline");
+    assert_eq!(on_mt.overline, on_wez.overline, "SGR 53 disagrees with the only witness");
+
+    let (off_mt, off_wez) = two_rare(&ink_row(&["53;55"]), 0, 0);
+    assert!(!off_mt.overline, "SGR 55 did not clear our overline");
+    assert_eq!(off_mt.overline, off_wez.overline, "SGR 55 disagrees with the only witness");
+
+    // 53 must not disturb the axes the shared reader can see — the cheap way this could be
+    // wrong is a bit collision, and `flags::OVERLINE` sits next to `UNDERLINE_STYLE_MASK`.
+    let three = three_attrs(&ink_row(&["53"]), 0, 0);
+    assert_eq!(three.mt, Attrs::default(), "SGR 53 set something else as well — {three:?}");
+    assert_eq!(three_under(&ink_row(&["53"]), 0, 0).mt, UnderKind::None, "SGR 53 set an underline");
+}
+
+/// **G13 — the indexed banks: 30–37, 40–47, 90–97, 100–107.**
+///
+/// Read as a partition, not as values: eight cells written under eight codes must fall into
+/// eight classes on every engine, and the same code twice must fall into one. That is
+/// palette-independent — it is true of xterm's defaults, of ours and of rio's alike — where
+/// comparing the resolved colours would only measure whose theme is whose.
+///
+/// The bright bank is the half worth measuring: **ours resolves through the theme**, so
+/// `\e[90m` and `\e[30m` collapsing into one class would be a real defect of the theme
+/// mapping that no witness could show us, because rio and wezterm keep the index and can
+/// never collapse anything.
+#[test]
+fn g13_the_four_indexed_banks_are_sixteen_distinct_inks() {
+    for (bank, base) in [("fg normal", 30u16), ("bg normal", 40), ("fg bright", 90), ("bg bright", 100)] {
+        let codes: Vec<String> = (0..8).map(|i| (base + i).to_string()).collect();
+        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+        let ink = three_ink_classes(&ink_row(&refs), 0);
+        assert_eq!(ink.mt[..8], [0, 1, 2, 3, 4, 5, 6, 7], "{bank}: ours does not give eight inks — {ink:?}");
+        assert!(ink.unanimous(), "{bank}: the three partition the bank differently — {ink:?}");
+    }
+
+    // Normal against bright, in one row: sixteen codes, sixteen inks, no collapse.
+    let codes: Vec<String> = (0..8).map(|i| (30 + i).to_string()).chain((0..8).map(|i| (90 + i).to_string())).collect();
+    let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+    let ink = three_ink_classes(&ink_row(&refs), 0);
+    assert_eq!(ink.mt[..16], (0..16).collect::<Vec<_>>()[..], "the bright bank collides with the normal one — {ink:?}");
+    assert!(ink.unanimous(), "the three disagree about the two banks — {ink:?}");
+
+    // The same code twice is one ink — the half that stops "sixteen classes" from meaning
+    // "the reader gives every cell its own".
+    let repeat = three_ink_classes(&ink_row(&["31", "32", "31"]), 0);
+    for (engine, row) in [("mt", &repeat.mt), ("rio", &repeat.rio), ("wez", &repeat.wez)] {
+        assert_eq!(row[..3], [0, 1, 0], "{engine}: one code gave two inks — {repeat:?}");
+    }
+}
+
+/// **G14 — `38;5` / `48;5`.** The same partition reading, over the three regions of the
+/// 256-colour space that are built differently: the first sixteen (aliases of the indexed
+/// bank), the 6×6×6 cube, and the greyscale ramp.
+///
+/// **The cube's *values* are known to differ** — `audit/ADDENDUM.md` §1.1 records rio using a
+/// linear `0/51/102/…` ramp against xterm's `0/95/135/175/215/255` on 208 of 240 indices —
+/// which is exactly why this row is read as a partition. Distinctness is the property `38;5`
+/// has to have; agreeing about what colour index 100 *is* is a palette question and belongs to
+/// J2, where it is already filed.
+#[test]
+fn g14_the_256_colour_space_partitions_the_same_way_on_three_engines() {
+    for (region, indices) in [
+        ("low sixteen", vec![0u16, 1, 7, 8, 9, 15]),
+        ("the cube", vec![16, 21, 100, 196, 230, 231]),
+        ("the grey ramp", vec![232, 240, 248, 255]),
+    ] {
+        let codes: Vec<String> = indices.iter().map(|i| format!("38;5;{i}")).collect();
+        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+        let ink = three_ink_classes(&ink_row(&refs), 0);
+        let want: Vec<usize> = (0..indices.len()).collect();
+        assert_eq!(ink.mt[..indices.len()], want[..], "{region}: ours collapsed two indices — {ink:?}");
+        assert!(ink.unanimous(), "{region}: the three partition it differently — {ink:?}");
+    }
+
+    // The background spelling, and a repeat, in one row.
+    let bg = three_ink_classes(&ink_row(&["48;5;17", "48;5;18", "48;5;17"]), 0);
+    for (engine, row) in [("mt", &bg.mt), ("rio", &bg.rio), ("wez", &bg.wez)] {
+        assert_eq!(row[..3], [0, 1, 0], "{engine}: `48;5` did not partition — {bg:?}");
+    }
+}
+
+/// **G15 — truecolour `38;2` / `48;2`, the one colour row that can be compared literally.**
+///
+/// Every other colour row goes through the partition reader because the three engines resolve
+/// an index against a palette of their own. `38;2` carries the triple itself, so here — and
+/// only here — the values are the same question on all three and are asserted as such.
+#[test]
+fn g15_truecolour_is_carried_as_the_literal_triple() {
+    for triple in [(0u8, 0u8, 0u8), (1, 2, 3), (17, 34, 51), (255, 255, 255), (212, 130, 111)] {
+        let (r, g, b) = triple;
+        let three = three_rgb(&ink_row(&[&format!("38;2;{r};{g};{b}")]), 0, 0);
+        assert_eq!(three.mt, Some(triple), "ours did not keep the triple — {three:?}");
+        assert!(three.unanimous(), "the three read different triples for {triple:?} — {three:?}");
+    }
+
+    // `48;2` as a partition, since the literal reader is a foreground one: two triples that
+    // differ by one unit must not collapse anywhere.
+    let bg = three_ink_classes(&ink_row(&["48;2;10;20;30", "48;2;10;20;31", "48;2;10;20;30"]), 0);
+    for (engine, row) in [("mt", &bg.mt), ("rio", &bg.rio), ("wez", &bg.wez)] {
+        assert_eq!(row[..3], [0, 1, 0], "{engine}: two distinct backgrounds collapsed — {bg:?}");
+    }
+}
+
+/// **G16 — default fg / bg (39 / 49), and the `DEFAULT_FG` flag the row exists for.**
+///
+/// The matrix's note is not about the SGR codes at all: *"`DEFAULT_FG` exists so a live theme
+/// change can retint only theme-coloured cells"*. So the row has two halves, and only the
+/// first is differential.
+///
+/// The second half is the cross-check this session's block asks for by name. R3-05 changed
+/// DECRQSS **because of** this flag — an indexed colour now reports as its index rather than
+/// as a resolved triple — so the flag and the readback have to agree about one thing: a cell
+/// whose foreground is the theme's default is a cell whose SGR readback names no foreground.
+/// If those two ever disagree, a client that saves and restores SGR moves cells between the
+/// two populations, which is the defect I9-a was.
+#[test]
+fn g16_default_fg_and_bg_and_the_decrqss_readback_agree() {
+    use mt_core::screen::flags;
+
+    // The differential half: `39` and `49` return the cell to the ink an untouched cell has.
+    let bytes = ink_row(&["31;41", "39;49", "0"]);
+    let ink = three_ink_classes(&bytes, 0);
+    for (engine, row) in [("mt", &ink.mt), ("rio", &ink.rio), ("wez", &ink.wez)] {
+        assert_eq!(row[1], row[2], "{engine}: `39;49` and `0` left different ink");
+        assert_ne!(row[0], row[1], "{engine}: the reader saw nothing to return from");
+    }
+    // Each half on its own, so a probe that only ever moved both cannot pass by accident.
+    let fg_only = three_ink_classes(&ink_row(&["31", "39", "0"]), 0);
+    let bg_only = three_ink_classes(&ink_row(&["41", "49", "0"]), 0);
+    for (name, three) in [("39", &fg_only), ("49", &bg_only)] {
+        for (engine, row) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
+            assert_eq!(row[1], row[2], "{engine}: `{name}` did not restore the default");
+            assert_ne!(row[0], row[1], "{engine}: `{name}`'s probe set no colour to begin with");
+        }
+    }
+
+    // The flag half, which is ours alone: set on a default-foreground cell, clear on a
+    // coloured one, and back on again after `39`.
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(&ink_row(&["0", "31", "39", "38;2;1;2;3"]), 0);
+    let has_default = |col: u16| mine.cell(col, 0).expect("cell").flags & flags::DEFAULT_FG != 0;
+    assert!(has_default(0), "an untouched cell is not marked as theme-coloured");
+    assert!(!has_default(1), "an indexed foreground still claims to follow the theme");
+    assert!(has_default(2), "`39` did not put the cell back into the theme-following population");
+    assert!(!has_default(3), "a truecolour foreground still claims to follow the theme");
+
+    // The cross-check: the flag and the DECRQSS readback must name the same population.
+    // wezterm refuses `$q m` and rio has no DECRQSS at all (`SEM-C:1585-1586`), so this half
+    // is graded against internal consistency, exactly as I9 is — no oracle is implied.
+    let sgr_of = |bytes: &[u8]| {
+        let reply = our_reply(bytes);
+        assert!(reply.starts_with(b"\x1bP1$r") && reply.ends_with(b"m\x1b\\"), "not an SGR readback: {:?}", show(&reply));
+        String::from_utf8_lossy(&reply[5..reply.len() - 3]).to_string()
+    };
+    assert_eq!(sgr_of(b"\x1bP$qm\x1b\\"), "0", "a fresh pen reports a foreground it does not have");
+    assert_eq!(sgr_of(b"\x1b[31m\x1bP$qm\x1b\\"), "0;31", "an indexed foreground is not reported as its index");
+    assert_eq!(sgr_of(b"\x1b[31m\x1b[39m\x1bP$qm\x1b\\"), "0", "`39` left a foreground in the readback");
+    assert_eq!(sgr_of(b"\x1b[41m\x1b[49m\x1bP$qm\x1b\\"), "0", "`49` left a background in the readback");
+}
+
+/// **G19 — "an erased cell carries the pen's background", the B5 rule.**
+///
+/// Deliberately **not** tested only through an erase. `pen.blank()` is handed to every erase
+/// *and* to every scroll and line insertion, and the erase path is the one that already has
+/// witnesses; testing there alone would witness the fast path and nothing else, which is what
+/// this session's block warns about. So the same question is asked six ways: `ECH`, `EL`,
+/// `ED`, `IL`, `SU`, and a scroll caused by ordinary output running off the bottom.
+///
+/// It also lands squarely on the two filed blank-pen findings —
+/// `is_known_blank_pen_divergence` (A1: a blank where we carry no attributes and a witness
+/// carries the pen's) and `is_pen_on_a_blank_the_witnesses_cleared` (R2x-04's subject, where
+/// two divergences cancel). Both are about the **flag** axes on a blank. This row is about the
+/// **background**, which neither predicate can see, so the two do not overlap — and the probe
+/// asserts the flag axes separately below so the boundary between them is measured rather than
+/// assumed.
+#[test]
+fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
+    // Every row is filled first, by absolute placement rather than by newlines, so that the
+    // fill itself never scrolls and each case's blanked row is at a known index. `MARKER` is
+    // written last, at the top right, under the same pen — it is the independent reading of
+    // "what the pen's background actually is", and it sits where no case blanks after it.
+    const MARKER: &str = "\x1b[1;20H\x1b[41mZ";
+    let fill = {
+        let mut out = Vec::new();
+        for row in 1..=SWEEP_ROWS {
+            out.extend_from_slice(format!("\x1b[{row};1HXXXXXXXXXX").as_bytes());
+        }
+        out
+    };
+
+    // **The control for the reading the loop below uses.** "The blanked cell shares an ink
+    // with the marker" would be true of every cell on every engine if the marker's ink were
+    // the default one, so first: a cell written *without* the pen must not share it. All
+    // three must say no, or the six answers that follow mean nothing.
+    let mut plain = fill.clone();
+    plain.extend_from_slice(MARKER.as_bytes());
+    let different = three_same_ink(&plain, (0, 0), (SWEEP_COLS - 1, 0));
+    assert_eq!(
+        (different.mt, different.rio, different.wez),
+        (false, false, false),
+        "the marker cell's ink is indistinguishable from an unpenned cell's — {different:?}"
+    );
+
+    // Each case names the cell it expects to have been blanked — the whole point of covering
+    // six paths is lost if they are all read at (0, 0), which only the in-row erases touch.
+    let cases: [(&str, &str, (u16, u16)); 6] = [
+        ("ECH", "\x1b[1;1H\x1b[41m\x1b[3X", (0, 0)),
+        ("EL", "\x1b[1;1H\x1b[41m\x1b[K", (0, 0)),
+        ("ED", "\x1b[1;1H\x1b[41m\x1b[J", (0, 0)),
+        // IL at visible row 1 pushes a blank row in at row 1.
+        ("IL", "\x1b[2;1H\x1b[41m\x1b[L", (0, 1)),
+        // SU brings the blank row in at the bottom.
+        ("SU", "\x1b[41m\x1b[S", (0, SWEEP_ROWS - 1)),
+        // And so does a newline on the last row — the path ordinary output takes.
+        ("scroll by output", "\x1b[6;1H\x1b[41m\r\n", (0, SWEEP_ROWS - 1)),
+    ];
+    for (name, tail, (col, row)) in cases {
+        let mut bytes = fill.clone();
+        bytes.extend_from_slice(tail.as_bytes());
+        bytes.extend_from_slice(MARKER.as_bytes());
+
+        let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine.advance(&bytes, 0);
+
+        let pen_bg = mine.cell(SWEEP_COLS - 1, 0).expect("the marker cell").bg;
+        assert_ne!(pen_bg, 0, "{name}: the pen's background is not set, so the probe measures nothing");
+        assert_eq!(ours(&mine, col, row), " ", "{name}: the cell under test was not blanked at all");
+        assert_eq!(
+            mine.cell(col, row).map(|c| c.bg),
+            Some(pen_bg),
+            "{name}: the blanked cell did not take the pen's background"
+        );
+
+        // **And the same question put to the witnesses**, on every path and not only on the
+        // in-row erase. Asked as "does the blanked cell carry the same ink as a cell written
+        // under that pen", inside each engine's own representation, because the marker is on
+        // another row and a per-row partition cannot reach across.
+        let same = three_same_ink(&bytes, (col, row), (SWEEP_COLS - 1, 0));
+        assert!(same.mt, "{name}: our own reading disagrees with the `bg` field — the readers differ");
+        if same.witnesses_split() {
+            println!("G19 {name}: WITNESSES SPLIT — mt {} rio {} wez {}", same.mt, same.rio, same.wez);
+        } else {
+            assert!(
+                !same.ours_alone(),
+                "{name}: both witnesses agree against us about the pen's background — {same:?}"
+            );
+            assert!(same.unanimous(), "{name}: unreachable — split was ruled out above: {same:?}");
+        }
+    }
+
+    // The witnesses, on the one case all three model identically — an in-row erase. This is
+    // the differential half; the paths above are asserted against `mt-core`'s own rule because
+    // a scroll region's blanks are where the engines' *flag* handling already diverges (A1).
+    let erased = b"\x1b[HXXXXXXXXXX\x1b[1;1H\x1b[41m\x1b[3X\x1b[1;8H\x1b[41mZ";
+    let ink = three_ink_classes(erased, 0);
+    for (engine, row) in [("mt", &ink.mt), ("rio", &ink.rio), ("wez", &ink.wez)] {
+        assert_eq!(row[0], row[7], "{engine}: an erased cell and a written one differ in ink");
+        assert_ne!(row[0], row[4], "{engine}: the erase reached further than three columns");
+    }
+
+    // **The B5 split, which is what "the B5 rule" in `MATRIX:270` actually names.** It is not
+    // the matrix's own B5 row (ZWJ emoji clusters) — that reference does not resolve inside
+    // the frozen documents — but `oracle-divergences.md`'s B5, cited in the code at
+    // `screen.rs:303` as "(B5, 2026-08-15)": *an erase blanks with the background and nothing
+    // else, while a scroll hands the whole pen through*. `Blank::background_only` is the erase
+    // half and `Blank::new` the scroll half, and the split was measured, not reasoned —
+    // carrying the pen onto every blanked cell put mt-core 13 296 cells wrong against both
+    // reference engines. G19's claim is therefore about the background on **both** paths and
+    // about the attributes on **one**, and both halves are asserted here.
+    let erase_blank = three_attrs(b"\x1b[HXXXXXXXXXX\x1b[1;1H\x1b[1;4;41m\x1b[3X", 0, 0);
+    assert_eq!(
+        erase_blank.mt,
+        Attrs::default(),
+        "an erase carried the pen's attributes — that is the 13 296-cell mistake B5 undid"
+    );
+
+    let mut scrolled = fill.clone();
+    scrolled.extend_from_slice(b"\x1b[1;4;41m\x1b[S");
+    let scroll_blank = three_attrs(&scrolled, 0, SWEEP_ROWS - 1);
+    assert!(scroll_blank.mt.bold && scroll_blank.mt.underline, "a scroll did not hand the pen through");
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(&scrolled, 0);
+    assert_ne!(
+        mine.cell(0, SWEEP_ROWS - 1).expect("the scrolled-in row").bg,
+        0,
+        "the row a scroll exposed did not take the pen's background either"
+    );
+
+    // The witnesses on that same cell are the A1 family — `is_known_blank_pen_divergence` and
+    // `is_pen_on_a_blank_the_witnesses_cleared`, both filed, both about the flag axes on a
+    // blank. So the rule that applies is the consensus one, not equality: it is asserted that
+    // they do not agree *against* us, which is a different and weaker claim than agreement,
+    // and the weaker claim is the true one.
+    assert!(
+        !scroll_blank.ours_alone(),
+        "the consensus rule now convicts us on a scrolled-in blank, which A1 records as \
+         one-sided — {scroll_blank:?}"
+    );
+    println!(
+        "G19 flag axes on a scrolled-in blank (the A1 boundary): mt {:?} rio {:?} wez {:?}",
+        scroll_blank.mt, scroll_blank.rio, scroll_blank.wez
+    );
+}

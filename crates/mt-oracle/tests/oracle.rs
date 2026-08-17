@@ -1285,81 +1285,23 @@ fn the_two_witnesses_are_read_the_same_way() {
 }
 
 // ------------------------------------------------- A1: cell attributes ---
+//
+// `Attrs`, `our_attrs`, `rio_attrs` and `wez_attrs` moved to `tests/attrs/mod.rs` by session
+// **R4a** under row **R4-02** — `semantics.rs` needs the same readers for group G, and the
+// row's requirement is that they be *shared* rather than copied, because two copies of a
+// reader drift and a drifted reader is a false witness. Nothing about them changed in the
+// move; `Attrs`' doc comment, which is the recorded rationale for every axis it leaves out,
+// travelled with it verbatim. The grid walker below stays here because it is built on
+// `wez_term` — this file's constructor, with its `?7h` equaliser — which `semantics.rs`
+// deliberately does not use.
+//
+// The declaration sits **here**, not at the top of the file, so that the deletion is the only
+// thing that moves a line number: every `oracle.rs:<line>` anchor above this point — R2y-01
+// cites `:787` — is still exact, and everything below shifts by one fixed amount, recorded in
+// R4-02's row rather than left for the next session to discover.
 
-/// The attribute axes all three engines store **as flags**, and deliberately nothing else.
-///
-/// Colour is absent on purpose, and so is SGR 7. `mt-core` resolves both at write time: a
-/// cell holds `fg: u32`/`bg: u32` already looked up through the active theme
-/// (`SourceCell`), and SGR 7 is applied by swapping those two as the cell is written
-/// (`term.rs`, "Set by SGR 7; swaps fg and bg at write time"). rio and wezterm store the
-/// instruction instead — a logical `AnsiColor`/`ColorAttribute` plus an INVERSE/reverse bit
-/// — and resolve it at draw time against their own palettes.
-///
-/// So a colour comparison across the three would measure whose default palette is whose,
-/// not whose engine is right, and an inverse comparison would report `false` from us
-/// against `true` from both witnesses on every SGR 7 cell while all three agree about what
-/// the cell actually looks like. Both are recorded in `oracle-divergences.md` as
-/// differences in kind. The six axes below are palette-independent and mean the same thing
-/// in all three engines.
-///
-/// Two more are left out because a witness cannot represent them: rio's `StyleFlags` has no
-/// overline bit (SGR 53) and no blink bit (SGR 5), where `mt-core` carries both and wezterm
-/// exposes `overline()`/`blink()`. Including them would manufacture a permanent one-sided
-/// divergence that says nothing after the first time it is seen.
-#[derive(PartialEq, Eq, Debug, Clone, Copy, Default)]
-struct Attrs {
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    hidden: bool,
-}
-
-fn our_attrs(term: &Term, col: u16, row: u16) -> Attrs {
-    use mt_core::screen::{ext_flags, flags};
-    let Some(cell) = term.cell(col, row) else {
-        return Attrs::default();
-    };
-    Attrs {
-        bold: cell.flags & flags::BOLD != 0,
-        dim: cell.flags & flags::DIM != 0,
-        italic: cell.flags & flags::ITALIC != 0,
-        underline: cell.flags & flags::UNDERLINE != 0,
-        strike: cell.flags & flags::STRIKE != 0,
-        hidden: cell.ext & ext_flags::HIDDEN != 0,
-    }
-}
-
-fn rio_attrs(term: &Crosswords<VoidListener>, col: usize, row: usize) -> Attrs {
-    use rio_vt::crosswords::style::StyleFlags;
-    let square = term.grid[Line(row as i32)][Column(col)];
-    let styles = term.grid.style_set.styles();
-    let Some(style) = styles.get(square.style_id() as usize) else {
-        return Attrs::default();
-    };
-    Attrs {
-        bold: style.flags.contains(StyleFlags::BOLD),
-        dim: style.flags.contains(StyleFlags::DIM),
-        italic: style.flags.contains(StyleFlags::ITALIC),
-        underline: style.flags.intersects(StyleFlags::ALL_UNDERLINES),
-        strike: style.flags.contains(StyleFlags::STRIKEOUT),
-        hidden: style.flags.contains(StyleFlags::HIDDEN),
-    }
-}
-
-fn wez_attrs(cell: &wezterm_term::Cell) -> Attrs {
-    use wezterm_term::{Intensity, Underline};
-    let a = cell.attrs();
-    Attrs {
-        bold: a.intensity() == Intensity::Bold,
-        dim: a.intensity() == Intensity::Half,
-        italic: a.italic(),
-        underline: a.underline() != Underline::None,
-        strike: a.strikethrough(),
-        hidden: a.invisible(),
-    }
-}
+mod attrs;
+use attrs::{Attrs, our_attrs, rio_attrs, wez_attrs};
 
 fn wez_attr_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
     let mut term = wez_term(bytes, cols, rows);
