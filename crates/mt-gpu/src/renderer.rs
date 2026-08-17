@@ -10334,6 +10334,66 @@ mod tests {
         probe.assert_on_the_dock("`clear`");
     }
 
+    /// RD-01, at the layer the owner sees it: **where the bottom stop is** after a TUI
+    /// repaints the whole screen.
+    ///
+    /// The report — content above the frame hidden after a window resize, all of it back
+    /// on one pixel of scroll, hidden again at the bottom stop — is `anchor_gap` returning
+    /// `(gap blank, 0 fill)` where it owes `(0 blank, gap fill)`. Nothing is lost at any
+    /// point: the buffer holds the same lines either way, which is why a scroll reveals
+    /// them, and why the split is the thing to assert rather than the text.
+    ///
+    /// The byte shape is measured, not invented — `CUP home`, `EL 2` + `CUD 1` down the
+    /// screen, frame redrawn from row 0, which is what `claude` emits on `SIGWINCH`.
+    /// A one-row error in the split is a visible band of blank, so this asserts equality.
+    #[test]
+    fn a_tui_repaint_leaves_the_bottom_stop_showing_history_not_blank() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            eprintln!("no Metal device or no shell; skipping");
+            return;
+        };
+        probe.settle_shell();
+        let rows = probe.rows();
+
+        probe.burst(rows * 3);
+        let history = probe.renderer.scrollback_lines();
+        assert!(history > 0.0, "nothing in history for the anchor to fill with");
+
+        let mut repaint = b"\x1b[H".to_vec();
+        for _ in 0..rows {
+            repaint.extend_from_slice(b"\x1b[2K\x1b[1B");
+        }
+        repaint.extend_from_slice(b"\x1b[H");
+        for line in 0..6 {
+            repaint.extend_from_slice(format!("frame row {line}\r\n").as_bytes());
+        }
+        probe.emit(&repaint);
+
+        let used = usize::from(probe.renderer.session.as_ref().map_or(0, feed_used_rows));
+        let gap = rows - used;
+        assert!(
+            gap > 0,
+            "the repaint left no gap ({used} of {rows} rows used), so the anchor is not \
+             under test at all"
+        );
+        assert!(
+            history >= gap as f64,
+            "history ({history}) is shallower than the gap ({gap}), so a zero fill would \
+             be honest rather than the defect"
+        );
+
+        // The bottom stop: the view has not been scrolled, so this is `p = 0`.
+        assert_eq!(probe.renderer.scroll.position(), 0.0, "not at the bottom stop");
+        let (blank, fill) = probe.renderer.anchor_gap();
+        assert_eq!(
+            (blank, fill),
+            (0.0, gap),
+            "at the bottom stop the anchor held {blank} rows blank and filled {fill} from \
+             a {history}-line history; the repaint's `EL 2` on row 0 was read as `clear` \
+             and the content above the frame is hidden until the view moves (RD-01)"
+        );
+    }
+
     /// A resize on an empty viewport, then the same commands.
     #[test]
     fn a_resize_with_an_empty_viewport_never_jumps() {
