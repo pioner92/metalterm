@@ -388,6 +388,13 @@ pub struct Uniforms {
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
+///
+/// `ALL` is not "what a fresh `Renderer` starts with" — it is the sensible-everything
+/// default for a caller that never touches settings at all, `GridLayout::uniforms()`
+/// among them, so `MORPH` stays in it even though no `Field` sets it any more (`MorphFx`
+/// was deleted 2026-08-17). `Renderer::new` masks `MORPH` back out of its own starting
+/// value instead, which is the one place that used to rely on `apply_all_settings`
+/// correcting it down from `ALL` to the field's off-by-default value.
 pub mod fx {
     pub const MORPH: u32 = 1 << 0;
     pub const FLASH: u32 = 1 << 1;
@@ -395,8 +402,7 @@ pub mod fx {
     pub const DECAY: u32 = 1 << 3;
     pub const BLOCKS: u32 = 1 << 4;
     pub const DEPTH: u32 = 1 << 5;
-    pub const BLOOM: u32 = 1 << 6;
-    pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY | BLOCKS | DEPTH | BLOOM;
+    pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY | BLOCKS | DEPTH;
 }
 
 /// Default INTENSITY (EFFECTS preamble: range 0…1.8, default 1.0).

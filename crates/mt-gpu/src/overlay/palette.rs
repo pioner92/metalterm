@@ -1351,13 +1351,10 @@ fn catalogue() -> Vec<Command> {
     ];
 
     for (id, title, effect) in [
-        ("settings.fx.morph", "toggle glyph morph", fx::MORPH),
-        ("settings.fx.flash", "toggle diff flash", fx::FLASH),
         ("settings.fx.cursor", "toggle cursor easing", fx::CURSOR),
         ("settings.fx.decay", "toggle decay", fx::DECAY),
         ("settings.fx.blocks", "toggle command gutter", fx::BLOCKS),
         ("settings.fx.depth", "toggle block depth", fx::DEPTH),
-        ("settings.fx.bloom", "toggle selective bloom", fx::BLOOM),
     ] {
         out.push(command(id, Scope::Settings, title, None, Action::Effect(effect)));
     }
@@ -2091,7 +2088,7 @@ mod tests {
     /// The block Alex asked for. A departure from §6.4 ("empty query | full catalogue,
     /// grouped"), recorded in the design doc — the user's instruction wins.
     ///
-    /// `settings.fx.bloom` is the deepest thing in the last group, so a stamp alone
+    /// `settings.fx.blocks` is the deepest thing in the last group, so a stamp alone
     /// lifting it to row 0 can only be the block doing it.
     #[test]
     fn the_last_command_run_leads_the_list() {
@@ -2099,7 +2096,7 @@ mod tests {
         let index = palette
             .commands
             .iter()
-            .position(|c| c.id == "settings.fx.bloom")
+            .position(|c| c.id == "settings.fx.blocks")
             .expect("a command");
         palette.used_at[index] = 1_786_500_000.0;
         palette.opened();
@@ -2107,7 +2104,7 @@ mod tests {
         assert_eq!(palette.lines[0], Line::Header(Group::Recent));
         assert_eq!(
             palette.selected_command().map(|c| c.id),
-            Some("settings.fx.bloom"),
+            Some("settings.fx.blocks"),
             "the most recently run command did not lead the list"
         );
     }
@@ -2117,7 +2114,7 @@ mod tests {
     fn the_recent_block_is_newest_first_and_capped() {
         let mut palette = Palette::in_memory();
         let ids = [
-            "settings.fx.bloom",
+            "settings.fx.blocks",
             "blocks.previous",
             "session.find",
             "session.paste",
@@ -2159,7 +2156,7 @@ mod tests {
         let index = palette
             .commands
             .iter()
-            .position(|c| c.id == "settings.fx.bloom")
+            .position(|c| c.id == "settings.fx.blocks")
             .expect("a command");
         palette.used_at[index] = 1_786_500_000.0;
         palette.opened();
@@ -2188,7 +2185,7 @@ mod tests {
     /// The block is laid over the catalogue, not carved out of it — which is what keeps
     /// §6.4's "full catalogue, grouped" literally true below it.
     ///
-    /// The counter is set as well as the stamp: without it `toggle selective bloom` is the
+    /// The counter is set as well as the stamp: without it `toggle command gutter` is the
     /// longest title in `SETTINGS` and would lose the group's three rows on the tie-break,
     /// which would test the wrong thing.
     #[test]
@@ -2197,7 +2194,7 @@ mod tests {
         let index = palette
             .commands
             .iter()
-            .position(|c| c.id == "settings.fx.bloom")
+            .position(|c| c.id == "settings.fx.blocks")
             .expect("a command");
         palette.used_at[index] = 1_786_500_000.0;
         palette.recency[index] = 100.0;

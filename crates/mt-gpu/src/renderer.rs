@@ -1005,12 +1005,8 @@ pub struct Renderer {
     frames_previous: Vec<detect::Frame>,
     /// Determinate progress bars recognised in the output, drawn as §3.2's track.
     bars: Vec<detect::Bar>,
-    /// Unified-diff rows recognised in the output, drawn with §6's tint and gutter rule.
-    diff_rows: Vec<detect::DiffRow>,
     /// Braille spinner cells, drawn as the element's own ring so they turn in the shader.
     spinners: Vec<detect::Spinner>,
-    /// Tree connector prefixes, recoloured to §6's receding branch ink.
-    branches: Vec<detect::Branch>,
     /// §3.5 run-merge: runs of identical meter cells drawn as one bar. Tag `glyph`, so
     /// ungated like the frames.
     meters: Vec<detect::Meter>,
@@ -1417,9 +1413,7 @@ impl Renderer {
             frames: Vec::new(),
             frames_previous: Vec::new(),
             bars: Vec::new(),
-            diff_rows: Vec::new(),
             spinners: Vec::new(),
-            branches: Vec::new(),
             meters: Vec::new(),
             hover_cell: None,
             hover_link: None,
@@ -1448,7 +1442,10 @@ impl Renderer {
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             cursor_source_ready: false,
-            flags_mask: fx::ALL,
+            // `MorphFx` and `FlashFx` were deleted, so nothing in `apply_all_settings` ever
+            // corrects these bits down from `ALL` the way it used to. Starting without them
+            // keeps both off by default, same as before the fields existed to say so.
+            flags_mask: fx::ALL & !fx::MORPH & !fx::FLASH,
             intensity: crate::grid::DEFAULT_INTENSITY,
             motion_enabled: true,
             cursor_shape: std::env::var("MT_CURSOR")
@@ -1842,20 +1839,6 @@ impl Renderer {
                     &mut self.flags_mask,
                 );
             }
-            Field::MorphFx => {
-                flag(
-                    fx::MORPH,
-                    value.as_bool().unwrap_or(true),
-                    &mut self.flags_mask,
-                );
-            }
-            Field::FlashFx => {
-                flag(
-                    fx::FLASH,
-                    value.as_bool().unwrap_or(true),
-                    &mut self.flags_mask,
-                );
-            }
             Field::DecayFx => {
                 let enabled = value.as_bool().unwrap_or(true);
                 flag(fx::DECAY, enabled, &mut self.flags_mask);
@@ -1865,13 +1848,6 @@ impl Renderer {
                     self.decay.clear();
                     self.input_decay.clear();
                 }
-            }
-            Field::BloomFx => {
-                flag(
-                    fx::BLOOM,
-                    value.as_bool().unwrap_or(true),
-                    &mut self.flags_mask,
-                );
             }
             // The six variant rows. `chip` is the row's own default when the file holds
             // a chip this build does not know (`SETTINGS.md` §7).
@@ -1954,14 +1930,8 @@ impl Renderer {
             Field::SubstituteProgress => {
                 self.allow_substitution(detect::Allowed::PROGRESS, value.as_bool());
             }
-            Field::SubstituteDiff => {
-                self.allow_substitution(detect::Allowed::DIFF, value.as_bool());
-            }
             Field::SubstituteSpinner => {
                 self.allow_substitution(detect::Allowed::SPINNER, value.as_bool());
-            }
-            Field::SubstituteTree => {
-                self.allow_substitution(detect::Allowed::TREE, value.as_bool());
             }
         }
     }
@@ -3768,6 +3738,11 @@ impl Renderer {
                 self.pacer.note_activity(now);
                 content_changed = true;
             }
+            // `self.flags_mask` can never carry `fx::MORPH` or `fx::FLASH` any more
+            // (`MorphFx`/`FlashFx` are gone), so neither of `animation_duration`'s two
+            // duration branches — the `max_morph_col`/`short_morph` window and the flash
+            // window — can fire from this call. The formulas themselves stay: both are
+            // still real and still exercised directly by their own tests below.
             let animation = animation_duration(
                 update.animations,
                 self.flags_mask,
@@ -4075,7 +4050,6 @@ impl Renderer {
                 self.mark_rows_dirty(&changed_rows);
                 let had_elements = !self.frames.is_empty()
                     || !self.bars.is_empty()
-                    || !self.diff_rows.is_empty()
                     || !self.spinners.is_empty()
                     || !self.meters.is_empty();
                 // A frame is finished by the row that closes it, so output that adds or
@@ -4092,7 +4066,6 @@ impl Renderer {
                 } else if had_elements
                     || !self.frames.is_empty()
                     || !self.bars.is_empty()
-                    || !self.diff_rows.is_empty()
                     || !self.spinners.is_empty()
                     || !self.meters.is_empty()
                     || !self.search_query.is_empty()
@@ -4793,13 +4766,9 @@ impl Renderer {
     /// [`detect::draw`] so the golden dump exercises the same code, not a copy of it.
     fn draw_frames(&mut self) {
         // `self.frames` is deliberately absent from this list. A frame is drawn by its own
-        // `│ ─ ╭ ╮` glyphs now (#62); it is still *recognised*, because `branches` has to
-        // know a framed panel is not a tree, but recognising it no longer draws anything.
-        if self.bars.is_empty()
-            && self.diff_rows.is_empty()
-            && self.spinners.is_empty()
-            && self.meters.is_empty()
-        {
+        // `│ ─ ╭ ╮` glyphs now (#62); it is still *recognised*, so `refresh_frames` can say
+        // whether the set moved, but recognising it no longer draws anything itself.
+        if self.bars.is_empty() && self.spinners.is_empty() && self.meters.is_empty() {
             return;
         }
         let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
@@ -4809,7 +4778,6 @@ impl Renderer {
         {
             let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
             detect::draw_bars(&mut kit, &self.bars, &self.layout);
-            detect::draw_diff(&mut kit, &self.diff_rows, &self.layout);
             detect::draw_spinners(&mut kit, &self.spinners, &self.layout);
             detect::draw_meters(&mut kit, &self.meters, &self.layout);
         }
@@ -4836,10 +4804,8 @@ impl Renderer {
         std::mem::swap(&mut self.frames, &mut self.frames_previous);
         self.frames.clear();
         self.bars.clear();
-        self.diff_rows.clear();
         self.spinners.clear();
         self.meters.clear();
-        self.branches.clear();
         let Some(session) = &self.session else {
             return !self.frames_previous.is_empty();
         };
@@ -4853,11 +4819,6 @@ impl Renderer {
         if self.allowed.contains(detect::Allowed::PROGRESS) {
             detect::bars(session, &mut self.bars);
         }
-        if self.allowed.contains(detect::Allowed::DIFF) {
-            // A diff keeps its own text and colours — only the tint and rule are added —
-            // so there is nothing to suppress for it.
-            detect::diff_rows(session, &mut self.diff_rows);
-        }
         if self.allowed.contains(detect::Allowed::SPINNER) {
             detect::spinners(session, &mut self.spinners);
         }
@@ -4866,19 +4827,6 @@ impl Renderer {
         }
         if !self.spinners.is_empty() {
             detect::suppress_spinners(&mut self.cells, self.layout.cols, &self.spinners);
-        }
-        // After `frames`, which it needs as a guard, and after the suppressions, which
-        // rewrite glyph indices but never `fg`.
-        if self.allowed.contains(detect::Allowed::TREE) {
-            detect::branches(session, &self.frames, &mut self.branches);
-        }
-        if !self.branches.is_empty() {
-            detect::recolour_branches(
-                &mut self.cells,
-                self.layout.cols,
-                &self.branches,
-                &self.theme,
-            );
         }
         // Last, because the rebuild that brought us here wrote fresh flags over the mark —
         // and because what is under the pointer may have scrolled away since. One row's
@@ -5187,13 +5135,12 @@ impl Renderer {
         u.time_ms = self.clock.time_ms();
         u.scramble_time = self.clock.scramble_time();
         u.intensity = self.intensity;
-        u.flags_mask = if self.motion_enabled {
-            self.flags_mask
-        } else {
-            // Reduce Motion: keep the passes that carry information, drop the rest
-            // (EFFECTS §11).
-            self.flags_mask & fx::FLASH
-        };
+        // Reduce Motion used to keep one pass — `fx::FLASH` — because EFFECTS §11 calls
+        // it the one that carries information rather than decoration. `FlashFx`'s removal
+        // took away every way to ever set that bit, so `self.flags_mask & fx::FLASH` was
+        // provably always 0; masking down to it and masking down to nothing are now the
+        // same outcome, so this says the real one.
+        u.flags_mask = if self.motion_enabled { self.flags_mask } else { 0 };
         // The gutter sits 4 pt from the window edge, which is inside column zero once the
         // padding has stood down. A mask rather than a settings change: the user's chip
         // comes back when the program exits.

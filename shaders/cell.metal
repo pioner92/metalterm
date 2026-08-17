@@ -126,7 +126,6 @@ constant uint FX_MORPH = 1u << 0;
 constant uint FX_FLASH = 1u << 1;
 constant uint FX_BLOCKS = 1u << 4;
 constant uint FX_DEPTH  = 1u << 5;
-constant uint FX_BLOOM  = 1u << 6;
 
 constant uint RF_PROMPT   = 1u << 0;
 constant uint RF_OUTPUT   = 1u << 2;
@@ -1220,11 +1219,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float depth = semanticDepth(U, ri);
     if (depth > 0.0) {
         alpha *= max(0.58, 1.0 - depth * 0.14);
-    }
-    if ((U.flagsMask & FX_BLOOM)
-        && ri.block == U.semanticBlock
-        && (ri.packed & (RF_RUNNING | RF_FOCUSED))) {
-        out.glow = max(out.glow, 0.20 * min(1.4, U.intensity));
     }
     if (ri.packed & RF_DIMMED) {
         alpha *= 0.34;

@@ -38,9 +38,7 @@ pub struct Allowed(u8);
 
 impl Allowed {
     pub const PROGRESS: Self = Self(1 << 0);
-    pub const DIFF: Self = Self(1 << 1);
     pub const SPINNER: Self = Self(1 << 2);
-    pub const TREE: Self = Self(1 << 3);
 
     /// Nothing — the default, and what §10 requires of a shipped configuration.
     #[must_use]
@@ -71,21 +69,15 @@ impl Allowed {
         list.split(',').fold(Self::none(), |set, name| {
             match name.trim().to_ascii_lowercase().as_str() {
                 "progress" | "meter" => set.with(Self::PROGRESS),
-                "diff" => set.with(Self::DIFF),
                 "spinner" | "activity" => set.with(Self::SPINNER),
-                "tree" => set.with(Self::TREE),
-                "all" => set
-                    .with(Self::PROGRESS)
-                    .with(Self::DIFF)
-                    .with(Self::SPINNER)
-                    .with(Self::TREE),
+                "all" => set.with(Self::PROGRESS).with(Self::SPINNER),
                 _ => set,
             }
         })
     }
 }
 
-use crate::elements::{activity, diff};
+use crate::elements::activity;
 use crate::elements::kit::{Kit, Role, TrackStyle};
 use crate::grid::{CellInstance, GridLayout};
 
@@ -382,103 +374,6 @@ fn percent_after(
         col += 1;
     }
     None
-}
-
-/// The leading connector run of one row of a tree listing, as an inclusive cell span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Branch {
-    pub row: u16,
-    /// Inclusive; the run always starts at column 0.
-    pub last_col: u16,
-}
-
-/// Alpha the tree element recedes its connectors to (`elements::tree::BRANCH_ALPHA`).
-const BRANCH_ALPHA: f32 = 0.45;
-
-/// A character that can appear in a tree's connector column.
-const fn is_connector(c: char) -> bool {
-    matches!(c,
-        '\u{2502}' | '\u{251C}' | '\u{2514}' | '\u{2500}' | '\u{252C}' | '\u{253C}' | '\u{2534}'
-        | '\u{2503}' | '\u{2523}' | '\u{2517}' | '\u{2501}' | '\u{2533}' | '\u{254B}' | '\u{253B}')
-}
-
-/// A connector that marks a node rather than merely continuing a spine.
-const fn is_node_marker(c: char) -> bool {
-    matches!(c, '\u{251C}' | '\u{2514}' | '\u{2523}' | '\u{2517}')
-}
-
-/// Finds the connector prefix of every tree-listing row, appending to `out`.
-///
-/// `frames` is a guard, not decoration: a row inside a framed panel also begins with
-/// `│ `, and a table's divider row begins with `├───┼`, which carries a node marker.
-/// Without this every dialog on screen would grow branch connectors down its side.
-pub fn branches(source: &dyn GridSource, frames: &[Frame], out: &mut Vec<Branch>) {
-    out.clear();
-    let (cols, rows) = (source.cols(), source.rows());
-    let at = |col: u16, row: u16| source.cell(col, row).map_or(' ', |cell| cell.ch);
-    let inside_frame = |row: u16| {
-        frames
-            .iter()
-            .any(|frame| frame.left == 0 && row >= frame.top && row <= frame.bottom)
-    };
-
-    // A run of spine with no marker is a continuation of the entry above — real for
-    // multi-line names — so it counts only next to a row that does carry one.
-    let qualifies = |row: u16| -> Option<u16> {
-        if inside_frame(row) {
-            return None;
-        }
-        let mut col = 0;
-        let mut marker = false;
-        while col < cols {
-            let c = at(col, row);
-            if is_connector(c) {
-                marker |= is_node_marker(c);
-            } else if c != ' ' {
-                break;
-            }
-            col += 1;
-        }
-        // The run ends at the last connector, not at the trailing spaces before the name.
-        let last = (0..col).rev().find(|&c| is_connector(at(c, row)))?;
-        marker.then_some(last)
-    };
-
-    for row in 0..rows {
-        if let Some(last_col) = qualifies(row) {
-            out.push(Branch { row, last_col });
-        }
-    }
-}
-
-/// Recolours a tree's connectors to the element's receding branch ink.
-///
-/// **Recolour, not redraw.** The element draws its connectors as geometry because a card
-/// composes its own lattice; here the characters are already our synthesised box drawing,
-/// pixel-exact and seamless, so the only thing substitution has left to change is the
-/// ink — which is the whole point of §6's treatment: the branches recede so the names
-/// read. Redrawing would buy one difference, the element's 1 pt stroke against the grid's
-/// 1.5 pt, at the cost of the alignment risk that has already bitten this file twice; and
-/// a 1 pt connector beside a 1.5 pt table rule in the same terminal would look wrong
-/// anyway.
-pub fn recolour_branches(
-    cells: &mut [CellInstance],
-    cols: u16,
-    branches: &[Branch],
-    theme: &mt_core::Theme,
-) {
-    let stride = usize::from(cols);
-    if stride == 0 {
-        return;
-    }
-    let ink = Role::Dim.at(theme, BRANCH_ALPHA);
-    for branch in branches {
-        let base = usize::from(branch.row) * stride;
-        let end = (base + usize::from(branch.last_col) + 1).min(cells.len());
-        for cell in &mut cells[base.min(end)..end] {
-            cell.fg = ink;
-        }
-    }
 }
 
 /// What a detected span points at.
@@ -888,102 +783,6 @@ pub fn draw_spinners(kit: &mut Kit, spinners: &[Spinner], layout: &GridLayout) {
     }
 }
 
-/// What a recognised diff row is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiffKind {
-    /// `@@ -a,b +c,d @@` — gets §3.3's strip.
-    Header,
-    Added,
-    Removed,
-}
-
-/// One row of a unified diff.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiffRow {
-    pub row: u16,
-    pub kind: DiffKind,
-}
-
-/// Finds the rows of every unified-diff hunk on screen, appending to `out`.
-///
-/// **Anchored on the hunk header.** A `+`/`-` at the start of a line is far too common to
-/// act on by itself — a changelog, a shell prompt, a bullet list — so nothing is marked
-/// until a `@@ … @@` has been seen, and the run ends at the first line that is not part
-/// of a hunk body. That single requirement is what makes this safe to leave on.
-pub fn diff_rows(source: &dyn GridSource, out: &mut Vec<DiffRow>) {
-    out.clear();
-    let (cols, rows) = (source.cols(), source.rows());
-    let at = |col: u16, row: u16| source.cell(col, row).map_or(' ', |cell| cell.ch);
-    let mut in_hunk = false;
-
-    for row in 0..rows {
-        if is_hunk_header(&at, cols, row) {
-            in_hunk = true;
-            out.push(DiffRow {
-                row,
-                kind: DiffKind::Header,
-            });
-            continue;
-        }
-        if !in_hunk {
-            continue;
-        }
-        // `+++`/`---` are file headers, not changes. They belong to the block above a
-        // hunk, but a malformed stream can put one anywhere and a red wash over the
-        // filename would be plainly wrong.
-        let (first, second, third) = (at(0, row), at(1, row), at(2, row));
-        let tripled = first == second && second == third;
-        match first {
-            // A file header carries no treatment but does not close the hunk either.
-            // It costs the tint on a removed line whose content is exactly `--`, which is
-            // a better trade than painting a filename red.
-            '+' | '-' if tripled => {}
-            '+' => out.push(DiffRow {
-                row,
-                kind: DiffKind::Added,
-            }),
-            '-' => out.push(DiffRow {
-                row,
-                kind: DiffKind::Removed,
-            }),
-            // Context and "\ No newline at end of file" keep the hunk open, untreated.
-            ' ' | '\\' => {}
-            _ => in_hunk = false,
-        }
-    }
-}
-
-/// `@@ -a,b +c,d @@` — opens with `@@` and closes the range with a second one.
-fn is_hunk_header(at: &impl Fn(u16, u16) -> char, cols: u16, row: u16) -> bool {
-    if cols < 8 || at(0, row) != '@' || at(1, row) != '@' {
-        return false;
-    }
-    (2..cols.saturating_sub(1)).any(|col| at(col, row) == '@' && at(col + 1, row) == '@')
-}
-
-/// Draws §6's treatment behind each recognised diff row.
-///
-/// The text is left exactly as the program wrote it, colours included: `git` already
-/// paints its own diffs, and repainting them would be reinterpreting rather than
-/// restating. What is added is the tint and the gutter rule the element uses, which is
-/// the part a terminal can give a diff that a pipe cannot.
-pub fn draw_diff(kit: &mut Kit, rows: &[DiffRow], layout: &GridLayout) {
-    if rows.is_empty() {
-        return;
-    }
-    let inset = 8.0 * layout.scale;
-    let x = (layout.column_x(0) - inset).max(0.0);
-    let w = (layout.viewport[0] - x * 2.0).max(0.0);
-    for entry in rows {
-        let y = layout.row_y(entry.row);
-        match entry.kind {
-            DiffKind::Header => kit.bar(y, layout.cell_h, w),
-            DiffKind::Added => diff::line_treatment(kit, x, y, w, layout.cell_h, Role::Ok),
-            DiffKind::Removed => diff::line_treatment(kit, x, y, w, layout.cell_h, Role::Err),
-        }
-    }
-}
-
 /// Height of a substituted bar, as a share of the cell. Leaves the row's ascender and
 /// descender clear so a bar sits in its line rather than filling it.
 const BAR_HEIGHT: f64 = 0.34;
@@ -1137,9 +936,6 @@ mod tests {
             cell.glyph = 7; // any index that is not BLANK_INDEX
         }
         let before = cells.clone();
-        let mut twigs = Vec::new();
-        branches(&source, &found, &mut twigs);
-        assert!(twigs.is_empty(), "a framed panel is not a tree");
         assert!(
             cells.iter().zip(&before).all(|(now, was)| now.glyph == was.glyph),
             "recognising a frame must leave every glyph alone"
@@ -1229,91 +1025,6 @@ mod tests {
         }
     }
 
-    mod unified_diff {
-        use super::*;
-
-        fn found(lines: &[&str]) -> Vec<DiffRow> {
-            let mut out = Vec::new();
-            diff_rows(&grid(lines), &mut out);
-            out
-        }
-
-        fn kinds(lines: &[&str]) -> Vec<(u16, DiffKind)> {
-            found(lines).into_iter().map(|r| (r.row, r.kind)).collect()
-        }
-
-        #[test]
-        fn a_hunk_is_read_end_to_end() {
-            let got = kinds(&[
-                "@@ -1,4 +1,5 @@ fn main()",
-                " let a = 1;",
-                "-let b = 2;",
-                "+let b = 3;",
-                "+let c = 4;",
-                " return a;",
-            ]);
-            assert_eq!(
-                got,
-                vec![
-                    (0, DiffKind::Header),
-                    (2, DiffKind::Removed),
-                    (3, DiffKind::Added),
-                    (4, DiffKind::Added),
-                ]
-            );
-        }
-
-        /// The guard that makes this safe to leave on. Without the anchor every
-        /// changelog and bullet list on the machine would grow a red and green wash.
-        #[test]
-        fn signs_without_a_hunk_header_are_left_alone() {
-            assert!(found(&["- fixed a bug", "+ added a feature", "- and another"]).is_empty());
-        }
-
-        #[test]
-        fn a_hunk_ends_at_the_first_line_outside_it() {
-            let got = kinds(&[
-                "@@ -1,2 +1,2 @@",
-                "-old",
-                "+new",
-                "Everything up-to-date",
-                "+ this is a bullet, not a diff",
-            ]);
-            assert_eq!(got, vec![(0, DiffKind::Header), (1, DiffKind::Removed), (2, DiffKind::Added)]);
-        }
-
-        /// `---`/`+++` name the files. A red wash over a filename would be plainly wrong.
-        #[test]
-        fn file_headers_are_not_changes() {
-            let got = kinds(&["@@ -1,1 +1,1 @@", "--- a/src/main.rs", "+++ b/src/main.rs", "-x", "+y"]);
-            assert_eq!(
-                got,
-                vec![(0, DiffKind::Header), (3, DiffKind::Removed), (4, DiffKind::Added)],
-                "the `---`/`+++` rows must carry no treatment"
-            );
-        }
-
-        #[test]
-        fn a_second_hunk_reopens_the_run() {
-            let got = kinds(&["@@ -1 +1 @@", "-a", "text", "@@ -9 +9 @@", "+b"]);
-            assert_eq!(
-                got,
-                vec![
-                    (0, DiffKind::Header),
-                    (1, DiffKind::Removed),
-                    (3, DiffKind::Header),
-                    (4, DiffKind::Added),
-                ]
-            );
-        }
-
-        #[test]
-        fn an_at_sign_that_is_not_a_hunk_header_is_ignored() {
-            assert!(found(&["@@@ not a hunk", "-x"]).is_empty(), "needs a closing `@@`");
-            assert!(found(&["user@host:~$ ls", "-la"]).is_empty(), "a prompt is not a hunk");
-        }
-    }
-
     mod spinner {
         use super::*;
 
@@ -1356,94 +1067,6 @@ mod tests {
         fn two_spinners_on_one_screen_are_both_found() {
             let f = found(&["⠹ fetching", "⠼ linking"]);
             assert_eq!(f.len(), 2, "got {f:?}");
-        }
-    }
-
-    mod tree {
-        use super::*;
-
-        fn found(lines: &[&str]) -> Vec<Branch> {
-            let source = grid(lines);
-            let mut frames_found = Vec::new();
-            frames(&source, &mut frames_found);
-            let mut out = Vec::new();
-            branches(&source, &frames_found, &mut out);
-            out
-        }
-
-        #[test]
-        fn a_listing_marks_its_connector_prefix_and_stops_at_the_name() {
-            let got = found(&[
-                "crates",
-                "├── mt-atlas",
-                "│   ├── atlas.rs",
-                "│   └── boxdraw.rs",
-                "└── mt-gpu",
-            ]);
-            assert_eq!(
-                got,
-                // `├──` is three cells, so the run ends at 2; one level in, at 6.
-                vec![
-                    Branch { row: 1, last_col: 2 },
-                    Branch { row: 2, last_col: 6 },
-                    Branch { row: 3, last_col: 6 },
-                    Branch { row: 4, last_col: 2 },
-                ],
-                "the run must end at the last connector, not run into the name"
-            );
-        }
-
-        /// The collision this needs the frame set for. A table's divider row starts with
-        /// `├───┼`, which carries a node marker; without the guard every framed panel on
-        /// screen would grow branch connectors down its side.
-        #[test]
-        fn a_framed_panel_is_not_a_tree() {
-            let got = found(&[
-                "┌───┬───┐",
-                "│ a │ b │",
-                "├───┼───┤",
-                "│ c │ d │",
-                "└───┴───┘",
-            ]);
-            assert!(got.is_empty(), "the frame guard did not hold: {got:?}");
-        }
-
-        #[test]
-        fn a_spine_without_a_marker_is_not_a_row_of_its_own() {
-            // `│   │` alone continues an entry; only marked rows carry the treatment.
-            let got = found(&["├── one", "│   │", "└── two"]);
-            assert_eq!(got.len(), 2, "got {got:?}");
-        }
-
-        #[test]
-        fn heavy_connectors_count_too() {
-            assert_eq!(found(&["┣━━ a", "┗━━ b"]).len(), 2);
-        }
-
-        #[test]
-        fn plain_indented_text_is_not_a_tree() {
-            assert!(found(&["  nested", "    deeper", "      deepest"]).is_empty());
-        }
-
-        #[test]
-        fn only_the_prefix_is_recoloured() {
-            let lines = ["├── mt-atlas"];
-            let source = grid(&lines);
-            let mut got = Vec::new();
-            branches(&source, &[], &mut got);
-            assert_eq!(got.len(), 1);
-
-            let cols = source.cols();
-            let mut cells = vec![CellInstance::blank(); usize::from(cols)];
-            for cell in &mut cells {
-                cell.fg = 0xFFFFFFFF;
-            }
-            let theme = mt_core::default_theme();
-            recolour_branches(&mut cells, cols, &got, &theme);
-            let dim = Role::Dim.at(&theme, BRANCH_ALPHA);
-            assert_eq!(cells[0].fg, dim, "`├` is a connector");
-            assert_eq!(cells[2].fg, dim, "so is the last `─`");
-            assert_eq!(cells[4].fg, 0xFFFFFFFF, "the name keeps the program's colour");
         }
     }
 
@@ -1773,7 +1396,7 @@ mod tests {
         #[test]
         fn nothing_is_allowed_by_default() {
             let set = Allowed::default();
-            for one in [Allowed::PROGRESS, Allowed::DIFF, Allowed::SPINNER, Allowed::TREE] {
+            for one in [Allowed::PROGRESS, Allowed::SPINNER] {
                 assert!(!set.contains(one), "a default build enabled {one:?}");
             }
             assert_eq!(set, Allowed::none());
@@ -1781,10 +1404,8 @@ mod tests {
 
         #[test]
         fn the_allow_list_turns_on_exactly_what_it_names() {
-            let set = Allowed::from_list("diff, tree");
-            assert!(set.contains(Allowed::DIFF));
-            assert!(set.contains(Allowed::TREE));
-            assert!(!set.contains(Allowed::PROGRESS));
+            let set = Allowed::from_list("progress");
+            assert!(set.contains(Allowed::PROGRESS));
             assert!(!set.contains(Allowed::SPINNER));
         }
 
@@ -1798,8 +1419,8 @@ mod tests {
         /// ones it has.
         #[test]
         fn an_unknown_name_is_ignored_not_fatal() {
-            let set = Allowed::from_list("diff,gitgraph,histogram");
-            assert!(set.contains(Allowed::DIFF));
+            let set = Allowed::from_list("progress,gitgraph,histogram");
+            assert!(set.contains(Allowed::PROGRESS));
         }
 
         #[test]

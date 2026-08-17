@@ -90,33 +90,35 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
 
 /// Settings this build keeps honouring but offers no row for.
 ///
-/// Hidden rather than deleted. A config file that already sets one has to go on parsing and
-/// the renderer has to go on obeying it — dropping the field would turn a line somebody
-/// already wrote into `invalid in file` on their machine, which is a worse thing to ship
-/// than an absent switch.
+/// A field parked here for a while is still fully wired: the config file goes on parsing
+/// it and the renderer goes on obeying it, only the screen has no row. That is the
+/// point — it buys time to decide between two exits, and a field must not sit here
+/// indefinitely, because that is the one outcome that costs on both sides: the feature is
+/// invisible *and* the code is still maintained.
 ///
-/// Listing them is what keeps [`every_field_appears_once`] meaningful: it still fails for a
-/// field nobody wired up, so an omission has to be written down here to be allowed rather
-/// than happening by forgetting.
+/// The two exits read very differently to `revalidate` (settings.rs), which is why it
+/// matters which one a field takes. Bring the row back, and a key already in someone's
+/// file keeps meaning what it always meant. Delete the field along with the code it
+/// drives instead, and that same key becomes one `revalidate` has never heard of —
+/// `Field::ALL` no longer names it, so it is treated as an *unknown* key: preserved
+/// verbatim on the next save (§7's round-trip), silently doing nothing, never reported
+/// as `invalid in file`. Both `AgentLight` (2026-08-17: the field, `variants::AgentLight`
+/// and `elements::agent` are gone, `agent_light` is now unknown) and `FlashFx`
+/// (2026-08-17: the field and its `apply_setting` arm are gone, `diff_flash` is now
+/// unknown) took that second exit — and in both cases the surrounding machinery they
+/// merely *switched* stayed: `fx::FLASH`'s shader pass, `animation_duration`'s
+/// flash-duration formula and Reduce Motion's masking (EFFECTS §11) are none of them
+/// owned by the setting that used to turn them on, so deleting the setting left them in
+/// place with no way left to reach them.
 ///
-/// **TODO(2026-08-14): decide, do not let this list rot.** Each entry is one of two things
-/// and nobody can tell which from here — a feature waiting to be finished, or dead weight.
-/// Hidden on 2026-08-14 for the beta because neither was ready to show. Every machine still
-/// carries the whole implementation behind them:
-///
-/// * `FlashFx` — the diff-flash pass in the renderer.
-///
-/// Either bring the row back, or delete the field along with the code it drives. Leaving it
-/// hidden indefinitely is the one outcome that costs on both sides: the feature is invisible
-/// *and* the code is still maintained. `AgentLight` took the second exit on 2026-08-17: the
-/// field, `variants::AgentLight` and `elements::agent` are gone, so `agent_light` in an
-/// existing file is now an unknown key — ignored by `revalidate`, which only walks
-/// `Field::ALL`, rather than reported as `invalid in file`.
+/// Listing an entry here is what keeps [`every_field_appears_once`] meaningful: it still
+/// fails for a field nobody wired up, so parking one has to be written down to be
+/// allowed rather than happening by forgetting. Empty right now — nothing is mid-decision.
 // Read only by the test that enforces it, so the compiler calls it dead. It is not: the
 // list is the written record of a decision, and living beside `TABS` is what makes it
 // findable by whoever adds the next setting.
 #[allow(dead_code)]
-pub(crate) const HIDDEN: &[Field] = &[Field::FlashFx];
+pub(crate) const HIDDEN: &[Field] = &[];
 
 pub static TABS: &[Tab] = &[
     Tab {
@@ -324,13 +326,9 @@ pub static TABS: &[Tab] = &[
             "settings this build has and the handoff has no row for",
             &[
                 Row::Wired(Field::Intensity),
-                Row::Wired(Field::MorphFx),
                 Row::Wired(Field::DecayFx),
-                Row::Wired(Field::BloomFx),
                 Row::Wired(Field::SubstituteProgress),
-                Row::Wired(Field::SubstituteDiff),
                 Row::Wired(Field::SubstituteSpinner),
-                Row::Wired(Field::SubstituteTree),
             ],
         )],
     },

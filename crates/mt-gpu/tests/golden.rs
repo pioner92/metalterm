@@ -4693,7 +4693,7 @@ fn dump_frames() {
     build_instances(&mut atlas, &layout, &source, &mut cells);
 
     // Frames are recognised but neither suppressed nor drawn (#62): a frame is its own
-    // `│ ─ ╭ ╮` glyphs. `branches` still needs the set, to tell a framed panel from a tree.
+    // `│ ─ ╭ ╮` glyphs.
     let mut frames = Vec::new();
     mt_gpu::detect::frames(&source, &mut frames);
     eprintln!("frames found: {frames:?}");
@@ -4701,17 +4701,10 @@ fn dump_frames() {
     mt_gpu::detect::bars(&source, &mut meters);
     eprintln!("bars found: {meters:?}");
     mt_gpu::detect::suppress_bars(&mut cells, layout.cols, &meters);
-    let mut hunks = Vec::new();
-    mt_gpu::detect::diff_rows(&source, &mut hunks);
-    eprintln!("diff rows: {hunks:?}");
     let mut spins = Vec::new();
     mt_gpu::detect::spinners(&source, &mut spins);
     eprintln!("spinners: {spins:?}");
     mt_gpu::detect::suppress_spinners(&mut cells, layout.cols, &spins);
-    let mut twigs = Vec::new();
-    mt_gpu::detect::branches(&source, &frames, &mut twigs);
-    eprintln!("branches: {twigs:?}");
-    mt_gpu::detect::recolour_branches(&mut cells, layout.cols, &twigs, &theme);
 
     let mut list = DrawList::default();
     let mut faces = UiFaces::default();
@@ -4719,7 +4712,6 @@ fn dump_frames() {
         let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
         mt_gpu::detect::draw_bars(&mut kit, &meters, &layout);
-        mt_gpu::detect::draw_diff(&mut kit, &hunks, &layout);
         mt_gpu::detect::draw_spinners(&mut kit, &spins, &layout);
     }
 

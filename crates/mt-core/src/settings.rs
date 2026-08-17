@@ -87,10 +87,7 @@ pub enum Field {
     Duration,
     ReduceMotion,
     Intensity,
-    MorphFx,
-    FlashFx,
     DecayFx,
-    BloomFx,
     FontSize,
     UiZoom,
     CursorShape,
@@ -98,9 +95,7 @@ pub enum Field {
     Scrollback,
     FrameCap,
     SubstituteProgress,
-    SubstituteDiff,
     SubstituteSpinner,
-    SubstituteTree,
 }
 
 /// What a field can hold.
@@ -167,7 +162,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 23] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -185,19 +180,14 @@ impl Field {
         Self::Duration,
         Self::ReduceMotion,
         Self::Intensity,
-        Self::MorphFx,
-        Self::FlashFx,
         Self::DecayFx,
-        Self::BloomFx,
         Self::FontSize,
         Self::CursorShape,
         Self::CursorBlink,
         Self::Scrollback,
         Self::FrameCap,
         Self::SubstituteProgress,
-        Self::SubstituteDiff,
         Self::SubstituteSpinner,
-        Self::SubstituteTree,
     ];
 
     /// `[table]` and key, which together are the line in the file.
@@ -222,10 +212,7 @@ impl Field {
             Self::Duration => ("motion", "duration"),
             Self::ReduceMotion => ("motion", "reduce_motion"),
             Self::Intensity => ("motion", "intensity"),
-            Self::MorphFx => ("motion", "glyph_morph"),
-            Self::FlashFx => ("motion", "diff_flash"),
             Self::DecayFx => ("motion", "decay"),
-            Self::BloomFx => ("motion", "selective_bloom"),
             Self::FontSize => ("typography", "font_size"),
             Self::UiZoom => ("appearance", "ui_scale"),
             Self::CursorShape => ("typography", "cursor"),
@@ -233,9 +220,7 @@ impl Field {
             Self::Scrollback => ("shell", "scrollback"),
             Self::FrameCap => ("renderer", "frame_cap"),
             Self::SubstituteProgress => ("renderer", "substitute_progress"),
-            Self::SubstituteDiff => ("renderer", "substitute_diff"),
             Self::SubstituteSpinner => ("renderer", "substitute_spinner"),
-            Self::SubstituteTree => ("renderer", "substitute_tree"),
         }
     }
 
@@ -265,10 +250,7 @@ impl Field {
             | Self::Duration
             | Self::ReduceMotion
             | Self::Intensity
-            | Self::MorphFx
-            | Self::FlashFx
-            | Self::DecayFx
-            | Self::BloomFx => Section::Motion,
+            | Self::DecayFx => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
             Self::FontSize | Self::CursorShape | Self::CursorBlink => Section::Typography,
@@ -316,8 +298,6 @@ impl Field {
             Self::Duration => Value::Int(240),
             Self::Intensity => Value::Float(1.0),
             Self::DecayFx => Value::Bool(true),
-            // Ship off; SETTINGS.md's shipped default is on.
-            Self::MorphFx | Self::FlashFx | Self::BloomFx => Value::Bool(false),
             Self::FontSize => Value::Float(14.0),
             Self::UiZoom => Value::Float(1.0),
             // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
@@ -351,10 +331,7 @@ impl Field {
             Self::Duration => "Speed",
             Self::ReduceMotion => "Reduce motion",
             Self::Intensity => "Intensity",
-            Self::MorphFx => "Glyph morph",
-            Self::FlashFx => "Diff flash",
             Self::DecayFx => "Decay",
-            Self::BloomFx => "Selective bloom",
             Self::FontSize => "Text size",
             Self::UiZoom => "UI scale",
             Self::CursorShape => "Shape",
@@ -362,9 +339,7 @@ impl Field {
             Self::Scrollback => "Scrollback",
             Self::FrameCap => "Frame cap",
             Self::SubstituteProgress => "Progress bars",
-            Self::SubstituteDiff => "Diff hunks",
             Self::SubstituteSpinner => "Spinners",
-            Self::SubstituteTree => "Tree branches",
         }
     }
 
@@ -392,10 +367,7 @@ impl Field {
             Self::Duration => "multiplier on every duration",
             Self::ReduceMotion => "follow the system setting",
             Self::Intensity => "global effect multiplier",
-            Self::MorphFx => "scramble resolve on write",
-            Self::FlashFx => "changed cells pulse",
             Self::DecayFx => "glyph breakup on delete",
-            Self::BloomFx => "accent cells lift",
             Self::FontSize => "terminal glyphs \u{b7} 10\u{2013}20 pt",
             Self::UiZoom => "tabs, panels, chrome \u{b7} 0.9\u{2013}1.3\u{d7}",
             Self::CursorShape => "DECSCUSR shape \u{b7} apps may override",
@@ -403,9 +375,7 @@ impl Field {
             Self::Scrollback => "lines kept above the screen",
             Self::FrameCap => "display follows ProMotion",
             Self::SubstituteProgress => "a bar becomes a track",
-            Self::SubstituteDiff => "unified diff gains a gutter",
             Self::SubstituteSpinner => "braille turns in the shader",
-            Self::SubstituteTree => "connectors recede",
         }
     }
 }
@@ -616,15 +586,10 @@ pub fn control_of(field: Field) -> Control {
         Field::Grain | Field::Sheen => Control::Slider,
         Field::CommandGutter
         | Field::BlockDepth
-        | Field::MorphFx
-        | Field::FlashFx
         | Field::DecayFx
-        | Field::BloomFx
         | Field::CursorBlink
         | Field::SubstituteProgress
-        | Field::SubstituteDiff
-        | Field::SubstituteSpinner
-        | Field::SubstituteTree => Control::Toggle,
+        | Field::SubstituteSpinner => Control::Toggle,
         Field::BlockFold
         | Field::NewLine
         | Field::Commit
