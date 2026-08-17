@@ -17,6 +17,7 @@ pub mod hud;
 pub mod motion;
 pub mod offscreen;
 pub mod overlay;
+pub mod rail;
 pub mod renderer;
 pub mod scroll;
 pub mod search;

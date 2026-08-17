@@ -262,6 +262,11 @@ pub struct Ivars {
     /// Presses reported to the child that have not been matched by a release yet.
     release_owed: RefCell<ReleaseOwed>,
     selection_dragging: Cell<bool>,
+    /// A thumb drag is live, carrying the device-pixel offset between the original
+    /// click and the thumb's top edge at that moment — so the thumb tracks the pointer
+    /// by the same delta it was grabbed at, rather than snapping its top under the
+    /// cursor. `None` outside a drag.
+    rail_dragging: Cell<Option<f64>>,
     /// Where the pointer is while a selection drag is held outside the grid, in device
     /// pixels. `Some` is the whole of "autoscroll is running": the frame loop reads it,
     /// works out how far past the edge that is, and scrolls by that much of a second.
@@ -606,9 +611,30 @@ define_class!(
                     iv.selection_origin.set(None);
                     iv.selection_dragging.set(false);
                     iv.autoscroll_from.set(None);
+                    iv.rail_dragging.set(None);
                     if let Some(window) = self.window() {
                         window.performWindowDragWithEvent(event);
                     }
+                    return;
+                }
+                // The scroll rail's thumb — checked before the child gets a shot at the
+                // press (`report_mouse` below), the same priority `overlay_has_focus`
+                // gets above: a UI element of ours drawn on top of the grid must not
+                // leak clicks through to a program that cannot see it and has no way to
+                // decline. `rail_hit_test` works even while the rail is currently faded
+                // out — see its own doc comment — so this has to run unconditionally,
+                // not only when something is visibly there to click.
+                let device = self.device_point(point);
+                if iv.renderer.borrow().rail_hit_test(device) {
+                    let mut renderer = iv.renderer.borrow_mut();
+                    let thumb_top = renderer.rail_thumb_rect().map_or(device[1], |(_, y, _, _)| y);
+                    let now = current_time();
+                    renderer.rail_begin_drag(now);
+                    drop(renderer);
+                    iv.rail_dragging.set(Some(device[1] - thumb_top));
+                    iv.selection_origin.set(None);
+                    iv.selection_dragging.set(false);
+                    iv.autoscroll_from.set(None);
                     return;
                 }
                 let now = current_time();
@@ -684,6 +710,16 @@ define_class!(
             guard("mouseDragged:", || {
                 let iv = self.ivars();
                 let (point, cell) = self.event_grid_location(event);
+                // A thumb drag owns the gesture exclusively — it neither reports to a
+                // child program nor falls through to selection, the same way a
+                // selection drag already in progress does not restart as a fresh one.
+                if let Some(offset) = iv.rail_dragging.get() {
+                    let device = self.device_point(point);
+                    iv.renderer
+                        .borrow_mut()
+                        .rail_drag_to(device[1] - offset, current_time());
+                    return;
+                }
                 // Whether the child took the drag, not whether it is running the mouse at
                 // all: with 1000 alone it asked for presses and releases and never for
                 // motion, so `report_mouse` declines and the drag is the terminal's own
@@ -913,6 +949,12 @@ define_class!(
         fn mouse_up(&self, event: &NSEvent) {
             guard("mouseUp:", || {
                 let iv = self.ivars();
+                // A rail drag was never reported to a child program (`mouseDown:`
+                // returned before `report_mouse`), so its release is not either.
+                if iv.rail_dragging.take().is_some() {
+                    iv.renderer.borrow_mut().rail_end_drag(current_time());
+                    return;
+                }
                 let button = button_of(event);
                 let owed = iv.release_owed.borrow_mut().take_owed(button);
                 // A press the child took owes it a release. The pointer may have left the
@@ -1288,6 +1330,7 @@ impl TerminalView {
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
+            rail_dragging: Cell::new(None),
             autoscroll_from: Cell::new(None),
             scroll_carry: Cell::new(0.0),
             scroll_carry_owner: Cell::new(0),

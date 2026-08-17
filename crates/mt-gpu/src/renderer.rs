@@ -891,6 +891,20 @@ impl From<FontError> for RendererError {
     }
 }
 
+/// Device-pixel geometry for the scroll rail's thumb — shared by painting and
+/// hit-testing/dragging. See `Renderer::rail_geometry`.
+struct RailGeometry {
+    x: f64,
+    width: f64,
+    top: f64,
+    height: f64,
+    thumb_h: f64,
+    thumb_y: f64,
+    /// The thumb's travel range in continuous scroll-lines (`total - rows`) — the
+    /// denominator `rail_drag_to` inverts `thumb_y`'s own fraction against.
+    scroll_range: f64,
+}
+
 pub struct Renderer {
     /// Device, queue, pipelines and the atlas cache, shared with every other terminal
     /// in the process.
@@ -1094,6 +1108,14 @@ pub struct Renderer {
     scroll: ScrollAnimator,
     scroll_shift: f64,
     applied_scroll_lines: usize,
+    /// The auto-hiding scroll rail (`rail::Rail`) — "Scroll Indicator.dc.html" 12a.
+    rail: crate::rail::Rail,
+    /// Bring-up only, like `MT_SCROLL_TEST`: `MT_RAIL=0` keeps `rail.note_scroll`
+    /// from ever firing, so the rail stays dormant at opacity 0 forever — `draw_rail`
+    /// early-returns, the `apply_scroll`/`Rail::advance` `chrome_dirty` gates never
+    /// trip — an A/B baseline for the chrome-redraw cost scrolling adds, in the same
+    /// binary rather than a separate build.
+    rail_enabled: bool,
     /// Fractional primary-screen scroll position parked while an alternate-screen
     /// application owns the surface. The model preserves the primary buffer and its
     /// whole-line offset; this preserves the visual half of the same coordinate without
@@ -1440,6 +1462,8 @@ impl Renderer {
             scroll: ScrollAnimator::new(),
             scroll_shift: 0.0,
             applied_scroll_lines: 0,
+            rail: crate::rail::Rail::new(),
+            rail_enabled: std::env::var("MT_RAIL").as_deref() != Ok("0"),
             primary_scroll_fraction: None,
             applied_anchor_shift: 0.0,
             seen_atlas_generation: 0,
@@ -2739,6 +2763,9 @@ impl Renderer {
             return false;
         }
         self.apply_scroll(now);
+        if self.rail_enabled {
+            self.rail.note_scroll(now);
+        }
         true
     }
 
@@ -2751,6 +2778,9 @@ impl Renderer {
             return false;
         }
         self.pacer.note_activity(now);
+        if self.rail_enabled {
+            self.rail.note_scroll(now);
+        }
         true
     }
 
@@ -2833,6 +2863,19 @@ impl Renderer {
         let lines_changed = reached != self.applied_scroll_lines;
         self.applied_scroll_lines = reached;
         self.scroll_shift = placement.shift;
+
+        // The rail reads `applied_scroll_lines`/`scroll_shift` straight from `self`
+        // rather than tracking its own copy (see `draw_rail`), so it needs telling
+        // separately from `grid_dirty` whenever either moves — including the sub-line
+        // remainder alone, mid-drag, between whole-line steps. Gated on the rail
+        // actually being visible: an invisible rail has nothing to redraw, and this is
+        // the one path that would otherwise force a full chrome-layer rebuild (status
+        // bar text re-shaped and all) on every trackpad delta regardless.
+        if (lines_changed || (self.scroll_shift - previous_shift).abs() > f64::EPSILON)
+            && self.rail.opacity() > 0.0
+        {
+            self.chrome_dirty = true;
+        }
 
         if lines_changed {
             // Different content in every row: the instance buffer has to be rebuilt.
@@ -5411,6 +5454,25 @@ impl Renderer {
             }
         }
 
+        // The rail's own animation: it fades in on a gesture and out after it, on the
+        // same frame clock — advanced here, alongside the other per-frame easings,
+        // rather than lazily on next draw, so `chrome_dirty` is set before this frame's
+        // `rebuild_overlay_layer` runs.
+        //
+        // Split deliberately: `keep_awake` alone (the ~0.9 s plateau where the rail sits
+        // fully visible and unmoving) only asks the pacer to keep ticking, which is a
+        // timestamp comparison — it must NOT set `chrome_dirty`, or every scroll gesture
+        // would glue a full chrome-layer rebuild (the status bar's text re-shaped, cache
+        // hit or not — `elements::statusbar::StatusBarCache` only skips the allocation,
+        // not the layout) to the screen for the whole hold, not just the fade.
+        let rail_tick = self.rail.advance(now, dt);
+        if rail_tick.keep_awake {
+            self.pacer.note_animation(now, 0.016);
+        }
+        if rail_tick.redraw {
+            self.chrome_dirty = true;
+        }
+
         // Before anything reads a glyph index this frame: a repack renumbers them all.
         self.recover_full_atlas(now);
         self.adopt_atlas_generation();
@@ -5641,6 +5703,7 @@ impl Renderer {
         self.draw_status_bar(&mut atlas);
         self.draw_input_dock(&mut atlas, now);
         self.draw_preedit(&mut atlas);
+        self.draw_rail(&mut atlas);
         self.chrome_dirty = false;
 
         if self.overlay.is_visible() {
@@ -5708,6 +5771,179 @@ impl Renderer {
             anim: 0,
             square_corners: 0,
         });
+    }
+
+    /// Shared by [`Self::draw_rail`] (paint) and [`Self::rail_hit_rect`]/
+    /// [`Self::rail_drag_to`] (hit-test and drag) — one formula, so a click always lands
+    /// on the pixel the frame before it actually painted.
+    fn rail_geometry(&self) -> Option<RailGeometry> {
+        let scale = self.layout.scale * self.layout.ui_scale;
+        let viewport = self.layout.viewport;
+        let rows = f64::from(self.layout.rows);
+
+        // The same two numbers the design note asks for: first visible row and total
+        // rows. `applied_scroll_lines` is whole lines of history revealed above the
+        // live screen; `scroll_shift` is the sub-line pixel remainder that same frame
+        // is drawn at (RowInfo.y's own float, per `crate::scroll`'s header comment) —
+        // reading both is what keeps the thumb tracking the actual picture pixel for
+        // pixel instead of snapping once a row. `.max(1.0)` on `cell_h` only guards a
+        // layout not yet measured; it is never that small in practice.
+        let cell_h = self.layout.cell_h.max(1.0);
+        let continuous_scroll = self.applied_scroll_lines as f64 + self.scroll_shift / cell_h;
+        let total = (self.scrollback_lines() + rows).max(1.0);
+        let view_first = (total - rows - continuous_scroll).max(0.0);
+        // The thumb's actual travel range is the scrollable depth (`total - rows`), not
+        // the whole buffer: normalizing by `total` left the thumb short of the track's
+        // own bottom edge by however many lines make up one screen, which reads as a
+        // gap under it at rest.
+        let scroll_range = (total - rows).max(0.0);
+
+        let width = (3.0 * scale).max(1.0);
+        let inset = 6.0 * scale;
+        let top = self.layout.chrome_top + inset;
+        let height =
+            (viewport[1] - self.layout.chrome_top - self.layout.chrome_bottom - 2.0 * inset)
+                .max(0.0);
+        if height <= 0.0 {
+            return None;
+        }
+
+        // Floored at ~24 px or two rows, whichever is larger, or a ten-thousand-line
+        // scrollback would shrink it to an unclickable sliver.
+        let floor = (24.0 * scale).max(2.0 * cell_h);
+        let thumb_h = (height * rows / total).max(floor).min(height);
+        let fraction = if scroll_range > 0.0 {
+            (view_first / scroll_range).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_y = top + (height - thumb_h) * fraction;
+
+        Some(RailGeometry {
+            x: viewport[0] - inset - width,
+            width,
+            top,
+            height,
+            thumb_h,
+            thumb_y,
+            scroll_range,
+        })
+    }
+
+    /// The auto-hiding scroll rail — "Scroll Indicator.dc.html" 12a, the picked
+    /// direction over `elements::scroll`'s gutter+track+marks: a 3 pt hairline thumb,
+    /// nothing else, visible only while [`crate::rail::Rail`]'s fade says so.
+    ///
+    /// Position and length are read fresh every call and never eased — the design note
+    /// is explicit ("never animate the thumb's length"); only `rail.opacity()` is.
+    fn draw_rail(&mut self, atlas: &mut mt_atlas::Atlas) {
+        if self.alt_screen() {
+            return;
+        }
+        let opacity = self.rail.opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+        let Some(g) = self.rail_geometry() else {
+            return;
+        };
+
+        let color =
+            crate::elements::kit::with_alpha(Role::Accent.color(&self.theme), opacity as f32);
+        let m = self.dock_metrics();
+        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        kit.push_shape(crate::shape::ShapeInstance {
+            origin: [g.x as f32, g.thumb_y as f32],
+            size: [g.width as f32, g.thumb_h as f32],
+            radius: (g.width / 2.0) as f32,
+            stroke_w: 0.0,
+            fill: color,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: 0,
+        });
+    }
+
+    /// Device-pixel `(x, y, w, h)` hit rect for the rail's thumb, padded 6 pt on every
+    /// side — a 3 pt-wide hairline is not a real target otherwise. `None` only for
+    /// alt-screen, where there is no rail at all.
+    ///
+    /// Deliberately **not** gated on `rail.opacity() > 0.0`: the rail auto-hides ~0.9 s
+    /// after the last scroll (`rail::HIDE_AFTER`), so a hit-test that required current
+    /// visibility would make the thumb ungrabbable outside that window — which is most
+    /// of the time. A click here is itself the reveal; `rail_begin_drag` pins opacity
+    /// at 1 for the duration, so grabbing a hidden rail is exactly how it says "here".
+    pub fn rail_hit_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.alt_screen() {
+            return None;
+        }
+        let g = self.rail_geometry()?;
+        let pad = 6.0 * self.layout.scale * self.layout.ui_scale;
+        Some((g.x - pad, g.thumb_y - pad, g.width + 2.0 * pad, g.thumb_h + 2.0 * pad))
+    }
+
+    /// Whether a device-pixel point falls inside [`Self::rail_hit_rect`].
+    pub fn rail_hit_test(&self, point: [f64; 2]) -> bool {
+        self.rail_hit_rect().is_some_and(|(x, y, w, h)| {
+            point[0] >= x && point[0] < x + w && point[1] >= y && point[1] < y + h
+        })
+    }
+
+    /// The thumb's own device-pixel `(x, y, w, h)` — unpadded, unlike
+    /// [`Self::rail_hit_rect`]. For resolving exactly where within the thumb a
+    /// successful hit-test landed, so a drag can preserve that offset.
+    pub fn rail_thumb_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.alt_screen() {
+            return None;
+        }
+        let g = self.rail_geometry()?;
+        Some((g.x, g.thumb_y, g.width, g.thumb_h))
+    }
+
+    /// Starts a thumb drag: pins the rail visible regardless of the hide timer.
+    ///
+    /// Without this, holding the pointer still mid-drag — or dragging into either
+    /// clamped end, where `scroll_drag` sees a sub-epsilon delta and never calls
+    /// `rail.note_scroll` — lets the rail fade out from under a cursor that is still
+    /// holding the mouse button down on it.
+    pub fn rail_begin_drag(&mut self, now: f64) {
+        self.rail.set_dragging(true, now);
+        self.pacer.note_activity(now);
+        self.chrome_dirty = true;
+    }
+
+    /// Ends a thumb drag. The hide timer restarts from `now` rather than the rail
+    /// vanishing on the spot — releasing the mouse is itself still a gesture.
+    pub fn rail_end_drag(&mut self, now: f64) {
+        self.rail.set_dragging(false, now);
+        self.pacer.note_activity(now);
+        self.chrome_dirty = true;
+    }
+
+    /// Drags the thumb's top edge to `desired_top` (device pixels) — the caller has
+    /// already resolved the pointer's offset within the thumb, so the grab point does
+    /// not jump under the cursor the way a naive "thumb follows the pointer" would.
+    ///
+    /// Goes through [`Self::scroll_drag`] rather than a direct jump: same dead-zone
+    /// clamp, same `chrome_dirty` wiring a trackpad gesture gets, because a thumb drag
+    /// *is* a trackpad gesture with an inverted mapping. Returns whether the viewport
+    /// actually moved — opacity no longer depends on this call actually moving anything
+    /// (see [`Self::rail_begin_drag`]), so a caller does not need to treat `false`
+    /// specially.
+    pub fn rail_drag_to(&mut self, desired_top: f64, now: f64) -> bool {
+        let Some(g) = self.rail_geometry() else {
+            return false;
+        };
+        let travel = (g.height - g.thumb_h).max(1.0);
+        let fraction = ((desired_top - g.top) / travel).clamp(0.0, 1.0);
+        // Inverse of `rail_geometry`'s own `view_first = fraction * scroll_range` and
+        // `continuous_scroll = scroll_range - view_first`.
+        let target_scroll = g.scroll_range * (1.0 - fraction);
+        let cell_h = self.layout.cell_h.max(1.0);
+        let current_scroll = self.applied_scroll_lines as f64 + self.scroll_shift / cell_h;
+        self.scroll_drag(target_scroll - current_scroll, now)
     }
 
     fn draw_status_bar(&mut self, atlas: &mut mt_atlas::Atlas) {
