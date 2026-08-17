@@ -1,7 +1,7 @@
 # Documentation routing
 
 This repo's Markdown is large: `audit/LEDGER.md` alone is 443 KB, `audit/BACKLOG-CLOSED.md` is
-142 KB, and `docs/superpowers/` holds several documents over 74 KB each. Opening one of them to
+213 KB, and `docs/superpowers/` holds several documents over 74 KB each. Opening one of them to
 learn two rows costs tens of thousands of tokens of session context.
 
 | About to do | Use instead | Read directly when |
@@ -9,8 +9,9 @@ learn two rows costs tens of thousands of tokens of session context.
 | Read `audit/*.md`, `audit-correctness/passes/*.md`, `docs/**/*.md` for what they *say* | **`doc-reader` subagent** — Agent tool, `subagent_type: doc-reader`. Returns verbatim extracts with `path:line` anchors, never a paraphrase of evidence | the four files a remediation session is *required* to read (below); and whenever you are **editing** a document rather than reading it |
 
 **A remediation session reads these four directly and in full — they are sized for it:**
-`audit/METHOD.md` (7.7 KB, the protocol requires it), `audit/REMEDIATION.md` (30 KB, the rules),
-its own block in `audit/SESSIONS-R.md`, and its own rows in `audit/BACKLOG.md`. Everything else
+`audit/METHOD.md` (7.7 KB, the protocol requires it), `audit/REMEDIATION.md` (45 KB, the rules),
+its own block in `audit/SESSIONS-R.md` (101 KB whole — **only its own block**), and its own rows in
+`audit/BACKLOG.md` (92 KB). Everything else
 — `LEDGER.md`, `BACKLOG-CLOSED.md`, `SESSIONS.md`, the `docs/` plans — goes through `doc-reader`.
 
 `audit/BACKLOG-CLOSED.md` is a **verbatim archive and is never edited**. Rows move into it from
