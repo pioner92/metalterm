@@ -157,6 +157,16 @@ impl RootView {
                     bounds.size.height,
                 ),
             ));
+            // Re-set every layout, not just at construction: the footer band below is
+            // `sc(FOOTER_H)` tall and that grows with UI scale, so the clearance the
+            // document scrolls under has to grow with it or the last row ends up under
+            // the drawn footer.
+            scroll.setContentInsets(NSEdgeInsets {
+                top: titlebar,
+                left: 0.0,
+                bottom: sc(FOOTER_H),
+                right: 0.0,
+            });
         }
         // The document lays out against the clip view's width, so it has to be told when
         // that width changes — a resize moves the scroll view's frame, not the document's.

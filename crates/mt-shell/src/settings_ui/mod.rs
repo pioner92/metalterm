@@ -100,8 +100,9 @@ pub(crate) const CARD_GAP: f64 = 10.0;
 /// `UI scale`, as a multiplier on every measurement this screen draws.
 ///
 /// The setting reads "tabs, panels, chrome" and this window is chrome, so it scales with
-/// it — including the window's own minimum size, which is why `DESIGN_MIN` is multiplied
-/// rather than fixed.
+/// it — including the window's own minimum size at the moment it opens, which is why
+/// `DESIGN_MIN` is multiplied rather than fixed. The window's frame does not keep tracking
+/// the setting after that; see `rebuild_open_window`.
 #[must_use]
 pub(crate) fn zoom() -> f64 {
     // The row's own range, not a literal: this window and the terminal's chrome have to
@@ -250,9 +251,12 @@ const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
 
 /// One of the two sizes above, scaled like everything else and then held to the screen.
 ///
-/// The frame goes through `sc` for the same reason the content does — a window that does
-/// not grow with what is inside it is a window whose theme grid loses a column at every
-/// stop. The clamp is what keeps that honest on a display smaller than the design.
+/// Used only when the window opens (`open_or_focus`): the initial frame and minimum are
+/// sized for whatever `UI scale` is in force that moment. A scale change to an already-open
+/// window does not call back through here — `rebuild_open_window` leaves the frame alone and
+/// lets the grid's `auto-fit` columns and the scroll view reflow the content instead, the
+/// same way they do for a manual resize. The clamp is what keeps the initial frame honest on
+/// a display smaller than the design.
 fn window_size(mtm: MainThreadMarker, design: NSSize) -> NSSize {
     let (w, h) = (sc(design.width), sc(design.height));
     let room = objc2_app_kit::NSScreen::mainScreen(mtm).map(|screen| screen.visibleFrame().size);
@@ -335,18 +339,12 @@ pub(crate) fn repaint_open_window() {
 
 /// Re-lays out and repaints the open window. For a change that moves the geometry — the
 /// UI scale — rather than only the colours.
+///
+/// The window's own frame is left alone: only what is drawn inside it scales. The grid's
+/// `auto-fit` columns and the scroll view already reflow content within whatever frame the
+/// window has — the same machinery a manual resize goes through — so a Scale change asks
+/// them to do that instead of asking the window to grow.
 pub(crate) fn rebuild_open_window() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let (min, size) = (window_size(mtm, DESIGN_MIN), window_size(mtm, DESIGN_SIZE));
-    if let Some(window) = WINDOW.with_borrow(|slot| slot.clone()) {
-        // The minimum comes off first: AppKit refuses a content size below the one still
-        // in force, so raising the scale with the old minimum set would clamp the window.
-        window.setContentMinSize(NSSize::new(0.0, 0.0));
-        window.setContentSize(size);
-        window.setContentMinSize(min);
-    }
     with_root(|root| {
         root.retheme();
         root.setNeedsLayout(true);
