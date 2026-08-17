@@ -2057,20 +2057,20 @@ impl Perform for Performer<'_> {
                     .unwrap_or(0)
                 {
                     0 => {
-                        t.screen.erase_cells(row, col, cols, bg);
+                        t.screen.erase_screen_cells(row, col, cols, bg);
                         for r in row + 1..rows {
-                            t.screen.erase_cells(r, 0, cols, bg);
+                            t.screen.erase_screen_cells(r, 0, cols, bg);
                         }
                     }
                     1 => {
                         for r in 0..row {
-                            t.screen.erase_cells(r, 0, cols, bg);
+                            t.screen.erase_screen_cells(r, 0, cols, bg);
                         }
-                        t.screen.erase_cells(row, 0, col + 1, bg);
+                        t.screen.erase_screen_cells(row, 0, col + 1, bg);
                     }
                     2 => {
                         for r in 0..rows {
-                            t.screen.erase_cells(r, 0, cols, bg);
+                            t.screen.erase_screen_cells(r, 0, cols, bg);
                         }
                     }
                     // ED 3 erases saved lines and leaves the visible display intact.
@@ -2539,7 +2539,7 @@ impl Perform for Performer<'_> {
                 t.saved_pen = t.pen;
                 let (cols, rows, bg) = (t.cols(), t.rows(), t.pen.blank(&t.theme));
                 for r in 0..rows {
-                    t.screen.erase_cells(r, 0, cols, bg);
+                    t.screen.erase_screen_cells(r, 0, cols, bg);
                 }
             }
             _ => {}
