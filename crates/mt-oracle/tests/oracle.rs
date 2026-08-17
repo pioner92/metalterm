@@ -288,6 +288,11 @@ fn random_stream(seed: u64, len: usize) -> Vec<u8> {
     random_ops(seed, len).concat()
 }
 
+/// The largest `n` the editing arm ever asks for. Named because the divergence signatures
+/// below are keyed on "within `n` columns of the right edge" and would silently stop matching
+/// if this moved.
+const MAX_EDIT_COUNT: u16 = 4;
+
 /// The same stream, still one op at a time — the shape a minimizer needs, since dropping a
 /// byte from the middle of a CSI sequence turns one op into a different one rather than
 /// removing it. `random_stream` is this concatenated, so the corpus is unchanged by the
@@ -296,19 +301,106 @@ fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
     let mut rng = Rng::new(seed);
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
-        out.push(match rng.below(6) {
+        out.push(match rng.below(10) {
             0 => b"\r\n".to_vec(),
             1 => format!("\x1b[{}m", rng.below(38)).into_bytes(),
             2 => format!("\x1b[{};{}H", rng.below(8) + 1, rng.below(20) + 1).into_bytes(),
             3 => b"\x1b[K".to_vec(),
             4 => vec![b'a' + (rng.below(26) as u8)],
-            _ => "абвгд".as_bytes().to_vec(),
+            5 => "абвгд".as_bytes().to_vec(),
+            // The editing primitives ORA-01 found the sweep could not reach: DCH deleting
+            // nothing at all left every axis unchanged, because no seed ever emitted `CSI P`.
+            6 => {
+                let n = rng.below(MAX_EDIT_COUNT as usize) + 1;
+                match rng.below(4) {
+                    0 => format!("\x1b[{n}P"),
+                    1 => format!("\x1b[{n}@"),
+                    2 => format!("\x1b[{n}M"),
+                    _ => format!("\x1b[{n}L"),
+                }
+                .into_bytes()
+            }
+            // DECSTBM, the second reach ORA-01 named. The one recorded stream carries a
+            // single `CSI r` and it is the bare reset, wrapped in DECSC/DECRC — so the
+            // cursor homing DECSTBM performs is put back before anything is drawn, which
+            // is why injection 5 (homing removed) was invisible. A real region, set while
+            // the cursor is somewhere else and followed by content that scrolls, is not.
+            //
+            // **`top` starts at 2, and that is a deliberate hole with a name.** A region
+            // anchored at the screen's own top row is where R2x-03 lives: both witnesses
+            // feed the scrollback when such a region scrolls and mt-core feeds nothing, so
+            // every seed carrying `CSI 1;Nr` diverges on history *depth*, and a depth
+            // mismatch also misaligns the bottom-aligned wrap and content comparisons —
+            // one defect reddening three axes and drowning anything else the arm reaches.
+            // The corpus stays on `top >= 2`, where all three agree that nothing is fed
+            // (measured: `\e[2;3r` then four line feeds gives 0/0/0), and the defect is
+            // pinned instead by `a_scroll_region_at_the_top_of_the_screen_feeds_no_history_today`
+            // — a characterisation asserting the wrong state on purpose, which reddens the
+            // day R2x-03 is fixed. Widen this to `1` in the same change that closes it.
+            //
+            // Half of this arm is the reset, and that ratio is measured rather than chosen:
+            // while a region is in force no engine feeds the scrollback at all, so a corpus
+            // that sets one and never puts it back starves the A3 and A4 axes of the very
+            // lines they compare. Measured over 64 seeds: the pre-R1c corpus, which had no
+            // regions at all, compared 1242 history lines; at `below(4)` for the reset that
+            // fell to 285, at `below(2)` it holds 537. The remaining halving is the price of
+            // reaching DECSTBM and is paid deliberately, not overlooked.
+            7 => {
+                if rng.below(2) == 0 {
+                    b"\x1b[r".to_vec()
+                } else {
+                    let top = rng.below(3) + 2;
+                    let bottom = top + 1 + rng.below(SWEEP_ROWS as usize - top);
+                    format!("\x1b[{top};{bottom}r").into_bytes()
+                }
+            }
+            // The third reach ORA-01 named: **no wide character anywhere in a generated
+            // stream**, at any seed count. Injections 3 and 4 — the wide pair losing its
+            // second column — were caught only incidentally, by a characterisation test
+            // that pins the exact spelling of cell (0,0) and happened to notice.
+            //
+            // East Asian ideographs, not emoji: width 2, no combining marks, no ZWJ, no
+            // variation selectors. That keeps this a reach for the *pair* logic — the
+            // trail cell, the last-column straddle, the split a shift leaves behind — and
+            // out of the grapheme-cluster family task 8 characterised separately, whose
+            // divergences would otherwise arrive mixed in with these.
+            8 => {
+                const WIDE: [&str; 3] = ["日", "本", "語"];
+                WIDE[rng.below(WIDE.len())].as_bytes().to_vec()
+            }
+            // ORA-26's seventh arm, built rather than injected. `random_ops` had six arms
+            // and none of them emitted OSC, which is why the claim "adding OSC here would
+            // move every count recorded for A1, A3, A4 and A8" had a leg — A8 — that read
+            // 0 vs 0 both before and after the injection and could witness nothing either
+            // way.
+            //
+            // Both terminators, because they are different states in the parser and a
+            // corpus that only ever closes with BEL never visits the ST path.
+            _ => {
+                let osc = match rng.below(3) {
+                    0 => format!("\x1b]8;;https://example.com/{}", rng.below(100)),
+                    1 => "\x1b]8;;".to_string(),
+                    _ => format!("\x1b]0;title {}", rng.below(100)),
+                };
+                let terminator = if rng.below(2) == 0 { "\x07" } else { "\x1b\\" };
+                format!("{osc}{terminator}").into_bytes()
+            }
         });
     }
     out
 }
 
 /// Widen with `MT_ORACLE_SEEDS`, the same convention `fuzz.rs` uses for `MT_FUZZ_SEEDS`.
+///
+/// **`MT_ORACLE_SEEDS=2000` is red on purpose as of R1c, and that is the knob's positive
+/// control, not a broken tree.** The default 64 is green. At 2000 the widened alphabet
+/// reaches four further divergences — R2x-04 (a pen left on a blank cell the witnesses
+/// cleared), R2x-05 (a wide character at the last column, wezterm against the other two),
+/// R2x-06 (a wrap flag `DCH` drops and `ICH` does not restore) and six R2x-01 cells whose
+/// wezterm cross-check R2x-05 defeats. Each is characterised by a named test below;
+/// enumerating and fixing them is **R2-01**'s charter, not this file's. Before deciding the
+/// suite is broken, run it at the default and compare: the knob changing the result is the
+/// whole point of ORA-01.
 fn seed_count() -> u64 {
     std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
 }
@@ -375,6 +467,26 @@ fn is_known_pending_wrap_el_divergence(m: &Mismatch) -> bool {
     m.col == SWEEP_COLS - 1 && m.ours == " " && m.theirs != " "
 }
 
+/// **rio alone, and the third lineage says so.** `rio-vt-0.5.24`'s `delete_chars`
+/// (`crosswords/mod.rs:3232-3237`) ends with `let end = columns - count; for cell in &mut
+/// row[end..] { *cell = blank; }` — it blanks the last `count` cells of the row
+/// *unconditionally*, whatever column the cursor is on. So a `DCH n` issued within `n`
+/// columns of the right edge destroys characters sitting to the **left** of the cursor,
+/// which no shift ever vacated. mt-core blanks only what the shift emptied, and wezterm —
+/// the unrelated lineage — reads the same as we do.
+///
+/// This is a two-witness check inside a two-way test on purpose. `random_streams_agree`
+/// compares us against rio only, so on its own it cannot tell "rio is the outlier" from
+/// "we are". Requiring wezterm to spell the cell exactly as we do is what makes the
+/// exclusion safe: were the bug ours, wezterm would be sitting with rio and this returns
+/// false. Filed as **R2x-01**; nothing here is a defect of ours.
+fn is_rio_dch_right_edge_overerase(m: &Mismatch, wez: &[Vec<String>]) -> bool {
+    m.col >= SWEEP_COLS - MAX_EDIT_COUNT
+        && m.theirs == " "
+        && m.ours != " "
+        && wez[m.row as usize][m.col as usize] == m.ours
+}
+
 #[test]
 fn random_streams_agree() {
     // `all_mismatches`, not `grids_match`: a seed can carry more than one mismatching
@@ -384,6 +496,7 @@ fn random_streams_agree() {
     let mut seeds_diverged = 0u64;
     let mut unexplained: Vec<String> = Vec::new();
     let mut known = 0usize;
+    let mut rio_alone = 0usize;
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
         let mismatches = all_mismatches(&bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -391,14 +504,29 @@ fn random_streams_agree() {
             continue;
         }
         seeds_diverged += 1;
+        // The third reading is built only when a seed already carries a mismatch that is
+        // not the characterised EL signature — rare, so the sweep does not pay for a
+        // wezterm parse per seed.
+        let wez = mismatches
+            .iter()
+            .any(|m| !is_known_pending_wrap_el_divergence(m))
+            .then(|| wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
         for m in &mismatches {
             if is_known_pending_wrap_el_divergence(m) {
                 known += 1;
+            } else if wez.as_ref().is_some_and(|w| is_rio_dch_right_edge_overerase(m, w)) {
+                rio_alone += 1;
             } else {
                 unexplained.push(format!("seed {seed}: {}", m.describe()));
             }
         }
     }
+    eprintln!(
+        "rio grid over {} сидов: расхождений известной сигнатуры EL {known}, rio один против \
+         нас и wezterm (DCH у правого края, R2x-01) {rio_alone}, необъяснённых {}",
+        seed_count(),
+        unexplained.len()
+    );
     // A 2000-seed run of this same sweep, scanned exhaustively (every cell, not just
     // the first per seed), found 177 mismatching cells across 171 diverging seeds — five
     // seeds carry more than one (four with two, one with three) — every one matching the
@@ -417,6 +545,155 @@ fn random_streams_agree() {
         known,
         unexplained.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
     );
+}
+
+// ------------------------------------- what widening the alphabet found (R1c) ---
+//
+// Divergences the narrow corpus could not reach, each reduced op-wise from the seed that
+// first produced it and pinned here as a hand-built case. Three of them assert the
+// **measured, wrong** state on purpose, in the same idiom `semantics.rs` uses for the Pass-2
+// defects: the suite stays green while the defect stands and each test reddens the day it is
+// fixed, which is METHOD §5's inverse mutation obtained for free. R1c files; it fixes none of
+// them.
+
+/// **R2x-01 — rio's `DCH` over-erases at the right edge; we and wezterm do not.** Reduced
+/// from seed 27 to three ops. See `is_rio_dch_right_edge_overerase` for the mechanism in
+/// rio's own source. Not a defect of ours: the independent lineage is with us, so under the
+/// consensus rule this is a question put to rio, and the answer is in its code.
+#[test]
+fn rios_dch_blanks_columns_left_of_the_cursor_and_the_third_lineage_says_it_is_wrong() {
+    // Cursor to column 19 (1-based), print `c` there, cursor advances to column 20 — the
+    // last column, and the only one a `DCH 2` from there can vacate.
+    let bytes = b"\x1b[1;19Hc\x1b[2P";
+    let mine = our_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let col = SWEEP_COLS as usize - 2;
+
+    assert_eq!(mine[0][col], "c", "the character is to the LEFT of the cursor; DCH cannot reach it");
+    assert_eq!(wez[0][col], "c", "wezterm, the unrelated lineage, keeps it too");
+    assert_eq!(rio[0][col], " ", "rio blanks the last `count` cells of the row whatever the cursor");
+}
+
+/// **R2x-02 — ours, and asserting the wrong state on purpose.** `ICH`/`IL`/`DL` vacate a
+/// wrapped row's last column without clearing `Screen::wrapped`, while `erase_cells_inner`
+/// clears it for the identical blank (`screen.rs:2254-2257`, whose comment claims to be "the
+/// only place that needs to say so"). Both witnesses keep the flag on the cell and lose it
+/// with the cell. Reduced from seed 50.
+///
+/// **Reddens when R2x-02 is fixed**, which is the point: the `assert!(mine[0])` below becomes
+/// `assert!(!mine[0])` in the same change, and the R2x-02 bucket in
+/// `the_wrap_flag_agrees_under_the_consensus_rule` goes with it.
+#[test]
+fn ich_vacating_the_last_column_leaves_our_wrap_flag_set_today() {
+    // а and б land on columns 18-19 of row 0; в, г, д wrap onto row 1. Then `ICH 4` at
+    // column 4 pushes both off the row, leaving row 0 blank — and still wrapped, for us.
+    let bytes = "\x1b[1;19Hабвгд\x1b[1;5H\x1b[4@".as_bytes();
+    let mine = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let text = our_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    assert_eq!(text[0].concat().trim_end(), "", "the fixture must leave row 0 blank");
+    assert_eq!(text[1].concat().trim_end(), "вгд", "and its continuation must still be there");
+    assert!(mine[0], "R2x-02, measured state: we keep the wrap bit on a row with a blank tail");
+    assert!(!rio[0], "rio's flag rode on the cell ICH pushed off");
+    assert!(!wez[0], "wezterm's flag rode on the cell ICH pushed off");
+}
+
+/// **R2x-03 — ours, and asserting the wrong state on purpose. The largest thing widening
+/// found.** A scroll region anchored at the screen's top row scrolls its content out of the
+/// grid; both witnesses put the departing line into the scrollback and mt-core discards it.
+/// Reduced from seed 2 to three ops.
+///
+/// This is not an exotic corner: `CSI 1;<rows-1>r` is what every full-screen program that
+/// reserves a bottom status line emits, so on MetalTerm their output leaves no history at
+/// all. The control is the second half — a region that does **not** start at the top row
+/// feeds nothing in any of the three, so the readers are not stuck at zero and the rule
+/// being measured is "top-anchored", not "region".
+///
+/// **Reddens when R2x-03 is fixed.** The generator's DECSTBM arm is held at `top >= 2` until
+/// then; widen it to `1` in the same change.
+#[test]
+fn a_scroll_region_at_the_top_of_the_screen_feeds_no_history_today() {
+    let top_anchored = b"\x1b[1;2r\r\n\r\n";
+    assert_eq!(rio_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(), 1, "rio saves the line");
+    assert_eq!(wez_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(), 1, "wezterm saves it too");
+    assert_eq!(
+        our_history(top_anchored, SWEEP_COLS, SWEEP_ROWS).len(),
+        0,
+        "R2x-03, measured state: mt-core discards what scrolls out of a top-anchored region"
+    );
+
+    // Control: the same stream with the region moved off the top row. All three agree that
+    // nothing is fed, so the zero above is a rule about the anchor, not a blind reader.
+    let inset = b"\x1b[2;3r\r\n\r\n\r\n\r\n";
+    for (name, depth) in [
+        ("наш", our_history(inset, SWEEP_COLS, SWEEP_ROWS).len()),
+        ("rio", rio_history(inset, SWEEP_COLS, SWEEP_ROWS).len()),
+        ("wez", wez_history(inset, SWEEP_COLS, SWEEP_ROWS).len()),
+    ] {
+        assert_eq!(depth, 0, "{name}: an inset region must feed nothing in any engine");
+    }
+}
+
+/// **R2x-06 — ours, asserting the wrong state on purpose, and the one finding here that the
+/// consensus rule convicts outright.** `Screen::delete_cells` ends with `set_wrapped(row,
+/// false)` under the comment "the row shifted left, so its last column is blank and nothing
+/// continues". The premise holds at that instant and stops holding the moment anything shifts
+/// content back: an `ICH` after a `DCH` restores the last column, the continuation on the next
+/// row was never touched, and mt-core alone has forgotten that the line continues. Both
+/// witnesses keep the flag; this is the gate's own direction — a fact about the line two other
+/// engines kept and we lost.
+///
+/// Reduced from seed 1476 to six ops. Only reachable at `MT_ORACLE_SEEDS=2000`, which is why
+/// the default sweep is green and the widened one is not.
+#[test]
+fn dch_then_ich_loses_our_wrap_flag_today() {
+    let bytes = "\x1b[3;16Hабвгдабвгд\x1b[3;8H\x1b[3P\x1b[3@".as_bytes();
+    let mine = our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let text = our_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    // The premise `delete_cells` relied on is gone: the last column holds a character again
+    // and the continuation is still on the row below.
+    assert_eq!(text[2].concat(), "               абвгд", "the row must be full again");
+    assert_eq!(text[3].concat().trim_end(), "абвгд", "and its continuation still present");
+    assert!(rio[2], "rio keeps the flag");
+    assert!(wez[2], "wezterm keeps it too");
+    assert!(!mine[2], "R2x-06, measured state: mt-core dropped the flag at the DCH and never put it back");
+}
+
+/// **R2x-05 — wezterm splits a wide pair at the last column where mt-core and rio wrap it.**
+/// Not a verdict against us: the consensus is 2-1 in our favour and it is one-sided on every
+/// axis. It matters here for a second-order reason — it shifts wezterm's buffer by a row
+/// relative to the other two, and the bottom-aligned history and wrap comparisons then line up
+/// rows that are not each other. That is how six R2x-01 cells at `MT_ORACLE_SEEDS=2000` came
+/// out "unexplained": their wezterm cross-check was reading a row that had moved, not a
+/// wezterm that had sided with rio. Characterised so a later reader does not rediscover this
+/// as a defect of ours.
+#[test]
+fn a_wide_character_at_the_last_column_splits_all_three_engines() {
+    let bytes = "\x1b[1;20H本".as_bytes();
+    let mine = our_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let rio = rio_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+    // mt-core and rio both refuse to split the pair: the last column is blanked and the
+    // character goes to the next row.
+    assert_eq!(mine[0].concat().trim_end(), "", "ours: last column blanked");
+    assert_eq!(mine[1].concat().trim_end(), "本", "ours: the pair moved to the next row");
+    assert_eq!(rio[1].concat().trim_end(), "本", "rio: the same");
+    // wezterm keeps it on the row it was printed on, in the last column itself.
+    assert_eq!(wez[0][SWEEP_COLS as usize - 1], "本", "wezterm: kept at the last column");
+    assert_eq!(wez[1].concat().trim_end(), "", "wezterm: nothing moved to the next row");
+
+    // The flag follows the placement, so the split is 2-1 the same way: we and rio call the
+    // vacated row wrapped, wezterm has nothing to continue and does not.
+    assert!(our_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0], "ours: the vacated row is wrapped");
+    assert!(rio_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0], "rio: the same");
+    assert!(!wez_wraps(bytes, SWEEP_COLS, SWEEP_ROWS)[0], "wezterm: nothing wrapped");
 }
 
 // ---------------------------------------------------------- reply oracle ---
@@ -895,10 +1172,37 @@ fn is_known_blank_pen_divergence(text: &str, mine: Attrs, witness: Attrs) -> boo
     text.trim().is_empty() && mine == Attrs::default() && witness != Attrs::default()
 }
 
+/// **The A1 signature's other direction, which the narrow corpus never produced — and a live
+/// case of two divergences cancelling into a false consensus.** Reduced from seed 58 to seven
+/// ops: `\e[4m\e[4M\e[7;20H\e[3P\e[1L\e[8;10H\e[3P`.
+///
+/// `DL 4` blanks the rows it brings in under the underlined pen; mt-core and rio both carry
+/// the pen into them and wezterm does not — one-sided, counted as such, gating nothing. Then
+/// the first `DCH 3` lands on the last column, where rio's over-erase
+/// (`is_rio_dch_right_edge_overerase`, R2x-01) blanks the last three cells whatever the
+/// cursor, **clearing the pen out of columns 17-19 as a side effect**. The second `DCH 3`,
+/// eight columns to the left, then shifts those already-cleared cells down into columns 14-15.
+/// rio reads default there and so does wezterm — for two entirely unrelated reasons — and the
+/// consensus rule sees two independent witnesses agreeing against us.
+///
+/// They are not agreeing, and this is METHOD §6 one layer up: a witness that reaches the right
+/// answer by the wrong route is indistinguishable from a witness, so "both agree ⇒ our bug"
+/// has a blind spot wherever two known divergences overlap. **Filed as R2x-04** — the finding
+/// is about the rule, not about a defect in any engine.
+///
+/// Keyed by direction, not by column: an earlier attempt bounded this to the last
+/// `MAX_EDIT_COUNT` columns and was wrong, because a later `DCH` shifts rio's over-erased
+/// cells arbitrarily far left. What is left gated is a blank cell where our pen and the
+/// witnesses' are *both* non-default and different, and every cell that holds a character.
+fn is_pen_on_a_blank_the_witnesses_cleared(text: &str, mine: Attrs, w: Attrs) -> bool {
+    text.trim().is_empty() && w == Attrs::default() && mine != Attrs::default()
+}
+
 #[test]
 fn attributes_agree_under_the_consensus_rule() {
     let mut ours_against_both = Vec::new();
     let mut known = 0usize;
+    let mut cancelled = 0usize;
     let mut one_sided = 0usize;
 
     for seed in 0..seed_count() {
@@ -934,8 +1238,13 @@ fn attributes_agree_under_the_consensus_rule() {
                     one_sided += 1;
                     continue;
                 }
-                if is_known_blank_pen_divergence(&ours(&mine_term, col, row), mine, rio) {
+                let text = ours(&mine_term, col, row);
+                if is_known_blank_pen_divergence(&text, mine, rio) {
                     known += 1;
+                    continue;
+                }
+                if is_pen_on_a_blank_the_witnesses_cleared(&text, mine, rio) {
+                    cancelled += 1;
                     continue;
                 }
                 ours_against_both.push(format!(
@@ -947,7 +1256,8 @@ fn attributes_agree_under_the_consensus_rule() {
     }
 
     eprintln!(
-        "attrs over {} сидов: наших багов {}, известных {known}, односторонних {one_sided}",
+        "attrs over {} сидов: наших багов {}, известных {known}, пером на пустой ячейке, \
+         которую эталоны очистили (R2x-04) {cancelled}, односторонних {one_sided}",
         seed_count(),
         ours_against_both.len()
     );
@@ -1679,10 +1989,32 @@ fn overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence() {
 /// would look like. Note for a future corpus: this generator never writes a literal space, so
 /// a corpus that does will need this signature revisited — an overwrite *with* a blank would
 /// clear the witnesses' flag while landing on the blank side of this check.
+///
+/// **R1c: that note came true, and paying it costs one direction of this gate.** The editing
+/// arm added to `random_ops` vacates columns without writing anything into them, so `ICH`,
+/// `IL` and `DL` now push a wrapped row's last column off the end and leave a blank there.
+/// Both witnesses keep the flag on that cell and lose it with the cell; ours is a bit on the
+/// row and survives — the *same* mechanism the signature above names, in its blank spelling.
+/// Minimal case, reduced op-wise from seed 50: `\e[1;19Hабвгд\e[1;5H\e[4@` — а and б land on
+/// columns 18-19 of row 0 and в, г, д wrap onto row 1, then `ICH 4` at column 4 pushes both
+/// off the row, and row 0 reads `wrapped = true` with an all-blank last column.
+///
+/// mt-core is **internally inconsistent** here, which is why this is filed as ours rather
+/// than accepted: `erase_cells_inner` clears `wrapped` when an erase reaches through the last
+/// column, and `insert_cells`/the scrolls do not, though both leave the same blank. Filed as
+/// **R2x-02**; not fixed here, because R1c files what widening finds and fixes none of it.
+///
+/// **What the exclusion costs, stated rather than buried:** an `erase_cells_inner` regression
+/// that stopped clearing the flag would land in this same bucket and no longer redden this
+/// test. That direction is guarded meanwhile by two hand-built tests the sweep cannot dilute —
+/// `an_erase_through_the_last_column_still_clears_our_wrap_flag` for `EL` and `ED`, and
+/// `a_recycled_row_does_not_inherit_a_wrap_flag` for both scroll paths, which is every route
+/// `screen.rs:2254-2257` names. Closing R2x-02 removes the need for the bucket, not for them.
 #[test]
 fn the_wrap_flag_agrees_under_the_consensus_rule() {
     let mut ours_against_both = Vec::new();
     let mut we_hold_it_alone = 0usize;
+    let mut blank_tail = 0usize;
     let mut one_sided = 0usize;
     let mut lines_compared = 0usize;
     let mut wrapped_seen = 0usize;
@@ -1721,6 +2053,13 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
                 we_hold_it_alone += 1;
                 continue;
             }
+            // R2x-02: the same asymmetry, vacated rather than overwritten. See the doc
+            // comment — this is a filed defect of ours, counted in the open, not an
+            // accepted divergence.
+            if mine && !rio && !last_column_written {
+                blank_tail += 1;
+                continue;
+            }
             ours_against_both.push(format!(
                 "seed {seed}, {back}-я строка от низа буфера: наш {mine}, оба они {rio}"
             ));
@@ -1732,7 +2071,8 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
     eprintln!(
         "wrap flag over {} сидов: строк сравнено {lines_compared}, из них перенесённых у нас \
          {wrapped_seen}, наших багов {}, известных (держим мы одни) {we_hold_it_alone}, \
-         односторонних {one_sided}",
+         пустой хвост после ICH/IL/DL (наш дефект, R2x-02) {blank_tail}, односторонних \
+         {one_sided}",
         seed_count(),
         ours_against_both.len()
     );
@@ -1748,6 +2088,38 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
         lines_compared,
         ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
     );
+}
+
+/// The direction R2x-02's exclusion gives up, pinned on a hand-built case the sweep cannot
+/// dilute. `screen.rs:2254-2257` states the rule — "a row whose final cell is blank has no
+/// continuation. EL, ED and both scrolls' blanking all arrive here, so this is the only place
+/// that needs to say so" — and R2x-02 is precisely that last sentence being false for the
+/// editing primitives. Until it is fixed, the sweep can no longer tell an `erase_cells_inner`
+/// regression from R2x-02's blank tails; this can, because it erases and nothing else does.
+///
+/// **All the erasing paths that sentence names, not one of them.** It says *"EL, ED and both
+/// scrolls' blanking all arrive here"*, so a test covering only `EL` would leave two thirds of
+/// the rule inside the R2x-02 bucket and guarded by nothing. `EL` and `ED` are both here; **the
+/// two scroll paths are guarded by `a_recycled_row_does_not_inherit_a_wrap_flag`** above, which
+/// drives them through `ESC M` and `CSI L` and asserts the recycled row is not wrapped. Between
+/// the two tests every route to `set_wrapped(row, false)` has a witness that the sweep's
+/// bucketing cannot dilute.
+///
+/// Both readings, per METHOD §6: the same row reads `true` one op earlier.
+#[test]
+fn an_erase_through_the_last_column_still_clears_our_wrap_flag() {
+    let wrapped = "a".repeat(SWEEP_COLS as usize + 1);
+    let before = our_wraps(wrapped.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    assert!(before[0], "the fixture must wrap, or the erases below witness nothing");
+
+    for (name, tail) in [("EL", "\x1b[1;1H\x1b[K"), ("ED", "\x1b[1;1H\x1b[J")] {
+        let erased = format!("{wrapped}{tail}");
+        let after = our_wraps(erased.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+        assert!(
+            !after[0],
+            "{name} through the last column must clear the row's wrap bit (screen.rs:2254-2257)"
+        );
+    }
 }
 
 /// Positive control. A reader stuck on `false` — the easy failure, since most lines do not
@@ -2445,6 +2817,12 @@ fn mode_probe(mode: u16, private: bool, setter: &str) -> Vec<u8> {
 /// mode is asked in every state instead of hoping a random stream hits it. Adding mode ops to
 /// `random_ops` would have moved every number recorded for A8, A1, A3 and A4 — a high price
 /// for a worse measurement.
+///
+/// **R1c: the price was paid anyway, for a different reason, and the reasoning above still
+/// holds.** Widening the corpus to reach ORA-01's three invisible injections moved all four
+/// of those counts. That is an argument against widening *for a measurement mode state can
+/// have exhaustively*, which is what this paragraph says; it was never an argument for
+/// leaving the sweep unable to see `CSI P`.
 #[test]
 fn mode_state_agrees_under_the_consensus_rule() {
     let mut ours_against_both = Vec::new();
@@ -2779,7 +3157,14 @@ fn wez_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
 /// what the user typed (`B`), the command's output (`C`), and the exit status (`D`).
 ///
 /// Its own generator and its own seed knob, for the reason A5 gives: `random_ops` emits no
-/// OSC 133 at all, and adding it there would move every count recorded for A8, A1, A3, A4.
+/// OSC 133, and adding it there would move every count recorded for A8, A1, A3, A4.
+///
+/// **R1c: still true of OSC 133 specifically, and no longer true of OSC in general.**
+/// `random_ops` grew an OSC arm (`OSC 8` and `OSC 0`) for R1-22, and it did move all four —
+/// measured by A/B on that arm alone at 64 seeds: A1 known 651→801 and one-sided 5988→5813,
+/// A3 rows 495→421 and one-sided 10→33, A4 rows 1007→933 and one-sided 10→19, **A8 one-sided
+/// 18→34**. The shell-session shape below is still its own corpus, because what it needs is
+/// prompts and commands in sequence, not the presence of an OSC byte.
 ///
 /// Lengths vary so the corpus reaches the cases that actually separate the engines — a prompt
 /// long enough to wrap onto a second row, output long enough to scroll the marked rows off the
@@ -3120,8 +3505,16 @@ fn probe_our_mode_answers() {
 
 /// A stream that actually contains hyperlinks, with its own seed knob.
 ///
-/// Its own generator for the reason A5 and A6 give: `random_ops` emits no OSC 8 at all, and
-/// adding it there would move every count recorded for A1, A3, A4 and A8.
+/// Its own generator for the reason A5 and A6 give: adding hyperlinks to `random_ops` moves
+/// every count recorded for A1, A3, A4 and A8.
+///
+/// **R1c corrected the first half of that sentence and confirmed the second.** `random_ops`
+/// now *does* emit `OSC 8` — ORA-26's seventh arm, built rather than injected, because the
+/// claim's A8 leg read 0 vs 0 both before and after the injection and could witness nothing
+/// (`LEDGER.md:47`). A/B on that arm alone, 64 seeds: A1 known 651→801, A3 history rows
+/// 495→421, A4 lines 1007→933, **A8 one-sided 18→34** — four counts moved, none of them zero
+/// on both sides, so the leg is measurable again. This generator stays separate for what it
+/// was really for: a corpus shaped so an id can come off a cell, which a uniform arm is not.
 ///
 /// Shaped for the places an id can come off the cell rather than for variety: runs long
 /// enough to wrap onto the next row, enough line feeds to push marked rows off the top into
@@ -3402,6 +3795,27 @@ fn probe_ghostty_semantic_zones() {
 #[cfg(feature = "ghostty")]
 fn ghostty_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
     use libghostty_vt::screen::CellSemanticContent;
+    ghostty_semantic_rows(bytes, cols, rows, CellSemanticContent::Input)
+}
+
+/// The same reader asking for `Prompt`. R1c / ORA-41: the two plausibility assertions in
+/// `input_rows_agree_under_two_witnesses` counted `Input` only, so half of what the test
+/// claims to read — `Prompt` — was asserted by nothing and appeared solely in two `#[ignore]`d
+/// probe dumps. Split out of `ghostty_input_rows` rather than copied, so the two states cannot
+/// drift apart in how a row is read.
+#[cfg(feature = "ghostty")]
+fn ghostty_prompt_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
+    use libghostty_vt::screen::CellSemanticContent;
+    ghostty_semantic_rows(bytes, cols, rows, CellSemanticContent::Prompt)
+}
+
+#[cfg(feature = "ghostty")]
+fn ghostty_semantic_rows(
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+    want: libghostty_vt::screen::CellSemanticContent,
+) -> Vec<bool> {
     use libghostty_vt::terminal::{Options, Point, PointCoordinate, Terminal};
 
     let mut term = Terminal::new(Options { cols, rows, max_scrollback: 1 << 20 })
@@ -3413,7 +3827,7 @@ fn ghostty_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
                 term.grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
                     .and_then(|r| r.cell())
                     .and_then(|c| c.semantic_content())
-                    .is_ok_and(|s| s == CellSemanticContent::Input)
+                    .is_ok_and(|s| s == want)
             })
         })
         .collect()
@@ -3434,6 +3848,7 @@ fn ghostty_input_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<bool> {
 #[test]
 fn input_rows_agree_under_two_witnesses() {
     let (mut compared, mut mine_total, mut wez_total, mut ghostty_total) = (0u64, 0u64, 0u64, 0u64);
+    let (mut wez_prompt_total, mut ghostty_prompt_total) = (0u64, 0u64);
     let (mut our_bugs, mut witnesses_differ, mut empty_command) = (0u64, 0u64, 0u64);
     let mut first_bug: Option<String> = None;
 
@@ -3444,12 +3859,17 @@ fn input_rows_agree_under_two_witnesses() {
         let ghostty = ghostty_input_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
         let prompt = our_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
         let wrapped_into = wrapped_into_row(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        // R1c / ORA-41: the `Prompt` half, counted so it can be asserted below.
+        let wez_prompt = wez_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let ghostty_prompt = ghostty_prompt_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
 
         for row in 0..SWEEP_ROWS as usize {
             compared += 1;
             mine_total += u64::from(mine[row]);
             wez_total += u64::from(wez[row]);
             ghostty_total += u64::from(ghostty[row]);
+            wez_prompt_total += u64::from(wez_prompt[row]);
+            ghostty_prompt_total += u64::from(ghostty_prompt[row]);
 
             if wez[row] != ghostty[row] {
                 witnesses_differ += 1;
@@ -3475,7 +3895,8 @@ fn input_rows_agree_under_two_witnesses() {
 
     eprintln!(
         "input rows, два свидетеля, {} сидов: строк сравнено {compared}, у нас {mine_total}, \
-         у wezterm {wez_total}, у libghostty {ghostty_total}; наших багов {our_bugs}, \
+         у wezterm {wez_total}, у libghostty {ghostty_total}; промпта у wezterm \
+         {wez_prompt_total}, у libghostty {ghostty_prompt_total}; наших багов {our_bugs}, \
          пустых команд {empty_command}, эталоны расходятся между собой {witnesses_differ}",
         seed_count()
     );
@@ -3483,8 +3904,17 @@ fn input_rows_agree_under_two_witnesses() {
     // A11's finding, applied: `Output` is libghostty's default, so only `Input` and `Prompt`
     // carry information. If this reader stopped producing them the sweep would report
     // agreement over nothing, exactly as A5's deaf engines did.
+    //
+    // **R1c / ORA-41: both halves, not one.** Until now these two lines counted `Input` alone
+    // — `Prompt` appeared only inside the two `#[ignore]`d probe dumps and no run asserted it,
+    // so a reader that had gone blind to `Prompt` passed here in silence. Four assertions, one
+    // per witness per state, and each is independently blindable: forcing any single reader to
+    // a constant reddens exactly its own line and no other, which is the property that makes
+    // four assertions worth more than two (verified by injection, R1-23).
     assert!(ghostty_total > 0, "читатель libghostty не увидел ни одной строки ввода");
     assert!(wez_total > 0, "читатель wezterm не увидел ни одной строки ввода");
+    assert!(ghostty_prompt_total > 0, "читатель libghostty не увидел ни одной строки промпта");
+    assert!(wez_prompt_total > 0, "читатель wezterm не увидел ни одной строки промпта");
     assert_eq!(
         our_bugs, 0,
         "мы расходимся с обоими свидетелями там, где они согласны — первый: {}",
@@ -3505,7 +3935,9 @@ fn input_rows_agree_under_two_witnesses() {
 // construction, not by sampling.
 //
 // A separate pass rather than a third arm of the existing rule, for the reason A6 gives:
-// changing the consensus would move every count recorded for A1, A3, A4 and A8.
+// changing the consensus would move every count recorded for A1, A3, A4 and A8. (R1c moved
+// all four by widening the alphabet instead; the argument for keeping the *consensus rule*
+// itself unchanged is untouched by that.)
 
 /// One cell's attributes as `libghostty` holds them, in the shape the other three use.
 #[cfg(feature = "ghostty")]
