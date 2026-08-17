@@ -104,15 +104,6 @@ variant!(CursorMotion, Ease, {
     "beam" => Beam,
 });
 
-variant!(AgentLight, Rails, {
-    "off" => Off,
-    "hairline" => Hairline,
-    "chase" => Chase,
-    "meter" => Meter,
-    "rails" => Rails,
-    "ticks" => Ticks,
-});
-
 // SHELL_COLORS/MOTION_SETTINGS §7b. `Auto` is resolved per deletion before it reaches
 // the shader: a single Backspace uses Iris, key repeat within 170 ms uses Echo.
 variant!(Decay, Auto, {

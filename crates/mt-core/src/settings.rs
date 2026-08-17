@@ -83,7 +83,6 @@ pub enum Field {
     Commit,
     Keypress,
     CursorMotion,
-    AgentLight,
     DecayMode,
     Duration,
     ReduceMotion,
@@ -168,7 +167,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 28] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -182,7 +181,6 @@ impl Field {
         Self::Commit,
         Self::Keypress,
         Self::CursorMotion,
-        Self::AgentLight,
         Self::DecayMode,
         Self::Duration,
         Self::ReduceMotion,
@@ -220,7 +218,6 @@ impl Field {
             Self::Commit => ("motion", "commit"),
             Self::Keypress => ("motion", "keypress"),
             Self::CursorMotion => ("motion", "cursor_motion"),
-            Self::AgentLight => ("motion", "agent_light"),
             Self::DecayMode => ("motion", "delete_mode"),
             Self::Duration => ("motion", "duration"),
             Self::ReduceMotion => ("motion", "reduce_motion"),
@@ -264,7 +261,6 @@ impl Field {
             | Self::Commit
             | Self::Keypress
             | Self::CursorMotion
-            | Self::AgentLight
             | Self::DecayMode
             | Self::Duration
             | Self::ReduceMotion
@@ -312,13 +308,6 @@ impl Field {
             Self::Commit => Value::Text(String::from("carry")),
             Self::Keypress => Value::Text(String::from("extrude")),
             Self::CursorMotion => Value::Text(String::from("ease")),
-            // `off`, not MOTION_SETTINGS §6's `rails`. `Rails` lights the window's left and
-            // right edges and animates them centre-out, which is a permanent moving element
-            // in peripheral vision for a state this build cannot even derive: §6's own
-            // `Thinking` and `Approval` have no source here, so the light spends its life
-            // reporting `Idle` and `Running`. All six variants are still selectable; only
-            // the shipped default changed.
-            Self::AgentLight => Value::Text(String::from("off")),
             Self::DecayMode => Value::Text(String::from("auto")),
             // §9: 260 ms, because above ~320 ms the terminal feels slow at 120 Hz.
             Self::Duration => Value::Int(260),
@@ -354,7 +343,6 @@ impl Field {
             Self::Commit => "Commit",
             Self::Keypress => "Keypress",
             Self::CursorMotion => "Cursor motion",
-            Self::AgentLight => "Agent status light",
             Self::DecayMode => "Erase",
             Self::Duration => "Speed",
             Self::ReduceMotion => "Reduce motion",
@@ -393,7 +381,6 @@ impl Field {
             Self::Commit => "input \u{2192} committed row",
             Self::Keypress => "per-glyph arrival while you type",
             Self::CursorMotion => "caret between cells",
-            Self::AgentLight => "thinking \u{b7} approval \u{b7} running",
             // Not "clearing a line" any more: the row lists the character-scale modes,
             // and a line leaving the buffer is the application's removal, not the user's.
             Self::DecayMode => "the glyph you delete with Backspace",
@@ -639,7 +626,6 @@ pub fn control_of(field: Field) -> Control {
         | Field::Commit
         | Field::Keypress
         | Field::CursorMotion
-        | Field::AgentLight
         | Field::DecayMode
         | Field::ReduceMotion
         | Field::CursorShape
@@ -709,14 +695,6 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("squash"),
             text("phosphor"),
             text("arc"),
-        ],
-        Field::AgentLight => vec![
-            text("off"),
-            text("hairline"),
-            text("chase"),
-            text("meter"),
-            text("rails"),
-            text("ticks"),
         ],
         // `DECAY.md` §1.1's character-scale modes, and only those: this row governs the
         // glyph a **user** deletes with Backspace. The six grid-scale modes — `reverse`,

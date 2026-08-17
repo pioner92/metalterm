@@ -106,17 +106,19 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
 /// Hidden on 2026-08-14 for the beta because neither was ready to show. Every machine still
 /// carries the whole implementation behind them:
 ///
-/// * `AgentLight` — `mt_gpu::elements::agent`, `variants::AgentLight`.
 /// * `FlashFx` — the diff-flash pass in the renderer.
 ///
 /// Either bring the row back, or delete the field along with the code it drives. Leaving it
 /// hidden indefinitely is the one outcome that costs on both sides: the feature is invisible
-/// *and* the code is still maintained.
+/// *and* the code is still maintained. `AgentLight` took the second exit on 2026-08-17: the
+/// field, `variants::AgentLight` and `elements::agent` are gone, so `agent_light` in an
+/// existing file is now an unknown key — ignored by `revalidate`, which only walks
+/// `Field::ALL`, rather than reported as `invalid in file`.
 // Read only by the test that enforces it, so the compiler calls it dead. It is not: the
 // list is the written record of a decision, and living beside `TABS` is what makes it
 // findable by whoever adds the next setting.
 #[allow(dead_code)]
-pub(crate) const HIDDEN: &[Field] = &[Field::AgentLight, Field::FlashFx];
+pub(crate) const HIDDEN: &[Field] = &[Field::FlashFx];
 
 pub static TABS: &[Tab] = &[
     Tab {

@@ -42,7 +42,7 @@ pub use scroll::{ScrollAnimator, ScrollPlacement};
 pub use search::{Pattern, SearchOptions};
 pub use shape::{ShapeInstance, ShapeUniforms};
 pub use uitext::{UiGlyphInstance, UiTextUniforms};
-pub use variants::{AgentLight, BlockFold, Commit, CursorMotion, Keypress, NewLine};
+pub use variants::{BlockFold, Commit, CursorMotion, Keypress, NewLine};
 pub use renderer::{
     Present, Renderer, RendererError, ResizeState, rgb_bytes, srgb_to_linear, theme_bg_srgb,
 };

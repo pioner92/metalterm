@@ -40,8 +40,8 @@ constant uint ANIM_ARC           = 7u;
 constant uint ANIM_SPAN          = 8u;
 constant uint ANIM_ROTATE        = 9u;
 constant uint ANIM_SLIDE         = 10u;
-// MOTION_SETTINGS §6: the agent status light. Param is `phase‰ << 12 | centiseconds`.
-constant uint ANIM_AGENT         = 11u;
+// 11 was the agent status light, removed with the feature. Kinds are a wire format shared
+// with `shape.rs`, so the number stays retired rather than being reused.
 /// SESSION.md §6's input caret: it blinks *and* it slides. Param is the travel still to
 /// go at birth, device px, signed and biased — the same packing ANIM_SLIDE uses.
 ///
@@ -126,20 +126,6 @@ static inline float animAlpha(uint anim, uint birthMs, uint timeMs) {
         const float phase = fract(float(timeMs) / BRAILLE_PERIOD_MS - k / 8.0);
         const float f = 1.0 - phase;
         return 0.1 + 0.85 * f * f * f;
-    }
-    if (kind == ANIM_AGENT) {
-        // MOTION_SETTINGS §6: the agent light. The *state* chooses the period, the
-        // *variant* chooses the geometry — so one curve serves all six variants and each
-        // segment differs only by its phase. Param is `phase‰ << 12 | period in
-        // centiseconds`, which is what lets a 22-tick sweep and a 5.5 s idle breath share
-        // this branch without a second kind.
-        const float centis = float((anim >> 8) & 0xfffu);
-        const float phase = float((anim >> 20) & 0xfffu) / 1000.0;
-        const float period = max(centis, 1.0) * 10.0;
-        // A travelling head, not a symmetric blink: the cube keeps the leading edge sharp
-        // so `NEEDS APPROVAL` still resolves in peripheral vision (§6's hard rule).
-        const float f = 1.0 - fract(float(timeMs) / period - phase);
-        return 0.12 + 0.88 * f * f * f;
     }
     if (kind == ANIM_ORBIT) {
         // §6: alpha 0.06 + 0.82·(1 − k/4)². Fixed per dot — only the position moves,

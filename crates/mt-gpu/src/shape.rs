@@ -54,6 +54,9 @@ pub mod shape_anim {
     /// Param is `k`.
     pub const BRAILLE: u32 = 6;
 
+    // 11 was the agent status light, removed with the feature. The kind is a wire format
+    // shared with `shape.metal`, so the number stays retired rather than being reused.
+
     /// `SESSION.md` §6's input caret: a hard `steps(1)` blink **and** a 110 ms slide
     /// between characters. Param is the travel still to go at birth, device pixels,
     /// signed and biased exactly as [`SLIDE`] packs it.
@@ -69,25 +72,6 @@ pub mod shape_anim {
     pub fn caret(travel_px: f64) -> u32 {
         let biased = (travel_px.round() as i64 + 32768).clamp(0, 65535) as u32;
         CARET | (biased << 8)
-    }
-
-    /// `MOTION_SETTINGS.md` §6's agent status light.
-    ///
-    /// One kind for all six variants: the *state* picks the period and the *variant*
-    /// picks the geometry, so every segment differs only by its phase. Param is
-    /// `phase_permille << 12 | period_centiseconds`.
-    pub const AGENT: u32 = 11;
-
-    /// Packs [`AGENT`]'s period and phase. `phase` is a fraction of one cycle.
-    ///
-    /// Centiseconds rather than milliseconds because 12 bits caps at 4095, and §6's
-    /// slowest state is a 5.5 s idle breath — 5500 ms would not fit, 550 cs does.
-    #[inline]
-    #[must_use]
-    pub fn agent(period_ms: f64, phase: f64) -> u32 {
-        let centis = ((period_ms / 10.0).round() as u32).clamp(1, 0xfff);
-        let permille = ((phase.rem_euclid(1.0) * 1000.0).round() as u32).min(0xfff);
-        AGENT | (centis << 8) | (permille << 20)
     }
 
     /// Static rotation about the shape's own centre, for a polyline's segments (§6,

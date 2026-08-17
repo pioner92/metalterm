@@ -32,7 +32,6 @@ use crate::counters::GpuTimer;
 use crate::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms, InputDecayGate};
 use crate::detect;
 use crate::dirty::{SlotDirty, SlotWork};
-use crate::elements::agent::AgentState;
 use crate::elements::catalogue::{self, Element};
 use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Rect, Role, UiFaces};
 use crate::elements::place::{Placed, visible_objects};
@@ -811,7 +810,6 @@ struct MotionVariants {
     commit: variants::Commit,
     keypress: variants::Keypress,
     cursor: variants::CursorMotion,
-    agent_light: variants::AgentLight,
     decay: variants::Decay,
     /// §0.1's `s`. 1.0 at the shipped 260 ms; 0.0 means every row is `off`.
     scale: f32,
@@ -825,7 +823,6 @@ impl Default for MotionVariants {
             commit: variants::Commit::default(),
             keypress: variants::Keypress::default(),
             cursor: variants::CursorMotion::default(),
-            agent_light: variants::AgentLight::default(),
             decay: variants::Decay::default(),
             scale: 1.0,
         }
@@ -1867,9 +1864,6 @@ impl Renderer {
             Field::Keypress => self.motion.keypress = variants::Keypress::parse(chip(value)),
             Field::CursorMotion => {
                 self.motion.cursor = variants::CursorMotion::parse(chip(value));
-            }
-            Field::AgentLight => {
-                self.motion.agent_light = variants::AgentLight::parse(chip(value));
             }
             Field::DecayMode => {
                 self.motion.decay = variants::Decay::parse(chip(value));
@@ -4410,21 +4404,6 @@ impl Renderer {
         self.pin_input_card(rows);
     }
 
-    /// Which of §6's four states the light is showing.
-    ///
-    /// Only two of the four are derivable in this build. `Running` and `Idle` come from
-    /// the semantic model — a command is executing, or it is not. **`Thinking` and
-    /// `Approval` have no source**: they need an agent to say so, and no shell emits it
-    /// and no OSC this build understands carries it. They are modelled and drawable so
-    /// the first real signal has somewhere to land, but nothing here will invent one —
-    /// the same call `overlay/palette.rs` makes about its absent `AGENT` group.
-    fn agent_state(&self) -> AgentState {
-        match self.semantic_event_phase {
-            SemanticPhase::Output => AgentState::Running,
-            _ => AgentState::Idle,
-        }
-    }
-
     /// Starts §3's flight, measuring where the row is coming *from*.
     ///
     /// The card's y is the position the row was pinned to one frame ago; the row's own y
@@ -4638,20 +4617,6 @@ impl Renderer {
         let mut overlays = std::mem::take(&mut self.overlays);
         overlays.clear();
         let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
-
-        // MOTION_SETTINGS §6, the ambient status light. Drawn in window coordinates —
-        // `shape.metal` projects against the full viewport, so the chrome band needs no
-        // second pass — and never over a cell.
-        if self.motion_enabled {
-            crate::elements::agent::draw(
-                &mut overlays,
-                self.motion.agent_light,
-                self.agent_state(),
-                self.layout.viewport,
-                self.layout.scale,
-                &self.theme,
-            );
-        }
 
         // The dock draws its own band (`elements::dock`), so there is no card wash here.
         // There used to be, gated on `input_card_row`, while the dock's text was drawn
