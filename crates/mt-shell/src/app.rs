@@ -8,7 +8,7 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
+    NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
     NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
@@ -403,19 +403,17 @@ fn reposition_traffic_lights(window: &NSWindow) {
 /// that has just been restored throws the restore away. Measured — the size came back and
 /// the origin did not, because `center()` ran unconditionally afterwards.
 fn make_window(mtm: MainThreadMarker, frame: NSRect, remember: bool) -> (Retained<NSWindow>, bool) {
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            frame,
-            NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable
-                | NSWindowStyleMask::FullSizeContentView,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
+    // `TerminalWindow`, not `NSWindow`: AppKit delivers the tab menu's `Rename Tab…` to the
+    // right-clicked tab's *window*, so the window is what has to answer it. See `tabwindow`.
+    let window = Retained::into_super(crate::tabwindow::TerminalWindow::new(
+        mtm,
+        frame,
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView,
+    ));
     // The fallback, and only until the first pump: `sync_window_title` takes it over from
     // the focused pane's session within 50 ms of the window existing.
     window.setTitle(&NSString::from_str(crate::view::DEFAULT_TITLE));

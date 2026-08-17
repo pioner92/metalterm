@@ -1,0 +1,278 @@
+//! What a tab is called, end to end, in a real tab group.
+//!
+//! Two claims, neither of which a unit test can reach:
+//!
+//!   1. **A tab wears the folder its shell is in.** `window_title`'s folder tier is unit
+//!      tested, but nothing there proves the string ever arrives: it has to come out of a
+//!      real zsh's OSC 7, through the session, through the 20 Hz model pump, onto an
+//!      `NSWindow`. Every link in that is AppKit or a pty.
+//!   2. **`Rename Tab…` is on the tab's context menu, and a rename sticks.** The menu
+//!      belongs to a private `NSTabBar` and only exists once a group does, so a test that
+//!      does not build a window cannot see it at all. The pin is the harder half: the model
+//!      pump keeps setting the *window's* title 20 times a second, and the whole design
+//!      rests on that not touching the tab's own label.
+//!
+//! `harness = false` for the reason `pane_lifecycle` gives: AppKit is main-thread only and
+//! libtest runs each `#[test]` on a spawned thread. Windows are parked far off screen under
+//! `Prohibited` activation policy, so nothing appears and nothing is typed anywhere.
+
+use std::path::{Path, PathBuf};
+
+use objc2::MainThreadOnly;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTabbingMode,
+};
+use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+
+use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
+use mt_shell::TerminalView;
+use mt_shell::view::guard_failures;
+
+fn pump(seconds: f64) {
+    NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+}
+
+/// Pumps until `done` or `limit` seconds have gone by. The shell has to start, load the
+/// integration and print a prompt before OSC 7 exists at all; a fixed sleep either flakes or
+/// wastes seconds on every run.
+fn pump_until(limit: f64, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(limit);
+    while std::time::Instant::now() < deadline {
+        if done() {
+            return;
+        }
+        pump(0.05);
+    }
+}
+
+/// A directory with a name no other thing on the machine has, so a tab reading it proves the
+/// string came from *this* shell.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mt-tab-title-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+/// A window shaped like `app::make_window`'s — the tabbing identifier and style mask are
+/// what decide whether a group forms at all.
+fn make_window(mtm: MainThreadMarker, title: &str) -> Retained<NSWindow> {
+    let size = NSSize::new(900.0, 600.0);
+    // The shipped class, not a bare `NSWindow`: the menu item's action is delivered to the
+    // window, so a plain one would leave the item grey — which is the bug this now guards.
+    let window = Retained::into_super(mt_shell::tabwindow::TerminalWindow::new(
+        mtm,
+        NSRect::new(NSPoint::new(-9000.0, -9000.0), size),
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView,
+    ));
+    window.setTitle(&NSString::from_str(title));
+    window.setTabbingMode(NSWindowTabbingMode::Preferred);
+    window.setTabbingIdentifier(&NSString::from_str("metalterm-terminal"));
+    unsafe { window.setReleasedWhenClosed(false) };
+    window
+}
+
+fn install_pane(
+    mtm: MainThreadMarker,
+    ctx: &std::rc::Rc<GpuContext>,
+    window: &NSWindow,
+    cwd: &Path,
+) -> Retained<TerminalView> {
+    let renderer = Renderer::new(std::rc::Rc::clone(ctx), 2.0).expect("no renderer");
+    let size = window.contentLayoutRect().size;
+    let view = TerminalView::new(mtm, NSRect::new(NSPoint::new(0.0, 0.0), size), renderer);
+    window.setContentView(Some(&view));
+    window.makeFirstResponder(Some(&view));
+    window.makeKeyAndOrderFront(None);
+    view.start_clock_in(Some(cwd));
+    view.start_display_link();
+    view
+}
+
+fn main() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    let ctx = GpuContext::new(DRAWABLE_FORMAT).expect("no Metal device");
+
+    let dir_one = scratch("one");
+    let dir_two = scratch("two");
+    let name_one = dir_one.file_name().unwrap().to_string_lossy().into_owned();
+    let name_two = dir_two.file_name().unwrap().to_string_lossy().into_owned();
+
+    let one = make_window(mtm, "tab-one");
+    let _pane_one = install_pane(mtm, &ctx, &one, &dir_one);
+
+    let two = make_window(mtm, "tab-two");
+    one.addTabbedWindow_ordered(&two, NSWindowOrderingMode::Above);
+    let _pane_two = install_pane(mtm, &ctx, &two, &dir_two);
+    pump(0.5);
+
+    let mut problems: Vec<String> = Vec::new();
+    let mut expect = |what: &str, ok: bool, detail: String| {
+        println!("{} {what}: {detail}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            problems.push(format!("{what}: {detail}"));
+        }
+    };
+
+    // 1. The folder reaches the tab. Both windows, because only the *key* pane writes a
+    //    title and a tab that lost focus keeps the last one it set.
+    pump_until(10.0, || {
+        one.title().to_string() == name_one && two.title().to_string() == name_two
+    });
+    expect(
+        "the tab a shell started in wears that folder's name",
+        one.title().to_string() == name_one,
+        format!("{:?} (want {name_one:?})", one.title().to_string()),
+    );
+    expect(
+        "so does the second tab, with its own folder",
+        two.title().to_string() == name_two,
+        format!("{:?} (want {name_two:?})", two.title().to_string()),
+    );
+
+    // 2. The item is on the menu AppKit owns.
+    let titles = mt_shell::tabmenu::context_menu_titles(&two);
+    expect(
+        "Rename Tab… is on the tab's context menu",
+        titles.iter().any(|title| title == "Rename Tab…"),
+        format!("{titles:?}"),
+    );
+    // Installed on every focus change, so the guard against a second copy is not academic.
+    expect(
+        "installing it again adds nothing",
+        titles.iter().filter(|t| *t == "Rename Tab…").count() == 1,
+        format!(
+            "{} copies in {titles:?}",
+            titles.iter().filter(|t| *t == "Rename Tab…").count()
+        ),
+    );
+    expect(
+        "AppKit's own items are still there, and still first",
+        titles.first().map(String::as_str) == Some("Close Tab"),
+        format!("{titles:?}"),
+    );
+
+    expect(
+        "the menu validates its items, which is what decides enabled vs grey",
+        mt_shell::tabmenu::context_menu_validates(&two),
+        "autoenablesItems".to_string(),
+    );
+
+    expect(
+        "the item is enabled, not grey — the window must answer renameTab:",
+        mt_shell::tabmenu::rename_item_state(&two) == Some((true, true, true)),
+        format!(
+            "(has target, answers renameTab:, enabled) = {:?}",
+            mt_shell::tabmenu::rename_item_state(&two)
+        ),
+    );
+
+    // 3. The pin holds against the pump. `sync_window_title` is still setting the window's
+    //    title 20 times a second underneath this.
+    two.tab().setTitle(Some(&NSString::from_str("Some task")));
+    pump(0.6);
+    expect(
+        "a renamed tab keeps its name while the pump runs",
+        two.tab().title().to_string() == "Some task",
+        format!("{:?} (want \"Some task\")", two.tab().title().to_string()),
+    );
+    expect(
+        "and the window underneath still tracks the folder",
+        two.title().to_string() == name_two,
+        format!("{:?} (want {name_two:?})", two.title().to_string()),
+    );
+
+    // 4. Clearing it gives the tab back to the folder — the empty-name path, through the
+    //    same call the dialog's OK button makes. Whitespace counts as empty.
+    mt_shell::tabmenu::apply_rename(&two, "  Renamed again  ");
+    expect(
+        "a name is trimmed before it lands on the tab",
+        two.tab().title().to_string() == "Renamed again",
+        format!("{:?}", two.tab().title().to_string()),
+    );
+    mt_shell::tabmenu::apply_rename(&two, "   ");
+    pump(0.3);
+    expect(
+        "clearing the name hands the tab back to the folder",
+        two.tab().title().to_string() == name_two,
+        format!("{:?} (want {name_two:?})", two.tab().title().to_string()),
+    );
+
+    // 5. A second, independent group gets the item too. The menu belongs to the group, not
+    //    to the app — two groups, two `NSMenu`s (measured by `tab_menu_probe`) — so a cache
+    //    that merely remembered "this window is done" would leave the second group without
+    //    an item, and `Move Tab to New Window` on AppKit's own menu is how a user gets there.
+    let three = make_window(mtm, "tab-three");
+    // `open_window`'s trick: shown in `Preferred` mode with the same tabbing identifier,
+    // AppKit folds a new window straight into the existing group instead of starting one.
+    three.setTabbingMode(NSWindowTabbingMode::Disallowed);
+    let _pane_three = install_pane(mtm, &ctx, &three, &dir_one);
+    three.setTabbingMode(NSWindowTabbingMode::Preferred);
+    pump(0.4);
+    let four = make_window(mtm, "tab-four");
+    three.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
+    let _pane_four = install_pane(mtm, &ctx, &four, &dir_two);
+    pump(1.0);
+
+    let second_group = mt_shell::tabmenu::context_menu_titles(&four);
+    expect(
+        "a second, independent group is really a second group",
+        four.tabGroup().map(|g| g.windows().len()) == Some(2),
+        format!("{:?} windows", four.tabGroup().map(|g| g.windows().len())),
+    );
+    expect(
+        "the second group's own menu carries the item as well",
+        second_group.iter().filter(|t| *t == "Rename Tab…").count() == 1,
+        format!("{second_group:?}"),
+    );
+
+    // 6. Two windows that have *each* already been installed for, pulled out of their groups
+    //    and tabbed together, form a group whose menu is new and has no item on it. This is
+    //    the case that says the install must be remembered per *bar*, not per window: a cache
+    //    that only knew "this window is done" would skip both and leave the new group without
+    //    a rename. `Move Tab to New Window` on AppKit's own menu is how a user gets here.
+    if let (Some(group_one), Some(group_two)) = (two.tabGroup(), four.tabGroup()) {
+        group_one.removeWindow(&two);
+        group_two.removeWindow(&four);
+        pump(0.5);
+        two.addTabbedWindow_ordered(&four, NSWindowOrderingMode::Above);
+        four.makeKeyAndOrderFront(None);
+        pump(1.0);
+    }
+    let regrouped = mt_shell::tabmenu::context_menu_titles(&four);
+    expect(
+        "regrouping two already-installed tabs really makes a new group",
+        four.tabGroup().map(|g| g.windows().len()) == Some(2),
+        format!("{:?} windows", four.tabGroup().map(|g| g.windows().len())),
+    );
+    expect(
+        "and that new group's menu gets the item too",
+        regrouped.iter().filter(|t| *t == "Rename Tab…").count() == 1,
+        format!("{regrouped:?}"),
+    );
+
+    expect(
+        "none of it raised anything at the ObjC boundary",
+        guard_failures() == 0,
+        format!("{} guard failures (want 0)", guard_failures()),
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_one);
+    let _ = std::fs::remove_dir_all(&dir_two);
+
+    if problems.is_empty() {
+        println!("\ntab title: the folder arrives, the item installs, the rename holds");
+    } else {
+        eprintln!("\ntab title: {} failed", problems.len());
+        for problem in &problems {
+            eprintln!("  - {problem}");
+        }
+        std::process::exit(1);
+    }
+}
