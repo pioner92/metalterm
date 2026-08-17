@@ -491,19 +491,6 @@ impl RowView {
                     &off,
                 );
             }
-            Stub::Text(value) => {
-                let rect = NSRect::new(
-                    NSPoint::new(x, centre - sc(CHIP_H) / 2.0),
-                    NSSize::new(width.max(sc(CHIP_H)), sc(CHIP_H)),
-                );
-                pill(rect, 6.0);
-                draw_text(
-                    value,
-                    NSPoint::new(x + sc(CHIP_PAD_X), centre - fonts::VALUE_PT / 2.0 - 2.0),
-                    &font,
-                    &off,
-                );
-            }
             Stub::Keycap(keys) => {
                 let cap_font = fonts::medium(fonts::VALUE_PT);
                 let w = text_width(keys, &cap_font, &palette.fg) + 2.0 * sc(CHIP_PAD_X);

@@ -25,8 +25,6 @@ pub enum Stub {
     Slider(&'static str),
     /// A pop-up button — `/bin/zsh ▾`.
     Dropdown(&'static str),
-    /// A text field.
-    Text(&'static str),
     /// A recorded shortcut, drawn as a keycap.
     Keycap(&'static str),
     /// Read-only: `THIS MACHINE`'s four lines.
@@ -166,15 +164,7 @@ pub static TABS: &[Tab] = &[
             group(
                 "CURSOR",
                 "",
-                &[
-                    Row::Wired(Field::CursorShape),
-                    Row::stub(
-                        "Unfocused",
-                        "when the window loses focus",
-                        Stub::Chips(&["Hollow", "Dim", "Hidden"], 0),
-                    ),
-                    Row::Wired(Field::CursorBlink),
-                ],
+                &[Row::Wired(Field::CursorShape), Row::Wired(Field::CursorBlink)],
             ),
         ],
     },
@@ -231,23 +221,6 @@ pub static TABS: &[Tab] = &[
                         Stub::Chips(&["Home", "Same as active", "Repo root"], 1),
                     ),
                     Row::Wired(Field::Scrollback),
-                ],
-            ),
-            group(
-                "SELECTION",
-                "",
-                &[
-                    Row::stub("Copy on select", "no \u{2318}C needed", Stub::Toggle(true)),
-                    Row::stub(
-                        "Paste protection",
-                        "confirm multi-line or newline-terminated pastes",
-                        Stub::Toggle(true),
-                    ),
-                    Row::stub(
-                        "Word separators",
-                        "double-click selection",
-                        Stub::Text("/\\()\"'`,;:"),
-                    ),
                 ],
             ),
         ],
@@ -324,11 +297,6 @@ pub static TABS: &[Tab] = &[
                     Row::stub(
                         "Subpixel positioning",
                         "off snaps glyphs to the pixel grid",
-                        Stub::Toggle(true),
-                    ),
-                    Row::stub(
-                        "Ligatures",
-                        "\u{2192} \u{2260} \u{2265} in the shipped font",
                         Stub::Toggle(true),
                     ),
                 ],
