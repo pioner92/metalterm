@@ -1804,10 +1804,16 @@ impl Perform for Performer<'_> {
                 t.col = 0;
                 t.wrap_pending = false;
             }
+            // BS does both, the way xterm's `CursorBack` does: it clears the deferred wrap
+            // *and* steps left. The two used to be exclusive, so a backspace arriving at a
+            // full row's last column spent itself on the flag and never moved — the next
+            // character then overwrote the very one the backspace was aimed at correcting,
+            // where all three oracles step back (row R4b-02). Note this is the opposite of
+            // HT below, and for the same reason: BS is defined to move the cursor left, and
+            // the flag must not absorb a movement that was asked for.
             0x08 => {
-                if t.wrap_pending {
-                    t.wrap_pending = false;
-                } else if t.col > 0 {
+                t.wrap_pending = false;
+                if t.col > 0 {
                     t.col -= 1;
                 }
             }
@@ -2140,13 +2146,20 @@ impl Perform for Performer<'_> {
             'r' if intermediates.is_empty() => {
                 let rows = t.rows();
                 let top = arg(0, 1) - 1;
+                // A bottom past the last row is clamped, not refused — xterm's DECSTBM does
+                // `if (bot > MaxRows) bot = MaxRows`, and rio, wezterm and qwertty all follow
+                // it. Refusing outright meant `CSI 2;99r` set no region *and* skipped the
+                // homing below, so a program that asked for a region scrolled the whole
+                // screen (row R4b-01). `top` stays unclamped, as xterm leaves it: a top at or
+                // past the bottom still fails `top < bottom` and sets nothing.
                 let bottom = params
                     .iter()
                     .nth(1)
                     .and_then(|p| p.first().copied())
                     .filter(|&v| v != 0)
-                    .map_or(rows - 1, |v| v - 1);
-                if top < bottom && bottom < rows {
+                    .map_or(rows - 1, |v| v - 1)
+                    .min(rows - 1);
+                if top < bottom {
                     t.scroll_top = top;
                     t.scroll_bottom = bottom;
                     // DECSTBM homes the cursor, and *where* home is is what DECOM
@@ -4449,9 +4462,14 @@ mod tests {
     fn backspace_over_a_pending_wrap_stays_on_the_row() {
         let mut t = term(5, 3);
         feed(&mut t, "abcde\x08X");
+        // The property this test's name guards — a backspace at a full row's last column
+        // does not wrap back to the *previous* row — is unchanged, and no oracle does that
+        // either. What moved is where the `X` lands: until row R4b-02 the backspace spent
+        // itself on the deferred wrap and left the column alone, giving `abcdX` and
+        // destroying the `e`. It now steps back as well, as all three oracles do.
         assert_eq!(
             line(&t, 0),
-            "abcdX",
+            "abcXe",
             "backspace after a full row misbehaved"
         );
         assert_eq!(line(&t, 1), "");

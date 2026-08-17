@@ -3597,20 +3597,22 @@ fn control_the_four_cursor_reader_sees_agreement_a_move_and_a_split() {
     );
 }
 
-/// **F1, the one case in groups C and F where three independent witnesses convict us.**
+/// **F1 — a DECSTBM bottom margin past the page is clamped, as all three witnesses clamp it.**
 ///
 /// `CSI 2;99r` on a six-row screen. rio, wezterm and qwertty all **clamp** the bottom margin
-/// to the last row, set the region and home the cursor. `mt-core` requires `bottom < rows`
-/// before it will accept anything (`term.rs:2149`, `if top < bottom && bottom < rows`) and so
-/// **ignores the sequence entirely** — no region, and no homing either.
+/// to the last row, set the region and home the cursor; `mt-core` now does the same.
 ///
-/// This test asserts the **measured, wrong state deliberately**, which is Pass 2's convention
-/// and the reason its suite could stay green while ten defects stood (`591dc2f`): the gate
-/// does not go red for a defect that is filed rather than fixed, and **this test reddens the
-/// moment the defect is repaired**, which makes it the inverted witness that repair needs.
-/// Filed as backlog row `R4b-01`. Do not "fix" this test — fix `term.rs` and invert it.
+/// **DEFECT R4b-01, fixed 2026-08-17 (session R3d).** Until the fix `term.rs` required
+/// `bottom < rows` before it would accept anything (`if top < bottom && bottom < rows`) and so
+/// **ignored the sequence entirely** — no region, and no homing either — and this test asserted
+/// that measured state deliberately, Pass 2's convention: `mt` stayed at `(6, 2)` where all
+/// three witnesses homed to `(0, 0)`, and the scroll that follows moved the whole screen where
+/// every witness moved the region. Both halves are now asserted **against the witnesses rather
+/// than apart from them**, so there is no `mt` expectation left to drift away from theirs.
+/// This test was named `f1_decstbm_past_the_bottom_is_ignored_where_every_witness_clamps` while
+/// it witnessed the defect; the name is kept here so a grep from `BACKLOG-CLOSED.md` finds it.
 #[test]
-fn f1_decstbm_past_the_bottom_is_ignored_where_every_witness_clamps() {
+fn f1_decstbm_past_the_bottom_clamps_as_every_witness_does() {
     let placed = cursor_case(b"\x1b[3;7H");
     let past = cursor_case(b"\x1b[3;7H\x1b[2;99r");
     println!(
@@ -3619,22 +3621,17 @@ fn f1_decstbm_past_the_bottom_is_ignored_where_every_witness_clamps() {
     );
 
     assert_eq!(placed.mt, (6, 2), "the cursor did not start where this test believes it did");
-    assert_eq!(
-        past.mt, placed.mt,
-        "mt-core moved the cursor for `CSI 2;99r`, so it no longer ignores the sequence — \
-         if DECSTBM now clamps, this defect is fixed and this test is the one to invert"
-    );
-    for (name, seen) in [("rio", past.rio), ("wez", past.wez), ("qw", past.qw)] {
+    for (name, seen) in [("mt", past.mt), ("rio", past.rio), ("wez", past.wez), ("qw", past.qw)] {
         assert_eq!(
             seen,
             (0, 0),
-            "{name} no longer clamps `CSI 2;99r` and homes; the consensus this row rests on \
-             has changed and the verdict must be re-measured"
+            "{name} did not clamp `CSI 2;99r` and home; on mt that is R4b-01 regressing, on a \
+             witness it is the consensus this row rests on changing"
         );
     }
 
-    // The second half, and the one that says why it matters: the region is not merely
-    // un-homed, it is **not set**. A program that asks for a top margin and gets none
+    // The second half, and the one that says why it mattered: the region was not merely
+    // un-homed, it was **not set**. A program that asks for a top margin and gets none
     // scrolls its whole screen where every other engine scrolls four rows of it.
     let grid = edit_case(b"\x1b[2;99r\x1b[6;1H\x1bD");
     println!(
@@ -3642,9 +3639,9 @@ fn f1_decstbm_past_the_bottom_is_ignored_where_every_witness_clamps() {
         grid.mt, grid.rio, grid.wez, grid.qw
     );
     assert!(
-        grid.ours_alone(),
-        "the *consequence* of the ignored DECSTBM no longer separates us from the three \
-         witnesses; re-measure the row before trusting either half: {grid:?}"
+        grid.unanimous(),
+        "the *consequence* of the clamped DECSTBM no longer matches the three witnesses; \
+         re-measure the row before trusting either half: {grid:?}"
     );
 }
 
@@ -4283,29 +4280,25 @@ fn c13_the_deferred_wrap_cancellation_set() {
     );
 }
 
-/// **C13, the second three-witness conviction in this block: `BS` at the deferred-wrap
-/// column spends itself on the flag and does not move.**
+/// **C13 — `BS` at the deferred-wrap column clears the flag *and* steps back, as all three
+/// witnesses do.**
 ///
-/// Fill a 20-column row, then `BS`, then print `Z`. rio, wezterm and qwertty all put `Z` in
-/// **column 18**; `mt-core` puts it in **column 19**, overwriting the character the backspace
-/// was almost certainly aimed at correcting.
+/// Fill a 20-column row, then `BS`, then print `Z`. rio, wezterm, qwertty and now `mt-core`
+/// all put `Z` in **column 18**.
 ///
-/// `term.rs:1807-1813` is the mechanism and it is explicit — `if t.wrap_pending { t.wrap_pending
-/// = false; } else if t.col > 0 { t.col -= 1; }` — the two branches are exclusive, so a
-/// backspace that finds the flag set never moves. xterm's `CursorBack` does both: it clears
-/// `do_wrap` *and* steps left, which is what all three witnesses implement.
-///
-/// **This is a deliberate, unit-tested choice, which is why it is filed rather than fixed
-/// here.** `term.rs:4449 backspace_over_a_pending_wrap_stays_on_the_row` asserts
-/// `"abcde\x08X"` → `"abcdX"` on a five-column screen. Whatever repairs this must invert that
-/// test in the same change (REMEDIATION §1.4) — the name suggests the concern was a backspace
-/// wrapping to the *previous row*, and no witness does that either, so the guarded property
-/// survives a fix.
-///
-/// Asserts the measured, wrong state deliberately — Pass 2's convention — so the gate stays
-/// green while the defect stands and this reddens the moment it is repaired. Filed as `R4b-02`.
+/// **DEFECT R4b-02, fixed 2026-08-17 (session R3d).** Until the fix `term.rs`'s two branches
+/// were exclusive — `if t.wrap_pending { t.wrap_pending = false; } else if t.col > 0 { t.col
+/// -= 1; }` — so a backspace that found the flag set never moved, and `mt` put `Z` in **column
+/// 19**, overwriting the character the backspace was almost certainly aimed at correcting.
+/// This test asserted that measured state deliberately, Pass 2's convention; `mt` is now
+/// asserted in the same loop as the three witnesses. xterm's `CursorBack` does both, which is
+/// what all three implement. `term.rs`'s own `backspace_over_a_pending_wrap_stays_on_the_row`
+/// was inverted in the same change (`"abcdX"` → `"abcXe"`); the property its *name* guards —
+/// a backspace does not wrap to the previous row — was never what changed.
+/// This test was named `c13_backspace_at_the_deferred_wrap_column_does_not_step_back` while it
+/// witnessed the defect; the name is kept here so a grep from `BACKLOG-CLOSED.md` finds it.
 #[test]
-fn c13_backspace_at_the_deferred_wrap_column_does_not_step_back() {
+fn c13_backspace_at_the_deferred_wrap_column_steps_back() {
     let bytes: Vec<u8> =
         [b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize), b"\x08", b"Z"].concat();
     let grid = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -4314,23 +4307,21 @@ fn c13_backspace_at_the_deferred_wrap_column_does_not_step_back() {
         grid.mt[0], grid.rio[0], grid.wez[0], grid.qw[0]
     );
 
-    assert_eq!(
-        grid.mt[0], "xxxxxxxxxxxxxxxxxxxZ",
-        "mt-core no longer overwrites the last column after BS — if the backspace now steps \
-         back, this defect is fixed and this test is the one to invert, together with \
-         `term.rs`'s `backspace_over_a_pending_wrap_stays_on_the_row`"
-    );
-    for (name, row) in [("rio", &grid.rio[0]), ("wez", &grid.wez[0]), ("qw", &grid.qw[0])] {
+    for (name, row) in [
+        ("mt", &grid.mt[0]),
+        ("rio", &grid.rio[0]),
+        ("wez", &grid.wez[0]),
+        ("qw", &grid.qw[0]),
+    ] {
         assert_eq!(
             row, "xxxxxxxxxxxxxxxxxxZx",
-            "{name} no longer steps back over a deferred wrap; the three-witness consensus \
-             this row rests on has changed and the verdict must be re-measured"
+            "{name} did not step back over a deferred wrap; on mt that is R4b-02 regressing, \
+             on a witness it is the three-witness consensus this row rests on changing"
         );
     }
     assert!(
-        grid.ours_alone(),
-        "the conviction has gone away without the code changing, which means the reader did: \
-         {grid:?}"
+        grid.unanimous(),
+        "the four engines no longer agree on a case R4b-02 made unanimous: {grid:?}"
     );
 
     // One column short of the last is the control that keeps this specific: with no deferred
