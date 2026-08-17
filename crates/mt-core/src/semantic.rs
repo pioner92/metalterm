@@ -391,4 +391,42 @@ mod tests {
         assert_eq!(tracker.blocks().len(), MAX_COMMAND_BLOCKS);
         assert_eq!(tracker.blocks().front().unwrap().prompt_start.line, 8);
     }
+
+    /// The `B` floor. Of the three `block.furthest().max_of(point)` sites only `D`'s was
+    /// guarded: removing `B`'s or `C`'s left the whole suite green (R1-08, `LEDGER.md:190`).
+    ///
+    /// `B`'s is the harder of the two to witness, because `input_start.get_or_insert`
+    /// shadows it — `a_repeated_b_marker_does_not_move_the_input_start` guards first-B-wins,
+    /// which is a different rule and holds with the floor gone. What reaches the floor is
+    /// the **first** `B` of a block arriving *above* its own prompt, which is what a shell
+    /// that repaints its prompt upward produces.
+    #[test]
+    fn a_b_marker_above_its_own_prompt_is_held_at_the_prompt() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(10, 0), 100, None);
+        tracker.marker(b'B', point(9, 5), 110, None);
+
+        assert_eq!(
+            tracker.blocks().back().unwrap().input_start,
+            Some(point(10, 0)),
+            "the input start ran backwards past the prompt that opened its block"
+        );
+    }
+
+    /// The `C` floor, on its own. Unlike `B` there is no `get_or_insert` in the way —
+    /// `output_start` is assigned every time — so what was missing was simply a fixture that
+    /// feeds a `C` below the point the block has already reached.
+    #[test]
+    fn a_c_marker_above_the_input_is_held_at_the_input() {
+        let mut tracker = SemanticTracker::default();
+        tracker.marker(b'A', point(10, 0), 100, None);
+        tracker.marker(b'B', point(10, 5), 110, None);
+        tracker.marker(b'C', point(10, 2), 200, None);
+
+        assert_eq!(
+            tracker.blocks().back().unwrap().output_start,
+            Some(point(10, 5)),
+            "the output start ran backwards past the input it follows"
+        );
+    }
 }

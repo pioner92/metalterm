@@ -3851,6 +3851,39 @@ mod tests {
             }
         }
     }
+
+    /// A shrink reads its source cells in **storage** order — `src_row * self.cols + col`,
+    /// not through `row_start` — so the ring has to be unwound before it runs. Of
+    /// `normalize`'s three callers only this one is load-bearing, and nothing witnessed it:
+    /// removing the call left all 574 mt-core tests green while the resized screen came
+    /// back shifted by a row (R1-01, `LEDGER.md:97`).
+    ///
+    /// The geometry must change. `resize_dropping` returns before `normalize` when it does
+    /// not, which is why the closing `resize(10, 5)` of
+    /// `a_region_scrolls_without_disturbing_the_rows_outside_it` — commented "a resize
+    /// unwinds a table left in this state" — witnesses nothing on its 10×5 screen.
+    #[test]
+    fn a_shrink_unwinds_the_row_ring_before_it_reads_the_grid() {
+        let mut s = Screen::new(20, 4, FG);
+        for (row, text) in ["aaa", "bbb", "ccc", "ddd"].into_iter().enumerate() {
+            s.write_row(row as u16, text, 1000);
+        }
+        // Turns the ring: logical row 0 now lives at physical row 1.
+        s.scroll_up(0, 3, 1, Blank::NONE);
+        assert!(!s.rows_are_in_order(), "the scroll did not turn the ring");
+
+        s.resize(10, 3);
+
+        let rows: Vec<String> = (0..3)
+            .map(|row| (0..3).map(|col| s.cell(col, row).map_or(' ', |c| c.ch)).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            ["bbb", "ccc", "ddd"],
+            "the shrink read the grid in storage order with the ring still turned"
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -4086,6 +4119,88 @@ mod repaint_tests {
             "the previous repaint leaked into this batch"
         );
         assert_ne!(animated(&s, 0, 0), 0, "the small change lost its animation");
+    }
+
+    /// The other half of the same claim: the marks **travel** with the cells a shift moves.
+    ///
+    /// `a_shift_carries_the_dedup_marks_with_the_cells` above looks like the witness for it
+    /// and is not. It writes all twenty columns before the shift, so every mark in the
+    /// source range already equals the destination's, and `batch_mark.copy_within` is a
+    /// no-op on that fixture: struck out, the whole workspace stayed green — mt-core,
+    /// mt-gpu, mt-shell, mt-atlas, mt-app and xtask (R1-06, `LEDGER.md:123`). The oracle
+    /// cannot stand in either; no reference engine models a repaint counter.
+    ///
+    /// What discriminates is marking **half** the row, so the shift lands a marked range on
+    /// an unmarked destination. Columns 10..20 then carry marks that travelled and count
+    /// nothing on the second pass; columns 0..10 are the blanks the shift created and are
+    /// fresh work. Twenty. Leave the marks behind and the ten that travelled are counted a
+    /// second time: thirty, and the repaint gate fires on a batch that did not earn it.
+    #[test]
+    fn a_shift_carries_the_marks_onto_an_unmarked_destination() {
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for col in 0..10 {
+            s.put(col, 0, 'b', FG, 0, 0, 5000);
+        }
+        assert_eq!(s.batch_rewrite_count(), 10, "ten cells rewritten");
+
+        // Columns 0..10 — the marked half — move to 10..20, which nothing has marked.
+        s.insert_cells(0, 0, 10, Blank::NONE);
+        assert_eq!(s.batch_rewrite_count(), 10, "the shift carried all ten");
+
+        for col in 0..20 {
+            s.put(col, 0, 'c', FG, 0, 0, 5000);
+        }
+
+        assert_eq!(
+            s.batch_rewrite_count(),
+            20,
+            "the marks did not travel — columns 10..20 were counted a second time"
+        );
+    }
+
+    /// A scroll's blanking must **retire** the dedup marks over the row it clears, and only
+    /// the whole-row fast path does: it calls `clear_side_range`, which zeroes `batch_mark`;
+    /// the general path clears a cell at a time through `clear_side`, which does not touch
+    /// it. So the fast path is not only an optimisation, and disabling it left the whole
+    /// suite green — no test guarded that half of it (R1-07, `LEDGER.md:106`).
+    ///
+    /// The row a scroll blanks is the one that was at the **top**: the ring turns, the cells
+    /// stay. So the marks that must be retired are the ones written to row 0, and reading
+    /// any other row reads cells that were never marked — which is how a test here can look
+    /// like the witness and witness nothing.
+    #[test]
+    fn a_scrolls_blanking_retires_the_dedup_marks_over_the_row_it_clears() {
+        let mut s = screen();
+        for row in 0..10 {
+            s.write_row(row, "aaaaaaaaaaaaaaaaaaaa", 1000);
+        }
+        s.finish_batch();
+
+        s.begin_batch();
+        for col in 0..20 {
+            s.put(col, 0, 'b', FG, 0, 0, 5000);
+        }
+        assert_eq!(s.batch_rewrite_count(), 20, "twenty cells rewritten");
+
+        // Row 0's cells come round to the bottom, where the scroll blanks them.
+        s.scroll_up(0, 9, 1, Blank::NONE);
+        let last = s.rows - 1;
+        for col in 0..20 {
+            s.put(col, last, 'c', FG, 0, 0, 5000);
+        }
+
+        assert_eq!(
+            s.batch_rewrite_count(),
+            40,
+            "the blanking left the dedup marks on the cells it cleared — writing to the row \
+             the scroll exposed was skipped as already counted"
+        );
     }
 }
 
@@ -4326,6 +4441,45 @@ mod deletion_tests {
         s.scroll_up(0, 3, 1, Blank::NONE);
         s.finish_batch();
         assert!(s.deletions().is_empty());
+    }
+
+    /// A batch is not bounded by a resize. A candidate recorded against the old grid is
+    /// still in the list when a smaller one arrives, carrying a row, a column and an index
+    /// from a geometry that no longer exists — and `finalize_deletions` indexes `cells`
+    /// with it unchecked. `normalize` is where such a candidate is disposed of.
+    ///
+    /// Nothing guarded it. Deleting the bounds check left all 576 mt-core tests green, and
+    /// the fuzzer does not fail either — measured to 20 000 seeds (R1-05, `LEDGER.md:119`).
+    /// The fuzzer half belongs to R1-25/FZZ-03; this is the unit-level guard.
+    ///
+    /// Every step is load-bearing. The erase must run inside a batch, because `begin_batch`
+    /// is what clears the candidate list. The resize must come after it and must shrink
+    /// past the candidate's row. And the ring must be turned before `normalize` is reached,
+    /// or it returns at its in-order early exit having dropped nothing — which is why the
+    /// scroll sits between the resize and the clear.
+    #[test]
+    fn a_deletion_candidate_from_a_larger_grid_does_not_outlive_the_resize() {
+        let mut s = Screen::new(8, 6, FG);
+        s.write_row(5, "xxxxxxx", 1000);
+        s.finish_batch();
+
+        s.begin_batch();
+        // Row 5, column 6 — outside the 4×4 grid this screen is about to become.
+        s.erase_cells(5, 6, 7, Blank::NONE);
+
+        s.resize(4, 4);
+        // A scroll leaves the row table turned, so the `normalize` below runs its body.
+        s.scroll_up(0, 3, 1, Blank::NONE);
+        assert!(!s.rows_are_in_order(), "the scroll did not turn the ring");
+        s.clear();
+
+        // Unchecked, the stale candidate reaches `self.cells[5 * 4 + 6]` on a grid of 16.
+        s.finish_batch();
+        assert!(
+            s.deletions().is_empty(),
+            "a candidate from the old geometry survived the resize: {:?}",
+            s.deletions()
+        );
     }
 }
 

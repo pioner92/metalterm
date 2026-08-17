@@ -4017,6 +4017,40 @@ mod osc_and_mouse_tests {
         );
     }
 
+    /// The id rides the cell into **history** too, and that was the one path of the four
+    /// with no witness anywhere: making `push_history` carry `None` left every target of
+    /// mt-core, mt-gpu and the oracle green (R1-10, `LEDGER.md:211`).
+    ///
+    /// The gap is structural rather than accidental. The oracle's link axis walks
+    /// `0..rows` and reads each cell at `view_offset == 0` — the viewport, never the
+    /// scrollback — so it *cannot* see a link lost on its way down, whatever the corpus
+    /// does. And the OSC 8 tests here all sit on a five-row grid with one short line, so
+    /// none of them ever drives a linked row off the top. The ids are consumed from history
+    /// (`view_link_span`), so a click on a scrolled-off link is the live consequence.
+    #[test]
+    fn a_hyperlink_survives_the_scroll_into_history() {
+        let mut t = Term::new(40, 5);
+        feed(&mut t, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+        let before = t.state.screen.link_span(0, 0).expect("the link was written");
+
+        // Off the top of the screen. The line keeps its absolute number as it goes.
+        for _ in 0..8 {
+            feed(&mut t, "\r\n");
+        }
+        assert!(
+            t.state.screen.scrollback_len() > 0,
+            "nothing scrolled off, so this never reached history"
+        );
+
+        let after = t
+            .state
+            .screen
+            .link_span(0, 0)
+            .expect("the id was dropped on the row's way into history");
+        assert_eq!(after, before, "the scroll into history changed the link's run");
+        assert_eq!(t.state.links.uri(after.2), Some("https://example.com"));
+    }
+
     /// A hyperlink survives the resize that rewraps the line it sits on.
     ///
     /// This is the case that actually broke while B4 was being written, and it broke
@@ -6380,6 +6414,37 @@ mod tests {
             assert!(!t.state.mouse.active(), "{reset:?} left X10 reporting on");
         }
     }
+
+    /// `put_run` is `put_ext` cell for cell, and the skip test it shares has to compare
+    /// **colour** as well as character. The `bg` half of that was witnessed by nothing.
+    ///
+    /// The oracle cannot stand in, and not for want of seeds: it does not compare colour at
+    /// all, by design — `our_attrs` is six booleans, because mt-core resolves `fg`/`bg` at
+    /// write time through the theme while the reference engines store the instruction and
+    /// resolve at draw time, so a colour comparison would measure whose palette is whose.
+    /// Striking `old.bg == bg` from the run's skip test left every mt-core test green at any
+    /// seed count (R1-04, `LEDGER.md:108`).
+    ///
+    /// The repeated *word* is what makes this reach the bulk path at all: `put_run` is taken
+    /// only for a plain pen and narrow characters, so `screen.rs`'s own `put` tests all go
+    /// through `put_ext` and cannot witness it.
+    #[test]
+    fn a_reprint_of_the_same_word_under_a_new_background_is_not_skipped() {
+        let mut t = term(20, 2);
+        feed(&mut t, "hello");
+        let before = t.cell(0, 0).unwrap().bg;
+
+        // Same characters, same foreground, same attributes. Only the background moves.
+        feed(&mut t, "\r\x1b[41mhello");
+
+        for col in 0..5 {
+            let cell = t.cell(col, 0).unwrap();
+            assert_ne!(
+                cell.bg, before,
+                "the bulk path skipped column {col}: a rewrite that changed only the background"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6491,6 +6556,48 @@ mod resize_tests {
             below.cursor_line(),
             before,
             "a cursor below the content was renumbered by a regrid that rewrapped nothing"
+        );
+    }
+
+    /// The **third** branch of that arithmetic, which the test above does not reach.
+    ///
+    /// `Screen::reflow` splits the cursor three ways, not two: a cleared screen, a cursor
+    /// below the content, and `map.point`. The two the claim named are each witnessed by
+    /// their own assertion above; injecting `+ 1` into the cleared-screen branch left the
+    /// whole suite green (R1-09, `LEDGER.md:204`). It is not later drift — the branch was
+    /// already there at the commit the claim cites.
+    ///
+    /// A cleared screen is its own case because there is no last content row for the gap to
+    /// count from. Folding it into `cursor_below` put the cursor on the last line of
+    /// *history*, which is the one place it certainly is not: those lines are what was just
+    /// cleared away. So the fixture has to clear — `\x1b[2J` from home, which is what cuts
+    /// `history_joins_screen` — and then put the cursor somewhere other than row 0, or the
+    /// branch's `+ cursor.1` term is multiplied by nothing.
+    #[test]
+    fn a_regrid_leaves_the_cursor_line_alone_on_a_cleared_screen() {
+        let mut cleared = Term::new(81, 13);
+        for i in 0..120 {
+            cleared.advance(format!("line {i}\r\n").as_bytes(), 1000);
+        }
+        cleared.advance(b"\x1b[H\x1b[2J", 1000);
+        assert_eq!(
+            cleared.state.screen.content_rows(),
+            0,
+            "the clear left content on the screen, so this is not the cleared branch"
+        );
+        assert!(
+            !cleared.state.screen.history_joins_screen(),
+            "the clear did not cut the screen loose, so this is not the cleared branch"
+        );
+        cleared.advance(b"\x1b[4;1H", 1000);
+
+        let before = cleared.cursor_line();
+        cleared.resize(71, 11);
+        assert_eq!(
+            cleared.cursor_line(),
+            before,
+            "a regrid that re-laid every line the same way renumbered the cursor on a \
+             cleared screen"
         );
     }
 
