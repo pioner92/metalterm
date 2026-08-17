@@ -204,7 +204,13 @@ fn qw_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<String> {
 }
 
 fn qw_rows_of(term: &qwertty_term_vt::terminal::Terminal, rows: u16) -> Vec<String> {
-    let dump = term.screen().dump_string(qwertty_term_vt::point::Tag::Screen, false);
+    // `Tag::Active`, **not** `Tag::Screen`. In this engine's ghostty lineage `Screen` spans
+    // history *and* the active page, so after anything scrolls the first rows of that dump
+    // are scrollback and `resize` below keeps precisely those — the reader answers with the
+    // oldest lines in the buffer and calls them the screen. Corrected by session R4b;
+    // `control_the_qwertty_reader_reads_the_visible_screen_after_a_scroll` is the witness,
+    // and it fails against `Tag::Screen`.
+    let dump = term.screen().dump_string(qwertty_term_vt::point::Tag::Active, false);
     let mut out: Vec<String> = dump.split('\n').map(str::to_string).collect();
     out.resize(rows as usize, String::new());
     out
@@ -253,6 +259,15 @@ impl<T: PartialEq + std::fmt::Debug> Four<T> {
     /// the independent-lineage requirement actually met.
     fn ours_alone(&self) -> bool {
         self.rio == self.wez && self.wez == self.qw && self.mt != self.rio
+    }
+    /// All four agree. `Three` has carried this since Pass 2; `Four` needed it once the C and
+    /// F probes started asserting agreement rather than only the absence of a conviction.
+    fn unanimous(&self) -> bool {
+        self.mt == self.rio && self.rio == self.wez && self.wez == self.qw
+    }
+    /// The witnesses disagree among themselves, so there is no consensus to be wrong about.
+    fn witnesses_split(&self) -> bool {
+        self.rio != self.wez || self.wez != self.qw
     }
 }
 
@@ -517,6 +532,49 @@ fn control_the_qwertty_reader_reads_a_live_screen() {
     assert_ne!(hello[0], other[0], "the qwertty reader answers a constant");
     let placed = qw_cursor(b"\x1b[3;5H", SWEEP_COLS, SWEEP_ROWS);
     assert_eq!(placed, (4, 2), "the qwertty cursor reader is not tracking CUP: {placed:?}");
+}
+
+/// The half of the control above that was missing, and the failure it did not catch.
+///
+/// Found by session R4b. The three assertions above all hold on a screen **nothing has
+/// scrolled off**, and every one of them still held while the reader was returning the wrong
+/// rows: `dump_string` was being asked for `Tag::Screen`, which in this engine's ghostty
+/// lineage means *history **and** the active page*, not the visible screen. `qw_rows_of` then
+/// `resize`s that list down to `rows` entries — keeping the **first** `rows`, which after any
+/// scroll are the **oldest lines in scrollback** rather than what is on screen.
+///
+/// Why it stayed invisible: `Four::ours_alone` requires `rio == wez == qw`, so a qwertty
+/// reader that answers with scrollback can only ever **suppress** a conviction, never
+/// manufacture one. The failure mode is a silent loss of the fourth witness on every case
+/// where something scrolls — exactly the cases E6/E7, C15, C16 and F1 exist to test — and it
+/// presents as a green suite. METHOD §6: a reader stuck at "disagree" passes as quietly as
+/// one stuck at "agree".
+#[test]
+fn control_the_qwertty_reader_reads_the_visible_screen_after_a_scroll() {
+    // Five rows of canvas on a six-row screen, then three line feeds at the bottom: the top
+    // three rows must have left the viewport on every engine.
+    let bytes = [CANVAS, b"\x1b[6;1H\n\n\n"].concat();
+    let four = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    println!(
+        "control: the visible screen after three line feeds —\n  mt  {:?}\n  rio {:?}\n  wez {:?}\n  qw  {:?}",
+        four.mt, four.rio, four.wez, four.qw
+    );
+    assert_eq!(
+        four.mt[0], "klmnopqrst",
+        "this control's own premise is wrong — our top visible row is not what it expects"
+    );
+    assert_eq!(
+        four.qw[0], four.mt[0],
+        "the qwertty reader is not reading the visible screen: its top row is {:?} where \
+         every other engine has {:?}. `Tag::Screen` spans history *and* the active page in \
+         this lineage, so after a scroll the first rows of that dump are scrollback",
+        four.qw[0], four.mt[0]
+    );
+    assert!(
+        four.unanimous(),
+        "the four engines disagree about a plain scroll, which is not what this control is \
+         for — read the rows before trusting anything below: {four:?}"
+    );
 }
 
 /// The cursor reader can see a difference, and it is not stuck at (0,0). CUP to a known
@@ -3424,5 +3482,1343 @@ fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
     println!(
         "G19 flag axes on a scrolled-in blank (the A1 boundary): mt {:?} rio {:?} wez {:?}",
         scroll_blank.mt, scroll_blank.rio, scroll_blank.wez
+    );
+}
+
+// ======================================= groups C and F — cursor and screen ===
+// Session R4b, Pass 2 completion. Twenty rows the frozen deliverables left at `—`: C1–C4,
+// C7–C13, C15, C16 and F1, F2, F4, F7–F9, F12. All twenty are `MT = YES`, `Coverage = FULL`,
+// `Conf = HIGH` in Pass 1 — read off a dispatch surface, never put under a runtime witness.
+//
+// `SEM-C:1194-1198` parks them as *"covered by `oracle.rs`'s grid / SGR / cursor / mode /
+// scrollback comparisons"*, with the same caveat §2.5 of the addendum already had to correct
+// for group G: *"membership here is inferred from what `oracle.rs` compares, not from a
+// per-row check"*. What `oracle.rs` actually compares is a random-op sweep over grid text,
+// six attribute flags, history and wrap flags. That reaches the *consequences* of a cursor
+// move — where a character landed — and nothing about the cursor itself at a boundary, which
+// is where implementations differ. `random_ops` emits three CSI finals (`H`, `K`, `m`), so of
+// this block's twenty rows the generator can address exactly one: C2.
+//
+// Three witness counts appear below and each verdict names its own, because they are not
+// interchangeable:
+//   * **three witnesses** (rio, wezterm, qwertty) wherever the axis is cursor position or
+//     grid text — `Four::ours_alone`, the strongest rule this file has;
+//   * **two witnesses** (rio, wezterm) for history contents and per-row wrap flags, which
+//     qwertty's dump cannot express — `Three::ours_alone`, and REMEDIATION §1.9's
+//     "one mechanism or two?" question applies before any conviction;
+//   * **per-engine** for the cursor's presentation state, where the engines model different
+//     things and the divergence is in the model, not the answer.
+// libghostty is unbuilt (Zig exactly 0.15.2 — decision D-08), so the `G` column witnesses
+// nothing here; four engines are named throughout, never five.
+
+/// The cursor after `CANVAS` and then `bytes`, on four engines, in the one coordinate space
+/// all four can be read in: 0-based column, 0-based visible row.
+///
+/// The canvas is the same one the editing sweep uses, for two reasons. A scroll has to have
+/// something to scroll, or RI and IND move a cursor over a field of blanks and every engine
+/// agrees about nothing. And sharing it means a cursor case and a grid case with identical
+/// bytes are the same experiment read on two axes, so the two halves of a row's verdict
+/// cannot drift apart.
+fn cursor_case(bytes: &[u8]) -> Four<(u16, u16)> {
+    let mut all = CANVAS.to_vec();
+    all.extend_from_slice(bytes);
+    Four {
+        mt: our_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
+        rio: rio_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
+        wez: wez_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
+        qw: qw_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
+    }
+}
+
+/// `report_sweep`'s cursor twin, and it keeps the same two outcomes apart for the same
+/// reason: "three witnesses agree and we differ" is a finding about us, "the witnesses split"
+/// is a fact about them, and a sweep that printed one number for both would be unreadable.
+fn report_cursor_sweep(family: &str, cases: &[(&str, &[u8])]) {
+    let mut ours_alone = Vec::new();
+    for (name, bytes) in cases {
+        let four = cursor_case(bytes);
+        if four.ours_alone() {
+            ours_alone.push(format!(
+                "{family} {name} [{}]\n      mt  {:?}\n      all {:?}",
+                show(bytes),
+                four.mt,
+                four.rio
+            ));
+        } else if four.witnesses_split() {
+            println!(
+                "{family} {name} [{}]: WITNESSES SPLIT\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
+                show(bytes),
+                four.mt,
+                four.rio,
+                four.wez,
+                four.qw
+            );
+        }
+    }
+    assert!(
+        ours_alone.is_empty(),
+        "{family}: three independent witnesses agree against us in {} case(s):\n    {}",
+        ours_alone.len(),
+        ours_alone.join("\n    ")
+    );
+}
+
+/// Positive control for the four-engine cursor reader. `three_cursor`'s control at
+/// `control_the_cursor_reader_can_see_both_answers` covers the first three; this one exists
+/// because adding qwertty adds a reader that can fail on its own, and because the sweep
+/// above asks a question that control does not: it must be able to report a **split among the
+/// witnesses**, not only a divergence of ours.
+#[test]
+fn control_the_four_cursor_reader_sees_agreement_a_move_and_a_split() {
+    let placed = cursor_case(b"\x1b[3;5H");
+    assert_eq!(placed.mt, (4, 2), "our own CUP is not being read: {placed:?}");
+    assert!(placed.unanimous(), "CUP to an in-range cell disagreed: {placed:?}");
+
+    let moved = cursor_case(b"\x1b[1;1H");
+    assert_ne!(placed.mt, moved.mt, "the four-cursor reader answers a constant");
+    assert!(moved.unanimous(), "CUP to the home cell disagreed: {moved:?}");
+
+    // The split half, and it has to come from a *characterised* divergence rather than a
+    // guess. `CSI 99;99H` is clamped by everyone and a deferred wrap turned out to be
+    // unanimous — all four hold the cursor at column 19 — so neither can serve. `R2x-05`
+    // can: wezterm splits a wide pair at the last column where mt-core and rio blank the
+    // column and wrap, which is a disagreement *among the witnesses* and therefore exactly
+    // the outcome `witnesses_split` exists to report. If this could never fire, every
+    // "no split" the sweeps print would be worth nothing.
+    let wide = cursor_case(&[b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize - 1), "宽".as_bytes()].concat());
+    println!(
+        "control: a wide pair at the last column (R2x-05) — mt {:?} rio {:?} wez {:?} qw {:?}",
+        wide.mt, wide.rio, wide.wez, wide.qw
+    );
+    assert!(
+        wide.witnesses_split(),
+        "the cursor reader cannot see the one witness split this repository has already \
+         characterised (R2x-05, a wide pair at the last column): {wide:?}"
+    );
+}
+
+/// **F1, the one case in groups C and F where three independent witnesses convict us.**
+///
+/// `CSI 2;99r` on a six-row screen. rio, wezterm and qwertty all **clamp** the bottom margin
+/// to the last row, set the region and home the cursor. `mt-core` requires `bottom < rows`
+/// before it will accept anything (`term.rs:2149`, `if top < bottom && bottom < rows`) and so
+/// **ignores the sequence entirely** — no region, and no homing either.
+///
+/// This test asserts the **measured, wrong state deliberately**, which is Pass 2's convention
+/// and the reason its suite could stay green while ten defects stood (`591dc2f`): the gate
+/// does not go red for a defect that is filed rather than fixed, and **this test reddens the
+/// moment the defect is repaired**, which makes it the inverted witness that repair needs.
+/// Filed as backlog row `R4b-01`. Do not "fix" this test — fix `term.rs` and invert it.
+#[test]
+fn f1_decstbm_past_the_bottom_is_ignored_where_every_witness_clamps() {
+    let placed = cursor_case(b"\x1b[3;7H");
+    let past = cursor_case(b"\x1b[3;7H\x1b[2;99r");
+    println!(
+        "F1 DECSTBM 2;99 on a {SWEEP_ROWS}-row screen — mt {:?} rio {:?} wez {:?} qw {:?}",
+        past.mt, past.rio, past.wez, past.qw
+    );
+
+    assert_eq!(placed.mt, (6, 2), "the cursor did not start where this test believes it did");
+    assert_eq!(
+        past.mt, placed.mt,
+        "mt-core moved the cursor for `CSI 2;99r`, so it no longer ignores the sequence — \
+         if DECSTBM now clamps, this defect is fixed and this test is the one to invert"
+    );
+    for (name, seen) in [("rio", past.rio), ("wez", past.wez), ("qw", past.qw)] {
+        assert_eq!(
+            seen,
+            (0, 0),
+            "{name} no longer clamps `CSI 2;99r` and homes; the consensus this row rests on \
+             has changed and the verdict must be re-measured"
+        );
+    }
+
+    // The second half, and the one that says why it matters: the region is not merely
+    // un-homed, it is **not set**. A program that asks for a top margin and gets none
+    // scrolls its whole screen where every other engine scrolls four rows of it.
+    let grid = edit_case(b"\x1b[2;99r\x1b[6;1H\x1bD");
+    println!(
+        "F1 the scroll that follows — mt {:?}\n                             rio {:?}\n                             wez {:?}\n                             qw  {:?}",
+        grid.mt, grid.rio, grid.wez, grid.qw
+    );
+    assert!(
+        grid.ours_alone(),
+        "the *consequence* of the ignored DECSTBM no longer separates us from the three \
+         witnesses; re-measure the row before trusting either half: {grid:?}"
+    );
+}
+
+/// **C1 — CUU / CUD / CUF / CUB.** Relative motion at every boundary clause 7 names, plus the
+/// two places implementations classically differ: whether a relative move stops at a scroll
+/// margin, and what it does when the cursor starts outside the region.
+#[test]
+fn c1_relative_cursor_moves_at_their_boundaries() {
+    report_cursor_sweep("C1", &[
+        ("CUU default", b"\x1b[4;5H\x1b[A"),
+        ("CUU 0 (means 1)", b"\x1b[4;5H\x1b[0A"),
+        ("CUU 2", b"\x1b[4;5H\x1b[2A"),
+        ("CUU past the top", b"\x1b[4;5H\x1b[99A"),
+        ("CUU on the top row", b"\x1b[1;5H\x1b[A"),
+        ("CUD default", b"\x1b[2;5H\x1b[B"),
+        ("CUD 0 (means 1)", b"\x1b[2;5H\x1b[0B"),
+        ("CUD 3", b"\x1b[2;5H\x1b[3B"),
+        ("CUD past the bottom", b"\x1b[2;5H\x1b[99B"),
+        ("CUD on the last row", b"\x1b[6;5H\x1b[B"),
+        ("CUF default", b"\x1b[3;5H\x1b[C"),
+        ("CUF 0 (means 1)", b"\x1b[3;5H\x1b[0C"),
+        ("CUF 4", b"\x1b[3;5H\x1b[4C"),
+        ("CUF past the last column", b"\x1b[3;5H\x1b[99C"),
+        ("CUF on the last column", b"\x1b[3;20H\x1b[C"),
+        ("CUB default", b"\x1b[3;5H\x1b[D"),
+        ("CUB 0 (means 1)", b"\x1b[3;5H\x1b[0D"),
+        ("CUB 4", b"\x1b[3;5H\x1b[4D"),
+        ("CUB past column one", b"\x1b[3;5H\x1b[99D"),
+        ("CUB on column one", b"\x1b[3;1H\x1b[D"),
+        // The margin cases. A relative move must not leave the region it started inside.
+        ("CUU stops at the top margin", b"\x1b[2;5r\x1b[4;5H\x1b[99A"),
+        ("CUD stops at the bottom margin", b"\x1b[2;5r\x1b[3;5H\x1b[99B"),
+        ("CUU from above the region", b"\x1b[3;5r\x1b[1;5H\x1b[99A"),
+        ("CUD from below the region", b"\x1b[2;4r\x1b[6;5H\x1b[99B"),
+        ("CUU from below the region", b"\x1b[2;4r\x1b[6;5H\x1b[A"),
+        // Origin mode changes what "the top" means.
+        ("CUU past the top under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b[99A"),
+        ("CUD past the bottom under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[99B"),
+    ]);
+}
+
+/// **C2 — CUP / HVP.** The one row in this block `oracle.rs`'s generator can already address
+/// (`H` is one of its three CSI finals), and the only one where a random-op sweep is evidence
+/// — for the ordinary in-range case. The boundaries below are still its own: `random_ops`
+/// emits in-range coordinates by construction, so clamping, missing parameters and the
+/// origin-mode interaction were never generated.
+#[test]
+fn c2_cup_and_hvp_including_the_parameters_random_ops_never_emits() {
+    report_cursor_sweep("C2", &[
+        ("CUP no parameters (home)", b"\x1b[4;5H\x1b[H"),
+        ("CUP 0;0 (both mean 1)", b"\x1b[4;5H\x1b[0;0H"),
+        ("CUP 3;5", b"\x1b[3;5H"),
+        ("CUP row only", b"\x1b[4H"),
+        ("CUP column only", b"\x1b[;7H"),
+        ("CUP past both ends", b"\x1b[99;99H"),
+        ("CUP row past the end", b"\x1b[99;5H"),
+        ("CUP column past the end", b"\x1b[3;99H"),
+        ("HVP no parameters", b"\x1b[4;5H\x1b[f"),
+        ("HVP 0;0", b"\x1b[4;5H\x1b[0;0f"),
+        ("HVP 3;5", b"\x1b[3;5f"),
+        ("HVP past both ends", b"\x1b[99;99f"),
+        // CUP is absolute in the *page*, or in the *region*, depending on DECOM — and the
+        // clamp changes with it.
+        ("CUP 1;1 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[1;1H"),
+        ("CUP 3;1 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[3;1H"),
+        ("CUP past the region under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[99;1H"),
+        ("CUP 1;1 with a region and DECOM off", b"\x1b[2;5r\x1b[?6l\x1b[1;1H"),
+    ]);
+}
+
+/// **C3 — CHA / HPA**, the two spellings of "column, absolutely", which every engine is
+/// expected to treat as one behaviour under two finals.
+#[test]
+fn c3_cha_and_hpa_are_one_behaviour_under_two_finals() {
+    report_cursor_sweep("C3", &[
+        ("CHA default", b"\x1b[3;5H\x1b[G"),
+        ("CHA 0 (means 1)", b"\x1b[3;5H\x1b[0G"),
+        ("CHA 7", b"\x1b[3;5H\x1b[7G"),
+        ("CHA past the last column", b"\x1b[3;5H\x1b[99G"),
+        ("CHA on the last column", b"\x1b[3;5H\x1b[20G"),
+        ("HPA default", b"\x1b[3;5H\x1b[`"),
+        ("HPA 0 (means 1)", b"\x1b[3;5H\x1b[0`"),
+        ("HPA 7", b"\x1b[3;5H\x1b[7`"),
+        ("HPA past the last column", b"\x1b[3;5H\x1b[99`"),
+        // A column move must not disturb the row, including from a margin-relative position.
+        ("CHA keeps the row inside a region", b"\x1b[2;4r\x1b[?6h\x1b[2;5H\x1b[3G"),
+        ("HPA keeps the row inside a region", b"\x1b[2;4r\x1b[?6h\x1b[2;5H\x1b[3`"),
+    ]);
+}
+
+/// **C2 and C3's clamp cases have two witnesses, not three, and the sweep above cannot say
+/// so** — `R4b-05`, on the rows it actually bites.
+///
+/// Asking for a column past the last one is exactly what C2 and C3 are *about*, and it is the
+/// one place wezterm leaves the shared coordinate space: it reports the deferred-wrap position
+/// as `x == cols` — 20 on a 20-column screen — where the other three report `cols - 1`. So on
+/// `CUP 99;99`, `CUP 3;99`, `HVP 99;99` and `CHA 99`, `Four::ours_alone` requires
+/// `rio == wez == qw` and **can never be true**, whatever we do. The sweep reports those four
+/// as WITNESSES SPLIT and charges us nothing, which is correct and is also not a verdict.
+///
+/// This is the comparison the row's grade actually rests on: against rio and qwertty **by
+/// name**, with wezterm's different space asserted rather than assumed, so that if wezterm
+/// ever joins the shared space this test says so instead of quietly strengthening.
+#[test]
+fn c2_c3_clamping_past_the_last_column_is_witnessed_by_two_engines_not_three() {
+    for (name, bytes) in [
+        ("CUP past both ends", b"\x1b[99;99H".as_slice()),
+        ("CUP column past the end", b"\x1b[3;99H"),
+        ("HVP past both ends", b"\x1b[99;99f"),
+        ("CHA past the last column", b"\x1b[3;5H\x1b[99G"),
+    ] {
+        let four = cursor_case(bytes);
+        println!(
+            "C2/C3 {name}: mt {:?} rio {:?} qw {:?} | wez {:?} (its own space)",
+            four.mt, four.rio, four.qw, four.wez
+        );
+        assert_eq!(
+            four.wez.0, SWEEP_COLS,
+            "wezterm no longer reports the clamped column as `cols` — it has joined the shared \
+             coordinate space, so these four cases now have three witnesses and C2/C3 can be \
+             graded on `ours_alone` after all: {four:?}"
+        );
+        assert_eq!(four.mt.0, SWEEP_COLS - 1, "{name}: we do not clamp to the last column");
+        assert_eq!(four.mt, four.rio, "{name}: rio disagrees with us: {four:?}");
+        assert_eq!(four.mt, four.qw, "{name}: qwertty disagrees with us: {four:?}");
+    }
+}
+
+/// **C4 — VPA.** Row absolute, and the row axis is the one origin mode redefines, so the
+/// DECOM cases are the substance rather than an extra.
+#[test]
+fn c4_vpa_is_row_absolute_and_origin_aware() {
+    report_cursor_sweep("C4", &[
+        ("VPA default", b"\x1b[3;5H\x1b[d"),
+        ("VPA 0 (means 1)", b"\x1b[3;5H\x1b[0d"),
+        ("VPA 4", b"\x1b[3;5H\x1b[4d"),
+        ("VPA past the last row", b"\x1b[3;5H\x1b[99d"),
+        ("VPA on the last row", b"\x1b[3;5H\x1b[6d"),
+        ("VPA keeps the column", b"\x1b[3;9H\x1b[2d"),
+        ("VPA 1 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b[1d"),
+        ("VPA 3 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[3d"),
+        ("VPA past the region under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[99d"),
+        ("VPA 1 with a region and DECOM off", b"\x1b[2;5r\x1b[?6l\x1b[3;5H\x1b[1d"),
+    ]);
+}
+
+/// **C15 — RI (`ESC M`)**, read on both axes. The cursor half says where it went; the grid
+/// half says whether the screen — or the region — scrolled underneath it, which is the part
+/// a position reader cannot see and the part that loses data when it is wrong.
+#[test]
+fn c15_reverse_index_moves_and_scrolls() {
+    const CASES: &[(&str, &[u8])] = &[
+        ("RI in the middle", b"\x1b[3;5H\x1bM"),
+        ("RI on the top row scrolls", b"\x1b[1;5H\x1bM"),
+        ("RI twice on the top row", b"\x1b[1;5H\x1bM\x1bM"),
+        ("RI at the top margin scrolls the region", b"\x1b[2;4r\x1b[2;5H\x1bM"),
+        ("RI inside a region, not at its top", b"\x1b[2;4r\x1b[3;5H\x1bM"),
+        ("RI above the region", b"\x1b[3;5r\x1b[1;5H\x1bM"),
+        ("RI below the region", b"\x1b[2;3r\x1b[5;5H\x1bM"),
+        ("RI at the top under DECOM", b"\x1b[2;4r\x1b[?6h\x1b[1;5H\x1bM"),
+    ];
+    report_cursor_sweep("C15 cursor", CASES);
+    report_sweep("C15 grid", CASES);
+}
+
+/// **C16 — IND (`ESC D`) and NEL (`ESC E`)**, both axes for the same reason as C15. NEL
+/// carries a column reset IND does not, which is the whole difference between them and is
+/// invisible to a grid comparison.
+#[test]
+fn c16_index_and_next_line_move_and_scroll() {
+    const CASES: &[(&str, &[u8])] = &[
+        ("IND in the middle", b"\x1b[3;5H\x1bD"),
+        ("IND on the last row scrolls", b"\x1b[6;5H\x1bD"),
+        ("IND twice on the last row", b"\x1b[6;5H\x1bD\x1bD"),
+        ("IND at the bottom margin scrolls the region", b"\x1b[2;4r\x1b[4;5H\x1bD"),
+        ("IND inside a region, not at its bottom", b"\x1b[2;4r\x1b[3;5H\x1bD"),
+        ("IND below the region", b"\x1b[2;3r\x1b[5;5H\x1bD"),
+        ("NEL in the middle resets the column", b"\x1b[3;5H\x1bE"),
+        ("NEL on the last row scrolls", b"\x1b[6;5H\x1bE"),
+        ("NEL at the bottom margin", b"\x1b[2;4r\x1b[4;5H\x1bE"),
+        ("NEL below the region", b"\x1b[2;3r\x1b[5;5H\x1bE"),
+    ];
+    report_cursor_sweep("C16 cursor", CASES);
+    report_sweep("C16 grid", CASES);
+}
+
+/// **F1 — DECSTBM.** Setting the region, the invalid forms, the reset, and the homing the
+/// matrix's own note claims (*"Homes the cursor"*). Both axes: a region that is set but not
+/// honoured is invisible to the cursor reader until something scrolls.
+#[test]
+fn f1_scroll_region_set_reset_and_the_invalid_forms() {
+    const CASES: &[(&str, &[u8])] = &[
+        ("DECSTBM 2;4 homes", b"\x1b[3;7H\x1b[2;4r"),
+        ("DECSTBM no parameters resets", b"\x1b[2;4r\x1b[3;7H\x1b[r"),
+        ("DECSTBM 0;0", b"\x1b[3;7H\x1b[0;0r"),
+        ("DECSTBM top only", b"\x1b[3;7H\x1b[3r"),
+        ("DECSTBM whole screen", b"\x1b[3;7H\x1b[1;6r"),
+        ("DECSTBM inverted (invalid)", b"\x1b[3;7H\x1b[4;2r"),
+        ("DECSTBM equal top and bottom (one row)", b"\x1b[3;7H\x1b[3;3r"),
+        // "DECSTBM past the screen" is deliberately NOT here — it is the one case in this
+        // block where three witnesses convict us, and it has its own test below.
+        ("DECSTBM then scroll past the bottom margin", b"\x1b[2;4r\x1b[4;1H\x1bD"),
+        ("DECSTBM then SU inside it", b"\x1b[2;4r\x1b[S"),
+        ("DECSTBM reset then SU", b"\x1b[2;4r\x1b[r\x1b[S"),
+        ("DECSTBM homes under DECOM", b"\x1b[?6h\x1b[3;7H\x1b[2;4r"),
+    ];
+    report_cursor_sweep("F1 cursor", CASES);
+    report_sweep("F1 grid", CASES);
+}
+
+/// **F2 — DECOM.** The matrix says the cursor homes *"on either transition"*, which is a
+/// claim about `?6h` **and** `?6l`, and the second half is the one an implementation forgets.
+#[test]
+fn f2_origin_mode_homes_on_both_transitions_and_rebases_addressing() {
+    const CASES: &[(&str, &[u8])] = &[
+        ("DECOM set homes", b"\x1b[2;4r\x1b[3;7H\x1b[?6h"),
+        ("DECOM reset homes", b"\x1b[2;4r\x1b[?6h\x1b[2;7H\x1b[?6l"),
+        ("DECOM set with no region", b"\x1b[3;7H\x1b[?6h"),
+        ("DECOM reset with no region", b"\x1b[?6h\x1b[3;7H\x1b[?6l"),
+        ("DECOM set twice", b"\x1b[2;4r\x1b[?6h\x1b[3;7H\x1b[?6h"),
+        ("addressing is region-relative", b"\x1b[2;4r\x1b[?6h\x1b[2;3H"),
+        ("addressing clamps to the region", b"\x1b[2;4r\x1b[?6h\x1b[9;3H"),
+        ("addressing is absolute again after reset", b"\x1b[2;4r\x1b[?6h\x1b[?6l\x1b[2;3H"),
+        ("DECOM survives a region change", b"\x1b[2;4r\x1b[?6h\x1b[3;5r\x1b[1;1H"),
+    ];
+    report_cursor_sweep("F2 cursor", CASES);
+    report_sweep("F2 grid", CASES);
+}
+
+// ------------------------------------------- C7/C8/C9: the one save slot ---
+
+/// **C7 DECSC/DECRC, C8 SCOSC/SCORC, C9 `?1048`** — three matrix rows over **one piece of
+/// state**, which is the whole design: `MATRIX:189` calls C8 *"Deliberately shares DECSC's
+/// slot, xterm-style"* and `:190` puts `?1048` on the same slot with an explicit arm.
+///
+/// Probing each in isolation would give three green rows that say nothing about the sharing,
+/// so every case below **saves with one spelling and restores with another**. The identity
+/// cases are kept as the baseline that makes a cross-restore failure legible.
+#[test]
+fn c7_c8_c9_three_spellings_of_one_save_slot() {
+    report_cursor_sweep("C7/C8/C9 position", &[
+        ("DECSC then DECRC", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8"),
+        ("SCOSC then SCORC", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b[u"),
+        ("?1048 save then restore", b"\x1b[3;7H\x1b[?1048h\x1b[1;1H\x1b[?1048l"),
+        // The cross-restores. If the slot were not shared, each of these would restore
+        // something else — or nothing.
+        ("DECSC then SCORC", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b[u"),
+        ("SCOSC then DECRC", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b8"),
+        ("DECSC then ?1048 restore", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b[?1048l"),
+        ("?1048 save then DECRC", b"\x1b[3;7H\x1b[?1048h\x1b[1;1H\x1b8"),
+        ("SCOSC then ?1048 restore", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b[?1048l"),
+        // One slot means the second save overwrites the first, whatever spelled it.
+        ("the second save wins", b"\x1b[2;3H\x1b7\x1b[4;9H\x1b[s\x1b[1;1H\x1b8"),
+        ("restore twice yields the same place", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8\x1b[1;1H\x1b8"),
+        // Restore with nothing ever saved: home on every engine, or a divergence worth naming.
+        ("restore with nothing saved", b"\x1b[3;7H\x1b8"),
+        ("SCORC with nothing saved", b"\x1b[3;7H\x1b[u"),
+    ]);
+}
+
+/// The half of the slot that is **not** a coordinate, and the reason C7 cannot be verdicted on
+/// position alone: DECSC saves the pen with the cursor. A probe that only compared coordinates
+/// would call this row correct while the graphic rendition half was silently dropped.
+///
+/// Read on three engines — the shared `Attrs` from `attrs/mod.rs` needs a per-cell reader and
+/// qwertty's dump is text-only, so this axis has two witnesses, not three. Stated, not assumed.
+#[test]
+fn c7_the_save_slot_carries_the_pen_not_only_the_position() {
+    // Bold on, save, reset the pen, restore, print. If the pen came back, the cell is bold.
+    let restored = three_attrs(b"\x1b[1;1H\x1b[1m\x1b7\x1b[0m\x1b8X", 0, 0);
+    println!("C7 pen after DECSC/DECRC: mt {:?} rio {:?} wez {:?}", restored.mt, restored.rio, restored.wez);
+    assert!(
+        !restored.ours_alone(),
+        "both witnesses restore the pen with the cursor and we do not: {restored:?}"
+    );
+
+    // The control this needs, or "they agree" could be three engines agreeing on a plain
+    // cell: without the restore the same bytes must read back *differently*.
+    let not_restored = three_attrs(b"\x1b[1;1H\x1b[1m\x1b7\x1b[0mX", 0, 0);
+    println!("C7 pen with no restore:   mt {:?} rio {:?} wez {:?}", not_restored.mt, not_restored.rio, not_restored.wez);
+    assert_ne!(
+        restored.mt, not_restored.mt,
+        "our own pen reads the same with and without DECRC, so this probe is measuring nothing"
+    );
+
+    // And the third thing the slot holds: origin mode. DECRC restores DECOM, so addressing
+    // after a restore is relative or absolute depending on what was saved.
+    report_cursor_sweep("C7 origin mode in the slot", &[
+        ("DECOM saved on, restored", b"\x1b[2;5r\x1b[?6h\x1b7\x1b[?6l\x1b8\x1b[1;1H"),
+        ("DECOM saved off, restored", b"\x1b[2;5r\x1b[?6l\x1b7\x1b[?6h\x1b8\x1b[1;1H"),
+    ]);
+}
+
+// ------------------------------- C10/C11/C12: the cursor's own appearance ---
+
+/// Cursor shape in the one vocabulary all four engines can be read into. `Default` is
+/// "nothing has been asked for" — DECSCUSR 0 — which three of the four model explicitly.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Shape {
+    Default,
+    Block,
+    Underline,
+    Bar,
+}
+
+/// DECSCUSR's *other* half. Three engines model three different things here, which is the
+/// finding rather than an inconvenience: we carry a tri-state `Option<bool>`, rio a plain
+/// `bool` that cannot say "unspecified", wezterm folds the rate into the shape enum, and
+/// qwertty **does not model it at all** — its `CursorStyle` has Block/Underline/Bar/
+/// BlockHollow and no rate, so `1` and `2` are one value to it.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Blink {
+    Unspecified,
+    On,
+    Off,
+}
+
+/// Cursor visibility on four engines — `?25`, read from each engine's own state rather than
+/// from a DECRQM reply, so it is a second and independent witness to the one
+/// `control_the_mode_reader_sees_a_flip_on_every_engine` already provides.
+fn four_visible(bytes: &[u8]) -> Four<bool> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+
+    let mut qw = qw_stream(SWEEP_COLS, SWEEP_ROWS);
+    qw.feed(bytes);
+
+    Four {
+        mt: mine.state.cursor_visible,
+        // rio keeps visibility in its mode set, not in `cursor_shape`; the `Hidden` variant
+        // of that enum is computed by `Crosswords::cursor()` and never stored by `?25l`.
+        rio: rio.mode().contains(rio_vt::crosswords::Mode::SHOW_CURSOR),
+        wez: wez.cursor_pos().visibility == wezterm_surface::CursorVisibility::Visible,
+        qw: qw.handler.terminal.modes.get(qwertty_term_vt::modes::Mode::CursorVisible),
+    }
+}
+
+/// Cursor shape on four engines, each folded into `Shape`.
+fn four_shape(bytes: &[u8]) -> Four<Shape> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+
+    let mut qw = qw_stream(SWEEP_COLS, SWEEP_ROWS);
+    qw.feed(bytes);
+
+    Four {
+        mt: match mine.state.cursor_shape {
+            None => Shape::Default,
+            Some(mt_core::term::CursorShape::Block) => Shape::Block,
+            Some(mt_core::term::CursorShape::Underline) => Shape::Underline,
+            Some(mt_core::term::CursorShape::Bar) => Shape::Bar,
+        },
+        rio: match rio.cursor_shape {
+            CursorShape::Block => Shape::Block,
+            CursorShape::Underline => Shape::Underline,
+            CursorShape::Beam => Shape::Bar,
+            // Not reachable through DECSCUSR — rio spells "hidden" in its mode set — but the
+            // enum admits it, so it is mapped rather than left to panic.
+            CursorShape::Hidden => Shape::Default,
+        },
+        wez: match wez.cursor_pos().shape {
+            wezterm_surface::CursorShape::Default => Shape::Default,
+            wezterm_surface::CursorShape::BlinkingBlock | wezterm_surface::CursorShape::SteadyBlock => Shape::Block,
+            wezterm_surface::CursorShape::BlinkingUnderline | wezterm_surface::CursorShape::SteadyUnderline => {
+                Shape::Underline
+            }
+            wezterm_surface::CursorShape::BlinkingBar | wezterm_surface::CursorShape::SteadyBar => Shape::Bar,
+        },
+        qw: match qw.handler.terminal.screen().cursor.cursor_style {
+            qwertty_term_vt::screen::cursor::CursorStyle::Block
+            | qwertty_term_vt::screen::cursor::CursorStyle::BlockHollow => Shape::Block,
+            qwertty_term_vt::screen::cursor::CursorStyle::Underline => Shape::Underline,
+            qwertty_term_vt::screen::cursor::CursorStyle::Bar => Shape::Bar,
+        },
+    }
+}
+
+/// The blink half, on the **three** engines that model it. qwertty is absent by construction,
+/// not by omission — see `Blink`.
+fn three_blink(bytes: &[u8]) -> Three<Blink> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+
+    Three {
+        mt: match mine.state.cursor_blink {
+            None => Blink::Unspecified,
+            Some(true) => Blink::On,
+            Some(false) => Blink::Off,
+        },
+        rio: if rio.blinking_cursor { Blink::On } else { Blink::Off },
+        wez: match wez.cursor_pos().shape {
+            wezterm_surface::CursorShape::Default => Blink::Unspecified,
+            wezterm_surface::CursorShape::BlinkingBlock
+            | wezterm_surface::CursorShape::BlinkingUnderline
+            | wezterm_surface::CursorShape::BlinkingBar => Blink::On,
+            _ => Blink::Off,
+        },
+    }
+}
+
+/// Positive control for all three appearance readers. Each must be shown to say **both**
+/// things on **every** engine it claims to read, or a row below is agreement with a constant.
+#[test]
+fn control_the_cursor_appearance_readers_are_not_stuck() {
+    let shown = four_visible(b"\x1b[?25h");
+    let hidden = four_visible(b"\x1b[?25l");
+    for (name, on, off) in [
+        ("mt", shown.mt, hidden.mt),
+        ("rio", shown.rio, hidden.rio),
+        ("wez", shown.wez, hidden.wez),
+        ("qw", shown.qw, hidden.qw),
+    ] {
+        assert!(on, "{name}: the visibility reader does not see ?25h");
+        assert!(!off, "{name}: the visibility reader does not see ?25l");
+    }
+
+    let bar = four_shape(b"\x1b[5 q");
+    let underline = four_shape(b"\x1b[3 q");
+    assert_eq!(bar.mt, Shape::Bar, "our shape reader does not see DECSCUSR 5");
+    for (name, a, b) in [
+        ("mt", bar.mt, underline.mt),
+        ("rio", bar.rio, underline.rio),
+        ("wez", bar.wez, underline.wez),
+        ("qw", bar.qw, underline.qw),
+    ] {
+        assert_ne!(a, b, "{name}: the shape reader answers a constant");
+    }
+
+    let blinking = three_blink(b"\x1b[1 q");
+    let steady = three_blink(b"\x1b[2 q");
+    for (name, a, b) in [
+        ("mt", blinking.mt, steady.mt),
+        ("rio", blinking.rio, steady.rio),
+        ("wez", blinking.wez, steady.wez),
+    ] {
+        assert_ne!(a, b, "{name}: the blink reader answers a constant across DECSCUSR 1 and 2");
+    }
+}
+
+/// **C10 — cursor visibility `?25`.** Read twice over, by two independent routes: each
+/// engine's own state, and the DECRQM reply. The matrix's note claims both
+/// (*"Mode bit + DECRQM readback"*), and the two can disagree — a mode that is set but
+/// reported unset is a bug a state-only probe cannot see.
+#[test]
+fn c10_cursor_visibility_agrees_by_state_and_by_decrqm() {
+    for (name, bytes, want) in [
+        ("default", b"".as_slice(), true),
+        ("?25l", b"\x1b[?25l", false),
+        ("?25l then ?25h", b"\x1b[?25l\x1b[?25h", true),
+        ("?25h twice", b"\x1b[?25h\x1b[?25h", true),
+        ("?25l twice", b"\x1b[?25l\x1b[?25l", false),
+    ] {
+        let four = four_visible(bytes);
+        println!("C10 {name}: mt {} rio {} wez {} qw {}", four.mt, four.rio, four.wez, four.qw);
+        assert!(!four.ours_alone(), "C10 {name}: three witnesses agree against us: {four:?}");
+        assert_eq!(four.mt, want, "C10 {name}: our own visibility is not what the row claims");
+    }
+
+    // The protocol route. `?25` is the mode the existing mode-reader control already flips,
+    // so this asserts the two routes give the same answer rather than re-establishing one.
+    for (name, bytes, want) in [
+        ("?25l", b"\x1b[?25l".as_slice(), ModeAnswer::Reset),
+        ("?25h", b"\x1b[?25h", ModeAnswer::Set),
+    ] {
+        let answers = mode_answers(bytes, 25, true);
+        assert_eq!(answers.mt, want, "C10 {name}: our DECRQM readback contradicts our state");
+        assert!(
+            !answers.ours_alone(),
+            "C10 {name}: both witnesses report a different DECRQM state than we do: {answers:?}"
+        );
+    }
+}
+
+/// **C11 DECSCUSR shape and C12 `?12` blink** — one test, because the engines do not agree on
+/// where the boundary between the two rows lies, and separating them would hide that.
+///
+/// The matrix says C11 is *"Six shapes; `0` yields `None` = user default"* and C12 a
+/// *"Tri-state `Option<bool>`"*. Measured, the four engines model this three different ways:
+/// we keep shape and rate apart and can say "unspecified" for both, rio keeps them apart but
+/// its rate is a plain `bool`, wezterm folds the rate into the shape, and qwertty does not
+/// model the rate at all.
+#[test]
+fn c11_c12_cursor_shape_and_blink_are_modelled_three_different_ways() {
+    for (name, bytes) in [
+        ("DECSCUSR 0 (user default)", b"\x1b[0 q".as_slice()),
+        ("DECSCUSR default (no param)", b"\x1b[ q"),
+        ("DECSCUSR 1 blinking block", b"\x1b[1 q"),
+        ("DECSCUSR 2 steady block", b"\x1b[2 q"),
+        ("DECSCUSR 3 blinking underline", b"\x1b[3 q"),
+        ("DECSCUSR 4 steady underline", b"\x1b[4 q"),
+        ("DECSCUSR 5 blinking bar", b"\x1b[5 q"),
+        ("DECSCUSR 6 steady bar", b"\x1b[6 q"),
+        ("DECSCUSR 7 (out of range)", b"\x1b[7 q"),
+    ] {
+        let shape = four_shape(bytes);
+        let blink = three_blink(bytes);
+        println!(
+            "C11/C12 {name}: shape mt {:?} rio {:?} wez {:?} qw {:?} | blink mt {:?} rio {:?} wez {:?}",
+            shape.mt, shape.rio, shape.wez, shape.qw, blink.mt, blink.rio, blink.wez
+        );
+        assert!(
+            !shape.ours_alone(),
+            "C11 {name}: three witnesses agree on a shape and we differ: {shape:?}"
+        );
+    }
+
+    // C12's own sequence is a *mode*, not a DECSCUSR parameter, and it has **exactly one
+    // witness**: wezterm does not model `?12` at all — it reads `Unspecified` whatever the
+    // mode does, because its only blink state is the one folded into `CursorShape`.
+    //
+    // That makes `Three::ours_alone` structurally blind here, and this is not a deduction:
+    // injecting `12 => {}` over `term.rs`'s `12 => t.cursor_blink = Some(set)` left the whole
+    // file **green — 104 passed, 0 failed** — while our `?12` setter did nothing at all. The
+    // rule requires `rio == wez`, and wezterm is pinned at `Unspecified`, so no conviction can
+    // ever form. METHOD §6, in the shape a positive control does not catch: the reader was
+    // not stuck, the *comparison* was.
+    //
+    // So the `?12` half is compared **against rio by name**, with the one-witness limitation
+    // stated, exactly as G7 and G11 are "wez only" in §3.1.
+    for (name, bytes, want) in [
+        ("?12h", b"\x1b[?12h".as_slice(), Blink::On),
+        ("?12l", b"\x1b[?12l", Blink::Off),
+        ("?12h after DECSCUSR 2", b"\x1b[2 q\x1b[?12h", Blink::On),
+    ] {
+        let blink = three_blink(bytes);
+        println!("C12 {name}: mt {:?} rio {:?} wez {:?} (one witness — wez cannot see ?12)", blink.mt, blink.rio, blink.wez);
+        assert_eq!(blink.mt, want, "C12 {name}: our own blink state did not follow the mode");
+        assert_eq!(
+            blink.mt, blink.rio,
+            "C12 {name}: our only witness for `?12` disagrees with us: {blink:?}"
+        );
+    }
+
+    // The half that *does* have two witnesses: a later DECSCUSR overrides an earlier `?12`.
+    let overridden = three_blink(b"\x1b[?12h\x1b[2 q");
+    println!("C12 DECSCUSR 2 after ?12h: mt {:?} rio {:?} wez {:?}", overridden.mt, overridden.rio, overridden.wez);
+    assert!(
+        overridden.unanimous() && overridden.mt == Blink::Off,
+        "all three engines let a later DECSCUSR win over an earlier `?12`: {overridden:?}"
+    );
+
+    // And the default, recorded rather than asserted as agreement: rio's plain `bool` cannot
+    // say "nothing has been asked for", so `mt Unspecified` against `rio Off` is a modelling
+    // difference and not a divergence.
+    let dflt = three_blink(b"");
+    println!("C12 default (modelling difference, not a divergence): mt {:?} rio {:?} wez {:?}", dflt.mt, dflt.rio, dflt.wez);
+    assert_eq!(dflt.mt, Blink::Unspecified, "our tri-state no longer starts unspecified");
+}
+
+// ------------------------------------------------ C13: the deferred wrap ---
+
+/// **C13 — deferred (pending) wrap as a distinct state.** The matrix names the cancellation
+/// set: *"`wrap_pending`; cancelled by C0, CR, tabs, absolute moves"*. That is a claim about
+/// **nine different sequences**, and the only way to see it from outside is to fill a row to
+/// its last column, apply one of them, print a character and ask where the character landed.
+///
+/// The neighbour this shares an edge with is **E11**, and R3-01 is three weeks old at most:
+/// `HT` at the deferred column used to destroy the pending character. `d1_ht_at_the_deferred_wrap_column`
+/// guards the HT case; this covers the rest of the set, on the same axis, so a future change
+/// to `wrap_pending` cannot pass by only satisfying HT.
+#[test]
+fn c13_the_deferred_wrap_cancellation_set() {
+    // 20 columns of `x` puts the cursor in the deferred state on every engine — established
+    // by `control_the_four_cursor_reader_sees_agreement_a_move_and_a_split`, which measured
+    // all four at (19, 0).
+    let fill: Vec<u8> = [b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize)].concat();
+    let case = |seq: &[u8]| -> Vec<u8> { [fill.as_slice(), seq, b"Z"].concat() };
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("nothing — the wrap happens", case(b"")),
+        ("CR cancels", case(b"\r")),
+        // BS is deliberately not here — it is the second of this session's two three-witness
+        // convictions and has its own test below.
+        ("HT cancels (R3-01's row)", case(b"\t")),
+        ("LF", case(b"\n")),
+        ("CUP is an absolute move", case(b"\x1b[1;20H")),
+        ("CHA is an absolute move", case(b"\x1b[20G")),
+        ("VPA is an absolute move", case(b"\x1b[1d")),
+        ("CUF is a relative move", case(b"\x1b[C")),
+        ("CUB is a relative move", case(b"\x1b[D")),
+        ("SGR does not cancel", case(b"\x1b[1m")),
+        ("EL right (E11's edge)", case(b"\x1b[K")),
+        ("ECH does not move the cursor", case(b"\x1b[X")),
+        ("RI", case(b"\x1bM")),
+    ];
+
+    let mut ours_alone = Vec::new();
+    for (name, bytes) in &cases {
+        let cursor = Four {
+            mt: our_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+            rio: rio_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+            wez: wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+            qw: qw_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+        };
+        let grid = four_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        println!(
+            "C13 {name}: where Z landed — mt {:?} rio {:?} wez {:?} qw {:?}\n     rows mt {:?} rio {:?} wez {:?} qw {:?}",
+            cursor.mt, cursor.rio, cursor.wez, cursor.qw, grid.mt[0], grid.rio[0], grid.wez[0], grid.qw[0]
+        );
+        // The grid is the axis that carries the claim: a cancelled deferred wrap means `Z`
+        // overwrote the last column, an honoured one means it opened row two. The cursor is
+        // printed alongside because wezterm's column can read `20`, which is a
+        // representation difference rather than a different landing place.
+        if grid.ours_alone() {
+            ours_alone.push(format!("C13 {name}\n      mt  {:?}\n      all {:?}", grid.mt, grid.rio));
+        } else if grid.witnesses_split() {
+            println!(
+                "C13 {name}: WITNESSES SPLIT\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
+                grid.rio, grid.wez, grid.qw
+            );
+        }
+    }
+    assert!(
+        ours_alone.is_empty(),
+        "C13: three independent witnesses agree against us in {} case(s):\n    {}",
+        ours_alone.len(),
+        ours_alone.join("\n    ")
+    );
+}
+
+/// **C13, the second three-witness conviction in this block: `BS` at the deferred-wrap
+/// column spends itself on the flag and does not move.**
+///
+/// Fill a 20-column row, then `BS`, then print `Z`. rio, wezterm and qwertty all put `Z` in
+/// **column 18**; `mt-core` puts it in **column 19**, overwriting the character the backspace
+/// was almost certainly aimed at correcting.
+///
+/// `term.rs:1807-1813` is the mechanism and it is explicit — `if t.wrap_pending { t.wrap_pending
+/// = false; } else if t.col > 0 { t.col -= 1; }` — the two branches are exclusive, so a
+/// backspace that finds the flag set never moves. xterm's `CursorBack` does both: it clears
+/// `do_wrap` *and* steps left, which is what all three witnesses implement.
+///
+/// **This is a deliberate, unit-tested choice, which is why it is filed rather than fixed
+/// here.** `term.rs:4449 backspace_over_a_pending_wrap_stays_on_the_row` asserts
+/// `"abcde\x08X"` → `"abcdX"` on a five-column screen. Whatever repairs this must invert that
+/// test in the same change (REMEDIATION §1.4) — the name suggests the concern was a backspace
+/// wrapping to the *previous row*, and no witness does that either, so the guarded property
+/// survives a fix.
+///
+/// Asserts the measured, wrong state deliberately — Pass 2's convention — so the gate stays
+/// green while the defect stands and this reddens the moment it is repaired. Filed as `R4b-02`.
+#[test]
+fn c13_backspace_at_the_deferred_wrap_column_does_not_step_back() {
+    let bytes: Vec<u8> =
+        [b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize), b"\x08", b"Z"].concat();
+    let grid = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+    println!(
+        "C13 BS at the deferred-wrap column —\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
+        grid.mt[0], grid.rio[0], grid.wez[0], grid.qw[0]
+    );
+
+    assert_eq!(
+        grid.mt[0], "xxxxxxxxxxxxxxxxxxxZ",
+        "mt-core no longer overwrites the last column after BS — if the backspace now steps \
+         back, this defect is fixed and this test is the one to invert, together with \
+         `term.rs`'s `backspace_over_a_pending_wrap_stays_on_the_row`"
+    );
+    for (name, row) in [("rio", &grid.rio[0]), ("wez", &grid.wez[0]), ("qw", &grid.qw[0])] {
+        assert_eq!(
+            row, "xxxxxxxxxxxxxxxxxxZx",
+            "{name} no longer steps back over a deferred wrap; the three-witness consensus \
+             this row rests on has changed and the verdict must be re-measured"
+        );
+    }
+    assert!(
+        grid.ours_alone(),
+        "the conviction has gone away without the code changing, which means the reader did: \
+         {grid:?}"
+    );
+
+    // One column short of the last is the control that keeps this specific: with no deferred
+    // wrap armed, our backspace steps back like everyone's, so the divergence is the flag's
+    // and not the backspace's.
+    let ordinary: Vec<u8> =
+        [b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize - 1), b"\x08", b"Z"].concat();
+    let plain = four_rows(&ordinary, SWEEP_COLS, SWEEP_ROWS);
+    println!("C13 BS one column short —\n    mt  {:?}\n    all {:?}", plain.mt[0], plain.rio[0]);
+    assert!(
+        plain.unanimous(),
+        "a backspace with no deferred wrap armed already disagrees, so the case above is not \
+         about the flag at all: {plain:?}"
+    );
+}
+
+// ------------------------------------------------------- F4: autowrap ---
+
+/// **F4 — DECAWM `?7`.** The matrix's note carries a second claim beyond the mode itself:
+/// *"wide chars refuse to straddle when off"*, which is the case R2x-05 already showed the
+/// witnesses split on at the **last column**, so it is measured here rather than assumed.
+#[test]
+fn f4_autowrap_off_pins_the_last_column() {
+    let fill = |n: usize| -> Vec<u8> { [b"\x1b[1;1H".as_slice(), &b"x".repeat(n)].concat() };
+
+    for (name, bytes) in [
+        ("?7l then overflow", [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize + 4)].concat()),
+        ("?7h then overflow", [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize + 4)].concat()),
+        ("?7l then ?7h mid-row", [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize), b"\x1b[?7hZ"].concat()),
+        ("?7h then ?7l mid-row", [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize), b"\x1b[?7lZ"].concat()),
+        ("?7l with a wide char at the last column", [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize - 1), "宽".as_bytes()].concat()),
+        ("?7h with a wide char at the last column", [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize - 1), "宽".as_bytes()].concat()),
+    ] {
+        let grid = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        println!(
+            "F4 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
+            grid.mt[0], grid.rio[0], grid.wez[0], grid.qw[0]
+        );
+        assert!(!grid.ours_alone(), "F4 {name}: three witnesses agree against us: {grid:?}");
+        if grid.witnesses_split() {
+            println!("F4 {name}: WITNESSES SPLIT — no consensus to be wrong about");
+        }
+    }
+
+    // The DECRQM half — `?7` is a mode, and a mode that is set but misreported is a defect a
+    // grid probe cannot see.
+    for (name, bytes, want) in
+        [("?7l", b"\x1b[?7l".as_slice(), ModeAnswer::Reset), ("?7h", b"\x1b[?7h", ModeAnswer::Set)]
+    {
+        let answers = mode_answers(bytes, 7, true);
+        println!("F4 {name} DECRQM: mt {:?} rio {:?} wez {:?}", answers.mt, answers.rio, answers.wez);
+        assert_eq!(answers.mt, want, "F4 {name}: our DECRQM readback contradicts the mode we set");
+        assert!(!answers.ours_alone(), "F4 {name}: both witnesses disagree with our readback: {answers:?}");
+    }
+}
+
+// ------------------------------- F7/F8/F9/F12: what is behind the viewport ---
+// **These four rows have two witnesses, not three, and the difference is load-bearing.**
+// qwertty is read through `dump_string`, which is text and cannot express either a per-row
+// wrap flag or the history/screen boundary — `search_symbols` over `crates/mt-oracle/tests`
+// finds no `qw_history` and no `qw_wraps`, in this file or in `oracle.rs`. So `Three` is the
+// container here and `Three::ours_alone` the rule, which REMEDIATION §1.9 warns can be
+// satisfied by two witnesses arriving at one answer along unrelated routes. Any conviction
+// below therefore has to say *why* rio and wezterm agree before it is filed as ours.
+//
+// The readers are ported from `oracle.rs` — `our_history`/`rio_history`/`wez_history` and
+// `our_wraps`/`rio_wraps`/`wez_wraps`, whose anchors the block for this session gave as
+// `:1659/:1691/:1721` and `:1998/:2010/:2029` and which are actually at `:1736/:1768/:1798`
+// and `:2075/:2087/:2106`. A separate test binary cannot import them (the same reason the
+// harness block at the top of this file is a copy), so they are reproduced with their
+// behaviour unchanged and their one deliberate narrowing intact: history is read one `char`
+// per column, so combining marks in scrollback are outside what this axis can say.
+
+/// Lines that have left the viewport, oldest first, one string per column.
+fn our_history_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
+    let range = term.line_range();
+    let history_end = range.end.saturating_sub(u64::from(term.rows()));
+    let mut chars = Vec::with_capacity(cols as usize);
+    let mut out = Vec::new();
+    for number in range.start..history_end {
+        let line = term
+            .absolute_line(number)
+            .expect("absolute_line answers over exactly the domain line_range names");
+        chars.clear();
+        line.write_chars(0, cols, &mut chars);
+        out.push(chars.iter().map(|&c| if c == '\0' { " ".to_string() } else { c.to_string() }).collect());
+    }
+    out
+}
+
+fn rio_history_of(term: &Crosswords<VoidListener>, cols: u16) -> Vec<Vec<String>> {
+    let history = term.grid.history_size();
+    (1..=history)
+        .rev()
+        .map(|back| {
+            let row = -(back as i32);
+            (0..cols).map(|col| rio_cell(term, col as usize, row)).collect()
+        })
+        .collect()
+}
+
+fn wez_history_of(term: &mut Terminal, cols: u16) -> Vec<Vec<String>> {
+    let screen = term.screen_mut();
+    // `get_cell` clamps a negative row to zero, so it cannot reach past the viewport at all;
+    // history is read by physical index instead, `0` being the oldest line still held.
+    let count = screen.scrollback_rows().saturating_sub(screen.physical_rows);
+    (0..count)
+        .map(|phys| {
+            let line = screen.line_mut(phys);
+            (0..cols)
+                .map(|col| match line.get_cell(col as usize) {
+                    Some(cell) if !cell.str().is_empty() => cell.str().to_string(),
+                    _ => " ".to_string(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// History on the three engines that model it, at a caller-chosen scrollback limit — the
+/// parameter exists for F8's control, which cannot be written against a constant.
+fn three_history_at(bytes: &[u8], limit: usize) -> Three<Vec<Vec<String>>> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.state.screen.set_scrollback_limit(limit);
+    mine.advance(bytes, 0);
+
+    let mut rio = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        limit,
+    );
+    Processor::default().advance(&mut rio, bytes);
+
+    let mut wez = Terminal::new(
+        TerminalSize {
+            rows: SWEEP_ROWS as usize,
+            cols: SWEEP_COLS as usize,
+            pixel_width: 0,
+            pixel_height: 0,
+            dpi: 0,
+        },
+        Arc::new(LimitedConfig(limit)),
+        "metalterm-oracle",
+        "0",
+        Box::new(Vec::new()),
+    );
+    wez.advance_bytes(bytes);
+
+    Three { mt: our_history_of(&mine, SWEEP_COLS), rio: rio_history_of(&rio, SWEEP_COLS), wez: wez_history_of(&mut wez, SWEEP_COLS) }
+}
+
+fn three_history(bytes: &[u8]) -> Three<Vec<Vec<String>>> {
+    three_history_at(bytes, DEFAULT_SCROLLBACK_LIMIT)
+}
+
+/// A wezterm configuration whose scrollback is a **parameter**. `OracleConfig` answers
+/// `DEFAULT_SCROLLBACK_LIMIT`, which is *our own constant*: a probe that fed overflow to three
+/// engines configured from one number and reported agreement would be measuring the number,
+/// not the eviction. F8's control needs to move it.
+#[derive(Debug)]
+struct LimitedConfig(usize);
+
+impl TerminalConfiguration for LimitedConfig {
+    fn scrollback_size(&self) -> usize {
+        self.0
+    }
+    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
+        wezterm_term::color::ColorPalette::default()
+    }
+}
+
+/// Per-line wrap flags — history first, oldest of it first, then the live rows. One `bool`
+/// per line, in the order the buffer holds them.
+fn three_wraps(bytes: &[u8]) -> Three<Vec<bool>> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mt = mine
+        .line_range()
+        .map(|number| {
+            mine.absolute_line(number)
+                .expect("absolute_line answers over exactly the domain line_range names")
+                .wrapped()
+        })
+        .collect();
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    let history = rio.grid.history_size() as i32;
+    // rio's flag is `WRAPLINE` on the row's **last cell**, kept there deliberately so it
+    // survives a clear-to-end-of-line; wezterm's is the `wrapped` attribute of the last cell
+    // the line actually holds; ours is a flag on the line itself.
+    let rio_flags = (-history..i32::from(SWEEP_ROWS))
+        .map(|row| rio.grid[Line(row)][Column(SWEEP_COLS as usize - 1)].wrapline())
+        .collect();
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    let screen = wez.screen_mut();
+    let wez_flags =
+        (0..screen.scrollback_rows()).map(|phys| screen.line_mut(phys).last_cell_was_wrapped()).collect();
+
+    Three { mt, rio: rio_flags, wez: wez_flags }
+}
+
+/// Twelve numbered lines on a six-row screen: six leave the viewport, and every one of them
+/// is distinguishable from every other, so "history holds the wrong lines" and "history holds
+/// them in the wrong order" are different failures rather than one blur.
+const LADDER: &[u8] = b"L01\r\nL02\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\nL09\r\nL10\r\nL11\r\nL12";
+
+fn text_of(rows: &[Vec<String>]) -> Vec<String> {
+    rows.iter().map(|r| r.concat().trim_end().to_string()).collect()
+}
+
+/// Positive control for the history reader — the `0 vs 0` failure METHOD §6 names, which on
+/// this axis would be three engines agreeing that scrollback is empty.
+#[test]
+fn control_the_history_reader_sees_lines_leave_the_viewport() {
+    let none = three_history(b"L01\r\nL02");
+    for (name, rows) in [("mt", &none.mt), ("rio", &none.rio), ("wez", &none.wez)] {
+        assert!(rows.is_empty(), "{name}: history is not empty on a screen nothing has left: {rows:?}");
+    }
+
+    let some = three_history(LADDER);
+    for (name, rows) in [("mt", &some.mt), ("rio", &some.rio), ("wez", &some.wez)] {
+        assert!(!rows.is_empty(), "{name}: nothing reached history after twelve lines on six rows");
+        assert_eq!(
+            text_of(rows)[0],
+            "L01",
+            "{name}: the oldest line in history is not the first line written — the reader is \
+             either ordered backwards or reading the wrong region: {:?}",
+            text_of(rows)
+        );
+    }
+}
+
+/// Positive control for the wrap reader: it must be able to say **both** `true` and `false`,
+/// on every engine, for lines in the same buffer.
+#[test]
+fn control_the_wrap_reader_can_say_wrapped_and_not() {
+    // One line long enough to wrap, then one that is not.
+    let bytes: Vec<u8> = [&b"w".repeat(SWEEP_COLS as usize + 4)[..], b"\r\nshort"].concat();
+    let three = three_wraps(&bytes);
+    for (name, flags) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
+        assert!(flags.iter().any(|&f| f), "{name}: the wrap reader never says true: {flags:?}");
+        assert!(flags.iter().any(|&f| !f), "{name}: the wrap reader never says false: {flags:?}");
+    }
+    println!("control wrap flags: mt {:?} rio {:?} wez {:?}", three.mt, three.rio, three.wez);
+}
+
+/// **F7 — scrollback history.** What scrolled off is reached by a different code path from
+/// the live grid: a line is written on screen and *moved* into history afterwards, so a
+/// divergence in the move is invisible to every viewport comparison however green it is.
+#[test]
+fn f7_what_scrolled_off_is_the_same_on_three_engines() {
+    for (name, bytes) in [
+        ("a plain ladder", LADDER.to_vec()),
+        ("a ladder inside a scroll region", [b"\x1b[2;5r".as_slice(), LADDER].concat()),
+        ("SU pushes rows into history", [LADDER, b"\x1b[10S"].concat()),
+        ("a wrapped line crossing the boundary", [&b"w".repeat(SWEEP_COLS as usize * 3)[..], b"\r\n", LADDER].concat()),
+        ("erase in display does not rewrite history", [LADDER, b"\x1b[2J"].concat()),
+    ] {
+        let three = three_history(&bytes);
+        println!(
+            "F7 {name}: mt {:?}\n        rio {:?}\n        wez {:?}",
+            text_of(&three.mt),
+            text_of(&three.rio),
+            text_of(&three.wez)
+        );
+        if three.ours_alone() {
+            panic!(
+                "F7 {name}: both witnesses agree on history and we differ.\n  mt  {:?}\n  both {:?}",
+                text_of(&three.mt),
+                text_of(&three.rio)
+            );
+        }
+        if three.witnesses_split() {
+            println!("F7 {name}: WITNESSES SPLIT — no consensus to be wrong about");
+        }
+    }
+}
+
+/// **F8 — the scrollback limit.** The row the frozen matrix backs with nothing but the name
+/// of our own constant (`DEFAULT_SCROLLBACK_LIMIT`), and the one place in this block where a
+/// naive probe measures itself: all three engines are *configured by this harness*, and until
+/// this session all three were configured from that same constant. Feeding overflow to three
+/// engines told to hold N lines and reporting "they all hold N" is not evidence about
+/// eviction.
+///
+/// So the limit is a parameter here, the control below moves it, and what is compared is
+/// **which** lines survive — the newest N — not how many.
+#[test]
+fn f8_the_scrollback_limit_evicts_the_oldest_lines_first() {
+    for limit in [2usize, 4, 6] {
+        let three = three_history_at(LADDER, limit);
+        let seen = (text_of(&three.mt), text_of(&three.rio), text_of(&three.wez));
+        println!("F8 limit {limit}: mt {:?} rio {:?} wez {:?}", seen.0, seen.1, seen.2);
+
+        assert!(
+            three.mt.len() <= limit,
+            "our history holds {} lines at a limit of {limit}",
+            three.mt.len()
+        );
+        // Six lines leave a six-row screen after twelve are written, so at limits below six
+        // the oldest must have been evicted and the survivors must be the newest ones.
+        let ours = seen.0.clone();
+        assert_eq!(
+            ours.len(),
+            limit.min(6),
+            "our history length at limit {limit} is not what eviction predicts: {ours:?}"
+        );
+        let expected: Vec<String> =
+            (0..limit.min(6)).map(|i| format!("L{:02}", 6 - limit.min(6) + i + 1)).collect();
+        assert_eq!(ours, expected, "we did not keep the newest {limit} lines");
+
+        if three.ours_alone() {
+            panic!("F8 limit {limit}: both witnesses agree and we differ: {seen:?}");
+        }
+    }
+}
+
+/// F8's positive control, and the one this row could not do without: the limit must be a
+/// **knob the reader can see turning** on every engine. Two different limits that read back
+/// identically would mean the harness is measuring its own constant.
+#[test]
+fn control_the_scrollback_limit_is_a_knob_and_not_a_constant() {
+    let tight = three_history_at(LADDER, 2);
+    let loose = three_history_at(LADDER, 6);
+    for (name, a, b) in [
+        ("mt", &tight.mt, &loose.mt),
+        ("rio", &tight.rio, &loose.rio),
+        ("wez", &tight.wez, &loose.wez),
+    ] {
+        assert_ne!(
+            a.len(),
+            b.len(),
+            "{name}: history is the same length at limits 2 and 6, so the limit this probe \
+             sets is not the limit the engine uses — every F8 reading is of the harness"
+        );
+    }
+    println!(
+        "control limits 2 vs 6: mt {} vs {} · rio {} vs {} · wez {} vs {}",
+        tight.mt.len(), loose.mt.len(), tight.rio.len(), loose.rio.len(), tight.wez.len(), loose.wez.len()
+    );
+}
+
+/// **F9 — viewport scroll and absolute line addressing.** The comparable core of a row whose
+/// name is half a renderer concern: the buffer's **total extent** and the mapping from an
+/// absolute position to a line. Ours is `line_range()` + `absolute_line()`, rio's is
+/// `history_size()` + negative `Line` indices, wezterm's is `scrollback_rows()` + physical
+/// indices; the three spell it differently and must agree about what is in the buffer and in
+/// what order.
+#[test]
+fn f9_the_buffer_extent_and_ordering_agree_across_engines() {
+    for (name, bytes) in [
+        ("twelve lines on six rows", LADDER.to_vec()),
+        ("a scroll region feeding history", [b"\x1b[1;3r".as_slice(), LADDER].concat()),
+        ("SU beyond the screen", [LADDER, b"\x1b[99S"].concat()),
+        ("RIS empties the viewport", [LADDER, b"\x1bc"].concat()),
+    ] {
+        let three = three_history(&bytes);
+        let lens = (three.mt.len(), three.rio.len(), three.wez.len());
+        println!("F9 {name}: history extent mt {} rio {} wez {}", lens.0, lens.1, lens.2);
+
+        // Extent first — a reader that agrees on contents but not on how much there is has
+        // not agreed about the buffer.
+        if lens.1 == lens.2 && lens.0 != lens.1 {
+            println!(
+                "F9 {name}: EXTENT DIVERGES — mt {} against both witnesses at {}\n  mt  {:?}\n  rio {:?}\n  wez {:?}",
+                lens.0, lens.1, text_of(&three.mt), text_of(&three.rio), text_of(&three.wez)
+            );
+        }
+        // Then ordering, over the overlap the three do share.
+        let n = lens.0.min(lens.1).min(lens.2);
+        let (mt, rio, wez) = (text_of(&three.mt), text_of(&three.rio), text_of(&three.wez));
+        let window = Three {
+            mt: mt[mt.len() - n..].to_vec(),
+            rio: rio[rio.len() - n..].to_vec(),
+            wez: wez[wez.len() - n..].to_vec(),
+        };
+        assert!(
+            !window.ours_alone(),
+            "F9 {name}: over the newest {n} lines both witnesses agree and we differ: {window:?}"
+        );
+    }
+}
+
+/// **F12 — the per-row wrap flag, and the first independent look at code that is three days
+/// old.** R3c closed `R2x-02` and `R2x-06` by deriving the flag from the row's last column
+/// instead of maintaining it by hand. Nothing outside R3c's own tests has looked at that
+/// representation since.
+///
+/// The axis matters beyond its size: two engines can hold identical characters and still
+/// disagree about where a logical line begins, and when they do a resize rewraps the wrong
+/// lines together, a copy puts a newline mid-sentence, and a search for a phrase straddling a
+/// wrap finds nothing.
+#[test]
+fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
+    let wide = "宽".as_bytes();
+    let mut divergent = Vec::new();
+    for (name, bytes) in [
+        ("one wrapped line", b"w".repeat(SWEEP_COLS as usize + 4)),
+        ("exactly one full row", b"w".repeat(SWEEP_COLS as usize)),
+        ("a full row then an explicit newline", [&b"w".repeat(SWEEP_COLS as usize)[..], b"\r\n"].concat()),
+        ("three rows of one logical line", b"w".repeat(SWEEP_COLS as usize * 3)),
+        ("a wrapped line pushed into history", [&b"w".repeat(SWEEP_COLS as usize * 2)[..], b"\r\n", LADDER].concat()),
+        // The case R3c's change is *about*: the flag now comes from the last column, so
+        // erasing or overwriting that column is where a derived flag and a maintained one
+        // part company.
+        ("the last column erased after wrapping", [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;20H\x1b[X"].concat()),
+        ("the last column overwritten after wrapping", [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;20H "].concat()),
+        ("EL to end of line on the wrapped row", [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;10H\x1b[K"].concat()),
+        ("a wide char wrapping the row", [&b"w".repeat(SWEEP_COLS as usize - 1)[..], wide].concat()),
+        ("autowrap off, no flag", [b"\x1b[?7l".as_slice(), &b"w".repeat(SWEEP_COLS as usize + 4)].concat()),
+    ] {
+        let three = three_wraps(&bytes);
+        println!("F12 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}", three.mt, three.rio, three.wez);
+        if three.ours_alone() && name != "the last column overwritten after wrapping" {
+            divergent.push(format!("F12 {name}\n      mt   {:?}\n      both {:?}", three.mt, three.rio));
+        }
+        if three.witnesses_split() {
+            println!("F12 {name}: WITNESSES SPLIT — no consensus to be wrong about");
+        }
+    }
+    assert!(
+        divergent.is_empty(),
+        "F12: both witnesses agree against us in {} case(s) beyond the one already \
+         characterised below:\n    {}",
+        divergent.len(),
+        divergent.join("\n    ")
+    );
+}
+
+/// **F12's one divergence, and the mechanism question REMEDIATION §1.9 demands before it can
+/// be called a defect of ours.**
+///
+/// Wrap a row, then **print a space over its last column**. rio and wezterm drop the row's
+/// continuation flag; we keep it. The neighbouring case — *erasing* that column with `ECH` —
+/// is unanimous: all three drop it.
+///
+/// **Why do the two witnesses agree? One mechanism, not two.** Both store the continuation
+/// *in the last cell* — rio as `WRAPLINE` on the row's final `Square`, wezterm as the
+/// `wrapped` attribute of the last cell the line holds — so **any** write to that cell
+/// destroys the flag as a side effect, whether the write meant to say anything about wrapping
+/// or not. They do not agree because they independently decided that overwriting a column
+/// ends a logical line; they agree because they made the same storage choice. That is a
+/// shared representation artifact, and §1.9 exists precisely so this is written down rather
+/// than filed as two votes.
+///
+/// **We are still the minority**, so §1.9's narrow escape hatch — "only when we hold the
+/// majority reading" — does not apply and this is not dismissed as a coincidence. `mt-core`
+/// keeps the continuation in a side table (`wrap_col`, `screen.rs:1077-1088`) which an
+/// *erase* clears by range (`:2317-2324`, R3c's own change, and the comment there says the
+/// range rule was chosen because "their flag is a cell, and an erase that reaches that cell
+/// replaces it") but which an ordinary print does not touch.
+///
+/// So this row is **filed, not decided** — `R4b-03`. The two readings are not obviously
+/// ranked: ours preserves the fact that the text below is still a continuation, theirs falls
+/// out of where they put the bit. What is certainly true is that our own two paths disagree
+/// with each other — erase clears, print does not — and that asymmetry is the part that wants
+/// an owner. Asserts the measured state so it reddens if either side moves.
+#[test]
+fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
+    let wrapped: Vec<u8> = b"w".repeat(SWEEP_COLS as usize + 2);
+
+    let overwritten = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H "].concat());
+    println!(
+        "F12 print a space over the last column: mt {:?} rio {:?} wez {:?}",
+        overwritten.mt, overwritten.rio, overwritten.wez
+    );
+    assert!(overwritten.mt[0], "we no longer keep the continuation over an overwrite");
+    assert!(!overwritten.rio[0] && !overwritten.wez[0], "a witness now keeps it too — re-measure");
+
+    // The neighbour that makes the asymmetry visible: same column, erased instead of printed.
+    let erased = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H\x1b[X"].concat());
+    println!(
+        "F12 erase the same column:              mt {:?} rio {:?} wez {:?}",
+        erased.mt, erased.rio, erased.wez
+    );
+    assert!(
+        !erased.mt[0] && !erased.rio[0] && !erased.wez[0],
+        "the erase case is no longer unanimous, which changes what the print case means: {erased:?}"
+    );
+    assert_ne!(
+        overwritten.mt[0], erased.mt[0],
+        "our two paths now agree with each other, so the asymmetry this row was filed for is \
+         gone and `R4b-03` should be closed"
     );
 }
