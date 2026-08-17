@@ -369,7 +369,11 @@ fn run(step: &Step) -> Result<Outcome, String> {
     Ok(Outcome { name: step.name, code, counts, skips, log })
 }
 
-pub fn gate(args: &[String]) -> Result<(), String> {
+/// `Ok(false)` — a clean run, exit 0. `Ok(true)` — PARTIAL, exit 2 (§ `main.rs`). `Err` —
+/// FAILED or INCOMPLETE, exit 1. Three verdicts need three exit codes: GAT-04 measured a
+/// PARTIAL run exiting 0, the same `$?` as green, which is why the caller cannot fold this
+/// back into a plain `Result<(), String>`.
+pub fn gate(args: &[String]) -> Result<bool, String> {
     let mut waived: Vec<Waiver> = Vec::new();
     let mut wanted: Vec<&str> = Vec::new();
     let mut it = args.iter();
@@ -380,7 +384,7 @@ pub fn gate(args: &[String]) -> Result<(), String> {
                     println!("{:<14} {:<12} {}", s.name, caps(s.needs), s.what);
                     println!("{:>14} $ {}", "", s.cmd);
                 }
-                return Ok(());
+                return Ok(false);
             }
             "--waive" => {
                 let v = it.next().ok_or("--waive wants a comma-separated list")?;
@@ -442,7 +446,7 @@ fn caps(caps: &[Cap]) -> String {
     caps.iter().map(|c| c.name()).collect::<Vec<_>>().join(",")
 }
 
-fn report(outcomes: &[Outcome], waived: &[Waiver]) -> Result<(), String> {
+fn report(outcomes: &[Outcome], waived: &[Waiver]) -> Result<bool, String> {
     let mut summary = String::new();
     let _ = writeln!(summary, "\n\x1b[1m════ gate ════\x1b[0m\n");
     let _ = writeln!(
@@ -533,7 +537,10 @@ fn report(outcomes: &[Outcome], waived: &[Waiver]) -> Result<(), String> {
     } else if any_unwaived {
         Err("tests were skipped that nothing waived — see the list above".into())
     } else {
-        Ok(())
+        // `any_waived` is set exactly when some step's own verdict was PARTIAL — the two
+        // branches above already claimed FAILED and INCOMPLETE, so what remains is
+        // either PARTIAL (a waived skip is present) or a clean pass.
+        Ok(any_waived)
     }
 }
 
@@ -644,5 +651,43 @@ mod tests {
         assert_eq!((c.bespoke_passed, c.bespoke_failed, c.bespoke_skipped), (47, 0, 15));
         tally_bespoke("something, else, entirely", &mut c);
         assert_eq!(c.bespoke_passed, 47, "a line that is not a summary must not tally");
+    }
+
+    fn outcome(name: &'static str, code: i32, failed: u32, skips: Vec<(Cap, &str, u32)>) -> Outcome {
+        Outcome {
+            name,
+            code,
+            counts: Counts { ran: 1, failed, ..Default::default() },
+            skips: skips.into_iter().map(|(c, r, n)| (c, r.to_string(), n)).collect(),
+            log: PathBuf::new(),
+        }
+    }
+
+    /// R1-19 / GAT-04: a PARTIAL run and a clean run must not collapse onto the same
+    /// caller-visible value. Before this, `report`'s `Ok(())` erased the distinction and
+    /// `main.rs` mapped both to exit 0 — the same `$?` as a run with no skips at all.
+    #[test]
+    fn a_waived_skip_reports_true_a_clean_run_reports_false() {
+        let clean = outcome("seam", 0, 0, vec![]);
+        assert_eq!(report(&[clean], &[]), Ok(false), "nothing skipped must report false (exit 0)");
+
+        let skipped = outcome("model", 0, 0, vec![(Cap::OtherShell, "no fish", 1)]);
+        let waiver = [Waiver { step: None, cap: Cap::OtherShell }];
+        assert_eq!(
+            report(&[skipped], &waiver),
+            Ok(true),
+            "a waived skip must report true (exit 2) — distinct from both false and Err"
+        );
+    }
+
+    /// The other two verdicts stay errors — only PARTIAL needed a new code. An unwaived
+    /// skip is INCOMPLETE; a failing step is FAILED. Neither may collapse into `Ok(true)`.
+    #[test]
+    fn an_unwaived_skip_or_a_failed_step_still_errs() {
+        let unwaived = outcome("model", 0, 0, vec![(Cap::Gpu, "no Metal device", 1)]);
+        assert!(report(&[unwaived], &[]).is_err(), "an undeclared skip must fail the gate");
+
+        let failed = outcome("model", 0, 1, vec![]);
+        assert!(report(&[failed], &[]).is_err(), "a failing step must fail the gate");
     }
 }

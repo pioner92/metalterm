@@ -43,4 +43,13 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 echo "pre-push: running the full gate. --no-verify skips it; MT_SKIP_GATE=1 says so louder."
-exec cargo xtask gate --waive model:other-shell
+# Not `exec`: exit 2 is PARTIAL (a declared, waived gap — this hook's whole reason to name
+# `--waive model:other-shell`) and must not block the push, only 1 (FAILED/INCOMPLETE)
+# should. `|| code=$?` keeps `set -e` from firing on the command itself.
+cargo xtask gate --waive model:other-shell || code=$?
+code=${code:-0}
+if [ "$code" -eq 2 ]; then
+    echo "pre-push: gate is PARTIAL (declared gaps only, see above) — pushing anyway" >&2
+    exit 0
+fi
+exit "$code"

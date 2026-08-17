@@ -88,7 +88,17 @@ jobs:
             .
             crates/mt-oracle
       - name: gate — seam, model, app, oracle
-        run: cargo xtask gate seam model app oracle --waive model:other-shell
+        # R1-19: the gate now exits 2 for PARTIAL, distinct from 0 (clean) and 1
+        # (FAILED/INCOMPLETE) — before, a PARTIAL run exited 0, the same $? as green. This
+        # job's own waiver is what produces PARTIAL here (the `no fish` skip), so 2 is the
+        # expected outcome on this runner and must stay green; only 1 should fail the step.
+        run: |
+          cargo xtask gate seam model app oracle --waive model:other-shell || code=$?
+          code=${code:-0}
+          if [ "$code" -eq 0 ] || [ "$code" -eq 2 ]; then
+            exit 0
+          fi
+          exit "$code"
 
   # Metal and AppKit. Split off because whether a hosted runner can do this is exactly the
   # thing that could not be checked from here. Left un-waived on purpose: if the runner

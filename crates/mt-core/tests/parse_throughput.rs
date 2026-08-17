@@ -174,6 +174,39 @@ fn require_release() {
     );
 }
 
+/// THR-01: tier A, and until this test existed nothing asserted it. `COLS`, `ROWS`, `LINES`,
+/// `CHUNK` and `RUNS` all together are the "recorded conditions" every MB/s figure in this
+/// file and in `REPAIR.md`/`BACKLOG.md` is a reading *under* — change any one silently and
+/// the numbers keep printing, just about a different stand. Injecting all five at once
+/// (`COLS`→100, `ROWS`→25, `LINES`→5 000, `RUNS`→1) left the measurement tests themselves
+/// green (`3 passed; 0 failed`, just 43% faster numbers) because none of them reads its own
+/// constants back. Runs with a plain `cargo test` — no `--release` needed, nothing timed.
+#[test]
+fn the_stand_keeps_the_conditions_the_recorded_numbers_were_taken_under() {
+    assert_eq!(
+        (COLS, ROWS, LINES, CHUNK, RUNS),
+        (200, 50, 20_000, 64 * 1024, 5),
+        "the parse stand's conditions moved — every MB/s figure taken under the old ones is \
+         no longer comparable to a fresh run; re-measure (R2) before trusting either"
+    );
+
+    let stream = build_output();
+    assert_eq!(
+        stream.len(),
+        1_135_000,
+        "the corpus byte length drifted — ORT-05's cross-check in mt-oracle reads this same \
+         number"
+    );
+    let lines = stream.iter().filter(|&&b| b == b'\n').count();
+    assert_eq!(
+        lines,
+        25_000,
+        "20 000 LINES (records) is 25 000 line feeds, not 20 000 lines: `build_output` \
+         emits one \\r\\n for seven of its eight per-record shapes and THREE for case 3 \
+         (the ' | ' / source line / caret triplet) — 20000 * (7*1 + 1*3) / 8 = 25000"
+    );
+}
+
 #[test]
 #[ignore = "measurement: run with --release, see this file's header"]
 fn parser_throughput() {
@@ -181,7 +214,11 @@ fn parser_throughput() {
     let _stand = STAND.lock().unwrap_or_else(|e| e.into_inner());
 
     let stream = build_output();
-    println!("corpus {} bytes over {LINES} lines, grid {COLS}x{ROWS}", stream.len());
+    // Not `{LINES}`: that is the record count, and `build_output` emits three `\r\n` for
+    // one shape in eight — 20 000 records is 25 000 lines, and the banner said 20 000 for
+    // long enough that THR-01 found no assertion anywhere catching the gap (25% under).
+    let lines = stream.iter().filter(|&&b| b == b'\n').count();
+    println!("corpus {} bytes over {lines} lines, grid {COLS}x{ROWS}", stream.len());
 
     let whole = best_of(|| {
         let mut term = Term::new(COLS, ROWS);
@@ -240,6 +277,38 @@ fn where_the_time_goes() {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&feeds, 0);
     });
+    // THR-09: nothing guarded the `STAND` mutex itself. `ALLOCS` is a process-global
+    // counter, and without serialisation a sibling timing test running concurrently in the
+    // same binary is counted too — measured, a deterministic count went to 10227–10922, a
+    // 500x error, while every run still printed `test result: ok`. Not asserted against a
+    // fixed number: that count moved between two sessions on this same machine class (21
+    // recorded, 22 measured fresh here) without any change to `STAND`, so an exact
+    // equality would go red on a future toolchain or CPU for reasons unrelated to the
+    // mutex — precisely the false red REMEDIATION exists to avoid. The invariant that
+    // actually holds is determinism *under no contention*: the same section run twice back
+    // to back allocates identically, and a 500x-scale corruption cannot land on the same
+    // wrong number twice by chance, so two equal reads plus a loose ceiling is a stronger,
+    // more portable signal than pinning today's exact count. This assertion is the guard:
+    // it only catches a removed mutex when these `#[ignore]`d tests run TOGETHER at the
+    // default thread count (the file's own header names that as the normal invocation); it
+    // is blind under `--test-threads=1`, which serialises the binary by construction and
+    // proves nothing about `STAND`.
+    let feed_allocations_repeat = allocations_of(|| {
+        let mut term = Term::new(COLS, ROWS);
+        term.advance(&feeds, 0);
+    });
+    assert_eq!(
+        feed_allocations, feed_allocations_repeat,
+        "the feeds-only allocation count is not even deterministic against itself, back to \
+         back in the same test — a sibling timing test is very likely running concurrently \
+         because something removed the STAND lock (THR-09)"
+    );
+    assert!(
+        feed_allocations < 100,
+        "feeds-only allocations ({feed_allocations}) are an order of magnitude above any \
+         plausible reading for this corpus — the STAND lock looks removed (THR-09), \
+         contaminating this count with a sibling test's allocations"
+    );
 
     // Printing alone: every escape and control byte stripped, so the same characters are
     // written but the screen only scrolls when a 200-column row fills. Those wraps are still

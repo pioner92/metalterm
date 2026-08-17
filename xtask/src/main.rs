@@ -32,12 +32,31 @@ fn main() -> ExitCode {
     let task = env::args().nth(1).unwrap_or_default();
     let release = env::args().any(|a| a == "--release");
 
+    // `gate` gets its own arm: it is the one task whose verdict has three states, not two,
+    // and folding PARTIAL into the same `Ok(())` the others use is exactly what made GAT-04
+    // a live hole — a PARTIAL run and a clean run shared one exit code.
+    if task == "gate" {
+        return match gate::gate(&env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(false) => ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!(
+                    "xtask: gate exit 2 — PARTIAL, distinct from 0 (clean) and 1 (FAILED / \
+                     INCOMPLETE). See the verdict above for what did not run."
+                );
+                ExitCode::from(2)
+            }
+            Err(e) => {
+                eprintln!("xtask: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let result = match task.as_str() {
         "bundle" => bundle(release).map(|_| ()),
         "run" => bundle(release).and_then(|app| launch(&app)),
         "release" => cut_release(),
         "appcast" => appcast(),
-        "gate" => gate::gate(&env::args().skip(2).collect::<Vec<_>>()),
         _ => {
             eprintln!("usage: cargo xtask <bundle|run|release|appcast|gate> [--release]");
             eprintln!("       cargo xtask gate --list");

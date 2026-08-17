@@ -3673,6 +3673,40 @@ mod osc_and_mouse_tests {
         );
     }
 
+    /// GPU-19: the test above never calls `take_dirty_rows_into`, so `rows_damaged` and a
+    /// naive *currently-dirty-row* count are numerically identical across its whole
+    /// scenario — an injection replacing the cumulative counter with
+    /// `self.dirty.iter().filter(|d| **d).count()` left it green. `take_dirty_rows_into`
+    /// (`screen.rs`) does `dirty.fill(false)` and leaves `self.counters` untouched, so
+    /// re-dirtying a row after it has been taken is where the two readings split: the
+    /// transition count keeps climbing, a dirty-row count resets to what is dirty *now*.
+    #[test]
+    fn damage_counts_transitions_across_a_take_not_the_rows_dirty_right_now() {
+        let mut t = term(8, 3);
+        t.state.screen.begin_batch();
+        feed(&mut t, "ab");
+        assert_eq!(
+            t.state.screen.counters().rows_damaged,
+            1,
+            "one row went from clean to dirty"
+        );
+
+        let mut taken = Vec::new();
+        t.state.screen.take_dirty_rows_into(&mut taken);
+        assert_eq!(taken, vec![0], "row 0 was the one damaged");
+        // Nothing is dirty right now — a reader counting the `dirty` bitmap directly
+        // would read 0 here, same as `rows_damaged` before anything happened at all.
+
+        feed(&mut t, "\rcd");
+        assert_eq!(
+            t.state.screen.counters().rows_damaged,
+            2,
+            "rows_damaged must count the SECOND clean-to-dirty transition on row 0, not \
+             collapse to the 1 row that is dirty right now — a reader over `self.dirty` \
+             cannot see the take that happened in between"
+        );
+    }
+
     /// B5: a row a scroll exposes carries the pen, so it is underlined across its width.
     ///
     /// Both reference engines do this and we did not — 15096 cells over 2000 seeds, visible

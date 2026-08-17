@@ -8974,6 +8974,46 @@ mod tests {
         );
     }
 
+    /// GPU-08 / DRF-13: the test above checks the *ingredients* `chrome_wanted` reads —
+    /// `dock_can_render` false, `expects_edit_line` true — and never calls `chrome_wanted`
+    /// itself, so a change that keys the reservation off `dock_can_render` alone (reserve
+    /// on arrival, not on the report that is coming) left it green. This one calls the
+    /// function under test and fails rather than skips once the precondition holds, so a
+    /// regression reddens here instead of passing quietly a second time.
+    #[test]
+    fn chrome_wanted_reserves_the_dock_for_a_report_that_is_coming_not_only_one_that_arrived() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1600.0, 1000.0, 2.0);
+
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        if !session.expects_edit_line() {
+            eprintln!("not zsh, so no report is ever coming; this scenario cannot arise; skipping");
+            return;
+        }
+        assert!(
+            !dock_can_render(&session),
+            "precondition: nothing to draw in the dock yet — rerun, the window this checks \
+             is the first few milliseconds"
+        );
+
+        renderer.session = Some(session);
+        assert!(
+            renderer.chrome_wanted().dock,
+            "chrome_wanted must reserve the band for a report that is COMING, not only one \
+             that has already arrived — this is the call GPU-08's guard never made"
+        );
+    }
+
     #[test]
     fn a_multiline_report_never_flattens_into_the_single_row_dock() {
         let Ok(mut session) = mt_core::Session::spawn(WinSize {

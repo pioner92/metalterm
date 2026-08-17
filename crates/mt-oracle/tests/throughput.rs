@@ -75,9 +75,16 @@ const SCROLLBACK_BYTES_GHOSTTY: usize = 20 * 1024 * 1024;
 
 /// Byte-for-byte the corpus of `mt-core/tests/parse_throughput.rs`.
 ///
-/// Copied rather than shared: `mt-core` exports no test fixtures, and a copy that drifts is
-/// caught by `the_corpus_is_the_one_mt_cores_stand_uses` below, which checks the length and
-/// the line count the other file prints.
+/// Copied rather than shared: `mt-core` exports no test fixtures, and `mt-oracle` is
+/// deliberately its own workspace (`Cargo.toml:6`), so it cannot `use` mt-core's test-only
+/// generator even if one were exported. Two different guards below, and ORT-05 is the
+/// reason there are two: `the_corpus_is_the_one_mt_cores_stand_uses` checks this copy's own
+/// length and line count against two hardcoded integers — it cannot see drift that
+/// *originates* in mt-core's copy, because it never reads mt-core's file at all.
+/// `the_corpus_matches_mt_cores_generator_byte_for_byte_not_just_in_length` is the one that
+/// does: it reads `../mt-core/tests/parse_throughput.rs` off disk (filesystem access inside
+/// one git checkout, not a Cargo dependency — the workspace separation is unaffected) and
+/// compares `build_output`'s source text between the two copies.
 fn build_output() -> Vec<u8> {
     let mut out = Vec::with_capacity(2 << 20);
     for i in 0..LINES {
@@ -270,6 +277,66 @@ fn the_corpus_is_the_one_mt_cores_stand_uses() {
         25_000,
         "line feeds"
     );
+}
+
+/// ORT-05: the length/line-count guard above is blind to a length-preserving change (a
+/// swap like `41/97` → `42/97` moves no byte count) and, being local to this file, is blind
+/// to any drift originating in mt-core's copy at all — measured, the same +2500-byte change
+/// applied to `mt-core/tests/parse_throughput.rs` left it green while the two corpora
+/// demonstrably diverged. This compares `build_output`'s actual source text between the two
+/// copies, so both gaps close: content, not just length, and the *other* file, not just
+/// this one's echo of it.
+#[test]
+fn the_corpus_matches_mt_cores_generator_byte_for_byte_not_just_in_length() {
+    let ours = extract_fn_body(include_str!("throughput.rs"), "build_output");
+    // `find` takes the FIRST `fn build_output(` in the file, which is correct today (the
+    // definition is the only occurrence) but silent if a later comment ever adds a second
+    // one before it — pin the extraction against a byte the real body must contain, so a
+    // wrong span is caught here rather than passing on truncated or unrelated text.
+    assert!(
+        ours.contains("41/97"),
+        "extracted the wrong span for `build_output` in this file — got: {ours:?}"
+    );
+    let their_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../mt-core/tests/parse_throughput.rs");
+    let their_src = std::fs::read_to_string(&their_path)
+        .unwrap_or_else(|e| panic!("{}: {e}", their_path.display()));
+    let theirs = extract_fn_body(&their_src, "build_output");
+    assert!(
+        theirs.contains("41/97"),
+        "extracted the wrong span for `build_output` in mt-core's copy — got: {theirs:?}"
+    );
+    assert_eq!(
+        ours, theirs,
+        "build_output's source text drifted between the two copies — length and line count \
+         can both still match a corpus that no longer means the same bytes"
+    );
+}
+
+/// The body of `fn {name}(...) { ... }`, by brace depth rather than a fixed line count — the
+/// two copies are allowed to wrap differently, only the content between the outermost braces
+/// has to agree.
+fn extract_fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let needle = format!("fn {name}(");
+    let start = src.find(&needle).unwrap_or_else(|| panic!("no `{needle}` in source"));
+    let body_start = src[start..]
+        .find('{')
+        .map(|i| start + i)
+        .unwrap_or_else(|| panic!("`{needle}` has no body"));
+    let mut depth = 0i32;
+    for (i, c) in src[body_start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[body_start..body_start + i + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{needle}`'s body never closes its braces");
 }
 
 #[test]

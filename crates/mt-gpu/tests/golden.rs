@@ -1112,12 +1112,16 @@ fn underline_draws_a_rule_under_the_glyph() {
         lined_total > plain_total,
         "underline added no ink at all: {lined_total} vs {plain_total}"
     );
-    // **A reader that sees nothing is not a disagreement, and this one goes blind on a
-    // hosted CI runner.** `band_ink` indexes the pixel buffer with `layout`'s point
-    // coordinates, so the band it samples only lands on the cell at the scale the harness
-    // was calibrated at; the GitHub runner draws at 1x where this machine draws at 2x, and
-    // both readings come back `0`. The assertion below then reports "the extra ink is not a
-    // rule" — blaming the renderer for a measurement that never looked at it.
+    // **A reader that sees nothing is not a disagreement, and this one can go blind on a
+    // hosted CI runner.** GLD-01 measured the cause and it is NOT the backing scale:
+    // `band_ink` already indexes the pixel buffer in `layout`'s DEVICE pixels
+    // (`column_x`/`row_y`/`cell_h` are all `* scale`, `grid.rs:769-777`), and forcing this
+    // harness to 1x does not reproduce the blindness. What does is the **fallback face** —
+    // if CoreText substitutes a font whose `underline_offset / cell_height` ratio falls
+    // outside the range this band samples (Menlo measured 0.731, outside 0.75–1.0; the
+    // design font measures inside it at every scale), the rule lands off the sampled band
+    // regardless of scale. The assertion below would then report "the extra ink is not a
+    // rule" — blaming the renderer for a measurement the resolved face put out of reach.
     //
     // Ink *was* added: `lined_total > plain_total` above has already passed. So both bands
     // reading zero can only mean the band is off the glyph, never that the rule is missing.
@@ -1126,8 +1130,8 @@ fn underline_draws_a_rule_under_the_glyph() {
     // or failing dishonestly.
     if lined_lower == 0 && plain_lower == 0 {
         eprintln!(
-            "band_ink sees nothing at this scale (both bands 0 while total ink rose \
-             {plain_total} → {lined_total}); the rule cannot be measured here — skipping"
+            "band_ink sees nothing on the resolved face (both bands 0 while total ink rose \
+             {plain_total} → {lined_total}); the rule cannot be measured on this font — skipping"
         );
         return;
     }
@@ -1136,6 +1140,64 @@ fn underline_draws_a_rule_under_the_glyph() {
         "the extra ink is not in the lower quarter of the cell, so it is not a rule: \
          {lined_lower} vs {plain_lower}"
     );
+}
+
+/// GLD-01's own disproof, kept as a standing guard rather than a one-off measurement: the
+/// prescribed injection (force the harness to 1x) does NOT reproduce the CI blindness,
+/// because `band_ink` already samples in device pixels — `column_x`/`row_y`/`cell_h` are
+/// all `* scale` (`grid.rs:769-777`) — not the point coordinates the stale skip message
+/// used to blame. If a future change "fixed" that by multiplying `band_ink`'s bounds by
+/// `scale` a second time (GLD-04's stale repair premise), the error is identity at 1x and
+/// only shows up at 2x, so this asserts both rather than either alone.
+#[test]
+fn band_ink_measures_the_underline_at_every_backing_scale_the_harness_supports() {
+    for scale in [1.0, 2.0] {
+        let Some(gpu) = Gpu::new().ok() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Some(target) = Offscreen::new(&gpu, TEXT_W, TEXT_H, DRAWABLE_FORMAT) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let Ok(fontset) = FontSet::new(15.0, scale) else {
+            eprintln!("no usable monospace font; skipping");
+            return;
+        };
+        let atlas = Atlas::new(fontset);
+        let Some(mut h) = text_harness_from(gpu, target, atlas) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+
+        let mut plain = Term::new(h.layout.cols, h.layout.rows);
+        plain.advance(b"MMMM", 0);
+        let pixels = h.draw_source(&plain, SETTLED_MS);
+        let plain_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
+        let plain_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
+
+        let mut lined = Term::new(h.layout.cols, h.layout.rows);
+        lined.advance(b"\x1b[4mMMMM\x1b[0m", 0);
+        let pixels = h.draw_source(&lined, SETTLED_MS);
+        let lined_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
+        let lined_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
+
+        assert!(plain_total > 0, "scale {scale}: the reference glyphs never rendered");
+        assert!(
+            lined_total > plain_total,
+            "scale {scale}: underline added no ink at all: {lined_total} vs {plain_total}"
+        );
+        // On the design font this machine resolves, the underline sits inside band_ink's
+        // sampled range at every scale — unlike the Menlo fallback GLD-01 measured outside
+        // it (0.731 against the 0.75-1.0 band, at both scales). So no skip branch here:
+        // reading 0 at either scale on this machine's actual face is the regression.
+        assert!(
+            lined_lower > plain_lower,
+            "scale {scale}: the extra ink is not in the lower quarter of the cell — band_ink \
+             stopped seeing the rule on the resolved face at this scale: {lined_lower} vs \
+             {plain_lower}"
+        );
+    }
 }
 
 /// The decoration pass is dispatched over only the rows that carry a rule, with a
