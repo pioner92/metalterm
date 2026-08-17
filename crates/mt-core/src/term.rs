@@ -363,6 +363,19 @@ pub struct TermState {
     pub cursor_shape: Option<CursorShape>,
     /// DECSCUSR's blink bit. `None` for the same reason.
     pub cursor_blink: Option<bool>,
+    /// OSC 12 — the colour a program asked the grid cursor to be. `None` until one asks, so the
+    /// user's own setting stands, exactly as [`Self::cursor_shape`] works.
+    ///
+    /// **The slot is the whole of R3-10 (decision D-02).** The matrix's reason for declining the
+    /// set was "the cursor has no model slot", which ORA-14 had already disproved for the two
+    /// fields above: they are model state with a renderer default the model can override, and
+    /// `Renderer::resolved_cursor_shape` is that override rule written down. A colour needs the
+    /// same shape and nothing more. The core stores it and can report it; how it is composited
+    /// stays the renderer's business, which is what keeps the materials design out of this.
+    ///
+    /// The **dock's own caret is out of scope** and keeps its own colour: OSC 12 is aimed at the
+    /// grid cursor a TUI draws.
+    pub cursor_colour: Option<u32>,
     /// Working directory last reported by OSC 7.
     pub cwd: Option<String>,
     /// The shell's line-editor buffer, as it last reported it (see [`crate::editline`]).
@@ -500,6 +513,7 @@ impl TermState {
             dcs: None,
             dcs_payload: Vec::new(),
             cursor_shape: None,
+            cursor_colour: None,
             cursor_blink: None,
             cwd: None,
             edit_line: None,
@@ -680,12 +694,19 @@ impl TermState {
         // these two branches always holds the primary — the screen whose absolute lines
         // `objects` and `semantic` are keyed on.
         if let Some(mut saved) = self.saved_primary.take() {
-            // A canvas, not a stream of lines. Its row 0 is the program's row 0, so it
-            // keeps the top and loses the bottom; the program repaints either way, and
-            // anchoring anywhere else makes the frame before that repaint look scrolled.
-            self.screen.resize_dropping(cols, rows, 0);
+            // **A shrink keeps the bottom rows and drops from the top** (R3-09, decision D-01).
+            // This read `resize_dropping(cols, rows, 0)` on the argument that a canvas's row 0 is
+            // the program's row 0 — coherent, never measured, and both independent lineages do
+            // the opposite: rio and wezterm keep `A4 A5 A6` of a six-row alternate screen shrunk
+            // to three where we kept `A1 A2 A3`. A full-screen program puts its status line on
+            // the **last** row, so keeping the top discards the row the user reads. The program
+            // repaints either way; what changes is the frame before the repaint, and on
+            // MetalTerm a live drag makes that frame continuously visible rather than a flash.
+            let drop_top = self.screen.rows().saturating_sub(rows);
+            self.screen.resize_dropping(cols, rows, drop_top);
             self.col = self.col.min(cols - 1);
-            self.row = self.row.min(rows - 1);
+            // The cursor's row moved up with the content it is sitting on.
+            self.row = self.row.saturating_sub(drop_top).min(rows - 1);
 
             // The parked primary still rewraps. Truncating it is what used to cut the
             // shell's scrollback off for good when a full-screen program was resized —
@@ -714,8 +735,12 @@ impl TermState {
             // which only costs it the anchors.
             self.reflow_map = None;
         } else {
+            // The same rule for the alternate screen nobody is looking at: it is the same buffer
+            // and it will be on display again. Applying D-01 to only the visible one would put
+            // the inconsistency between two paths that R2x-02 was made of back into the tree.
             if let Some(alternate) = self.inactive_alternate.as_mut() {
-                alternate.resize_dropping(cols, rows, 0);
+                let drop_top = alternate.rows().saturating_sub(rows);
+                alternate.resize_dropping(cols, rows, drop_top);
             }
             // The oldest history row's absolute line — the one thing `Screen` cannot
             // work out for itself.
@@ -777,12 +802,17 @@ impl TermState {
         }
     }
 
+    /// The absolute numbering follows the history the scroll fed, which is why the condition
+    /// here is `top == 0` and not "the whole screen": `oldest_line` is
+    /// `viewport_line - scrollback_len`, so a history line gained without `viewport_line`
+    /// advancing renumbers the entire scrollback by one and moves every anchor in it. A
+    /// top-anchored region is the case R2x-03 fixed in `Screen::scroll_up`; the two conditions
+    /// have to stay the same condition. Rows *below* such a region are renumbered even though
+    /// their content did not move — inherent to numbering lines from the top of a grid whose
+    /// top scrolled, and the price the witnesses pay too.
     fn scroll_up(&mut self, top: u16, bottom: u16, count: u16, bg: Blank) {
         self.screen.scroll_up(top, bottom, count, bg);
-        if self.screen.mode() == ScreenMode::Primary
-            && top == 0
-            && bottom == self.rows().saturating_sub(1)
-        {
+        if self.screen.mode() == ScreenMode::Primary && top == 0 {
             let moved = count.min(bottom.saturating_add(1));
             self.viewport_line = self.viewport_line.saturating_add(u64::from(moved));
         }
@@ -1998,11 +2028,21 @@ impl Perform for Performer<'_> {
                 t.set_row(row);
                 t.col = (arg(1, 1) - 1).min(t.cols().saturating_sub(1));
             }
-            // DECSED/DECSEL (`?`) differ only for protected cells. This model has no
-            // protected-field attribute, so applying the ordinary erase operation is
-            // the correct approximation; every other private/intermediate spelling is
-            // a different protocol and must not alias ED/EL.
-            'J' if standard || private => {
+            // DECSED/DECSEL (`\e[?J`, `\e[?K`) are **not** handled: they fall through to the
+            // catch-all and nothing happens. They differ from ED/EL only for protected cells,
+            // and this model has no protection attribute — so aliasing them to the ordinary
+            // erase made the one sequence whose entire purpose is to *spare* protected cells
+            // remove them, and a form-entry program lost its template (R3-08 / D-03; measured
+            // `\e[1"qPROT\e[0"qXXXX\e[1;1H\e[?2K` → ours `""`, rio and wezterm `"PROTXXXXIJ"`,
+            // qwertty `"PROT"`). rio and wezterm ignore both entirely, which is the majority,
+            // and a no-op is also what our own DA1 promises: selective erase is DA1 parameter
+            // **6**, which `\e[?62;22c` deliberately does not advertise. Real DECSCA is an R7
+            // capability row — only the ghostty lineage implements it — and it needs a per-cell
+            // protection bit against a 20-byte `Cell`, the same side table SGR 58/59 wants.
+            //
+            // Every other private/intermediate spelling is a different protocol and must not
+            // alias ED/EL either, which is what `standard` says here.
+            'J' if standard => {
                 let (cols, rows, row, col) = (t.cols(), t.rows(), t.row, t.col);
                 match params
                     .iter()
@@ -2039,7 +2079,8 @@ impl Perform for Performer<'_> {
                     _ => {}
                 }
             }
-            'K' if standard || private => {
+            // DECSEL, the line-wise half of the arm above. Same reason, same non-handling.
+            'K' if standard => {
                 let (cols, row, col) = (t.cols(), t.row, t.col);
                 // A pending wrap parks the cursor on the last column, so erasing from it
                 // would eat the character just printed there. Every mainstream engine
@@ -2580,35 +2621,54 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
-            // OSC 10/11/12: default foreground / background / cursor colour, set or
-            // query. Only OSC 10 accepts a set — it has somewhere real to go
-            // (`t.theme.fg`, repainted into every default-coloured cell below). OSC 11
-            // and OSC 12 are query-only:
+            // OSC 10/11/12: default foreground / background / cursor colour, set or query.
+            // **All three accept a set since R3-10 (decision D-02); two of them used to be
+            // query-only.** The reasons they were refused were both about the renderer, and the
+            // seam is where they dissolve: *the core's job is to store the value and report it
+            // truthfully*, and how the colour is presented stays the renderer's own decision.
             //
-            // * OSC 11's `t.theme.bg` is the *model's* idea of the background, but
-            //   what's actually on screen is the renderer's own separately-owned clear
-            //   colour (`Renderer::set_theme`, driven by the user's theme choice, not
-            //   by anything the model does) — nothing here reaches it. Accepting the
-            //   set would make a subsequent `OSC 11;?` (what neovim polls to
-            //   auto-detect light/dark) report a colour that was never actually
-            //   painted, which is worse than just not honouring the set.
-            // * OSC 12 (cursor colour) has no slot in this model at all — the cursor
-            //   reads the foreground the same way DECSCUSR's `None` shape reads the
-            //   user's own setting.
+            // * OSC 11 was refused because what is actually on screen is the renderer's
+            //   separately-owned clear colour (`Renderer::set_theme`, driven by the user's theme
+            //   and now by the window materials), so accepting the set would let a later
+            //   `OSC 11;?` — the query neovim polls to detect light or dark — report a colour
+            //   that was never painted. Under a parity goal that argument loses to a plainer
+            //   one: every engine measured accepts it, and a terminal that *refuses* the set and
+            //   then answers with something else is lying about the same thing in the other
+            //   direction. The renderer stays free to composite it as a tint under the material.
+            // * OSC 12 was refused for want of a model slot; `cursor_colour` is that slot, on
+            //   the pattern `cursor_shape` and `cursor_visible` already set (ORA-14).
+            //
+            // Within the model the only thing `theme.bg` feeds is `Pen::resolved`'s substitute
+            // background for an *inverse* cell, which is the honest answer there.
             b"10" | b"11" | b"12" => {
                 let Some(spec) = params.get(1).copied() else { return };
-                let current = if *kind == b"11" { t.theme.bg } else { t.theme.fg };
+                let current = if *kind == b"11" {
+                    t.theme.bg
+                } else if *kind == b"12" {
+                    // The renderer's default until a program says otherwise, which is what
+                    // `None` means; the query must then answer what the cursor actually is.
+                    t.cursor_colour.unwrap_or(t.theme.fg)
+                } else {
+                    t.theme.fg
+                };
                 if spec == b"?" {
                     t.reply.extend_from_slice(&format_colour_reply(
                         &String::from_utf8_lossy(kind),
                         current,
                         bell_terminated,
                     ));
-                } else if *kind == b"10"
-                    && let Some(colour) = parse_colour_spec(spec)
-                {
-                    t.theme.fg = colour;
-                    t.retint_default_foreground(colour);
+                } else if let Some(colour) = parse_colour_spec(spec) {
+                    if *kind == b"10" {
+                        t.theme.fg = colour;
+                        // Cells store resolved colours, so the ones carrying the *old* default
+                        // have to be repainted. The background needs no counterpart: a cell's
+                        // `bg == 0` already means "the default", whatever that currently is.
+                        t.retint_default_foreground(colour);
+                    } else if *kind == b"11" {
+                        t.theme.bg = colour;
+                    } else {
+                        t.cursor_colour = Some(colour);
+                    }
                 }
             }
             b"52" => {
@@ -5302,16 +5362,50 @@ mod tests {
         assert!(reply.starts_with("\x1b]11;rgb:"), "got {reply:?}");
     }
 
-    /// OSC 11's set has nowhere real to land — the actual window background is the
-    /// renderer's own separately-owned clear colour, which nothing here can reach —
-    /// so a set must be refused rather than accepted-and-then-lied-about on the next
-    /// query (the query neovim uses to auto-detect light/dark).
+    /// **A query never lies about what a set did** — the property this test has always been
+    /// about, with the answer the other way round since R3-10 (decision D-02).
+    ///
+    /// It read `osc_11_set_is_refused_so_a_later_query_does_not_lie` and asserted
+    /// `t.state.theme.bg == before`, on the argument that OSC 11's set has nowhere real to land
+    /// because the window background is the renderer's own clear colour. The set now lands in the
+    /// model — every engine measured accepts it, and refusing while still answering a query is
+    /// the same lie from the other side. What must not happen is the two disagreeing, so this
+    /// asserts the *round trip*: what a query reports is what the set stored. The renderer
+    /// remains free to composite that colour under a material rather than paint it literally.
+    ///
+    /// OSC 12 is here too, because its slot (`cursor_colour`) is new and starts empty: the query
+    /// has to answer the renderer's default before a program asks, and the program's colour
+    /// after — which is also the control that this test is not simply reading back a constant.
     #[test]
-    fn osc_11_set_is_refused_so_a_later_query_does_not_lie() {
+    fn an_osc_colour_query_reports_what_the_set_stored() {
         let mut t = term(20, 5);
         let before = t.state.theme.bg;
-        feed(&mut t, "\x1b]11;#000000\x07");
-        assert_eq!(t.state.theme.bg, before, "OSC 11 must not accept a set");
+        feed(&mut t, "\x1b]11;#123456\x07");
+        assert_ne!(t.state.theme.bg, before, "OSC 11 must accept a set");
+        assert_eq!(t.state.theme.bg, pack(0x12, 0x34, 0x56), "and store the colour it was given");
+        t.state.reply.clear();
+        feed(&mut t, "\x1b]11;?\x07");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(
+            // Four digits a component: `format_colour_reply` answers in xterm's 16-bit form.
+            reply, "\x1b]11;rgb:1212/3434/5656\x07",
+            "the query must report the colour the set stored, not the one it replaced"
+        );
+
+        // OSC 12: `None` first, so the reply is the renderer's default, then the program's own.
+        assert_eq!(t.state.cursor_colour, None, "no program has asked yet");
+        let default_reply = {
+            t.state.reply.clear();
+            feed(&mut t, "\x1b]12;?\x07");
+            String::from_utf8(t.state.reply.clone()).unwrap()
+        };
+        feed(&mut t, "\x1b]12;#abcdef\x07");
+        assert_eq!(t.state.cursor_colour, Some(pack(0xab, 0xcd, 0xef)), "OSC 12 must accept a set");
+        t.state.reply.clear();
+        feed(&mut t, "\x1b]12;?\x07");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1b]12;rgb:abab/cdcd/efef\x07", "and the query must report it");
+        assert_ne!(reply, default_reply, "the reply moved — the reader is not stuck on a constant");
     }
 
     #[test]
@@ -6791,19 +6885,25 @@ mod resize_tests {
         assert_eq!(line(&t, 1), "", "a canvas is truncated, not flowed");
     }
 
-    /// A full-screen program's row 0 is its own row 0. Dropping from the top makes the
-    /// frame on screen before its repaint arrives look as though it scrolled — and with
-    /// a live SIGWINCH that frame is every frame of the drag.
+    /// **A full-screen program's status line is on its last row, so a shrink keeps the bottom**
+    /// (R3-09, decision D-01).
+    ///
+    /// This asserted `row0`/`row1` — "the top of the canvas must not move" — on the argument that
+    /// a program's row 0 is its own row 0 and that dropping from the top makes the frame before
+    /// its repaint look scrolled. Both independent lineages do the opposite: `\e[?1049h` with six
+    /// rows shrunk to three leaves `A4 A5 A6` in rio and in wezterm. The frame-before-repaint
+    /// cost is real and is what the decision weighed: on MetalTerm a live drag makes that frame
+    /// continuously visible, and the row it used to throw away is the densest one on screen.
     #[test]
-    fn the_alternate_screen_shrinks_from_the_bottom() {
+    fn the_alternate_screen_shrinks_from_the_top() {
         let mut t = Term::new(10, 4);
         t.advance(b"\x1b[?1049h", 1000);
         for i in 0..4u16 {
             t.advance(format!("\x1b[{};1Hrow{i}", i + 1).as_bytes(), 1000);
         }
         t.resize(10, 2);
-        assert_eq!(line(&t, 0), "row0", "the top of the canvas must not move");
-        assert_eq!(line(&t, 1), "row1");
+        assert_eq!(line(&t, 0), "row2", "the bottom of the canvas is what survives");
+        assert_eq!(line(&t, 1), "row3", "including the last row, where a status line lives");
     }
 
     /// Narrow the window inside `nvim`, quit, and the shell's history used to come back
@@ -7142,6 +7242,66 @@ mod absolute_line_tests {
         let first = t.line_at_row(0);
         assert!(t.absolute_line(first).unwrap().wrapped());
         assert!(!t.absolute_line(first + 1).unwrap().wrapped());
+    }
+
+    /// **The other half of R2x-03, which nothing witnessed.** `Screen::scroll_up` feeding
+    /// history for a top-anchored region is only half a fix: `line_at_row` is
+    /// `viewport_line + row` while `absolute_line` indexes from `viewport_line -
+    /// scrollback_len`, so a history line gained without `viewport_line` advancing makes the
+    /// two disagree — `absolute_line(line_at_row(0))` hands back the *last history line*
+    /// instead of live row 0, and every mark, selection anchor and semantic point reading
+    /// through it is off by one. Reverting `Term::scroll_up`'s condition to
+    /// `top == 0 && bottom == rows - 1` while leaving `Screen::scroll_up` fixed left the whole
+    /// tree green, which is why this exists.
+    ///
+    /// **The obvious probe does not catch it, and that is worth one sentence.** "A line already
+    /// in history keeps its absolute number" passes either way: `oldest_line` is a
+    /// `saturating_sub`, `viewport_line` and `scrollback_len` normally grow together so it sits
+    /// at 0, and one missed advance only pushes it to −1, where it saturates back to 0. The
+    /// row-versus-line agreement above is the direction that moves.
+    ///
+    /// A region ending one row short of the bottom is deliberately the case: `CSI 1;<rows-1>r`
+    /// is what a full-screen program with a status line emits, so it is both the defect's shape
+    /// and the common one.
+    #[test]
+    fn a_top_anchored_region_scroll_keeps_absolute_lines_and_rows_in_step() {
+        let mut t = Term::new(10, 4);
+        t.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive", 1000);
+        let depth_before = t.state.screen.scrollback_len();
+        assert_eq!(depth_before, 1, "the fixture must have produced history");
+
+        // A region anchored at row 0 that stops one row short of the bottom, then a feed from
+        // its last row — DECSTBM homes the cursor, so without the `CUP` the line feeds below
+        // scroll nothing and the assertions would be measuring an unmoved screen.
+        t.advance(b"\x1b[1;3r\x1b[3;1H\r\n", 1000);
+        assert_eq!(
+            t.state.screen.scrollback_len(),
+            depth_before + 1,
+            "R2x-03: the top-anchored region must have fed one line"
+        );
+        assert_eq!(row_text(&t, 0), "three", "and the region must have scrolled");
+        for row in 0..4 {
+            assert_eq!(
+                text(&t, t.line_at_row(row)).as_deref().map(str::trim_end),
+                Some(row_text(&t, row).as_str()),
+                "row {row}: the absolute line it is on reads something else"
+            );
+        }
+
+        // The control, so this cannot pass on a terminal where the two are trivially in step:
+        // an *inset* region feeds nothing, the numbering stands still on both ends, and the
+        // same agreement still has to hold.
+        let range = t.line_range();
+        t.advance(b"\x1b[2;3r\r\n\r\n\r\n", 1000);
+        assert_eq!(t.state.screen.scrollback_len(), depth_before + 1, "an inset region feeds nothing");
+        assert_eq!(t.line_range(), range, "and moves neither end of the numbering");
+        for row in 0..4 {
+            assert_eq!(
+                text(&t, t.line_at_row(row)).as_deref().map(str::trim_end),
+                Some(row_text(&t, row).as_str()),
+                "row {row} after the inset region"
+            );
+        }
     }
 
     /// The same answer once the line is in history: `wrapped` is stored with it, so a
