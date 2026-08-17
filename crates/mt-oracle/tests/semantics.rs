@@ -1345,14 +1345,43 @@ fn e9_ed3_clears_history_and_keeps_the_screen() {
 /// any oracle actually enforce protection? If none does, the approximation is the
 /// ecosystem's behaviour and E14 is `INTENTIONALLY_DIFFERENT` at worst. If one does, a
 /// program using DECSCA sees protected text erased here and kept there — a real defect.
+///
+/// **One does — qwertty — and the answer was measured, so this now asserts rather than
+/// reports.** All four readings, `\e[1"qPROT\e[0"qXXXX\e[1;1H\e[?2K` over `CANVAS`:
+/// ours `""`, rio `"PROTXXXXIJ"`, wezterm `"PROTXXXXIJ"`, qwertty `"PROT"`. Ours was the only
+/// engine that *destroyed* the protected text — the aliasing turned a sequence meant to spare
+/// it into a total erase, and a form-entry program lost its template.
+///
+/// **Session R3c closed R3-08 on decision D-03 branch (a): stop the aliasing.** So the target
+/// is "no erase occurs", not "protection enforced" — rio and wezterm ignore `?J`/`?K` outright,
+/// that is the majority Alex chose, and it is what our own DA1 already promises by omitting
+/// parameter 6. Real DECSCA (qwertty's answer) stays an R7-02 candidate; this test is written
+/// so that implementing it later reddens **this** assertion and nothing else, which is the
+/// signal that wants to exist on the day someone tries.
 #[test]
-fn e14_decsca_protection_is_or_is_not_enforced() {
+fn e14_decsel_is_ignored_because_protection_is_not_modelled() {
     // Mark `PROT` protected, leave `XXXX` unprotected, then selectively erase the line.
     let bytes = b"\x1b[1;1H\x1b[1\"qPROT\x1b[0\"qXXXX\x1b[1;1H\x1b[?2K";
     let four = edit_case(bytes);
     four.report("E14 DECSCA + DECSEL ?2K — protected text survives iff protection is modelled");
+    assert_eq!(
+        four.mt[0], "PROTXXXXIJ",
+        "R3-08 branch (a): `?2K` must erase nothing at all. Read `\"\"` — the whole line, \
+         protected text included — while the aliasing stood"
+    );
+    assert_eq!(four.mt[0], four.rio[0], "rio ignores DECSEL; we now agree with it");
+    assert_eq!(four.mt[0], four.wez[0], "and with wezterm, which is the majority D-03 followed");
+    assert_eq!(
+        four.qw[0], "PROT",
+        "qwertty is the one engine that models protection — the R7-02 capability, not this row"
+    );
+
+    // The control, and it is the whole reason a no-op is safe to assert: the *unprotected*
+    // erase still erases. Without it this test would pass on a terminal that had stopped
+    // implementing EL altogether.
     let unprotected = edit_case(b"\x1b[1;1HPROTXXXX\x1b[1;1H\x1b[2K");
     println!("E14 the same erase with no DECSCA at all: mt {:?}", unprotected.mt[0]);
+    assert_eq!(unprotected.mt[0], "", "the standard `\\e[2K` must still clear the line");
 }
 
 // ================================================= I. device queries ===
@@ -1854,6 +1883,12 @@ fn j5_osc_10_11_12_queries_and_sets() {
 
     // The set half, measured rather than assumed: set, then read back, and see whether the
     // value moved on each engine.
+    //
+    // **Asserted since R3c, where it used to only print.** All three sets are honoured now
+    // (R3-10, decision D-02): OSC 10 always was, OSC 11 was refused because the window
+    // background belongs to the renderer, and OSC 12 for want of a model slot — and a terminal
+    // that refuses a set while still answering the query lies about the same thing in the other
+    // direction. The seam is that the core stores and reports; compositing stays the renderer's.
     for (osc, name) in [(10u16, "foreground"), (11, "background"), (12, "cursor")] {
         let before = our_reply(format!("\x1b]{osc};?\x1b\\").as_bytes());
         let after = our_reply(format!("\x1b]{osc};rgb:12/34/56\x1b\\\x1b]{osc};?\x1b\\").as_bytes());
@@ -1862,6 +1897,20 @@ fn j5_osc_10_11_12_queries_and_sets() {
             "J5 OSC {osc} ({name}) set: ours {} | wezterm {}",
             if before == after { "IGNORED" } else { "took" },
             if wez_after.windows(2).any(|w| w == b"12") { "took" } else { "IGNORED" }
+        );
+        assert_ne!(
+            before, after,
+            "J5 OSC {osc} ({name}): the set must move the value a later query reports. \
+             OSC 11 and OSC 12 read IGNORED here until R3-10"
+        );
+        assert!(
+            after.windows(2).any(|w| w == b"12"),
+            "J5 OSC {osc} ({name}): and it must be the colour that was set: {:?}",
+            show(&after)
+        );
+        assert!(
+            wez_after.windows(2).any(|w| w == b"12"),
+            "J5 OSC {osc} ({name}): wezterm takes it too — the witness this row follows"
         );
     }
 }
@@ -2029,11 +2078,20 @@ fn q1_ris_and_the_scrollback_the_matrix_says_it_keeps() {
 /// **O5 / F6 — the alternate screen across a resize.** §6 names this unwitnessed, and it is
 /// the one resize question with a known ecosystem split: on a shrink, which rows survive?
 ///
-/// The matrix says `resize_dropping(…, 0)` keeps the **top**, "as a canvas should". The
-/// second half of the probe is the one where a real bug would live: after switching back,
-/// **is the parked primary intact?**
+/// The matrix said `resize_dropping(…, 0)` keeps the **top**, "as a canvas should". Measured,
+/// both independent lineages keep the **bottom**: a six-row alternate screen shrunk to three
+/// leaves `A4 A5 A6` in rio and in wezterm, and left `A1 A2 A3` here. A full-screen program puts
+/// its status line on the last row, so keeping the top discarded the row the user reads.
+///
+/// **Session R3c changed it to keep the bottom** (R3-09, decision D-01 — "follow the majority",
+/// and it is 2 of 2 measured). **The test's own name said `keeps_the_top`**, so inverting the
+/// assertion alone would have left a name that lies; it is renamed with it.
+///
+/// The second half of the probe is the one where a real bug would live and it is unchanged:
+/// after switching back, **is the parked primary intact?** That half covers O6, which this
+/// decision does not touch.
 #[test]
-fn o5_f6_alternate_screen_resize_keeps_the_top_and_the_primary() {
+fn o5_f6_alternate_screen_resize_keeps_the_bottom_and_the_primary() {
     // Numbered rows on the alternate screen, so a survivor names itself.
     let setup = b"\x1b[?1049hA1\r\nA2\r\nA3\r\nA4\r\nA5\r\nA6";
 
@@ -2058,6 +2116,15 @@ fn o5_f6_alternate_screen_resize_keeps_the_top_and_the_primary() {
     let rio_alt = rio_rows_of(&rio, SWEEP_COLS, 3);
 
     println!("O5 alt after a 6→3 shrink:\n  mt  {alt_after:?}\n  rio {rio_alt:?}\n  wez {wez_alt:?}");
+    let trimmed = |rows: &[String]| rows.iter().map(|r| r.trim_end().to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        trimmed(&alt_after),
+        vec!["A4", "A5", "A6"],
+        "R3-09: the shrink must keep the last rows — the status line is on the last one. Read \
+         [A1, A2, A3] while we dropped from the bottom"
+    );
+    assert_eq!(trimmed(&rio_alt), trimmed(&alt_after), "rio keeps the same three rows");
+    assert_eq!(trimmed(&wez_alt), trimmed(&alt_after), "and so does wezterm — 2 of 2 measured");
 
     // Back to the primary, at the original height, and the question that matters.
     ours.resize(SWEEP_COLS, SWEEP_ROWS);

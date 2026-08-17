@@ -73,6 +73,11 @@ pub type LinkId = u16;
 /// here", so allocating it costs no second pass.
 pub const NO_LINK: LinkId = 0;
 
+/// A row whose logical line ends where the row does. The sentinel of [`Screen`]'s `wrap_col`,
+/// which stores *which column* carries a row's continuation rather than a bare bool — see the
+/// field for why the column is the answer and a bit is not.
+const NO_WRAP: u16 = u16::MAX;
+
 pub mod flags {
     /// Newly written: 150 ms resolve with a per-column stagger (EFFECTS §1).
     pub const MORPH: u16 = 1 << 0;
@@ -638,9 +643,18 @@ pub struct Screen {
     /// Rows touched since the last `take_dirty_rows`.
     dirty: Vec<bool>,
     counters: Counters,
-    /// Per live row: this row's logical line continues on the next. One byte a row, and
-    /// the only thing that can tell an autowrap from a line feed once the write is over.
-    wrapped: Vec<bool>,
+    /// Per live row: **which column carries the fact that this row's logical line continues
+    /// on the next**, or [`NO_WRAP`]. Two bytes a row, and the only thing that can tell an
+    /// autowrap from a line feed once the write is over.
+    ///
+    /// A column rather than a bool since R2x-02/R2x-06, and the column is the point. Both
+    /// witnesses keep this fact *on the row's last cell* — `WRAPLINE` in rio, the `wrapped`
+    /// attribute in wezterm — so their shifts carry it, drop it off the right edge, or bring it
+    /// back, and a bool could not follow. Measured on `\e[1;19H` + a wrap: `\e[3P` reads "not
+    /// wrapped" on both, `\e[3P\e[3@` reads "wrapped" again on both, and an `ICH` at column 0
+    /// reads "not wrapped" on both *even though the last column is full* — three answers no
+    /// single bit can give. `is_wrapped` is therefore "the fact is still in the last column".
+    wrap_col: Vec<u16>,
     /// Cells given a rewrite animation during the current update, so a repaint can take
     /// it back at the batch boundary. Deduplicated via `batch_mark`.
     batch_rewrites: Vec<u32>,
@@ -725,7 +739,7 @@ impl Screen {
             mode: ScreenMode::Primary,
             dirty: vec![false; usize::from(rows)],
             counters: Counters::default(),
-            wrapped: vec![false; usize::from(rows)],
+            wrap_col: vec![NO_WRAP; usize::from(rows)],
             batch_rewrites: Vec::new(),
             batch_mark: vec![0; count],
             batch_id: 1,
@@ -1056,13 +1070,44 @@ impl Screen {
     /// line feed. The rewrap cannot be correct without it, and nothing else records it.
     #[must_use]
     pub fn is_wrapped(&self, row: u16) -> bool {
-        self.wrapped.get(usize::from(row)).copied().unwrap_or(false)
+        self.wrap_col.get(usize::from(row)).copied() == Some(self.cols.saturating_sub(1))
     }
 
+    /// Sets or clears the row's continuation. `true` puts it back on the last column, which is
+    /// where a wrap always puts it: the row filled, so the fact is about that column.
     pub fn set_wrapped(&mut self, row: u16, wrapped: bool) {
-        if let Some(slot) = self.wrapped.get_mut(usize::from(row)) {
-            *slot = wrapped;
+        let col = if wrapped { self.cols.saturating_sub(1) } else { NO_WRAP };
+        if let Some(slot) = self.wrap_col.get_mut(usize::from(row)) {
+            *slot = col;
         }
+    }
+
+    /// Moves the row's continuation with a sideways shift of its cells, or drops it when the
+    /// shift carries it off the right edge or deletes it outright.
+    ///
+    /// **This is R2x-02 and R2x-06, which were one defect seen from two sides.** The flag used
+    /// to be maintained by *premise* at each site and the premises disagreed: `insert_cells`
+    /// left it set while pushing the row's last column off the end, and `delete_cells` cleared
+    /// it unconditionally because "the row shifted left, so its last column is blank" — true of
+    /// the column at that instant, false of the continuation, which is still sitting on the row
+    /// below and comes back the moment an `ICH` shifts content into the column again. Shifting
+    /// the fact along with the cells it is a fact about answers all three measured cases the way
+    /// both witnesses do, and removes the class rather than the two instances: a site that
+    /// shifts cells and forgets this leaves the fact where no cell is any more.
+    /// Columns below `keep_below` are untouched; those at or past `moved_from` move by `by`;
+    /// anything between the two was discarded by the shift and takes the continuation with it.
+    fn shift_wrap(&mut self, row: u16, keep_below: u16, moved_from: u16, by: i32) {
+        let Some(&at) = self.wrap_col.get(usize::from(row)) else {
+            return;
+        };
+        if at == NO_WRAP || at < keep_below {
+            return;
+        }
+        let landed = (at >= moved_from)
+            .then(|| i32::from(at) + by)
+            .and_then(|moved| u16::try_from(moved).ok())
+            .filter(|&col| col < self.cols);
+        self.wrap_col[usize::from(row)] = landed.unwrap_or(NO_WRAP);
     }
 
     /// Resizes, preserving overlapping content. Real reflow lands at S9.
@@ -1148,7 +1193,7 @@ impl Screen {
         // of a new height. `normalize` above put the rows in order, so identity is right.
         self.row_map = (0..rows).collect();
         self.dirty = vec![true; usize::from(rows)];
-        self.wrapped = vec![false; usize::from(rows)];
+        self.wrap_col = vec![NO_WRAP; usize::from(rows)];
         self.clamp_view();
     }
 
@@ -1232,7 +1277,7 @@ impl Screen {
                 cells: &self.cells[at..at + stride],
                 marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
                 links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
-                wrapped: self.wrapped[usize::from(row)],
+                wrapped: self.is_wrapped(row),
             });
         }
 
@@ -1311,7 +1356,7 @@ impl Screen {
         self.marks = Vec::new();
         self.links = Vec::new();
         self.row_content = vec![0; usize::from(rows)];
-        self.wrapped = vec![false; usize::from(rows)];
+        self.wrap_col = vec![NO_WRAP; usize::from(rows)];
 
         // **A rewrap resets the timing, and that is a behaviour change worth naming.**
         // Before D3 `birth_ms` rode inside the cell, so it crossed a rewrap with it and a
@@ -1420,7 +1465,7 @@ impl Screen {
             let n = links.len().min(stride);
             self.links[at..at + n].copy_from_slice(&links[..n]);
         }
-        self.wrapped[usize::from(row)] = source.wrapped;
+        self.set_wrapped(row, source.wrapped);
         self.row_content[usize::from(row)] = self.cells[at..at + stride]
             .iter()
             .filter(|cell| cell.occupies_row())
@@ -1550,7 +1595,7 @@ impl Screen {
             cells: &self.cells[at..at + stride],
             marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
             links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
-            wrapped: self.wrapped[row],
+            wrapped: self.is_wrapped(row as u16),
         })
     }
 
@@ -1687,7 +1732,9 @@ impl Screen {
         self.history.push_back(HistoryLine {
             cells: full[..keep].to_vec().into_boxed_slice(),
             extras: LineExtras::pack(marks, links),
-            wrapped: self.wrapped[usize::from(row)],
+            // Read through `is_wrapped`, not off the array: the line is about to lose its blank
+            // tail, so after this push nothing can ask its last column again.
+            wrapped: self.is_wrapped(row),
         });
         // Reading history while output arrives must not yank the view: hold the same
         // content on screen and let the live rows move under it.
@@ -2251,9 +2298,21 @@ impl Screen {
         if row == 0 && from_col == 0 && to_col >= self.cols {
             self.history_joins_screen = false;
         }
-        // A row whose final cell is blank has no continuation. EL, ED and both scrolls'
-        // blanking all arrive here, so this is the only place that needs to say so.
-        if to_col >= self.cols {
+        // An erase over the column that carries the row's continuation ends the line: EL, ED and
+        // both scrolls' blanking all arrive here, so this is the only place *an erase* needs to
+        // say so. R2x-02 was the older comment's claim to be the only place at all, which the
+        // editing primitives disproved — they *move* that column rather than erasing it, which
+        // is `shift_wrap`'s job.
+        //
+        // Read `to_col >= self.cols` while the continuation was a bool and could only ever sit
+        // at the last column. Now that a `DCH` can leave it further in, the range is what
+        // decides, which is also the answer both witnesses give: their flag is a cell, and an
+        // erase that reaches that cell replaces it.
+        if self
+            .wrap_col
+            .get(usize::from(row))
+            .is_some_and(|&at| at != NO_WRAP && at >= from_col && at < to_col)
+        {
             self.set_wrapped(row, false);
         }
         let to = to_col.min(self.cols);
@@ -2326,10 +2385,19 @@ impl Screen {
         }
         let height = bottom - top + 1;
         let n = n.min(height);
-        // Only a scroll of the whole screen makes history. A scroll inside a region is
-        // an application moving its own content around.
-        let whole_screen = top == 0 && bottom == self.rows - 1;
-        if whole_screen {
+        // A region anchored at the screen's **top row** feeds the scrollback; an inset one
+        // does not. What leaves row 0 leaves the buffer entirely, and that is history
+        // whether or not the region happens to reach the last row — both witnesses keep it
+        // (`\e[1;2r\r\n\r\n`: rio 1 line, wezterm 1), and an inset region (`\e[2;3r`) feeds
+        // nothing in any of the three, which is the control that makes this a rule about the
+        // anchor rather than about regions.
+        //
+        // **This read `top == 0 && bottom == self.rows - 1` and was data loss** (R2x-03):
+        // `CSI 1;<rows-1>r` is what every full-screen program reserving a bottom status line
+        // emits, so their scrolled-off output was discarded — the common case, not a corner.
+        // An inset region really is an application moving its own content around, which is
+        // what the old comment here described and what the condition over-applied.
+        if top == 0 {
             for row in 0..n {
                 self.push_history(row);
             }
@@ -2350,7 +2418,7 @@ impl Screen {
         let span = usize::from(top)..usize::from(bottom) + 1;
         self.row_map[span.clone()].rotate_left(usize::from(n));
         self.row_content[span.clone()].rotate_left(usize::from(n));
-        self.wrapped[span].rotate_left(usize::from(n));
+        self.wrap_col[span].rotate_left(usize::from(n));
         // After the rotation, so the physical index it recomputes is the one the content
         // has now — which for a rotation is the one it had before, since nothing moved.
         self.shift_deletion_candidates(top, bottom, n, true);
@@ -2375,7 +2443,7 @@ impl Screen {
         let span = usize::from(top)..usize::from(bottom) + 1;
         self.row_map[span.clone()].rotate_right(usize::from(n));
         self.row_content[span.clone()].rotate_right(usize::from(n));
-        self.wrapped[span].rotate_right(usize::from(n));
+        self.wrap_col[span].rotate_right(usize::from(n));
         self.shift_deletion_candidates(top, bottom, n, false);
         self.touch_rows(top + n, bottom + 1);
         for row in top..top + n {
@@ -2417,6 +2485,8 @@ impl Screen {
         if self.cells[base + usize::from(edge)].flags & flags::WIDE_TRAIL != 0 {
             self.break_pair(edge, row);
         }
+        // Before `n` is shadowed by its `usize` form below.
+        self.shift_wrap(row, col, col, i32::from(n));
         let n = usize::from(n);
         self.cells.copy_within(start..end - n, start + n);
         self.side_copy_within(start..end - n, start + n);
@@ -2427,6 +2497,11 @@ impl Screen {
         }
         self.clear_side_range(start..start + n);
         self.recount_row(row);
+        // The row's continuation rides on a column, so the shift carries it right — off the
+        // edge, in this direction, whenever it was already at the last column. R2x-02: this
+        // site used to leave the flag alone and claim a continuation from a row whose last
+        // column had just been pushed off the end. Both witnesses drop it here, measured, even
+        // when what lands in the last column is a character.
         self.touch_row(row);
     }
 
@@ -2462,6 +2537,9 @@ impl Screen {
         for offset in 0..n {
             self.note_deletion(col + offset, row, true);
         }
+        // Before `n` is shadowed by its `usize` form below. `col + n` cannot overflow: `n` was
+        // clamped to `cols - col` above.
+        self.shift_wrap(row, col, col + n, -i32::from(n));
         let n = usize::from(n);
         self.cells.copy_within(start + n..end, start);
         self.side_copy_within(start + n..end, start);
@@ -2474,8 +2552,13 @@ impl Screen {
         }
         self.clear_side_range(end - n..end);
         self.recount_row(row);
-        // The row shifted left, so its last column is blank and nothing continues.
-        self.set_wrapped(row, false);
+        // The mirror: the continuation moves left with the cells, and is deleted outright if
+        // it sat inside the deleted range. R2x-06: this read `set_wrapped(row, false)` — "the
+        // row shifted left, so its last column is blank and nothing continues" — which is true
+        // of the column at that instant and false of the continuation, still sitting on the row
+        // below. Now `\e[3P` moves it inward (so the row reads unwrapped, as both witnesses
+        // do) and `\e[3P\e[3@` carries it back to the last column (so the row reads wrapped
+        // again, as both witnesses do). Only mt-core had been destroying the fact outright.
         self.touch_row(row);
     }
 
@@ -2791,7 +2874,11 @@ mod scrollback_tests {
         s.scroll_up(0, 1, 1, Blank::NONE);
         assert_eq!(line(&s, 0), "line9");
         assert_eq!(line(&s, 1), "");
-        assert_eq!(s.scrollback_len(), 10, "a region scroll makes no history");
+        // Read `10, "a region scroll makes no history"` until R2x-03. This region is anchored
+        // at row 0, so `line8` left the buffer and the buffer is where it went; only an *inset*
+        // region moves content the screen still holds. The row-ring assertions either side are
+        // what this test is for and are unchanged.
+        assert_eq!(s.scrollback_len(), 11, "a region anchored at row 0 feeds history (R2x-03)");
         assert_content_index(&s);
 
         // And so does a resize, from a base this test has already turned.
@@ -3193,26 +3280,38 @@ mod wide_tests {
         );
     }
 
-    /// Retiring the edge pair leaves the last column blank, which `delete_cells` treats as
-    /// "nothing continues" — but there the whole row shifted *left* and its tail really is
-    /// empty. Here content was pushed off the right edge, so the logical line does still
-    /// run onto the next row; the blank is a hole where a wide character was, not the end
-    /// of the line. Clearing the flag would sever a line the rewrap has to keep together.
+    /// Retiring the edge pair leaves the last column blank, and a row whose last column is
+    /// blank reads unwrapped — **including here, where the blank is a hole a wide character
+    /// was retired from rather than a tail the row shifted away from.**
+    ///
+    /// This test asserted the opposite until R2x-02, on the argument that "the logical line
+    /// does still run onto the next row; the blank is a hole where a wide character was, not
+    /// the end of the line". The argument is coherent and it is the one both witnesses reject:
+    /// their wrap flag rides on the last cell — `WRAPLINE` in rio, the `wrapped` attribute in
+    /// wezterm — so any shift that replaces that cell takes the flag with it, and the sweep
+    /// convicts us where we alone keep it. Deriving the flag from the last column (see
+    /// `Screen::shift_wrap`) closes R2x-02 and R2x-06 together, and it cannot make an exception
+    /// for the retired pair without reinstating the hand-maintenance that was the defect.
+    ///
+    /// What it costs is one rewrap seam where a wide character was pushed off the right edge,
+    /// which is what rio and wezterm also produce. The rest of the case — the retirement
+    /// itself — is unchanged and still asserted.
     #[test]
-    fn retiring_the_edge_pair_does_not_end_the_logical_line() {
+    fn retiring_the_edge_pair_ends_the_logical_line_as_both_witnesses_do() {
         let mut s = Screen::new(6, 3, FG);
         for (col, ch) in "abcd".chars().enumerate() {
             s.put(col as u16, 0, ch, FG, 0, 0, 100);
         }
         s.put_wide(4, 0, '中', FG, 0, 0, 100);
         s.set_wrapped(0, true);
+        assert!(s.is_wrapped(0), "the fixture must start wrapped, or the shift witnesses nothing");
 
         s.insert_cells(0, 0, 1, Blank::NONE);
 
         assert_eq!(s.cell(5, 0), None, "the retired lead left the last column blank");
         assert!(
-            s.is_wrapped(0),
-            "the next row still continues this logical line"
+            !s.is_wrapped(0),
+            "R2x-02: a shift that leaves the last column blank ends the line here too"
         );
     }
 
@@ -4535,15 +4634,21 @@ mod wrap_flag_tests {
         assert!(!s.is_wrapped(0), "the last column is blank now");
     }
 
+    /// **Inverted by R2x-02**, and by a measurement rather than an argument. This read
+    /// `assert!(s.is_wrapped(0), "content is pushed off the edge; the row is still full")` — the
+    /// row *is* still full, and both witnesses still say the line has stopped continuing,
+    /// because the fact was riding on the column that went off the edge. Measured on a wrapped
+    /// row of 20 columns, `\e[1;1H\e[3@`: ours `true`, rio `false`, wezterm `false`. The
+    /// continuation now shifts with the cells (`shift_wrap`), so it goes off the edge with them.
     #[test]
-    fn inserting_cells_keeps_the_flag() {
+    fn inserting_cells_pushes_the_flag_off_the_edge() {
         let mut s = Screen::new(10, 3, FG);
         s.write_row(0, "abcdefghij", 100);
         s.set_wrapped(0, true);
         s.insert_cells(0, 0, 1, Blank::NONE);
         assert!(
-            s.is_wrapped(0),
-            "content is pushed off the edge; the row is still full"
+            !s.is_wrapped(0),
+            "the column carrying the continuation was pushed off the row"
         );
     }
 
