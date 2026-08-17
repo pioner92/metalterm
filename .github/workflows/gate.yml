@@ -66,7 +66,16 @@ jobs:
   #   seam    1 test,   0 skips
   #   model   624 tests, 1 skip  (`no fish` — the only reason a waiver appears below)
   #   app     7 tests,   0 skips
-  #   oracle  28 tests,  0 skips, 13 diagnostic probes under #[ignore]
+  #   oracle  95 tests,  0 skips, 14 under #[ignore]
+  #           Counted 2026-08-17 (`cargo xtask gate oracle` → `95  0  0  0  passed`):
+  #           33 run of 46 in tests/oracle.rs (13 ignored, all `probe_*` diagnostics)
+  #         + 60 in tests/semantics.rs
+  #         +  2 run of 3 in tests/throughput.rs (1 ignored, `every_engine_on_one_corpus`,
+  #           release-only — a measurement, not a diagnostic probe, though the gate's
+  #           "what did not run" line labels all 14 as probes).
+  #           It read `28 tests, 13 diagnostic probes` until this count: tests/semantics.rs
+  #           arrived in 591dc2f with 60 #[test] fns, and 5 of oracle.rs's 51 are behind
+  #           `--features ghostty`, which this invocation does not pass.
   # Those counts are from that machine. If the runner produces different ones the gate
   # says so instead of passing quietly.
   #
