@@ -858,19 +858,18 @@ fn d1_ht_at_the_deferred_wrap_column() {
     println!("D1 HT at deferred wrap: cursors {cursors:?}");
     rows.report("D1 HT at deferred wrap — grid");
 
-    // **DEFECT D1-a, measured 2026-08-16.** Three independent lineages agree and we do not.
-    // `term.rs`'s `'I'` arm and `execute`'s HT both clear `wrap_pending`; the oracles leave
-    // it armed, so the next printed character wraps instead of overwriting.
-    //
-    // This costs a character. `0` at column 19 is destroyed on our side and survives on all
-    // three others. The assertions below pin the measured state, so this reddens when the
-    // defect is fixed — at which point this test becomes the fix's guard and the `assert_eq`
-    // pair swaps over.
-    assert_eq!(rows.mt[0], "1234567890123456789X", "we overwrite the last column");
-    assert_eq!(cursors.mt, (19, 0), "and the caret stays on row 0");
-    for (name, row, cursor) in
-        [("rio", &rows.rio, cursors.rio), ("wez", &rows.wez, cursors.wez), ("qw", &rows.qw, cursors.qw)]
-    {
+    // **DEFECT D1-a, fixed 2026-08-17 (row R3-01).** Until the fix, `term.rs`'s `'I'` arm and
+    // `execute`'s HT both cleared `wrap_pending`, and this test asserted that measured state:
+    // `mt` wrote `1234567890123456789X` with the caret at `(19, 0)`, destroying the `0` at
+    // column 19 that all three oracles keep. HT no longer touches the flag, so `mt` is now
+    // asserted in the same loop as the three witnesses — one expectation, no separate `mt`
+    // arm left to drift away from them.
+    for (name, row, cursor) in [
+        ("mt", &rows.mt, cursors.mt),
+        ("rio", &rows.rio, cursors.rio),
+        ("wez", &rows.wez, cursors.wez),
+        ("qw", &rows.qw, cursors.qw),
+    ] {
         assert_eq!(row[0], "12345678901234567890", "{name} must keep the whole first row");
         assert_eq!(row[1], "X", "{name} must put the character on the next row");
         assert_eq!(cursor, (1, 1), "{name} caret lands after the wrapped character");
@@ -909,12 +908,15 @@ fn d2_d3_hts_and_tbc_zero() {
     let cleared = tab_landing(b"\x1b[1;9H\x1b[0g\x1b[1;1H\t");
     println!("D3 TBC 0 at col 8, then HT: mt {:?} rio {:?} wez {:?} qw {:?}", cleared.mt, cleared.rio, cleared.wez, cleared.qw);
 
-    // **DEFECT D3-a, measured 2026-08-16.** `TBC 0` is `tab_stops.retain(|&c| c != t.col)`
-    // — it removes an *explicit* `HTS` stop. Column 8 is an **implicit** stop from the
-    // every-8 grid and is not in that list, so nothing is removed and the stop survives.
-    // The oracles keep a dense bitmap where a default stop is an ordinary bit and clears.
-    assert_eq!(cleared.mt, (8, 0), "measured: TBC 0 cannot clear a default stop on our side");
-    for (name, got) in [("rio", cleared.rio), ("wez", cleared.wez), ("qw", cleared.qw)] {
+    // **DEFECT D3-a, fixed 2026-08-17 (row R3-02).** This asserted `mt == (8, 0)`: `TBC 0`
+    // was `tab_stops.retain(|&c| c != t.col)`, which could only remove an *explicit* `HTS`
+    // stop, and column 8 was an implicit stop from the every-8 grid that was never in that
+    // list — so nothing was removed and the stop survived a sequence sent to clear it.
+    // `mt-core` now keeps the dense table the oracles do, where a default stop is an
+    // ordinary bit and clears like any other.
+    for (name, got) in
+        [("mt", cleared.mt), ("rio", cleared.rio), ("wez", cleared.wez), ("qw", cleared.qw)]
+    {
         assert_eq!(got, (16, 0), "{name} clears the default stop and tabs on to 16");
     }
 }
@@ -1014,10 +1016,10 @@ fn d2_an_hts_stop_beyond_the_first_default_stop() {
     let four = tab_landing(bytes);
     println!("D2 HTS at col 12, then HT from col 0: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
 
-    // **DEFECT D2-a, measured 2026-08-16.** The default stop at column 8 is still standing;
-    // three independent lineages stop there and we jump past it to the `HTS` stop at 12.
-    assert_eq!(four.mt, (12, 0), "measured: an explicit stop outranks a nearer default");
-    for (name, got) in [("rio", four.rio), ("wez", four.wez), ("qw", four.qw)] {
+    // **DEFECT D2-a, fixed 2026-08-17 (row R3-02).** This asserted `mt == (12, 0)` — an
+    // explicit stop outranking a nearer default — against the three lineages' `(8, 0)`.
+    // `mt-core` now keeps the same dense table they do, so all four are asserted together.
+    for (name, got) in [("mt", four.mt), ("rio", four.rio), ("wez", four.wez), ("qw", four.qw)] {
         assert_eq!(got, (8, 0), "{name} honours the surviving default stop at 8");
     }
 }
@@ -1031,11 +1033,11 @@ fn d5_cbt_across_an_hts_stop_and_a_default() {
     let four = tab_landing(bytes);
     println!("D5 HTS at col 4, CBT from col 19: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
 
-    // **DEFECT D5-a, measured 2026-08-16 — the worst of the family.** Backwards, the sparse
-    // model skips *two* surviving default stops (16 and 8) to reach the single explicit one
-    // at 4. Forwards (D2-a) it skips one. Same root cause, larger error.
-    assert_eq!(four.mt, (4, 0), "measured: CBT jumps back past two default stops");
-    for (name, got) in [("rio", four.rio), ("wez", four.wez), ("qw", four.qw)] {
+    // **DEFECT D5-a, fixed 2026-08-17 (row R3-02) — it was the worst of the family.** This
+    // asserted `mt == (4, 0)`: backwards, the sparse model skipped *two* surviving default
+    // stops (16 and 8) to reach the single explicit one at 4, where forwards (D2-a) it
+    // skipped one. Same root cause, and the dense table closes both.
+    for (name, got) in [("mt", four.mt), ("rio", four.rio), ("wez", four.wez), ("qw", four.qw)] {
         assert_eq!(got, (16, 0), "{name} stops at the nearest default going back");
     }
 }

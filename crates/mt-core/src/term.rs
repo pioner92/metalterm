@@ -226,18 +226,27 @@ pub struct TermState {
     /// was up. See [`Term::take_reflow_map`].
     reflow_map: Option<crate::ReflowMap>,
     autowrap: bool,
-    /// HTS-set stops (`ESC H`), sorted ascending. Empty until a program sets one, at
-    /// which point `next_tab_stop`/`prev_tab_stop` prefer an explicit stop past the
-    /// cursor over the implicit every-8 default plain `Tab` still falls back to.
-    tab_stops: Vec<u16>,
-    /// Set by `TBC 3` ("clear every stop"), which — unlike a lone `HTS` — has to
-    /// mean *no stops at all*, not "back to the implicit every-8 grid": without this
-    /// bit, an emptied `tab_stops` is indistinguishable from a virgin one, and
-    /// `next_tab_stop`/`prev_tab_stop` would quietly fall back to the exact grid
-    /// `TBC 3` was sent to erase. Scoped to `TBC 3` alone, not any table edit — a
-    /// plain `HTS` only adds one stop, and the rest of the implicit grid (both ahead
-    /// of and behind it) stays live, the same as `HTS` on real hardware.
-    tab_defaults_cleared: bool,
+    /// One flag per column: is there a tab stop here? Initialised to the every-8 grid
+    /// and edited in place from then on — `HTS` sets a bit, `TBC 0` clears the one
+    /// under the cursor, `TBC 3` clears them all, and a resize follows the width.
+    ///
+    /// **Invariant: exactly `cols()` long.** Being indexed by column is what makes that
+    /// load-bearing, where the sparse predecessor was width-independent and did not care.
+    /// It holds because [`Self::resize`] is the only path that changes the column count —
+    /// every `Screen::resize_dropping`/`reflow` call sits inside it, `enter_alternate`
+    /// builds its screen at the current width, and DECCOLM (`?3`) is not implemented. A
+    /// width change that ever bypasses it would not panic: the stops would simply stop
+    /// lining up with the grid, quietly, which is the failure worth naming here.
+    ///
+    /// Dense on purpose. The sparse predecessor (`Vec<u16>` of explicit `HTS` stops
+    /// plus an *implicit* every-8 grid and a `tab_defaults_cleared` bit) could not
+    /// express the one state that matters: a default stop that has been individually
+    /// removed. It also had to rank an explicit stop against an implicit one, and
+    /// ranked it *ahead* — so a stop set past a surviving default was reached before
+    /// the default in front of it. That cost three divergences at once (D2-a, D5-a,
+    /// D3-a); all three oracles keep a dense table where a default stop is an ordinary
+    /// bit, and here so do we.
+    tab_stops: Vec<bool>,
     /// SCS `ESC ( 0` / `ESC ) 0` name G0/G1 the DEC special-graphics set (`ESC ( B` /
     /// `ESC ) B` name them back to ASCII). GL — which of the two `print()` actually
     /// draws through — is G0 already at power-on, so a program that only ever
@@ -354,6 +363,27 @@ pub struct TermState {
     now_ms: u32,
 }
 
+/// Columns between two power-on tab stops.
+const TAB_INTERVAL: u16 = 8;
+
+/// The stop table a terminal powers on with: every eighth column, starting at column 8.
+///
+/// Column 0 carries no stop — `HT` only ever moves *forward*, so a stop there could never
+/// be landed on — and neither does the last column, which is where a tab with nothing ahead
+/// of it stops anyway. Both match the three oracles' tables exactly, so the boundary cases
+/// (`\t` on an empty row, `CBT` from column 0) need no special-casing on either side.
+fn default_tab_stops(cols: u16) -> Vec<bool> {
+    let mut stops = vec![false; usize::from(cols)];
+    // `u32` because the last stop of a 65 535-column grid is 65 528: the next step past it
+    // overflows a `u16` before the loop condition gets to reject it.
+    let mut col = u32::from(TAB_INTERVAL);
+    while col + 1 < u32::from(cols) {
+        stops[col as usize] = true;
+        col += u32::from(TAB_INTERVAL);
+    }
+    stops
+}
+
 impl TermState {
     pub fn new(cols: u16, rows: u16) -> Self {
         Self::with_theme(cols, rows, default_theme())
@@ -383,8 +413,9 @@ impl TermState {
             settle: None,
             reflow_map: None,
             autowrap: true,
-            tab_stops: Vec::new(),
-            tab_defaults_cleared: false,
+            // `cols.max(1)` for the same reason `Screen::new` uses it: the table is indexed
+            // by column, so it has to be exactly as wide as the grid actually ends up.
+            tab_stops: default_tab_stops(cols.max(1)),
             g0_is_dec_graphics: false,
             g1_is_dec_graphics: false,
             shifted_out: false,
@@ -561,6 +592,20 @@ impl TermState {
 
     pub fn resize(&mut self, cols: u16, rows: u16, window: Option<usize>) {
         let (cols, rows) = (cols.max(1), rows.max(1));
+
+        // The stop table is indexed by column, so it has to follow the width. Columns that
+        // survive keep whatever the program set on them; columns that appear arrive
+        // carrying the power-on grid. Ghostty rebuilds the whole table on a width change
+        // and so discards every custom stop — nothing witnesses either choice, and keeping
+        // the survivors is the smaller departure from a table that is never resized at all.
+        // Guarded on the width because a drag calls this once per step and a rows-only
+        // change must not reallocate.
+        if usize::from(cols) != self.tab_stops.len() {
+            let surviving = self.tab_stops.len().min(usize::from(cols));
+            let mut resized = default_tab_stops(cols);
+            resized[..surviving].copy_from_slice(&self.tab_stops[..surviving]);
+            self.tab_stops = resized;
+        }
 
         // `saved_primary` is `Some` exactly while the alternate screen is up, so one of
         // these two branches always holds the primary — the screen whose absolute lines
@@ -842,38 +887,34 @@ impl TermState {
         })
     }
 
-    /// The next tab stop after `col` — an explicit `HTS` stop past it if one exists,
-    /// otherwise the implicit every-8 default plain `Tab` (`execute()`) already uses,
-    /// *unless* `tab_defaults_cleared` (`TBC 3`) says that grid was explicitly erased:
-    /// at that point "no explicit stop ahead" means the right margin, not "consult
-    /// the grid this session was just told to forget." An explicit stop wins outright
-    /// over a closer implicit one rather than merging by distance — once a program
-    /// starts placing its own stops it owns the ground ahead of the cursor.
+    /// The first stop strictly after `col`, or the right margin when there is none —
+    /// which is also what "every stop has been cleared" looks like, with no separate
+    /// flag needed to tell an emptied table from a virgin one.
     fn next_tab_stop(&self, col: u16) -> u16 {
         let max = self.cols().saturating_sub(1);
-        if let Some(&stop) = self.tab_stops.iter().find(|&&s| s > col) {
-            return stop.min(max);
-        }
-        if self.tab_defaults_cleared {
-            return max;
-        }
-        let implicit = ((u32::from(col) / 8) + 1) * 8;
-        implicit.min(u32::from(max)) as u16
+        self.tab_stops
+            .iter()
+            .enumerate()
+            .skip(usize::from(col).saturating_add(1))
+            .find(|&(_, &stop)| stop)
+            .map_or(max, |(at, _)| (at as u16).min(max))
     }
 
-    /// Symmetric with [`Self::next_tab_stop`], for `CBT`.
+    /// Symmetric with [`Self::next_tab_stop`], for `CBT`: the last stop strictly before
+    /// `col`, or column 0 when there is none.
     fn prev_tab_stop(&self, col: u16) -> u16 {
-        if let Some(&stop) = self.tab_stops.iter().rev().find(|&&s| s < col) {
-            return stop;
-        }
-        if self.tab_defaults_cleared {
-            return 0;
-        }
-        if col == 0 {
-            0
-        } else {
-            (((u32::from(col) - 1) / 8) * 8) as u16
-        }
+        self.tab_stops
+            .iter()
+            .enumerate()
+            .take(usize::from(col))
+            .rev()
+            .find(|&(_, &stop)| stop)
+            .map_or(0, |(at, _)| at as u16)
+    }
+
+    /// Reinstates the power-on stop grid, discarding every edit a program made to it.
+    fn reset_tab_stops(&mut self) {
+        self.tab_stops = default_tab_stops(self.cols());
     }
 
     /// Writes the buffered printable run and empties the buffer.
@@ -1647,10 +1688,14 @@ impl Perform for Performer<'_> {
                     t.col -= 1;
                 }
             }
-            b'\t' => {
-                t.wrap_pending = false;
-                t.col = t.next_tab_stop(t.col);
-            }
+            // HT leaves a deferred wrap **armed** — unlike every other control above, which
+            // cancels it. On a full row the cursor is visually on the last column and
+            // logically past it; clearing the flag here disarmed the wrap without moving
+            // anywhere (`next_tab_stop` of the last column is the last column), so the next
+            // character overwrote the one already there. That destroyed a character all
+            // three oracles keep — defect D1-a. Tab moves the cursor; it does not decide a
+            // wrap that a previous character already committed to.
+            b'\t' => t.col = t.next_tab_stop(t.col),
             0x07 => t.bell = true,
             // SO/SI: shift GL onto G1 or back onto G0. See SCS
             // (`ESC ( 0`/`ESC ( B`/`ESC ) 0`/`ESC ) B`) in `esc_dispatch` for what G0
@@ -1998,25 +2043,29 @@ impl Perform for Performer<'_> {
                     }
                 }
             }
-            // TBC: Ps 0 clears the stop at the cursor — the rest of the implicit
-            // every-8 grid stays live, same as a plain `HTS`. Ps 3 clears every stop,
-            // including that grid — see `tab_defaults_cleared`'s doc comment for why
-            // that one needs its own bit. Unknown Ps (1, 2 — line/all tabs in an
-            // unsupported vertical-tab sense) are ignored, matching how an unknown
-            // ED/EL mode is dropped above.
+            // TBC: Ps 0 clears the stop at the cursor, whether a program put it there or
+            // it came from the power-on grid — the distinction the sparse model used to
+            // draw here was defect D3-a. Ps 3 clears every stop, which an all-false table
+            // says on its own. Unknown Ps (1, 2 — line/all tabs in an unsupported
+            // vertical-tab sense) are ignored, matching how an unknown ED/EL mode is
+            // dropped above.
             'g' if standard => match arg(0, 0) {
-                0 => t.tab_stops.retain(|&c| c != t.col),
-                3 => {
-                    t.tab_stops.clear();
-                    t.tab_defaults_cleared = true;
+                0 => {
+                    if let Some(stop) = t.tab_stops.get_mut(usize::from(t.col)) {
+                        *stop = false;
+                    }
                 }
+                3 => t.tab_stops.fill(false),
                 _ => {}
             },
+            // CHT is repeated HT, including HT's refusal to cancel a deferred wrap — see
+            // the `b'\t'` arm in `execute` for why (defect D1-a). `CBT` below still clears
+            // it: that one moves the cursor *back* off the last column, so the wrap it
+            // would have applied has nowhere left to be pending.
             'I' if standard => {
                 for _ in 0..arg(0, 1) {
                     t.col = t.next_tab_stop(t.col);
                 }
-                t.wrap_pending = false;
             }
             'Z' if standard => {
                 for _ in 0..arg(0, 1) {
@@ -2263,16 +2312,13 @@ impl Perform for Performer<'_> {
                 t.col = 0;
                 t.line_feed_wrapping(false);
             }
-            // HTS: adds one tab stop at the cursor's current column — it never clears
-            // anything, so it doesn't touch `tab_defaults_cleared`. The implicit
-            // every-8 grid stays the fallback for every column this hasn't put an
-            // explicit stop on (an explicit stop still wins outright over a *closer*
-            // implicit one when both exist — see `next_tab_stop`'s doc comment for
-            // that deliberate, separate simplification).
+            // HTS: sets the stop at the cursor's column and nothing else. Every other
+            // column keeps whatever it had, so the stops it does not name — including the
+            // power-on ones in front of this new stop — stay exactly as reachable as they
+            // were. Adding a stop is not a claim on the ground around it.
             b'H' if intermediates.is_empty() => {
-                if !t.tab_stops.contains(&t.col) {
-                    t.tab_stops.push(t.col);
-                    t.tab_stops.sort_unstable();
+                if let Some(stop) = t.tab_stops.get_mut(usize::from(t.col)) {
+                    *stop = true;
                 }
             }
             // SCS: names G0 (`(`) or G1 (`)`). Only the DEC special-graphics set and
@@ -2313,8 +2359,7 @@ impl Perform for Performer<'_> {
                 t.scroll_bottom = t.rows().saturating_sub(1);
                 t.origin_mode = false;
                 t.application_keypad = false;
-                t.tab_stops.clear();
-                t.tab_defaults_cleared = false;
+                t.reset_tab_stops();
                 t.cursor_shape = None;
                 t.cursor_blink = None;
                 t.shifted_out = false;
@@ -4934,43 +4979,52 @@ mod tests {
 
     // --- Tab stops ---
 
+    /// An `HTS` stop is reachable, and — the half that used to be wrong (defect D2-a) —
+    /// it does **not** jump the queue past a default stop standing in front of it. Before
+    /// the dense table this asserted `9`, the custom stop, because an explicit stop
+    /// outranked every implicit one; all three oracles stop at the default 8 first.
     #[test]
-    fn hts_sets_a_custom_stop_and_cht_jumps_to_it() {
+    fn a_default_stop_in_front_outranks_a_custom_one_behind_it() {
         let mut t = term(40, 5);
-        feed(&mut t, "\x1b[10G\x1bH"); // move to col 10 (1-based), set a stop there
-        feed(&mut t, "\x1b[5G\x1b[I"); // move to col 5, CHT (forward tab) once
-        assert_eq!(t.state.col, 9, "0-based col 9 == 1-based col 10, the custom stop");
+        feed(&mut t, "\x1b[10G\x1bH"); // move to col 10 (1-based) = 0-based 9, set a stop
+        feed(&mut t, "\x1b[5G\x1b[I"); // move to 0-based 4, CHT (forward tab) once
+        assert_eq!(t.state.col, 8, "the default stop at 0-based 8 comes first");
+        feed(&mut t, "\x1b[I"); // one more, from the default stop
+        assert_eq!(t.state.col, 9, "and the custom stop at 0-based 9 is the next one");
     }
 
-    /// A single `HTS` adds one stop; it must not disable the implicit every-8 grid
-    /// everywhere else the way `TBC 3` does — plain `Tab` past the explicit stop
-    /// still has to land on the next implicit multiple of 8, not the right margin.
+    /// A single `HTS` adds one stop; it must not disturb the every-8 grid everywhere
+    /// else the way `TBC 3` does — plain `Tab` past the custom stop still has to land on
+    /// the next multiple of 8, not the right margin.
     #[test]
-    fn hts_does_not_erase_the_implicit_grid_elsewhere() {
+    fn hts_does_not_erase_the_default_grid_elsewhere() {
         let mut t = term(40, 5);
         feed(&mut t, "\x1b[5G\x1bH"); // HTS at col 5 (1-based) = 0-based index 4
         feed(&mut t, "\x1b[11G\t"); // col 11 (1-based) = index 10, plain Tab
-        assert_eq!(t.state.col, 16, "the implicit grid must still apply past the HTS stop");
+        assert_eq!(t.state.col, 16, "the default grid must still apply past the HTS stop");
     }
 
+    /// `TBC 0` clears the stop under the cursor whoever put it there. Both halves matter:
+    /// a custom stop clears (this test's first leg) **and** a default one does (the
+    /// second) — the second is defect D3-a, which the sparse table could not express
+    /// because a default stop was never in the list `TBC 0` filtered.
     #[test]
-    fn tbc_clears_the_stop_at_the_cursor() {
+    fn tbc_clears_the_stop_at_the_cursor_custom_or_default() {
         let mut t = term(40, 5);
-        feed(&mut t, "\x1b[10G\x1bH\x1b[0g"); // set a stop at col 10, then clear it (TBC Ps=0)
+        feed(&mut t, "\x1b[10G\x1bH\x1b[0g"); // set a stop at 0-based 9, then clear it
         feed(&mut t, "\x1b[5G\x1b[I");
-        // `TBC 0` only ever removes the one stop at the cursor — it does not erase
-        // the implicit every-8 grid the way `TBC 3` does, so this falls through to
-        // the same grid `tabs_advance_to_eight_column_stops` already pins: from col 4
-        // (0-based) the next stop is 0-based col 8, not col 9's neighbour.
-        assert_eq!(t.state.col, 8, "falls through to the default every-8 stop at col 9 (0-based 8)");
+        assert_eq!(t.state.col, 8, "the cleared custom stop is gone; the default at 8 stands");
+
+        let mut t = term(40, 5);
+        feed(&mut t, "\x1b[9G\x1b[0g"); // sit on the *default* stop at 0-based 8 and clear it
+        feed(&mut t, "\x1b[1G\x1b[I");
+        assert_eq!(t.state.col, 16, "a cleared default stop is gone too — tab on to 16");
     }
 
-    /// `TBC 3` — unlike `TBC 0` above — clears the implicit every-8 grid too, not
-    /// just whatever `HTS` had added: this is the case the old (pre-fix) fallback
-    /// used to swallow, since an empty `tab_stops` looked identical whether it was
-    /// virgin or deliberately cleared, and `CSI 3 g` silently did nothing observable.
+    /// `TBC 3` — unlike `TBC 0` above — clears every column at once, the power-on grid
+    /// included, leaving a tab nowhere to go but the right margin.
     #[test]
-    fn tbc_3_clears_every_stop_including_the_implicit_grid() {
+    fn tbc_3_clears_every_stop_including_the_default_grid() {
         let mut t = term(40, 5);
         feed(&mut t, "\x1b[3g"); // TBC Ps=3: clear every stop, no HTS ever run
         feed(&mut t, "\x1b[5G\x1b[I"); // col 5 (1-based) = index 4, CHT once
@@ -4978,10 +5032,28 @@ mod tests {
     }
 
     #[test]
-    fn cbt_without_an_explicit_stop_uses_the_implicit_grid_backwards() {
+    fn cbt_without_a_custom_stop_uses_the_default_grid_backwards() {
         let mut t = term(40, 5);
         feed(&mut t, "\x1b[20G\x1b[Z"); // col 20 (1-based) = 0-based 19; back-tab once
-        assert_eq!(t.state.col, 16, "0-based col 16 is the implicit stop below 19");
+        assert_eq!(t.state.col, 16, "0-based col 16 is the default stop below 19");
+    }
+
+    /// The stop table is per-column, so a resize has to reshape it — and this pins *how*,
+    /// because the choice is ours rather than an oracle's: a program's own stops survive
+    /// inside the columns that survive, and columns that appear arrive with the power-on
+    /// grid on them. Ghostty discards every custom stop on a width change instead.
+    #[test]
+    fn a_resize_keeps_the_custom_stops_inside_the_surviving_columns() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[4G\x1bH"); // custom stop at 0-based 3
+        t.resize(40, 5);
+        feed(&mut t, "\x1b[1G\t");
+        assert_eq!(t.state.col, 3, "the custom stop survived the widening");
+        feed(&mut t, "\x1b[17G\t"); // 0-based 16, tabbing into columns that did not exist before
+        assert_eq!(t.state.col, 24, "the grown region arrived carrying the default grid");
+        t.resize(20, 5);
+        feed(&mut t, "\x1b[1G\t");
+        assert_eq!(t.state.col, 3, "and it is still there after shrinking back");
     }
 
     // --- SCS / SO-SI (DEC special graphics charset) ---
