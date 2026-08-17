@@ -1068,6 +1068,7 @@ dependencies = [
  "mt-core",
  "qwertty-term-vt",
  "rio-vt",
+ "wezterm-surface",
  "wezterm-term",
 ]
 
