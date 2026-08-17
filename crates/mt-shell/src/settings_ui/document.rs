@@ -43,6 +43,11 @@ pub struct DocumentIvars {
     /// The fainter rules under each row of a ruled group — `BINDINGS`, and only it.
     seams: RefCell<Vec<f64>>,
     palette: RefCell<Palette>,
+    /// How many groups the last `build` put on screen. A theme change can add or remove
+    /// one — `SURFACE` exists only on the four surface palettes — and comparing the
+    /// count is what tells `retheme` whether a recolour is enough or the subviews have
+    /// to be rebuilt.
+    groups_built: Cell<usize>,
 }
 
 define_class!(
@@ -88,6 +93,7 @@ impl SettingsDocument {
             rules: RefCell::new(Vec::new()),
             seams: RefCell::new(Vec::new()),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+            groups_built: Cell::new(0),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this.build(mtm);
@@ -121,7 +127,7 @@ impl SettingsDocument {
 
         let tab = &screen::TABS[self.ivars().tab.get()];
         let mut rows = Vec::new();
-        for group in tab.groups {
+        for group in tab.groups.iter().filter(|g| self.group_applies(g)) {
             if group.cards {
                 let cards = CardsView::new(mtm);
                 self.addSubview(&cards);
@@ -146,10 +152,45 @@ impl SettingsDocument {
             }
         }
         *self.ivars().rows.borrow_mut() = rows;
+        self.ivars().groups_built.set(
+            tab.groups
+                .iter()
+                .filter(|g| self.group_applies(g))
+                .count(),
+        );
+    }
+
+    /// Whether a group belongs on screen at all.
+    ///
+    /// `SURFACE`'s two knobs reach `MATERIALS.md`'s substrate, which only four of the
+    /// eighteen palettes have. On the other fourteen the group is dropped rather than
+    /// disabled — `SETTINGS.md` §1.3: "a greyed-out row is worse than an absent one",
+    /// and a Grain slider that moves nothing is precisely that.
+    fn group_applies(&self, group: &screen::Group) -> bool {
+        !group.needs_material || super::current_theme().material.is_some()
     }
 
     /// Rebuilds every palette under this document. A theme change moves all of them.
+    ///
+    /// A theme change can also change *which rows exist* — picking a surface palette
+    /// brings `SURFACE` in, leaving one takes it away — so this rebuilds the subviews
+    /// when the answer has moved, rather than only recolouring the ones already there.
     pub(crate) fn retheme(&self) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let wanted = screen::TABS[self.ivars().tab.get()]
+                .groups
+                .iter()
+                .filter(|g| self.group_applies(g))
+                .count();
+            if wanted != self.ivars().groups_built.get() {
+                self.build(mtm);
+                self.setNeedsLayout(true);
+            }
+        }
+        self.retheme_in_place();
+    }
+
+    fn retheme_in_place(&self) {
         *self.ivars().palette.borrow_mut() = Palette::for_theme(&super::current_theme());
         for row in self.ivars().rows.borrow().iter() {
             row.retheme();
@@ -187,7 +228,12 @@ impl SettingsDocument {
         let mut index = 0usize;
         let mut y = sc(CONTENT_PAD_TOP);
 
-        for (ordinal, group) in tab.groups.iter().enumerate() {
+        for (ordinal, group) in tab
+            .groups
+            .iter()
+            .filter(|g| self.group_applies(g))
+            .enumerate()
+        {
             if ordinal > 0 {
                 rules.push(y + sc(SECTION_GAP) / 2.0);
                 y += sc(SECTION_GAP);

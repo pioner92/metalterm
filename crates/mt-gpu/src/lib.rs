@@ -22,7 +22,9 @@ pub mod scroll;
 pub mod search;
 pub mod settings_store;
 pub mod shape;
+pub mod substrate;
 pub mod text;
+pub mod tiles;
 pub mod uitext;
 pub mod variants;
 

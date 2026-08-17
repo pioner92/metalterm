@@ -1,0 +1,11 @@
+[package]
+name = "mt-noise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No dependencies, and none are wanted: this crate is a build-dependency of `mt-gpu` and
+# nothing it pulls in would be free — a build-dependency graph is compiled for the host
+# on every clean build.
+[dependencies]

@@ -32,6 +32,47 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   _metalterm_rgb_sgr() { printf '38;2;%s' "$(_metalterm_rgb_triplet "$1")"; }
   _metalterm_bg_sgr() { printf '48;2;%s' "$(_metalterm_rgb_triplet "$1")"; }
 
+  # `ls` in §6's colours on a machine with nothing installed.
+  #
+  # `ls` still does the listing and the column layout — the part that is genuinely hard
+  # to reproduce, and impossible to reproduce for every flag — and this rewrites the five
+  # slot tokens it emits. A function rather than an alias, because an alias would not
+  # apply inside scripts and this has to behave there too, by getting out of the way.
+  _metalterm_ls() {
+    # A pipe, a command substitution or a redirect gets plain `ls`. Colour in a pipe is
+    # the caller's to ask for, and re-columning output something is about to parse would
+    # be worse than useless.
+    if [[ ! -t 1 ]] || [[ ${MT_MANAGE_SHELL_COLORS:-1} == 0 ]]; then
+      command ls "$@"
+      return $?
+    fi
+
+    # `CLICOLOR_FORCE` is what makes `ls` colour into a pipe at all, and it needs a
+    # colour-capable `TERM` before it will decide it can. `-C` and `COLUMNS` keep the
+    # layout it would have chosen for the terminal; "$@" comes after `-C` so a user's own
+    # `-l` or `-1` still wins.
+    local out
+    out=$(CLICOLOR_FORCE=1 COLUMNS=${COLUMNS:-80} command ls -G -C "$@")
+    local result=$?
+    [[ -z $out ]] && return $result
+
+    # Bold forms first: `\e[33m` is a substring of `\e[1m\e[33m`, so replacing the plain
+    # one first would leave a stray bold and the wrong colour behind it. The patterns are
+    # quoted, which is what makes zsh read them as literal text — `[` is a glob
+    # metacharacter here, and unquoted these would match nothing.
+    out=${out//"$_metalterm_ls_from_dir"/$_metalterm_ls_to_dir}
+    out=${out//"$_metalterm_ls_from_link"/$_metalterm_ls_to_link}
+    out=${out//"$_metalterm_ls_from_exec"/$_metalterm_ls_to_exec}
+    out=${out//"$_metalterm_ls_from_special"/$_metalterm_ls_to_special}
+    out=${out//"$_metalterm_ls_from_privilege"/$_metalterm_ls_to_privilege}
+    print -r -- $out
+    return $result
+  }
+
+  # Bound once. An alias beats a function in zsh's lookup, so the `eza`/`gls` aliases
+  # above take precedence wherever those are installed.
+  ls() { _metalterm_ls "$@" }
+
   _metalterm_apply_shell_colors() {
     [[ ${MT_MANAGE_SHELL_COLORS:-1} == 0 ]] && return 0
 
@@ -89,7 +130,43 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     local special=$(_metalterm_rgb_sgr "$MT_SHELL_W80")
     local privilege_bg=$(_metalterm_bg_sgr "$MT_SHELL_B18")
     export CLICOLOR=1
-    export LSCOLORS='GxFxCxDxBxegedabagaced'
+    # SHELL_COLORS.md §6 names its classes in roles — directory `l` bold, symlink `a`,
+    # executable `ok`, special files `w` @ 0.8, privilege `b` on a `b`-tinted ground — and
+    # the `LS_COLORS` below says exactly that. Only GNU `ls` and `eza` read it.
+    #
+    # macOS ships BSD `ls`, which reads `LSCOLORS`: twelve slots drawn from the eight
+    # legacy ANSI colours plus bold, where `l` and `a` cannot be named at all. That is how
+    # the first build ended up with bold-cyan directories and bold-red executables — red
+    # being the colour this app reserves for failure.
+    #
+    # So each class gets a slot no other class uses, and `_metalterm_ls` rewrites the five
+    # tokens `ls` emits into §6's own colours:
+    #
+    #   1 dir D · 2 link F · 3,4,6,7,12 special d · 5 exec C · 8,9 privilege b
+    #   10,11 sticky and other-writable directories D, the same as any directory
+    export LSCOLORS='DxFxdxdxCxdxdxbxbxDxDxdx'
+
+    # What BSD `ls` emits for each slot, and what §6 wants instead. Built here, once per
+    # theme change, rather than on every `ls`.
+    typeset -g _metalterm_ls_from_dir=$'\e[1m\e[33m'
+    typeset -g _metalterm_ls_from_link=$'\e[1m\e[35m'
+    typeset -g _metalterm_ls_from_exec=$'\e[1m\e[32m'
+    typeset -g _metalterm_ls_from_special=$'\e[33m'
+    typeset -g _metalterm_ls_from_privilege=$'\e[31m'
+    typeset -g _metalterm_ls_to_dir=$'\e['"1;${l}m"
+    typeset -g _metalterm_ls_to_link=$'\e['"${a}m"
+    typeset -g _metalterm_ls_to_exec=$'\e['"${ok}m"
+    typeset -g _metalterm_ls_to_special=$'\e['"${special}m"
+    typeset -g _metalterm_ls_to_privilege=$'\e['"${b};${privilege_bg}m"
+
+    # `eza` and GNU `ls` read `LS_COLORS`, so they land §6 exactly — including the
+    # extension classes BSD `ls` cannot express. Prefer them when present; the wrapper is
+    # what every other machine gets.
+    if (( $+commands[eza] )); then
+      alias ls='eza'
+    elif (( $+commands[gls] )); then
+      alias ls='gls --color=auto'
+    fi
     export LS_COLORS="di=${l};1:ln=${a}:or=${b}:mi=${b}:ex=${ok}:so=${special}:pi=${special}:bd=${special}:cd=${special}:su=${b};${privilege_bg}:sg=${b};${privilege_bg}:tw=${b};${privilege_bg}:ow=${b};${privilege_bg}:st=${b};${privilege_bg}:*.zip=${w}:*.tar=${w}:*.gz=${w}:*.zst=${w}:*.xz=${w}:*.7z=${w}:*.png=${media}:*.jpg=${media}:*.jpeg=${media}:*.gif=${media}:*.webp=${media}:*.mp4=${media}:*.mov=${media}:*.mp3=${media}:*.wav=${media}:*.toml=${d}:*.yaml=${d}:*.yml=${d}:*.json=${d}:*.ini=${d}:.*=${d}:*.lock=${build}"
     if [[ -z ${_metalterm_fzf_base_set+x} ]]; then
       typeset -g _metalterm_fzf_base=${FZF_DEFAULT_OPTS:-}

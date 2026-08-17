@@ -223,19 +223,25 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // browser, which composites in sRGB — the rule measured `#393734` against the
     // `#17171b` the design asks for, four times the luminance and the most visible
     // seam in the window.
-    let top_rule = rule(kit.theme(), 1.0);
-    kit.push_shape(ShapeInstance {
-        origin: [rect.x as f32, rect.y as f32],
-        size: [rect.w as f32, (0.5 * m.device_scale).max(1.0) as f32],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: top_rule,
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: 0,
-        square_corners: 0,
-    });
+    // MATERIALS §4: over a material this hairline belongs to pass 0, which composites it
+    // in sRGB. Blended here it would land at `#434347` instead of `#1d1d20` — the same
+    // linear-versus-sRGB trap the paragraph above describes, and `COLORS_RESOLVED.md`
+    // §0 row 3's "mid-grey" divider.
+    if kit.theme().material.is_none() {
+        let top_rule = rule(kit.theme(), 1.0);
+        kit.push_shape(ShapeInstance {
+            origin: [rect.x as f32, rect.y as f32],
+            size: [rect.w as f32, (0.5 * m.device_scale).max(1.0) as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: top_rule,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: 0,
+        });
+    }
 
     let [prompt_pen, prompt_baseline] = prompt_origin(kit, rect);
     kit.text(PROMPT, [prompt_pen, prompt_baseline], text_pt, PROMPT_WEIGHT, accent);
@@ -336,7 +342,15 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     if flat.is_empty() && !model.committing {
         let (hint, _) = window(PLACEHOLDER, 0, (budget - HINT_INDENT_CELLS).max(0.0));
         let x = text_x + HINT_INDENT_CELLS * cell;
-        kit.text(&PLACEHOLDER[hint], [x, text_y], text_pt, 0.0, kit.theme().d3());
+        // §4: `mix(d 30 %, bg)`, not a text tier. `--d3` is the caret's parked colour
+        // and reads as typed text sitting in the dock (§0 row 8).
+        kit.text(
+            &PLACEHOLDER[hint],
+            [x, text_y],
+            text_pt,
+            0.0,
+            kit.theme().placeholder(),
+        );
     }
 
     // §6 `Keypress (Echo)`, after the run so the duplicate sits over the glyph it copies
@@ -541,7 +555,9 @@ mod tests {
     fn the_empty_dock_hints_what_to_type() {
         let (empty, theme) = draw_model("");
         let (typed, _) = draw_model("ls");
-        let dim = theme.d3();
+        // `COLORS_RESOLVED.md` §4: the placeholder is `mix(d 30 %, bg)`, its own token
+        // rather than a text tier — §0 row 8 lists drawing it brighter as a bug.
+        let dim = theme.placeholder();
         let first = empty
             .glyphs
             .iter()

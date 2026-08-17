@@ -7,6 +7,7 @@
 pub mod editline;
 pub mod gitstatus;
 pub mod inline;
+pub mod material;
 pub mod mouse;
 pub mod pty;
 pub mod reflow;
@@ -22,6 +23,7 @@ pub mod width;
 pub use editline::EditLine;
 pub use gitstatus::{GitStatus, GitStatusWatcher};
 pub use inline::{ElementId, InlineObject, LinkTable, MAX_LINKS, MAX_OBJECT_ROWS, MAX_OBJECTS, ObjectTable};
+pub use material::Material;
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, WinSize};
 pub use reflow::ReflowMap;

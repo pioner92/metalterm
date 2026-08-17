@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSEvent, NSView};
+use objc2_app_kit::{NSBezierPath, NSEvent, NSGraphicsContext, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
 use mt_core::THEMES;
@@ -124,11 +124,20 @@ impl CardsView {
             let selected = theme.key == active;
 
             // The card's own surface, and an accent border on the one in use.
-            palette.bg_up.setFill();
             let path = unsafe {
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 10.0, 10.0)
             };
-            path.fill();
+            if let Some(material) = theme.material {
+                // `MATERIALS.md` §0: the swatch is the real surface, not a screenshot of
+                // one. These four palettes share Metalterm's ink — the five colour chips
+                // below are identical on all of them — so the surface is the only thing
+                // that tells them apart, and a card that did not show it would be four
+                // cards with the same picture and different names.
+                self.draw_material(material, rect, &path);
+            } else {
+                palette.bg_up.setFill();
+                path.fill();
+            }
             if selected {
                 palette.accent.setStroke();
             } else {
@@ -190,6 +199,31 @@ impl CardsView {
                 &palette.tier(0.38),
             );
         }
+    }
+
+    /// Paints one card with its own material, clipped to the card's rounded rect.
+    ///
+    /// Rebuilt on every `drawRect:` rather than cached: at card size this is a few
+    /// thousand pixels of arithmetic with no allocation beyond the one buffer, and the
+    /// settings window redraws on a click, not on a frame clock. A cache keyed by
+    /// (material, size, scale) would be more state than the work it saves.
+    fn draw_material(&self, material: mt_core::Material, rect: NSRect, path: &NSBezierPath) {
+        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        let w = ((rect.size.width * scale).round() as usize).max(1);
+        let h = ((rect.size.height * scale).round() as usize).max(1);
+        let mut pixels = vec![0u8; w * h * 4];
+        let accent = super::current_theme().accent;
+        mt_core::material::preview(material, accent, w, h, &mut pixels);
+
+        let Some(image) = super::palette::bitmap(&pixels, w, h, rect.size) else {
+            return;
+        };
+        // The rounded corner is the card's, so the surface is clipped to it rather than
+        // drawn square and covered by a border.
+        NSGraphicsContext::currentContext().inspect(|ctx| ctx.saveGraphicsState());
+        path.addClip();
+        image.drawInRect(rect);
+        NSGraphicsContext::currentContext().inspect(|ctx| ctx.restoreGraphicsState());
     }
 
     fn pick(&self, point: NSPoint) {

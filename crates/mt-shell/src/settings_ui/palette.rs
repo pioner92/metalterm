@@ -4,6 +4,7 @@
 //! nothing is cached across a change: the screen holds one [`Palette`] and builds a new one
 //! when the theme moves.
 
+use objc2::AnyThread;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSColor, NSFont};
@@ -36,6 +37,48 @@ fn colour(packed: u32) -> Retained<NSColor> {
 #[must_use]
 pub(crate) fn swatch_colour(packed: u32) -> Retained<NSColor> {
     colour(packed)
+}
+
+/// Wraps a straight-alpha RGBA8 buffer as an `NSImage` of `size` points.
+///
+/// Explicitly sRGB, for the reason [`colour`] gives: a bitmap tagged with the display's
+/// native space is a different colour on a P3 panel. `size` is in points and the buffer
+/// is in device pixels, so the image carries the backing scale rather than being
+/// resampled.
+#[must_use]
+pub(crate) fn bitmap(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    size: objc2_foundation::NSSize,
+) -> Option<Retained<objc2_app_kit::NSImage>> {
+    use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage};
+
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            width as isize,
+            height as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            (width * 4) as isize,
+            32,
+        )
+    }?;
+    let data = rep.bitmapData();
+    // `initWithBitmapDataPlanes:` with a null plane makes the rep own its buffer; this
+    // fills that buffer rather than handing AppKit a pointer into a `Vec` that is about
+    // to be dropped.
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), data.cast::<u8>(), pixels.len());
+    }
+    let image = NSImage::initWithSize(NSImage::alloc(), size);
+    image.addRepresentation(&rep);
+    Some(image)
 }
 
 impl Palette {

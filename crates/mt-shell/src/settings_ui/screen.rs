@@ -66,6 +66,11 @@ pub struct Group {
     /// True for `BINDINGS`, whose rows the design separates with a hairline — a list of
     /// shortcuts rather than a list of settings, and it reads as one.
     pub ruled: bool,
+    /// True for `SURFACE`, whose two knobs only exist on the four palettes that carry a
+    /// material. On the other fourteen the group is **absent**, not greyed: `SETTINGS.md`
+    /// §1.3 is explicit that "a greyed-out row is worse than an absent one", and a Grain
+    /// slider that moves nothing is exactly that.
+    pub needs_material: bool,
 }
 
 pub struct Tab {
@@ -81,6 +86,7 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
         cards: false,
         gutter: false,
         ruled: false,
+        needs_material: false,
     }
 }
 
@@ -118,11 +124,23 @@ pub static TABS: &[Tab] = &[
         groups: &[
             Group {
                 title: "PALETTE",
-                note: "14 built in \u{00b7} ~/.config/metalterm/themes",
+                note: "18 built in \u{00b7} 4 with a shader surface",
                 rows: &[],
                 cards: true,
                 gutter: false,
                 ruled: false,
+                needs_material: false,
+            },
+            Group {
+                title: "SURFACE",
+                // §5: one factual note, and it must be checkable. `sh = 0` really is a
+                // shippable window — `MATERIALS.md` §1 makes it the projector setting.
+                note: "sheen 0 is a flat matte body",
+                rows: &[Row::Wired(Field::Grain), Row::Wired(Field::Sheen)],
+                cards: false,
+                gutter: false,
+                ruled: false,
+                needs_material: true,
             },
             group(
                 "SIZE",
@@ -175,6 +193,7 @@ pub static TABS: &[Tab] = &[
                 cards: false,
                 gutter: true,
                 ruled: false,
+                needs_material: false,
             },
             Group {
                 title: "TIMING",
@@ -183,6 +202,7 @@ pub static TABS: &[Tab] = &[
                 cards: false,
                 gutter: true,
                 ruled: false,
+                needs_material: false,
             },
         ],
     },
@@ -248,6 +268,7 @@ pub static TABS: &[Tab] = &[
                 cards: false,
                 gutter: false,
                 ruled: true,
+                needs_material: false,
                 rows: &[
                     Row::stub("Command palette", "", Stub::Keycap("\u{2318}K")),
                     Row::stub("Find in session", "", Stub::Keycap("\u{2318}F")),
@@ -405,6 +426,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `MATERIALS.md` §1's two knobs sit directly under the palette grid, and only the
+    /// four palettes that carry a material ever show them.
+    ///
+    /// The order matters as much as the membership: §3's groups run "most likely to be
+    /// changed first", and a surface knob is meaningless until a surface is picked — so
+    /// it follows the cards rather than sitting above them or in a section of its own.
+    #[test]
+    fn the_surface_knobs_follow_the_palette_grid_and_need_a_material() {
+        let appearance = &TABS[0];
+        assert_eq!(appearance.title, "Appearance");
+        assert!(appearance.groups[0].cards, "the palette grid comes first");
+
+        let surface = &appearance.groups[1];
+        assert_eq!(surface.title, "SURFACE");
+        assert!(
+            surface.needs_material,
+            "SURFACE must vanish on the fourteen palettes with no substrate —              SETTINGS.md §1.3: a greyed-out row is worse than an absent one"
+        );
+        let fields: Vec<Field> = surface
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Wired(field) => Some(*field),
+                Row::Stubbed { .. } => None,
+            })
+            .collect();
+        assert_eq!(fields, vec![Field::Grain, Field::Sheen]);
+
+        // And nothing else in the app hides behind a material.
+        let hidden: Vec<&str> = TABS
+            .iter()
+            .flat_map(|tab| tab.groups.iter())
+            .filter(|g| g.needs_material)
+            .map(|g| g.title)
+            .collect();
+        assert_eq!(hidden, vec!["SURFACE"]);
     }
 
     /// The tabs the design names, in its order, plus the one this build adds.

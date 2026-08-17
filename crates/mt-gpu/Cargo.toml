@@ -13,5 +13,10 @@ objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }
 objc2-quartz-core = { workspace = true }
 
+# Build-only: the noise generator runs in `build.rs` and none of it is linked into the
+# shipping binary — what ships is the baked blob it writes.
+[build-dependencies]
+mt-noise = { workspace = true }
+
 [dev-dependencies]
 mt-core = { workspace = true }

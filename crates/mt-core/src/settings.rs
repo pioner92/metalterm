@@ -61,7 +61,7 @@ impl Section {
     #[must_use]
     pub const fn note(self) -> &'static str {
         match self {
-            Self::Appearance => "14 built in",
+            Self::Appearance => "18 built in, 4 with a surface",
             Self::Motion => "every animation is a shader path",
             Self::Typography => "resizes the grid",
             Self::Shell => "10 000 lines is the memory budget",
@@ -74,6 +74,8 @@ impl Section {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field {
     Theme,
+    Grain,
+    Sheen,
     CommandGutter,
     BlockDepth,
     BlockFold,
@@ -166,8 +168,10 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::Theme,
+        Self::Grain,
+        Self::Sheen,
         Self::UiZoom,
         Self::CommandGutter,
         Self::BlockDepth,
@@ -203,6 +207,12 @@ impl Field {
     pub const fn path(self) -> (&'static str, &'static str) {
         match self {
             Self::Theme => ("appearance", "theme"),
+            // `MATERIALS.md` §10's table, minus its `name` and `reacts` keys. Which
+            // surface is drawn is a property of the palette in this build, so the material
+            // has no identity of its own to write down; and there is no reactivity left for
+            // `reacts` to govern. These two are the knobs §1 defines.
+            Self::Grain => ("appearance.material", "grain"),
+            Self::Sheen => ("appearance.material", "sheen"),
             Self::CommandGutter => ("appearance", "command_gutter"),
             Self::BlockDepth => ("appearance", "block_depth"),
             Self::BlockFold => ("motion", "block_fold"),
@@ -243,9 +253,12 @@ impl Field {
     #[must_use]
     pub const fn section(self) -> Section {
         match self {
-            Self::Theme | Self::UiZoom | Self::CommandGutter | Self::BlockDepth => {
-                Section::Appearance
-            }
+            Self::Theme
+            | Self::Grain
+            | Self::Sheen
+            | Self::UiZoom
+            | Self::CommandGutter
+            | Self::BlockDepth => Section::Appearance,
             Self::BlockFold
             | Self::NewLine
             | Self::Commit
@@ -288,6 +301,8 @@ impl Field {
             // which a hardcoded "graphite" here did.
             Self::Theme => Value::Text(String::from(crate::theme::DEFAULT_THEME_KEY)),
             Self::CommandGutter | Self::BlockDepth => Value::Bool(true),
+            // §1: both default to 1.0, and `sh = 0` must stay a legal window.
+            Self::Grain | Self::Sheen => Value::Float(1.0),
             // §8: "never a Metalterm-only opinion" — the shipped value follows the
             // system, and the screen offers on/off as an override.
             Self::ReduceMotion => Value::Text(String::from("system")),
@@ -297,7 +312,13 @@ impl Field {
             Self::Commit => Value::Text(String::from("carry")),
             Self::Keypress => Value::Text(String::from("extrude")),
             Self::CursorMotion => Value::Text(String::from("ease")),
-            Self::AgentLight => Value::Text(String::from("rails")),
+            // `off`, not MOTION_SETTINGS §6's `rails`. `Rails` lights the window's left and
+            // right edges and animates them centre-out, which is a permanent moving element
+            // in peripheral vision for a state this build cannot even derive: §6's own
+            // `Thinking` and `Approval` have no source here, so the light spends its life
+            // reporting `Idle` and `Running`. All six variants are still selectable; only
+            // the shipped default changed.
+            Self::AgentLight => Value::Text(String::from("off")),
             Self::DecayMode => Value::Text(String::from("auto")),
             // §9: 260 ms, because above ~320 ms the terminal feels slow at 120 Hz.
             Self::Duration => Value::Int(260),
@@ -324,6 +345,8 @@ impl Field {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Theme => "Theme",
+            Self::Grain => "Grain",
+            Self::Sheen => "Sheen",
             Self::CommandGutter => "Command gutter",
             Self::BlockDepth => "Block depth",
             Self::BlockFold => "Block fold",
@@ -359,6 +382,10 @@ impl Field {
     pub const fn sublabel(self) -> &'static str {
         match self {
             Self::Theme => "every colour on screen",
+            // §5: say what it affects, never what the control does. Both name the four
+            // palettes they reach, because on the other fourteen they do nothing at all.
+            Self::Grain => "texture on the four surfaces",
+            Self::Sheen => "their lighting \u{b7} 0 is matte",
             Self::CommandGutter => "left marks per command",
             Self::BlockDepth => "separation between command blocks",
             Self::BlockFold => "collapsing a command's output",
@@ -595,6 +622,7 @@ pub enum Control {
 pub fn control_of(field: Field) -> Control {
     match field {
         Field::Theme => Control::Cards,
+        Field::Grain | Field::Sheen => Control::Slider,
         Field::CommandGutter
         | Field::BlockDepth
         | Field::MorphFx
@@ -723,6 +751,11 @@ pub fn range(field: Field) -> (f64, f64, f64) {
     match field {
         // EFFECTS' preamble: 0…1.8, step 0.05.
         Field::Intensity => (0.0, 1.8, 0.05),
+        // `MATERIALS.md` §1 and §10. `gm` never reaches 0 — grain is the material's
+        // floor, and 0.3 is the flattest the design will ship. `sh` does reach 0: §1
+        // makes that the accessibility escape hatch and the projector setting.
+        Field::Grain => (0.3, 1.8, 0.05),
+        Field::Sheen => (0.0, 1.6, 0.05),
         // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),

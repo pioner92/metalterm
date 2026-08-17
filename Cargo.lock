@@ -170,11 +170,16 @@ version = "0.1.1"
 dependencies = [
  "mt-atlas",
  "mt-core",
+ "mt-noise",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
  "objc2-quartz-core",
 ]
+
+[[package]]
+name = "mt-noise"
+version = "0.1.1"
 
 [[package]]
 name = "mt-shell"

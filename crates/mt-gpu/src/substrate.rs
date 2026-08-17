@@ -1,0 +1,419 @@
+//! Pass 0 — the window substrate (`MATERIALS.md`).
+//!
+//! One full-screen triangle written straight into the drawable before anything else.
+//! Not a separate render target: §11 is explicit that compositing an offscreen would
+//! spend the whole background budget on bandwidth.
+//!
+//! **What this costs, per frame.** One draw call, three vertices, no vertex buffer.
+//! Zero bytes uploaded — the uniform block travels through `setFragmentBytes`, an inline
+//! argument, never a `MTLBuffer`. Zero allocations in [`Substrate::uniforms`]. Seven
+//! texture bindings, all `Retained` clones of one shared set owned by
+//! [`GpuContext`](crate::context), so a second tab costs no texture memory at all.
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLDevice, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPipelineState, MTLResource, MTLSize, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
+};
+
+use mt_core::Theme;
+use mt_core::material::{self, Material};
+
+use crate::gpu::{Gpu, GpuError};
+use crate::tiles;
+
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+
+/// Byte-identical to `SubstrateUniforms` in `shaders/substrate.metal`. The layout test
+/// in `tests/substrate.rs` is what keeps the two in step.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubstrateUniforms {
+    pub size_pt: [f32; 2],
+    pub scale: f32,
+    pub material: u32,
+
+    pub gm: f32,
+    pub sh: f32,
+    pub material_scale: f32,
+    pub dither_phase: f32,
+
+    pub base0: [f32; 4],
+    pub base1: [f32; 4],
+    pub base2: [f32; 4],
+    pub accent: [f32; 4],
+
+    pub geometry: [f32; 4],
+    pub ao: [f32; 4],
+    pub ao_stop: [f32; 2],
+    pub mid_stop: f32,
+    pub glow_gain: f32,
+
+    pub glow_centre_pt: [f32; 2],
+    pub ceramic_azimuth: f32,
+    pub ceramic_bounce: f32,
+
+    pub carbon_tilt: f32,
+    pub softbox_gain: f32,
+    pub glass_parallax: [f32; 2],
+
+    /// §4/§8.3's chrome bands, in points: titlebar height, dock hairline y, status bar
+    /// top, hairline thickness.
+    pub chrome_bands: [f32; 4],
+}
+
+/// Where §4's chrome bands sit this frame, in **points**.
+///
+/// A band that is not drawn — the status bar on the alternate screen, the dock hairline
+/// when the dock is not the input surface — is pushed off the bottom of the window
+/// rather than flagged, so the shader stays branch-per-band with no extra uniform.
+#[derive(Debug, Clone, Copy)]
+pub struct ChromeBands {
+    pub titlebar_height: f32,
+    pub dock_rule_y: f32,
+    pub status_top: f32,
+    pub hairline: f32,
+}
+
+impl ChromeBands {
+    /// Nothing drawn: every band off the bottom edge.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            titlebar_height: 0.0,
+            dock_rule_y: f32::MAX,
+            status_top: f32::MAX,
+            hairline: 0.0,
+        }
+    }
+}
+
+/// The seven baked tiles as GPU textures. One set per process.
+#[derive(Clone)]
+pub struct MaterialTiles {
+    textures: [Texture; 7],
+}
+
+impl MaterialTiles {
+    /// Creates and fills the textures. Runs once, at `GpuContext::new`.
+    ///
+    /// Shared storage and `replaceRegion` rather than private storage and a blit: 620 KiB
+    /// that is written once and never again does not justify a staging buffer and a
+    /// blit encoder, and on unified memory the copy would cost more than the residency.
+    pub fn new(gpu: &Gpu) -> Result<Self, GpuError> {
+        let mut made: Vec<Texture> = Vec::with_capacity(tiles::LAYOUT.len());
+        for (index, entry) in tiles::LAYOUT.iter().enumerate() {
+            // Two channels because §3.2's alpha is its own noise field; four would
+            // double the residency to carry two bytes of nothing.
+            let format = if entry.channels == 2 {
+                MTLPixelFormat::RG8Unorm
+            } else {
+                MTLPixelFormat::R8Unorm
+            };
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    format,
+                    entry.width as usize,
+                    entry.height as usize,
+                    false,
+                )
+            };
+            desc.setStorageMode(MTLStorageMode::Shared);
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let texture = gpu.device.newTextureWithDescriptor(&desc).ok_or(
+                GpuError::PipelineCreate("material tile", "texture allocation failed".into()),
+            )?;
+            texture.setLabel(Some(&NSString::from_str(&format!("mt.tile.{index}"))));
+
+            let bytes = tiles::slice(index);
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width: entry.width as usize,
+                    height: entry.height as usize,
+                    depth: 1,
+                },
+            };
+            unsafe {
+                texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    region,
+                    0,
+                    std::ptr::NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap(),
+                    entry.width as usize * entry.channels as usize,
+                );
+            }
+            made.push(texture);
+        }
+        let textures: [Texture; 7] = made.try_into().map_err(|_| {
+            GpuError::PipelineCreate("material tiles", "the layout is not 7 tiles".into())
+        })?;
+        Ok(Self { textures })
+    }
+
+    fn bind(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
+        for (index, texture) in self.textures.iter().enumerate() {
+            unsafe { enc.setFragmentTexture_atIndex(Some(texture), index) };
+        }
+    }
+}
+
+/// Per-material static state.
+///
+/// Holds no material of its own: which surface is drawn is a property of the active
+/// palette, and [`uniforms`](Self::uniforms) takes it as an argument. That is what makes
+/// switching to a flat theme genuinely free rather than "a material that happens to be
+/// off".
+///
+/// **There is no reactivity here, by decision.** `MATERIALS.md` §5.4–§8.4 specify five
+/// reactive channels — the glow following the prompt row, the softbox azimuth and Carbon's
+/// tilt under the pointer, Ceramic's bounce under the agent, Smoked Glass's parallax under
+/// the window, and the focus dim. Every one of them is authored to sit *below the threshold
+/// of conscious motion* (§5.4's own words), and measured on screen they land at 1–2 of 255
+/// on a surface whose entire range is 19 — §13 says the reference tiles are only legible
+/// "brightness-lifted ≈ 5×". They were removed rather than kept: each one cost a per-frame
+/// spring, an event subscription, and — through `animating()` — the right to wake the frame
+/// loop, which is the expensive part. What is left is a still surface, which is what §8.4
+/// already asks fibre and grain to be: they "never move, at all, for any reason".
+///
+/// The glow itself stays. It is slot 7 of §8.1's layer stack, part of what the material
+/// *looks like*, and it now sits at the authored `(0.14 W, 0.96 H)` the reference renders
+/// it at rather than tracking anything.
+pub struct Substrate {
+    gm: f32,
+    sh: f32,
+    /// 16-step golden-ratio sequence for §2.6's per-frame dither offset. The one thing on
+    /// this type that still changes between frames, and it is not motion — it is what stops
+    /// a still gradient banding on 8-bit.
+    dither_step: u32,
+}
+
+impl Default for Substrate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Substrate {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            gm: 1.0,
+            sh: 1.0,
+            dither_step: 0,
+        }
+    }
+
+    /// Both gains together: clamping one against a stale copy of the other is how a
+    /// slider drag silently resets its neighbour.
+    pub const fn set_gains(&mut self, gm: f32, sh: f32) {
+        self.gm = gm.clamp(0.3, 1.8);
+        self.sh = sh.clamp(0.0, 1.6);
+    }
+
+    #[must_use]
+    pub const fn gains(&self) -> (f32, f32) {
+        (self.gm, self.sh)
+    }
+
+    /// Walks §2.6's dither phase. Never disabled, at any `gm`: it is why Ceramic's softbox
+    /// does not band on an 8-bit panel.
+    ///
+    /// Takes no frame time and returns nothing, because there is nothing here to integrate
+    /// any more — and it must never report "still animating", which is what used to let the
+    /// substrate hold the frame loop open (§11: idle frames are skipped entirely).
+    pub const fn advance(&mut self) {
+        self.dither_step = (self.dither_step + 1) % 16;
+    }
+
+    /// Builds the frame's uniform block. Allocation-free by construction — every field
+    /// is a copy out of `self` or a small arithmetic expression.
+    #[must_use]
+    pub fn uniforms(
+        &self,
+        material: Material,
+        size_pt: [f32; 2],
+        scale: f32,
+        theme: &Theme,
+        bands: ChromeBands,
+    ) -> SubstrateUniforms {
+        // The stops as authored. `theme.bg` is the middle one by construction — the
+        // palette and the material are two halves of the same theme — so there is
+        // nothing to transplant; see `mt_core::material` on §9.
+        let stops = material::stops_f32(material.base_stops());
+        let geometry = material.base_geometry();
+        let ao = material.ao();
+        // §9: on a high-chroma palette the 5.5 % peak reads as a colour cast rather than
+        // a light, so clamp the glow there.
+        let cast_guard = if material::chroma_of(theme.accent) > 0.16 {
+            4.5 / 5.5
+        } else {
+            1.0
+        };
+        // 16-step golden-ratio sequence (§2.6). Parenthesised because the fractional part
+        // is taken first and then scaled to the tile; the other reading is a much larger
+        // offset.
+        let dither_phase = ((self.dither_step as f32 * 0.618_034) % 1.0) * 64.0;
+
+        SubstrateUniforms {
+            size_pt,
+            scale,
+            material: material as u32,
+            gm: self.gm,
+            sh: self.sh,
+            // §2.4: an internal debug uniform only, never a user setting. 0.65 is the
+            // value for diffing a build screenshot against the 800 pt reference tiles.
+            material_scale: 1.0,
+            dither_phase,
+            base0: stops[0],
+            base1: stops[1],
+            base2: stops[2],
+            accent: unpack(theme.accent),
+            geometry: [geometry[0], geometry[1], geometry[2], geometry[3]],
+            ao: [ao[0], ao[1], ao[2], ao[3]],
+            ao_stop: [ao[4], ao[5]],
+            mid_stop: geometry[4],
+            // Every reactive channel at its authored rest value — see the note on this
+            // struct for why none of them is a channel any more. The shader is untouched
+            // and still reads all five; they simply never change.
+            glow_gain: cast_guard,
+            // §8.1's own anchor, and the position `Metalterm Materials.dc.html` renders
+            // the reference at: 14 % across, 96 % down. `material::preview` uses the same
+            // pair, so the settings card and the window agree.
+            glow_centre_pt: [0.14 * size_pt[0], 0.96 * size_pt[1]],
+            ceramic_azimuth: 112.0,
+            ceramic_bounce: 1.0,
+            carbon_tilt: 0.0,
+            softbox_gain: 1.0,
+            glass_parallax: [0.0, 0.0],
+            chrome_bands: [
+                bands.titlebar_height,
+                bands.dock_rule_y,
+                bands.status_top,
+                bands.hairline,
+            ],
+        }
+    }
+
+    /// One draw. `setFragmentBytes` rather than a buffer, so this uploads nothing.
+    pub fn encode(
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        pipeline: &Pipeline,
+        tiles: &MaterialTiles,
+        uniforms: &SubstrateUniforms,
+    ) -> u32 {
+        enc.setRenderPipelineState(pipeline);
+        unsafe {
+            enc.setFragmentBytes_length_atIndex(
+                std::ptr::NonNull::from(uniforms).cast(),
+                size_of::<SubstrateUniforms>(),
+                0,
+            );
+        }
+        tiles.bind(enc);
+        unsafe {
+            enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        1
+    }
+}
+
+fn unpack(rgba: u32) -> [f32; 4] {
+    [
+        ((rgba >> 24) & 0xff) as f32 / 255.0,
+        ((rgba >> 16) & 0xff) as f32 / 255.0,
+        ((rgba >> 8) & 0xff) as f32 / 255.0,
+        1.0,
+    ]
+}
+
+/// `MATERIALS.md` §4 and `COLORS_RESOLVED.md` §8.3, as a test.
+///
+/// The tints themselves live in `substrate.metal`'s `chromeOver`, not here. The blend
+/// unit composites in **linear** light and these alphas were authored in sRGB, so the
+/// only place they mean what the handoff says is inside pass 0's own fragment, before
+/// the linearise. What stays on this side is the arithmetic, so the published composites
+/// can be checked without a GPU.
+#[cfg(test)]
+mod chrome_tests {
+    use mt_core::Material;
+
+    /// sRGB source-over, which is what `chromeOver` does.
+    fn over(base: u32, tint: u32, alpha: f64) -> u32 {
+        let mut out = 0u32;
+        for shift in [16u32, 8, 0] {
+            let b = f64::from((base >> shift) & 0xff);
+            let s = f64::from((tint >> shift) & 0xff);
+            out = (out << 8) | ((b + (s - b) * alpha).round() as u32).min(255);
+        }
+        out
+    }
+
+    /// §8.3's published composites, per material, over §8.2's substrate at the same row.
+    ///
+    /// This is the check that pins the divider bug: the same arithmetic run in linear
+    /// light gives `#434347` for the Ceramic dock hairline instead of `#1d1d20`, which
+    /// is `COLORS_RESOLVED.md` §0 row 3's "mid-grey" divider exactly.
+    #[test]
+    fn the_chrome_alphas_composite_to_the_published_values() {
+        // (material, titlebar substrate, dock substrate, status substrate)
+        let substrate: [(Material, u32, u32, u32); 4] = [
+            (Material::AnodisedObsidian, 0x121114, 0x09090b, 0x080709),
+            (Material::DarkCeramic, 0x181921, 0x111114, 0x111113),
+            (Material::CarbonSurface, 0x131418, 0x0b0b0f, 0x0a0a0d),
+            (Material::SmokedGlass, 0x111319, 0x090b0e, 0x090a0d),
+        ];
+        // (titlebar fill, titlebar hairline, dock hairline, status fill)
+        let want: [(u32, u32, u32, u32); 4] = [
+            (0x18171a, 0x1e1d21, 0x161517, 0x070608),
+            (0x1e1f26, 0x24252c, 0x1d1d20, 0x0e0e10),
+            (0x191a1e, 0x202125, 0x17171b, 0x08080b),
+            (0x17191e, 0x1e2025, 0x16171a, 0x08090b),
+        ];
+        for (index, (material, titlebar, dock, status)) in substrate.into_iter().enumerate() {
+            let (w_fill, w_rule, w_dock, w_status) = want[index];
+            for (label, got, expected) in [
+                ("titlebar fill 2.5 %", over(titlebar, 0x00ff_ffff, 0.025), w_fill),
+                ("titlebar hairline 5.5 %", over(titlebar, 0x00ff_ffff, 0.055), w_rule),
+                ("dock hairline 5 %", over(dock, 0x00ff_ffff, 0.05), w_dock),
+                ("status fill black 16 %", over(status, 0, 0.16), w_status),
+            ] {
+                for shift in [16u32, 8, 0] {
+                    let (x, y) = ((got >> shift) & 0xff, (expected >> shift) & 0xff);
+                    assert!(
+                        x.abs_diff(y) <= 1,
+                        "{material:?} {label}: #{got:06x} vs §8.3's #{expected:06x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Why `chromeOver` exists at all, stated as a number.
+    ///
+    /// The same `white 5 %` blended by the hardware — linear light, because the drawable
+    /// is `bgra8Unorm_sRGB` — lands four times brighter than the design's sRGB answer.
+    /// If this assertion ever changes, the premise behind pass 0 owning the chrome has
+    /// changed with it.
+    #[test]
+    fn a_linear_blend_of_the_same_alpha_is_four_times_too_bright() {
+        let lin = |c: f64| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let v = lin(f64::from(0x11u32) / 255.0) * (1.0 - 0.05) + 0.05;
+        let encoded = if v <= 0.003_130_8 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        assert_eq!((encoded * 255.0).round() as u32, 0x43);
+        assert_eq!(over(0x111114, 0x00ff_ffff, 0.05) & 0xff, 0x20);
+    }
+}

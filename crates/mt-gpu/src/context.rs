@@ -42,6 +42,10 @@ pub type SharedAtlas = Rc<RefCell<Atlas>>;
 /// Handed out as `Retained` clones, which are retain/release on the same underlying
 /// `MTLRenderPipelineState` — sharing the object, not copying it.
 pub struct Pipelines {
+    /// Pass 0, the window material. No blending: the substrate writes every pixel of
+    /// the drawable before anything reads it, so there is nothing underneath to blend
+    /// with and the blend unit would be pure cost.
+    pub substrate: Pipeline,
     pub bg: Pipeline,
     pub rule: Pipeline,
     pub gutter: Pipeline,
@@ -59,6 +63,13 @@ impl Pipelines {
         // Backgrounds blend over the clear; glyphs blend over the backgrounds. Both
         // premultiplied (RENDERER §5.5).
         Ok(Self {
+            substrate: gpu.pipeline(
+                "substrate",
+                "substrate_vertex",
+                "substrate_fragment",
+                format,
+                false,
+            )?,
             bg: gpu.pipeline("cell.bg", "cell_bg_vertex", "cell_bg_fragment", format, true)?,
             rule: gpu.pipeline(
                 "cell.rule",
@@ -153,6 +164,10 @@ pub struct GpuContext {
     pub gpu: Gpu,
     pub pipelines: Pipelines,
     pub format: MTLPixelFormat,
+    /// One set of `MATERIALS.md` noise tiles for the whole process — the same sharing
+    /// the glyph atlas gets, and for the same reason: a second tab must cost its buffers
+    /// and nothing else. 620 KiB, once.
+    pub tiles: crate::substrate::MaterialTiles,
     atlases: RefCell<Vec<(AtlasKey, AtlasHandle)>>,
 }
 
@@ -160,10 +175,12 @@ impl GpuContext {
     pub fn new(format: MTLPixelFormat) -> Result<Rc<Self>, GpuError> {
         let gpu = Gpu::new()?;
         let pipelines = Pipelines::new(&gpu, format)?;
+        let tiles = crate::substrate::MaterialTiles::new(&gpu)?;
         Ok(Rc::new(Self {
             gpu,
             pipelines,
             format,
+            tiles,
             atlases: RefCell::new(Vec::new()),
         }))
     }

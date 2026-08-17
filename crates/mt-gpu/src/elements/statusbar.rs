@@ -35,7 +35,7 @@ pub struct SessionStatus<'a> {
 /// switch changes them without touching the model, and a key that ignored them would
 /// hand back correctly-shaped but stale-coloured text until the next branch change.
 /// (branch, added, modified, untracked, ahead, sep_colour, ok, modified_colour, dim2).
-type CacheKey = (String, u32, u32, u32, u32, u32, u32, u32, u32, u32);
+type CacheKey = (String, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
 
 #[derive(Default)]
 pub struct StatusBarCache {
@@ -55,6 +55,7 @@ impl StatusBarCache {
         ok: u32,
         modified_colour: u32,
         dim2: u32,
+        dirty_colour: u32,
     ) -> &[(String, u32)] {
         // Compared field-by-field against the *stored* key first, so the common
         // "nothing changed" path never pays for `model.branch.to_string()` — building a
@@ -71,6 +72,7 @@ impl StatusBarCache {
                 && k.7 == ok
                 && k.8 == modified_colour
                 && k.9 == dim2
+                && k.10 == dirty_colour
         });
         if !unchanged {
             self.run.clear();
@@ -82,7 +84,11 @@ impl StatusBarCache {
                     (model.modified, '~', modified_colour),
                     (model.untracked, '?', dim2),
                     (model.ahead, '\u{2191}', dim2),
-                    (model.stashes, '*', dim2),
+                    // `COLORS_RESOLVED.md` §0 row 7 and §4: the `*` count is `w`, not a
+                    // dim tier. It is the only mark in the footer that means "there is
+                    // uncommitted work here", and reading as chrome is what got it onto
+                    // the list of ten values a build gets wrong.
+                    (model.stashes, '*', dirty_colour),
                 ] {
                     if count > 0 {
                         self.run.push((format!("{prefix}{count}"), colour));
@@ -100,6 +106,7 @@ impl StatusBarCache {
                 ok,
                 modified_colour,
                 dim2,
+                dirty_colour,
             );
             self.key = Some(key);
             self.generation += 1;
@@ -123,6 +130,11 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     // not where the browser that authored the value put it and not a number anyone can
     // name. `--bg0` belongs to the theme (`Theme::bg0`), because the values the design
     // names for it do not share a ratio with their backgrounds.
+    // MATERIALS §4: over a material the fill and the hairline belong to pass 0, which
+    // composites them in sRGB — the blend unit here works in linear light and would put
+    // this bar four times too bright. Only the text below is ours.
+    let flat = theme.material.is_none();
+    if flat {
     kit.push_shape(ShapeInstance {
         origin: [rect.x as f32, rect.y as f32],
         size: [rect.w as f32, rect.h as f32],
@@ -149,6 +161,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
         anim: 0,
         square_corners: 0,
     });
+    }
 
     // 12 pt mono (spec called for 10), centred in the 28 pt band — not the grid's own size,
     // which is what `Kit::body` draws and what made this bar read a size and a half too large.
@@ -166,6 +179,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     let dim2 = theme.d2();
     let ok = Role::Ok.color(&theme);
     let modified_colour = Role::Link.color(&theme); // §7's --l
+    let dirty_colour = Role::Warn.color(&theme); // §4's `*177 dirty` -> `w`
 
     let text_w = |kit: &mut Kit, s: &str| kit.text_width(s, TEXT_PT, TEXT_WEIGHT);
     let draw_text =
@@ -174,7 +188,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     // §7 reads left to right as one run — `path │ branch +3 ~1 ?9 ↑2` — so it is laid out
     // that way. The path is the only variable-width part, and it is measured first so the
     // run behind it starts at a known pen rather than being right-aligned away from it.
-    let git = cache.git_run(model, sep_colour, ok, modified_colour, dim2);
+    let git = cache.git_run(model, sep_colour, ok, modified_colour, dim2, dirty_colour);
     let git_width: f64 = git.iter().map(|(s, _)| text_w(kit, s) + gap).sum();
 
     // The path loses its head first — the leaf identifies the location, the head does
@@ -388,7 +402,9 @@ mod tests {
         assert!(rightmost < 420.0, "the path ran past the bar's own width: {rightmost}");
     }
 
-    const COLOURS: (u32, u32, u32, u32) = (1, 2, 3, 4); // (sep, ok, modified, dim2)
+    /// (sep, ok, modified, dim2, dirty) — distinct sentinels, so a run that picked the
+    /// wrong token shows up as the wrong number rather than as a plausible colour.
+    const COLOURS: (u32, u32, u32, u32, u32) = (1, 2, 3, 4, 5);
 
     /// `/Users/alex/src` is `~/src`; `/Users/alexander` is not `~ander`. The boundary
     /// check is the only thing between those two, and a bare prefix test gets the second
@@ -434,15 +450,15 @@ mod tests {
     fn drawing_the_same_model_twice_does_not_reallocate_the_git_run() {
         let mut cache = StatusBarCache::default();
         let model = SessionStatus { branch: "main", added: 3, ..Default::default() };
-        let (sep, ok, modified, dim2) = COLOURS;
-        cache.git_run(&model, sep, ok, modified, dim2);
+        let (sep, ok, modified, dim2, dirty) = COLOURS;
+        cache.git_run(&model, sep, ok, modified, dim2, dirty);
         let first_ptr = cache.run.as_ptr();
         let generation_before = cache.generation;
         // Same model, same colours: the second call must be a cache hit — not merely a
         // rebuild that happens to land on the same allocation. `Vec::clear` reuses its
         // buffer, so the pointer alone cannot tell the two apart; `generation` can, since
         // it is only bumped on an actual rebuild.
-        cache.git_run(&model, sep, ok, modified, dim2);
+        cache.git_run(&model, sep, ok, modified, dim2, dirty);
         assert_eq!(cache.generation, generation_before, "unchanged model must not rebuild");
         assert_eq!(
             cache.run.as_ptr(),
@@ -454,11 +470,11 @@ mod tests {
     #[test]
     fn a_changed_branch_rebuilds_the_cached_run() {
         let mut cache = StatusBarCache::default();
-        let (sep, ok, modified, dim2) = COLOURS;
+        let (sep, ok, modified, dim2, dirty) = COLOURS;
         let a = SessionStatus { branch: "main", ..Default::default() };
         let b = SessionStatus { branch: "feature", ..Default::default() };
-        cache.git_run(&a, sep, ok, modified, dim2);
-        let run = cache.git_run(&b, sep, ok, modified, dim2);
+        cache.git_run(&a, sep, ok, modified, dim2, dirty);
+        let run = cache.git_run(&b, sep, ok, modified, dim2, dirty);
         assert!(run.iter().any(|(s, _)| s.contains("feature")));
     }
 
@@ -468,8 +484,8 @@ mod tests {
         // counts — the cache must not keep serving the old palette.
         let mut cache = StatusBarCache::default();
         let model = SessionStatus { branch: "main", ..Default::default() };
-        cache.git_run(&model, 1, 2, 3, 4);
-        let run = cache.git_run(&model, 10, 20, 30, 40);
+        cache.git_run(&model, 1, 2, 3, 4, 5);
+        let run = cache.git_run(&model, 10, 20, 30, 40, 50);
         assert!(
             run.iter().any(|(s, colour)| s.contains("main") && *colour == 20),
             "the branch kept the stale colour after the palette changed"

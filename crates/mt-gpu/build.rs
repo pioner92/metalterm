@@ -1,8 +1,15 @@
-//! Compiles every `shaders/*.metal` into a single `default.metallib`.
+//! Compiles every `shaders/*.metal` into a single `default.metallib`, and bakes
+//! `MATERIALS.md`'s noise tiles into one blob.
 //!
 //! The path is baked in via `rustc-env` so `cargo test` and `cargo run` find it
 //! without an app bundle. `xtask bundle` copies the same file into
 //! `Contents/Resources/`, and `metallib_path()` prefers the bundle at runtime.
+//!
+//! The tiles are generated here rather than at launch because the void-and-cluster blue
+//! noise alone is O(n²) and the six turbulence fields are a few million lattice
+//! evaluations — tens of milliseconds a terminal should never spend. Baked, they are
+//! `include_bytes!`-ed into the binary's read-only data: file-backed, pageable and
+//! evictable, not heap.
 
 use std::{env, fs, path::PathBuf, process::Command};
 
@@ -49,6 +56,24 @@ fn main() {
     run(cmd, "linking default.metallib");
 
     println!("cargo:rustc-env=MT_METALLIB={}", lib.display());
+
+    bake_tiles(&out);
+}
+
+/// `MATERIALS.md` §3's six turbulence tiles plus §2.6's blue-noise dither tile,
+/// concatenated in that order. `crate::tiles::LAYOUT` carries the offsets — the blob has
+/// no header, because a header would be runtime parsing of something the compiler
+/// already knows.
+fn bake_tiles(out: &std::path::Path) {
+    let mut blob: Vec<u8> = Vec::with_capacity(640 * 1024);
+    for spec in &mt_noise::SPECS {
+        blob.extend_from_slice(&mt_noise::bake(spec));
+    }
+    blob.extend_from_slice(&mt_noise::bluenoise::tile_64());
+
+    let tiles = out.join("tiles.bin");
+    fs::write(&tiles, &blob).expect("writing tiles.bin");
+    println!("cargo:rustc-env=MT_TILES={}", tiles.display());
 }
 
 fn run(mut cmd: Command, what: &str) {

@@ -1269,6 +1269,10 @@ pub struct Renderer {
     /// The active palette. Everything drawn reads its colours from here (THEMES §1).
     pub theme: Theme,
     clear_srgb: [u8; 3],
+    /// `MATERIALS.md`'s pass 0 and its reactive channels. Live only while the active
+    /// palette names a material; on the other fourteen this struct is inert and pass 0
+    /// is never encoded.
+    substrate: crate::substrate::Substrate,
     timers: Vec<GpuTimer>,
     last_resync: f64,
     frame_index: usize,
@@ -1476,6 +1480,7 @@ impl Renderer {
             last_settings_poll: f64::NEG_INFINITY,
             theme: default_theme(),
             clear_srgb: clear_color_srgb(),
+            substrate: crate::substrate::Substrate::new(),
             timers,
             last_resync: f64::NEG_INFINITY,
             frame_index: 0,
@@ -1782,6 +1787,25 @@ impl Renderer {
             Field::Theme => {
                 let key = value.as_text().unwrap_or("graphite");
                 self.set_theme(mt_core::theme::by_key(key).unwrap_or(mt_core::THEMES[0]));
+            }
+            // `MATERIALS.md` §1's two knobs. Both are set together: clamping one against
+            // a stale copy of the other is how a slider drag silently resets its
+            // neighbour. §10 makes both `Live` — the material is not part of the grid
+            // model and must never trigger a regrid.
+            Field::Grain | Field::Sheen => {
+                let settings = self.settings.borrow();
+                let read = |f: mt_core::Field| settings.get(f).as_float().unwrap_or(1.0) as f32;
+                let (gm, sh) = match field {
+                    Field::Grain => (value.as_float().unwrap_or(1.0) as f32, read(Field::Sheen)),
+                    _ => (read(Field::Grain), value.as_float().unwrap_or(1.0) as f32),
+                };
+                drop(settings);
+                self.substrate.set_gains(gm, sh);
+                // A slider drag has to reach the screen, and the substrate is drawn on
+                // every frame the window submits — so marking the frame dirty is the
+                // whole of it. `SurfaceReacts` below deliberately does not, because
+                // turning reactivity off is a request for nothing to move.
+                self.mark_dirty();
             }
             Field::CommandGutter => {
                 flag(
@@ -5335,6 +5359,14 @@ impl Renderer {
         // was submitted. This prevents the first wheel frame after idle from consuming
         // the entire idle gap and jumping several animation frames ahead.
         let dt = frame_dt.clamp(0.0, 0.048);
+
+        // MATERIALS §2.6: walk the dither phase, and nothing else. The substrate has no
+        // reactive channel left to integrate, so — unlike every other animator in this
+        // function — it never calls `note_activity` and can never hold the frame loop
+        // open. §11's "idle frames skipped entirely" is now structural rather than a
+        // property something has to keep being true.
+        self.substrate.advance();
+
         // §3's flight is over. Cleared rather than left to the shader's age test, because
         // `commit_ms` is a wrapping `u32` of milliseconds: left set, it comes back around
         // after ~49 days and flies the newest prompt row in unprompted. The same trap
@@ -5680,6 +5712,12 @@ impl Renderer {
         let width = self.layout.viewport[0];
         let m = self.dock_metrics();
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
+        // MATERIALS §4: over a material this band and its hairline are painted by pass 0,
+        // in sRGB, where the alpha means what the handoff says it means. Drawing them
+        // here as well would put a second, linear-blended copy on top.
+        if self.theme.material.is_some() {
+            return;
+        }
         kit.push_shape(crate::shape::ShapeInstance {
             origin: [0.0, 0.0],
             size: [width as f32, y as f32],
@@ -6138,6 +6176,39 @@ impl Renderer {
 
     /// The metrics the dock is drawn with. One definition, because `begin_commit` has to
     /// measure the flight against exactly the geometry `draw_input_dock` laid out.
+    /// Where §4's chrome bands sit, in points, for pass 0 to composite.
+    ///
+    /// These are drawn by the substrate rather than as blended quads because the blend
+    /// unit works in linear light and the handoff's alphas were authored in sRGB — see
+    /// `chromeOver` in `substrate.metal`. The Rust side's job is only to say where.
+    fn chrome_bands(&self) -> crate::substrate::ChromeBands {
+        let scale = self.layout.scale;
+        let to_pt = |v: f64| (v / scale) as f32;
+        let off = f32::MAX;
+
+        // The status bar gives its band back to the grid on the alternate screen.
+        let status_top = if self.alt_screen() {
+            off
+        } else {
+            to_pt(self.layout.status_bar_band().0)
+        };
+        // The dock hairline exists only while the dock is the input surface.
+        let dock_rule_y = if self.dock_geometry.is_some() {
+            to_pt(self.layout.card_band().0)
+        } else {
+            off
+        };
+
+        crate::substrate::ChromeBands {
+            titlebar_height: to_pt(self.layout.chrome_top.round()),
+            dock_rule_y,
+            status_top,
+            // 0.5 pt, floored at one device pixel — the same rule every other hairline
+            // in this window is snapped with.
+            hairline: to_pt((0.5 * scale).max(1.0)),
+        }
+    }
+
     fn dock_metrics(&self) -> crate::elements::kit::Metrics {
         // T supplies the real grid cell; U enters only through geometry scale. The body
         // face itself is therefore never zoomed with the surrounding chrome.
@@ -6198,15 +6269,22 @@ impl Renderer {
         {
             let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
             att.setTexture(Some(&drawable.texture()));
-            att.setLoadAction(MTLLoadAction::Clear);
+            // MATERIALS §11: the substrate writes every pixel before anything else reads
+            // the target, so the clear is free work we never need. Without a material
+            // the flat theme background still has to come from somewhere.
+            if self.theme.material.is_some() {
+                att.setLoadAction(MTLLoadAction::DontCare);
+            } else {
+                att.setLoadAction(MTLLoadAction::Clear);
+                let bg = self.clear_srgb;
+                att.setClearColor(MTLClearColor {
+                    red: srgb_to_linear(bg[0]),
+                    green: srgb_to_linear(bg[1]),
+                    blue: srgb_to_linear(bg[2]),
+                    alpha: 1.0,
+                });
+            }
             att.setStoreAction(MTLStoreAction::Store);
-            let bg = self.clear_srgb;
-            att.setClearColor(MTLClearColor {
-                red: srgb_to_linear(bg[0]),
-                green: srgb_to_linear(bg[1]),
-                blue: srgb_to_linear(bg[2]),
-                alpha: 1.0,
-            });
         }
         self.timers[slot].attach(&rpd);
 
@@ -6214,6 +6292,30 @@ impl Renderer {
             return;
         };
         let uniforms = self.uniforms();
+
+        // Pass 0. Full-window, so it is encoded before the feed scissor goes on — a
+        // substrate clipped to the feed would leave the titlebar and status bands on
+        // whatever the drawable happened to hold.
+        let mut substrate_draws = 0u32;
+        if let Some(material) = self.theme.material {
+            let su = self.substrate.uniforms(
+                material,
+                [
+                    (self.layout.viewport[0] / self.layout.scale) as f32,
+                    (self.layout.viewport[1] / self.layout.scale) as f32,
+                ],
+                self.layout.scale as f32,
+                &self.theme,
+                self.chrome_bands(),
+            );
+            substrate_draws = crate::substrate::Substrate::encode(
+                &enc,
+                &self.ctx.pipelines.substrate,
+                &self.ctx.tiles,
+                &su,
+            );
+        }
+
         // The commit flight deliberately starts at the input dock, outside the feed's
         // settled bounds. Clip every terminal-owned pass to the feed so fast command
         // output cannot show through the next prompt's transparent dock while it flies
@@ -6223,7 +6325,8 @@ impl Renderer {
         // Selection and search wash go *between* the backgrounds and the glyphs, so a
         // highlight sits behind the text it marks rather than over it (§3.6).
         let cells = self.cells.len();
-        let mut draw_calls = self.text.encode_below_text(&enc, slot, cells, &uniforms);
+        let mut draw_calls =
+            substrate_draws + self.text.encode_below_text(&enc, slot, cells, &uniforms);
         // The shape pass reads the same wrapping millisecond clock the cell pass does, so
         // every animator on screen is phase-coherent (§7.3).
         let shape_uniforms = ShapeUniforms::new(uniforms.viewport, uniforms.time_ms);

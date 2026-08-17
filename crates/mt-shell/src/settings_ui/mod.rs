@@ -462,6 +462,34 @@ mod tests {
     /// own sub-labels: at 1.3 the notes ran out from under the 216 pt column and the theme
     /// cards' descriptions ran off their cards. The ratio between any two measurements has
     /// to be the same at every stop the row offers.
+    ///
+    /// Every sub-label fits the 216 pt label column.
+    ///
+    /// `draw_text_clipped` is `drawInRect:`, which crops without an ellipsis — an
+    /// overlong clause simply loses its last word and reads as a finished sentence that
+    /// says something else. The row that found this — a `Surface reacts` toggle that has
+    /// since been removed with the reactivity it governed — shipped for one build as "the
+    /// surface follows pointer and", which is why this measures rather than trusting §5's
+    /// "≤ 6 words".
+    #[test]
+    fn no_sub_label_overflows_the_label_column() {
+        let font = palette::fonts::body(palette::fonts::SUBLABEL_PT);
+        let colour = palette::swatch_colour(0xffff_ffff);
+        for field in Field::ALL {
+            let text = field.sublabel();
+            if text.is_empty() {
+                continue;
+            }
+            let width = text_width(text, &font, &colour);
+            assert!(
+                width <= sc(LABEL_COL_W),
+                "{field:?}'s sub-label is {width:.0} pt wide in a {:.0} pt column, so it \
+                 draws as {text:?} with the end cropped off",
+                sc(LABEL_COL_W)
+            );
+        }
+    }
+
     #[test]
     fn one_scale_governs_the_whole_window() {
         let (min, max, step) = mt_core::settings::range(Field::UiZoom);
