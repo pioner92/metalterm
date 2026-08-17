@@ -612,8 +612,9 @@ fn control_the_wez_sentinel_survives_a_probe_that_answers_like_it() {
 /// ```
 ///
 /// So 0.14 delivers a raw C1 byte to `Perform::execute` — it does **not** enter the CSI/OSC/
-/// DCS state a C1 introducer names. `mt-core`'s `execute` has no arm above 0x1B, so `0x9B`
-/// is dropped and the bytes that followed it are printed as literal text.
+/// DCS state a C1 introducer names, for any byte in the range. `mt-core`'s `execute` had no
+/// arm above 0x1B, so `0x9B` was dropped and the bytes that followed it printed as literal
+/// text; since R3-03 the byte prints U+FFFD and the rest still prints as text.
 ///
 /// The observable question is therefore: does `\x9b31m` set SGR red, or paint `31m`?
 #[test]
@@ -641,18 +642,24 @@ fn a4_eight_bit_csi_is_not_a_csi_introducer() {
     // raw C1 byte a control introducer* — is settled **against** wezterm by two independent
     // lineages, and we are with the majority.
     assert_eq!(eight.wez[0], "X", "wezterm should honour 0x9B as an 8-bit CSI introducer");
-    assert_eq!(eight.qw[0], "\u{fffd}31mX", "ghostty's lineage should reject 0x9B as invalid UTF-8");
-    assert_eq!(eight.mt[0], "31mX", "we should treat 0x9B as neither a control nor a glyph");
-    assert_eq!(eight.rio[0], eight.mt[0], "rio shares our vte ground dispatch and must match us");
+    for (name, rows) in [("mt", &eight.mt), ("qw", &eight.qw)] {
+        assert_eq!(
+            rows[0], "\u{fffd}31mX",
+            "{name}: 0x9B is invalid UTF-8 — neither a control introducer nor a glyph"
+        );
+    }
 
-    // What is left is a **residue** question with no consensus behind it: the byte vanishes
-    // on our side and paints U+FFFD on ghostty's. One lineage each, wezterm abstaining
-    // because it consumed the byte as a control — recorded as an oracle disagreement rather
-    // than as a defect of ours.
-    assert_ne!(
-        eight.mt[0], eight.qw[0],
-        "the residue divergence closed — A4's verdict in SEMANTIC-CORRECTNESS.md needs revisiting"
-    );
+    // **A4's residue half, closed by R3-03 on 2026-08-17.** What was left after the
+    // substantive question was a residue with no consensus behind it: the byte *vanished* on
+    // our side and painted U+FFFD on ghostty's, one lineage each, wezterm abstaining because
+    // it had consumed the byte as a control. `execute`'s new `0x80..=0x9f` arm puts the
+    // residue on the same lineage we already agreed with, and the two rows are now identical
+    // — which is why `mt` is asserted in the loop above rather than on a line of its own.
+    //
+    // rio is what makes this a residue question rather than a dispatch one: it carries the
+    // same vte ground dispatch we do, so 0x9B is not a CSI introducer there either, and its
+    // own `Perform` still drops the byte — the state we have just left.
+    assert_eq!(eight.rio[0], "31mX", "rio drops the byte vte handed it, as we used to");
 }
 
 /// **A2 — invalid UTF-8 → U+FFFD**, the row A4 turned out to constrain.
@@ -664,22 +671,47 @@ fn a4_eight_bit_csi_is_not_a_csi_introducer() {
 /// two bytes are the one invalid-UTF-8 range that leaves no replacement character.
 ///
 /// This probe separates the two ranges so the row can be graded on what actually happens.
+///
+/// **Fixed 2026-08-17 (R3-03).** `execute` now has an arm for `0x80..=0x9f`, so the exception
+/// the old name recorded is gone — hence the rename from
+/// `a2_invalid_utf8_yields_fffd_except_in_the_c1_range`. The sweep at the end is the control
+/// METHOD §6 asks for: it shows the new arm answers for the *whole* range rather than for the
+/// one byte the defect was measured on — all thirty-two, with no byte reaching anything else.
 #[test]
-fn a2_invalid_utf8_yields_fffd_except_in_the_c1_range() {
+fn a2_invalid_utf8_yields_fffd_in_and_out_of_the_c1_range() {
     // Outside the C1 range: a lone 0xFF is invalid under any reading.
     let outside = four_rows(b"a\xffb", SWEEP_COLS, SWEEP_ROWS);
     outside.report("A2 lone 0xFF");
     assert_eq!(outside.mt[0], "a\u{fffd}b", "invalid UTF-8 outside C1 must give U+FFFD");
     assert_eq!(outside.qw[0], outside.mt[0], "the independent lineage agrees on the ordinary case");
 
-    // Inside it: same question, different answer.
+    // Inside it: the same question, and now the same answer — on both engines.
     let inside = four_rows(b"a\x9bb", SWEEP_COLS, SWEEP_ROWS);
     inside.report("A2 lone 0x9B");
-    assert_eq!(inside.mt[0], "ab", "measured: the C1 range leaves no replacement character");
-    assert_eq!(
-        inside.qw[0], "a\u{fffd}b",
-        "measured: ghostty's lineage treats it as invalid UTF-8 like any other byte"
-    );
+    for (name, rows) in [("mt", &inside.mt), ("qw", &inside.qw)] {
+        assert_eq!(
+            rows[0], "a\u{fffd}b",
+            "{name}: a raw C1 byte is invalid UTF-8 like any other byte"
+        );
+    }
+
+    // The whole range, byte by byte — measured, not assumed. **All thirty-two answer**, and
+    // the vte source quoted above `a4_eight_bit_csi_is_not_a_csi_introducer` is why: in UTF-8
+    // mode a single invalid byte `<= 0x9F` goes to `execute` unconditionally, so none of these
+    // opens the DCS/SOS/PM/APC string state its 8-bit reading would name. Written as a sweep
+    // rather than the one measured byte because "the arm is not reached for this value" and
+    // "the arm is wrong" are opposite results, and only a sweep can tell them apart.
+    let mut answered = Vec::new();
+    for byte in 0x80u8..=0x9f {
+        let row = four_rows(&[b'a', byte, b'b'], SWEEP_COLS, SWEEP_ROWS).mt[0].clone();
+        if row == "a\u{fffd}b" {
+            answered.push(byte);
+        } else {
+            panic!("0x{byte:02x} produced {row:?} — a byte in the range reached something else");
+        }
+    }
+    println!("A2 C1 sweep: {} of 32 answer U+FFFD", answered.len());
+    assert_eq!(answered.len(), 32, "every byte in the C1 range must announce itself");
 }
 
 /// **A4, the other five introducers.** If the mechanism above is what governs, every 8-bit
@@ -1523,8 +1555,11 @@ fn i9_decrqss_reports_the_setting_that_was_actually_set() {
 ///
 /// Neither oracle can witness this: rio does not implement DECRQSS at all and wezterm
 /// refuses `m`. The finding rests on the specification and on internal consistency.
+///
+/// **Fixed 2026-08-17 (R3-05)**, hence the rename from
+/// `i9_decrqss_sgr_readback_loses_the_indexed_colour`: the old name asserted the defect.
 #[test]
-fn i9_decrqss_sgr_readback_loses_the_indexed_colour() {
+fn i9_decrqss_sgr_readback_keeps_the_indexed_colour() {
     let body = |bytes: &[u8]| {
         let reply = our_reply(bytes);
         assert!(reply.starts_with(b"\x1bP1$r") && reply.ends_with(b"m\x1b\\"), "not an SGR readback: {:?}", show(&reply));
@@ -1540,26 +1575,28 @@ fn i9_decrqss_sgr_readback_loses_the_indexed_colour() {
          \\e[38;2;1;2;3m -> {truecolour:?}\n  \\e[39m        -> {default:?}"
     );
 
-    // The parts that are right, pinned so they cannot regress with the fix.
+    // The parts that were already right, pinned so they cannot regress with the fix.
     assert!(indexed.split(';').any(|p| p == "1"), "bold must survive the round trip: {indexed:?}");
     assert!(indexed.starts_with('0'), "the answer should open with a reset: {indexed:?}");
     assert_eq!(truecolour, "0;38;2;1;2;3", "an SGR that really was truecolour round-trips exactly");
+    assert_eq!(default, "0", "a default foreground reports nothing at all");
 
-    // **DEFECT I9-a, measured 2026-08-16.** `31` is reported as a theme-resolved RGB triple.
-    assert!(
-        !indexed.split(';').any(|p| p == "31"),
-        "I9-a is fixed — the indexed colour now round-trips, and \
-         SEMANTIC-CORRECTNESS.md needs updating: {indexed:?}"
-    );
-    assert!(
-        indexed.contains("38;2;"),
-        "measured: SGR 31 comes back as a truecolour triple, not as 31: {indexed:?}"
-    );
-    // The 256-colour cube is flattened the same way.
-    assert!(
-        !cube.contains("38;5;"),
-        "I9-a's cube half is fixed — update the report: {cube:?}"
-    );
+    // **DEFECT I9-a, fixed 2026-08-17 (R3-05).** `31` was reported as a theme-resolved RGB
+    // triple: the assertions here were `!indexed.split(';').any(|p| p == "31")` together with
+    // `indexed.contains("38;2;")`, and `!cube.contains("38;5;")` for the cube half. Both now
+    // assert the round trip instead — the pen remembers which SGR chose the colour.
+    //
+    // No runtime witness exists either way (rio has no DECRQSS, wezterm refuses `m`), so what
+    // this test now enforces is xterm's `ctlseqs` plus internal consistency: whatever comes
+    // back must reproduce the state it describes, which a literal triple does not.
+    assert_eq!(indexed, "0;1;31", "SGR 31 must come back as 31: {indexed:?}");
+    assert_eq!(cube, "0;38;5;9", "SGR 38;5;9 must come back as 38;5;9, not as 91: {cube:?}");
+
+    // The replay half of "round trip", asserted rather than argued: feeding the answer back
+    // must reproduce the answer. A report that resolved the index would pass the two
+    // assertions above and fail this one the moment the palette moved beneath it.
+    let replayed = body(format!("\x1b[{indexed}m\x1bP$qm\x1b\\").as_bytes());
+    assert_eq!(replayed, indexed, "the answer must be replayable into the same state");
 }
 
 /// What a DECRQM answer says, with each state's two spellings folded together — wezterm
@@ -1729,26 +1766,57 @@ fn j2_osc4_boundaries_and_malformed_input() {
         );
     }
 
-    // **DEFECT J2-a, measured 2026-08-16 with two independent witnesses.** Indices 0–15
-    // answer on our side, so the palette is readable in principle; 16–255 are not answered
-    // at all, and both oracles answer them.
-    for index in [16u16, 100, 255] {
+    // **DEFECT J2-a, fixed 2026-08-17 (R3-04).** 16–255 answered nothing at all while both
+    // oracles answered; the assertion here was `three.mt.is_empty()` for indices 16, 100 and
+    // 255. It is now the whole range rather than those three, and the *value* is asserted
+    // against wezterm byte for byte — a stronger bar than the row promised.
+    let mut rio_disagreed = Vec::new();
+    for index in 16u16..=255 {
         let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
         let three = three_replies(&bytes);
+        let opening = format!("\x1b]4;{index};rgb:").into_bytes();
         assert!(
-            three.mt.is_empty(),
-            "J2-a is fixed — index {index} now answers, and SEMANTIC-CORRECTNESS.md needs \
-             updating: {:?}",
+            three.mt.starts_with(&opening),
+            "index {index} must answer, and answer about itself: {:?}",
             show(&three.mt)
         );
+        assert_eq!(three.mt, three.wez, "index {index}: our answer must be wezterm's, byte for byte");
         assert!(!three.rio.is_empty(), "rio must answer index {index}");
-        assert!(!three.wez.is_empty(), "wezterm must answer index {index}");
+        if three.rio != three.mt {
+            rio_disagreed.push(index);
+        }
     }
-    // And the control for that finding: the indices we *do* answer must really answer, or
-    // the assertion above would be reporting a terminal that answers nothing.
+    // rio answers every index and disagrees about the *value* on most of the cube: it uses a
+    // linear 0/51/102/153/204/255 ramp where xterm's `ctlseqs` — and wezterm, and the theme
+    // table `palette_colour` reads — use 0/95/135/175/215/255. Recorded rather than charged to
+    // anyone: the two witnesses agree that something must be reported, and only one of them
+    // agrees with the specification about what. This is why J2-a's ✅ rests on the spec and on
+    // wezterm, not on "two engines answered".
+    println!(
+        "J2 rio disagrees on {} of 240 indices, first few {:?}",
+        rio_disagreed.len(),
+        &rio_disagreed[..rio_disagreed.len().min(6)]
+    );
+    for index in [16u16, 231, 232, 255] {
+        let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
+        let three = three_replies(&bytes);
+        assert_eq!(three.mt, three.rio, "index {index}: the cube's corners and the grey ramp are unanimous");
+    }
+    // Two controls, because a reader stuck at "answer" passes as quietly as one stuck at
+    // "silence" (METHOD §6). The indices we answered all along must still answer —
     for index in [0u16, 7, 15] {
         let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
         assert!(!our_reply(&bytes).is_empty(), "index {index} must answer on our side");
+    }
+    // — and past the palette there is nothing to report, on any engine. `99999` is the one
+    // that catches a bound checked after the cast rather than before it: as a `u8` it is 159,
+    // an index that does have a colour.
+    for index in ["256", "1000", "99999"] {
+        let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
+        let three = three_replies(&bytes);
+        for (name, reply) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
+            assert!(reply.is_empty(), "{name}: index {index} is past the palette: {:?}", show(reply));
+        }
     }
 }
 
@@ -1907,6 +1975,31 @@ fn q2_decstr_preserves_the_screen_where_ris_clears_it() {
         assert_eq!(rows[0], "keep me", "{name}: DECSTR must not clear the screen");
     }
     assert_eq!(after_hard.mt[0], "", "RIS must clear the screen");
+}
+
+/// **Q2-a, the defect this row's cited anchor never asserted.** `q1_q2_reset_clears_the_right_things`
+/// *prints* the six mode answers and asserts none of them, and the test above is about the
+/// screen — so there was no wrong-state assertion to invert here. This is the witness, built
+/// rather than inverted (REMEDIATION §1.3).
+///
+/// LNM is not listed among DECSTR's effects, and wezterm keeps it. rio cannot witness this at
+/// all: it does not implement DECSTR, so every mode answer after `\e[!p` is whatever the
+/// prelude left — which is why it is printed here and not asserted; counting it would be
+/// counting our own prelude. One witness, so the confidence is capped.
+#[test]
+fn q2_decstr_leaves_lnm_alone_where_ris_clears_it() {
+    let soft = mode_answers(b"\x1b[20h\x1b[!p", 20, false);
+    let hard = mode_answers(b"\x1b[20h\x1bc", 20, false);
+    println!("Q2-a LNM after DECSTR: mt {:?} rio {:?} wez {:?}", soft.mt, soft.rio, soft.wez);
+    println!("Q1   LNM after RIS:    mt {:?} rio {:?} wez {:?}", hard.mt, hard.rio, hard.wez);
+
+    for (name, answer) in [("mt", soft.mt), ("wez", soft.wez)] {
+        assert_eq!(answer, ModeAnswer::Set, "{name}: DECSTR must leave LNM as it found it");
+    }
+    // The control that keeps the assertion above from passing on a terminal that answers
+    // `Set` to everything: the same probe through RIS, which *is* specified to clear LNM.
+    assert_eq!(hard.mt, ModeAnswer::Reset, "RIS must clear LNM");
+    assert_eq!(hard.wez, ModeAnswer::Reset, "wez: RIS must clear LNM");
 }
 
 /// **Q1's documented deviation** — RIS keeps scrollback and theme where a literal RIS would

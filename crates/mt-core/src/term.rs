@@ -66,10 +66,47 @@ fn decode_base64(input: &[u8]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Which palette entry an SGR named, when it named one rather than an RGB triple. Kept beside
+/// the resolved colour so DECRQSS can report the parameters the program actually sent — defect
+/// I9-a. Both spellings are kept because both round-trip and they are not interchangeable in
+/// the answer: `38;5;9` must not come back as `91`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexedColour {
+    /// `30..=37` / `40..=47`, and their bright `90..=97` / `100..=107` forms.
+    Ansi(u8),
+    /// `38;5;n` / `48;5;n`, for any `n` — including `n < 16`, which names an ANSI slot but was
+    /// not spelled as one.
+    Cube(u8),
+}
+
+impl IndexedColour {
+    /// The SGR parameters that reproduce this colour, given the base — `30` for a foreground,
+    /// `40` for a background.
+    fn sgr(self, base: u16) -> String {
+        match self {
+            Self::Ansi(i @ 0..=7) => format!("{}", base + u16::from(i)),
+            // 8..=15 is the bright form, 60 above the base.
+            Self::Ansi(i) => format!("{}", base + 60 + u16::from(i) - 8),
+            Self::Cube(n) => format!("{};5;{n}", base + 8),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pen {
     fg: u32,
     bg: u32,
+    /// The palette entry behind `fg`/`bg`, when an SGR named one. Read **only** by
+    /// [`TermState::sgr_report`] — it never affects what is painted, so a wrong value here
+    /// cannot corrupt the screen, only a DECRQSS answer.
+    ///
+    /// One caveat for anyone adding a comparison: the derived `PartialEq` covers these two
+    /// fields, so two pens holding the same colour under different spellings (`31` against a
+    /// truecolour SGR that resolves to the same value) are no longer `==`. Nothing in
+    /// production compares pens today — only tests do — but a coalescing check that started to
+    /// would be reading provenance as if it were appearance.
+    fg_index: Option<IndexedColour>,
+    bg_index: Option<IndexedColour>,
     attrs: u16,
     /// Blink and conceal, which have no bit left in `attrs`; see
     /// [`ext_flags`](crate::screen::ext_flags).
@@ -83,9 +120,45 @@ impl Pen {
         Self {
             fg: theme.fg,
             bg: DEFAULT_BG,
+            fg_index: None,
+            bg_index: None,
             attrs: flags::DEFAULT_FG,
             ext: 0,
             inverse: false,
+        }
+    }
+
+    /// Every write to `fg`/`bg` in this file goes through the five methods below, so the
+    /// remembered spelling cannot drift away from the colour it claims to describe. A pen that
+    /// paints the wrong colour is visible; one that *reports* a colour it is not holding is
+    /// not, and DECRQSS hands the answer back to a program that will replay it.
+    fn set_fg(&mut self, colour: u32, index: Option<IndexedColour>) {
+        self.fg = colour;
+        self.fg_index = index;
+        self.attrs &= !flags::DEFAULT_FG;
+    }
+
+    fn set_default_fg(&mut self, theme_fg: u32) {
+        self.fg = theme_fg;
+        self.fg_index = None;
+        self.attrs |= flags::DEFAULT_FG;
+    }
+
+    fn set_bg(&mut self, colour: u32, index: Option<IndexedColour>) {
+        self.bg = colour;
+        self.bg_index = index;
+    }
+
+    fn set_default_bg(&mut self) {
+        self.bg = DEFAULT_BG;
+        self.bg_index = None;
+    }
+
+    /// Follows a theme change, for a pen still on the default foreground. The spelling is
+    /// untouched on purpose: a default foreground has no index to report either way.
+    fn retint_default_fg(&mut self, colour: u32) {
+        if self.attrs & flags::DEFAULT_FG != 0 {
+            self.fg = colour;
         }
     }
 
@@ -461,11 +534,7 @@ impl TermState {
     /// save slots; updating just `screen`/`pen` makes leaving a TUI resurrect the old
     /// palette for both existing shell text and everything printed afterwards.
     fn retint_default_foreground(&mut self, colour: u32) {
-        let retint_pen = |pen: &mut Pen| {
-            if pen.attrs & flags::DEFAULT_FG != 0 {
-                pen.fg = colour;
-            }
-        };
+        let retint_pen = |pen: &mut Pen| pen.retint_default_fg(colour);
 
         retint_pen(&mut self.pen);
         retint_pen(&mut self.saved_pen);
@@ -1197,31 +1266,37 @@ impl TermState {
                 // An explicit foreground stops following the palette; SGR 39 puts it
                 // back. That pair is the whole lifetime of `DEFAULT_FG`.
                 n @ 30..=37 => {
-                    self.pen.fg = self.ansi[(n - 30) as usize];
-                    self.pen.attrs &= !flags::DEFAULT_FG;
+                    let i = (n - 30) as u8;
+                    self.pen.set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
                 38 => {
-                    if let Some(c) = extended_colour(p, &mut iter, &self.ansi, &self.theme) {
-                        self.pen.fg = c;
-                        self.pen.attrs &= !flags::DEFAULT_FG;
+                    if let Some((c, index)) =
+                        extended_colour(p, &mut iter, &self.ansi, &self.theme)
+                    {
+                        self.pen.set_fg(c, index);
                     }
                 }
-                39 => {
-                    self.pen.fg = self.theme.fg;
-                    self.pen.attrs |= flags::DEFAULT_FG;
+                39 => self.pen.set_default_fg(self.theme.fg),
+                n @ 40..=47 => {
+                    let i = (n - 40) as u8;
+                    self.pen.set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
-                n @ 40..=47 => self.pen.bg = self.ansi[(n - 40) as usize],
                 48 => {
-                    if let Some(c) = extended_colour(p, &mut iter, &self.ansi, &self.theme) {
-                        self.pen.bg = c;
+                    if let Some((c, index)) =
+                        extended_colour(p, &mut iter, &self.ansi, &self.theme)
+                    {
+                        self.pen.set_bg(c, index);
                     }
                 }
-                49 => self.pen.bg = DEFAULT_BG,
+                49 => self.pen.set_default_bg(),
                 n @ 90..=97 => {
-                    self.pen.fg = self.ansi[(n - 90 + 8) as usize];
-                    self.pen.attrs &= !flags::DEFAULT_FG;
+                    let i = (n - 90 + 8) as u8;
+                    self.pen.set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
-                n @ 100..=107 => self.pen.bg = self.ansi[(n - 100 + 8) as usize],
+                n @ 100..=107 => {
+                    let i = (n - 100 + 8) as u8;
+                    self.pen.set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
+                }
                 // 58/59 (underline colour) land here on purpose — no per-cell colour
                 // storage yet, so the terminfo entry doesn't advertise them either.
                 _ => {}
@@ -1239,7 +1314,7 @@ fn extended_colour(
     iter: &mut vte::ParamsIter<'_>,
     ansi: &[u32; 16],
     theme: &Theme,
-) -> Option<u32> {
+) -> Option<(u32, Option<IndexedColour>)> {
     let mut sub = param.iter().skip(1).copied();
     let mut next = || {
         sub.next()
@@ -1257,23 +1332,45 @@ fn extended_colour(
                 g = b;
                 b = extra;
             }
-            Some(pack(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8))
+            Some((pack(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8), None))
         }
-        // `38;5;n` for n < 16 names an ANSI slot — the same one `30..=37`/`90..=97`
-        // read from `ansi`, which `OSC 4` can retint per session — not the theme's
-        // own fixed table, or the two would silently disagree the moment a program
-        // customizes the palette (`\e[38;5;1m` would still draw the old red after
-        // `OSC 4;1;#ff0000` changed what `\e[31m` draws). The cube and greyscale ramp
-        // (16-255) stay theme-derived: THEMES §6 calls tinting them a bug.
         5 => {
             let n = next()?.min(255) as u8;
-            Some(if n < 16 {
-                ansi[n as usize]
-            } else {
-                theme.xterm256(n)
-            })
+            Some((palette_colour(ansi, theme, n), Some(IndexedColour::Cube(n))))
         }
         _ => None,
+    }
+}
+
+/// One pen colour, spelled the way the program that set it spelled it: the index if an SGR
+/// named one, the resolved triple otherwise. The counterpart of [`extended_colour`], which
+/// reads exactly these forms.
+fn colour_report(colour: u32, index: Option<IndexedColour>, base: u16) -> String {
+    match index {
+        Some(indexed) => indexed.sgr(base),
+        None => format!(
+            "{};2;{};{};{}",
+            base + 8,
+            (colour >> 24) & 0xff,
+            (colour >> 16) & 0xff,
+            (colour >> 8) & 0xff
+        ),
+    }
+}
+
+/// The colour behind a palette index — and the **only** place that decision is made, so
+/// `SGR 38;5;n` and an `OSC 4` query cannot reach different conclusions about index `n`.
+///
+/// `n < 16` names an ANSI slot: the same one `30..=37`/`90..=97` read from `ansi`, which
+/// `OSC 4` can retint per session — not the theme's own fixed table, or the two would
+/// silently disagree the moment a program customizes the palette (`\e[38;5;1m` would still
+/// draw the old red after `OSC 4;1;#ff0000` changed what `\e[31m` draws). The cube and
+/// greyscale ramp (16-255) stay theme-derived: THEMES §6 calls tinting them a bug.
+fn palette_colour(ansi: &[u32; 16], theme: &Theme, n: u8) -> u32 {
+    if n < 16 {
+        ansi[n as usize]
+    } else {
+        theme.xterm256(n)
     }
 }
 
@@ -1559,13 +1656,19 @@ impl TermState {
     /// would do if handed the string back. A default foreground or background is left out
     /// rather than spelled `39`/`49`, since the leading `0` has already said it.
     ///
-    /// One deliberate fidelity loss, stated because it is invisible otherwise: the pen
-    /// stores a resolved colour, not the SGR that chose it, so a foreground set with `31`
-    /// reports as `38;2;r;g;b`. The colour is exactly right; what is lost is that it was
-    /// *following the palette*, so a program that saves and restores across an `OSC 4`
-    /// keeps the old red. Recovering the index by scanning `ansi[]` was the alternative
-    /// and is worse — a truecolor value that merely collides with a palette slot would
-    /// come back as that slot, which is the rewrite THEMES.md §6 forbids outright.
+    /// An indexed colour reports as the index that was set — `31`, `38;5;9` — not as the
+    /// triple it resolved to. DECRQSS is a *round trip*, and the only useful thing a client
+    /// does with the answer is replay it: replaying `38;2;212;130;111` pins the cell to a
+    /// literal colour, and MetalTerm's own G16 design depends on the distinction that
+    /// destroys (`DEFAULT_FG` exists so a live theme change can retint theme-coloured cells).
+    /// Defect I9-a, and the reason [`Pen`] carries [`IndexedColour`].
+    ///
+    /// The spelling is **remembered**, not recovered. Recovering the index by scanning
+    /// `ansi[]` was the alternative and is worse — a truecolor value that merely collides
+    /// with a palette slot would come back as that slot, which is the rewrite THEMES.md §6
+    /// forbids outright. `\e[38;2;…m` that happens to equal `ansi[1]` still reports as a
+    /// triple, and `a_truecolour_pen_that_collides_with_the_palette_still_reports_a_triple`
+    /// is the guard for that.
     fn sgr_report(&self) -> String {
         let attrs = self.pen.attrs;
         let mut out = String::from("0");
@@ -1604,22 +1707,12 @@ impl TermState {
             out.push_str(";53");
         }
         if attrs & flags::DEFAULT_FG == 0 {
-            let c = self.pen.fg;
-            out.push_str(&format!(
-                ";38;2;{};{};{}",
-                (c >> 24) & 0xff,
-                (c >> 16) & 0xff,
-                (c >> 8) & 0xff
-            ));
+            out.push(';');
+            out.push_str(&colour_report(self.pen.fg, self.pen.fg_index, 30));
         }
         if self.pen.bg != DEFAULT_BG {
-            let c = self.pen.bg;
-            out.push_str(&format!(
-                ";48;2;{};{};{}",
-                (c >> 24) & 0xff,
-                (c >> 16) & 0xff,
-                (c >> 8) & 0xff
-            ));
+            out.push(';');
+            out.push_str(&colour_report(self.pen.bg, self.pen.bg_index, 40));
         }
         out.push('m');
         out
@@ -1703,6 +1796,14 @@ impl Perform for Performer<'_> {
             // actually happens.
             0x0e => t.shifted_out = true,
             0x0f => t.shifted_out = false,
+            // A raw C1 byte. `vte` routes most of this range here rather than to `print`,
+            // and A4's decision — a lone `0x9b` is invalid UTF-8, not a CSI introducer —
+            // is what makes that the right route. With no arm, those byte values were the
+            // one invalid-UTF-8 range that vanished without a trace, where every other
+            // invalid byte announces itself: defect A2-a. Pushed onto the print run rather
+            // than written straight to the screen, so the replacement character takes the
+            // same width, charset and pen path as any other printed character.
+            0x80..=0x9f => t.print_run.push(char::REPLACEMENT_CHARACTER),
             _ => {}
         }
     }
@@ -2236,11 +2337,15 @@ impl Perform for Performer<'_> {
                 t.bracketed_paste = false;
                 t.mouse = Tracking::default();
                 t.application_cursor = false;
-                // IRM back to replace is named explicitly in DECSTR's own list; the
-                // other three are here for the reason the whole sequence exists — a
-                // program that died holding a mode must not leave it on.
+                // IRM back to replace is named explicitly in DECSTR's own list; the rest
+                // are here for the reason the whole sequence exists — a program that died
+                // holding a mode must not leave it on.
+                //
+                // LNM is deliberately absent, where RIS (`esc_dispatch`'s `ESC c`) still
+                // clears it: the specification does not list LNM among DECSTR's effects,
+                // and wezterm — the only oracle that implements DECSTR at all — keeps it.
+                // Defect Q2-a, one witness, so the confidence is capped.
                 t.insert_mode = false;
-                t.newline_mode = false;
                 t.focus_events = false;
                 // Back to the *default*, not to zero — a reset that cleared this would
                 // leave the wheel dead for every pager started afterwards.
@@ -2436,31 +2541,42 @@ impl Perform for Performer<'_> {
             // `OSC 4 ; index ; spec [; index ; spec …]`. Sets a palette entry; `spec`
             // of `?` queries it. Real programs (base16-shell and friends) set the
             // whole 16-colour table in one sequence, so every `index;spec` pair after
-            // the leading `4` is handled, not just the first. Only indices 0–15 are
-            // retintable per session — the same footprint `apply_sgr` reads for SGR
-            // 30-37/90-97. The 256-cube and greyscale ramp stay pinned to the theme
-            // like every other exact colour a program asks for by number (THEMES §6),
-            // so an out-of-range index is skipped rather than growing a table nothing
-            // else reads.
+            // the leading `4` is handled, not just the first.
+            //
+            // **A set** reaches only 0–15 — the same footprint `apply_sgr` reads for SGR
+            // 30-37/90-97. The 256-cube and greyscale ramp stay pinned to the theme like
+            // every other exact colour a program asks for by number (THEMES §6), so a set
+            // past 15 is dropped rather than growing a table nothing else reads.
+            //
+            // **A query** answers the whole range, which the set's limit had quietly
+            // narrowed as well: 16–255 replied nothing at all, and a program that queries
+            // and waits for an answer hangs — defect J2-a, with rio and wezterm both
+            // answering. The colour is known (`palette_colour`, the same resolution
+            // `SGR 38;5;n` paints with), so there was never anything to withhold. Past 255
+            // there is no palette to report and all four engines drop it; the bound is
+            // checked before the cast, or `4;99999;?` would answer for index 159.
             b"4" => {
                 for pair in params[1..].chunks_exact(2) {
                     let [index_raw, spec] = pair else { continue };
                     let Ok(index) =
-                        std::str::from_utf8(index_raw).unwrap_or_default().parse::<usize>()
+                        std::str::from_utf8(index_raw).unwrap_or_default().parse::<u16>()
                     else {
                         continue;
                     };
-                    if index >= t.ansi.len() {
+                    if index > 255 {
                         continue;
                     }
+                    let index = index as u8;
                     if *spec == b"?" {
                         t.reply.extend_from_slice(&format_colour_reply(
                             &format!("4;{index}"),
-                            t.ansi[index],
+                            palette_colour(&t.ansi, &t.theme, index),
                             bell_terminated,
                         ));
-                    } else if let Some(colour) = parse_colour_spec(spec) {
-                        t.ansi[index] = colour;
+                    } else if let Some(slot) = t.ansi.get_mut(usize::from(index))
+                        && let Some(colour) = parse_colour_spec(spec)
+                    {
+                        *slot = colour;
                     }
                 }
             }
@@ -5499,6 +5615,57 @@ mod tests {
         assert_eq!(reply, "\x1bP1$r0;38;2;10;20;30;48;2;40;50;60m\x1b\\");
     }
 
+    /// Defect I9-a: an indexed colour reports as the index it was set with, not as the triple
+    /// it resolved to. Every spelling `apply_sgr` accepts is listed, because the report and the
+    /// parser are meant to be inverses — including the background forms, which Pass 2 never
+    /// measured but which lost the index by the same line of code.
+    #[test]
+    fn decrqss_reports_an_indexed_colour_as_its_index() {
+        for (set, expect) in [
+            ("\x1b[31m", "0;31"),
+            ("\x1b[91m", "0;91"),
+            ("\x1b[41m", "0;41"),
+            ("\x1b[101m", "0;101"),
+            ("\x1b[38;5;9m", "0;38;5;9"),
+            ("\x1b[48;5;200m", "0;48;5;200"),
+            // `38;5;n` for n < 16 names an ANSI slot but was not spelled as one, so it comes
+            // back the way it was written — replaying either form paints the same colour.
+            ("\x1b[38;5;1m", "0;38;5;1"),
+            ("\x1b[1;31m", "0;1;31"),
+        ] {
+            let mut t = term(20, 5);
+            feed(&mut t, set);
+            feed(&mut t, "\x1bP$qm\x1b\\");
+            let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+            assert_eq!(reply, format!("\x1bP1$r{expect}m\x1b\\"), "readback of {set:?}");
+        }
+    }
+
+    /// The other half of that decision: the spelling is **remembered**, never recovered. A
+    /// truecolour value that happens to equal a palette entry must not come back as that entry
+    /// — THEMES §6 forbids the rewrite, and avoiding it is why the index lives on the pen
+    /// instead of being reconstructed by scanning `ansi`.
+    #[test]
+    fn a_truecolour_pen_that_collides_with_the_palette_still_reports_a_triple() {
+        let mut t = term(20, 5);
+        let red = t.state.ansi[1];
+        let (r, g, b) = ((red >> 24) & 0xff, (red >> 16) & 0xff, (red >> 8) & 0xff);
+        feed(&mut t, &format!("\x1b[38;2;{r};{g};{b}m"));
+        feed(&mut t, "\x1bP$qm\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, format!("\x1bP1$r0;38;2;{r};{g};{b}m\x1b\\"));
+    }
+
+    /// SGR 39/49 drop the remembered index with the colour, or a default pen would keep
+    /// reporting the last indexed colour set before it.
+    #[test]
+    fn a_default_pen_reports_no_colour_after_an_indexed_one() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[31;41m\x1b[39;49m\x1bP$qm\x1b\\");
+        let reply = String::from_utf8(t.state.reply.clone()).unwrap();
+        assert_eq!(reply, "\x1bP1$r0m\x1b\\");
+    }
+
     /// DECSCUSR `0` means "the terminal's own default", which is precisely what `None`
     /// records — the user's setting, untouched by any application. Reporting it is a real
     /// answer, not a refusal in disguise, and it round-trips.
@@ -5916,6 +6083,18 @@ mod tests {
             "DECSTR is what a wedged program's successor sends; a block left open is \
              exactly the wedge it must clear"
         );
+    }
+
+    /// Defect Q2-a: DECSTR used to clear LNM, which the specification does not list among
+    /// its effects. RIS still clears it — `ris_clears_insert_focus_and_newline_mode` below is
+    /// the guard for that half, and the pair is the point.
+    #[test]
+    fn a_soft_reset_keeps_newline_mode() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[20h\x1b[!p");
+        assert!(t.state.newline_mode(), "DECSTR must leave LNM as it found it");
+        feed(&mut t, "\x1b[1;1Hq\nz");
+        assert_eq!(line(&t, 1), "z", "and the mode must still act: LF carries the carriage");
     }
 
     #[test]

@@ -24,6 +24,12 @@ metalterm|Metalterm,
 	rmm@,
 	Cs@,
 	Cr@,
+#	Backspace sends DEL, not BS — an override rather than a cancellation, because the key
+#	does have a capability and `xterm-256color`'s inherited `kbs=^H` is simply the wrong one
+#	for it. `keys.rs`'s `backspace_key` is right for this platform (macOS `stty erase` is
+#	`^?`); it is the contract that was silent. An ncurses program that reads `kbs` to decide
+#	what Backspace sends was being told `^H` and receiving `\177` — defect M6-a.
+	kbs=\177,
 #	Truecolor. `RGB` is the ncurses form, `Tc` the one tmux reads.
 	Tc,
 	RGB#8,
