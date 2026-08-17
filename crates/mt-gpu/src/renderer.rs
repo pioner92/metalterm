@@ -6637,6 +6637,10 @@ impl Renderer {
         let streaming = displacement.abs() > FEED_SMOOTH_LINES;
         // Only at the live bottom. Scrolled back, output arriving takes `follow_history`,
         // whose whole job is to hold the content the user is *reading* perfectly still.
+        // **`follow_history` has no production call site today** — `scroll.rs:256`, its own
+        // two tests, and comments are the whole census (DOC-06, backlog R0x-04). What holds
+        // that content still is the cancellation inside `content_origin`, which is what the
+        // test below actually measures.
         let at_bottom = self.scroll.is_at_bottom();
         // A rewrap is not a scroll: the same content comes back in a different shape, and
         // `EFFECTS` §9's settle owns that motion. Two animations on one displacement fight.
@@ -9665,6 +9669,75 @@ mod tests {
         );
     }
 
+    /// **R0x-05 — what the e2e scroll assertion is actually measuring.**
+    ///
+    /// RED-03 recorded `content moved 65.0px (expected 13.0)` — read as a mysterious 5x.
+    /// It is not a factor: `cell_h` is 52.0 here, the loop's step is `0.25` rows
+    /// (`e2e.rs:1189`), so 65.0 is `cell_h + 0.25 * cell_h` — **one whole line on top of the
+    /// step**, and the 5 is `1 + 1/step`. At a step of 0.5 the same event reads 3x.
+    ///
+    /// The e2e assertion reads `content_origin_pixels` before and after one scroll step and
+    /// attributes the whole delta to the gesture. `content_origin` sums a whole-line term and
+    /// a sub-line term (`content_origin`, above) and the gesture moves only the sub-line one.
+    /// This separates them: the gesture arm reads exactly 1.00x expected on every one of 64
+    /// steps, in both directions, with and without a frame between — so the gesture cannot
+    /// produce the extra cell. The feed arm moves the same quantity by **whole multiples of
+    /// `cell_h` with no gesture at all**, which leaves it as the only mover standing.
+    #[test]
+    #[ignore = "diagnostic; drives a real session"]
+    fn probe_r0x05_feed_moves_the_quantity_the_scroll_assertion_reads() {
+        let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {
+            println!("no GPU context; skipping");
+            return;
+        };
+        let cell_h = probe.renderer.layout.cell_h;
+        for lines in [1usize, 1, 2, 4] {
+            let before = probe.renderer.content_origin();
+            probe.command("seq", lines);
+            probe.frames(30);
+            let after = probe.renderer.content_origin();
+            let moved = after - before;
+            println!(
+                "{lines} line(s) of output, no gesture: content_origin moved {moved:+.1} px \
+                 = {:+.2} cells (cell_h {cell_h:.1})",
+                moved / cell_h
+            );
+        }
+
+        // The e2e loop's own shape: sixteen quarter-row steps each way, reading the same
+        // quantity between every pair. `frames(0)` deliberately — the e2e harness does not
+        // pump frames between `scroll_history_for_test` calls either.
+        probe.burst(probe.rows() * 3);
+        for (label, frames_between) in [("no frame between steps", 0usize), ("one frame", 1)] {
+            for direction in [0.25f64, -0.25] {
+                let mut worst: (f64, usize) = (1.0, 0);
+                let mut steps = Vec::new();
+                let mut before = probe.renderer.content_origin();
+                for index in 0..16 {
+                    let now = probe.now;
+                    probe.renderer.scroll_drag(direction, now);
+                    for _ in 0..frames_between {
+                        probe.frame();
+                    }
+                    let after = probe.renderer.content_origin();
+                    let moved = after - before;
+                    let ratio = moved / (direction * cell_h);
+                    steps.push(format!("{ratio:.2}"));
+                    if (ratio - 1.0).abs() > (worst.0 - 1.0).abs() {
+                        worst = (ratio, index);
+                    }
+                    before = after;
+                }
+                println!(
+                    "{label}, {direction:+.2}/step: worst step {:.2}x expected at index {} | {}",
+                    worst.0,
+                    worst.1,
+                    steps.join(" ")
+                );
+            }
+        }
+    }
+
     /// What the per-frame additions cost, in nanoseconds, against a 16.7 ms frame.
     ///
     /// Two things now run on every frame that did not before: `apply_scroll`, which
@@ -10180,10 +10253,15 @@ mod tests {
     /// reading — by a jerk or by a slide. `follow_history` exists to hold that content
     /// perfectly still, and §2's lift is a live-bottom behaviour.
     ///
-    /// Measured: the displacement here already comes out as zero on its own, because
-    /// `follow_history` moves the viewport by exactly what history gained and the two
-    /// cancel inside `content_origin`. The guard on the arming is belt to that brace —
-    /// this test pins the behaviour the user cares about, not the guard.
+    /// Measured: the displacement here already comes out as zero on its own, because the
+    /// viewport moves by exactly what history gained and the two cancel inside
+    /// `content_origin`. The guard on the arming is belt to that brace — this test pins the
+    /// behaviour the user cares about, not the guard.
+    ///
+    /// **Not by way of `follow_history`, which has no production caller**: DOC-06's census
+    /// reproduces on today's tree — the definition (`scroll.rs:256`), its own two tests, one
+    /// sibling doc comment and the comments here are all of it (backlog R0x-04). The
+    /// sentence above used to name it as the mechanism; it is not one.
     #[test]
     fn output_while_scrolled_back_never_moves_the_page() {
         let Some(mut probe) = FeedProbe::new(1400.0, 1600.0) else {

@@ -502,7 +502,8 @@ fn report(outcomes: &[Outcome], waived: &[Waiver]) -> Result<bool, String> {
         if o.counts.ignored > 0 {
             let _ = writeln!(
                 summary,
-                "    #[ignore] {:>2}×  diagnostic probes; run them with `-- --ignored --nocapture`",
+                "    #[ignore] {:>2}×  diagnostic probes and release-only measurements; \
+                 run them with `-- --ignored --nocapture`, the measurements under `--release`",
                 o.counts.ignored
             );
         }

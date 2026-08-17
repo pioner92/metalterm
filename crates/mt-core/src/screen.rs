@@ -33,11 +33,13 @@ pub const ATTR_MASK: u16 = flags::BOLD
 /// **Three, and the number is measured rather than assumed.** This was two, on the
 /// reasoning that "a base plus an accent, or Vietnamese base plus tone plus diacritic"
 /// covers what occurs. Counted over real text, that holds for almost everything —
-/// Vietnamese in NFD, Thai, Arabic with shadda plus fatha, and Hebrew with ordinary
-/// niqqud all peak at two marks on a base. It fails on **Biblical Hebrew with
-/// cantillation**: Genesis 1:1 needs three on two of its eighteen bases (consonant plus
-/// dagesh plus vowel plus accent), and at two the last one was dropped silently. Nothing
-/// measured needs four.
+/// Vietnamese in NFD, Thai, and Hebrew with ordinary niqqud all peak at two marks on a
+/// base. It fails on **Biblical Hebrew with cantillation**: Genesis 1:1 needs three on two
+/// of its eighteen bases (consonant plus dagesh plus vowel plus accent), and at two the last
+/// one was dropped silently. **And Biblical Hebrew is not the only script that reaches
+/// three** — this doc used to read as though it were, with Arabic filed under "peaks at
+/// two": `ٱللَّٰهِ` measures a peak of three as well (SCR-56, backlog R0x-04). Nothing measured
+/// needs four.
 ///
 /// The cost, since it is paid per cell: `Marks` goes 8 → 12 bytes, and the array is
 /// allocated lazily — a session with no combining mark anywhere pays nothing at all, and
@@ -229,8 +231,11 @@ struct DeletionCandidate {
 /// this batch, and did the consumer that has to react rebuild?
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Cells whose content was replaced. Counted at every write site, including the four
-    /// that bypass `replace_cell` for their own row bookkeeping.
+    /// Cells whose content was replaced. Counted at every write site, including the **five**
+    /// that bypass `replace_cell` for their own row bookkeeping. It was four until `9cb6db1`
+    /// added the whole-row `cell_writes += u64::from(self.cols)` in `erase_cells_inner`;
+    /// counted there too, so there is no hole — the number in this sentence was the stale
+    /// thing (GPU-20, backlog R0x-04).
     pub cell_writes: u64,
     /// Transitions of a row from clean to dirty. Not the number of dirty rows — a row
     /// already dirty does not count again, so this is damage *events*.
@@ -1127,7 +1132,8 @@ impl Screen {
             return;
         }
         // Rebuilds the arrays row by row against the old geometry, so the old geometry has
-        // to be the plain one. Also leaves `row_base` at zero, which the new grid needs.
+        // to be the plain one. Also leaves `row_map` in storage order, which the new grid
+        // needs. (Named `row_base` until the ring became a permutation table — SCR-04.)
         self.normalize();
         let count = usize::from(cols) * usize::from(rows);
         let mut next = vec![Cell::blank(self.default_fg); count];
@@ -2681,7 +2687,7 @@ mod scrollback_tests {
     /// One row's cells, addressed the way the screen itself addresses them.
     ///
     /// Chunking `cells` in storage order is a different question once the ring is turned:
-    /// physical row 0 holds whichever logical row `row_base` names. The check below is the
+    /// physical row 0 holds whichever logical row `row_map` names. The check below is the
     /// same check — `row_content[r]` against the cells actually on row `r` — asked of the
     /// right cells; reading storage order instead reports a scrolled screen's rows shuffled.
     fn row_cells(s: &Screen, row: u16) -> &[Cell] {
@@ -2761,7 +2767,7 @@ mod scrollback_tests {
 
     /// The seam the row ring introduces, driven past the point where it wraps.
     ///
-    /// A full-screen scroll no longer moves the grid — it turns `row_base` — so every row
+    /// A full-screen scroll no longer moves the grid — it turns `row_map` — so every row
     /// of a screen that has scrolled is at a physical address the arithmetic has to reach
     /// for. Scrolling three rows more than ten times takes the base round the array three
     /// times, which is the case a mapping that forgot to wrap gets wrong and a single
@@ -4099,7 +4105,7 @@ mod repaint_tests {
     /// inserts lines all day, so this was not a corner.
     ///
     /// Found while landing the row ring and measured to predate it rather than argued: with
-    /// `row_base` at zero `normalize` returns immediately and the code that ran here was
+    /// `row_map` in order `normalize` returns immediately and the code that ran here was
     /// master's, byte for byte, and failed identically. Nothing else in the suite reaches
     /// it, because the oracle does not compare animation flags and no other batch in this
     /// file spans a scroll — which is why the assertion sweeps the whole grid rather than

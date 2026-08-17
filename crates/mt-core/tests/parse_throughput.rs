@@ -53,7 +53,9 @@
 //! a scroll was already the irreducible `memmove` at ~62 GB/s. Tuning it could not help; only
 //! not moving the cells could, which is the row ring in `screen.rs` (`row_base`). The control
 //! is kept because it is still the thing that says the scroll is no longer paying for a move:
-//! a feed is now 328 ns against a bare copy's 3300.
+//! a feed is now 328 ns against a bare copy's 3300. **Both figures, and the `20 B` above, are
+//! the control's shape rather than the cell's** — see the note on `size_of::<CellShape>()`
+//! below, and R2-05 for the figures re-measured on today's tree (backlog R0x-04).
 //!
 //! Blanking the row the scroll exposes then became the cost, at ~2.7 ns per column, and that
 //! is the whole-row fast path in `erase_cells_inner`. Printing was then what was left, and
@@ -552,6 +554,12 @@ fn bare_scroll_cost(feed_count: usize) -> f64 {
         ext: u8,
         written: bool,
     }
+    // **This shape has drifted from `Cell` and the message below understates it.** It
+    // carries a `birth_ms: u32` that `screen::Cell` (`screen.rs:311`) no longer has, so the
+    // two field lists differ and 20 is not the cell's width. Left as it stands because
+    // R0x-04 is comments only and changing the number changes what the control measures;
+    // the direction and size of the divergence want measuring, and are filed rather than
+    // guessed at here (SCR-07, backlog R0x-04).
     assert_eq!(
         std::mem::size_of::<CellShape>(),
         20,

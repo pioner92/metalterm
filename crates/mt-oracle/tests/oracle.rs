@@ -758,6 +758,141 @@ fn r2x09_seed_1014_holds_bold_on_five_blank_cells_the_witnesses_call_plain() {
     assert_eq!(control.2, true, "control: wezterm's answers differently again — none of the three is stuck");
 }
 
+/// **R2x-09's mechanism, and it is not a bug of ours.** The row above pins the *reading*;
+/// this pins *why the gate convicted us*, which is the deliverable R3c left open.
+///
+/// Reduced op-wise against the fixture (not against a seed number — R2x-03's widening moved
+/// the corpus under seed 1014), 610 ops → 9:
+/// `\e[8m\e[9m\e[5;15Hд\e[1m\e[21m\e[3L\e[8;20H日`. `IL 3` paints three blank rows with the
+/// pen, the wide character at the last column wraps and scrolls one of them to the bottom,
+/// and the consensus rule convicts us on one cell of it.
+///
+/// **Three engines, three different readings of `SGR 21`, no two alike:** we ignore it, rio
+/// (alacritty's lineage) cancels **bold**, wezterm adds a **double underline**. On both axes
+/// the majority is with us — bold 2-1 (ORA-46), underline 2-1 — so no pen agrees with any
+/// other after that byte, and neither witness's *pen* can be the thing convicting us.
+///
+/// **What convicts us is a coincidence of two unrelated routes.** rio reaches `{strike,
+/// hidden}` on the blank because its pen lost bold. wezterm's pen still holds bold, so its
+/// own blanks side with us — except at the one column where a character stood before the
+/// insert: there wezterm keeps the *old cell's* attributes, and that character was written
+/// under `{strike, hidden}`, before the bold. The two arrive at the same six bits from
+/// different directions and the two-witness rule reads it as agreement.
+///
+/// **This is R2x-04's family, measured rather than hypothesised** — the row filed it as a
+/// candidate and said so. The controls below are what makes it a finding: the convicted
+/// column *follows* the earlier character, and removing any one of the three ingredients —
+/// the character, its early pen, or the `SGR 21` — removes the conviction entirely.
+#[test]
+fn the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer() {
+    /// The pen each engine holds after a prefix, read off a printed character.
+    fn pens(stream: &str) -> (Attrs, Attrs, Attrs) {
+        let bytes = stream.as_bytes();
+        let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine.advance(bytes, 0);
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio, bytes);
+        let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+        (our_attrs(&mine, 0, 0), rio_attrs(&rio, 0, 0), wez[0][0])
+    }
+
+    /// Every cell the attrs gate would convict us on in R2x-09's direction: a blank cell
+    /// where the two witnesses agree and we hold `bold` where they do not.
+    fn convicted(stream: &str) -> Vec<(u16, u16)> {
+        let bytes = stream.as_bytes();
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(bytes, 0);
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio_term, bytes);
+        let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        let mut out = Vec::new();
+        for row in 0..SWEEP_ROWS {
+            for col in 0..SWEEP_COLS {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, col as usize, row as usize);
+                if rio != wez[row as usize][col as usize] || mine == rio {
+                    continue;
+                }
+                if ours(&mine_term, col, row).trim().is_empty() && mine.bold && !rio.bold {
+                    out.push((row, col));
+                }
+            }
+        }
+        out
+    }
+
+    // 1. Before `SGR 21` all three pens are identical — the positive control that makes the
+    //    line below a reading about that byte and not about the two before it.
+    let (mine, rio, wez) = pens("\x1b[8m\x1b[9m\x1b[1mX");
+    let bsh = Attrs { bold: true, strike: true, hidden: true, ..Attrs::default() };
+    assert_eq!((mine, rio, wez), (bsh, bsh, bsh), "control: without SGR 21 the three pens agree");
+
+    // 2. And after it, no two agree.
+    let (mine, rio, wez) = pens("\x1b[8m\x1b[9m\x1b[1m\x1b[21mX");
+    assert_eq!(mine, bsh, "we ignore SGR 21 — the pen is unchanged");
+    assert_eq!(
+        rio,
+        Attrs { bold: false, strike: true, hidden: true, ..Attrs::default() },
+        "rio reads SGR 21 as cancel-bold, which is the whole of its side of this"
+    );
+    assert_eq!(
+        wez,
+        Attrs { bold: true, underline: true, strike: true, hidden: true, ..Attrs::default() },
+        "wezterm reads it as a double underline and keeps bold — so its pen sides with us"
+    );
+    assert!(
+        mine != rio && mine != wez && rio != wez,
+        "three engines, three readings: the majority is with us on bold and on underline alike"
+    );
+
+    // 3. The reduced stream, and the single cell it convicts us on.
+    let reduced = "\x1b[8m\x1b[9m\x1b[5;15Hд\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日";
+    assert_eq!(convicted(reduced), vec![(7, 14)], "the reduction reproduces the conviction");
+
+    // 4. The convicted column follows the character that stood there — which is what shows
+    //    wezterm's reading is the old cell's, not its pen's.
+    assert_eq!(
+        convicted("\x1b[8m\x1b[9m\x1b[5;10Hд\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日"),
+        vec![(7, 9)],
+        "move the character five columns left and the conviction moves with it"
+    );
+    assert_eq!(
+        convicted("\x1b[8m\x1b[9m\x1b[5;5Hддд\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日"),
+        vec![(7, 4), (7, 5), (7, 6)],
+        "three characters, three convicted cells — the run in the fixture is five for the \
+         same reason"
+    );
+
+    // 5. Remove any one of the three ingredients and there is nothing to convict.
+    for (why, stream) in [
+        ("no earlier character", "\x1b[8m\x1b[9m\x1b[5;15H\x1b[1m\x1b[21m\x1b[3L\x1b[8;20H日"),
+        (
+            "the character written under the *later* pen, so wezterm retains bold too",
+            "\x1b[8m\x1b[9m\x1b[1m\x1b[21m\x1b[5;15Hд\x1b[3L\x1b[8;20H日",
+        ),
+        ("no SGR 21, so rio keeps bold as well", "\x1b[8m\x1b[9m\x1b[5;15Hд\x1b[1m\x1b[3L\x1b[8;20H日"),
+    ] {
+        assert!(convicted(stream).is_empty(), "{why}: no conviction");
+    }
+}
+
 /// **R2x-05 — wezterm splits a wide pair at the last column where mt-core and rio wrap it.**
 /// Not a verdict against us: the consensus is 2-1 in our favour and it is one-sided on every
 /// axis. It matters here for a second-order reason — it shifts wezterm's buffer by a row

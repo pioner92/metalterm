@@ -857,14 +857,23 @@ fn sustained_output_stays_inside_the_scrollback_limit() {
         held / 1024,
         growth / 1024
     );
-    // Printed, not asserted. `getrusage` reports the whole **process**, and cargo runs the
-    // tests in this binary on parallel threads, so a sibling's allocations land in this
-    // number: measured at +4272 KB run alone and +651152 KB run beside the others. The
-    // ceiling that can be asserted is the one above — the model's own accounting, which is
-    // deterministic and is what the scrollback limit actually promises.
+    // Printed, not asserted. `getrusage` reports the whole **process**, so what lands here
+    // depends on what else ran in this binary — which is why the figures below name their
+    // condition. Both measured at `7827511`, release, `--test-threads=1`: **+68 496 KB**
+    // with the whole file (median of six, spread 0.05%) and **+71 848 KB** with this test
+    // alone. The pair this replaces — +4272 KB alone, +651152 KB beside the others — was
+    // taken before `--test-threads=1` was prescribed here, and following the prescription
+    // now gives 16.8x the smaller of them. The behaviour did not move: session 15 recorded
+    // +71 344 / +71 808 KB (THR-17) and session R2 reproduced it. A bare figure in a comment
+    // is what produced this drift, so: a number here without its condition and a commit is
+    // not a measurement (backlog R2x-08).
     //
-    // Run `cargo test -p mt-core --test fuzz -- --test-threads=1 --nocapture` to read this
-    // number for real.
+    // The number that does not move is the model's own accounting — **4367 KB of cells**,
+    // identical in every run — and it is what the ceiling above asserts, because it is what
+    // the scrollback limit actually promises.
+    //
+    // Run `cargo test -p mt-core --test fuzz -- --test-threads=1 --nocapture` to read the
+    // RSS figure for real.
 }
 
 /// One logical line of 4 MB with no newline in it, into an 80-column grid. Autowrap turns
