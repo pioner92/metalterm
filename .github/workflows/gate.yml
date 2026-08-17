@@ -66,18 +66,38 @@ jobs:
   #   seam    1 test,   0 skips
   #   model   624 tests, 1 skip  (`no fish` — the only reason a waiver appears below)
   #   app     7 tests,   0 skips
-  #   oracle  95 tests,  0 skips, 14 under #[ignore]
-  #           Counted 2026-08-17 (`cargo xtask gate oracle` → `95  0  0  0  passed`):
-  #           33 run of 46 in tests/oracle.rs (13 ignored, all `probe_*` diagnostics)
-  #         + 60 in tests/semantics.rs
-  #         +  2 run of 3 in tests/throughput.rs (1 ignored, `every_engine_on_one_corpus`,
-  #           release-only — a measurement, not a diagnostic probe, though the gate's
-  #           "what did not run" line labels all 14 as probes).
-  #           It read `28 tests, 13 diagnostic probes` until this count: tests/semantics.rs
-  #           arrived in 591dc2f with 60 #[test] fns, and 5 of oracle.rs's 51 are behind
-  #           `--features ghostty`, which this invocation does not pass.
+  #   oracle  156 tests, 0 skips, 16 under #[ignore]  — WITH the third lineage
+  #           Re-counted 2026-08-17 by session R1e (`cargo xtask gate … oracle` →
+  #           `156  0  0  0  passed`), on a machine carrying the pinned Zig 0.15.2:
+  #           47 in tests/oracle.rs + 107 in tests/semantics.rs + 2 of 3 in
+  #           tests/throughput.rs (1 ignored, `every_engine_on_one_corpus`, release-only —
+  #           a measurement, not a diagnostic probe, though the gate's "what did not run"
+  #           line labels all 16 as probes).
+  #
+  #           **On this runner it will read 152, not 156.** The `oracle` step now runs
+  #           `--features ghostty` when the toolchain is present; a hosted runner has none,
+  #           so it takes the documented fallback and prints one `[zig]` skip. Measured both
+  #           ways rather than predicted: 44 + 106 + 2 = 152 without the feature,
+  #           47 + 107 + 2 = 156 with — **the feature is worth exactly 4 tests**, three of
+  #           them pre-existing in tests/oracle.rs and dark since they were written, one
+  #           added by R1e. A run reporting 148 is a tree from before R1e; a run reporting
+  #           156 with no `[zig]` skip line is a runner that has the toolchain.
   # Those counts are from that machine. If the runner produces different ones the gate
   # says so instead of passing quietly.
+  #
+  # NOTE, filed not fixed (METHOD §1): `model 624` above is also stale — the same gate run
+  # reported **689**. That drift is not R1e's and is not corrected here; only the `oracle`
+  # figures were re-measured, because R1e is what moved them.
+  #
+  # `--waive oracle:zig` is the second waiver, added by session R1e with `R2x-07`. The
+  # `oracle` step now runs the third lineage (`libghostty-vt`) when the pinned toolchain is
+  # present, and a hosted runner has no Zig 0.15.2 — so on CI the step prints one classified
+  # skip and runs the other engines. **That skip is declared, not hidden**: without the
+  # waiver this job goes red, and with it the gate names libghostty among the tests that did
+  # not execute. Removing the waiver is how you make CI demand the toolchain; the way to
+  # actually get the third lineage on CI is a setup step running
+  # `crates/mt-oracle/tools/ghostty-toolchain.sh --provision`, which nobody has measured on a
+  # hosted runner yet — so it is not written here as though it had been.
   #
   # The waiver is written `model:other-shell`, not `other-shell`. Scoping matters: bare
   # `other-shell` would also cover the five `not zsh` sites in mt-gpu's renderer
@@ -102,7 +122,7 @@ jobs:
         # job's own waiver is what produces PARTIAL here (the `no fish` skip), so 2 is the
         # expected outcome on this runner and must stay green; only 1 should fail the step.
         run: |
-          cargo xtask gate seam model app oracle --waive model:other-shell || code=$?
+          cargo xtask gate seam model app oracle --waive model:other-shell --waive oracle:zig || code=$?
           code=${code:-0}
           if [ "$code" -eq 0 ] || [ "$code" -eq 2 ]; then
             exit 0

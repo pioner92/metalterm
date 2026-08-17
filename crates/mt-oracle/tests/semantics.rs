@@ -223,6 +223,141 @@ fn qw_cursor(bytes: &[u8], cols: u16, rows: u16) -> (u16, u16) {
     (cursor.x as u16, cursor.y as u16)
 }
 
+// -------------------------------------- the fourth lineage: libghostty ---
+// Built by session R1e, decision **D-08**. `qwertty-term-vt` is a *port* of ghostty's core;
+// this is ghostty's own VT, through its C ABI. It is the witness `BEHAVIOR-MATRIX.md:665-673`
+// says the entire `G` column lacks — "no engine was built or run".
+//
+// Every reader here returns `Option`, and every one is `None` without `--features ghostty`.
+// That is deliberate and it is the safe direction: a missing witness must never be able to
+// read as an agreeing one. `crates/mt-oracle/tools/ghostty-toolchain.sh` provisions the
+// toolchain (Zig exactly 0.15.2 plus the CommandLineTools 15.4 SDK shim).
+
+/// A ghostty terminal with the bytes already fed to it.
+#[cfg(feature = "ghostty")]
+fn gh_term(cols: u16, rows: u16, bytes: &[u8]) -> libghostty_vt::terminal::Terminal<'static, 'static> {
+    let mut term =
+        libghostty_vt::terminal::Terminal::new(libghostty_vt::terminal::Options { cols, rows, max_scrollback: 1 << 20 })
+            .expect("ghostty terminal");
+    term.vt_write(bytes);
+    term
+}
+
+/// ghostty's visible screen, one string per row, **padded to `cols`** — the shape
+/// `our_rows`/`rio_rows`/`wez_rows` return. `four_rows` trims it alongside the others;
+/// `three_rows` compares it padded. Padding here rather than trimming is what keeps
+/// libghostty out of the class of reader artifacts qwertty's trimming dump created.
+fn gh_rows(bytes: &[u8], cols: u16, rows: u16) -> Option<Vec<String>> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = (bytes, cols, rows);
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        use libghostty_vt::terminal::{Point, PointCoordinate};
+        let term = gh_term(cols, rows, bytes);
+        Some(
+            (0..rows)
+                .map(|row| {
+                    (0..cols)
+                        .map(|col| {
+                            let cell = term
+                                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                                .and_then(|r| r.cell());
+                            match cell.and_then(|c| c.codepoint()) {
+                                Ok(0) | Err(_) => ' ',
+                                Ok(cp) => char::from_u32(cp).unwrap_or(' '),
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect(),
+        )
+    }
+}
+
+fn gh_cursor(bytes: &[u8], cols: u16, rows: u16) -> Option<(u16, u16)> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = (bytes, cols, rows);
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        let term = gh_term(cols, rows, bytes);
+        Some((term.cursor_x().ok()?, term.cursor_y().ok()?))
+    }
+}
+
+/// Per-line wrap flags in the shape `three_wraps` compares — history first, oldest first,
+/// then the live rows.
+///
+/// **`is_wrapped`, not `is_wrap_continuation`.** They are different bits: the first says "my
+/// content continues onto the next row", the second says "I am the continuation". rio's
+/// `WRAPLINE` on the row's final `Square` and wezterm's `last_cell_was_wrapped` are both the
+/// first sense, so this reader has to be too, or the F12 comparison would be lining up two
+/// different questions and calling the difference a divergence.
+fn gh_wraps(bytes: &[u8], cols: u16, rows: u16) -> Option<Vec<bool>> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = (bytes, cols, rows);
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        use libghostty_vt::terminal::{Point, PointCoordinate};
+        let term = gh_term(cols, rows, bytes);
+        // `Point::Screen` spans history *and* the active area in this lineage — the same
+        // shape `three_wraps` builds for the other three, and the same trap R4b hit on
+        // qwertty's `Tag::Screen` in the opposite direction.
+        let total = term.total_rows().ok()?;
+        Some(
+            (0..total)
+                .map(|y| {
+                    term.grid_ref(Point::Screen(PointCoordinate { x: 0, y: y as u32 }))
+                        .and_then(|r| r.row())
+                        .and_then(|r| r.is_wrapped())
+                        .unwrap_or(false)
+                })
+                .collect(),
+        )
+    }
+}
+
+/// **Positive controls for the three ghostty readers, and none of their readings may be used
+/// without them** (METHOD §6).
+///
+/// A witness answering a constant is indistinguishable from a witness that agrees, and on
+/// this axis the constant would be silent: `gh_wraps` returning all-`false` would make
+/// libghostty look like it "drops the continuation" on every case including the ones where it
+/// does not, which is exactly the reading D-10 is waiting on. Each reader must say **both**
+/// things about the same buffer.
+#[cfg(feature = "ghostty")]
+#[test]
+fn control_the_ghostty_readers_can_say_both_things() {
+    let wrapping: Vec<u8> = b"w".repeat(SWEEP_COLS as usize + 4);
+    let short = b"short".to_vec();
+
+    let wrapped = gh_wraps(&wrapping, SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    let flat = gh_wraps(&short, SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    println!("control gh wraps: wrapping {wrapped:?}\n                  short    {flat:?}");
+    assert!(wrapped.iter().any(|&f| f), "the ghostty wrap reader never says true: {wrapped:?}");
+    assert!(!flat[0], "the ghostty wrap reader never says false: a five-character line reads wrapped");
+
+    let rows = gh_rows(b"hello", SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    assert_eq!(rows[0].trim_end(), "hello", "the ghostty row reader is not seeing plain text: {rows:?}");
+    let other = gh_rows(b"world", SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    assert_ne!(rows[0], other[0], "the ghostty row reader answers a constant");
+
+    assert_eq!(gh_cursor(b"", SWEEP_COLS, SWEEP_ROWS), Some((0, 0)), "ghostty cursor reader starts wrong");
+    assert_eq!(
+        gh_cursor(b"\x1b[3;5H", SWEEP_COLS, SWEEP_ROWS),
+        Some((4, 2)),
+        "the ghostty cursor reader is not tracking CUP"
+    );
+}
+
 /// Rows with trailing blanks removed — the only shape all four engines can be compared in,
 /// because qwertty's dump trims and the other three pad.
 fn trimmed(rows: &[String]) -> Vec<String> {
@@ -237,6 +372,7 @@ fn four_rows(bytes: &[u8], cols: u16, rows: u16) -> Four<Vec<String>> {
         rio: trimmed(&rio_rows(bytes, cols, rows)),
         wez: trimmed(&wez_rows(bytes, cols, rows)),
         qw: trimmed(&qw_rows(bytes, cols, rows)),
+        gh: gh_rows(bytes, cols, rows).map(|r| trimmed(&r)),
     }
 }
 
@@ -246,29 +382,100 @@ struct Four<T> {
     rio: T,
     wez: T,
     qw: T,
+    /// libghostty's answer, when this axis has a ghostty reader **and** the crate was built
+    /// with `--features ghostty`. `None` means "not witnessed here", never "agrees".
+    gh: Option<T>,
 }
 
 impl<T: PartialEq + std::fmt::Debug> Four<T> {
     fn report(&self, label: &str) {
         println!(
-            "{label}\n  mt   {:?}\n  rio  {:?}\n  wez  {:?}\n  qw   {:?}",
-            self.mt, self.rio, self.wez, self.qw
+            "{label}\n  mt   {:?}\n  rio  {:?}\n  wez  {:?}\n  qw   {:?}\n  gh   {:?}",
+            self.mt, self.rio, self.wez, self.qw, self.gh
         );
     }
-    /// The three witnesses agree with each other and we do not — the consensus rule, with
-    /// the independent-lineage requirement actually met.
+    /// Every witness that can observe this axis, in lineage order.
+    fn witnesses(&self) -> Vec<&T> {
+        let mut w = vec![&self.rio, &self.wez, &self.qw];
+        w.extend(self.gh.iter());
+        w
+    }
+    /// The witnesses agree with each other and we do not — the consensus rule, with the
+    /// independent-lineage requirement actually met. Extended by R1e: where libghostty can
+    /// see the axis it must agree too, so a fourth lineage can **withhold** a conviction the
+    /// other three would have produced.
     fn ours_alone(&self) -> bool {
-        self.rio == self.wez && self.wez == self.qw && self.mt != self.rio
+        self.witnesses().iter().all(|w| **w == self.rio) && self.mt != self.rio
     }
     /// All four agree. `Three` has carried this since Pass 2; `Four` needed it once the C and
     /// F probes started asserting agreement rather than only the absence of a conviction.
     fn unanimous(&self) -> bool {
-        self.mt == self.rio && self.rio == self.wez && self.wez == self.qw
+        self.mt == self.rio && self.witnesses().iter().all(|w| **w == self.rio)
     }
     /// The witnesses disagree among themselves, so there is no consensus to be wrong about.
     fn witnesses_split(&self) -> bool {
-        self.rio != self.wez || self.wez != self.qw
+        !self.witnesses().iter().all(|w| **w == self.rio)
     }
+    /// See `Three::ours_against_the_majority` — same rule, one more witness.
+    fn ours_against_the_majority(&self) -> Option<usize> {
+        majority_against(&self.mt, &self.witnesses())
+    }
+}
+
+/// **Every `ours_alone()` call site in this file, and what the fourth lineage does at each.**
+/// Session R1e, `R1e-02`, which its block requires to visit all of them rather than wire the
+/// convenient ones. Line numbers move; the axis names do not.
+///
+/// The container carries `gh` for *every* comparison, so nothing here needs a second
+/// container — but a slot is only filled where a reader exists, and `None` is never read as
+/// agreement. Four states, and only the first is "done":
+///
+/// | site (test / sweep) | axis | `gh` |
+/// | --- | --- | --- |
+/// | `f12_the_per_row_wrap_flag_after_r3cs_representation_change` | per-row wrap flag | **wired** — `gh_wraps` |
+/// | `d10_the_fourth_witness_does_not_make_the_overwrite_case_unanimous` | per-row wrap flag | **wired** — the D-10 reading |
+/// | `report_cursor_sweep`, `c7_…save_slot…`, `c13_the_deferred_wrap_cancellation_set` | cursor position | **wired** — `gh_cursor` via `cursor_case`/`three_cursor` |
+/// | `report_sweep`, `e11_erase_right_at_the_deferred_wrap_column`, `f4_autowrap_off_pins_the_last_column`, `g19_…blanks_a_cell…` | grid text | **wired** — `gh_rows` via `four_rows`/`three_rows` |
+/// | `d1_ht…`, `d2_d3_hts_and_tbc_zero`, `d3_tbc_one_and_two…`, `d4_d5_cht_and_cbt_boundaries`, `d3_clear_all_then_set_custom_stops` | tab landing | **no reader yet** — `tab_landing` is a cursor read after `HT`; `gh_cursor` covers the mechanism, so this is a wiring job, not a research one |
+/// | `f7_what_scrolled_off…`, `f8_the_scrollback_limit…`, `f9_the_buffer_extent…` | scrollback contents | **no reader yet** — needs a `Point::History` walk; `gh_wraps` already proves `Point::Screen` spans history, so the shape is known |
+/// | `g2_intensity…`, `c10_cursor_visibility…`, `c11_c12_cursor_shape_and_blink…` | attributes, `DECRQM` replies, cursor shape/blink | **not here, and deliberately** — `oracle.rs` already reads ghostty attributes (`ghostty_attrs`, `attribute_ties_are_broken_by_a_third_lineage`). Duplicating the reader in this file would make two witnesses out of one engine, which is the failure `wezterm-surface`'s pinned-rev comment in `Cargo.toml` names |
+///
+/// **What this narrows, precisely.** `BEHAVIOR-MATRIX.md:665-673` says the entire `G` column
+/// is a capability reading because no engine was built. That is now false for **grid text,
+/// cursor position and the per-row wrap flag**, and still true for everything else. The
+/// honest statement is a narrowing, not a closure, and `R1e-02`'s row says so.
+///
+/// **The rule a fourth lineage actually adds, and the reason R1e is not just an extra
+/// equality term.**
+///
+/// Every `ours_alone()` call site in this file asserts `!ours_alone()`. So a witness added to
+/// a *unanimity* rule can only ever make a conviction rarer — it can withhold a verdict, it
+/// can never produce one, and no test in this file could change colour because libghostty
+/// answered. Wiring ghostty into `ours_alone` alone would close D-08 on paper while
+/// `BEHAVIOR-MATRIX.md:665-673` stayed true.
+///
+/// Where a third lineage earns its keep is the case the consensus rule currently throws away:
+/// **`witnesses_split()` means "no verdict"**, however lopsided the split. With enough
+/// witnesses a *strict majority* is a verdict, and that is exactly what decision **D-10**
+/// asks for — "follow the majority of the oracles that can witness the axis". Returns the
+/// size of the majority holding an answer that is not ours, or `None` when no strict majority
+/// exists or when we are in it.
+///
+/// Deliberately **not** wired into any existing assertion: it produces convictions the old
+/// rule did not, so turning it on across the file would redden tests for reasons unrelated to
+/// the code under test. It is read by the F12 measurement D-10 waits on, and it is the
+/// mechanism a later session can adopt per axis.
+fn majority_against<T: PartialEq>(mine: &T, witnesses: &[&T]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None; // (count, index of the answer)
+    for (i, candidate) in witnesses.iter().enumerate() {
+        let n = witnesses.iter().filter(|w| **w == *candidate).count();
+        if best.is_none_or(|(bn, _)| n > bn) {
+            best = Some((n, i));
+        }
+    }
+    let (n, i) = best?;
+    // Strict majority of the witnesses that can see the axis, and it is not our answer.
+    (n * 2 > witnesses.len() && *witnesses[i] != *mine).then_some(n)
 }
 
 /// Cursor position, in the one coordinate space all three can be read in: 0-based column and
@@ -301,21 +508,55 @@ struct Three<T> {
     mt: T,
     rio: T,
     wez: T,
+    /// libghostty's answer, when this axis has a ghostty reader **and** the crate was built
+    /// with `--features ghostty`. `None` means "not witnessed here", never "agrees".
+    ///
+    /// `Three` is where this matters most: it is the container used precisely on the axes
+    /// **qwertty is structurally pinned on** — its `dump_string` returns text, so it cannot
+    /// express a wrap flag, an attribute or a mode answer. On those axes the witness count
+    /// has been two, which is the smallest number at which REMEDIATION §1.9's
+    /// coincidence problem exists. ghostty takes that empty slot, which is the second of the
+    /// two designs `R1e-02` offers and the one implemented.
+    gh: Option<T>,
 }
 
 impl<T: PartialEq> Three<T> {
+    /// Every witness that can observe this axis, in lineage order.
+    fn witnesses(&self) -> Vec<&T> {
+        let mut w = vec![&self.rio, &self.wez];
+        w.extend(self.gh.iter());
+        w
+    }
     /// All three agree.
     fn unanimous(&self) -> bool {
-        self.mt == self.rio && self.rio == self.wez
+        self.mt == self.rio && self.witnesses().iter().all(|w| **w == self.rio)
     }
-    /// The consensus rule from `oracle.rs`: the two witnesses agree with each other and we
+    /// The consensus rule from `oracle.rs`: the witnesses agree with each other and we
     /// do not. That, and only that, makes the bug ours.
     fn ours_alone(&self) -> bool {
-        self.rio == self.wez && self.mt != self.rio
+        self.witnesses().iter().all(|w| **w == self.rio) && self.mt != self.rio
     }
     /// The witnesses disagree with each other, so there is no consensus to be wrong about.
     fn witnesses_split(&self) -> bool {
-        self.rio != self.wez
+        !self.witnesses().iter().all(|w| **w == self.rio)
+    }
+    /// How many witnesses can observe this axis at all — two without libghostty, three with
+    /// a ghostty reader wired and the feature on.
+    ///
+    /// **`R4b-05`'s hook, and R1e owns the container change per its own block.** That row
+    /// wants a comparison over an axis with fewer than two *live* witnesses to say so rather
+    /// than pass silently. This counts readers present; it does **not** detect the harder
+    /// case that row measured — a reader that is present but answers a constant, which needs
+    /// two probe inputs and is R4e's to build on top of this. R4e reads this rather than
+    /// re-deriving the container.
+    #[allow(dead_code)]
+    fn live_witnesses(&self) -> usize {
+        self.witnesses().len()
+    }
+    /// A strict majority of the witnesses that can see this axis holds an answer that is not
+    /// ours — a verdict where `witnesses_split()` produces none. See `majority_against`.
+    fn ours_against_the_majority(&self) -> Option<usize> {
+        majority_against(&self.mt, &self.witnesses())
     }
 }
 
@@ -324,6 +565,7 @@ fn three_rows(bytes: &[u8], cols: u16, rows: u16) -> Three<Vec<String>> {
         mt: our_rows(bytes, cols, rows),
         rio: rio_rows(bytes, cols, rows),
         wez: wez_rows(bytes, cols, rows),
+        gh: gh_rows(bytes, cols, rows),
     }
 }
 
@@ -332,6 +574,7 @@ fn three_cursor(bytes: &[u8], cols: u16, rows: u16) -> Three<(u16, u16)> {
         mt: our_cursor(bytes, cols, rows),
         rio: rio_cursor(bytes, cols, rows),
         wez: wez_cursor(bytes, cols, rows),
+        gh: gh_cursor(bytes, cols, rows),
     }
 }
 
@@ -488,7 +731,7 @@ fn wez_reply(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn three_replies(bytes: &[u8]) -> Three<Vec<u8>> {
-    Three { mt: our_reply(bytes), rio: rio_reply(bytes), wez: wez_reply(bytes) }
+    Three { mt: our_reply(bytes), rio: rio_reply(bytes), wez: wez_reply(bytes), gh: None }
 }
 
 fn show(bytes: &[u8]) -> String {
@@ -891,6 +1134,7 @@ fn tab_landing(bytes: &[u8]) -> Four<(u16, u16)> {
         rio: rio_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
         wez: wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
         qw: qw_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+        gh: None,
     }
 }
 
@@ -1726,6 +1970,7 @@ fn mode_answers(setup: &[u8], mode: u16, private: bool) -> Three<ModeAnswer> {
         mt: parse_mode_answer(&replies.mt, mode, private),
         rio: parse_mode_answer(&replies.rio, mode, private),
         wez: parse_mode_answer(&replies.wez, mode, private),
+        gh: None,
     }
 }
 
@@ -2549,6 +2794,7 @@ fn three_attrs(bytes: &[u8], col: u16, row: u16) -> Three<Attrs> {
         mt: our_attrs(&mine, col, row),
         rio: rio_attrs(&rio, col as usize, row as usize),
         wez: wez[row as usize][col as usize],
+        gh: None,
     }
 }
 
@@ -2637,7 +2883,7 @@ fn three_under(bytes: &[u8], col: u16, row: u16) -> Three<UnderKind> {
         Some(cell) => wez_under(cell),
         None => UnderKind::None,
     };
-    Three { mt: our_under(&mine, col, row), rio: rio_under(&rio, col as usize, row as usize), wez: wez_kind }
+    Three { mt: our_under(&mine, col, row), rio: rio_under(&rio, col as usize, row as usize), wez: wez_kind, gh: None }
 }
 
 // ---------------------------------------------------------- the ink axis ---
@@ -2722,6 +2968,7 @@ fn three_ink_classes(bytes: &[u8], row: u16) -> Three<Vec<usize>> {
         mt: classes(&our_inks(&mine, SWEEP_COLS, row)),
         rio: classes(&rio_inks(&rio, SWEEP_COLS, row)),
         wez: classes(&wez_inks(&mut wez, SWEEP_COLS, row)),
+        gh: None,
     }
 }
 
@@ -2740,6 +2987,7 @@ fn three_same_ink(bytes: &[u8], a: (u16, u16), b: (u16, u16)) -> Three<bool> {
         mt: our_inks(&mine, SWEEP_COLS, a.1)[a.0 as usize] == our_inks(&mine, SWEEP_COLS, b.1)[b.0 as usize],
         rio: rio_inks(&rio, SWEEP_COLS, a.1)[a.0 as usize] == rio_inks(&rio, SWEEP_COLS, b.1)[b.0 as usize],
         wez: wez_inks(&mut wez, SWEEP_COLS, a.1)[a.0 as usize] == wez_inks(&mut wez, SWEEP_COLS, b.1)[b.0 as usize],
+        gh: None,
     }
 }
 
@@ -2779,7 +3027,7 @@ fn three_rgb(bytes: &[u8], col: u16, row: u16) -> Three<Option<(u8, u8, u8)>> {
         }
     });
 
-    Three { mt, rio, wez }
+    Three { mt, rio, wez, gh: None }
 }
 
 // ------------------------------------------- the two one-witness axes ---
@@ -3527,6 +3775,7 @@ fn cursor_case(bytes: &[u8]) -> Four<(u16, u16)> {
         rio: rio_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
         wez: wez_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
         qw: qw_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
+        gh: gh_cursor(&all, SWEEP_COLS, SWEEP_ROWS),
     }
 }
 
@@ -3982,6 +4231,7 @@ fn four_visible(bytes: &[u8]) -> Four<bool> {
         rio: rio.mode().contains(rio_vt::crosswords::Mode::SHOW_CURSOR),
         wez: wez.cursor_pos().visibility == wezterm_surface::CursorVisibility::Visible,
         qw: qw.handler.terminal.modes.get(qwertty_term_vt::modes::Mode::CursorVisible),
+        gh: None,
     }
 }
 
@@ -4028,6 +4278,7 @@ fn four_shape(bytes: &[u8]) -> Four<Shape> {
             qwertty_term_vt::screen::cursor::CursorStyle::Underline => Shape::Underline,
             qwertty_term_vt::screen::cursor::CursorStyle::Bar => Shape::Bar,
         },
+        gh: None,
     }
 }
 
@@ -4057,6 +4308,7 @@ fn three_blink(bytes: &[u8]) -> Three<Blink> {
             | wezterm_surface::CursorShape::BlinkingBar => Blink::On,
             _ => Blink::Off,
         },
+        gh: None,
     }
 }
 
@@ -4253,6 +4505,7 @@ fn c13_the_deferred_wrap_cancellation_set() {
             rio: rio_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
             wez: wez_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
             qw: qw_cursor(bytes, SWEEP_COLS, SWEEP_ROWS),
+            gh: None,
         };
         let grid = four_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         println!(
@@ -4473,7 +4726,7 @@ fn three_history_at(bytes: &[u8], limit: usize) -> Three<Vec<Vec<String>>> {
     );
     wez.advance_bytes(bytes);
 
-    Three { mt: our_history_of(&mine, SWEEP_COLS), rio: rio_history_of(&rio, SWEEP_COLS), wez: wez_history_of(&mut wez, SWEEP_COLS) }
+    Three { mt: our_history_of(&mine, SWEEP_COLS), rio: rio_history_of(&rio, SWEEP_COLS), wez: wez_history_of(&mut wez, SWEEP_COLS), gh: None }
 }
 
 fn three_history(bytes: &[u8]) -> Three<Vec<Vec<String>>> {
@@ -4526,7 +4779,7 @@ fn three_wraps(bytes: &[u8]) -> Three<Vec<bool>> {
     let wez_flags =
         (0..screen.scrollback_rows()).map(|phys| screen.line_mut(phys).last_cell_was_wrapped()).collect();
 
-    Three { mt, rio: rio_flags, wez: wez_flags }
+    Three { mt, rio: rio_flags, wez: wez_flags, gh: gh_wraps(bytes, SWEEP_COLS, SWEEP_ROWS) }
 }
 
 /// Twelve numbered lines on a six-row screen: six leave the viewport, and every one of them
@@ -4571,7 +4824,7 @@ fn control_the_wrap_reader_can_say_wrapped_and_not() {
         assert!(flags.iter().any(|&f| f), "{name}: the wrap reader never says true: {flags:?}");
         assert!(flags.iter().any(|&f| !f), "{name}: the wrap reader never says false: {flags:?}");
     }
-    println!("control wrap flags: mt {:?} rio {:?} wez {:?}", three.mt, three.rio, three.wez);
+    println!("control wrap flags: mt {:?} rio {:?} wez {:?} gh {:?}", three.mt, three.rio, three.wez, three.gh);
 }
 
 /// **F7 — scrollback history.** What scrolled off is reached by a different code path from
@@ -4703,6 +4956,7 @@ fn f9_the_buffer_extent_and_ordering_agree_across_engines() {
             mt: mt[mt.len() - n..].to_vec(),
             rio: rio[rio.len() - n..].to_vec(),
             wez: wez[wez.len() - n..].to_vec(),
+            gh: None,
         };
         assert!(
             !window.ours_alone(),
@@ -4740,7 +4994,10 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
         ("autowrap off, no flag", [b"\x1b[?7l".as_slice(), &b"w".repeat(SWEEP_COLS as usize + 4)].concat()),
     ] {
         let three = three_wraps(&bytes);
-        println!("F12 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}", three.mt, three.rio, three.wez);
+        println!(
+            "F12 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    gh  {:?}",
+            three.mt, three.rio, three.wez, three.gh
+        );
         if three.ours_alone() && name != "the last column overwritten after wrapping" {
             divergent.push(format!("F12 {name}\n      mt   {:?}\n      both {:?}", three.mt, three.rio));
         }
@@ -4791,8 +5048,8 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
 
     let overwritten = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H "].concat());
     println!(
-        "F12 print a space over the last column: mt {:?} rio {:?} wez {:?}",
-        overwritten.mt, overwritten.rio, overwritten.wez
+        "F12 print a space over the last column: mt {:?} rio {:?} wez {:?} gh {:?}",
+        overwritten.mt, overwritten.rio, overwritten.wez, overwritten.gh
     );
     assert!(overwritten.mt[0], "we no longer keep the continuation over an overwrite");
     assert!(!overwritten.rio[0] && !overwritten.wez[0], "a witness now keeps it too — re-measure");
@@ -4800,8 +5057,8 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     // The neighbour that makes the asymmetry visible: same column, erased instead of printed.
     let erased = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H\x1b[X"].concat());
     println!(
-        "F12 erase the same column:              mt {:?} rio {:?} wez {:?}",
-        erased.mt, erased.rio, erased.wez
+        "F12 erase the same column:              mt {:?} rio {:?} wez {:?} gh {:?}",
+        erased.mt, erased.rio, erased.wez, erased.gh
     );
     assert!(
         !erased.mt[0] && !erased.rio[0] && !erased.wez[0],
@@ -4812,4 +5069,77 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
         "our two paths now agree with each other, so the asymmetry this row was filed for is \
          gone and `R4b-03` should be closed"
     );
+}
+
+/// **D-10's count, taken with the fourth lineage — and it does not go the way the decision
+/// expected.** Session R1e, 2026-08-17.
+///
+/// D-10 accepted "follow the majority of the oracles that can witness the axis" and deferred
+/// the count until libghostty existed, naming two outcomes: *"If ghostty drops the flag it is
+/// 3–0 and we change; if it keeps it, 2–1 and the §1.9 mechanism argument becomes the
+/// tie-break."* qwertty cannot witness the axis at all — its `dump_string` returns text — so
+/// the witnesses are rio, wezterm and ghostty.
+///
+/// **Measured: ghostty keeps the continuation, exactly as we do.** It is **2–1, not 3–0**.
+///
+/// And the mechanism argument stops being an argument. ghostty's flag is *row* data —
+/// `Row::is_wrapped()` reads `RowData::WRAP` — which is our representation, a property of the
+/// line, not `rio`'s `WRAPLINE` on the final `Square` or wezterm's `wrapped` attribute on the
+/// last cell the line holds. So the split is not 3 engines against 1; it is **two storage
+/// choices against two**: the engines that keep the flag over an overwrite are exactly the
+/// engines that do not store it in the overwritten cell. §1.9 predicted that rio and wezterm
+/// agree "as a side effect of where the bit lives, not by decision", and an independent
+/// lineage now confirms it rather than merely asserting it.
+///
+/// This test reports the reading and pins it. **The direction is not decided here** — the
+/// change, or the documented refusal, is `R4b-03`'s, and R1e's block says so in as many
+/// words. What this removes is the reason `R4b-03` was blocked.
+#[test]
+fn d10_the_fourth_witness_does_not_make_the_overwrite_case_unanimous() {
+    let wrapped: Vec<u8> = b"w".repeat(SWEEP_COLS as usize + 2);
+    let overwritten = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H "].concat());
+
+    let majority = overwritten.ours_against_the_majority();
+    println!(
+        "D-10 F12 overwrite: witnesses {} · mt {:?} rio {:?} wez {:?} gh {:?} · majority against us {:?}",
+        overwritten.live_witnesses(),
+        overwritten.mt[0],
+        overwritten.rio[0],
+        overwritten.wez[0],
+        overwritten.gh.as_ref().map(|g| g[0]),
+        majority
+    );
+
+    match &overwritten.gh {
+        // The feature is on: three witnesses, and ghostty is with us.
+        Some(gh) => {
+            assert_eq!(overwritten.live_witnesses(), 3, "the third witness is not being counted");
+            assert!(
+                gh[0],
+                "libghostty now DROPS the continuation over an overwrite. That is 3-0 against \
+                 us and D-10's first branch applies — re-open R4b-03 with this reading"
+            );
+            // **The count still goes against us, and saying otherwise would be the easy
+            // mistake here.** Two of three witnesses is a strict majority, so the head-count
+            // rule convicts us 2-1 exactly as it convicted us 2-0 before ghostty existed;
+            // what the fourth lineage changes is not the arithmetic but what the arithmetic
+            // is *made of*. D-10's own second branch is the operative one: at 2-1 the §1.9
+            // mechanism argument breaks the tie, and it now has evidence rather than an
+            // inference behind it — the two engines that drop the flag are the two that keep
+            // it inside the overwritten cell, and the two that keep it are the two that keep
+            // it on the row. A rule that counted engines rather than mechanisms would read
+            // this 2-1 the same as a genuine 2-1 between independent designs.
+            assert_eq!(
+                majority,
+                Some(2),
+                "the head-count reading has moved: it was 2 of 3 witnesses against us"
+            );
+        }
+        // Built without `--features ghostty`: two witnesses, and the old 2-0 reading stands.
+        // Asserted rather than skipped, so this test cannot pass by seeing nothing.
+        None => {
+            assert_eq!(overwritten.live_witnesses(), 2, "witness count without the feature");
+            assert_eq!(majority, Some(2), "without ghostty the two witnesses are a majority against us");
+        }
+    }
 }
