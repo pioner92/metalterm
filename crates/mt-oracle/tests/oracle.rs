@@ -406,6 +406,232 @@ fn seed_count() -> u64 {
     std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
 }
 
+// ------------------------------------------------ the minimiser (D-04, R1e-01) ---
+//
+// Decision **D-04**, taken 2026-08-17: build it, and keep it. `R1-24` priced this at "more
+// than a third of a session" (`LEDGER.md:71`, ORA-50) and was `⛔`'d on that estimate; R1c
+// then wrote an ad-hoc version in ~25 lines that cut 400 ops to between 3 and 10 in all six
+// cases it needed, at 1–3 s a seed. The estimate was wrong by an order of magnitude, so the
+// row was re-decided against the measurement. `R1-24` stays `⛔` in the archive — it is never
+// edited — and this carries the work.
+//
+// **Op-wise, not byte-wise, and that is the whole design constraint.** Dropping a byte out of
+// the middle of `\x1b[3;7H` does not remove an op, it turns one op into a *different* op:
+// `\x1b[37H`, a cursor move to a row that changes what every later op addresses. A byte-wise
+// shrinker therefore wanders off into streams that fail for reasons unrelated to the one
+// being investigated, and its "minimal" answer is evidence about nothing. `random_ops`
+// already returns the stream one op at a time for exactly this reason.
+
+/// The smallest subsequence of `ops` that still satisfies `fails`.
+///
+/// **Contract, and it is load-bearing for the controls below: if `fails` does not hold on the
+/// whole input, this returns an empty list.** A reducer whose loop only ever *keeps*
+/// removals that preserve the failure will, on a stream that does not fail at all, keep no
+/// removals and hand back its input unchanged — which is indistinguishable from "this
+/// 400-op stream is already minimal" and is the single most likely way for this tool to lie.
+/// Returning nothing says "nothing here reproduces it", which is the truth and is checkable.
+///
+/// Classic delta debugging on partitions: try to drop each of `g` equal chunks, doubling `g`
+/// when a full pass removes nothing, up to one-op granularity. The chunk passes are what keep
+/// this near a second rather than quadratic in the op count.
+fn minimise_ops(ops: &[Vec<u8>], fails: &dyn Fn(&[Vec<u8>]) -> bool) -> Vec<Vec<u8>> {
+    if !fails(ops) {
+        return Vec::new();
+    }
+    let mut cur = ops.to_vec();
+    let mut granularity = 2usize;
+    while cur.len() > 1 {
+        let chunk = cur.len().div_ceil(granularity);
+        let mut removed_any = false;
+        let mut start = 0usize;
+        while start < cur.len() {
+            let end = (start + chunk).min(cur.len());
+            let mut candidate = Vec::with_capacity(cur.len() - (end - start));
+            candidate.extend_from_slice(&cur[..start]);
+            candidate.extend_from_slice(&cur[end..]);
+            if !candidate.is_empty() && fails(&candidate) {
+                cur = candidate;
+                removed_any = true;
+                // `start` now indexes the op that followed the removed chunk.
+            } else {
+                start = end;
+            }
+        }
+        if !removed_any {
+            if granularity >= cur.len() {
+                break;
+            }
+            granularity = (granularity * 2).min(cur.len());
+        }
+    }
+    cur
+}
+
+/// The sweep's own failure, as a predicate over an op list: does `mt-core` disagree with
+/// `rio` about any cell of the rendered grid?
+fn grid_diverges(ops: &[Vec<u8>]) -> bool {
+    !all_mismatches(&ops.concat(), SWEEP_COLS, SWEEP_ROWS).is_empty()
+}
+
+/// **The seed→cell locator `ORA-50` names**, and the other half of `R1e-01`.
+///
+/// Answers the question a red sweep actually poses — *which seed, which ops, which cell* —
+/// in one call: the reduced op list plus the first cell the two engines disagree about, in
+/// the reduced stream rather than in the 400-op original. `None` when the seed does not
+/// diverge, which is the common case and is not a failure.
+fn locate_divergence(seed: u64, len: usize) -> Option<(Vec<Vec<u8>>, Mismatch)> {
+    let ops = random_ops(seed, len);
+    let reduced = minimise_ops(&ops, &grid_diverges);
+    if reduced.is_empty() {
+        return None;
+    }
+    let cell = all_mismatches(&reduced.concat(), SWEEP_COLS, SWEEP_ROWS).into_iter().next()?;
+    Some((reduced, cell))
+}
+
+/// Renders a reduced op list the way a row or a bug report wants to read it.
+fn describe_ops(ops: &[Vec<u8>]) -> String {
+    ops.iter().map(|op| String::from_utf8_lossy(op).escape_debug().to_string()).collect::<Vec<_>>().join(" ")
+}
+
+/// **Positive control 1 of 2 — the reduction must find a needle that is genuinely buried.**
+///
+/// METHOD §6, and `R1e-01`'s row says the control *is* the row. A reducer with no control
+/// silently returns whatever it was handed, and 400 ops returned unchanged looks exactly like
+/// 400 ops that were all necessary.
+///
+/// The needle is real, not synthetic: `R2x-01`'s `\e[1;19Hc\e[2P` — rio's `delete_chars`
+/// blanks the last `count` cells of the row whatever column the cursor is on, so the `c` at
+/// column 18 survives on our side and dies on rio's. Starting from a stream that is **known
+/// not to diverge on its own**, splicing those three ops into the middle, and requiring the
+/// reduction to come back short *and still containing the DCH* is a test of the reducer
+/// rather than of the engines: if it returns the whole stream, or drops the `CSI P`, it has
+/// failed even though the predicate it was given never changed.
+#[test]
+fn the_minimiser_reduces_a_buried_divergence_to_the_op_that_causes_it() {
+    // A seed the sweep is green on, so the only divergence in the stream is the one planted.
+    let mut carrier = None;
+    for seed in 0..64u64 {
+        let ops = random_ops(seed, 400);
+        if !grid_diverges(&ops) {
+            carrier = Some((seed, ops));
+            break;
+        }
+    }
+    let (seed, ops) = carrier.expect("no green seed in 0..64 to carry the needle");
+
+    let needle: Vec<Vec<u8>> =
+        vec![b"\x1b[1;19H".to_vec(), b"c".to_vec(), b"\x1b[2P".to_vec()];
+
+    // **Where the needle goes is measured, not assumed.** Planting it at a fixed offset and
+    // trusting it to survive is how this control would quietly stop testing anything: the
+    // ops that follow it keep writing to the same 20x8 grid, and one `CSI H` + text over row
+    // 0 erases the evidence completely. So try successively later positions and take the
+    // earliest that actually still diverges — then report how many ops are buried on top of
+    // it, which is the number that makes "buried" a claim rather than a word.
+    let (planted, at) = (0..8)
+        .map(|k| {
+            let at = 200 + k * 25;
+            let mut planted = ops.clone();
+            for (i, op) in needle.iter().enumerate() {
+                planted.insert(at.min(planted.len()) + i, op.clone());
+            }
+            (planted, at)
+        })
+        .find(|(planted, _)| grid_diverges(planted))
+        .expect("the needle survives at no position — R2x-01 has moved, or the carrier overwrites row 0 everywhere");
+    println!("minimiser control: needle planted at op {at}, {} ops written over it", planted.len() - at - needle.len());
+
+    let reduced = minimise_ops(&planted, &grid_diverges);
+    println!(
+        "minimiser: seed {seed}, {} ops -> {} ops: {}",
+        planted.len(),
+        reduced.len(),
+        describe_ops(&reduced)
+    );
+
+    assert!(
+        reduced.len() < 20,
+        "the reduction did not shrink: {} ops of {} survived — {}",
+        reduced.len(),
+        planted.len(),
+        describe_ops(&reduced)
+    );
+    assert!(
+        reduced.iter().any(|op| op.ends_with(b"P")),
+        "the reduction dropped the `CSI P` the divergence depends on, so whatever it kept is \
+         not the cause: {}",
+        describe_ops(&reduced)
+    );
+    assert!(grid_diverges(&reduced), "the reduced stream no longer reproduces the divergence");
+}
+
+/// **Positive control 2 of 2 — a failure that does not reproduce must reduce to nothing.**
+///
+/// The inverse mutation of control 1, and the one that catches the reducer returning its
+/// input. Two predicates that never hold: one that is constant `false`, and one that is a
+/// real comparison over a stream with no divergence in it. Both must come back **empty** — an
+/// arbitrary residue would be a "minimal reproduction" of a bug that does not exist, which is
+/// worse than no tool at all because it would be believed.
+#[test]
+fn the_minimiser_returns_nothing_when_the_failure_does_not_reproduce() {
+    let ops = random_ops(7, 400);
+
+    let never = minimise_ops(&ops, &|_: &[Vec<u8>]| false);
+    assert!(never.is_empty(), "a never-failing predicate left a {}-op residue", never.len());
+
+    // The honest version of the same check: a real green stream under the real predicate.
+    let green = (0..64u64).map(|s| random_ops(s, 400)).find(|o| !grid_diverges(o));
+    let green = green.expect("no green seed in 0..64");
+    let reduced = minimise_ops(&green, &grid_diverges);
+    assert!(
+        reduced.is_empty(),
+        "a stream with no divergence reduced to {} ops: {}",
+        reduced.len(),
+        describe_ops(&reduced)
+    );
+
+    // And the locator agrees with its own reducer rather than answering separately.
+    assert!(locate_divergence(7, 400).is_none() || grid_diverges(&random_ops(7, 400)));
+}
+
+/// The locator on the corpus as it stands. At the default 64 seeds the sweep is green, so
+/// this asserts the *negative* — and says so, rather than printing nothing and passing.
+/// Widen with `MT_ORACLE_SEEDS` to make it work: at 2000 the widened alphabet reaches the
+/// `R2x-*` family and this prints a reduced reproduction for each.
+#[test]
+fn the_locator_names_the_seed_the_ops_and_the_cell() {
+    let mut found = 0usize;
+    let mut unexplained: Vec<String> = Vec::new();
+    for seed in 0..seed_count() {
+        if let Some((ops, cell)) = locate_divergence(seed, 400) {
+            found += 1;
+            println!("seed {seed}: {} ops -> {}\n    {}", ops.len(), cell.describe(), describe_ops(&ops));
+            let wez = wez_cells(&ops.concat(), SWEEP_COLS, SWEEP_ROWS);
+            if !is_known_pending_wrap_el_divergence(&cell) && !is_rio_dch_right_edge_overerase(&cell, &wez) {
+                unexplained.push(format!("seed {seed}: {} — {}", cell.describe(), describe_ops(&ops)));
+            }
+        }
+    }
+    println!(
+        "locator: {found} divergent seed(s) of {} seeds, {} of them unexplained",
+        seed_count(),
+        unexplained.len()
+    );
+    // **Not "found == 0".** `grid_diverges` is the *raw* mt-vs-rio comparison, while
+    // `random_streams_agree` excludes two characterised signatures before it judges — so at
+    // the default 64 seeds this legitimately finds the known `R2x-01` family and a green
+    // sweep is not a claim that it would not. Asserting zero here would make the locator
+    // red for the sweep's own accepted state; asserting that everything found is *known* is
+    // the guard that actually bites, because a new divergence reddens it.
+    assert!(
+        unexplained.is_empty(),
+        "the locator found {} divergence(s) matching neither characterised signature:\n    {}",
+        unexplained.len(),
+        unexplained.join("\n    ")
+    );
+}
+
 /// Found by this sweep at seed 16, minimized from a 1086-byte, 259-op failing prefix
 /// down to this: fill all 20 columns (four copies of the 5-char, width-1 "абвгд"), which
 /// leaves the cursor parked on column 19 with a wrap deferred, then `CSI K` (EL, erase

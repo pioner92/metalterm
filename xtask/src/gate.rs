@@ -55,6 +55,11 @@ pub enum Cap {
     Fonts,
     /// A command-line tool the test shells out to.
     Tool,
+    /// The Zig 0.15.2 toolchain the third-lineage oracle needs. Its own capability rather
+    /// than `Tool` because it is the one a CI runner is expected not to have: waiving `tool`
+    /// there would also waive `git`, and the point of R2x-07 is that this particular absence
+    /// stops being invisible.
+    Zig,
     /// Anything the table below has not learned to name yet. Never silently tolerated.
     Unclassified,
 }
@@ -67,6 +72,7 @@ impl Cap {
             Cap::OtherShell => "other-shell",
             Cap::Fonts => "fonts",
             Cap::Tool => "tool",
+            Cap::Zig => "zig",
             Cap::Unclassified => "unclassified",
         }
     }
@@ -78,6 +84,7 @@ impl Cap {
             "other-shell" => Cap::OtherShell,
             "fonts" => Cap::Fonts,
             "tool" => Cap::Tool,
+            "zig" => Cap::Zig,
             "unclassified" => Cap::Unclassified,
             _ => return None,
         })
@@ -98,6 +105,8 @@ fn classify(reason: &str) -> Cap {
         Cap::OtherShell
     } else if has("font") || has("emoji") || has("cjk") || has("combining acute") {
         Cap::Fonts
+    } else if has("zig") || has("libghostty") {
+        Cap::Zig
     } else if has("git") || has("no writable temp dir") {
         Cap::Tool
     } else if has("shell") || has("prompt") {
@@ -180,10 +189,19 @@ const STEPS: &[Step] = &[
         // invocation — `cargo test --workspace` does not reach it. The empty `[workspace]`
         // table in its manifest is what keeps it out from inside a git worktree; do not
         // remove it. Its tallies print only under `--nocapture`.
+        // R1e / `R2x-07`: the third lineage runs **here**, inside the existing step, rather
+        // than in a step of its own. A separate `oracle-ghostty` step would be invisible to
+        // every caller that already names `oracle` — CI's `headless` job and the standing
+        // `cargo xtask gate seam model app oracle` — and re-creating that invisibility is
+        // exactly the failure the row records. The wrapper adds `--features ghostty` when the
+        // pinned toolchain is present and prints one classified `; skipping` line when it is
+        // not, so a machine without Zig 0.15.2 is *counted*, not quiet. It echoes the cargo
+        // command it runs, which keeps this step's "paste it and reproduce the verdict"
+        // property that a bare script path would otherwise cost.
         name: "oracle",
-        what: "differential oracle against rio-vt and wezterm-term",
+        what: "differential oracle against rio-vt, wezterm-term and (with the toolchain) libghostty",
         needs: &[],
-        cmd: "cargo test --manifest-path crates/mt-oracle/Cargo.toml --no-fail-fast -- --nocapture",
+        cmd: "sh crates/mt-oracle/tools/ghostty-toolchain.sh --run-oracle",
     },
 ];
 
@@ -615,6 +633,23 @@ mod tests {
     #[test]
     fn a_skip_naming_two_capabilities_is_charged_to_the_harder_one() {
         assert_eq!(classify("no Metal device or no shell"), Cap::Gpu);
+    }
+
+    /// **The wording is a contract between two files.** `ghostty-toolchain.sh` prints this
+    /// exact sentence when Zig 0.15.2 is absent, and the whole value of `R2x-07`'s fix is
+    /// that the absence is *counted* rather than silent. If the script's wording drifts,
+    /// `classify` charges it to `Unclassified`, and an `Unclassified` skip is never
+    /// tolerated — so this asserts the literal string rather than a hand-written paraphrase.
+    #[test]
+    fn an_absent_zig_toolchain_is_charged_to_zig_and_not_swallowed() {
+        let msg = "no zig 0.15.2 toolchain for libghostty (run crates/mt-oracle/tools/ghostty-toolchain.sh --provision)";
+        assert_eq!(classify(msg), Cap::Zig);
+        assert_eq!(Cap::parse("zig"), Some(Cap::Zig), "`--waive oracle:zig` must be spellable");
+
+        // And it must not be absorbed by a waiver written for something else — `tool` was
+        // the tempting home for it and would have let `--waive tool` (git) hide it too.
+        let tool = [Waiver { step: None, cap: Cap::Tool }];
+        assert!(!is_waived(&tool, "oracle", Cap::Zig), "a `tool` waiver swallowed the toolchain skip");
     }
 
     /// `--waive model:other-shell` must not cover `render`. `no fish` is one skip in
