@@ -18,7 +18,6 @@
 
 use std::path::{Path, PathBuf};
 
-use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSWindow, NSWindowOrderingMode,
