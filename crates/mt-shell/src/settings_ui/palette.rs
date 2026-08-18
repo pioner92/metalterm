@@ -141,6 +141,16 @@ pub(crate) mod fonts {
     ///
     /// One chain, not two: a settings screen in Menlo while the grid is in JetBrains Mono
     /// is two different applications in one window.
+    ///
+    /// **`font.family` deliberately does not reach here** (`R9b-05`). The argument above is
+    /// about the *fallback* — the screen and the grid must degrade together on a machine
+    /// missing the design font — and it does not carry over to a face the user chose: the
+    /// settings window is its own `NSWindow`, so there is no window in which the two are
+    /// side by side, and the chrome's own measurements are laid out against this ladder.
+    /// A user who picks a display face for their shell has not asked for it in the app's
+    /// buttons. Reading `mt_atlas::font::FALLBACK_CHAIN` rather than
+    /// `preferred_chain(user)` is therefore the choice, not the leftover — and it is the
+    /// reason that array is still a `const`.
     #[must_use]
     pub fn body(size: f64) -> Retained<NSFont> {
         let size = super::super::sc(size);

@@ -140,20 +140,31 @@ impl Clone for AtlasHandle {
     }
 }
 
-/// Font size and backing scale, as exact bits.
+/// Requested family, font size and backing scale — the size and scale as exact bits.
 ///
-/// The family is not part of the key because `FontSet` resolves it from one fixed
-/// fallback chain, so it is a function of nothing. Give the user a font preference and
-/// it belongs here.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// **The family joined the key when `font.family` shipped** (`R9b-05`), and the comment
+/// that stood here predicted it: while `FontSet` resolved the family from one fixed chain
+/// it was a function of nothing and keying on it would have been noise. It is now the
+/// user's, so leaving it out would hand a terminal that just changed family the cached
+/// atlas of the old one — a setting that silently does nothing, and no test of
+/// `FontSet::preferred` could see it.
+///
+/// The **requested** name, not the resolved one: the resolved one is not known until a
+/// `FontSet` has been built, and building one on the cache's hot path to decide whether to
+/// use the cache is the wrong way round. The cost of that choice is two entries when two
+/// spellings resolve to one face — 16 MB, only for a user who has typed both — and the
+/// reclaim sweep below takes the one no terminal still holds.
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct AtlasKey {
+    family: String,
     size: u64,
     scale: u64,
 }
 
 impl AtlasKey {
-    fn new(size: f64, scale: f64) -> Self {
+    fn new(family: &str, size: f64, scale: f64) -> Self {
         Self {
+            family: family.trim().to_string(),
             size: size.to_bits(),
             scale: scale.to_bits(),
         }
@@ -185,19 +196,29 @@ impl GpuContext {
         }))
     }
 
-    /// The atlas for a font size and backing scale, opening one if this is the first
-    /// terminal to ask for that combination.
+    /// The atlas for a family, font size and backing scale, opening one if this is the
+    /// first terminal to ask for that combination.
     ///
     /// Two tabs at the same size on the same display share one 16 MB texture and one
     /// `FontSet`. A tab dragged to a display with a different backing scale gets its
     /// own, because the rasterization differs — that is the whole reason scale is in
     /// the key rather than assumed.
     ///
+    /// `family` is the user's `font.family` verbatim, `""` for "no preference". It is
+    /// resolved through [`FontSet::preferred`], so a name this machine does not have opens
+    /// the design chain instead of failing — the fallback is here rather than in the
+    /// caller, and every caller therefore has it.
+    ///
     /// Opening a *new* combination first reclaims the atlases no terminal holds any
     /// more, so walking the font size up and down, or dragging a window across displays,
     /// cannot leave a 16 MB texture behind for each combination it passed through.
-    pub fn atlas(&self, size: f64, scale: f64) -> Result<AtlasHandle, RendererError> {
-        let key = AtlasKey::new(size, scale);
+    pub fn atlas(
+        &self,
+        family: &str,
+        size: f64,
+        scale: f64,
+    ) -> Result<AtlasHandle, RendererError> {
+        let key = AtlasKey::new(family, size, scale);
         {
             let atlases = self.atlases.borrow();
             if let Some((_, handle)) = atlases.iter().find(|(existing, _)| *existing == key) {
@@ -211,7 +232,7 @@ impl GpuContext {
             .borrow_mut()
             .retain(|(_, handle)| Rc::strong_count(&handle.atlas) > 1);
 
-        let fonts = FontSet::new(size, scale)?;
+        let fonts = FontSet::preferred(Some(family), size, scale)?;
         let atlas = Atlas::new(fonts);
         let texture = crate::text::make_atlas_texture(&self.gpu, atlas.size())?;
         let handle = AtlasHandle {
@@ -247,8 +268,8 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        let first = ctx.atlas(15.0, 2.0).unwrap();
-        let second = ctx.atlas(15.0, 2.0).unwrap();
+        let first = ctx.atlas("", 15.0, 2.0).unwrap();
+        let second = ctx.atlas("", 15.0, 2.0).unwrap();
 
         assert_eq!(ctx.atlas_count(), 1, "a second atlas was opened");
         assert!(
@@ -270,8 +291,8 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        let two_x = ctx.atlas(15.0, 2.0).unwrap();
-        let one_x = ctx.atlas(15.0, 1.0).unwrap();
+        let two_x = ctx.atlas("", 15.0, 2.0).unwrap();
+        let one_x = ctx.atlas("", 15.0, 1.0).unwrap();
         assert_eq!(ctx.atlas_count(), 2);
         assert!(!Rc::ptr_eq(&two_x.atlas, &one_x.atlas));
     }
@@ -284,8 +305,8 @@ mod tests {
         };
         // Both handles stay bound: an unheld atlas is evicted by the next request, so
         // dropping the first one would be measuring eviction rather than keying.
-        let _fifteen = ctx.atlas(15.0, 2.0).unwrap();
-        let _thirteen = ctx.atlas(13.0, 2.0).unwrap();
+        let _fifteen = ctx.atlas("", 15.0, 2.0).unwrap();
+        let _thirteen = ctx.atlas("", 13.0, 2.0).unwrap();
         assert_eq!(ctx.atlas_count(), 2);
     }
 
@@ -297,8 +318,8 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        let first = ctx.atlas(15.0, 2.0).unwrap();
-        let second = ctx.atlas(15.0, 2.0).unwrap();
+        let first = ctx.atlas("", 15.0, 2.0).unwrap();
+        let second = ctx.atlas("", 15.0, 2.0).unwrap();
 
         assert!(first.take_clear(), "the first terminal must clear it");
         assert!(!second.take_clear(), "the second must not clear it again");
@@ -317,8 +338,8 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        let first = ctx.atlas(15.0, 2.0).unwrap();
-        let second = ctx.atlas(15.0, 2.0).unwrap();
+        let first = ctx.atlas("", 15.0, 2.0).unwrap();
+        let second = ctx.atlas("", 15.0, 2.0).unwrap();
 
         let before = second.atlas.borrow().generation();
         first.atlas.borrow_mut().reset();
@@ -340,9 +361,9 @@ mod tests {
             return;
         };
         let size = crate::renderer::configured_font_size();
-        let first = ctx.atlas(size, 2.0).unwrap();
+        let first = ctx.atlas("", size, 2.0).unwrap();
         let reported = first.atlas.borrow().font().size();
-        let again = ctx.atlas(reported, 2.0).unwrap();
+        let again = ctx.atlas("", reported, 2.0).unwrap();
 
         assert_eq!(ctx.atlas_count(), 1, "the size did not key back to itself");
         assert!(Rc::ptr_eq(&first.atlas, &again.atlas));
@@ -358,11 +379,11 @@ mod tests {
             return;
         };
         {
-            let _handle = ctx.atlas(14.0, 2.0).unwrap();
+            let _handle = ctx.atlas("", 14.0, 2.0).unwrap();
             assert_eq!(ctx.atlas_count(), 1);
         } // dropped: nothing anywhere still holds this size and scale
 
-        let _other = ctx.atlas(16.0, 2.0).unwrap();
+        let _other = ctx.atlas("", 16.0, 2.0).unwrap();
         assert_eq!(
             ctx.atlas_count(),
             1,
@@ -378,8 +399,8 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        let held = ctx.atlas(14.0, 2.0).unwrap();
-        let _other = ctx.atlas(16.0, 2.0).unwrap();
+        let held = ctx.atlas("", 14.0, 2.0).unwrap();
+        let _other = ctx.atlas("", 16.0, 2.0).unwrap();
 
         assert_eq!(
             ctx.atlas_count(),
@@ -402,11 +423,11 @@ mod tests {
             return;
         };
         let shared: SharedAtlas = {
-            let handle = ctx.atlas(14.0, 2.0).unwrap();
+            let handle = ctx.atlas("", 14.0, 2.0).unwrap();
             Rc::clone(&handle.atlas)
         }; // the handle is gone; only the inner Rc survives
 
-        let _other = ctx.atlas(16.0, 2.0).unwrap();
+        let _other = ctx.atlas("", 16.0, 2.0).unwrap();
         assert_eq!(
             ctx.atlas_count(),
             2,
@@ -423,10 +444,10 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
-        let a = ctx.atlas(14.0, 2.0).unwrap();
-        drop(ctx.atlas(12.0, 1.0).unwrap()); // an entry the next sweep will take
-        let _b = ctx.atlas(16.0, 2.0).unwrap(); // a new key, so the sweep runs here
-        let c = ctx.atlas(14.0, 2.0).unwrap();
+        let a = ctx.atlas("", 14.0, 2.0).unwrap();
+        drop(ctx.atlas("", 12.0, 1.0).unwrap()); // an entry the next sweep will take
+        let _b = ctx.atlas("", 16.0, 2.0).unwrap(); // a new key, so the sweep runs here
+        let c = ctx.atlas("", 14.0, 2.0).unwrap();
 
         assert!(
             Rc::ptr_eq(&a.atlas, &c.atlas),

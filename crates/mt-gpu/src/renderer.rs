@@ -936,9 +936,16 @@ pub struct Renderer {
     /// Device, queue, pipelines and the atlas cache, shared with every other terminal
     /// in the process.
     ctx: Rc<GpuContext>,
-    /// This terminal's atlas and texture. Shared with any terminal at the same font
-    /// size and backing scale, which is why it is behind a `RefCell`.
+    /// This terminal's atlas and texture. Shared with any terminal at the same family,
+    /// font size and backing scale, which is why it is behind a `RefCell`.
     atlas_handle: AtlasHandle,
+    /// `font.family` as the user typed it, `""` for "no preference".
+    ///
+    /// The **requested** name, not the resolved one, because it is the cache key
+    /// (`context.rs`'s `AtlasKey`) and because it is what gets written back to the file.
+    /// What the request resolved to is `self.atlas().font().family()`, and on an
+    /// uninstalled name the two deliberately disagree.
+    font_family: String,
     pub pacer: Pacer,
     /// DECSET `?2026`: withholds this pane's frames while the child assembles a screen.
     /// Per-pane, like the pacer and the session it reads — a block in one split must not
@@ -1442,7 +1449,17 @@ impl Renderer {
         // the application's.
         let settings = crate::settings_store::shared();
         let size = configured_font_size();
-        let handle = ctx.atlas(size, scale)?;
+        // Read here rather than left to `apply_all_settings` below: opening the design
+        // chain first and the user's family a moment later would build two 16 MB atlases
+        // on every launch that names a family, and print the wrong one in the line below.
+        let family = settings
+            .borrow()
+            .get(mt_core::Field::FontFamily)
+            .as_text()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let handle = ctx.atlas(&family, size, scale)?;
         {
             let atlas = handle.atlas.borrow();
             let font = atlas.font();
@@ -1462,6 +1479,7 @@ impl Renderer {
         let mut renderer = Self {
             ctx,
             atlas_handle: handle,
+            font_family: family,
             // No session yet, so the dock owns nothing — and the empty row buffer agrees.
             rows_dock_owning: false,
             row_info_rebuilds: 0,
@@ -2004,6 +2022,12 @@ impl Renderer {
                     self.set_font_size(size);
                 }
             }
+            // The same Regrid as the size, and the same code — see `set_font_family`. An
+            // empty value is "no preference", which is the shipped default and the state
+            // every install that has never opened this row is in.
+            Field::FontFamily => {
+                self.set_font_family(value.as_text().unwrap_or_default());
+            }
             Field::UiZoom => {
                 self.set_ui_scale(value.as_float().unwrap_or(1.0));
             }
@@ -2130,12 +2154,42 @@ impl Renderer {
     /// tells the child about its new window.
     pub fn set_font_size(&mut self, size: f64) {
         let size = size.clamp(10.0, 20.0);
-        let scale = self.atlas().font().scale();
         if (self.atlas().font().size() - size).abs() < f64::EPSILON {
             return;
         }
-        match self.ctx.atlas(size, scale) {
+        let family = self.font_family.clone();
+        self.regrid_font(&family, size);
+    }
+
+    /// Regrid (§6): a new grid **family**, by the same path a new size takes.
+    ///
+    /// One rebuild, not two — `set_font_size` and this call the same
+    /// [`Self::regrid_font`]. A second copy of that body is how the atlas, the layout and
+    /// the child's `TIOCSWINSZ` come apart: whichever copy is edited next is the one that
+    /// keeps them together.
+    ///
+    /// `family` is the user's text verbatim; `""` is "no preference". An uninstalled name
+    /// is **not** an error here — [`FontSet::preferred`](mt_atlas::FontSet::preferred)
+    /// falls through to the design chain, so the grid comes back in JetBrains Mono and the
+    /// user sees their typing land on a row that did not blank.
+    pub fn set_font_family(&mut self, family: &str) {
+        let family = family.trim();
+        if family == self.font_family {
+            return;
+        }
+        let size = self.atlas().font().size();
+        self.regrid_font(family, size);
+    }
+
+    /// The rebuild both of the two above perform: swap the atlas, drop everything keyed to
+    /// the old one, re-lay out the grid and tell the child about its new window.
+    fn regrid_font(&mut self, family: &str, size: f64) {
+        let scale = self.atlas().font().scale();
+        match self.ctx.atlas(family, size, scale) {
             Ok(handle) => {
+                // Only on success: a family recorded here while the atlas open failed
+                // would be a setting the renderer believes it applied and did not.
+                self.font_family = family.trim().to_string();
                 self.text.set_atlas_texture(handle.texture.clone());
                 self.atlas_handle = handle;
                 self.text.reset_glyph_tables();
@@ -2171,7 +2225,9 @@ impl Renderer {
                 self.sync_scroll_to_view();
                 self.overlay.touch();
             }
-            Err(error) => eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}"),
+            Err(error) => {
+                eprintln!("mt-gpu: could not open the grid font at {size}pt: {error}");
+            }
         }
     }
 
@@ -2338,7 +2394,7 @@ impl Renderer {
         // a lookup that usually finds an existing one rather than a rebuild.
         let font_size = self.atlas().font().size();
         if (self.atlas().font().scale() - scale).abs() > f64::EPSILON {
-            match self.ctx.atlas(font_size, scale) {
+            match self.ctx.atlas(&self.font_family.clone(), font_size, scale) {
                 Ok(handle) => {
                     self.text.set_atlas_texture(handle.texture.clone());
                     self.atlas_handle = handle;
@@ -12695,6 +12751,148 @@ line {line}"));
         );
     }
 
+    /// **`font.family`'s fallback on the product path** (`R9b-05`).
+    ///
+    /// `mt-atlas`'s own tests establish that `FontSet::preferred` falls through to the
+    /// design chain and that every printable character still packs ink. This one asks the
+    /// question the plan actually asks — *"do not fail to a blank grid"*
+    /// (`prod-readiness.md:1640`) — of the object that owns the grid: a name this machine
+    /// does not have must leave a terminal with the same layout it had, drawing the same
+    /// face it drew before, and not an empty one.
+    #[test]
+    fn a_family_the_machine_does_not_have_leaves_the_grid_drawing() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let (cols, rows) = (renderer.layout.cols, renderer.layout.rows);
+        let resolved_before = renderer.atlas().font().family().to_string();
+        assert!(cols > 0 && rows > 0, "the setup produced no grid to lose");
+
+        renderer.set_font_family("NoSuchFontFamilyXYZ");
+
+        assert_eq!(
+            (renderer.layout.cols, renderer.layout.rows),
+            (cols, rows),
+            "an uninstalled family changed the grid's shape"
+        );
+        assert_eq!(
+            renderer.atlas().font().family(),
+            resolved_before,
+            "an uninstalled family did not fall back to the face the design chain resolves"
+        );
+        assert!(
+            renderer.atlas().font().glyph('M').is_some(),
+            "the grid's face draws no 'M' — this is the blank grid"
+        );
+        // The request is kept even though it resolved elsewhere: the file holds what the
+        // user typed, and the row must read back their text rather than silently correcting
+        // it to a font they did not ask for.
+        assert_eq!(renderer.font_family, "NoSuchFontFamilyXYZ");
+    }
+
+    /// **The fallback's worst moment is the first one** (`R9b-05`): a family that is not
+    /// installed sitting in the settings file at launch.
+    ///
+    /// `Renderer::new` opens the atlas with `?`, so without the chain behind the name this
+    /// is not a blank grid — it is **no terminal at all**, which is the same failure one
+    /// notch worse. Driven through the settings store rather than by calling
+    /// `set_font_family`, because the store is the path a real launch takes and a test that
+    /// set the family by hand would not notice the field wired to the wrong key.
+    ///
+    /// The store is a `thread_local` and libtest gives each test its own thread, so this
+    /// cannot reach a neighbouring test; a `Settings::default()` has no path, so its writes
+    /// go nowhere near the developer's own config.
+    #[test]
+    fn an_uninstalled_family_in_the_settings_file_still_opens_a_terminal() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        // The positive control: if a plain renderer cannot be built on this machine at all,
+        // the assertion below would be measuring the harness rather than the fallback.
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(plain) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let design = plain.atlas().font().family().to_string();
+        drop(plain);
+
+        let mut settings = mt_core::settings::Settings::default();
+        settings.set(
+            mt_core::Field::FontFamily,
+            &mt_core::Value::Text(String::from("NoSuchFontFamilyXYZ")),
+        );
+        crate::settings_store::replace_for_tests(settings);
+
+        let renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0)
+            .expect("a settings file naming an uninstalled family stopped the terminal opening");
+        assert_eq!(
+            renderer.atlas().font().family(),
+            design,
+            "the launch did not fall back to the design chain"
+        );
+        assert!(
+            renderer.atlas().font().glyph('M').is_some(),
+            "the grid's face draws no 'M' — this is the blank grid"
+        );
+        assert_eq!(
+            renderer.font_family, "NoSuchFontFamilyXYZ",
+            "the launch corrected the user's file instead of falling back under it"
+        );
+    }
+
+    /// **The atlas cache is keyed on the family, and this is what says so** (`R9b-05`).
+    ///
+    /// `AtlasKey` was `(size, scale)` until `font.family` shipped. With the family left
+    /// out, `ctx.atlas` hands a terminal that has just changed family the **cached atlas
+    /// of the old one**: `set_font_family` runs to completion, every `mt-atlas` test of
+    /// `FontSet::preferred` still passes, and the setting silently does nothing. That is
+    /// the one failure here that no test below the renderer can see.
+    #[test]
+    fn changing_the_family_opens_a_different_atlas_rather_than_the_cached_one() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let before = renderer.atlas().font().family().to_string();
+        if before == "Helvetica" {
+            eprintln!("the design chain already resolves to Helvetica; skipping");
+            return;
+        }
+        let atlases_before = ctx.atlas_count();
+
+        // A real, installed family that is deliberately **not** in `FALLBACK_CHAIN`, so
+        // resolving it can only have come from the request.
+        renderer.set_font_family("Helvetica");
+
+        assert_eq!(
+            renderer.atlas().font().family(),
+            "Helvetica",
+            "the family changed but the atlas did not: {before} was handed back from the \
+             cache, so `font.family` applied to nothing"
+        );
+        assert!(
+            ctx.atlas_count() > atlases_before,
+            "no new atlas was opened for the new family"
+        );
+
+        // And back: the original atlas is still keyed where it was, so returning is a
+        // cache hit rather than a second 16 MB texture.
+        renderer.set_font_family("");
+        assert_eq!(renderer.atlas().font().family(), before);
+    }
+
     /// The user-visible bug, end to end through a real shell: narrowing the window used
     /// to cut the right-hand end off every line and never give it back.
     ///
@@ -13584,6 +13782,35 @@ line {line}"));
                 "{field:?} re-laid the grid and left the child on the old window"
             );
             assert_eq!(field.apply(), mt_core::settings::Apply::Regrid);
+        }
+
+        // A second `Live` control, and it is the whole reason `FontFamily` is not `Regrid`
+        // (`R9b-05`): it takes the same `regrid_font` path `FontSize` does, but the cell is
+        // `size × CELL_WIDTH_RATIO` by `round(size × LINE_HEIGHT_RATIO)`, both functions of
+        // the size alone — so no family moves a column or a row, and a row tagged "resizes
+        // the grid" would be claiming something the user can check.
+        //
+        // **After the loop, not before it.** The layout above is recomputed for the first
+        // time since `session` was attached, so the first regrid also absorbs the dock band
+        // `chrome_wanted` only now asks for: measured here as 11 rows → 9, which is the
+        // session's chrome and not the font's.
+        let before = grid(&renderer);
+        renderer.apply_setting(
+            mt_core::Field::FontFamily,
+            &mt_core::Value::Text(String::from("Helvetica")),
+        );
+        if renderer.atlas().font().family() == "Helvetica" {
+            assert_eq!(
+                grid(&renderer),
+                before,
+                "a family change moved the grid, so `FontFamily` is a Regrid after all"
+            );
+            assert_eq!(
+                mt_core::Field::FontFamily.apply(),
+                mt_core::settings::Apply::Live
+            );
+        } else {
+            eprintln!("Helvetica unavailable; the family control did not run");
         }
     }
 
