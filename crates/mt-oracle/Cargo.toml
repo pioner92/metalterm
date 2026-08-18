@@ -61,3 +61,9 @@ wezterm-term = { git = "https://github.com/wez/wezterm", rev = "fe3006aefcdc4c22
 # as `wezterm-term` above, and it must stay that way**: two revisions of one engine would be two
 # witnesses that are not the same witness.
 wezterm-surface = { git = "https://github.com/wez/wezterm", rev = "fe3006aefcdc4c22924e7bce966b2c430dade4f1" }
+# **`wezterm-term`'s `Clipboard` trait returns `anyhow::Result<()>`**, so J6's collector cannot
+# implement it without naming the crate. Added by session R4d, and it costs no build: `anyhow`
+# 1.0.104 is already in this crate's `Cargo.lock` through `wezterm-term` itself. Pinned to that
+# exact version deliberately — a second, semver-compatible `anyhow` would be a different
+# `anyhow::Error` and the impl would stop matching the trait.
+anyhow = "=1.0.104"

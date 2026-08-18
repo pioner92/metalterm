@@ -1064,6 +1064,7 @@ name = "mt-oracle"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "anyhow",
  "libghostty-vt",
  "mt-core",
  "qwertty-term-vt",
