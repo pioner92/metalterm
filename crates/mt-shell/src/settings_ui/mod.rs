@@ -511,6 +511,33 @@ mod tests {
         }
     }
 
+    /// **A stub's label is drawn in the same column and was checked by nothing.** The test
+    /// above sweeps `Field::ALL`, which is the wired rows only; `R9f-01` put 51 stub rows
+    /// on the `Keys` tab with labels far longer than the eight that were there before
+    /// — *"Delete to the beginning of line"* against *"Split pane right"* — and a label
+    /// past the column is cropped silently by the same `drawInRect:`.
+    #[test]
+    fn no_stub_label_overflows_the_label_column() {
+        let font = palette::fonts::body(palette::fonts::LABEL_PT);
+        let colour = palette::swatch_colour(0xffff_ffff);
+        for tab in screen::TABS {
+            for group in tab.groups {
+                for row in group.rows {
+                    let screen::Row::Stubbed { label, .. } = row else {
+                        continue;
+                    };
+                    let width = text_width(label, &font, &colour);
+                    assert!(
+                        width <= sc(LABEL_COL_W),
+                        "`{label}` is {width:.0} pt wide in a {:.0} pt column, so it draws \
+                         with the end cropped off",
+                        sc(LABEL_COL_W)
+                    );
+                }
+            }
+        }
+    }
+
     /// §6's dim tag shares the 216 pt label column with the label itself, so both have to
     /// fit on that line — `RowView::draw` drops the tag rather than drawing it under the
     /// label, and a tag that never draws is `R9e-01` all over again.
