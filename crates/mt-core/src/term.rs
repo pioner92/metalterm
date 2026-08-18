@@ -1297,10 +1297,12 @@ impl TermState {
                 return;
             }
             // Blank the odd column left over, so the row does not keep whatever the
-            // shell last drew there.
+            // shell last drew there. Under the whole pen, the way every other write in this
+            // function is: rio, wezterm and libghostty all paint the spacer (`R5-01`).
             let (fg, bg) = self.pen.resolved(&self.theme);
-            let (col, row, now) = (self.col, self.row, self.now_ms);
-            self.screen.put(col, row, ' ', fg, bg, 0, now);
+            let (col, row, attrs, now) = (self.col, self.row, self.pen.write_attrs(), self.now_ms);
+            let ext = self.pen.ext;
+            self.screen.put_ext(col, row, ' ', fg, bg, attrs, ext, now);
             self.wrap_pending = true;
             self.flush_wrap();
         }

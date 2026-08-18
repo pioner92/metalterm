@@ -5980,7 +5980,8 @@ fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the
     // and no `ext` at all. All three other lineages put the whole pen there. The background
     // control does **not** lift this one: with `SGR 41` the accessor returns the cell (the bg
     // did travel) and the flags are still empty, so the reader can express the axis and we are
-    // still alone. This is the pass's first `INCORRECT` and it is filed as `R5-01`.
+    // still alone. This is the pass's first `INCORRECT` and it was filed as `R5-01` — the tense
+    // of this paragraph is R5's measurement, not the tree today; the fix has landed, below.
     //
     // **Which two of these four rows actually guard, measured rather than assumed.** Injecting
     // the fix — `put_ext(col, row, ' ', fg, bg, self.pen.write_attrs(), self.pen.ext, now)` at
@@ -5991,14 +5992,13 @@ fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the
     // inverse mutation is the false green METHOD §5 exists to catch, and leaving all four
     // looking alike is how it survives.
     //
-    // **This test therefore asserts the measured, wrong state on purpose**, the Pass-2
-    // convention (`REMEDIATION` §1.4): the fix session that lands `R5-01` inverts the two
-    // `+ bg` rows to `assert_eq!(mine, rio)` in the same change, or the gate goes red.
+    // **`R5-01` has landed — session `R3i`, `term.rs` `print_char` — and the two `+ bg` rows
+    // were inverted in the same change**, the Pass-2 convention (`REMEDIATION` §1.4). They sit
+    // in their own loop below asserting `assert_eq!(mine, rio)`; the two bare rows stay here
+    // asserting what the sweep still sees, because the accessor still declines to report them.
     for (name, bytes, col, row) in [
         ("seed 5", &b"\x1b[8m\x1b[7;20H\xe6\x9c\xac"[..], 19u16, 6u16),
-        ("seed 5 + bg", &b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac"[..], 19, 6),
         ("seed 41", &b"\x1b[8m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
-        ("seed 41 + bg", &b"\x1b[8;41m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
     ] {
         let (mine, rio, wez, gh) = four_attrs(bytes, col, row);
         assert_eq!(mine, Attrs::default(), "{name}: we leave the straddle spacer unpainted");
@@ -6007,6 +6007,25 @@ fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the
             corroborate(mine, rio, gh),
             Corroboration::Corroborated,
             "{name}: and libghostty is with them — three lineages against us"
+        );
+    }
+
+    // The same two cells with a background in the pen — **the two rows that actually guard**,
+    // inverted with the fix (`R5-01`, session `R3i`). `mine == rio` is the assertion now: the
+    // spacer carries the whole pen. `corroborate` still reads `Corroborated` because it compares
+    // the third lineage against the witnesses and never against us — the same three lineages,
+    // and we are one of them.
+    for (name, bytes, col, row) in [
+        ("seed 5 + bg", &b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac"[..], 19u16, 6u16),
+        ("seed 41 + bg", &b"\x1b[8;41m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
+    ] {
+        let (mine, rio, wez, gh) = four_attrs(bytes, col, row);
+        assert_eq!(mine, rio, "{name}: the straddle spacer carries the pen rio carries");
+        assert_eq!(rio, wez, "{name}: and exactly what wezterm carries");
+        assert_eq!(
+            corroborate(mine, rio, gh),
+            Corroboration::Corroborated,
+            "{name}: and libghostty is with them — the reading is unanimous"
         );
     }
     // The half of the control that makes the paragraph above a measurement: with a background
