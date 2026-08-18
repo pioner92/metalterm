@@ -322,7 +322,9 @@ impl FindUi {
         // The rect the chips below are measured against, so a click lands on what was
         // drawn — the open curve's translate included.
         self.panel = rect;
-        controls::panel(kit, rect, PANEL_RADIUS_PT, opacity, scale);
+        // Find is the one panel §7 keeps un-scrimmed, so its shadow is the only one
+        // that has to read against the session's own (unaltered) background.
+        controls::panel(kit, rect, PANEL_RADIUS_PT, opacity, scale, false);
 
         let pad_x = PANEL_PAD_X_PT * scale;
         let pad_y = PANEL_PAD_Y_PT * scale;

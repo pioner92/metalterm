@@ -12,7 +12,14 @@
 pub struct ShapeUniforms {
     pub viewport: [f32; 2],
     pub time_ms: u32,
-    _pad: u32,
+    /// A blue-noise sample offset, device px into the 64×64 dither tile — the same
+    /// technique `substrate.metal`'s materials pass uses to keep a low-contrast gradient
+    /// off visible 8-bit steps. `ANIM_SOFT_SHADOW` is its only consumer.
+    ///
+    /// Derived from `time_ms` rather than a dedicated per-frame counter: the shape pass
+    /// carries no state of its own to walk, and an irrational multiplier scatters a
+    /// millisecond clock across the tile as well as a stepped counter would.
+    pub dither_phase: f32,
 }
 
 impl ShapeUniforms {
@@ -20,7 +27,7 @@ impl ShapeUniforms {
         Self {
             viewport,
             time_ms,
-            _pad: 0,
+            dither_phase: (f64::from(time_ms) * 0.618_034).rem_euclid(1.0) as f32 * 64.0,
         }
     }
 }
@@ -72,6 +79,26 @@ pub mod shape_anim {
     pub fn caret(travel_px: f64) -> u32 {
         let biased = (travel_px.round() as i64 + 32768).clamp(0, 65535) as u32;
         CARET | (biased << 8)
+    }
+
+    /// An analytic soft shadow: no hard edge, a `blur_px`-wide smoothstep over the SDF
+    /// distance instead of the usual 1px AA ramp (`shape.metal`'s `ANIM_SOFT_SHADOW`).
+    /// The one instance this draws replaces a stack of hard-edged rounded rects, so a
+    /// modal's shadow reads as one continuous falloff instead of visible bands.
+    pub const SOFT_SHADOW: u32 = 13;
+
+    /// Packs [`SOFT_SHADOW`] with its blur radius, device pixels.
+    #[inline]
+    #[must_use]
+    pub fn soft_shadow(blur_px: f64) -> u32 {
+        let fixed = (blur_px.max(0.0) * 16.0).round() as u32 & 0x00ff_ffff;
+        SOFT_SHADOW | (fixed << 8)
+    }
+
+    /// The blur radius a [`SOFT_SHADOW`] param carries, device pixels.
+    #[inline]
+    pub fn soft_shadow_blur(anim: u32) -> f64 {
+        f64::from(param(anim)) / 16.0
     }
 
     /// Static rotation about the shape's own centre, for a polyline's segments (§6,
@@ -245,6 +272,26 @@ mod tests {
             assert_eq!(shape_anim::kind(anim), shape_anim::SLIDE);
             assert_eq!(shape_anim::slide_travel(anim), delta, "{delta} did not survive");
         }
+    }
+
+    /// 1/16 px fixed-point should not round a modal's 90pt-ish blur radius, at any
+    /// realistic device scale, into a visibly different value.
+    #[test]
+    fn a_soft_shadow_round_trips_its_blur_radius() {
+        for blur in [0.0, 12.5, 90.0, 180.0, 4096.0] {
+            let anim = shape_anim::soft_shadow(blur);
+            assert_eq!(shape_anim::kind(anim), shape_anim::SOFT_SHADOW);
+            assert_eq!(shape_anim::soft_shadow_blur(anim), blur, "{blur} did not survive");
+        }
+    }
+
+    /// `dither_phase` took over what used to be `_pad`'s 4 bytes exactly, so
+    /// `ShapeUniforms` must still be the 16 bytes `shape.metal`'s struct expects — the
+    /// same failure mode [`layout_is_what_the_shader_expects`] is pinned against below.
+    #[test]
+    fn shape_uniforms_stayed_sixteen_bytes() {
+        assert_eq!(size_of::<ShapeUniforms>(), 16);
+        assert_eq!(align_of::<ShapeUniforms>(), 8);
     }
 
     /// The MSL struct must match byte for byte or every field after `origin` is read

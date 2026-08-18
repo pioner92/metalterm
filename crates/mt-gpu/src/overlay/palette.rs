@@ -837,7 +837,9 @@ impl Palette {
 
     pub(super) fn draw(&self, kit: &mut Kit, panel: Rect, opacity: f64, now: f64, time_ms: u32) {
         let scale = kit.metrics().scale;
-        controls::panel(kit, panel, PANEL_RADIUS_PT, opacity, scale);
+        // The palette is always behind `scrim` (mod.rs), so its shadow needs the
+        // stronger of the two alphas to still separate it from an already-dark backdrop.
+        controls::panel(kit, panel, PANEL_RADIUS_PT, opacity, scale, true);
         self.draw_query(kit, panel, opacity, time_ms, scale);
         self.draw_list(kit, panel, opacity, now, time_ms, scale);
     }

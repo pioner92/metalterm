@@ -1053,6 +1053,29 @@ impl<'a> Kit<'a> {
         });
     }
 
+    /// A soft shadow with no drawn edge of its own — the backing shape for
+    /// `overlay::controls::panel`'s modal shadow.
+    ///
+    /// `rect`/`radius` are the shadow's own box, already adjusted for the CSS-shadow
+    /// spread the caller is approximating; `blur_px` is how far its alpha fades before
+    /// reaching zero. Reuses `panel`'s rounded-box SDF in the shader, so the corner
+    /// radius stays consistent with the panel it sits behind — see `shape.metal`'s
+    /// `ANIM_SOFT_SHADOW`.
+    pub fn shadow(&mut self, rect: Rect, radius: f64, blur_px: f64, color: u32) {
+        self.list.shapes.push(ShapeInstance {
+            origin: [rect.x as f32, rect.y as f32],
+            size: [rect.w as f32, rect.h as f32],
+            radius: radius as f32,
+            stroke_w: 0.0,
+            fill: color,
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: shape_anim::soft_shadow(blur_px),
+            square_corners: 0,
+        });
+    }
+
     /// Chrome text at an arbitrary size and weight, positioned by an explicit pen.
     ///
     /// [`Self::body`] is the grid's own size and [`Self::pill`] and [`Self::kbd`] carry

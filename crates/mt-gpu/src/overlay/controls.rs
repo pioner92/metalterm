@@ -70,35 +70,65 @@ pub fn scrim(kit: &mut Kit, viewport: [f64; 2], opacity: f64) {
     );
 }
 
-/// The panel itself: fill, hairline border, and the soft edge that stands in for
-/// `DESIGN_TOKENS.md` §3's modal shadow.
+/// `DESIGN_TOKENS.md` §3's modal shadow, current as of the design handoff's
+/// 2026-08-12 re-share: `0 40px 90px -24px rgba(0,0,0,.95)`. (An older `0 24px 54px
+/// -18px` was cited here before the spec moved ahead of the code — see
+/// `metalterm-design-handoff` on re-reading the governing file rather than a comment's
+/// section number.)
+// Far short of the token's literal 40pt: at this blur radius that offset pushed the
+// shadow well clear of the panel, reading as a second shape below it rather than a
+// cast shadow. Tuned by eye, not copied.
+const SHADOW_OFFSET_Y_PT: f64 = 10.0;
+// Narrower than the token's literal 90pt: `smoothstep`'s falloff has no gaussian
+// rolloff at its own edge (see SHADOW_ALPHA below), so the same blur radius reaches
+// much farther out here than in the spec's own renderer. Tuned by eye, not copied.
+const SHADOW_BLUR_PT: f64 = 48.0;
+const SHADOW_SPREAD_PT: f64 = -24.0;
+// The token's own .95 is a true gaussian's *source* alpha, not what a viewer sees: a
+// real blur's edge sits at half that, because half the kernel samples land outside the
+// shape. `smoothstep`'s edge has no such rolloff — full alpha right at d=0 — so the
+// literal token number reads far darker here than in the spec's own renderer. Tuned by
+// eye against that difference rather than copied.
+const SHADOW_ALPHA: f64 = 0.22;
+/// `scrim`'s 50%-black backdrop (`COMMAND_PALETTE.md` §2) already darkens everything
+/// behind a modal panel before this shadow adds anything of its own — the same marginal
+/// alpha reads much fainter laid over that than over Find's untouched background, which
+/// has no scrim at all (§7). Tuned by eye against a Palette screenshot, not derived.
+const SHADOW_ALPHA_SCRIMMED: f64 = 0.5;
+
+/// The panel itself: fill, hairline border, and the modal shadow behind it.
 ///
-/// The shadow is one extra rounded rect at low alpha rather than a blur pass. A real
-/// `0 24px 54px -18px` needs a separable gaussian over an offscreen target, which is
-/// three passes and a texture for a decoration; this reads the same at a glance and
-/// costs 48 bytes.
-pub fn panel(kit: &mut Kit, rect: Rect, radius_pt: f64, opacity: f64, scale: f64) {
+/// One [`Kit::shadow`] draw stands in for a real gaussian, which would need a
+/// separable blur over an offscreen target — three passes and a texture for a
+/// decoration. This reuses the same rounded-box SDF `panel` already anti-aliases with,
+/// just fading it over its own blur radius instead of one pixel, so it reads as a
+/// continuous falloff rather than a stack of hard-edged rings — and it is one instance
+/// where there used to be three.
+///
+/// `scrimmed` is whether the caller already drew [`scrim`] behind this panel — Find
+/// never does (§7), the palette and settings always do (§2) — and picks which of the
+/// two alphas above the shadow blends at.
+pub fn panel(kit: &mut Kit, rect: Rect, radius_pt: f64, opacity: f64, scale: f64, scrimmed: bool) {
     let theme = *kit.theme();
     let radius = radius_pt * scale;
-    // Three layers at growing spread and falling alpha, in place of the one hard-edged
-    // rect this used to be. Each layer is still a crisp 1 px-AA edge — there is no blur
-    // in the shader — but stacked, the overlap reads as one soft falloff rather than a
-    // single flat halo with a visible boundary.
-    for (spread_pt, alpha) in [(3.0, 0.16), (8.0, 0.10), (16.0, 0.06)] {
-        let spread = spread_pt * scale;
-        kit.panel(
-            Rect {
-                x: rect.x - spread,
-                y: rect.y - spread * 0.4 + 6.0 * scale,
-                w: rect.w + 2.0 * spread,
-                h: rect.h + 2.0 * spread,
-            },
-            radius + spread,
-            with_alpha(0x0000_0000, (alpha * opacity) as f32),
-            0,
-            0.0,
-        );
-    }
+    let shadow_alpha = if scrimmed { SHADOW_ALPHA_SCRIMMED } else { SHADOW_ALPHA };
+
+    // CSS shadow semantics: shrink the box by `spread` on every side (negative spread
+    // shrinks), then offset it. `spread` is negative here, so `rect.? - spread` grows
+    // outward exactly as it did for the old layered rings' positive spreads.
+    let spread = SHADOW_SPREAD_PT * scale;
+    kit.shadow(
+        Rect {
+            x: rect.x - spread,
+            y: rect.y - spread + SHADOW_OFFSET_Y_PT * scale,
+            w: rect.w + 2.0 * spread,
+            h: rect.h + 2.0 * spread,
+        },
+        (radius + spread).max(0.0),
+        SHADOW_BLUR_PT * scale,
+        with_alpha(0x0000_0000, (shadow_alpha * opacity) as f32),
+    );
+
     kit.panel(
         rect,
         radius,
