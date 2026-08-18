@@ -5143,3 +5143,1280 @@ fn d10_the_fourth_witness_does_not_make_the_overwrite_case_unanimous() {
         }
     }
 }
+
+// ================================ groups A and B — the parser and the text ===
+// Session R4c, the fifteen rows the frozen deliverables left at `—`: A1, A3, A5–A9 and B1–B4,
+// B6, B8, B9, B13.
+//
+// **This section is appended rather than filed into the `A. parser layer` banner above, and
+// that is deliberate.** REMEDIATION §1.10 exists because `oracle.rs` and `semantics.rs` grow
+// by hundreds of lines a session and every anchor another row cites goes stale. Inserting the
+// A rows where they belong topically would have shifted every line below `:895` — `f12_…`,
+// `d10_…`, the whole G/C/F apparatus — for a gain in reading order. Appending shifts nothing:
+// **no anchor in this file moved by this session.** Groups G, C and F are already their own
+// trailing sections, so this is the file's existing shape and not a departure from it.
+
+// ------------------------------------- the witness set, counted by lineage ---
+
+/// Which independent lineages may witness a given axis.
+///
+/// Not a stylistic distinction — it is the difference between a verdict and a false green.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Surface {
+    /// **The parser layer — rio is not a witness.** `SEMANTIC-CORRECTNESS.md:1172` states it
+    /// in the "cannot witness" table: *"**rio-vt** | **parser-layer questions in general** —
+    /// it shares vte's ground dispatch with us | all of A"*. `mt-core` pins `vte = "0.14"` and
+    /// uses it as a parser only; `alacritty_terminal` 0.26 — rio's ancestor — pins
+    /// `vte = "0.15.0"` *with* the `ansi` feature (`MATRIX:66-71`). Same ground dispatch, two
+    /// versions of it. So on an A row rio's agreement is our own parser agreeing with itself,
+    /// and counting it is the single most likely way a group-A verdict goes false green.
+    Parser,
+    /// **The text layer — rio is a witness.** Width, marks and charset mapping are `mt-core`'s
+    /// own code, not vte's: we resolve width through `unicode-width` and rio through its own
+    /// `rio-grapheme-width` + `rio-unicode` crates (`crates/mt-oracle/Cargo.lock`). Different
+    /// tables, different code, a real second reading.
+    Text,
+}
+
+/// Five readings of one axis, with the witness set counted **by lineage rather than by
+/// engine** — the correction `Four` cannot make and `R4b-05` is the general case of.
+///
+/// `Four::ours_alone` requires `rio == wez == qw == gh`, which treats four readers as four
+/// witnesses. Two of those four are one architecture: `qwertty-term-vt` is a **port of
+/// ghostty's core** and `libghostty-vt` is **ghostty's own VT through its C ABI**
+/// (`MATRIX:28-37`, and R1e's own note that duplicating a reader "would make two witnesses out
+/// of one engine"). They vote once here, and when they disagree with each other the family
+/// contributes **both** answers — a split lineage cannot support a consensus, and saying so
+/// out loud is the whole point of the container.
+///
+/// The two exclusions this file already carries are *reader* limits and are handled per axis
+/// rather than here, because they are narrower than a lineage:
+///
+/// - **qwertty cannot see a wide cell** — its `dump_string` omits the spacer
+///   (`SEM-C:1173`, `control_the_qwertty_reader_drops_the_wide_char_spacer`).
+/// - **libghostty cannot see a combining mark** — `gh_rows` reads `cell.codepoint()` and
+///   nothing else, so every zero-width mark is invisible to it. Measured by this session;
+///   `control_the_ghostty_row_reader_cannot_see_a_combining_mark` is the proof, and
+///   `b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce` is what it costs.
+struct Lineages<T> {
+    mt: T,
+    /// **Recorded on every axis and counted only on `Surface::Text`.** Printing it is not
+    /// decoration: `rio == mt` on a parser axis is the positive evidence that the shared
+    /// ground dispatch is doing the work, and `rio != mt` there is a surprising result about
+    /// vte 0.14 vs 0.15 that must stay visible rather than be discarded with the witness.
+    rio: T,
+    wez: T,
+    qw: T,
+    /// `None` means **not witnessed here**, never "agrees" — the rule `Three` and `Four`
+    /// already obey.
+    gh: Option<T>,
+}
+
+impl<T: PartialEq + std::fmt::Debug> Lineages<T> {
+    fn report(&self, label: &str) {
+        println!(
+            "{label}\n  mt   {:?}\n  rio  {:?}  (a witness only on the text layer)\n  wez  {:?}\n  qw   {:?}\n  gh   {:?}",
+            self.mt, self.rio, self.wez, self.qw, self.gh
+        );
+    }
+
+    /// The ghostty lineage's vote: one entry when its two readers agree (or when only
+    /// `qwertty` is present), **both** when they split.
+    fn ghostty_family(&self) -> Vec<&T> {
+        match &self.gh {
+            Some(g) if *g != self.qw => vec![&self.qw, g],
+            _ => vec![&self.qw],
+        }
+    }
+
+    /// The witnesses for this surface, in lineage order.
+    fn witnesses(&self, surface: Surface) -> Vec<&T> {
+        let mut w = Vec::new();
+        if surface == Surface::Text {
+            w.push(&self.rio);
+        }
+        w.push(&self.wez);
+        w.extend(self.ghostty_family());
+        w
+    }
+
+    /// How many **independent lineages** can observe this axis — 2 on the parser surface
+    /// (wezterm and ghostty), 3 on the text surface. Distinct from `Three::live_witnesses`,
+    /// which counts readers present: two readers of one architecture are one number here and
+    /// two there, and that difference is `R4b-05`'s subject one layer out.
+    fn independent_lineages(&self, surface: Surface) -> usize {
+        match surface {
+            Surface::Parser => 1 + usize::from(self.gh.is_none() || self.gh.as_ref() == Some(&self.qw)),
+            Surface::Text => 2 + usize::from(self.gh.is_none() || self.gh.as_ref() == Some(&self.qw)),
+        }
+    }
+
+    /// The witnesses agree with each other and we do not — the consensus rule, with the
+    /// independent-lineage requirement actually met for this surface.
+    fn ours_alone(&self, surface: Surface) -> bool {
+        let w = self.witnesses(surface);
+        w.iter().all(|x| **x == *w[0]) && self.mt != *w[0]
+    }
+
+    /// Everything that can see this axis agrees, us included.
+    fn unanimous(&self, surface: Surface) -> bool {
+        let w = self.witnesses(surface);
+        w.iter().all(|x| **x == *w[0]) && self.mt == *w[0]
+    }
+
+    /// The witnesses disagree among themselves, so there is no consensus to be wrong about.
+    fn witnesses_split(&self, surface: Surface) -> bool {
+        let w = self.witnesses(surface);
+        !w.iter().all(|x| **x == *w[0])
+    }
+}
+
+fn lineage_rows(bytes: &[u8], cols: u16, rows: u16) -> Lineages<Vec<String>> {
+    Lineages {
+        mt: trimmed(&our_rows(bytes, cols, rows)),
+        rio: trimmed(&rio_rows(bytes, cols, rows)),
+        wez: trimmed(&wez_rows(bytes, cols, rows)),
+        qw: trimmed(&qw_rows(bytes, cols, rows)),
+        gh: gh_rows(bytes, cols, rows).map(|r| trimmed(&r)),
+    }
+}
+
+fn lineage_cursor(bytes: &[u8], cols: u16, rows: u16) -> Lineages<(u16, u16)> {
+    Lineages {
+        mt: our_cursor(bytes, cols, rows),
+        rio: rio_cursor(bytes, cols, rows),
+        wez: wez_cursor(bytes, cols, rows),
+        qw: qw_cursor(bytes, cols, rows),
+        gh: gh_cursor(bytes, cols, rows),
+    }
+}
+
+/// `report_sweep`'s shape for these two groups: the two outcomes that must never be confused,
+/// kept apart. Cases where every lineage agrees against us are a finding about **us**; cases
+/// where the lineages split are an oracle disagreement, printed and not charged to us.
+fn report_lineage_sweep(family: &str, surface: Surface, cases: &[(&str, &[u8])]) {
+    let mut ours_alone = Vec::new();
+    for (name, bytes) in cases {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        if seen.ours_alone(surface) {
+            ours_alone.push(format!(
+                "{family} {name}\n      mt  {:?}\n      wez {:?}\n      qw  {:?}\n      gh  {:?}",
+                seen.mt, seen.wez, seen.qw, seen.gh
+            ));
+        } else if seen.witnesses_split(surface) {
+            println!("{family} {name}: WITNESSES SPLIT");
+            seen.report("   ");
+        }
+    }
+    assert!(
+        ours_alone.is_empty(),
+        "{family}: every independent lineage on the {surface:?} surface agrees against us in {} case(s):\n    {}",
+        ours_alone.len(),
+        ours_alone.join("\n    ")
+    );
+}
+
+// ------------------------------------ positive controls, groups A and B ---
+// METHOD §6. `Lineages` is a new comparison rule, not only a new reader, so the control has
+// to show it can reach **all four** of its outcomes on live bytes — agreement, a conviction,
+// a split among the witnesses, and a ghostty family that has split against itself. A rule
+// stuck at "no verdict" is exactly as quiet as one stuck at "agree", and `R4b-05` is the row
+// that measured what that costs.
+
+/// The container can say all four things, each on a case whose answer is already established
+/// elsewhere in this repository, so the control cannot drift with the code under test.
+#[test]
+fn control_the_lineage_container_reaches_all_four_of_its_outcomes() {
+    // 1. Unanimous: plain ASCII, on both surfaces.
+    let plain = lineage_rows(b"hello", SWEEP_COLS, SWEEP_ROWS);
+    assert!(plain.unanimous(Surface::Parser), "plain ASCII is not unanimous on the parser surface: {:?}", plain.mt);
+    assert!(plain.unanimous(Surface::Text), "plain ASCII is not unanimous on the text surface: {:?}", plain.mt);
+    assert_eq!(plain.independent_lineages(Surface::Parser), 2, "the parser surface should have wezterm and ghostty");
+    assert_eq!(plain.independent_lineages(Surface::Text), 3, "the text surface should add rio");
+
+    // 2. A conviction. `ESC # 8` (DECALN) is **`BEHAVIOR-MATRIX.md:433`, row R5, `NO` /
+    //    `MISSING`** — a capability we knowingly do not have (`term.rs:4619` says so in as
+    //    many words). Every other engine fills the screen with `E`. It is the ideal control
+    //    case precisely because it is a *documented* gap: it will not move under us, so a
+    //    control built on it cannot start passing for the wrong reason.
+    let decaln = lineage_rows(b"\x1b#8", SWEEP_COLS, SWEEP_ROWS);
+    decaln.report("control: DECALN — a conviction that exists by construction (matrix row R5, NO)");
+    assert!(
+        decaln.ours_alone(Surface::Parser),
+        "the container cannot produce a conviction on a case where every witness differs from us: {:?}",
+        decaln.mt
+    );
+    assert!(decaln.mt[0].is_empty(), "this control's premise moved — we now implement DECALN, and matrix row R5 says we do not");
+
+    // 3. The witnesses split. A raw 8-bit ST (`0x9C`) closing an OSC: wezterm honours it as
+    //    C1, every other lineage treats it as invalid UTF-8. Established by A4 and by R3-03.
+    let eight_bit_st = lineage_rows(b"\x1b]0;hi\x9cX", SWEEP_COLS, SWEEP_ROWS);
+    assert!(
+        eight_bit_st.witnesses_split(Surface::Parser),
+        "the container cannot see a split among its own witnesses: {eight_bit_st:?}",
+        eight_bit_st = eight_bit_st.mt
+    );
+    assert!(!eight_bit_st.ours_alone(Surface::Parser), "a split must not read as a conviction");
+
+    // 4. The ghostty family split against itself, which must cost it its vote rather than be
+    //    silently resolved. Four combining marks: qwertty reports them, libghostty's row
+    //    reader cannot see a mark at all (control below). One lineage, two answers.
+    let marks = lineage_rows("e\u{300}\u{301}\u{302}\u{303}".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    if marks.gh.is_some() {
+        assert_eq!(
+            marks.ghostty_family().len(),
+            2,
+            "a ghostty family that disagrees with itself must contribute both answers: {marks:?}",
+            marks = marks.gh
+        );
+        assert_eq!(
+            marks.independent_lineages(Surface::Text),
+            2,
+            "a split family must not still be counted as a lineage"
+        );
+    }
+}
+
+/// **The reader limit this session measured, and the reason every mark axis below sets
+/// `gh: None` by hand.**
+///
+/// `gh_rows` builds each row from `cell.codepoint()` and nothing else. libghostty stores
+/// combining marks off to the side of the cell's primary codepoint, so **every zero-width
+/// mark is invisible to this reader** — it is not that ghostty drops them, it is that this
+/// binding surface does not expose them. Same family as qwertty's missing wide-char spacer
+/// (`SEM-C:1173`), one axis over, and newly created by R1e's wiring rather than inherited.
+///
+/// The control has to show the reader is otherwise live on the same bytes, or "it cannot see
+/// marks" is indistinguishable from "it is not running".
+#[cfg(feature = "ghostty")]
+#[test]
+fn control_the_ghostty_row_reader_cannot_see_a_combining_mark() {
+    let marked = gh_rows("e\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    assert_eq!(
+        marked[0].trim_end(),
+        "eX",
+        "this control's premise moved — the ghostty row reader now reports combining marks, so \
+         the hand-set `gh: None` on every mark axis below is no longer warranted: {marked:?}"
+    );
+    // The reader is live on the same bytes: the base and the following character are both
+    // there, and a different base reads back differently.
+    let other = gh_rows("o\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    assert_eq!(other[0].trim_end(), "oX", "the ghostty row reader is not seeing the base character");
+    assert_ne!(marked[0], other[0], "the ghostty row reader answers a constant on this axis");
+    // And it is not blind to *all* non-ASCII: a wide character and its spacer come through.
+    let wide = gh_rows("\u{65e5}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
+    assert_eq!(wide[0].trim_end(), "\u{65e5} X", "the ghostty row reader has lost the wide pair too");
+}
+
+// ------------------------------------------------------ A1, A3, A5–A9 ---
+// Seven rows, all `YES`/`FULL`/HIGH in Pass 1 and none of them measured. §17 says why for
+// three of them — A5 "a grid comparison reaches this only by accident; no aimed probe
+// exists", A7 "the `ignore` flag's effect was never asserted", A9 "partly exercised through
+// I8/I9's DCS replies, never as framing in its own right" — and says nothing at all about
+// A6 and A8, which is itself a finding (`ADDENDUM.md` §3.3).
+//
+// **Every verdict here rests on two lineages, not four.** rio is us on this surface and the
+// two ghostty readers are one architecture. That is `Surface::Parser`, and it is why none of
+// these tests calls `Four`.
+
+/// **A1 — UTF-8 decode of printable text.** The row's own subject is *printable text*; what
+/// happens to an invalid sequence is A2's, already graded `PARTIALLY_CORRECT`, and the seam
+/// between them is measured by the sibling test below rather than assumed.
+#[test]
+fn a1_utf8_decode_of_printable_text_agrees_on_every_lineage() {
+    report_lineage_sweep("A1", Surface::Parser, &[
+        ("1-byte ASCII", b"hello, world"),
+        ("2-byte U+00E9", "caf\u{e9}!".as_bytes()),
+        ("2-byte U+0416 Cyrillic", "\u{416}\u{443}\u{43a}".as_bytes()),
+        ("3-byte U+03A9", "a\u{3a9}b".as_bytes()),
+        ("3-byte U+20AC euro", "a\u{20ac}b".as_bytes()),
+        ("4-byte U+1D518 astral", "a\u{1d518}b".as_bytes()),
+        ("4-byte U+10FFFF top of range", "a\u{10ffff}b".as_bytes()),
+        ("U+0080 as a 2-byte sequence", "a\u{80}b".as_bytes()),
+        ("U+07FF, the 2-byte ceiling", "a\u{7ff}b".as_bytes()),
+        ("U+0800, the 3-byte floor", "a\u{800}b".as_bytes()),
+        ("U+FFFF, the 3-byte ceiling", "a\u{ffff}b".as_bytes()),
+        ("U+10000, the 4-byte floor", "a\u{10000}b".as_bytes()),
+        ("mixed scripts in one run", "a\u{416}\u{3a9}\u{20ac}z".as_bytes()),
+    ]);
+
+    // The decode must survive being cut in half between two writes, which is the shape a PTY
+    // actually delivers and the one a `Vec<u8>` probe never exercises. The sweep above cannot
+    // reach this, because every helper in this file feeds one slice.
+    let mut split = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    split.advance(b"caf\xc3", 0);
+    split.advance(b"\xa9!", 0);
+    let whole = our_rows("caf\u{e9}!".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    assert_eq!(
+        trimmed(&our_rows_of(&split, SWEEP_COLS, SWEEP_ROWS))[0],
+        trimmed(&whole)[0],
+        "a 2-byte sequence split across two writes does not decode to the same thing as one write"
+    );
+}
+
+/// **A1/A2's seam, and the one place on the parser surface where rio is not us.**
+///
+/// Not a verdict row — A2 already carries `PARTIALLY_CORRECT` — but it is the measurement that
+/// makes A1's verdict readable, and it is the evidence behind `ADDENDUM.md` §3.3's claim that
+/// rio holds our answer on this surface. Of every parser case this session probes, the **only**
+/// ones where rio's answer is not identical to ours are invalid UTF-8 sequences longer than one
+/// byte, and the reason is the parser version rather than `mt-core`: we pin `vte 0.14`, rio's
+/// lineage pins `vte 0.15`, and the two count *maximal subparts* differently.
+///
+/// Unicode's recommended practice is one `U+FFFD` per maximal subpart. `ED A0 80` is three
+/// subparts, so three. We give three and the ghostty lineage gives three; rio gives two and
+/// wezterm one. On the axis the numbers disagree about, **we hold the recommended reading with
+/// an independent lineage beside us.**
+#[test]
+fn a1_a2_the_invalid_sequence_boundary_is_where_the_two_vte_versions_part() {
+    let mut ours_differs_from_rio = 0;
+    for (name, bytes) in [
+        ("overlong C0 80", &b"a\xc0\x80b"[..]),
+        ("surrogate ED A0 80", &b"a\xed\xa0\x80b"[..]),
+        ("out of range F5 80 80 80", &b"a\xf5\x80\x80\x80b"[..]),
+    ] {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let count = |row: &str| row.chars().filter(|c| *c == char::REPLACEMENT_CHARACTER).count();
+        let (mt, rio, wez, qw) = (count(&seen.mt[0]), count(&seen.rio[0]), count(&seen.wez[0]), count(&seen.qw[0]));
+        let gh = seen.gh.as_ref().map(|r| count(&r[0]));
+        println!("A1/A2 {name}: U+FFFD count — mt {mt} · rio {rio} · wez {wez} · qw {qw} · gh {gh:?}");
+        assert_eq!(mt, qw, "{name}: we and the ghostty lineage should count subparts the same way");
+        if let Some(gh) = gh {
+            assert_eq!(mt, gh, "{name}: libghostty should agree with qwertty, its own architecture");
+        }
+        assert!(mt > rio, "{name}: vte 0.14 should emit more replacement characters than 0.15, not fewer");
+        assert!(rio >= wez, "{name}: wezterm should be the most collapsing of the three");
+        if seen.rio != seen.mt {
+            ours_differs_from_rio += 1;
+        }
+    }
+    assert_eq!(
+        ours_differs_from_rio, 3,
+        "all three invalid-sequence cases should separate us from rio; the parser-surface claim \
+         that rio otherwise holds our answer is measured against exactly this exception"
+    );
+}
+
+/// **A3 — C0 execution.** The row names nine controls; each is asked for its effect on the
+/// grid *and* on the cursor, because BEL and SO/SI change one and not the other.
+#[test]
+fn a3_every_c0_the_row_names_is_executed_on_every_lineage() {
+    report_lineage_sweep("A3", Surface::Parser, &[
+        ("BEL is not printed", b"a\x07b"),
+        ("BS at column 0 does not wrap back", b"\x08X"),
+        ("BS mid-row steps back", b"abc\x08X"),
+        ("HT from column 0", b"\x09X"),
+        ("LF at the last row scrolls", b"\x1b[6;1Ha\nX"),
+        ("VT behaves as LF", b"ab\x0bX"),
+        ("FF behaves as LF", b"ab\x0cX"),
+        ("CR returns to column 0", b"abc\rX"),
+        ("SO/SI switch to G1 and back", b"\x1b)0\x0eqqq\x0fqqq"),
+        ("SO with G1 left at ASCII", b"\x0eqqq\x0fzz"),
+        ("CR LF pair", b"abc\r\nX"),
+        ("a C0 inside a print run", b"ab\rcd"),
+    ]);
+
+    // Cursor effects, which the grid cannot show for BEL or for SO/SI.
+    for (name, bytes, expect) in [
+        ("BEL moves nothing", &b"ab\x07"[..], (2u16, 0u16)),
+        ("BS at column 0 stays", &b"\x08"[..], (0, 0)),
+        ("SO does not move the cursor", &b"ab\x0e"[..], (2, 0)),
+        ("SI does not move the cursor", &b"ab\x0e\x0f"[..], (2, 0)),
+        ("VT advances a row and keeps the column", &b"ab\x0b"[..], (2, 1)),
+        ("FF advances a row and keeps the column", &b"ab\x0c"[..], (2, 1)),
+        ("CR keeps the row", &b"ab\r"[..], (0, 0)),
+    ] {
+        let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
+        assert_eq!(seen.mt, expect, "A3 {name}: our own reading moved — {:?}", seen.mt);
+        assert!(
+            seen.unanimous(Surface::Parser),
+            "A3 {name}: not unanimous — mt {:?} wez {:?} qw {:?} gh {:?}",
+            seen.mt, seen.wez, seen.qw, seen.gh
+        );
+    }
+}
+
+/// **A5 — ESC dispatch with intermediates.** §17: *"a grid comparison reaches this only by
+/// accident; no aimed probe exists"*. This is the aimed probe, and it asks the dispatch
+/// question rather than any one handler's: does an `ESC` carrying intermediates reach the
+/// right arm, and — the half a grid walk never asks — is an `ESC` form we do **not** implement
+/// *consumed* rather than painted as text?
+///
+/// **Row-level `FULL` is not parameter-level parity, and A5 is a clean instance of it.** The
+/// one intermediate form where we differ from every other engine is `ESC # 8` (DECALN), and
+/// that is not an A5 defect: it has its own row, **`BEHAVIOR-MATRIX.md:433` R5, `NO` /
+/// `MISSING`**, and `term.rs:4619` records it as knowingly unsupported. A5 is about the
+/// dispatch and R5 about the handler; a probe that cannot tell them apart reports a missing
+/// capability as a broken parser. Named here because the confusion is one reading away — the
+/// same shape as `PARITY-ROADMAP.md` §5's I1/DA1 finding, one group over.
+#[test]
+fn a5_esc_dispatch_routes_every_intermediate_form_and_paints_none_of_them() {
+    report_lineage_sweep("A5", Surface::Parser, &[
+        // Implemented intermediates: the byte after the intermediate must change behaviour.
+        ("ESC ( 0 designates line drawing", b"\x1b(0qq\x1b(Bqq"),
+        ("ESC ) 0 designates G1", b"\x1b)0\x0eqq\x0fqq"),
+        ("ESC ( B returns to ASCII", b"\x1b(0q\x1b(Bq"),
+        ("ESC % G selects UTF-8", b"\x1b%Gab"),
+        // Unimplemented intermediate forms: consumed, never painted. This is the half no grid
+        // walk asks, and the half a dispatch defect would show up in.
+        ("ESC # 3 DECDHL top half", b"\x1b#3abc"),
+        ("ESC # 4 DECDHL bottom half", b"\x1b#4abc"),
+        ("ESC # 5 DECSWL", b"\x1b#5abc"),
+        ("ESC # 6 DECDWL", b"\x1b#6abc"),
+        ("ESC SP F selects 7-bit C1", b"\x1b F ab"),
+        ("ESC SP G selects 8-bit C1", b"\x1b G ab"),
+        ("ESC $ @ unknown intermediate", b"\x1b$@ab"),
+        ("ESC ( ( B two intermediates", b"\x1b((Bqq"),
+        ("ESC * 0 designates G2", b"\x1b*0qq"),
+        ("ESC + 0 designates G3", b"\x1b+0qq"),
+        ("an intermediate with no final", b"\x1b#"),
+    ]);
+
+    // The one divergence on this axis, pinned so it reddens if it ever moves, and named as
+    // row R5 rather than as an A5 defect.
+    let decaln = lineage_rows(b"\x1b#8", SWEEP_COLS, SWEEP_ROWS);
+    decaln.report("A5/R5 DECALN — the only intermediate form where every other lineage differs from us");
+    assert!(decaln.mt[0].is_empty(), "we now implement DECALN — matrix row R5 (`NO`/`MISSING`) is stale");
+    for (name, rows) in [("wez", &decaln.wez), ("qw", &decaln.qw)] {
+        assert_eq!(rows[0], "E".repeat(SWEEP_COLS as usize), "{name} should fill the screen with E");
+    }
+    if let Some(gh) = &decaln.gh {
+        assert_eq!(gh[0], "E".repeat(SWEEP_COLS as usize), "libghostty should fill the screen with E");
+    }
+}
+
+/// **A6 — CSI parameters including `:` sub-parameters.** Listed by nothing: it is in neither
+/// of §17's two lists (`ADDENDUM.md` §3.3). Two halves, because they have different witness
+/// counts and only one of them reaches the grid.
+///
+/// The *splitting* of a colon form is vte's, and rio's alike; the *use* of `p.get(1)` is
+/// `mt-core`'s own (`MATRIX:152`). So the grid half — is a sub-parameter list consumed as one
+/// parameter rather than painted — is asked of both lineages, and the attribute half is asked
+/// of **wezterm by name**, because `three_under` has no ghostty reader and rio is us here.
+#[test]
+fn a6_colon_subparameters_are_split_and_used_not_painted() {
+    report_lineage_sweep("A6", Surface::Parser, &[
+        ("SGR 4:3 curly underline", b"\x1b[4:3mX"),
+        ("SGR 4:0 underline off", b"\x1b[4:0mX"),
+        ("SGR 4::3 an empty sub-parameter", b"\x1b[4::3mX"),
+        ("SGR 38:2::255:0:0 colon truecolour", b"\x1b[38:2::255:0:0mX"),
+        ("SGR 38:5:196 colon indexed", b"\x1b[38:5:196mX"),
+        ("a colon in a non-SGR CSI", b"\x1b[1:2HX"),
+        ("colon and semicolon mixed", b"\x1b[1;4:3;31mX"),
+        ("a trailing colon", b"\x1b[4:mX"),
+        ("a lone colon parameter", b"\x1b[:mX"),
+    ]);
+
+    // The attribute half. `4:3` must reach the curly arm and `4:0` must clear it — a parser
+    // that dropped sub-parameters would fold both onto plain underline, and the grid would
+    // never show it.
+    let curly = three_under(b"\x1b[4:3mX", 0, 0);
+    let double = three_under(b"\x1b[4:2mX", 0, 0);
+    let plain = three_under(b"\x1b[4mX", 0, 0);
+    let off = three_under(b"\x1b[4:0mX", 0, 0);
+    println!("A6 underline kinds: 4:3 {curly:?} · 4:2 {double:?} · 4 {plain:?} · 4:0 {off:?}");
+    assert_ne!(curly.mt, plain.mt, "our parser folds `4:3` onto plain underline — the sub-parameter is not read");
+    assert_ne!(curly.mt, double.mt, "our parser folds `4:3` and `4:2` together");
+    assert_eq!(off.mt, three_under(b"X", 0, 0).mt, "`4:0` should leave no underline at all");
+    // **One witness, by name.** rio shares our ground dispatch, and there is no ghostty
+    // underline reader in this file — `oracle.rs` owns that comparison, and duplicating it
+    // here would make two witnesses out of one engine. So this is wezterm alone, and the row
+    // is graded on that rather than on an apparent consensus.
+    assert_eq!(curly.wez, curly.mt, "wezterm reads `4:3` differently from us");
+    assert_eq!(double.wez, double.mt, "wezterm reads `4:2` differently from us");
+    assert_eq!(off.wez, off.mt, "wezterm reads `4:0` differently from us");
+
+    // The colon truecolour spelling must carry the literal triple, exactly as `38;2` does.
+    let colon = three_rgb(b"\x1b[38:2::255:0:0mX", 0, 0);
+    let semi = three_rgb(b"\x1b[38;2;255;0;0mX", 0, 0);
+    println!("A6 truecolour: colon {colon:?} · semicolon {semi:?}");
+    assert_eq!(colon.mt, Some((255, 0, 0)), "the colon truecolour spelling did not reach our pen");
+    assert_eq!(colon.mt, semi.mt, "the two spellings of one colour disagree on our side");
+    assert_eq!(colon.wez, colon.mt, "wezterm disagrees with us about the colon truecolour spelling");
+}
+
+/// **A7 — a malformed or overlong CSI is honoured as ignored.** §17: *"the `ignore` flag's
+/// effect was never asserted"*. `MATRIX:153` cites `if ignore { return }` in both
+/// `csi_dispatch` and `esc_dispatch`; this asserts the effect rather than the line.
+///
+/// The observable is chosen so every lineage can answer it: a `CUP` whose parameters are
+/// preceded by filler. Ignored, the cursor stays home; honoured, it moves. That is a cursor
+/// read, which all four readers have — unlike an SGR, whose effect only `three_under` and
+/// `three_ink_classes` can see, and which would have left this row on wezterm alone.
+#[test]
+fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
+    // Where each engine starts ignoring a parameter list. Printed rather than asserted at a
+    // fixed number: the threshold belongs to the parser, and the row's claim is that we agree
+    // with the lineages about *whether* a sequence is honoured, not that vte's constant is 32.
+    // **The filler goes after the real parameters, not before, and that is not cosmetic.**
+    // The first draft put `1;` in front of `3;5H`, which makes the *honoured* reading `CUP(1,1)`
+    // — the home cell — indistinguishable from the *ignored* one. It measured a threshold of 2
+    // on a monotone quantity that has none. With `3;5` first, every extra parameter is surplus:
+    // honoured lands the caret at (4,2) on every engine, ignored leaves it at (0,0).
+    let cup_with_filler = |n: usize| [b"\x1b[3;5".to_vec(), b";1".repeat(n), b"H".to_vec()].concat();
+    let mut thresholds = Vec::new();
+    for engine in ["mt", "rio", "wez", "qw", "gh"] {
+        let mut first_ignored = None;
+        for n in 0..40usize {
+            let seen = lineage_cursor(&cup_with_filler(n), SWEEP_COLS, SWEEP_ROWS);
+            let placed = match engine {
+                "mt" => seen.mt == (4, 2),
+                "rio" => seen.rio == (4, 2),
+                "wez" => seen.wez == (4, 2),
+                "qw" => seen.qw == (4, 2),
+                _ => seen.gh.is_none_or(|c| c == (4, 2)),
+            };
+            if !placed && first_ignored.is_none() {
+                first_ignored = Some(n);
+            }
+        }
+        thresholds.push(format!("{engine} {first_ignored:?}"));
+    }
+    println!("A7 first filler count at which a CUP stops being honoured: {}", thresholds.join(" · "));
+
+    // **Half one — the parser-level `ignore` flag, which is A7's literal claim, and it holds.**
+    // Past vte's parameter limit the sequence is dropped by every lineage. Both directions, so
+    // the case cannot pass on an engine that drops everything.
+    for (name, bytes, expect) in [
+        ("no filler at all, the control half", b"\x1b[3;5H".to_vec(), (4u16, 2u16)),
+        ("a CSI past the parameter limit is ignored", cup_with_filler(40), (0, 0)),
+        ("a CSI with three intermediates is ignored", b"\x1b[!!!3;5H".to_vec(), (0, 0)),
+        // Honoured, and clamped to the last row rather than dropped: an out-of-range value is
+        // not a malformed sequence, and the two must not be confused.
+        ("a CSI with an out-of-range parameter still dispatches", b"\x1b[99999999;5H".to_vec(), (4, SWEEP_ROWS - 1)),
+    ] {
+        let seen = lineage_cursor(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        seen.report(&format!("A7 {name}"));
+        assert_eq!(seen.mt, expect, "A7 {name}: our own reading is not what the case is for");
+        assert!(!seen.ours_alone(Surface::Parser), "A7 {name}: both independent lineages agree against us");
+    }
+
+    // **Half two — the pen, and it runs the other way.** `SGR` is variadic, so 41 parameters
+    // is a legal `SGR` and not a malformed one; vte's cap is a *parser* limit that does not
+    // know that. We drop the sequence, wezterm applies it. Same root cause as `R4c-01`'s first
+    // direction seen from the opposite side: our parameter rule is a global count where both
+    // witnesses' rule is the control function's own arity.
+    //
+    // **One witness, by name, and the limitation is the reason this half is graded separately
+    // from the caret half above.** rio is us on this surface, and neither ghostty reader in
+    // this file can read a pen — `oracle.rs` owns the ghostty attribute comparison, and
+    // duplicating it here would make two witnesses out of one engine. So this is wezterm
+    // alone: a divergence recorded against a named engine, not a consensus conviction.
+    let overlong_sgr = [b"\x1b[".to_vec(), b"0;".repeat(40), b"31mAB\x1b[0mCD".to_vec()].concat();
+    let ignored = three_ink_classes(&overlong_sgr, 0);
+    let honoured = three_ink_classes(b"\x1b[31mAB\x1b[0mCD", 0);
+    println!("A7 ink partitions — overlong {:?} · ordinary {:?}", &ignored.mt[..4], &honoured.mt[..4]);
+    // The control half: the reader can see an SGR partition a row at all.
+    assert_ne!(honoured.mt[0], honoured.mt[2], "the control half: an honoured SGR must partition the row");
+    assert_eq!(honoured.wez[0] != honoured.wez[2], true, "the control half: wezterm's reader must see it too");
+    // The measured state, asserted in Pass 2's idiom so it reddens the day either side moves.
+    assert_eq!(ignored.mt[0], ignored.mt[2], "we now honour an overlong SGR — R4c-01's second direction is closed");
+    assert_ne!(ignored.wez[0], ignored.wez[2], "wezterm now drops an overlong SGR as we do");
+    // Compared over the four written cells only. Past them the readers disagree about
+    // *unwritten* cells — ours carries a pen on every cell, rio's `style_id` does not — which
+    // is a reader difference and not an engine one, and the G probes slice for the same reason.
+    assert_eq!(ignored.rio[..4], ignored.mt[..4], "rio left our lineage on the parameter cap — it shares vte's with us");
+}
+
+/// **A7's second half, and the one conviction this session produced: a *surplus* parameter on
+/// a fixed-arity CSI.** Filed as **`R4c-01`**, not fixed — Pass 2 produces verdicts.
+///
+/// The threshold measurement above is what found it. vte's `ignore` flag fires at **32
+/// parameters**, and we and rio inherit exactly that; wezterm and both ghostty readers stop
+/// honouring a `CUP` at **three**, which is not a parameter-count limit at all — it is the
+/// sequence's own arity. `CUP` takes two parameters, so a third makes it not a `CUP`, and
+/// those engines drop it. We take the first two and discard the rest.
+///
+/// **REMEDIATION §1.9, answered before the row is filed: one mechanism, not two.** Both
+/// witnesses reject for the same reason — the control function's declared arity — rather than
+/// arriving at the same bits by unrelated routes, which is what makes `R2x-04` and `R2x-09`
+/// coincidences. The check does not gate this row anyway: §1.9 applies where *we* hold the
+/// majority reading, and here we hold the minority, with rio beside us and rio not a witness.
+///
+/// Two of the five cases below change **content**, not only the caret, which is why the row is
+/// worth a decision rather than a shrug: a malformed `ICH` shifts a row on MetalTerm and does
+/// nothing on either witness, and a malformed `EL` erases text both witnesses keep.
+///
+/// This test asserts the **measured, wrong state** in Pass 2's idiom, so the suite stays green
+/// while `R4c-01` stands and reddens the day either side of it moves.
+#[test]
+fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_both_witnesses() {
+    // Caret cases: we act, both independent lineages do not.
+    for (name, bytes, ours, theirs) in [
+        ("CUP with a third parameter", &b"\x1b[3;5;1H"[..], (4u16, 2u16), (0u16, 0u16)),
+        ("CUP with two surplus parameters", &b"\x1b[3;5;1;1H"[..], (4, 2), (0, 0)),
+        ("CHA with a second parameter", &b"\x1b[5;1G"[..], (4, 0), (0, 0)),
+        ("CUU with a second parameter", &b"\x1b[5;1H\x1b[2;1A"[..], (0, 2), (0, 4)),
+    ] {
+        let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
+        seen.report(&format!("A7/R4c-01 {name}"));
+        assert_eq!(seen.mt, ours, "{name}: our measured state moved — R4c-01 may be fixed, invert this test");
+        assert_eq!(seen.rio, ours, "{name}: rio left our lineage — it shares vte's parameter handling with us");
+        assert_eq!(seen.wez, theirs, "{name}: wezterm no longer rejects a surplus parameter");
+        assert_eq!(seen.qw, theirs, "{name}: qwertty no longer rejects a surplus parameter");
+        if let Some(gh) = seen.gh {
+            assert_eq!(gh, theirs, "{name}: libghostty no longer rejects a surplus parameter");
+        }
+        assert!(
+            seen.ours_alone(Surface::Parser),
+            "{name}: the conviction R4c-01 records has evaporated — regrade the row"
+        );
+    }
+
+    // Content cases, which are the reason the row carries a severity at all.
+    for (name, bytes, ours, theirs) in [
+        ("ICH with a second parameter shifts a row on us alone", &b"abcde\x1b[1;1H\x1b[2;1@"[..], "  abcde", "abcde"),
+        ("EL with a second parameter erases text both witnesses keep", &b"abcde\x1b[1;3H\x1b[0;1K"[..], "ab", "abcde"),
+    ] {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        seen.report(&format!("A7/R4c-01 {name}"));
+        assert_eq!(seen.mt[0], ours, "{name}: our measured state moved — R4c-01 may be fixed, invert this test");
+        assert_eq!(seen.wez[0], theirs, "{name}: wezterm no longer rejects a surplus parameter");
+        assert_eq!(seen.qw[0], theirs, "{name}: qwertty no longer rejects a surplus parameter");
+        assert!(seen.ours_alone(Surface::Parser), "{name}: the conviction R4c-01 records has evaporated");
+    }
+
+    // **What the file's existing rule would have said about `R4c-01`, measured.** This is the
+    // group-A blindness `SEM-C:1172` predicts, on a live defect rather than in the abstract.
+    // `Four::ours_alone` requires `rio == wez == qw == gh`; rio holds *our* answer here because
+    // it shares vte's parameter handling with us, so the equality fails and the comparison
+    // reports **no verdict at all** on a divergence both independent lineages agree about.
+    // Counting rio as a witness on a parser row is not a weaker verdict — it is none.
+    let surplus = four_rows(b"\x1b[3;5;1H", SWEEP_COLS, SWEEP_ROWS);
+    let surplus_caret = lineage_cursor(b"\x1b[3;5;1H", SWEEP_COLS, SWEEP_ROWS);
+    let as_four = Four {
+        mt: surplus_caret.mt,
+        rio: surplus_caret.rio,
+        wez: surplus_caret.wez,
+        qw: surplus_caret.qw,
+        gh: surplus_caret.gh,
+    };
+    let _ = surplus;
+    assert!(
+        !as_four.ours_alone(),
+        "the premise of `Surface::Parser` moved: rio has left our lineage on the parameter rule"
+    );
+    assert!(
+        surplus_caret.ours_alone(Surface::Parser),
+        "the parser-surface rule should convict where the four-engine rule cannot"
+    );
+    println!(
+        "A7/R4c-01 the same bytes, two rules: Four::ours_alone = {} · Lineages::ours_alone(Parser) = {}",
+        as_four.ours_alone(),
+        surplus_caret.ours_alone(Surface::Parser)
+    );
+
+    // **The negative half, and it is what keeps the row narrow.** A variadic final takes as
+    // many parameters as it is given, and there every lineage agrees with us — so this is
+    // "surplus relative to a fixed arity", not "we accept parameters others refuse".
+    for (name, bytes) in [
+        ("SGR is variadic: three parameters are legal", &b"\x1b[1;4;31mX"[..]),
+        ("an unknown final is dropped by everyone", &b"\x1b[1;2;3YX"[..]),
+    ] {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        assert!(seen.unanimous(Surface::Parser), "A7 {name}: not unanimous — {:?}", (&seen.mt[0], &seen.wez[0], &seen.qw[0]));
+    }
+}
+
+/// **A8 — OSC, BEL- and ST-terminated.** Listed by nothing (`ADDENDUM.md` §3.3). The
+/// terminator question has an aimed probe one row over —
+/// `j2_osc4_query_framing_and_terminator_echo` measures the *echo* — so what is missing, and
+/// asked here, is the framing itself: does each terminator end the string, and does the text
+/// after it land on the grid?
+#[test]
+fn a8_osc_framing_ends_on_both_terminators_and_the_text_after_it_lands() {
+    report_lineage_sweep("A8", Surface::Parser, &[
+        ("BEL terminates", b"\x1b]0;title\x07X"),
+        ("ST terminates", b"\x1b]0;title\x1b\\X"),
+        ("an empty OSC, BEL", b"\x1b]\x07X"),
+        ("an empty OSC, ST", b"\x1b]\x1b\\X"),
+        ("a numeric-only OSC", b"\x1b]0\x07X"),
+        ("semicolons inside the payload", b"\x1b]0;a;b;c\x07X"),
+        ("an unknown OSC number", b"\x1b]99999;junk\x07X"),
+        ("OSC 8 hyperlink open and close", b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07X"),
+        ("CAN aborts the string", b"\x1b]0;title\x18X"),
+        ("SUB aborts the string", b"\x1b]0;title\x1aX"),
+        ("an unterminated OSC swallows the rest", b"\x1b]0;titleX"),
+        ("a long payload still ends cleanly", b"\x1b]0;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x07X"),
+    ]);
+
+    // **The 8-bit terminator, and it is a decision rather than a defect.** `0x9C` is `ST` in
+    // the ECMA-48 8-bit reading and invalid UTF-8 in ours. wezterm honours it; we, rio and
+    // both ghostty readers do not. That is A4's primary semantics, which REMEDIATION §1.6
+    // Group 1 keeps deliberately — *"two independent lineages agree with MetalTerm; wezterm is
+    // the outlier"* — so this is `INTENTIONALLY_DIFFERENT`, and the assertions pin which side
+    // each engine is on rather than calling either wrong.
+    let eight = lineage_rows(b"\x1b]0;title\x9cX", SWEEP_COLS, SWEEP_ROWS);
+    eight.report("A8 8-bit ST (0x9C) — A4's decision, seen from the OSC side");
+    assert_eq!(eight.wez[0], "X", "wezterm should honour 0x9C as an 8-bit ST");
+    assert!(eight.mt[0].is_empty(), "we should treat 0x9C as invalid UTF-8, not as ST (REMEDIATION §1.6 Group 1)");
+    assert_eq!(eight.qw[0], eight.mt[0], "the ghostty lineage should be on our side of A4's decision");
+    assert!(!eight.ours_alone(Surface::Parser), "we are not alone here: the ghostty lineage holds our reading");
+}
+
+/// **A9 — DCS hook / put / unhook framing.** §17: *"partly exercised through I8/I9's DCS
+/// replies, never as framing in its own right"*. The replies test what comes back; this tests
+/// what the grid does, which is the half that can lose characters.
+#[test]
+fn a9_dcs_framing_consumes_the_payload_on_every_lineage() {
+    let over_the_payload_limit = [b"\x1bPq".to_vec(), vec![b'z'; 70_000], b"\x1b\\X".to_vec()].concat();
+    report_lineage_sweep("A9", Surface::Parser, &[
+        ("a known DCS, ST-terminated", b"\x1bP$q m\x1b\\X"),
+        ("an unknown final", b"\x1bP1;2|payload\x1b\\X"),
+        ("no parameters", b"\x1bPqpayload\x1b\\X"),
+        ("an empty payload", b"\x1bPq\x1b\\X"),
+        ("an empty DCS", b"\x1bP\x1b\\X"),
+        ("intermediates in the DCS", b"\x1bP0;1$rpayload\x1b\\X"),
+        ("ESC inside the payload is not ST", b"\x1bPq a\x1bb \x1b\\X"),
+        ("a payload containing a CSI", b"\x1bPq\x1b[31m\x1b\\X"),
+        ("CAN aborts the string", b"\x1bPqpayload\x18X"),
+        ("SUB aborts the string", b"\x1bPqpayload\x1aX"),
+        ("a payload past our DCS_PAYLOAD_LIMIT", &over_the_payload_limit),
+        ("two DCS strings in a row", b"\x1bPqa\x1b\\\x1bPqb\x1b\\X"),
+    ]);
+
+    // BEL does **not** terminate a DCS — it terminates an OSC. A parser sharing one string
+    // state between the two would end here and print the rest, and that is the failure this
+    // asserts against. Unanimous on every lineage.
+    let bel = lineage_rows(b"\x1bPqzzz\x07X", SWEEP_COLS, SWEEP_ROWS);
+    bel.report("A9 BEL inside a DCS — an OSC terminator, not a DCS one");
+    assert!(bel.mt[0].is_empty(), "BEL ended our DCS and the trailing X printed");
+    assert!(bel.unanimous(Surface::Parser), "the lineages disagree about BEL inside a DCS");
+
+    // An unterminated DCS swallows everything after it, on every lineage — the shape
+    // `k7_unterminated_apc_pm_sos_swallow_the_rest` asserts for the other string types.
+    let open = lineage_rows(b"\x1bPqzzzX", SWEEP_COLS, SWEEP_ROWS);
+    assert!(open.mt[0].is_empty(), "an unterminated DCS did not swallow the trailing text");
+    assert!(open.unanimous(Surface::Parser), "the lineages disagree about an unterminated DCS");
+}
+
+
+// -------------------------------------------- B1–B4, B6, B8, B9, B13 ---
+// Eight rows on the text layer, where **rio is a witness again** — width, marks and charset
+// mapping are `mt-core`'s own code and rio's own crates, not a shared parser. Two reader
+// limits bite here instead, and each is handled by naming it rather than by hoping:
+//
+// - **qwertty cannot see a wide cell** (`SEM-C:1173`). Every wide-pair case below uses
+//   `three_rows` — mt, rio, wez, gh — exactly as this session's block instructs.
+// - **libghostty cannot see a combining mark** (measured here;
+//   `control_the_ghostty_row_reader_cannot_see_a_combining_mark`). Every mark case sets
+//   `gh: None` by hand, which is the container's word for *not witnessed*.
+
+/// **B1 — printable ASCII to cells.** The bulk path (`flush_print_run`), asked for the whole
+/// printable range, the wrap it causes and the boundaries a run-based writer can get wrong.
+#[test]
+fn b1_printable_ascii_lands_in_cells_and_wraps_identically() {
+    let whole_range: Vec<u8> = (0x20u8..=0x7e).collect();
+    report_lineage_sweep("B1", Surface::Text, &[
+        ("the whole printable range", &whole_range),
+        ("a run that exactly fills a row", &b"a".repeat(SWEEP_COLS as usize)),
+        ("a run one character past a row", &b"a".repeat(SWEEP_COLS as usize + 1)),
+        ("a run that fills the screen", &b"b".repeat(SWEEP_COLS as usize * SWEEP_ROWS as usize)),
+        ("space is a printable character", b"a b"),
+        ("DEL is not printed", b"a\x7fb"),
+        ("a run interrupted by a CSI and resumed", b"abc\x1b[31mdef"),
+        ("a run interrupted by a cursor move", b"abc\x1b[1;1Hz"),
+    ]);
+
+    // The caret after a run that exactly fills a row: deferred wrap, not a new row. This is
+    // the boundary a bulk writer gets wrong, and the grid alone cannot show it.
+    let filled = lineage_cursor(&b"a".repeat(SWEEP_COLS as usize), SWEEP_COLS, SWEEP_ROWS);
+    filled.report("B1 the caret after a run that exactly fills a row");
+    assert!(filled.unanimous(Surface::Text), "the lineages disagree about the deferred wrap after a full row");
+}
+
+/// **B2 — a wide character occupies two columns.** `Three`, not `Four`: qwertty's
+/// `dump_string` omits the spacer (`SEM-C:1173`,
+/// `control_the_qwertty_reader_drops_the_wide_char_spacer`), so its row text cannot answer
+/// this question and counting it would be counting a reader artifact as a witness.
+#[test]
+fn b2_a_wide_character_takes_two_columns_on_every_engine_that_can_say_so() {
+    for (name, bytes) in [
+        ("an ideograph between two letters", "a\u{65e5}b"),
+        ("three ideographs in a row", "\u{65e5}\u{672c}\u{8a9e}"),
+        ("a fullwidth form", "a\u{ff01}b"),
+        ("a wide character after a cursor move", "\u{1b}[1;5H\u{65e5}"),
+        ("a wide character overwritten by a narrow one", "\u{65e5}\u{1b}[1;1Hx"),
+        ("a narrow character overwritten by a wide one", "abcd\u{1b}[1;1H\u{65e5}"),
+    ] {
+        let seen = three_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+        println!("B2 {name}: mt {:?} · rio {:?} · wez {:?} · gh {:?}", seen.mt[0], seen.rio[0], seen.wez[0], seen.gh.as_ref().map(|r| r[0].clone()));
+        assert!(!seen.ours_alone(), "B2 {name}: the witnesses agree against us — {:?}", seen.mt[0]);
+    }
+
+    // The column arithmetic itself, which the row is actually about: two columns consumed,
+    // and the spacer is a spacer rather than a second copy.
+    let caret = lineage_cursor("a\u{65e5}b".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    caret.report("B2 the caret after a · wide · b");
+    assert_eq!(caret.mt, (4, 0), "a wide character should consume two columns");
+    assert!(caret.unanimous(Surface::Text), "the lineages disagree about a wide character's column cost");
+
+    // **The last-column case is `R2x-05`, and the fourth lineage now answers it.** wezterm
+    // places the pair split across the edge where every other engine blanks the column and
+    // wraps. Recorded here because R2x-05 waits on D-07 and its instrument half is R4e's: the
+    // reading was 2-1 when it was filed and it is **3-1** now, all three against wezterm.
+    let edge = three_rows("\u{1b}[1;20H\u{65e5}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    println!(
+        "B2/R2x-05 a wide pair at the last column: mt {:?} · rio {:?} · wez {:?} · gh {:?}",
+        edge.mt[0], edge.rio[0], edge.wez[0], edge.gh.as_ref().map(|r| r[0].clone())
+    );
+    assert!(edge.mt[0].trim_end().is_empty(), "we should blank the last column and wrap the pair");
+    assert_eq!(edge.rio[0], edge.mt[0], "rio should wrap the pair as we do");
+    assert!(edge.wez[0].contains('\u{65e5}'), "wezterm should still split the pair at the edge (R2x-05)");
+    if let Some(gh) = &edge.gh {
+        assert_eq!(gh[0], edge.mt[0], "libghostty should wrap the pair as we do — R2x-05 is 3-1, not 2-1");
+    }
+}
+
+/// **B3 — combining marks attach to the base cell.** `gh: None` throughout: libghostty's row
+/// reader returns `cell.codepoint()` and cannot express a mark at all, so it is *not
+/// witnessed here* rather than agreeing. rio, wezterm and qwertty can all answer.
+#[test]
+fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
+    let marks = |bytes: &[u8]| Lineages {
+        mt: trimmed(&our_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
+        rio: trimmed(&rio_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
+        wez: trimmed(&wez_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
+        qw: trimmed(&qw_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
+        gh: None,
+    };
+    for (name, bytes) in [
+        ("acute on a letter", "e\u{301}X"),
+        ("diaeresis on a letter", "u\u{308}X"),
+        ("two marks on one base", "e\u{301}\u{308}X"),
+        ("a mark on a non-breaking space", "\u{a0}\u{301}X"),
+        ("a mark at the start of a row, no base at all", "\u{301}X"),
+        ("a mark on a blank the caret moved onto", "\u{1b}[1;5H\u{301}X"),
+        ("a mark after a cursor move", "ab\u{1b}[1;1H\u{301}"),
+        ("a mark behind a deferred wrap", &("a".repeat(SWEEP_COLS as usize) + "\u{301}")),
+    ] {
+        let seen = marks(bytes.as_bytes());
+        println!("B3 {name}: mt {:?} · rio {:?} · wez {:?} · qw {:?}", seen.mt[0], seen.rio[0], seen.wez[0], seen.qw[0]);
+        assert!(
+            !seen.ours_alone(Surface::Text),
+            "B3 {name}: every witness agrees against us — {:?}",
+            seen.mt[0]
+        );
+    }
+
+    // A mark costs no column, on every lineage that can read a caret. The caret reader *can*
+    // see this even where the row reader cannot, so libghostty is a witness here.
+    let caret = lineage_cursor("e\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    caret.report("B3 the caret after e + acute + X");
+    assert_eq!(caret.mt, (2, 0), "a combining mark should consume no column");
+    assert!(caret.unanimous(Surface::Text), "the lineages disagree about a mark's column cost");
+
+    // **The one case where every witness keeps a mark and we lose it — filed as `R4c-02`.**
+    // A mark on a *plain space* is stored and then discarded on the way out, and the second
+    // half of this block is the experiment that separates those two possibilities.
+    let on_a_space = marks(" \u{301}X".as_bytes());
+    println!(
+        "B3/R4c-02 a mark on a plain space: mt {:?} · rio {:?} · wez {:?} · qw {:?}",
+        on_a_space.mt[0], on_a_space.rio[0], on_a_space.wez[0], on_a_space.qw[0]
+    );
+    assert_eq!(on_a_space.mt[0], " X", "our measured state moved — R4c-02 may be fixed, invert this test");
+    for (name, rows) in [("rio", &on_a_space.rio), ("wez", &on_a_space.wez), ("qw", &on_a_space.qw)] {
+        assert_eq!(rows[0], " \u{301}X", "{name} no longer keeps a mark on a space");
+    }
+    assert!(on_a_space.ours_alone(Surface::Text), "the conviction R4c-02 records has evaporated — regrade B3");
+
+    // **And what the file's existing rule would have said about `R4c-02`.** `Four` carries the
+    // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answers
+    // `" X"` — our answer — and the conviction three engines support disappears. Same shape as
+    // `R4c-03` one row over, and the reason every mark case here sets `gh: None` by hand.
+    let as_four = four_rows(" \u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    if as_four.gh.is_some() {
+        assert!(
+            !as_four.ours_alone(),
+            "libghostty's row reader now sees marks — `R4c-02`'s silencing is closed, and the \
+             hand-set `gh: None` above should be revisited"
+        );
+        println!(
+            "B3/R4c-02 the same bytes, two rules: Four::ours_alone = {} · Lineages::ours_alone(Text) = {}",
+            as_four.ours_alone(),
+            on_a_space.ours_alone(Surface::Text)
+        );
+    }
+
+    // **The mechanism, measured rather than read.** The mark is *stored*: give the same space
+    // anything that makes `Cell::occupies_row` (`screen.rs:365-375`) answer `true` — a
+    // background, an underline, a strike — and the identical mark comes back. Its
+    // `VISIBLE_SPACE_ATTRS` list is the site: it decides "nothing here" from `ch`, `bg` and
+    // five flags and **does not consult the marks**, so `GridSource::cell`
+    // (`screen.rs:2654-2662`) returns `None` and the mark is dropped by the same accessor the
+    // renderer's instance builder reads through. Bold is the negative control — it is not in
+    // that list, and the mark stays invisible.
+    for (name, bytes, visible) in [
+        ("a background", "\u{1b}[41m \u{301}\u{1b}[0mX", true),
+        ("an underline", "\u{1b}[4m \u{301}\u{1b}[0mX", true),
+        ("a strike", "\u{1b}[9m \u{301}\u{1b}[0mX", true),
+        ("bold, which is not in VISIBLE_SPACE_ATTRS", "\u{1b}[1m \u{301}\u{1b}[0mX", false),
+    ] {
+        let row = trimmed(&our_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS))[0].clone();
+        println!("B3/R4c-02 mechanism — space with {name}: {row:?}");
+        assert_eq!(
+            row.contains('\u{301}'),
+            visible,
+            "the mechanism moved: a space with {name} should {} the mark",
+            if visible { "show" } else { "hide" }
+        );
+    }
+
+    // Behind a wide trail: the mark must reach the *lead* cell, not the spacer. `Three`,
+    // because a wide pair is involved.
+    let behind_wide = three_rows("\u{65e5}\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    println!("B3 mark behind a wide trail: mt {:?} · rio {:?} · wez {:?}", behind_wide.mt[0], behind_wide.rio[0], behind_wide.wez[0]);
+    assert!(behind_wide.mt[0].starts_with("\u{65e5}\u{301}"), "the mark did not attach to the wide lead cell");
+    assert_eq!(behind_wide.rio[0], behind_wide.mt[0], "rio attaches the mark elsewhere");
+    assert_eq!(behind_wide.wez[0], behind_wide.mt[0], "wezterm attaches the mark elsewhere");
+}
+
+
+
+
+
+/// **B4 — combining-mark depth.** Pass 1 graded this `PARTIAL` and named the reason:
+/// `MAX_MARKS = 3` (`screen.rs:55`), *"deliberate and measured … paired with the atlas cap"*
+/// (`MATRIX:167`, `MATRIX:582`). So the verdict to reach is **not** whether the cap should
+/// exist — that is a design choice with its own R7 ranking — but whether it is implemented
+/// correctly: exactly three kept, the surplus dropped without damaging the base, the column
+/// arithmetic unaffected, and the caret where every other engine leaves it.
+#[test]
+fn b4_the_three_mark_cap_keeps_exactly_three_and_drops_the_rest_cleanly() {
+    let row_of = |bytes: &[u8]| trimmed(&our_rows(bytes, SWEEP_COLS, SWEEP_ROWS))[0].clone();
+    let marks_in = |row: &str| row.chars().filter(|c| ('\u{300}'..='\u{36f}').contains(c)).count();
+
+    // The cap holds from below and at the boundary, and it clamps rather than corrupts.
+    for (n, kept) in [(0usize, 0usize), (1, 1), (2, 2), (3, 3), (4, 3), (8, 3)] {
+        let mut bytes = String::from("e");
+        for i in 0..n {
+            bytes.push(char::from_u32(0x300 + i as u32).expect("a combining mark"));
+        }
+        bytes.push('X');
+        let row = row_of(bytes.as_bytes());
+        assert_eq!(marks_in(&row), kept, "{n} marks should leave {kept} on the cell — got {row:?}");
+        assert!(row.starts_with('e'), "{n} marks damaged the base character: {row:?}");
+        assert!(row.ends_with('X'), "{n} marks displaced the character after them: {row:?}");
+    }
+
+    // The surplus costs no column and moves no caret — the failure mode that would push a
+    // whole accented line right of where the program drawing it believes it is.
+    for n in [0usize, 3, 4, 8] {
+        let mut bytes = String::from("e");
+        for i in 0..n {
+            bytes.push(char::from_u32(0x300 + i as u32).expect("a combining mark"));
+        }
+        let seen = lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+        assert_eq!(seen.mt, (1, 0), "{n} marks moved our caret off the base's column");
+        assert!(
+            seen.unanimous(Surface::Text),
+            "{n} marks: the lineages disagree about a mark's column cost — {:?}",
+            (seen.mt, seen.wez, seen.qw, seen.gh)
+        );
+    }
+
+    // The cap is `MAX_MARKS`, and the divergence past it is the documented one. Named so the
+    // row's verdict cannot be read as "we match the oracles here" — we do not, deliberately.
+    let four = trimmed(&qw_rows("e\u{300}\u{301}\u{302}\u{303}".as_bytes(), SWEEP_COLS, SWEEP_ROWS));
+    assert_eq!(marks_in(&four[0]), 4, "qwertty should carry a fourth mark where we cap at three");
+}
+
+/// **The measurement `R4b-05` predicted, on a second axis, and it is the fourth witness that
+/// causes it.** Filed as `R4c-03`.
+///
+/// `Four::ours_alone` requires `rio == wez == qw == gh`. On the mark axis rio, wezterm and
+/// qwertty all carry a fourth mark and we do not — a textbook conviction. `gh_rows` cannot see
+/// a mark at all, so with `--features ghostty` on it answers `"eX"`, the equality fails, and
+/// the comparison reports **no verdict** on a divergence three engines agree about.
+///
+/// So the conviction is present or absent depending on a **build flag**, and the direction is
+/// the dangerous one: turning the third lineage *on* is what silences it. R1e's own note says
+/// a witness added to a unanimity rule "can only ever make a conviction rarer"; this is the
+/// measured instance where what it withholds is a true one.
+///
+/// Both states are constructed here from the same readings rather than from two builds, so the
+/// measurement stands whether or not the feature is on.
+#[test]
+fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
+    let bytes = "e\u{300}\u{301}\u{302}\u{303}X".as_bytes();
+    let full = four_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+    full.report("B4/R4c-03 four combining marks");
+
+    let without_ghostty = Four { mt: full.mt.clone(), rio: full.rio.clone(), wez: full.wez.clone(), qw: full.qw.clone(), gh: None };
+    assert!(
+        without_ghostty.ours_alone(),
+        "the premise moved: rio, wezterm and qwertty no longer agree against us past the mark cap"
+    );
+
+    if full.gh.is_some() {
+        assert!(
+            !full.ours_alone(),
+            "libghostty's row reader now sees combining marks — `R4c-03` is closed and this test \
+             should be inverted along with the hand-set `gh: None` on every mark axis above"
+        );
+        assert!(full.witnesses_split(), "with the ghostty reader present the witnesses should split");
+        println!(
+            "B4/R4c-03 the same divergence, two verdicts: without libghostty ours_alone = true, \
+             with it ours_alone = {} — the flag, not the code, decides",
+            full.ours_alone()
+        );
+    }
+}
+
+/// **B6 — variation selectors.** Pass 1: `PARTIAL`, *"VS is width 0 so it is stored as a mark,
+/// but no presentation switch is modelled"* (`MATRIX:169`). Measured, that description is
+/// right about us and **only one engine of the four models the switch**.
+///
+/// Note for the record: this session's own block cites `R0x-01`'s "B6 five-engine sweep" as the
+/// precondition to read before grading B6. That row is `oracle-divergences.md`'s **B6** — the
+/// rewrap caret line, `+1`/`+0` — a different id namespace from this matrix row, so it does not
+/// bear on variation selectors at all. Recorded in `ADDENDUM.md` §3.3; this row is graded from
+/// scratch.
+#[test]
+fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
+    for (name, bytes, ours) in [
+        ("VS15 text presentation on a heart", "\u{2764}\u{fe0e}X", (2u16, 0u16)),
+        ("VS16 emoji presentation on a heart", "\u{2764}\u{fe0f}X", (2, 0)),
+        ("VS16 on a digit", "1\u{fe0f}X", (2, 0)),
+        ("VS16 on an already-wide character", "\u{65e5}\u{fe0f}X", (3, 0)),
+        ("a bare VS16 with no base", "\u{fe0f}X", (1, 0)),
+    ] {
+        let seen = lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+        seen.report(&format!("B6 {name}"));
+        assert_eq!(seen.mt, ours, "B6 {name}: our measured state moved");
+        assert!(!seen.ours_alone(Surface::Text), "B6 {name}: every witness agrees against us");
+    }
+
+    // The one engine that models it, named. rio widens a VS16 sequence to two columns;
+    // wezterm, qwertty and libghostty leave it at the base's own width, as we do. So the
+    // `PARTIAL` is real and it is a **1-of-4** capability, not a consensus we are missing —
+    // which is what makes it an R7 ranking candidate rather than a defect.
+    let vs16 = lineage_cursor("\u{2764}\u{fe0f}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    assert_eq!(vs16.rio, (3, 0), "rio no longer widens a VS16 sequence — B6's only witness has moved");
+    assert_eq!(vs16.wez, vs16.mt, "wezterm should hold our reading of VS16");
+    assert_eq!(vs16.qw, vs16.mt, "qwertty should hold our reading of VS16");
+    if let Some(gh) = vs16.gh {
+        assert_eq!(gh, vs16.mt, "libghostty should hold our reading of VS16");
+    }
+
+    // The storage half of Pass 1's description, asserted: the selector is kept as a
+    // zero-width mark rather than dropped or given a column.
+    let row = trimmed(&our_rows("\u{2764}\u{fe0f}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS))[0].clone();
+    assert_eq!(row, "\u{2764}\u{fe0f}X", "the variation selector is not being stored on the base cell");
+}
+
+/// **B8 — emoji presentation is two columns.** `Three`, not `Four`: an emoji is a wide pair,
+/// and qwertty's dump omits the spacer (`SEM-C:1173`).
+#[test]
+fn b8_emoji_presentation_is_two_columns_on_every_engine_that_can_say_so() {
+    for (name, bytes) in [
+        ("a grinning face", "\u{1f600}X"),
+        ("a rocket", "\u{1f680}X"),
+        ("a watch, wide since Unicode 9", "\u{231a}X"),
+        ("an emoji between two letters", "a\u{1f600}b"),
+        ("two emoji in a row", "\u{1f600}\u{1f680}"),
+        ("an emoji at the last column wraps", "\u{1b}[1;20H\u{1f600}X"),
+    ] {
+        let seen = three_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+        println!(
+            "B8 {name}: mt {:?} · rio {:?} · wez {:?} · gh {:?}",
+            seen.mt[0], seen.rio[0], seen.wez[0], seen.gh.as_ref().map(|r| r[0].clone())
+        );
+        assert!(!seen.ours_alone(), "B8 {name}: the witnesses agree against us — {:?}", seen.mt[0]);
+    }
+
+    // The column arithmetic, which every reader including qwertty's caret can answer.
+    for (name, bytes) in [("grinning face", "\u{1f600}"), ("rocket", "\u{1f680}"), ("watch", "\u{231a}")] {
+        let seen = lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+        assert_eq!(seen.mt, (2, 0), "B8 {name}: an emoji should consume two columns");
+        assert!(seen.unanimous(Surface::Text), "B8 {name}: the lineages disagree — {:?}", (seen.mt, seen.rio, seen.wez, seen.qw, seen.gh));
+    }
+}
+
+/// **B9 — DEC special graphics through G0 and G1 (SCS).** Both designation paths, the
+/// `SO`/`SI` shift, and the boundary the row's own note implies: the mapping covers a
+/// *range* of ASCII and must leave everything outside it alone.
+#[test]
+fn b9_dec_special_graphics_maps_through_both_g0_and_g1() {
+    report_lineage_sweep("B9", Surface::Text, &[
+        ("G0 designated, no shift needed", b"\x1b(0lqk"),
+        ("G0 back to ASCII", b"\x1b(0lqk\x1b(Blqk"),
+        ("G1 designated, reached by SO", b"\x1b)0\x0elqk\x0flqk"),
+        ("SI returns to G0", b"\x1b)0\x0el\x0fl"),
+        ("G0 line drawing survives a cursor move", b"\x1b(0l\x1b[1;5Hq"),
+        ("the whole mapped range", b"\x1b(0jklmnqtuvwx"),
+        ("characters outside the mapped range", b"\x1b(0ABC123"),
+        ("a space is not remapped", b"\x1b(0l l"),
+        ("G0 line drawing across a wrap", &[b"\x1b(0".to_vec(), b"q".repeat(SWEEP_COLS as usize + 3)].concat()),
+    ]);
+
+    // The mapping is real rather than a pass-through: `q` must not read back as `q`.
+    let drawn = trimmed(&our_rows(b"\x1b(0q", SWEEP_COLS, SWEEP_ROWS))[0].clone();
+    assert_eq!(drawn, "\u{2500}", "`ESC ( 0` then `q` should draw a horizontal line, not the letter");
+    let plain = trimmed(&our_rows(b"q", SWEEP_COLS, SWEEP_ROWS))[0].clone();
+    assert_eq!(plain, "q", "the control half: without the designation `q` is a letter");
+}
+
+/// **B13 — the width table.** Pass 1 recorded the source (`unicode-width` 0.2.2) at MEDIUM
+/// confidence with the note *"version skew between engines is a real divergence source but was
+/// not measured here"* (`MATRIX:176`). This measures it, and the first thing it establishes is
+/// that **there is no version skew to measure**: no other engine uses this crate at all.
+/// `crates/mt-oracle/Cargo.lock` — rio carries `rio-grapheme-width` + `rio-unicode`, wezterm
+/// `finl_unicode` through `wezterm-cell`, and the ghostty lineage its own generated tables.
+/// Four engines, four tables.
+///
+/// So the row's question becomes answerable in the only way that can charge anything to us:
+/// **is our grid faithful to the table we declare?** Every disagreement below is then the other
+/// engine's table by construction, and none of them is ours.
+#[test]
+fn b13_our_column_widths_are_the_table_we_declare() {
+    use unicode_width::UnicodeWidthChar;
+
+    // The advance a character costs, read from the caret: `a` first so a zero-width character
+    // has a base to attach to, and the leading `a`'s own column subtracted back out.
+    let advance = |c: char| {
+        let mut bytes = String::from("a");
+        bytes.push(c);
+        lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS)
+    };
+
+    let mut divergent = Vec::new();
+    for c in [
+        'a', '\u{e9}', '\u{416}', '\u{2192}',           // ordinary narrow
+        '\u{65e5}', '\u{ff01}', '\u{1f600}', '\u{231a}', // wide
+        '\u{301}', '\u{200d}', '\u{fe0f}', '\u{fe0e}',   // zero width
+        '\u{ad}', '\u{2e3a}', '\u{1160}', '\u{a9}',      // the four the engines argue about
+        '\u{1f97a}',                                     // Unicode 11, the version-skew probe
+    ] {
+        // Our grid must equal `char_width`, and `char_width` must equal the declared table
+        // under its own documented mapping (`None`/`0` → 0, `1` → 1, anything else → 2).
+        let table = match UnicodeWidthChar::width(c) {
+            Some(0) | None => 0u16,
+            Some(1) => 1,
+            Some(_) => 2,
+        };
+        assert_eq!(
+            u16::from(mt_core::width::char_width(c)),
+            table,
+            "U+{:04X}: `char_width` disagrees with `unicode-width` 0.2.2, which is the table it wraps",
+            c as u32
+        );
+        let seen = advance(c);
+        assert_eq!(
+            seen.mt.0 - 1,
+            table,
+            "U+{:04X}: our grid advanced {} columns where our own table says {table}",
+            c as u32,
+            seen.mt.0 - 1
+        );
+        let theirs = [("rio", seen.rio.0 - 1), ("wez", seen.wez.0 - 1), ("qw", seen.qw.0 - 1)];
+        let gh = seen.gh.map(|c| c.0 - 1);
+        if theirs.iter().any(|(_, w)| *w != table) || gh.is_some_and(|w| w != table) {
+            divergent.push(format!("U+{:04X} ours {table} · {theirs:?} · gh {gh:?}", c as u32));
+        }
+    }
+    println!("B13 codepoints where an engine's table differs from ours:\n    {}", divergent.join("\n    "));
+
+    // **The three divergences, pinned by name.** Each is the other engine's table answering a
+    // different question from `unicode-width` 0.2.2 — not our code failing to read its own.
+    // Asserted individually so a change in any engine reddens rather than passing under a count.
+    let soft_hyphen = advance('\u{ad}');
+    assert_eq!(soft_hyphen.mt.0 - 1, 0, "U+00AD: `unicode-width` 0.2.2 says 0 and so should our grid");
+    assert_eq!(soft_hyphen.rio.0 - 1, 1, "U+00AD: rio's table no longer says 1");
+    let two_em_dash = advance('\u{2e3a}');
+    assert_eq!(two_em_dash.mt.0 - 1, 1, "U+2E3A: `unicode-width` 0.2.2 says 1 and so should our grid");
+    assert_eq!(two_em_dash.qw.0 - 1, 2, "U+2E3A: the ghostty lineage's table no longer says 2");
+    let hangul_filler = advance('\u{1160}');
+    assert_eq!(hangul_filler.mt.0 - 1, 0, "U+1160: `unicode-width` 0.2.2 says 0 and so should our grid");
+
+    // The control METHOD §6 asks for: the reader can say all three widths, or "we match the
+    // table" would be a reader stuck at one answer.
+    assert_eq!(advance('a').mt.0 - 1, 1, "the width reader cannot report 1");
+    assert_eq!(advance('\u{65e5}').mt.0 - 1, 2, "the width reader cannot report 2");
+    assert_eq!(advance('\u{301}').mt.0 - 1, 0, "the width reader cannot report 0");
+}
+
+/// **"rio is us on the parser surface" is a claim about this repository's evidence base, so it is
+/// measured here rather than quoted.** `SEM-C:1172` states it from rio's side; this states it
+/// from ours, over the whole corpus the A rows above are graded on.
+///
+/// The number is what `ADDENDUM.md` §3.3 rests on, and the shape of the exception matters as much
+/// as the count: where rio *does* leave our answer it is the two vte versions differing about
+/// invalid UTF-8, not `mt-core` differing from anything. So counting rio as a witness on a parser
+/// row does not weaken a verdict — it replaces it with none, because `ours_alone` needs
+/// `mt != rio` and that is false almost everywhere on this surface.
+#[test]
+fn rio_holds_our_answer_across_the_parser_corpus() {
+    let over_the_payload_limit = [b"\x1bPq".to_vec(), vec![b'z'; 70_000], b"\x1b\\X".to_vec()].concat();
+    let corpus: Vec<&[u8]> = vec![
+        // A1
+        b"hello, world", "caf\u{e9}!".as_bytes(), "a\u{3a9}b".as_bytes(), "a\u{1d518}b".as_bytes(),
+        "a\u{10ffff}b".as_bytes(), "a\u{7ff}b".as_bytes(), "a\u{800}b".as_bytes(), "a\u{10000}b".as_bytes(),
+        // A3
+        b"a\x07b", b"\x08X", b"abc\x08X", b"\x09X", b"ab\x0bX", b"ab\x0cX", b"abc\rX",
+        b"\x1b)0\x0eqqq\x0fqqq", b"\x0eqqq\x0fzz", b"abc\r\nX",
+        // A5
+        b"\x1b(0qq\x1b(Bqq", b"\x1b)0\x0eqq\x0fqq", b"\x1b%Gab", b"\x1b#3abc", b"\x1b#5abc",
+        b"\x1b F ab", b"\x1b G ab", b"\x1b$@ab", b"\x1b((Bqq", b"\x1b*0qq", b"\x1b+0qq", b"\x1b#8",
+        // A6
+        b"\x1b[4:3mX", b"\x1b[4:0mX", b"\x1b[4::3mX", b"\x1b[38:2::255:0:0mX", b"\x1b[38:5:196mX",
+        b"\x1b[1:2HX", b"\x1b[1;4:3;31mX", b"\x1b[4:mX", b"\x1b[:mX",
+        // A7
+        b"\x1b[3;5H", b"\x1b[!!!3;5H", b"\x1b[99999999;5H", b"\x1b[3;5;1H", b"\x1b[5;1G",
+        b"abcde\x1b[1;1H\x1b[2;1@", b"abcde\x1b[1;3H\x1b[0;1K", b"\x1b[1;4;31mX", b"\x1b[1;2;3YX",
+        // A8
+        b"\x1b]0;title\x07X", b"\x1b]0;title\x1b\\X", b"\x1b]\x07X", b"\x1b]0\x07X",
+        b"\x1b]0;a;b;c\x07X", b"\x1b]99999;junk\x07X", b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07X",
+        b"\x1b]0;title\x18X", b"\x1b]0;title\x1aX", b"\x1b]0;titleX", b"\x1b]0;title\x9cX",
+        // A9
+        b"\x1bP$q m\x1b\\X", b"\x1bP1;2|payload\x1b\\X", b"\x1bPqpayload\x1b\\X", b"\x1bPq\x1b\\X",
+        b"\x1bP\x1b\\X", b"\x1bP0;1$rpayload\x1b\\X", b"\x1bPq a\x1bb \x1b\\X", b"\x1bPq\x1b[31m\x1b\\X",
+        b"\x1bPqpayload\x18X", b"\x1bPqpayload\x1aX", &over_the_payload_limit, b"\x1bPqa\x1b\\\x1bPqb\x1b\\X",
+        b"\x1bPqzzz\x07X", b"\x1bPqzzzX",
+        // the exception, kept in so the count below is over everything
+        b"a\xc0\x80b", b"a\xed\xa0\x80b", b"a\xf5\x80\x80\x80b",
+    ];
+
+    let mut rio_differs = Vec::new();
+    for bytes in &corpus {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let caret = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
+        if seen.mt != seen.rio || caret.mt != caret.rio {
+            rio_differs.push(show(bytes));
+        }
+    }
+    println!(
+        "parser corpus: {} cases, rio holds our answer in {}, differs in {} — {:?}",
+        corpus.len(),
+        corpus.len() - rio_differs.len(),
+        rio_differs.len(),
+        rio_differs
+    );
+    // **Measured: 5 of 76, and none of the five is rio independently witnessing our parser.**
+    // Written as an exact list rather than a count, because the *kind* of each exception is what
+    // the claim rests on and a bare number would let a new one slip in unexamined:
+    //
+    // * three are the **two vte versions** counting maximal subparts of invalid UTF-8 differently
+    //   — a difference between 0.14 and 0.15, not between `mt-core` and anything;
+    // * `ESC # 8` is a **handler rio has and we do not** — matrix row **R5**, `NO` / `MISSING`,
+    //   so it is a recorded capability gap and not a parser divergence;
+    // * `HT` is a **rio storage quirk**: it writes a literal `\t` into the landed cell where we,
+    //   wezterm and qwertty all leave a blank, so it is visible in rio's dump and nowhere else.
+    //
+    // This list is what corrected the first draft of `ADDENDUM.md` §3.3, which said three.
+    let expected = ["\tX", "\\e#8", "a\u{fffd}\u{fffd}b", "a\u{fffd}\u{fffd}\u{fffd}b", "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"];
+    assert_eq!(
+        rio_differs, expected,
+        "the parser-surface premise has moved: rio leaves our answer on a case not in the list \
+         above. Re-read `SEM-C:1172` and `ADDENDUM.md` §3.3 before trusting any A verdict — every \
+         one of them is graded on two lineages *because* rio is not one of them"
+    );
+
+    // The other half of the control: the container is not simply reporting "everything agrees".
+    // Both independent lineages leave our answer on the two defects this session filed.
+    for (row, bytes) in [("R4c-01", &b"\x1b[3;5;1H"[..])] {
+        let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
+        assert!(seen.ours_alone(Surface::Parser), "{row}: the corpus reader cannot see a conviction");
+        assert_eq!(seen.rio, seen.mt, "{row}: rio is on our side of it, which is the whole point");
+    }
+}

@@ -43,6 +43,14 @@ rio-vt = { version = "0.5", default-features = false }
 # names the version it was reached against.
 alacritty_terminal = "=0.26.0"
 qwertty-term-vt = "=0.4.0"
+# **The width table `mt-core` declares, pinned to the same version it resolves.** Added by
+# session R4c for row B13, whose whole question is *version skew between engines* — so the
+# verdict has to be able to say what our own table answers, not only what our grid does.
+# `mt-core` pins this crate; the other three engines do not use it at all (`Cargo.lock`:
+# rio carries `rio-grapheme-width` + `rio-unicode`, wezterm `finl_unicode`, and the ghostty
+# lineage its own generated tables), which is what makes a width disagreement a table
+# question before it is a code question.
+unicode-width = "=0.2.2"
 # `wezterm-term` is not published to crates.io, so it comes from git — pinned to a
 # revision, never a branch. A witness that moves under you cannot be cited: the verdicts in
 # `oracle-divergences.md` name the engine version they were reached against.
