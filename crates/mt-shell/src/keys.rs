@@ -108,6 +108,37 @@ pub mod vk {
     pub const GRAVE: u16 = 0x32;
 }
 
+/// The kitty keyboard protocol's flag bits, on the encoding side of the seam.
+///
+/// The same five values `mt_core::term::kitty` parses, written out again rather than
+/// imported: these are wire constants from the protocol, and the two crates agree because
+/// each is pinned to the protocol's numbers by its own test, not because one borrows the
+/// other's type. `mt-shell` is outside the oracle workspace, so nothing differential can
+/// witness this file — see `INBOX-R7-02a.md` on what guards it instead.
+pub mod kitty {
+    /// `Esc` and every `ctrl`/`alt` combination come back as `CSI … u`.
+    pub const DISAMBIGUATE: u8 = 1;
+    /// Every key becomes an escape sequence, text keys included.
+    pub const REPORT_ALL_AS_ESCAPE: u8 = 8;
+    /// The text the key would have produced rides along after the modifiers.
+    pub const REPORT_ASSOCIATED_TEXT: u8 = 16;
+}
+
+/// What the terminal's keyboard modes ask this encoder to do.
+///
+/// Zero in both fields is the state every program that never spoke either protocol sees,
+/// and it is what [`encode_with_modes`] passes — which is why the legacy path below is
+/// unreachable-by-construction from a program that did not ask for something else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyboardProtocol {
+    /// The kitty flag stack's top level, as `mt_core::term::KeyboardProtocol::kitty_flags`
+    /// reports it.
+    pub kitty_flags: u8,
+    /// xterm's `modifyOtherKeys` level: 0 off, 1 all but the well-known keys, 2 every
+    /// modified key.
+    pub modify_other_keys: u8,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub control: bool,
@@ -168,11 +199,46 @@ pub fn encode_with_modes(
     application_keypad: bool,
     newline_mode: bool,
 ) -> Option<Vec<u8>> {
+    encode_with_keyboard(
+        key_code,
+        chars,
+        mods,
+        application_cursor,
+        application_keypad,
+        newline_mode,
+        KeyboardProtocol::default(),
+    )
+}
+
+/// As [`encode_with_modes`], with the keyboard protocol a program has turned on.
+///
+/// The two protocols are one decision and not two, which is why they share an entry
+/// point: kitty's flag stack and xterm's `modifyOtherKeys` answer the same question — how
+/// does a key that has no unambiguous legacy encoding reach the program — and a terminal
+/// that has both must not run them at once. Kitty wins where both are on, which is what
+/// the flag stack being the newer and more specific request means.
+///
+/// **`keyboard` at its default leaves this function byte-identical to the legacy path**,
+/// because it *is* the legacy path: `keyboard_protocol_sequence` returns `None` and
+/// nothing below it was touched.
+pub fn encode_with_keyboard(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    application_cursor: bool,
+    application_keypad: bool,
+    newline_mode: bool,
+    keyboard: KeyboardProtocol,
+) -> Option<Vec<u8>> {
     if let Some(sequence) = command_editing_sequence(key_code, mods) {
         return Some(sequence);
     }
     if mods.command {
         return None;
+    }
+
+    if let Some(sequence) = keyboard_protocol_sequence(key_code, chars, mods, keyboard) {
+        return Some(sequence);
     }
 
     if let Some(sequence) = named_key_sequence(
@@ -205,6 +271,178 @@ pub fn encode_with_modes(
     }
 
     (!out.is_empty()).then_some(out)
+}
+
+/// The bytes one of the two keyboard protocols asks for, or `None` to encode this key the
+/// way every program that never asked has always seen it.
+fn keyboard_protocol_sequence(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    keyboard: KeyboardProtocol,
+) -> Option<Vec<u8>> {
+    if keyboard.kitty_flags != 0 {
+        kitty_sequence(key_code, chars, mods, keyboard.kitty_flags)
+    } else if keyboard.modify_other_keys != 0 {
+        modify_other_keys_sequence(key_code, chars, mods, keyboard.modify_other_keys)
+    } else {
+        None
+    }
+}
+
+/// The CSI-u codepoint of the four keys whose legacy encoding is a bare control byte, and
+/// which are therefore the ones the protocol exists to disambiguate.
+fn kitty_control_key(key_code: u16) -> Option<u32> {
+    Some(match key_code {
+        vk::ESCAPE => 27,
+        vk::RETURN | vk::KEYPAD_ENTER => 13,
+        vk::TAB => 9,
+        vk::DELETE => 127,
+        _ => return None,
+    })
+}
+
+/// One key under the kitty keyboard protocol.
+///
+/// `None` means "the legacy bytes are already right", and that is the common answer: the
+/// protocol's own rule is that a key which already has an unambiguous encoding keeps it
+/// unless `REPORT_ALL_AS_ESCAPE` says otherwise. So a program that turns on
+/// `DISAMBIGUATE` alone still sees `\r`, `\t`, `\x1b[A` and plain text exactly as it does
+/// today, and only the ambiguous cases move.
+fn kitty_sequence(key_code: u16, chars: &str, mods: Modifiers, flags: u8) -> Option<Vec<u8>> {
+    let report_all = flags & kitty::REPORT_ALL_AS_ESCAPE != 0;
+    let disambiguate = flags & kitty::DISAMBIGUATE != 0;
+    let modified = xterm_modifier(mods);
+    let modifier = modified.unwrap_or(1);
+
+    if let Some(codepoint) = kitty_control_key(key_code) {
+        // Escape is the one key that moves even unmodified: telling `ESC` apart from the
+        // first byte of a sequence is the entire point of `DISAMBIGUATE`, and wezterm
+        // says so in the same words at `wezterm-input-types/src/lib.rs:1727-1731`.
+        let always = report_all || (disambiguate && key_code == vk::ESCAPE);
+        if always || modified.is_some() {
+            return Some(csi_u(codepoint, modifier, None));
+        }
+        return None;
+    }
+
+    if is_editing_key(key_code) {
+        // Named keys already encode unambiguously and keep their bytes — including the
+        // modified forms `csi_key` builds. The exception is this terminal's own Option
+        // word-motion overrides: `⌥←` sends `ESC b` for the shell's benefit, and a
+        // program that asked for the true key event is entitled to the true key event.
+        if option_only(mods) {
+            return match key_code {
+                vk::LEFT => Some(b"\x1b[1;3D".to_vec()),
+                vk::RIGHT => Some(b"\x1b[1;3C".to_vec()),
+                vk::FORWARD_DELETE => Some(b"\x1b[3;3~".to_vec()),
+                _ => None,
+            };
+        }
+        return None;
+    }
+
+    // A text key. `chars` is `charactersIgnoringModifiers`, so it is the shifted glyph;
+    // the protocol wants the *unshifted* key as the code, which is what the alternate-key
+    // flag would report the shifted one beside — and that flag is one of the two this
+    // terminal declines (`mt_core::term::kitty::SUPPORTED`).
+    let mut characters = chars.chars();
+    let character = characters.next()?;
+    if characters.next().is_some() {
+        // A composed sequence from an input method is not a key event and has no
+        // codepoint to report; it goes through as the text it is.
+        return None;
+    }
+    if !(report_all || (disambiguate && (mods.control || mods.option))) {
+        return None;
+    }
+    let text = (flags & kitty::REPORT_ASSOCIATED_TEXT != 0).then_some(character);
+    Some(csi_u(us_layout_unshift(character) as u32, modifier, text))
+}
+
+/// `CSI unicode-key ; modifiers [; text] u` — the protocol's one general form.
+fn csi_u(codepoint: u32, modifier: u8, text: Option<char>) -> Vec<u8> {
+    match text {
+        Some(character) => {
+            format!("\x1b[{codepoint};{modifier};{}u", character as u32).into_bytes()
+        }
+        None => format!("\x1b[{codepoint};{modifier}u").into_bytes(),
+    }
+}
+
+/// One key under xterm's `modifyOtherKeys`, which is the same question kitty's
+/// `DISAMBIGUATE` asks and a different answer on the wire: `CSI 27 ; modifiers ;
+/// codepoint ~` rather than `CSI codepoint ; modifiers u`. One decision point, two
+/// emitters — which is exactly wezterm's shape, where both come out of `csi_u_encode`
+/// (`termwiz/src/input.rs:585-618`).
+///
+/// Level 1 leaves the well-known control keys alone and level 2 does not
+/// (`termwiz/src/input.rs:597-605`), which is the whole difference between the two: a
+/// program at level 1 still gets `0x03` for `Ctrl-C`, and one at level 2 has said it can
+/// take `CSI 27 ; 5 ; 99 ~` for it.
+fn modify_other_keys_sequence(
+    key_code: u16,
+    chars: &str,
+    mods: Modifiers,
+    level: u8,
+) -> Option<Vec<u8>> {
+    // Named keys keep their own encodings: the resource is `modifyOtherKeys`, and a
+    // cursor key is not an other key — xterm gives those `modifyCursorKeys`, which this
+    // terminal does not vary.
+    if is_editing_key(key_code) || !mods.control {
+        return None;
+    }
+    let mut characters = chars.chars();
+    let character = characters.next()?;
+    if characters.next().is_some() {
+        return None;
+    }
+    if level < 2 && matches!(character, 'c' | 'd') {
+        return None;
+    }
+    let modifier = xterm_modifier(mods)?;
+    Some(format!("\x1b[27;{modifier};{}~", character as u32).into_bytes())
+}
+
+/// The unshifted key behind a shifted glyph, on a US layout.
+///
+/// The protocol reports the key, not the glyph: `ctrl+shift+a` is key `a` with two
+/// modifiers, not key `A`. macOS hands this encoder `charactersIgnoringModifiers`, which
+/// already drops Control and Option but keeps Shift, so this is the one step left. The
+/// table is wezterm's (`wezterm-input-types/src/lib.rs:2199-2229`) and the fallback is
+/// the same: a character with no single-char lowercase — every non-Latin layout — is its
+/// own key.
+fn us_layout_unshift(character: char) -> char {
+    match character {
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '~' => '`',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        other => {
+            let mut lowered = other.to_lowercase();
+            match (lowered.next(), lowered.next()) {
+                (Some(single), None) => single,
+                _ => other,
+            }
+        }
+    }
 }
 
 fn command_editing_sequence(key_code: u16, mods: Modifiers) -> Option<Vec<u8>> {
@@ -814,5 +1052,284 @@ mod tests {
         for code in f16_to_f20_keycodes() {
             assert!(is_editing_key(*code), "keycode {code} (F16-F20) must route to keys::encode, not IME");
         }
+    }
+
+    // --- The kitty keyboard protocol (M7) and xterm modifyOtherKeys (M8) ---
+    //
+    // This is the encoding half of the seam, and nothing differential can witness it:
+    // `mt-shell` is outside the oracle workspace, so these guards are written against the
+    // protocol document and against wezterm's encoder, cited line by line in the module
+    // above. The flag stack that turns them on is `mt-core`'s and is guarded there.
+
+    fn kitty(flags: u8) -> KeyboardProtocol {
+        KeyboardProtocol {
+            kitty_flags: flags,
+            modify_other_keys: 0,
+        }
+    }
+
+    fn kitty_encode(key_code: u16, chars: &str, mods: Modifiers, flags: u8) -> Vec<u8> {
+        encode_with_keyboard(key_code, chars, mods, false, false, false, kitty(flags))
+            .unwrap_or_default()
+    }
+
+    /// **The fallback, and it is the load-bearing guard of the pair.** Every program that
+    /// never sends a keyboard-protocol sequence must see the bytes it saw before, and the
+    /// literals here are what it saw: the assertion reddens if the protocol path ever
+    /// takes a key it was not asked to take.
+    #[test]
+    fn a_program_that_never_asks_for_a_keyboard_protocol_sees_the_same_bytes() {
+        let none = KeyboardProtocol::default();
+        let cases: &[(u16, &str, Modifiers, &[u8])] = &[
+            (0, "a", plain(), b"a"),
+            (0, "a", ctrl(), &[0x01]),
+            (0, "b", modified(false, true, false, false), b"\x1bb"),
+            (vk::ESCAPE, "\x1b", plain(), b"\x1b"),
+            (vk::ESCAPE, "\x1b", ctrl(), b"\x1b"),
+            (vk::RETURN, "\r", plain(), b"\r"),
+            (vk::RETURN, "\r", ctrl(), b"\r"),
+            (vk::TAB, "\t", plain(), b"\t"),
+            (vk::TAB, "\t", modified(true, false, false, false), b"\x1b[Z"),
+            (vk::DELETE, "\u{8}", plain(), b"\x7f"),
+            (vk::DELETE, "\u{8}", modified(false, true, false, false), b"\x1b\x7f"),
+            (vk::UP, "", plain(), b"\x1b[A"),
+            (vk::UP, "", modified(false, false, true, false), b"\x1b[1;5A"),
+            (vk::LEFT, "", modified(false, true, false, false), b"\x1bb"),
+            (vk::RIGHT, "", modified(false, true, false, false), b"\x1bf"),
+            (vk::FORWARD_DELETE, "", modified(false, true, false, false), b"\x1bd"),
+            (vk::F1, "", plain(), b"\x1bOP"),
+            (vk::F5, "", modified(true, false, false, false), b"\x1b[15;2~"),
+            (vk::PAGE_UP, "", plain(), b"\x1b[5~"),
+        ];
+        for &(key_code, chars, mods, expected) in cases {
+            assert_eq!(
+                encode_with_keyboard(key_code, chars, mods, false, false, false, none)
+                    .as_deref(),
+                Some(expected),
+                "keycode {key_code:#x} with no keyboard protocol"
+            );
+            assert_eq!(
+                encode_with_keyboard(key_code, chars, mods, false, false, false, none),
+                encode_with_modes(key_code, chars, mods, false, false, false),
+                "the two entry points cannot diverge for keycode {key_code:#x}"
+            );
+        }
+    }
+
+    /// `DISAMBIGUATE` alone, which is the flag every one of the named consumers actually
+    /// sets. Only the ambiguous keys move; everything else is the fallback above.
+    #[test]
+    fn kitty_disambiguation_moves_only_the_keys_that_were_ambiguous() {
+        let d = kitty::DISAMBIGUATE;
+        // Escape is the reason the flag exists, and it moves even unmodified.
+        assert_eq!(kitty_encode(vk::ESCAPE, "\x1b", plain(), d), b"\x1b[27;1u");
+        assert_eq!(kitty_encode(vk::ESCAPE, "\x1b", ctrl(), d), b"\x1b[27;5u");
+        // A control combination is a key with a modifier, not a C0 byte.
+        assert_eq!(kitty_encode(0, "a", ctrl(), d), b"\x1b[97;5u");
+        assert_eq!(
+            kitty_encode(0, "b", modified(false, true, false, false), d),
+            b"\x1b[98;3u"
+        );
+        // Everything with an unambiguous legacy encoding keeps it.
+        assert_eq!(kitty_encode(0, "a", plain(), d), b"a");
+        assert_eq!(kitty_encode(0, "A", modified(true, false, false, false), d), b"A");
+        assert_eq!(kitty_encode(vk::UP, "", plain(), d), b"\x1b[A");
+        assert_eq!(
+            kitty_encode(vk::UP, "", modified(false, false, true, false), d),
+            b"\x1b[1;5A"
+        );
+        assert_eq!(kitty_encode(vk::RETURN, "\r", plain(), d), b"\r");
+        assert_eq!(kitty_encode(vk::TAB, "\t", plain(), d), b"\t");
+        assert_eq!(kitty_encode(vk::DELETE, "\u{8}", plain(), d), b"\x7f");
+        // The modified forms of those four are what the protocol adds.
+        assert_eq!(kitty_encode(vk::RETURN, "\r", ctrl(), d), b"\x1b[13;5u");
+        assert_eq!(
+            kitty_encode(vk::TAB, "\t", modified(true, false, false, false), d),
+            b"\x1b[9;2u"
+        );
+        assert_eq!(kitty_encode(vk::DELETE, "\u{8}", ctrl(), d), b"\x1b[127;5u");
+    }
+
+    /// This terminal's own Option word-motion overrides give way to the true key event,
+    /// and only while a program is asking for one. `⌥←` is `ESC b` for a shell and
+    /// `CSI 1;3D` for an editor that turned the protocol on; the fallback guard above
+    /// pins the first half.
+    #[test]
+    fn kitty_reporting_replaces_the_option_word_motion_overrides() {
+        let d = kitty::DISAMBIGUATE;
+        let option = modified(false, true, false, false);
+        assert_eq!(kitty_encode(vk::LEFT, "", option, d), b"\x1b[1;3D");
+        assert_eq!(kitty_encode(vk::RIGHT, "", option, d), b"\x1b[1;3C");
+        assert_eq!(kitty_encode(vk::FORWARD_DELETE, "", option, d), b"\x1b[3;3~");
+        assert_eq!(kitty_encode(vk::DELETE, "\u{8}", option, d), b"\x1b[127;3u");
+    }
+
+    /// The key is reported, not the glyph on it: `ctrl+shift+2` is key `2` with two
+    /// modifiers, which is what `us_layout_unshift` is for.
+    #[test]
+    fn kitty_reports_the_unshifted_key_behind_a_shifted_glyph() {
+        let d = kitty::DISAMBIGUATE;
+        let ctrl_shift = modified(true, false, true, false);
+        assert_eq!(kitty_encode(0, "A", ctrl_shift, d), b"\x1b[97;6u");
+        assert_eq!(kitty_encode(0, "@", ctrl_shift, d), b"\x1b[50;6u");
+        assert_eq!(kitty_encode(0, "?", ctrl_shift, d), b"\x1b[47;6u");
+        // A layout with no single-character lowercase is its own key.
+        assert_eq!(kitty_encode(0, "ф", ctrl(), d), "\x1b[1092;5u".as_bytes());
+    }
+
+    /// **`REPORT_ALL_AS_ESCAPE` is encoded here and not offered by the terminal.** An
+    /// unmodified text key never reaches this function in the running app — AppKit routes
+    /// it to the input method and `view.rs`'s `insertText:` writes it to the pty itself —
+    /// so `mt_core::term::kitty::SUPPORTED` masks the bit out rather than promise
+    /// `CSI 97;1u` for `a` and deliver `a`. This guard holds the encoder to the protocol
+    /// for the day the route exists (`INBOX-R7-02a.md`, `R7-02a-02`); it is not evidence
+    /// that a program can turn the bit on.
+    #[test]
+    fn kitty_report_all_keys_escapes_the_plain_text_keys_too() {
+        let all = kitty::DISAMBIGUATE | kitty::REPORT_ALL_AS_ESCAPE;
+        assert_eq!(kitty_encode(0, "a", plain(), all), b"\x1b[97;1u");
+        assert_eq!(kitty_encode(vk::RETURN, "\r", plain(), all), b"\x1b[13;1u");
+        assert_eq!(kitty_encode(vk::TAB, "\t", plain(), all), b"\x1b[9;1u");
+        assert_eq!(kitty_encode(vk::ESCAPE, "\x1b", plain(), all), b"\x1b[27;1u");
+        // Named keys are already escape sequences and keep the ones they had.
+        assert_eq!(kitty_encode(vk::UP, "", plain(), all), b"\x1b[A");
+    }
+
+    #[test]
+    fn kitty_associated_text_rides_after_the_modifiers() {
+        // The reachable half first: a control combination does arrive here, and this is
+        // what `REPORT_ASSOCIATED_TEXT` adds to it.
+        let reachable = kitty::DISAMBIGUATE | kitty::REPORT_ASSOCIATED_TEXT;
+        assert_eq!(kitty_encode(0, "a", ctrl(), reachable), b"\x1b[97;5;97u");
+        // The rest of this test is under `REPORT_ALL_AS_ESCAPE`, which the terminal masks
+        // out — see the guard above for why it is still worth encoding correctly.
+        let flags = kitty::DISAMBIGUATE
+            | kitty::REPORT_ALL_AS_ESCAPE
+            | kitty::REPORT_ASSOCIATED_TEXT;
+        assert_eq!(kitty_encode(0, "a", plain(), flags), b"\x1b[97;1;97u");
+        assert_eq!(
+            kitty_encode(0, "A", modified(true, false, false, false), flags),
+            b"\x1b[97;2;65u",
+            "the key is unshifted, the text it produced is not"
+        );
+        // A key that produces no text reports none rather than an empty field.
+        assert_eq!(kitty_encode(vk::RETURN, "\r", plain(), flags), b"\x1b[13;1u");
+    }
+
+    /// An input method's composed output is not a key event and has no codepoint to
+    /// report; it goes through as the text it is, under every flag.
+    #[test]
+    fn kitty_leaves_composed_input_alone() {
+        let flags = kitty::DISAMBIGUATE | kitty::REPORT_ALL_AS_ESCAPE;
+        assert_eq!(kitty_encode(0, "日本", plain(), flags), "日本".as_bytes());
+    }
+
+    fn other_keys(level: u8) -> KeyboardProtocol {
+        KeyboardProtocol {
+            kitty_flags: 0,
+            modify_other_keys: level,
+        }
+    }
+
+    fn other_keys_encode(key_code: u16, chars: &str, mods: Modifiers, level: u8) -> Vec<u8> {
+        encode_with_keyboard(key_code, chars, mods, false, false, false, other_keys(level))
+            .unwrap_or_default()
+    }
+
+    /// `modifyOtherKeys` is kitty's question with a different answer on the wire —
+    /// `CSI 27 ; modifiers ; codepoint ~`, the form wezterm emits at
+    /// `termwiz/src/input.rs:601-604`.
+    #[test]
+    fn modify_other_keys_reports_a_modified_key_as_csi_27() {
+        assert_eq!(other_keys_encode(0, "a", ctrl(), 2), b"\x1b[27;5;97~");
+        assert_eq!(
+            other_keys_encode(0, "a", modified(true, false, true, false), 2),
+            b"\x1b[27;6;97~"
+        );
+        // Unmodified and Option-only keys are not "other keys" and do not move.
+        assert_eq!(other_keys_encode(0, "a", plain(), 2), b"a");
+        assert_eq!(
+            other_keys_encode(0, "b", modified(false, true, false, false), 2),
+            b"\x1bb"
+        );
+        // Nor do the named keys: xterm gives those `modifyCursorKeys` and
+        // `modifyFunctionKeys`, two resources this terminal does not vary.
+        assert_eq!(other_keys_encode(vk::UP, "", ctrl(), 2), b"\x1b[1;5A");
+        assert_eq!(other_keys_encode(vk::RETURN, "\r", ctrl(), 2), b"\r");
+        assert_eq!(other_keys_encode(vk::DELETE, "\u{8}", ctrl(), 2), b"\x08");
+    }
+
+    /// The one difference between the two levels, and it is the difference that matters
+    /// to a shell: at level 1 `Ctrl-C` is still `0x03`. wezterm excludes the same
+    /// well-known keys at the same level (`termwiz/src/input.rs:597-600`).
+    #[test]
+    fn modify_other_keys_level_one_leaves_the_well_known_control_keys_alone() {
+        assert_eq!(other_keys_encode(0, "c", ctrl(), 1), &[0x03]);
+        assert_eq!(other_keys_encode(0, "d", ctrl(), 1), &[0x04]);
+        assert_eq!(other_keys_encode(0, "a", ctrl(), 1), b"\x1b[27;5;97~");
+        assert_eq!(other_keys_encode(0, "c", ctrl(), 2), b"\x1b[27;5;99~");
+        assert_eq!(other_keys_encode(0, "d", ctrl(), 2), b"\x1b[27;5;100~");
+    }
+
+    /// The two protocols are one decision, so a terminal holding both must not run both.
+    /// Kitty is the newer and more specific request and wins.
+    #[test]
+    fn the_kitty_protocol_takes_precedence_over_modify_other_keys() {
+        let both = KeyboardProtocol {
+            kitty_flags: kitty::DISAMBIGUATE,
+            modify_other_keys: 2,
+        };
+        assert_eq!(
+            encode_with_keyboard(0, "a", ctrl(), false, false, false, both).unwrap(),
+            b"\x1b[97;5u"
+        );
+    }
+
+    /// Neither protocol is the child's business until the window has decided the key is
+    /// not the app's: `⌘C` must stay unsent and the four macOS editing gestures must stay
+    /// exactly what they were, under every flag combination.
+    #[test]
+    fn a_keyboard_protocol_does_not_take_the_command_key_from_the_window() {
+        let flags = [
+            KeyboardProtocol::default(),
+            kitty(kitty::DISAMBIGUATE | kitty::REPORT_ALL_AS_ESCAPE),
+            other_keys(2),
+        ];
+        for keyboard in flags {
+            let cmd = modified(false, false, false, true);
+            assert_eq!(
+                encode_with_keyboard(0, "c", cmd, false, false, false, keyboard),
+                None,
+                "⌘C is the window's"
+            );
+            assert_eq!(
+                encode_with_keyboard(vk::LEFT, "", cmd, false, false, false, keyboard)
+                    .as_deref(),
+                Some(&[0x01u8][..]),
+                "⌘← is still beginning-of-line"
+            );
+            assert_eq!(
+                encode_with_keyboard(
+                    vk::LEFT,
+                    "",
+                    modified(false, true, false, true),
+                    false,
+                    false,
+                    false,
+                    keyboard
+                ),
+                None,
+                "⌘⌥← still moves the keyboard between panes and sends nothing"
+            );
+        }
+    }
+
+    /// The wire values of the flag bits are the protocol's, and both crates are pinned to
+    /// them independently — this is the mt-shell half, `mt_core::term::kitty` the other.
+    #[test]
+    fn the_kitty_flag_bits_are_the_protocol_s_own_numbers() {
+        assert_eq!(kitty::DISAMBIGUATE, 1);
+        assert_eq!(kitty::REPORT_ALL_AS_ESCAPE, 8);
+        assert_eq!(kitty::REPORT_ASSOCIATED_TEXT, 16);
     }
 }
