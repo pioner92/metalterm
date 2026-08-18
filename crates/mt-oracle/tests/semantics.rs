@@ -8633,6 +8633,59 @@ fn mark_ladder(second_line: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// **The resize path had no witness reading at all until `R3g`** — `r3e01_…` above measures
+/// the *scroll* into history, and `R3f-04` was the discovery that the two paths in our own
+/// engine answered the same settled question differently. This is the reading the rewrap side
+/// never had, and it was cheap: all three engines' `resize` calls already stand in this file
+/// (`o5_f6_…`), and the three history readers are the ones `r3e01_…` uses.
+///
+/// **Positive control, run rather than assumed** (METHOD §6): with `reflow.rs`'s mark
+/// dimension removed this same reader answers `mt "X"` against `rio "X \u{301}"` and
+/// `wez "X \u{301}"` — so it is not stuck at agreement, and the 3-0 below is a measurement.
+/// Before the fix: 2 lineages against us. After: all three.
+#[test]
+fn r3g_a_marked_trailing_space_survives_a_resize_into_scrollback() {
+    // Six rows that fit the screen exactly, so nothing scrolls: the only thing that puts a
+    // line into history here is the shrink, which is the rewrap path `R3f-04` is about.
+    let bytes = b"L01\r\nX \xcc\x81\r\nL03\r\nL04\r\nL05\r\nL06";
+
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    mine.resize(SWEEP_COLS, 2);
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    rio.resize(Size { cols: SWEEP_COLS as usize, rows: 2 });
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    wez.resize(TerminalSize { rows: 2, cols: SWEEP_COLS as usize, pixel_width: 0, pixel_height: 0, dpi: 0 });
+
+    let row = |rows: &Vec<Vec<String>>| {
+        rows.get(1).map(|r| r.concat().trim_end().to_string()).unwrap_or_default()
+    };
+    let mt = row(&our_history_text_of(&mine, SWEEP_COLS));
+    let rio = row(&rio_history_of(&rio, SWEEP_COLS));
+    let wez = row(&wez_history_of(&mut wez, SWEEP_COLS));
+    println!("R3g marked trailing space through a resize: mt {mt:?} · rio {rio:?} · wez {wez:?} · gh None");
+
+    assert_eq!(
+        rio, wez,
+        "the two witnesses no longer agree about a marked trailing space across a resize — \
+         this row's consensus is gone and the verdict must be re-taken: rio {rio:?} wez {wez:?}"
+    );
+    assert!(
+        rio.contains('\u{301}'),
+        "both witnesses have stopped keeping the mark through a rewrap — the direction of this \
+         fix rested on them keeping it: {rio:?}"
+    );
+    assert_eq!(
+        mt, rio,
+        "the rewrap dropped the marked trailing space again — `R3f-04`. The extent is computed \
+         in `reflow::rewrap`, not in `trim_trailing`, and only the mark dimension belongs there"
+    );
+}
+
 #[test]
 #[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
 fn probe_a_combining_mark_in_scrollback() {
