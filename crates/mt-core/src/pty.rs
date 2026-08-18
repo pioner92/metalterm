@@ -1950,44 +1950,48 @@ mod tests {
 
     /// The same contract as zsh's, driven through whichever shell is on the machine.
     ///
-    /// `SHELL` is what `Pty::spawn` reads, so the only way to exercise bash or fish here
-    /// is to set it — and to put it back, because the other tests in this file spawn real
-    /// shells too. Skipped when the shell is not installed rather than failed: this is a
-    /// statement about our snippet, not about the developer's machine.
+    /// The shell is **named**, through the same `spawn_shell` the failing-exec tests above
+    /// use, and `$SHELL` is left alone. Setting it here is what the first version did, and
+    /// the restore-afterwards it was careful about does not help: `$SHELL` is process-wide
+    /// and `cargo test` runs this module in parallel threads, so for as long as this test
+    /// held the variable at bash, **every zsh test spawning beside it got bash too**. Each
+    /// of those guards itself with `$SHELL == zsh` and then lets `Pty::spawn` read the
+    /// variable a second time, which is where the two answers came apart.
+    ///
+    /// That is not hypothetical — it is what made
+    /// `a_history_suffix_does_not_survive_into_the_next_prompt` fail about half of all gate
+    /// runs and 8 of 8 whole-module runs: it drove a bash, which has no ZLE, and spent two
+    /// ten-second timeouts waiting for a buffer report only zsh's line editor sends. Its
+    /// own assertion then blamed the setup. Skipped when the shell is not installed rather
+    /// than failed: this is a statement about our snippet, not about the developer's
+    /// machine.
     fn integration_speaks_osc_133(shell: &str) {
         if !std::path::Path::new(shell).exists() {
             eprintln!("no {shell}; skipping");
             return;
         }
-        // SAFETY: single-threaded test, and the value is restored before returning.
-        let previous = std::env::var_os("SHELL");
-        unsafe { std::env::set_var("SHELL", shell) };
-        let result = std::panic::catch_unwind(|| {
-            let pty = Pty::spawn(size()).expect("could not spawn a pty");
-            let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
-            assert!(
-                prompt.contains("\x1b]133;A\x07") && prompt.contains("\x1b]133;B\x07"),
-                "{shell}: initial prompt omitted OSC 133 A/B; got:\n{prompt}"
-            );
-            pty.write(b"false\r").unwrap();
-            let command = read_until(&pty, "\x1b]133;D;1\x07", Duration::from_secs(10));
-            assert!(
-                command.contains("\x1b]133;C\x07"),
-                "{shell}: command start omitted OSC 133 C; got:\n{command}"
-            );
-            assert!(
-                command.contains("\x1b]133;D;1\x07"),
-                "{shell}: command completion omitted its status; got:\n{command}"
-            );
-        });
-        match previous {
-            // SAFETY: as above.
-            Some(value) => unsafe { std::env::set_var("SHELL", value) },
-            None => unsafe { std::env::remove_var("SHELL") },
-        }
-        if let Err(payload) = result {
-            std::panic::resume_unwind(payload);
-        }
+        let pty = Pty::spawn_shell(
+            size(),
+            default_theme(),
+            None,
+            std::ffi::OsStr::new(shell),
+        )
+        .expect("could not spawn a pty");
+        let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
+        assert!(
+            prompt.contains("\x1b]133;A\x07") && prompt.contains("\x1b]133;B\x07"),
+            "{shell}: initial prompt omitted OSC 133 A/B; got:\n{prompt}"
+        );
+        pty.write(b"false\r").unwrap();
+        let command = read_until(&pty, "\x1b]133;D;1\x07", Duration::from_secs(10));
+        assert!(
+            command.contains("\x1b]133;C\x07"),
+            "{shell}: command start omitted OSC 133 C; got:\n{command}"
+        );
+        assert!(
+            command.contains("\x1b]133;D;1\x07"),
+            "{shell}: command completion omitted its status; got:\n{command}"
+        );
     }
 
     /// Passes against the machine's real `/bin/bash`, which on macOS is 3.2.57.
