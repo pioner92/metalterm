@@ -47,15 +47,27 @@
 //! | whole stream | **10.3 MB/s** | **63.3 MB/s** |
 //!
 //! A line feed cost **~3.7 µs** because a full-screen scroll moved the grid: 49 rows x 200
-//! cells x 20 B = 196 KB per feed, 4.9 GB over the corpus. `bare copy` below is the control
+//! cells x 16 B = 157 KB per feed, 3.92 GB over the corpus. `bare copy` below is the control
 //! that said this was the move and not some per-cell pass hiding behind it — a plain
 //! `copy_within` on that exact shape cost 3147 ns against the real scroll's 3721, so 85% of
-//! a scroll was already the irreducible `memmove` at ~62 GB/s. Tuning it could not help; only
-//! not moving the cells could, which is the row ring in `screen.rs` (`row_base`). The control
-//! is kept because it is still the thing that says the scroll is no longer paying for a move:
-//! a feed is now 328 ns against a bare copy's 3300. **Both figures, and the `20 B` above, are
-//! the control's shape rather than the cell's** — see the note on `size_of::<CellShape>()`
-//! below, and R2-05 for the figures re-measured on today's tree (backlog R0x-04).
+//! a scroll was already the irreducible `memmove` at ~62 GB/s. (Those two are the original
+//! pre-row-ring readings and were taken with the control a field too wide; they are left as
+//! the historical record they are, not re-derived.) Tuning it could not help; only not
+//! moving the cells could, which is the row ring in `screen.rs` (`row_base`). The control is
+//! kept because it is still the thing that says the scroll is no longer paying for a move:
+//! **a feed is 343 ns against a bare copy's 2255** — best of 6, release, M3 Max, re-measured
+//! by R1d on today's tree together with the shape fix below.
+//!
+//! **What those two numbers replaced, and why they are not comparable to it.** They read
+//! `328` and `3300`, taken when `CellShape` still carried `birth_ms` and moved 20 B a cell.
+//! Measured back to back against this same tree (METHOD §7, `git stash`, N = 6): with the old
+//! 20 B control the bare copy is **3109 ns**, with the corrected 16 B control **2255 ns**. So
+//! the drop from 3300 is two effects and the row separates them — ~6% of machine drift, and
+//! ~27% of the control no longer moving a field the cell had already given up. The feed
+//! itself is untouched by either (334 ns against the old control, 343 against the new: the
+//! control does not measure the scroll, it bounds it), and the bandwidth the line prints
+//! stays ~63–65 GB/s across both widths, which is the check that the arithmetic and the
+//! `memmove` still agree.
 //!
 //! Blanking the row the scroll exposes then became the cost, at ~2.7 ns per column, and that
 //! is the whole-row fast path in `erase_cells_inner`. Printing was then what was left, and
@@ -83,6 +95,10 @@ const ROWS: u16 = 50;
 const LINES: usize = 20_000;
 const CHUNK: usize = 64 * 1024;
 const RUNS: u32 = 5;
+/// `size_of::<screen::Cell>()`. Named because it is read in two places — the control's own
+/// shape assert and the bandwidth line — and it was the second of those that let the
+/// control drift a whole field away from the cell without anything going red (R2y-02).
+const CELL_BYTES: usize = 16;
 
 /// Cargo runs the tests in one binary in parallel, and two benchmarks sharing the cores
 /// report each other's contention as their own cost. Held for the whole of each test.
@@ -350,7 +366,9 @@ fn where_the_time_goes() {
         "  bare copy_within control: {:5.1} ms  = {:6.0} ns each, {:.0} GB/s of the {:.0} ns scroll",
         bare * 1e3,
         bare / feed_count as f64 * 1e9,
-        (usize::from(ROWS) - 1) as f64 * f64::from(COLS) * 20.0 * feed_count as f64 / bare / 1e9,
+        (usize::from(ROWS) - 1) as f64 * f64::from(COLS) * CELL_BYTES as f64 * feed_count as f64
+            / bare
+            / 1e9,
         feeds_only / feed_count as f64 * 1e9
     );
 
@@ -539,8 +557,8 @@ fn strip_controls(stream: &[u8]) -> Vec<u8> {
 ///
 /// The control that separates "the scroll is a `memmove`" from "the scroll has a per-cell
 /// pass in it". Both are linear in the column count, so the width sweep alone cannot tell
-/// them apart; this can. The stand-in cell must stay 20 bytes like the real one — a `repr(C)`
-/// here pads to 24 and overstates the move by a fifth.
+/// them apart; this can. The stand-in must carry the real cell's fields — a `repr(C)` here
+/// pads and overstates the move.
 fn bare_scroll_cost(feed_count: usize) -> f64 {
     // Never read: only its size and its move cost are the point.
     #[derive(Clone, Copy)]
@@ -550,26 +568,26 @@ fn bare_scroll_cost(feed_count: usize) -> f64 {
         fg: u32,
         bg: u32,
         flags: u16,
-        birth_ms: u32,
         ext: u8,
         written: bool,
     }
-    // **This shape has drifted from `Cell` and the message below understates it.** It
-    // carries a `birth_ms: u32` that `screen::Cell` (`screen.rs:311`) no longer has, so the
-    // two field lists differ and 20 is not the cell's width. Left as it stands because
-    // R0x-04 is comments only and changing the number changes what the control measures;
-    // the direction and size of the divergence want measuring, and are filed rather than
-    // guessed at here (SCR-07, backlog R0x-04).
+    // Field-for-field `screen::Cell` (`screen.rs:315`). It carried a sixth field,
+    // `birth_ms: u32`, for as long as the cell did; D3 moved that out to `Screen::birth`
+    // and the control was not followed across, so it spent that time measuring a 20-byte
+    // move against a 16-byte cell — **wider** than what it claims to bound, having been
+    // recorded as 40% narrow before the field left (`REPAIR.md` §8.3, SCR-07). Both widths
+    // measured on today's tree by R1d, not inferred: `size_of::<Cell>() == 16` is
+    // `screen::tests::the_cell_stays_sixteen_bytes`, and the assert below is this one.
     assert_eq!(
         std::mem::size_of::<CellShape>(),
-        20,
+        CELL_BYTES,
         "the control has drifted from the real cell and no longer bounds anything"
     );
 
     let cols = usize::from(COLS);
     let rows = usize::from(ROWS);
-    let filled = CellShape { ch: 'x', fg: 1, bg: 2, flags: 3, birth_ms: 4, ext: 5, written: true };
-    let blanked = CellShape { ch: ' ', fg: 1, bg: 0, flags: 0, birth_ms: 0, ext: 0, written: true };
+    let filled = CellShape { ch: 'x', fg: 1, bg: 2, flags: 3, ext: 5, written: true };
+    let blanked = CellShape { ch: ' ', fg: 1, bg: 0, flags: 0, ext: 0, written: true };
     let mut grid = vec![filled; cols * rows];
     let moved = (rows - 1) * cols;
 
