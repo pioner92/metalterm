@@ -5875,22 +5875,27 @@ impl Renderer {
             (self.flag_rows.any_blink() && self.motion_enabled)
                 .then(|| crate::motion::next_cell_blink_transition(now)),
         );
-        // Again, because the rebuild above is what rasterised this layer's glyphs. The
-        // earlier sync ran before them and left the slot's table short, so the chrome drew
-        // its shapes and none of its text — the caret sat where the command should start.
+        // **A second `sync_glyph_table_for_slot` stood here from `2dec8ca` until 2026-08-18.
+        // If the dock ever draws its caret and prompt with no text again, or its text
+        // lags a keystroke behind, this is the line to put back** — the block was
+        // `Rc::clone(&self.atlas_handle.atlas)` and one `sync_glyph_table_for_slot(…,
+        // slot, &atlas.borrow()).ok()?`, right here, before `sync_top_shapes`.
         //
-        // A panel survived that: its text is fixed, so the next frame's table caught up
-        // within 16 ms and nobody saw the gap. The dock's text changes on every keystroke,
-        // so every frame was the frame with new glyphs and it never caught up at all.
+        // Why it went: `upload_grid` below syncs the table unconditionally, and on
+        // `2dec8ca`'s own parent it already ran *after* `rebuild_overlay_layer` — so that
+        // commit's stated cause ("prepare_frame synced the table before the rebuild") was
+        // not true of the code it landed on, and the dock symptom it names most likely
+        // went with the legacy card wash the same commit removed. The one real ordering
+        // constraint — sync after anything rasterises into the atlas — is `upload_grid`'s
+        // to keep: nothing between here and it touches the atlas, and neither
+        // `sync_top_shapes` nor `sync_top_glyphs` reads the table.
         //
-        // Incremental (`sync_glyph_table_for_slot` uploads only what this slot has yet to
-        // see), so on the frames that rasterised nothing this costs one comparison.
-        {
-            let atlas = Rc::clone(&self.atlas_handle.atlas);
-            self.text
-                .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())
-                .ok()?;
-        }
+        // What guards this, and what does not. Disabling `upload_grid`'s surviving sync
+        // reddens exactly one test — `overlay.rs`'s
+        // `a_panel_opened_on_a_quiet_terminal_gets_its_glyphs`, which is `bea0c95`'s
+        // palette symptom. **Nothing automated covers the dock's text**; the only witness
+        // is `scripts/dock-walkthrough.sh`, run on the removal (2026-08-18) with the
+        // dock's text present in all four states.
         self.text
             .sync_top_shapes(&self.ctx.gpu, slot, &self.top.shapes, self.top_generation)
             .ok()?;
