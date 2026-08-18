@@ -64,6 +64,19 @@ pub struct SubstrateUniforms {
     /// §4/§8.3's chrome bands, in points: titlebar height, dock hairline y, status bar
     /// top, hairline thickness.
     pub chrome_bands: [f32; 4],
+
+    /// `window.opacity`, 0.60–1.00. Multiplied into the fragment's return so the four
+    /// material palettes read the same setting the other fourteen already do (`R9h-02`).
+    ///
+    /// **Premultiplied**, exactly as `Renderer::clear_color_rgba` premultiplies the flat
+    /// path's clear: the substrate pipeline is built with blending off (`context.rs`), so
+    /// what this fragment writes is what the compositor receives, and a `CAMetalLayer`
+    /// composites premultiplied.
+    pub window_alpha: f32,
+    /// MSL rounds this struct up to the 16-byte alignment its `float4` members give it;
+    /// Rust's alignment is 4. Without these three floats the two sizes are 208 and 196,
+    /// the shader strides past the end of the inline argument, and nothing fails loudly.
+    pub _pad: [f32; 3],
 }
 
 /// Where §4's chrome bands sit this frame, in **points**.
@@ -239,6 +252,7 @@ impl Substrate {
         scale: f32,
         theme: &Theme,
         bands: ChromeBands,
+        window_alpha: f32,
     ) -> SubstrateUniforms {
         // The stops as authored. `theme.bg` is the middle one by construction — the
         // palette and the material are two halves of the same theme — so there is
@@ -295,6 +309,8 @@ impl Substrate {
                 bands.status_top,
                 bands.hairline,
             ],
+            window_alpha,
+            _pad: [0.0; 3],
         }
     }
 

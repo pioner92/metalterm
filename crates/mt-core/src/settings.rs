@@ -262,8 +262,8 @@ impl Field {
             Self::WindowCloseOnExit => ("window", "close_on_exit"),
             Self::WindowOpacity => ("window", "opacity"),
             // `[window]`, because both modes this build implements are things the window
-            // does — it beeps, or it asks the Dock for attention. A visual bell would be
-            // the renderer's and would still be this key.
+            // does — it beeps, it asks the Dock for attention, or it flashes the window's
+            // own edge. The third is the renderer's and it is still this key.
             Self::Bell => ("window", "bell"),
             Self::ClipboardOsc52 => ("clipboard", "osc52"),
             Self::FrameCap => ("renderer", "frame_cap"),
@@ -533,26 +533,21 @@ impl Field {
 /// The shells this build generates an rc file for, and therefore the only ones that
 /// evaluate `METALTERM_STARTUP`.
 ///
-/// **A second copy of `pty.rs`'s knowledge, deliberately and temporarily.** The three
-/// routes are `zsh_interactive_wrapper`, `prepare_bash_integration` and
-/// `prepare_fish_integration`; each is chosen by the shell's leaf name at the fork. That
-/// file was not this session's to edit (`R9h`), so the list lives here where the row's
-/// copy needs it and `R9e-04`'s follow-up folds the two together.
-pub const INTEGRATED_SHELLS: [&str; 3] = ["zsh", "bash", "fish"];
+/// **Read from `pty.rs`, not held here** (`R9h-04`). It was a second copy until
+/// 2026-08-18 — `pty.rs` picked a `prepare_*` off the shell's leaf name at the fork and
+/// this file decided separately what the row *said* — and the copy that would have gone
+/// quietly wrong is this one: it would keep promising a shell runs the command after the
+/// fork path stopped generating that shell's rc file.
+pub const INTEGRATED_SHELLS: [&str; 3] = [
+    crate::pty::Integration::ALL[0].leaf(),
+    crate::pty::Integration::ALL[1].leaf(),
+    crate::pty::Integration::ALL[2].leaf(),
+];
 
 /// What `shell.startup_command`'s row says instead of its sub-label when the shell a
 /// session would start reads none of it. One constant, because [`row_note`] draws it and
 /// [`row_notes`] measures it, and two spellings would let the measured one drift.
 const STARTUP_NEEDS_INTEGRATION: &str = "needs zsh, bash or fish";
-
-/// What `window.opacity`'s row says instead of its sub-label on the four palettes that
-/// carry a material.
-///
-/// `MATERIALS.md` §11's pass 0 writes every pixel of the window before anything else reads
-/// the target — `substrate.metal`'s `substrate_fragment` returns alpha `1.0` and the clear
-/// is skipped entirely — so the clear alpha this setting moves never reaches the screen
-/// there. Saying so is the same rule §1.3 applies to a greyed-out row (`R9e-06`).
-const OPACITY_NEEDS_A_FLAT_PALETTE: &str = "flat palettes only";
 
 /// Whether `shell.startup_command` does anything for `shell`.
 ///
@@ -563,8 +558,7 @@ const OPACITY_NEEDS_A_FLAT_PALETTE: &str = "flat palettes only";
 /// so such a shell can opt in from its own config.
 #[must_use]
 pub fn shell_runs_startup_command(shell: &str) -> bool {
-    let leaf = shell.trim().rsplit('/').next().unwrap_or_default();
-    INTEGRATED_SHELLS.contains(&leaf)
+    crate::pty::Integration::for_shell(shell).is_some()
 }
 
 /// The sub-label a row draws **given this configuration**.
@@ -589,9 +583,10 @@ pub fn row_note(field: Field, settings: &Settings) -> &'static str {
         {
             STARTUP_NEEDS_INTEGRATION
         }
-        // `R9e-06`: the four material palettes composite their own substrate over every
-        // pixel, so the window's alpha is the one thing they do not read.
-        Field::WindowOpacity if theme_has_a_material(settings) => OPACITY_NEEDS_A_FLAT_PALETTE,
+        // `window.opacity` used to carry a second arm here — `flat palettes only`, because
+        // pass 0 wrote alpha `1.0` over the clear the setting rode in. `R9h-02` gave the
+        // substrate its own alpha, so the row reads the same on all eighteen palettes and
+        // the note is gone rather than kept as a caveat that is no longer true.
         _ => field.sublabel(),
     }
 }
@@ -611,29 +606,26 @@ pub enum BellMode {
     /// The Dock asks for attention, and **only when the window is not key** — the point of
     /// the mode is a long build finishing in a tab nobody is looking at.
     Attention,
+    /// A ~200 ms accent flash around the window's edge, drawn by the renderer rather than
+    /// performed by AppKit (`R9h-01`). The one mode that is silent and needs no Dock.
+    Visual,
 }
 
 impl BellMode {
     /// §7's unknown-chip rule: anything this build has never heard of reads as the row's
-    /// own default, which is `off`. A hand-written `visual` therefore does not switch on a
-    /// pass that does not exist.
+    /// own default, which is `off`.
+    ///
+    /// `visual` was such a chip until `R9h-01` built the pass behind it; it is now a mode
+    /// like the other two, and the chip below is in the row for the same reason.
     #[must_use]
     pub fn parse(chip: &str) -> Self {
         match chip {
             "audible" => Self::Audible,
             "attention" => Self::Attention,
+            "visual" => Self::Visual,
             _ => Self::Off,
         }
     }
-}
-
-/// Whether the palette in the file draws `MATERIALS.md`'s pass 0.
-fn theme_has_a_material(settings: &Settings) -> bool {
-    let key = settings.get(Field::Theme);
-    crate::theme::by_key(key.as_text().unwrap_or_default())
-        .unwrap_or_else(crate::theme::default_theme)
-        .material
-        .is_some()
 }
 
 /// Every sub-label `field` can draw, for a caller that has to make them all fit.
@@ -642,7 +634,6 @@ pub fn row_notes(field: Field) -> Vec<&'static str> {
     let mut notes = vec![field.sublabel()];
     match field {
         Field::ShellStartupCommand => notes.push(STARTUP_NEEDS_INTEGRATION),
-        Field::WindowOpacity => notes.push(OPACITY_NEEDS_A_FLAT_PALETTE),
         _ => {}
     }
     notes
@@ -971,11 +962,16 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
         Field::ClipboardOsc52 => vec![text("off"), text("write")],
         // §4's rule that a mode row's first chip is a real, tested `off` — and the rest of
         // §4's rule, that a chip which does nothing is worse than an absent one. This
-        // build has two bells and offers two: `NSBeep`, and the Dock asking for attention
-        // when the window is not key. **A `visual` chip is deliberately absent**: the
-        // one-quad edge flash needs a one-shot decay `shape_anim` does not have, which is
-        // a shader change rather than a chip, and `R9e-05`'s follow-up carries it.
-        Field::Bell => vec![text("off"), text("audible"), text("attention")],
+        // build has three bells and offers three: `NSBeep`, the Dock asking for attention
+        // when the window is not key, and the renderer's own edge flash. `visual` was
+        // withheld until the flash existed and arrived **in the same change as it**
+        // (`R9h-01`), which is the same rule read forwards.
+        Field::Bell => vec![
+            text("off"),
+            text("audible"),
+            text("attention"),
+            text("visual"),
+        ],
         // The design's own three chips, in its order (`screen.rs`, the `SESSION` group).
         // This row has no `off`: a session always starts somewhere, and §5's rule is that
         // the first chip is a real tested `off` **where one exists**, not that one is
@@ -1833,12 +1829,28 @@ favourite = \"a value this build has never heard of\"
             vec![Field::ShellStartupCommand.sublabel(), "needs zsh, bash or fish"]
         );
         // And only the rows that have something to hedge about do: `row_note` is the
-        // sub-label everywhere else. `WindowOpacity` is the other one (`R9e-06`).
+        // sub-label everywhere else. `WindowOpacity` **was** the other one and is not any
+        // more — `R9h-02` gave the substrate its own alpha, so the setting works on all
+        // eighteen palettes and there is nothing left to hedge. It is in this sweep
+        // deliberately: if the caveat ever comes back without the mechanism coming back
+        // with it, this is what says so.
         for field in Field::ALL {
-            if matches!(field, Field::ShellStartupCommand | Field::WindowOpacity) {
+            if matches!(field, Field::ShellStartupCommand) {
                 continue;
             }
             assert_eq!(row_notes(field), vec![field.sublabel()], "{field:?}");
+        }
+        // The same fact from the side the UI reads: whatever palette is configured, the
+        // opacity row draws its own sub-label. A material theme is the case that used to
+        // differ (`R9e-06`'s `flat palettes only`).
+        for key in ["anodised-obsidian", "smoked-glass", "metalterm", "graphite"] {
+            let mut settings = Settings::default();
+            settings.set(Field::Theme, &Value::Text(String::from(key)));
+            assert_eq!(
+                row_note(Field::WindowOpacity, &settings),
+                Field::WindowOpacity.sublabel(),
+                "the opacity row still hedges on {key}"
+            );
         }
     }
 

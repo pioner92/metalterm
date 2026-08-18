@@ -297,17 +297,185 @@ impl Line {
     pub(crate) fn caret_to(&mut self, index: usize) {
         // A click puts the caret somewhere and takes the selection with it.
         self.anchor = None;
+        self.caret = self.boundary_at(index);
+    }
+
+    /// `index` walked back to the nearest character boundary and clamped to the text.
+    ///
+    /// Its own method because three mouse gestures need it and every one of them is handed
+    /// a byte offset derived from a *pixel*: deleting or slicing on a byte that is not a
+    /// boundary panics `String`, and a click can land in the middle of a `Ю` (`R9h-05`).
+    fn boundary_at(&self, index: usize) -> usize {
         let mut index = index.min(self.text.len());
         while index > 0 && !self.text.is_char_boundary(index) {
             index -= 1;
         }
-        self.caret = index;
+        index
+    }
+
+    /// Extends the selection to `index`, keeping the anchor where it already is.
+    ///
+    /// **The whole of drag-select and shift-click** (`R9h-05`). A drag calls this on every
+    /// motion and a shift-click calls it once; the difference between the two gestures is
+    /// entirely in the view, which is why there is one method here and not two. The anchor
+    /// is created at the caret's *current* position on the first extension, exactly as
+    /// [`Self::track`] does for shift-arrow, so a click-then-shift-click selects from the
+    /// click.
+    pub(crate) fn select_to(&mut self, index: usize) {
+        self.track(true);
+        self.caret = self.boundary_at(index);
+    }
+
+    /// The word under `index`, as a byte range, using the same definition of a word
+    /// [`Self::move_word`] walks by — alphanumerics and `_`.
+    ///
+    /// A click on a run of separators selects **that run**, not the neighbouring word: a
+    /// double-click on the `/` in `/bin/zsh` selecting `bin` would move the selection away
+    /// from where the pointer was. `None` only at the very end of the text, where there is
+    /// no character under the pointer at all.
+    pub(crate) fn word_at(&self, index: usize) -> Option<(usize, usize)> {
+        let index = self.boundary_at(index);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let here = self.text[index..].chars().next()?;
+        let wanted = is_word(here);
+        let to: usize = self.text[index..]
+            .chars()
+            .take_while(|c| is_word(*c) == wanted)
+            .map(char::len_utf8)
+            .sum();
+        let from: usize = self.text[..index]
+            .chars()
+            .rev()
+            .take_while(|c| is_word(*c) == wanted)
+            .map(char::len_utf8)
+            .sum();
+        Some((index - from, index + to))
+    }
+
+    /// Double-click. Selects the word under `index`, or leaves the caret there when the
+    /// click landed past the last character.
+    pub(crate) fn select_word_at(&mut self, index: usize) {
+        match self.word_at(index) {
+            Some((from, to)) => {
+                self.anchor = Some(from);
+                self.caret = to;
+            }
+            None => self.caret_to(index),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `R9h-05`: a drag is an anchor that stays put and a caret that follows the pointer.
+    ///
+    /// This is the mechanical whole of drag-select and shift-click. What the view adds is
+    /// which byte offset the pixel is — and *that* is what the probe measures, because no
+    /// test in this crate builds a window.
+    #[test]
+    fn a_drag_anchors_where_it_started_and_the_caret_follows() {
+        let mut line = Line::new(String::from("/usr/local/bin/fish"));
+        // Mouse-down: caret, no selection. Exactly what a plain click has always done.
+        line.caret_to(5);
+        assert_eq!(line.caret(), 5);
+        assert_eq!(line.selection(), None, "a press with no motion selected something");
+
+        // Dragging right, one motion at a time. The anchor is the press.
+        for (index, expected) in [(9usize, (5usize, 9usize)), (14, (5, 14)), (19, (5, 19))] {
+            line.select_to(index);
+            assert_eq!(line.selection(), Some(expected), "dragged to {index}");
+        }
+        // And back past the press: the range flips, the anchor does not move.
+        line.select_to(1);
+        assert_eq!(line.selection(), Some((1, 5)), "the drag went back over its start");
+        assert_eq!(line.caret(), 1, "the caret is the moving end, not the anchor");
+
+        // Back onto the press itself is not a selection — the same rule shift-arrow has.
+        line.select_to(5);
+        assert_eq!(line.selection(), None);
+    }
+
+    /// A shift-click extends from wherever the caret already was, which is what makes
+    /// click-then-shift-click select the span between them.
+    #[test]
+    fn a_shift_click_extends_from_the_caret_that_is_already_there() {
+        let mut line = Line::new(String::from("/bin/zsh"));
+        line.caret_to(0);
+        line.select_to(4);
+        assert_eq!(line.selection(), Some((0, 4)));
+        // A plain click in the middle drops it, and the next shift-click starts from there.
+        line.caret_to(5);
+        assert_eq!(line.selection(), None);
+        line.select_to(8);
+        assert_eq!(line.selection(), Some((5, 8)));
+    }
+
+    /// Double-click, with the case that decides the rule: a click on a separator selects
+    /// the separator run, not the word beside it.
+    #[test]
+    fn a_double_click_takes_the_run_under_the_pointer() {
+        let mut line = Line::new(String::from("/usr/local/bin"));
+        line.select_word_at(6); // inside `local`
+        assert_eq!(line.selection(), Some((5, 10)));
+        assert_eq!(&line.text()[5..10], "local");
+
+        // On the `/` at 4: the separator run, which here is one byte. Selecting `usr` or
+        // `local` would move the highlight away from where the pointer was.
+        line.select_word_at(4);
+        assert_eq!(line.selection(), Some((4, 5)));
+
+        // Past the last character there is nothing under the pointer: caret, no selection.
+        line.select_word_at(14);
+        assert_eq!(line.selection(), None);
+        assert_eq!(line.caret(), 14);
+    }
+
+    /// Every mouse entry point takes a byte offset derived from a **pixel**, so it must
+    /// survive landing inside a character. `String` panics on a non-boundary slice, and
+    /// this row is the one that introduced three new ways to hand it one.
+    #[test]
+    fn a_click_inside_a_multibyte_character_lands_on_its_boundary() {
+        // `Ю` is two bytes, `世` is three: offsets 1, 3 and 4 are all mid-character.
+        let mut line = Line::new(String::from("Ю世x"));
+        assert_eq!(line.end(), 6);
+        for index in [1usize, 3, 4] {
+            line.caret_to(index);
+            assert!(line.text().is_char_boundary(line.caret()), "caret_to({index})");
+        }
+        line.caret_to(0);
+        for index in [1usize, 3, 4, 99] {
+            line.select_to(index);
+            let (from, to) = line.selection().unwrap_or((0, 0));
+            assert!(line.text().is_char_boundary(from), "select_to({index}) from");
+            assert!(line.text().is_char_boundary(to), "select_to({index}) to");
+        }
+        for index in [0usize, 1, 2, 3, 4, 5, 6, 99] {
+            line.select_word_at(index);
+            if let Some((from, to)) = line.selection() {
+                assert!(line.text().is_char_boundary(from), "word_at({index}) from");
+                assert!(line.text().is_char_boundary(to), "word_at({index}) to");
+                // And the range is really slice-able, which is the panic this guards.
+                let _ = &line.text()[from..to];
+            }
+        }
+    }
+
+    /// A drag that selects, then a keystroke: the selection the mouse made must be the
+    /// same object the keyboard half already handles, or the two halves are two features.
+    #[test]
+    fn what_the_mouse_selected_is_what_a_keystroke_replaces() {
+        let mut line = Line::new(String::from("/bin/zsh"));
+        line.caret_to(0);
+        line.select_to(4);
+        line.insert("/usr/bin");
+        assert_eq!(line.text(), "/usr/bin/zsh");
+        assert_eq!(line.selection(), None);
+        // And `⌘Z` puts back what the drag had selected, in one step.
+        assert!(line.undo());
+        assert_eq!(line.text(), "/bin/zsh");
+    }
 
     #[test]
     fn a_draft_opens_at_the_end_of_what_is_already_there() {

@@ -45,6 +45,16 @@ struct SubstrateUniforms {
     // top, hairline thickness. A band that is not drawn this frame is pushed off the
     // bottom of the window rather than flagged.
     float4 chromeBands;
+
+    // `window.opacity`, 0.60-1.00 (R9h-02). Premultiplied into the return, because the
+    // substrate pipeline has no blend state and a CAMetalLayer composites premultiplied.
+    float  windowAlpha;
+    // Spelled out rather than left to MSL's implicit tail padding: the Rust struct pads
+    // to the same 208 bytes explicitly, and the pair only stays byte-identical if both
+    // sides say so. `tests/substrate.rs` pins the size and the offsets.
+    float  _pad0;
+    float  _pad1;
+    float  _pad2;
 };
 
 // ---- colour ---------------------------------------------------------------
@@ -359,5 +369,10 @@ fragment float4 substrate_fragment(float4 position [[position]],
     float  d  = float(blue.sample(pointSmp, bn).r) - 0.5;
     c += d / 255.0;
 
-    return float4(srgb_to_linear(saturate(c)), 1.0);
+    // §11's pass 0 writes every pixel of the drawable, so the clear the flat palettes
+    // carry their alpha in never runs here: `window.opacity` has to reach the screen
+    // through this return or it is inert on all four materials (R9h-02). Premultiplied,
+    // matching `Renderer::clear_color_rgba`.
+    float a = clamp(u.windowAlpha, 0.0, 1.0);
+    return float4(srgb_to_linear(saturate(c)) * a, a);
 }
