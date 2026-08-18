@@ -109,3 +109,60 @@ pub fn wez_attrs(cell: &wezterm_term::Cell) -> Attrs {
         hidden: a.invisible(),
     }
 }
+
+/// **The fifth and sixth readers — backlog row R5-03.** `MATRIX:398`/`:400` grade six engines
+/// and until this addition only four had an attribute reader here, which capped the rewrap
+/// axis (and every other attribute axis) at four witnesses.
+///
+/// qwertty's per-cell attributes, read off the style its own snapshot module resolves. The
+/// interned `style_id()` → `styles()` walk the row cites (`page/page_impl.rs:391, 1192`,
+/// `page/style.rs:100`) is exactly what `snapshot.rs`'s `snapshot_cell` performs
+/// (`page.style_by_id(cell.style_id())`), so the walk is the engine's own rather than a
+/// reimplementation this file would have to keep in step with the page format. The caller
+/// takes **one snapshot per grid** and indexes it; this function is field reads only — zero
+/// allocation and zero set lookups per cell read.
+#[allow(dead_code)] // read by `oracle.rs`; this module also compiles into `semantics.rs`
+pub fn qw_attrs(style: &qwertty_term_vt::snapshot::CellStyle) -> Attrs {
+    use qwertty_term_vt::snapshot::SnapshotUnderline;
+    Attrs {
+        bold: style.bold,
+        dim: style.faint,
+        italic: style.italic,
+        underline: style.underline != SnapshotUnderline::None,
+        strike: style.strikethrough,
+        hidden: style.invisible,
+    }
+}
+
+/// alacritty's per-cell attributes, straight off the cell's flag bits — the same shape as
+/// `our_attrs`. alacritty is rio's ancestor, so this widens the majority, not the alphabet
+/// (the R5-03 row says so in as many words); its `Flags` has no overline bit, which keeps it
+/// under the same `Option<bool>` absence rio has on that axis. Zero allocation per cell read.
+#[allow(dead_code)] // read by `oracle.rs`; this module also compiles into `semantics.rs`
+pub fn ala_attrs(cell: &alacritty_terminal::term::cell::Cell) -> Attrs {
+    use alacritty_terminal::term::cell::Flags;
+    Attrs {
+        bold: cell.flags.contains(Flags::BOLD),
+        dim: cell.flags.contains(Flags::DIM),
+        italic: cell.flags.contains(Flags::ITALIC),
+        underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+        strike: cell.flags.contains(Flags::STRIKEOUT),
+        hidden: cell.flags.contains(Flags::HIDDEN),
+    }
+}
+
+/// **R5-02's per-axis statement, where both test binaries can read it.** When `Term::cell`
+/// declines to report a cell — a space with a default background — `our_attrs` answers
+/// `Attrs::default()`, and that answer means two different things on two groups of axes.
+/// `occupies_row` (`screen.rs`) admits `UNDERLINE`, `STRIKE` and `OVERLINE` on a space, so
+/// for those axes the accessor's silence **is** the engine's answer: had the bit been set,
+/// the cell would have been reported. For `bold`, `dim`, `italic` and `hidden` the accessor
+/// cannot see the bit on such a cell at all, so a `default` reading there is the reader's
+/// silence and not a fact about the engine — R4f-02's background control is what shows the
+/// difference, and A14 (`oracle.rs`) is the consumer that must not report the blind four as
+/// a lineage agreement. `R4f-01`'s registry move is where this would ideally live; that row
+/// is open and unowned, so the statement sits here, which both binaries already compile.
+#[allow(dead_code)] // read by `oracle.rs`; this module also compiles into `semantics.rs`
+pub fn our_attrs_expressible_on_an_unreported_blank() -> Attrs {
+    Attrs { underline: true, strike: true, ..Attrs::default() }
+}

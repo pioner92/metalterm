@@ -1480,10 +1480,11 @@ fn reflow_after_resize_agrees() {
 // | rio | `Crosswords::resize::<Size>` | `rio_attrs` | **`Is`** |
 // | wezterm | `Terminal::resize` | `wez_attrs` | **`Is`** |
 // | libghostty | `Terminal::resize` (reflows when wraparound is on — its own doc says so) | `ghostty_attrs` | **`Is`**, and new here |
-// | qwertty | `Terminal::resize` exists | **none** — `semantics.rs`'s `qw_rows` reads text only; a per-cell style needs the `page`/`pagelist` walk (`style_id` → `styles()`) that nothing in this tree does | **`Absent`** |
-// | alacritty | `Term::resize` exists | **none** — used in this file for the cursor only | **`Absent`** |
+// | qwertty | `Terminal::resize` exists | `qw_attrs` (`attrs/mod.rs`) — the engine's own `snapshot()` performs the `style_id` → `styles()` walk | **`Is`**, R5-03 |
+// | alacritty | `Term::resize` exists | `ala_attrs` (`attrs/mod.rs`) | **`Is`**, R5-03 |
 //
-// Four of six, stated rather than implied. Overline is carried as `Option<bool>` for the
+// Six of six since R5-03 (this table said "four of six" until then, and said it rather than
+// implied it — the two `Absent` rows above are the ones that row closed). Overline is carried as `Option<bool>` for the
 // reason `attrs/mod.rs:44-47` gives and `R3h-01`'s row repeats: rio's `StyleFlags` has no
 // overline bit, so folding it into the shared `Attrs` would manufacture a permanent one-sided
 // divergence. `None` below is that absence stated, not a reading.
@@ -1689,6 +1690,155 @@ fn rewrap_ghostty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
         .collect()
 }
 
+/// alacritty asks for the grid shape through a trait; a resize is expressed by handing it a
+/// different one — the cursor test's own pattern, shared by R5-03's witnesses and readers.
+struct AlaShape(u16, u16);
+impl alacritty_terminal::grid::Dimensions for AlaShape {
+    fn total_lines(&self) -> usize {
+        usize::from(self.1) + DEFAULT_SCROLLBACK_LIMIT
+    }
+    fn screen_lines(&self) -> usize {
+        usize::from(self.1)
+    }
+    fn columns(&self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// A fed alacritty terminal — R5-03's constructor, one per grid read.
+fn ala_term_of(
+    bytes: &[u8],
+    cols: u16,
+    rows: u16,
+) -> alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener> {
+    let mut t = alacritty_terminal::term::Term::new(
+        alacritty_terminal::term::Config {
+            scrolling_history: DEFAULT_SCROLLBACK_LIMIT,
+            ..Default::default()
+        },
+        &AlaShape(cols, rows),
+        alacritty_terminal::event::VoidListener,
+    );
+    let mut parser: alacritty_terminal::vte::ansi::Processor<
+        alacritty_terminal::vte::ansi::StdSyncHandler,
+    > = alacritty_terminal::vte::ansi::Processor::new();
+    parser.advance(&mut t, bytes);
+    t
+}
+
+/// One resolved qwertty snapshot — R5-03's constructor. The engine's own `snapshot()` is the
+/// `style_id()` → `styles()` walk, performed once per grid; every per-cell read after it is
+/// field access on the resolved `CellStyle`, no set lookups and no allocation.
+fn qw_snapshot_of(bytes: &[u8], cols: u16, rows: u16) -> qwertty_term_vt::snapshot::Snapshot {
+    let mut qw = qwertty_term_vt::stream::Stream::new(
+        qwertty_term_vt::stream::TerminalHandler::new(qwertty_term_vt::terminal::Terminal::new(
+            qwertty_term_vt::terminal::Options {
+                cols: cols as _,
+                rows: rows as _,
+                ..Default::default()
+            },
+        )),
+    );
+    qw.feed(bytes);
+    qw.handler.terminal.snapshot()
+}
+
+/// The fifth witness — backlog row **R5-03**. alacritty is rio's own ancestor, so it widens
+/// the majority rather than the alphabet (the row says so in as many words); it is read here
+/// because a fork that has drifted from its parent is worth seeing, the same reason the
+/// cursor test gives. Its `Flags` has no overline bit, so that axis is `None` — the same
+/// stated absence rio carries.
+fn rewrap_alacritty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
+    use alacritty_terminal::index::{Column as AlaColumn, Line as AlaLine};
+
+    let mut t = ala_term_of(bytes, REWRAP_WIDE, REWRAP_ROWS);
+    if stage != RewrapStage::Wide {
+        t.resize(AlaShape(REWRAP_NARROW, REWRAP_ROWS));
+    }
+    if stage == RewrapStage::RoundTrip {
+        t.resize(AlaShape(REWRAP_WIDE, REWRAP_ROWS));
+    }
+    let w = rewrap_width(stage);
+    let grid = t.grid();
+    (0..REWRAP_ROWS)
+        .map(|row| {
+            (
+                (0..w)
+                    .map(|col| {
+                        let cell = &grid[AlaLine(i32::from(row))][AlaColumn(usize::from(col))];
+                        let mut s = String::new();
+                        s.push(cell.c);
+                        if let Some(marks) = cell.zerowidth() {
+                            s.extend(marks);
+                        }
+                        s
+                    })
+                    .collect::<String>(),
+                (0..w)
+                    .map(|col| RewrapInk {
+                        attrs: ala_attrs(&grid[AlaLine(i32::from(row))][AlaColumn(usize::from(col))]),
+                        overline: None,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The sixth witness — backlog row **R5-03**, and the reader this axis was owed: qwertty is
+/// the page-list lineage, and until now `semantics.rs`'s `qw_rows` read its text only. The
+/// `style_id()` → `styles()` walk the row cites is done by the engine's own `snapshot()`
+/// (`qw_attrs`'s doc names the exact path), taken **once per grid** and indexed per cell.
+fn rewrap_qwertty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
+    let mut qw = qwertty_term_vt::stream::Stream::new(
+        qwertty_term_vt::stream::TerminalHandler::new(qwertty_term_vt::terminal::Terminal::new(
+            qwertty_term_vt::terminal::Options {
+                cols: REWRAP_WIDE as _,
+                rows: REWRAP_ROWS as _,
+                ..Default::default()
+            },
+        )),
+    );
+    // Not `qw_snapshot_of`: the resize happens between the feed and the read.
+    qw.feed(bytes);
+    if stage != RewrapStage::Wide {
+        qw.handler.terminal.resize(REWRAP_NARROW as _, REWRAP_ROWS as _);
+    }
+    if stage == RewrapStage::RoundTrip {
+        qw.handler.terminal.resize(REWRAP_WIDE as _, REWRAP_ROWS as _);
+    }
+    let w = rewrap_width(stage);
+    let snap = qw.handler.terminal.snapshot();
+    let active = &snap.all_rows[snap.active_start..];
+    (0..usize::from(REWRAP_ROWS))
+        .map(|row| {
+            let cells = active.get(row).map(|r| r.cells.as_slice()).unwrap_or(&[]);
+            (
+                (0..usize::from(w))
+                    .map(|col| {
+                        let mut s = String::new();
+                        match cells.get(col) {
+                            None => s.push(' '),
+                            Some(c) => {
+                                s.push(c.ch);
+                                s.extend(c.combining.iter());
+                            }
+                        }
+                        s
+                    })
+                    .collect::<String>(),
+                (0..usize::from(w))
+                    .map(|col| RewrapInk {
+                        attrs: cells.get(col).map_or_else(Attrs::default, |c| qw_attrs(&c.style)),
+                        // qwertty *can* express overline — its resolved style carries the bit.
+                        overline: Some(cells.get(col).is_some_and(|c| c.style.overline)),
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// Every axis a rewrap could drop, one payload each. `X` leads every one so the row can be
 /// found after the round trip however many lines an engine restores.
 fn rewrap_payloads() -> &'static [(&'static str, &'static str)] {
@@ -1733,14 +1883,21 @@ fn rewrap_payloads() -> &'static [(&'static str, &'static str)] {
 
 /// The engines that can express this axis at all, as `(name, reader)`.
 ///
-/// **Three without the Zig toolchain, four with it, and the sweep below is not gated on the
+/// **Five without the Zig toolchain, six with it, and the sweep below is not gated on the
 /// feature.** A widening that only exists in the ghostty build would leave the featureless
 /// gate exactly as blind as the single-witness test it replaces, which is the failure this row
-/// is about.
+/// is about. alacritty and qwertty are R5-03's addition: `MATRIX:398`/`:400` grade six
+/// engines, and with these two the sweep reads every engine the grade names.
 #[allow(clippy::type_complexity)]
 fn rewrap_witnesses() -> Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> {
-    let mut w: Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> =
-        vec![("mt ", &rewrap_ours), ("rio", &rewrap_rio), ("wez", &rewrap_wez)];
+    #[cfg_attr(not(feature = "ghostty"), allow(unused_mut))]
+    let mut w: Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> = vec![
+        ("mt ", &rewrap_ours),
+        ("rio", &rewrap_rio),
+        ("wez", &rewrap_wez),
+        ("ala", &rewrap_alacritty),
+        ("qw ", &rewrap_qwertty),
+    ];
     #[cfg(feature = "ghostty")]
     w.push(("gh ", &rewrap_ghostty));
     w
@@ -1814,16 +1971,18 @@ fn rewrap_axes(i: RewrapInk) -> String {
 /// payload row is **absent from the narrow viewport** on every witness is what makes the green
 /// mean the rewrap happened.
 ///
-/// **What is still not compared, so the addendum can say it rather than imply it:** qwertty and
-/// alacritty both have a `resize`, and neither has an attribute reader anywhere in this
-/// repository — qwertty's needs the `page`/`pagelist` walk from `style_id` to `styles()` that
-/// nothing here does. On this axis they are `Absent`, not `Is`. Four of six.
+/// **Six of six since R5-03.** The paragraph that stood here — qwertty and alacritty have a
+/// `resize` and no attribute reader, `Absent` not `Is`, four of six — is closed: `qw_attrs`
+/// and `ala_attrs` live in `attrs/mod.rs` beside the other three, `rewrap_qwertty` and
+/// `rewrap_alacritty` read them, and this sweep now walks every engine `MATRIX:398`/`:400`
+/// grades. Five witnesses without the Zig toolchain, six with it.
 #[test]
 fn o2_and_o4_the_rewrap_carries_ink_and_history_across_the_witnesses() {
     let witnesses = rewrap_witnesses();
     assert!(
-        witnesses.len() >= 3,
-        "this sweep replaces a one-witness grade and must not itself run on one"
+        witnesses.len() >= 5,
+        "R5-03 widened this sweep to every engine the matrix grades; fewer than five \
+         witnesses means a reader was lost, not that the sweep may proceed"
     );
 
     for (name, payload) in rewrap_payloads() {
@@ -1924,6 +2083,55 @@ fn control_the_rewrap_readers_see_ink_and_its_absence() {
         "control O2/O4: {} witnesses, underline seen on all, bare row clean on all",
         witnesses.len()
     );
+}
+
+/// **R5-03's own positive control — METHOD §6, per axis and in both directions.** The two
+/// new readers must see each of the six axes *on* where it was planted and *off* everywhere
+/// else, or every reading they contribute to the sweep above is the instrument. One column
+/// per axis, then a plain column; each column also serves as the "off" reading for the five
+/// axes not planted in it, and the plain column is the "off" for all six at once. qwertty's
+/// overline — which `rewrap_qwertty` reports as `Some` — gets the same treatment.
+#[test]
+fn the_qwertty_and_alacritty_attribute_readers_see_each_axis_on_and_off() {
+    let bytes: &[u8] =
+        b"\x1b[1mB\x1b[0m\x1b[2mD\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[9mS\x1b[0m\x1b[8mH\x1b[0mP";
+    let expected = |col: usize| Attrs {
+        bold: col == 0,
+        dim: col == 1,
+        italic: col == 2,
+        underline: col == 3,
+        strike: col == 4,
+        hidden: col == 5,
+    };
+
+    // qwertty, through the same snapshot walk the rewrap witness uses.
+    let snap = qw_snapshot_of(bytes, 20, 3);
+    let row = &snap.all_rows[snap.active_start].cells;
+    for col in 0..7 {
+        assert_eq!(
+            qw_attrs(&row[col].style),
+            expected(col),
+            "qwertty reader at col {col}: the axis planted there must be on and the others off"
+        );
+    }
+
+    // qwertty's overline, both directions — the axis its rewrap reading answers `Some` on.
+    let snap = qw_snapshot_of(b"\x1b[53mO\x1b[0mP", 20, 3);
+    let row = &snap.all_rows[snap.active_start].cells;
+    assert!(row[0].style.overline, "qwertty reader saw no overline where one was planted");
+    assert!(!row[1].style.overline, "qwertty reader reports overline on a plain cell");
+
+    // alacritty, straight off the cell flags the rewrap witness reads.
+    let t = ala_term_of(bytes, 20, 3);
+    let grid = t.grid();
+    for col in 0..7 {
+        let cell = &grid[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(col)];
+        assert_eq!(
+            ala_attrs(cell),
+            expected(col),
+            "alacritty reader at col {col}: the axis planted there must be on and the others off"
+        );
+    }
 }
 
 // ------------------------------------------- consensus: three engines at once ---
@@ -2148,7 +2356,7 @@ fn the_two_witnesses_are_read_the_same_way() {
 // R4-02's row rather than left for the next session to discover.
 
 mod attrs;
-use attrs::{Attrs, our_attrs, rio_attrs, wez_attrs};
+use attrs::{Attrs, ala_attrs, our_attrs, qw_attrs, rio_attrs, wez_attrs};
 
 fn wez_attr_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
     let mut term = wez_term(bytes, cols, rows);
@@ -2189,12 +2397,17 @@ fn wez_attr_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
 /// is a measurement rather than a caution.** This filter takes a two-witness agreement out of
 /// the gate, and §1.9's finding is that such an agreement can be a coincidence. Asked of the
 /// third lineage by `attribute_agreement_is_corroborated_by_a_third_lineage` (A14 below), the
-/// cells this signature excludes come back **759 of 768 at 64 seeds `WeAreNotAlone`** — that
-/// is, libghostty leaves the inserted or scrolled-in blank unpainted exactly as we do, so the
-/// "consensus" behind A1 is a **2-2 split between lineages**, not two independent engines
-/// agreeing. The remaining **9 are `Corroborated`**: three lineages against us, absorbed by
-/// this filter before the gate can see them. Both numbers are from the default corpus and are
-/// reported, not gated, for the reason A12 gives.
+/// cells this signature excludes came back **759 of 768 at 64 seeds `WeAreNotAlone`** — which
+/// A14 read as *"libghostty leaves the blank unpainted exactly as we do, a 2-2 split between
+/// lineages"*. **R5-02 measured that reading and it was false**: on the scroll family
+/// `mt-core` paints the pen and libghostty does not — our accessor declines to report the
+/// painted cell (R4f-02's background control is the proof), so the two `default`s were two
+/// unrelated routes, §1.9 on the adjudicator itself. A14 now classifies every one of those
+/// cells reader-blind (**758 blind, 0 readable** on today's tree) and no longer reports them
+/// as a lineage fact; the honest four-engine reading of the scroll family is **3-1 with us in
+/// the majority**. The remaining **10 are `Corroborated`**: three lineages against us,
+/// absorbed by this filter before the gate can see them. All numbers are from the default
+/// corpus and are reported, not gated, for the reason A12 gives.
 fn is_known_blank_pen_divergence(text: &str, mine: Attrs, witness: Attrs) -> bool {
     text.trim().is_empty() && mine == Attrs::default() && witness != Attrs::default()
 }
@@ -2256,12 +2469,25 @@ fn is_pen_on_a_blank_the_witnesses_cleared(text: &str, mine: Attrs, w: Attrs) ->
 /// for two reasons: it is `#[cfg(feature = "ghostty")]` and this gate must stand in a build
 /// without a Zig toolchain, and folding it in would move every count A1, A3, A4 and A8 have
 /// recorded — the reason A6 gives for keeping the consensus rule itself unchanged.
+///
+/// **R5-03: this sweep now names six witnesses.** Wherever the two witnesses agree against us
+/// it also reads qwertty and alacritty — `qw_attrs`/`ala_attrs`, the readers that row added —
+/// and reports which side each takes. Reported and never folded, for exactly the two reasons
+/// above; a conviction's failure message carries all six readings so a future red names the
+/// full panel rather than three of it.
 #[test]
 fn attributes_agree_under_the_consensus_rule() {
     let mut ours_against_both = Vec::new();
     let mut known = 0usize;
     let mut cancelled = 0usize;
     let mut one_sided = 0usize;
+    // R5-03's lineage tallies over the against-us population, per engine: sided with the
+    // witnesses / with us / with neither. Counters only — no count above moves on their account.
+    // §1.9's caution applies to reading them: "with us" is agreement of *answers*, and on a
+    // default-background blank our own answer can be the reader's silence rather than the
+    // engine's (R4f-02's background control; A14 is where that split is made per cell).
+    let (mut qw_with_witnesses, mut qw_with_us, mut qw_neither) = (0usize, 0usize, 0usize);
+    let (mut ala_with_witnesses, mut ala_with_us, mut ala_neither) = (0usize, 0usize, 0usize);
 
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
@@ -2283,6 +2509,13 @@ fn attributes_agree_under_the_consensus_rule() {
 
         let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
 
+        // R5-03: built lazily, once per seed that has an against-us cell — most seeds
+        // never pay for it, and a seed that does pays one snapshot walk and one parse.
+        let mut fifth_and_sixth: Option<(
+            qwertty_term_vt::snapshot::Snapshot,
+            alacritty_terminal::term::Term<alacritty_terminal::event::VoidListener>,
+        )> = None;
+
         for row in 0..SWEEP_ROWS {
             for col in 0..SWEEP_COLS {
                 let mine = our_attrs(&mine_term, col, row);
@@ -2296,6 +2529,35 @@ fn attributes_agree_under_the_consensus_rule() {
                     one_sided += 1;
                     continue;
                 }
+                // Both witnesses agree against us — the population the filters and the
+                // verdict share, and the one the fifth and sixth lineages now read.
+                let (qw_snap, ala_term) = fifth_and_sixth.get_or_insert_with(|| {
+                    (
+                        qw_snapshot_of(&bytes, SWEEP_COLS, SWEEP_ROWS),
+                        ala_term_of(&bytes, SWEEP_COLS, SWEEP_ROWS),
+                    )
+                });
+                let qw = qw_snap
+                    .all_rows
+                    .get(qw_snap.active_start + usize::from(row))
+                    .and_then(|r| r.cells.get(usize::from(col)))
+                    .map_or_else(Attrs::default, |c| qw_attrs(&c.style));
+                let ala = ala_attrs(
+                    &ala_term.grid()[alacritty_terminal::index::Line(i32::from(row))]
+                        [alacritty_terminal::index::Column(usize::from(col))],
+                );
+                for (reading, with_witnesses, with_us, neither) in [
+                    (qw, &mut qw_with_witnesses, &mut qw_with_us, &mut qw_neither),
+                    (ala, &mut ala_with_witnesses, &mut ala_with_us, &mut ala_neither),
+                ] {
+                    if reading == rio {
+                        *with_witnesses += 1;
+                    } else if reading == mine {
+                        *with_us += 1;
+                    } else {
+                        *neither += 1;
+                    }
+                }
                 let text = ours(&mine_term, col, row);
                 if is_known_blank_pen_divergence(&text, mine, rio) {
                     known += 1;
@@ -2306,7 +2568,7 @@ fn attributes_agree_under_the_consensus_rule() {
                     continue;
                 }
                 ours_against_both.push(format!(
-                    "seed {seed} row {row} col {col} текст {:?}:\n  наш       {mine:?}\n  оба они   {rio:?}",
+                    "seed {seed} row {row} col {col} текст {:?}:\n  наш       {mine:?}\n  оба они   {rio:?}\n  qwertty   {qw:?}\n  alacritty {ala:?}",
                     ours(&mine_term, col, row)
                 ));
             }
@@ -2315,7 +2577,10 @@ fn attributes_agree_under_the_consensus_rule() {
 
     eprintln!(
         "attrs over {} сидов: наших багов {}, известных {known}, пером на пустой ячейке, \
-         которую эталоны очистили (R2x-04) {cancelled}, односторонних {one_sided}",
+         которую эталоны очистили (R2x-04) {cancelled}, односторонних {one_sided}; \
+         пятая и шестая линии по этим же ячейкам (R5-03) — qwertty с эталонами \
+         {qw_with_witnesses} / с нами {qw_with_us} / сама по себе {qw_neither}, alacritty \
+         {ala_with_witnesses} / {ala_with_us} / {ala_neither}",
         seed_count(),
         ours_against_both.len()
     );
@@ -5524,6 +5789,36 @@ fn corroborate<T: PartialEq>(mine: T, witnesses: T, third: T) -> Corroboration {
     }
 }
 
+/// **R5-02: whether our reading of a cell is the engine's answer or the reader's silence.**
+///
+/// `our_attrs` answers `Attrs::default()` both when the engine holds a plain cell and when
+/// `Term::cell` declines to report the cell at all — a space with a default background.
+/// `occupies_row` admits `UNDERLINE`, `STRIKE` and `OVERLINE` on such a space, so for those
+/// axes the accessor's silence *is* the engine's answer: had the bit been set, the cell
+/// would have been reported. For `bold`, `dim`, `italic` and `hidden` it cannot see the bit
+/// on such a cell at all (`attrs::our_attrs_expressible_on_an_unreported_blank` is the
+/// per-axis statement; R4f-02's background control is the measurement behind it). So a
+/// divergence from the witnesses is a fact about the engine iff the cell is reported, or
+/// every axis the witnesses set is one the silence still answers for.
+#[cfg(feature = "ghostty")]
+fn our_reading_is_authoritative(term: &Term, col: u16, row: u16, witnesses: Attrs) -> bool {
+    if term.cell(col, row).is_some() {
+        return true;
+    }
+    let e = attrs::our_attrs_expressible_on_an_unreported_blank();
+    // The part of the witnesses' reading that sits on axes the unreported blank cannot
+    // answer for. Empty means the whole divergence is on axes where silence is an answer.
+    let unanswerable = Attrs {
+        bold: witnesses.bold && !e.bold,
+        dim: witnesses.dim && !e.dim,
+        italic: witnesses.italic && !e.italic,
+        underline: witnesses.underline && !e.underline,
+        strike: witnesses.strike && !e.strike,
+        hidden: witnesses.hidden && !e.hidden,
+    };
+    unanswerable == Attrs::default()
+}
+
 /// **The pass `REMEDIATION` §1.9 asks for, over the cells where the two witnesses agree.**
 ///
 /// It reads *every* such cell, including the ones the two named filters absorb before the
@@ -5539,6 +5834,18 @@ fn corroborate<T: PartialEq>(mine: T, witnesses: T, third: T) -> Corroboration {
 /// the answer. What is asserted is that the reader reaches both verdicts on a real corpus —
 /// a corroboration reader stuck on "corroborated" would silently green-light every future
 /// conviction, and one stuck on "not alone" would silently excuse every real defect.
+///
+/// **R5-02 — `WeAreNotAlone` is reported as a lineage fact only where our reading is one.**
+/// The count this pass published as *"libghostty leaves the blank unpainted exactly as we
+/// do — a 2-2 split between lineages"* was measured against R4f-02's background control and
+/// found to be §1.9's coincidence on the *adjudicator*: on the scroll family `mt-core`
+/// **paints** the pen and libghostty does not, so `third == mine` held because our accessor
+/// declined to report a cell the engine painted while libghostty painted nothing — two
+/// unrelated routes to `default`. The split is per axis (`our_reading_is_authoritative`):
+/// an unreported blank still answers for `underline`/`strike`, and cannot answer for
+/// `bold`/`dim`/`italic`/`hidden`. Measured at 64 seeds the honest count is **0 readable,
+/// 758 reader-blind** — the old 759 was never a lineage fact at all, and the four-engine
+/// reading of the scroll family is 3-1 **with us in the majority**, exactly as the row said.
 #[cfg(feature = "ghostty")]
 #[test]
 fn attribute_agreement_is_corroborated_by_a_third_lineage() {
@@ -5547,6 +5854,11 @@ fn attribute_agreement_is_corroborated_by_a_third_lineage() {
     let (mut agreements, mut corroborated, mut not_alone, mut three_ways) = (0u64, 0u64, 0u64, 0u64);
     // The same counts again, restricted to the cells the named filters take out of the gate.
     let (mut filtered_corroborated, mut filtered_not_alone, mut filtered_three_ways) = (0u64, 0u64, 0u64);
+    // R5-02: `WeAreNotAlone` cells where our `default` is the reader's silence rather than
+    // the engine's answer (`our_reading_is_authoritative`). Counted apart because they are
+    // not a lineage fact — libghostty painted nothing and our accessor declined to report
+    // what the engine painted, two unrelated routes to one reading (§1.9, on the adjudicator).
+    let (mut not_alone_reader_blind, mut filtered_not_alone_reader_blind) = (0u64, 0u64);
     let mut corroborated_examples: Vec<String> = Vec::new();
 
     for seed in 0..seed_count() {
@@ -5602,8 +5914,13 @@ fn attribute_agreement_is_corroborated_by_a_third_lineage() {
                         }
                     }
                     Corroboration::WeAreNotAlone => {
-                        not_alone += 1;
-                        filtered_not_alone += u64::from(filtered);
+                        if our_reading_is_authoritative(&mine_term, col, row, rio) {
+                            not_alone += 1;
+                            filtered_not_alone += u64::from(filtered);
+                        } else {
+                            not_alone_reader_blind += 1;
+                            filtered_not_alone_reader_blind += u64::from(filtered);
+                        }
                     }
                     Corroboration::ThreeWays => {
                         three_ways += 1;
@@ -5618,6 +5935,8 @@ fn attribute_agreement_is_corroborated_by_a_third_lineage() {
         "attribute agreement over {} сидов: согласий эталонов против нас {agreements}, из них \
          подтверждено третьей линией {corroborated} (под фильтрами {filtered_corroborated}), \
          третья линия с нами — согласие мнимое {not_alone} (под фильтрами {filtered_not_alone}), \
+         слепые для нашего читателя — не факт о линиях (R5-02) {not_alone_reader_blind} (под \
+         фильтрами {filtered_not_alone_reader_blind}), \
          раскол на троих {three_ways} (под фильтрами {filtered_three_ways})",
         seed_count()
     );
@@ -5633,9 +5952,17 @@ fn attribute_agreement_is_corroborated_by_a_third_lineage() {
     // than hand-built: the same reader answers `Corroborated` on some cells of this corpus
     // and `WeAreNotAlone` on others, so it is stuck on neither. The hand-built pair with a
     // known cause is `the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement`.
+    //
+    // **R5-02 changed what this can ask of the corpus.** Measured at 64 seeds, *every*
+    // `WeAreNotAlone` cell is in the reader-blind class — 758 blind, 0 authoritative — so
+    // demanding a readable one here would gate on a cell the corpus does not contain. The
+    // split classifier's own both-directions control is hand-built in the control test
+    // below instead; what stays structural is that the corroboration reader reaches both
+    // `Corroborated` and `WeAreNotAlone` (in either class) on one corpus.
     assert!(
-        corroborated > 0 && not_alone > 0,
-        "арбитр застрял на одном ответе: подтверждено {corroborated}, согласие мнимое {not_alone}"
+        corroborated > 0 && not_alone + not_alone_reader_blind > 0,
+        "арбитр застрял на одном ответе: подтверждено {corroborated}, согласие мнимое \
+         {not_alone} (+ слепых {not_alone_reader_blind})"
     );
 }
 
@@ -5733,6 +6060,37 @@ fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
             "col {col}: libghostty agrees with neither side, so the agreement is not a shared reading"
         );
     }
+
+    // 4. **R5-02's classifier, both directions by hand** (METHOD §6) — the corpus cannot
+    // supply the authoritative direction (0 of 758 at 64 seeds), so it is built here.
+    // (a) The coincidence above is the blind class: the pen's bold/italic/hidden are exactly
+    // the axes an unreported blank cannot answer for. (b) With a background in the pen the
+    // accessor reports the cell and the same divergence becomes a fact about the engine.
+    // (c) On an unreported blank a divergence confined to underline is still authoritative —
+    // `occupies_row` admits the bit, so the silence itself answers "off". (d) And one on
+    // bold is not, which is (a) restated as a single axis.
+    let mut blind_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    blind_term.advance(il_under_a_pen, 0);
+    let (_, rio, _, _) = four(il_under_a_pen, 0, 0);
+    assert!(
+        !our_reading_is_authoritative(&blind_term, 0, 0, rio),
+        "the inserted blank under a bold/italic/hidden pen must classify as reader-blind"
+    );
+    let mut seeing_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    seeing_term.advance(b"\x1b[1;3;8;41m\x1b[1;1H\x1b[L", 0);
+    assert!(
+        our_reading_is_authoritative(&seeing_term, 0, 0, rio),
+        "with a background in the pen the accessor reports the cell and the reading is the engine's"
+    );
+    let blank = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    assert!(
+        our_reading_is_authoritative(&blank, 0, 0, Attrs { underline: true, ..Attrs::default() }),
+        "a divergence confined to underline is answered by the accessor's silence itself"
+    );
+    assert!(
+        !our_reading_is_authoritative(&blank, 0, 0, Attrs { bold: true, ..Attrs::default() }),
+        "and one on bold is not"
+    );
 }
 
 /// **R5 / `R4f-02` — which *mechanism* each lineage paints the pen into.** Diagnostic.
@@ -5998,14 +6356,16 @@ fn corroborated_cells(bytes: &[u8]) -> Vec<(u16, u16)> {
 /// changes to under that control was never a fact about `mt-core`.
 ///
 /// **What that does to A14's own numbers, and it is the reason this is a test rather than a
-/// note.** A14 reports 759 `WeAreNotAlone` at 64 seeds and reads it as *"libghostty leaves the
+/// note.** A14 reported 759 `WeAreNotAlone` at 64 seeds and read it as *"libghostty leaves the
 /// blank unpainted exactly as we do, so the consensus behind A1 is a 2-2 split"*. Under the
 /// control that is false: on the scroll family `mt-core` paints the pen **and libghostty does
 /// not**, so we and libghostty were reading `default` for two unrelated reasons — ours because
 /// the accessor declined to report a cell it had painted, libghostty's because it had painted
 /// nothing. That is `REMEDIATION` §1.9's coincidence arriving one level out, on the
 /// *adjudicator* rather than on the witnesses, and `WeAreNotAlone` is exactly as vulnerable to
-/// it as `Corroborated` was.
+/// it as `Corroborated` was. **Closed by R5-02**: A14 now runs this control's logic per cell
+/// (`our_reading_is_authoritative`) and counts those cells reader-blind rather than as a
+/// lineage fact — 758 blind, 0 readable on today's tree.
 #[cfg(feature = "ghostty")]
 #[test]
 fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the_margin() {
