@@ -1386,6 +1386,475 @@ fn reflow_after_resize_agrees() {
     assert!(divergences.is_empty(), "{}", divergences.join("\n"));
 }
 
+// ===================== R3h-01 / O2 / O4: the rewrap, actually compared =====================
+//
+// `reflow_after_resize_agrees` above is the witness `BEHAVIOR-MATRIX.md:398` names for **O2**
+// *"Rewrap on width change"* and `:400` for **O4** *"Scrollback rewrapped too"*, both graded
+// `FULL` across six engines. Read at its re-derived anchor (`oracle.rs:1346-1387`; the row
+// cites `:1271-1310` at `e44423a`, so it has moved **+75 lines**), what it actually does is:
+// compare `ours(...)` against `theirs(...)` — **one `String` per cell, text only** — over
+// `row 0..10 · col 0..20`, **the viewport and never history**, against **rio alone**, on a
+// payload of 40 lines of bare alphanumerics **containing no SGR byte at all**.
+//
+// So three of the four things O2 and O4 claim were never read: no attribute, no second
+// witness, no history. Three defects have since been found inside that `FULL` — `R3f-04`,
+// `R3g-01` and `R3g-02` — and none was reachable through it.
+//
+// **What is widened here, per axis and per engine, because "six engines" is the part of the
+// grade that is not true.**
+//
+// | engine | can it resize | attribute reader in this repository | on this axis |
+// | --- | --- | --- | --- |
+// | `mt-core` | `Term::resize` | `our_attrs` | **`Is`** |
+// | rio | `Crosswords::resize::<Size>` | `rio_attrs` | **`Is`** |
+// | wezterm | `Terminal::resize` | `wez_attrs` | **`Is`** |
+// | libghostty | `Terminal::resize` (reflows when wraparound is on — its own doc says so) | `ghostty_attrs` | **`Is`**, and new here |
+// | qwertty | `Terminal::resize` exists | **none** — `semantics.rs`'s `qw_rows` reads text only; a per-cell style needs the `page`/`pagelist` walk (`style_id` → `styles()`) that nothing in this tree does | **`Absent`** |
+// | alacritty | `Term::resize` exists | **none** — used in this file for the cursor only | **`Absent`** |
+//
+// Four of six, stated rather than implied. Overline is carried as `Option<bool>` for the
+// reason `attrs/mod.rs:44-47` gives and `R3h-01`'s row repeats: rio's `StyleFlags` has no
+// overline bit, so folding it into the shared `Attrs` would manufacture a permanent one-sided
+// divergence. `None` below is that absence stated, not a reading.
+
+/// One engine's viewport after the width round trip: per row, its text and each column's ink.
+type Rewrapped = Vec<(String, Vec<RewrapInk>)>;
+
+/// Which of the three states of the round trip to read.
+///
+/// **`Narrow` exists as the control and is the whole reason this is an enum.** Every engine
+/// below returns the same grid at `Wide` and at `RoundTrip`, and a harness whose two resizes
+/// silently did nothing would return exactly that too — METHOD §6's reader stuck at "yes".
+/// Reading the middle state proves the shrink rewrapped and that the payload row left the
+/// viewport for history, so the grow-back had to bring it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RewrapStage {
+    Wide,
+    Narrow,
+    RoundTrip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RewrapInk {
+    attrs: Attrs,
+    /// `None` where the engine cannot express overline at all (rio).
+    overline: Option<bool>,
+}
+
+/// The rewrap round trip's geometry. Wide enough that the payload lines wrap at the narrow
+/// width and unwrap at the wide one, and short enough that the shrink pushes rows into
+/// history — which is what makes this O4 as well as O2.
+const REWRAP_WIDE: u16 = 40;
+const REWRAP_NARROW: u16 = 20;
+const REWRAP_ROWS: u16 = 6;
+
+/// Six ladder lines, one of which carries the payload and is found by its leading `X`.
+///
+/// The index is deliberately **not** how the payload row is located after the round trip:
+/// how many rows an engine restores on the way back up is exactly the thing this harness
+/// must not assume (R3h's harness makes the same choice for the same reason).
+fn rewrap_ladder(payload: &str) -> Vec<u8> {
+    format!("L01\r\nX{payload}\r\nL03\r\nL04\r\nL05\r\nL06").into_bytes()
+}
+
+fn rewrap_payload_row(grid: &Rewrapped) -> Option<&(String, Vec<RewrapInk>)> {
+    grid.iter().find(|(text, _)| text.starts_with('X'))
+}
+
+/// The width the reader walks: the narrow stage is genuinely a narrower grid.
+fn rewrap_width(stage: RewrapStage) -> u16 {
+    if stage == RewrapStage::Narrow { REWRAP_NARROW } else { REWRAP_WIDE }
+}
+
+fn rewrap_ours(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
+    use mt_core::screen::flags;
+    let mut t = Term::new(REWRAP_WIDE, REWRAP_ROWS);
+    t.advance(bytes, 0);
+    if stage != RewrapStage::Wide {
+        t.resize(REWRAP_NARROW, REWRAP_ROWS);
+    }
+    if stage == RewrapStage::RoundTrip {
+        t.resize(REWRAP_WIDE, REWRAP_ROWS);
+    }
+    let w = rewrap_width(stage);
+    (0..REWRAP_ROWS)
+        .map(|row| {
+            (
+                (0..w).map(|col| ours(&t, col, row)).collect::<String>(),
+                (0..w)
+                    .map(|col| RewrapInk {
+                        attrs: our_attrs(&t, col, row),
+                        overline: Some(
+                            t.cell(col, row).is_some_and(|c| c.flags & flags::OVERLINE != 0),
+                        ),
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn rewrap_rio(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
+    let mut t = Crosswords::new(
+        Size { cols: REWRAP_WIDE as usize, rows: REWRAP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut t, bytes);
+    if stage != RewrapStage::Wide {
+        t.resize::<Size>(Size { cols: REWRAP_NARROW as usize, rows: REWRAP_ROWS as usize });
+    }
+    if stage == RewrapStage::RoundTrip {
+        t.resize::<Size>(Size { cols: REWRAP_WIDE as usize, rows: REWRAP_ROWS as usize });
+    }
+    let w = rewrap_width(stage);
+    (0..REWRAP_ROWS)
+        .map(|row| {
+            (
+                (0..w).map(|col| theirs(&t, col as usize, i32::from(row))).collect::<String>(),
+                (0..w)
+                    .map(|col| RewrapInk {
+                        attrs: rio_attrs(&t, col as usize, row as usize),
+                        overline: None,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn rewrap_wez(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
+    let mut t = wez_term(bytes, REWRAP_WIDE, REWRAP_ROWS);
+    let size = |cols: usize| TerminalSize {
+        rows: REWRAP_ROWS as usize,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    if stage != RewrapStage::Wide {
+        t.resize(size(REWRAP_NARROW as usize));
+    }
+    if stage == RewrapStage::RoundTrip {
+        t.resize(size(REWRAP_WIDE as usize));
+    }
+    let w = rewrap_width(stage);
+    let screen = t.screen_mut();
+    (0..REWRAP_ROWS)
+        .map(|row| {
+            let cells: Vec<Option<wezterm_term::Cell>> = (0..w)
+                .map(|col| screen.get_cell(col as usize, i64::from(row)).cloned())
+                .collect();
+            (
+                cells
+                    .iter()
+                    .map(|c| match c {
+                        Some(cell) if !cell.str().is_empty() => cell.str().to_string(),
+                        _ => " ".to_string(),
+                    })
+                    .collect::<String>(),
+                cells
+                    .iter()
+                    .map(|c| RewrapInk {
+                        attrs: c.as_ref().map_or_else(Attrs::default, wez_attrs),
+                        overline: Some(c.as_ref().is_some_and(|cell| cell.attrs().overline())),
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The fourth witness, and the one this axis has never had.
+#[cfg(feature = "ghostty")]
+fn rewrap_ghostty(bytes: &[u8], stage: RewrapStage) -> Rewrapped {
+    use libghostty_vt::terminal::{
+        Options as GhosttyOptions, Point, PointCoordinate, Terminal as GhosttyTerminal,
+    };
+
+    let mut t = GhosttyTerminal::new(GhosttyOptions {
+        cols: REWRAP_WIDE,
+        rows: REWRAP_ROWS,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
+    t.vt_write(bytes);
+    if stage != RewrapStage::Wide {
+        t.resize(REWRAP_NARROW, REWRAP_ROWS, 8, 16).expect("ghostty narrow");
+    }
+    if stage == RewrapStage::RoundTrip {
+        t.resize(REWRAP_WIDE, REWRAP_ROWS, 8, 16).expect("ghostty wide");
+    }
+    let w = rewrap_width(stage);
+    // `ghostty_ink_row` is a **colour** reader (`fg/bg/inverse` tokens), not a text one — the
+    // codepoint is a separate call, the shape `semantics.rs`'s `gh_rows` uses.
+    (0..REWRAP_ROWS)
+        .map(|row| {
+            (
+                (0..w)
+                    .map(|col| {
+                        let cell = t
+                            .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                            .and_then(|r| r.cell());
+                        match cell.and_then(|c| c.codepoint()) {
+                            Ok(0) | Err(_) => ' ',
+                            Ok(cp) => char::from_u32(cp).unwrap_or(' '),
+                        }
+                    })
+                    .collect::<String>(),
+                (0..w)
+                    .map(|col| RewrapInk {
+                        attrs: ghostty_attrs(&t, col, row),
+                        // libghostty's `style` carries no overline bit through this ABI, so
+                        // the axis is `Absent` here for the same reason it is on rio.
+                        overline: None,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// Every axis a rewrap could drop, one payload each. `X` leads every one so the row can be
+/// found after the round trip however many lines an engine restores.
+fn rewrap_payloads() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("control: no ink at all", "Y ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
+        ("bold mid-line", "\x1b[1mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
+        ("underline mid-line", "\x1b[4mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
+        ("italic mid-line", "\x1b[3mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
+        ("strike mid-line", "\x1b[9mY\x1b[m ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"),
+        // The ink is **past the narrow width**, so it is on the half of the line the shrink
+        // moves onto a continuation row and the grow-back pulls out of history. That is the
+        // half O4 is about and the half no test in this file has ever read.
+        (
+            "underline past the fold",
+            "Y ABCDEFGHIJKLMNOPQRSTUVW\x1b[4mZZZZ\x1b[m0123456789abcd",
+        ),
+        (
+            "bold past the fold",
+            "Y ABCDEFGHIJKLMNOPQRSTUVW\x1b[1mZZZZ\x1b[m0123456789abcd",
+        ),
+        (
+            "strike past the fold",
+            "Y ABCDEFGHIJKLMNOPQRSTUVW\x1b[9mZZZZ\x1b[m0123456789abcd",
+        ),
+        // Overline is a **two-witness** axis — `mt-core` and wezterm express it, rio's
+        // `StyleFlags` has no bit for it and libghostty's style carries none through this ABI.
+        // Carried as `Option` and compared only among the engines that answer `Some`.
+        (
+            "overline past the fold",
+            "Y ABCDEFGHIJKLMNOPQRSTUVW\x1b[53mZZZZ\x1b[m0123456789abcd",
+        ),
+        // A combining mark, which is the *other* half of "an attribute-and-mark sweep" and the
+        // axis `R3f-04` lived on. Three witnesses: `semantics.rs:5243` records that libghostty
+        // cannot see one at all through `codepoint()`, so it is `Blind` here and its text is
+        // excluded from the mark comparison rather than counted as a disagreement.
+        (
+            "combining mark past the fold",
+            "Y ABCDEFGHIJKLMNOPQRSTUVWZ\u{0301}ZZZ0123456789abcd",
+        ),
+    ]
+}
+
+/// The engines that can express this axis at all, as `(name, reader)`.
+///
+/// **Three without the Zig toolchain, four with it, and the sweep below is not gated on the
+/// feature.** A widening that only exists in the ghostty build would leave the featureless
+/// gate exactly as blind as the single-witness test it replaces, which is the failure this row
+/// is about.
+#[allow(clippy::type_complexity)]
+fn rewrap_witnesses() -> Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> {
+    let mut w: Vec<(&'static str, &'static dyn Fn(&[u8], RewrapStage) -> Rewrapped)> =
+        vec![("mt ", &rewrap_ours), ("rio", &rewrap_rio), ("wez", &rewrap_wez)];
+    #[cfg(feature = "ghostty")]
+    w.push(("gh ", &rewrap_ghostty));
+    w
+}
+
+/// The rewrap axis, printed for every witness at each stage of the width round trip.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_rewrap_carries_ink_across_four_witnesses() {
+    for (name, payload) in rewrap_payloads() {
+        let bytes = rewrap_ladder(payload);
+        println!("--- {name}");
+        for (engine, read) in rewrap_witnesses() {
+            let before = read(&bytes, RewrapStage::Wide);
+            let narrow = read(&bytes, RewrapStage::Narrow);
+            let after = read(&bytes, RewrapStage::RoundTrip);
+            let show = |g: &Rewrapped| match rewrap_payload_row(g) {
+                None => "ROW GONE".to_string(),
+                Some((text, ink)) => format!(
+                    "{:?} ink@[{}]",
+                    text.trim_end(),
+                    ink.iter()
+                        .enumerate()
+                        .filter(|(_, i)| i.attrs != Attrs::default() || i.overline == Some(true))
+                        .map(|(c, i)| format!("{c}:{}", rewrap_axes(*i)))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            };
+            println!("  {engine} before {}", show(&before));
+            println!("  {engine} narrow {}", show(&narrow));
+            println!("  {engine} after  {}", show(&after));
+        }
+    }
+}
+
+/// One column's ink as letters, so a row of them reads at a glance.
+fn rewrap_axes(i: RewrapInk) -> String {
+    let mut s = String::new();
+    for (on, ch) in [
+        (i.attrs.bold, 'B'),
+        (i.attrs.dim, 'D'),
+        (i.attrs.italic, 'I'),
+        (i.attrs.underline, 'U'),
+        (i.attrs.strike, 'S'),
+        (i.attrs.hidden, 'H'),
+    ] {
+        s.push(if on { ch } else { '.' });
+    }
+    s.push(match i.overline {
+        Some(true) => 'O',
+        Some(false) => '.',
+        None => '?',
+    });
+    s
+}
+
+/// **`R3h-01` / O2 / O4 — the grade, earned or not, measured rather than named.**
+///
+/// `BEHAVIOR-MATRIX.md:398` grades O2 `FULL` across six engines and `:400` grades O4 the same,
+/// both naming `reflow_after_resize_agrees` as the witness. That test reads text, one witness,
+/// no attributes and no history. This one reads **text and six attribute flags plus overline
+/// and combining marks**, over **three witnesses without the Zig toolchain and four with it**,
+/// and it goes **through history**: at the narrow width the payload row is not in the viewport
+/// on any engine, so the grow-back has to bring it back out of scrollback. That is O4 as well
+/// as O2, and it is the first time either has been compared rather than asserted.
+///
+/// **The `Narrow` stage is the control and it is load-bearing.** Every engine returns the same
+/// grid at `Wide` and at `RoundTrip`; a harness whose two resizes silently did nothing would
+/// return exactly that too, and the sweep would pass witnessing nothing. Asserting that the
+/// payload row is **absent from the narrow viewport** on every witness is what makes the green
+/// mean the rewrap happened.
+///
+/// **What is still not compared, so the addendum can say it rather than imply it:** qwertty and
+/// alacritty both have a `resize`, and neither has an attribute reader anywhere in this
+/// repository — qwertty's needs the `page`/`pagelist` walk from `style_id` to `styles()` that
+/// nothing here does. On this axis they are `Absent`, not `Is`. Four of six.
+#[test]
+fn o2_and_o4_the_rewrap_carries_ink_and_history_across_the_witnesses() {
+    let witnesses = rewrap_witnesses();
+    assert!(
+        witnesses.len() >= 3,
+        "this sweep replaces a one-witness grade and must not itself run on one"
+    );
+
+    for (name, payload) in rewrap_payloads() {
+        let bytes = rewrap_ladder(payload);
+        let mut readings: Vec<(&str, Vec<RewrapInk>, String)> = Vec::new();
+
+        for (engine, read) in &witnesses {
+            let before = read(&bytes, RewrapStage::Wide);
+            let narrow = read(&bytes, RewrapStage::Narrow);
+            let after = read(&bytes, RewrapStage::RoundTrip);
+
+            // The control: the shrink really did put the row into history.
+            assert!(
+                rewrap_payload_row(&narrow).is_none(),
+                "{name} · {engine}: the payload row is still in the narrow viewport, so the \
+                 round trip never went through scrollback and this sweep is measuring nothing"
+            );
+
+            let (before_text, before_ink) = rewrap_payload_row(&before)
+                .unwrap_or_else(|| panic!("{name} · {engine}: no payload row before the resize"));
+            let (after_text, after_ink) = rewrap_payload_row(&after).unwrap_or_else(|| {
+                panic!("{name} · {engine}: the payload row did not come back from history")
+            });
+
+            assert_eq!(
+                before_text, after_text,
+                "{name} · {engine}: the rewrap changed the row's text"
+            );
+            assert_eq!(
+                before_ink, after_ink,
+                "{name} · {engine}: the rewrap changed the row's ink"
+            );
+            readings.push((engine, after_ink.clone(), after_text.clone()));
+        }
+
+        // And the witnesses against each other, per axis. `attrs` is the six flags every
+        // engine here can express; `overline` is compared only among the engines that answer
+        // `Some`; text is compared only among engines that can see a combining mark, which
+        // excludes libghostty on the mark payload.
+        let (first_name, first_ink, first_text) = &readings[0];
+        for (engine, ink, text) in &readings[1..] {
+            let flags: Vec<Attrs> = ink.iter().map(|i| i.attrs).collect();
+            let first_flags: Vec<Attrs> = first_ink.iter().map(|i| i.attrs).collect();
+            assert_eq!(
+                first_flags, flags,
+                "{name}: {first_name} and {engine} disagree about the ink of the rewrapped row"
+            );
+            let comparable_overline = first_ink[0].overline.is_some() && ink[0].overline.is_some();
+            if comparable_overline {
+                let a: Vec<Option<bool>> = first_ink.iter().map(|i| i.overline).collect();
+                let b: Vec<Option<bool>> = ink.iter().map(|i| i.overline).collect();
+                assert_eq!(a, b, "{name}: {first_name} and {engine} disagree about overline");
+            }
+            if !(name.contains("combining mark") && *engine == "gh ") {
+                assert_eq!(
+                    first_text, text,
+                    "{name}: {first_name} and {engine} disagree about the rewrapped row's text"
+                );
+            }
+        }
+    }
+}
+
+/// **Positive control for the sweep above — METHOD §6, both directions.**
+///
+/// A reader stuck at "no ink anywhere" would agree with itself across the round trip on every
+/// payload and pass the whole sweep. So: the ink payloads must actually *read* as inked on
+/// every witness that can express the axis, and the control payload must read clean. Without
+/// this the sweep's green is `0 vs 0`.
+#[test]
+fn control_the_rewrap_readers_see_ink_and_its_absence() {
+    let witnesses = rewrap_witnesses();
+
+    let inked = rewrap_ladder("Y ABCDEFGHIJKLMNOPQRSTUVW\x1b[4mZZZZ\x1b[m0123456789abcd");
+    for (engine, read) in &witnesses {
+        let g = read(&inked, RewrapStage::RoundTrip);
+        let (_, ink) = rewrap_payload_row(&g)
+            .unwrap_or_else(|| panic!("{engine}: no payload row after the round trip"));
+        assert!(
+            ink.iter().any(|i| i.attrs.underline),
+            "{engine}: the reader reports no underline on a row written with one — every \
+             reading in the sweep is the instrument, not the engine"
+        );
+    }
+
+    let bare = rewrap_ladder("Y ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd");
+    for (engine, read) in &witnesses {
+        let g = read(&bare, RewrapStage::RoundTrip);
+        let (_, ink) = rewrap_payload_row(&g)
+            .unwrap_or_else(|| panic!("{engine}: no payload row after the round trip"));
+        assert!(
+            ink.iter().all(|i| i.attrs == Attrs::default()),
+            "{engine}: the reader reports ink on a row written without any — it is stuck at yes"
+        );
+    }
+
+    println!(
+        "control O2/O4: {} witnesses, underline seen on all, bare row clean on all",
+        witnesses.len()
+    );
+}
+
 // ------------------------------------------- consensus: three engines at once ---
 
 /// wezterm asks its embedder for the scrollback cap and the palette. Both are set to match
@@ -5193,6 +5662,740 @@ fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
             "col {col}: libghostty agrees with neither side, so the agreement is not a shared reading"
         );
     }
+}
+
+/// **R5 / `R4f-02` — which *mechanism* each lineage paints the pen into.** Diagnostic.
+///
+/// `is_known_blank_pen_divergence` is keyed on the *shape* of a cell — blank, ours default,
+/// theirs not — and says nothing about how the blank got there. A14 then reports 759 cells at
+/// 64 seeds where libghostty is with us and 11 where it is not, and the row asks which of the
+/// two mt-core is. That question is about a mechanism, so it is answered by naming the
+/// mechanisms one at a time rather than by reducing one seed.
+#[cfg(feature = "ghostty")]
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_which_mechanism_paints_the_pen_into_a_blank() {
+    for (name, bytes, col, row) in blank_pen_mechanisms() {
+        let (mine, rio, wez, gh) = four_attrs(bytes, *col, *row);
+        let verdict = if rio == wez && mine != rio {
+            format!("{:?}", corroborate(mine, rio, gh))
+        } else {
+            "witnesses split".to_string()
+        };
+        // Whether our **public accessor** reports the cell at all. `Screen::cell` returns
+        // `None` for a space with a default background whose only attributes cannot be seen
+        // on a space, so "we read default" has two causes and this column separates them.
+        let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        t.advance(bytes, 0);
+        let present = if t.cell(*col, *row).is_some() { "cell" } else { "None" };
+        println!(
+            "{name:34} ({col},{row})  наш {} [{present}]  rio {}  wez {}  gh {}   {verdict}",
+            flags_of(mine),
+            flags_of(rio),
+            flags_of(wez),
+            flags_of(gh)
+        );
+    }
+}
+
+/// Every way a blank cell is produced in this engine family, each with the cell to read.
+/// Grid is `SWEEP_COLS` x `SWEEP_ROWS` = 20x8 throughout.
+#[cfg(feature = "ghostty")]
+#[allow(clippy::type_complexity)]
+fn blank_pen_mechanisms() -> &'static [(&'static str, &'static [u8], u16, u16)] {
+    &[
+        // --- erasures: the cell is blanked in place, nothing moves ---
+        ("EL  erase to end of line", b"ABCDE\x1b[1;3;8m\x1b[1;3H\x1b[K", 5, 0),
+        ("ED  erase display", b"ABCDE\r\nFGHIJ\x1b[1;3;8m\x1b[2J", 2, 1),
+        ("ECH erase n characters", b"XXXXXXXXXX\x1b[1;3;8m\x1b[1;1H\x1b[5X", 2, 0),
+        // --- shifts: the blank arrives at the edge the shift vacates ---
+        ("ICH insert n blanks", b"XXXXXXXXXX\x1b[1;3;8m\x1b[1;1H\x1b[5@", 2, 0),
+        ("DCH delete n chars", b"XXXXXXXXXX\x1b[1;3;8m\x1b[1;1H\x1b[5P", 17, 0),
+        // --- row-level inserts and deletes ---
+        ("IL  insert line", b"\x1b[1;3;8m\x1b[1;1H\x1b[L", 2, 0),
+        ("DL  delete line", b"\x1b[1;3;8m\x1b[1;1H\x1b[M", 2, 7),
+        // --- scrolls: a row leaves the screen and a fresh one arrives ---
+        ("LF  scroll up at the bottom", b"A\x1b[1;3;8m\x1b[8;1H\n", 2, 7),
+        ("RI  scroll down at the top", b"A\x1b[1;3;8m\x1b[1;1H\x1bM", 2, 0),
+        ("LF  scroll inside DECSTBM", b"A\x1b[1;3;8m\x1b[2;5r\x1b[5;1H\n", 2, 4),
+        // --- the control: a cell that holds a character under the same pen ---
+        ("(control) a written cell", b"\x1b[1;3;8mZ", 0, 0),
+        // --- the same mechanisms again with a **non-default background** in the pen ---
+        //
+        // `Screen::cell` returns `None` for a space whose only attributes cannot be seen on
+        // a space (`screen.rs`, `occupies_row`: `ch != ' ' || bg != 0 || flags &
+        // {OVERLINE,UNDERLINE,STRIKE,CURSOR_CELL,WIDE_TRAIL}`), and `our_attrs` reads
+        // `Attrs::default()` when the accessor says `None`. So bold, dim, italic and conceal
+        // on a default-background blank are **invisible to the reader**, whatever the engine
+        // stored. Adding `SGR 41` makes `bg != 0`, the accessor returns the cell, and the
+        // same six bits become readable — which is how "we do not carry the pen" and "our
+        // public accessor does not report it" are told apart.
+        ("EL   + bg", b"ABCDE\x1b[1;3;8;41m\x1b[1;3H\x1b[K", 5, 0),
+        ("ED   + bg", b"ABCDE\r\nFGHIJ\x1b[1;3;8;41m\x1b[2J", 2, 1),
+        ("ECH  + bg", b"XXXXXXXXXX\x1b[1;3;8;41m\x1b[1;1H\x1b[5X", 2, 0),
+        ("ICH  + bg", b"XXXXXXXXXX\x1b[1;3;8;41m\x1b[1;1H\x1b[5@", 2, 0),
+        ("DCH  + bg", b"XXXXXXXXXX\x1b[1;3;8;41m\x1b[1;1H\x1b[5P", 17, 0),
+        ("IL   + bg", b"\x1b[1;3;8;41m\x1b[1;1H\x1b[L", 2, 0),
+        ("DL   + bg", b"\x1b[1;3;8;41m\x1b[1;1H\x1b[M", 2, 7),
+        ("LF   + bg", b"A\x1b[1;3;8;41m\x1b[8;1H\n", 2, 7),
+        ("RI   + bg", b"A\x1b[1;3;8;41m\x1b[1;1H\x1bM", 2, 0),
+        ("DECSTBM LF + bg", b"A\x1b[1;3;8;41m\x1b[2;5r\x1b[5;1H\n", 2, 4),
+        // --- the wide-pair straddle: seeds 5 and 41 reduced to three ops ---
+        ("wide char will not fit at col 19", b"\x1b[8m\x1b[7;20H\xe6\x9c\xac", 19, 6),
+        ("wide char will not fit, + bg", b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac", 19, 6),
+        // --- an underline pen, which `occupies_row` *does* let through ---
+        ("LF   under an underline pen", b"A\x1b[4m\x1b[8;1H\n", 2, 7),
+        // --- the sweep's own corroborated cells, reduced, with and without the bg control ---
+        (
+            "seed 10 reduced",
+            b"\x1b[8m \x1b[8;19H\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\x1b[2M\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\r\n",
+            0,
+            6,
+        ),
+        (
+            "seed 10 reduced + bg",
+            b"\x1b[8;41m \x1b[8;19H\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\x1b[2M\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\r\n",
+            0,
+            6,
+        ),
+        ("seed 11 reduced", b"\x1b[2;7r\x1b[2m\x1b[4;15H\x1b[4M\xe6\x97\xa5\x1b[2L", 0, 5),
+        ("seed 11 reduced + bg", b"\x1b[2;7r\x1b[2;41m\x1b[4;15H\x1b[4M\xe6\x97\xa5\x1b[2L", 0, 5),
+        ("seed 41 reduced", b"\x1b[8m\x1b[4;19Ho\xe6\x9c\xac", 19, 3),
+        ("seed 41 reduced + bg", b"\x1b[8;41m\x1b[4;19Ho\xe6\x9c\xac", 19, 3),
+    ]
+}
+
+/// All four readings of one cell. The same construction every axis in this file uses; kept
+/// beside the table so the probe and the pinned test below cannot drift apart.
+#[cfg(feature = "ghostty")]
+fn four_attrs(bytes: &[u8], col: u16, row: u16) -> (Attrs, Attrs, Attrs, Attrs) {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(bytes, 0);
+    let mut rio_term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut rio_term, bytes);
+    let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS)[usize::from(row)][usize::from(col)];
+    let mut g = GhosttyTerminal::new(GhosttyOptions {
+        cols: SWEEP_COLS,
+        rows: SWEEP_ROWS,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
+    g.vt_write(bytes);
+    (
+        our_attrs(&mine_term, col, row),
+        rio_attrs(&rio_term, usize::from(col), usize::from(row)),
+        wez,
+        ghostty_attrs(&g, col, row),
+    )
+}
+
+/// `Attrs` as six letters, so a table of them is readable at a glance.
+#[cfg(feature = "ghostty")]
+fn flags_of(a: Attrs) -> String {
+    let mut s = String::new();
+    for (on, ch) in [
+        (a.bold, 'B'),
+        (a.dim, 'D'),
+        (a.italic, 'I'),
+        (a.underline, 'U'),
+        (a.strike, 'S'),
+        (a.hidden, 'H'),
+    ] {
+        s.push(if on { ch } else { '.' });
+    }
+    s
+}
+
+/// **R5 / `R4f-02` — every corroborated blank-pen cell, reduced to the ops that cause it.**
+///
+/// The mechanism table above says no *single* mechanism produces a `Corroborated` blank: on
+/// `ED`, `IL`, `DL`, `RI` and every flavour of scroll the third lineage leaves the blank
+/// unpainted exactly as we do, and on `EL`/`ECH` the witnesses do not even agree. So whatever
+/// makes the sweep's eleven cells 3-1 is a **composition**, and the minimiser is the tool that
+/// names it (`D-04`, `R1e-01`).
+#[cfg(feature = "ghostty")]
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_reduce_the_corroborated_blank_pen_cells() {
+    let mut seen: Vec<(u64, u16, u16)> = Vec::new();
+    for seed in 0..seed_count() {
+        for (row, col) in corroborated_cells(&random_stream(seed, 400)) {
+            seen.push((seed, row, col));
+        }
+    }
+    println!("corroborated cells at {} сидов: {}", seed_count(), seen.len());
+
+    let mut reduced_seeds: Vec<u64> = Vec::new();
+    for (seed, row, col) in &seen {
+        println!("  seed {seed} row {row} col {col}");
+        if reduced_seeds.contains(seed) {
+            continue;
+        }
+        reduced_seeds.push(*seed);
+        let (row, col) = (*row, *col);
+        let ops = random_ops(*seed, 400);
+        let fails = move |ops: &[Vec<u8>]| corroborated_cells(&ops.concat()).contains(&(row, col));
+        let reduced = minimise_ops(&ops, &fails);
+        if reduced.is_empty() {
+            println!("    (did not reduce)");
+            continue;
+        }
+        let (mine, rio, wez, gh) = four_attrs(&reduced.concat(), col, row);
+        println!(
+            "    {} ops -> {} ops: {}\n    наш {} rio {} wez {} gh {}  текст {:?}",
+            ops.len(),
+            reduced.len(),
+            describe_ops(&reduced),
+            flags_of(mine),
+            flags_of(rio),
+            flags_of(wez),
+            flags_of(gh),
+            ours(&{ let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS); t.advance(&reduced.concat(), 0); t }, col, row)
+        );
+    }
+}
+
+/// Every cell of one stream that A14 would count `Corroborated`: blank-or-not, the two
+/// witnesses agree against us, and the third lineage is with them. Returns `(row, col)`.
+#[cfg(feature = "ghostty")]
+fn corroborated_cells(bytes: &[u8]) -> Vec<(u16, u16)> {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(bytes, 0);
+    let mut rio_term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut rio_term, bytes);
+    let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let mut g = GhosttyTerminal::new(GhosttyOptions {
+        cols: SWEEP_COLS,
+        rows: SWEEP_ROWS,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
+    g.vt_write(bytes);
+
+    let mut out = Vec::new();
+    for row in 0..SWEEP_ROWS {
+        for col in 0..SWEEP_COLS {
+            let mine = our_attrs(&mine_term, col, row);
+            let rio = rio_attrs(&rio_term, usize::from(col), usize::from(row));
+            let w = wez[usize::from(row)][usize::from(col)];
+            if rio != w || mine == rio {
+                continue;
+            }
+            if corroborate(mine, rio, ghostty_attrs(&g, col, row)) == Corroboration::Corroborated {
+                out.push((row, col));
+            }
+        }
+    }
+    out
+}
+
+/// **`R4f-02`, answered — and the answer is three different things, not one.**
+///
+/// The row asked whether the eleven cells `is_known_blank_pen_divergence` absorbs at 64 seeds
+/// are a defect of `mt-core`'s or an intentional difference. Measured with the mechanism table
+/// above, they are neither one thing nor the other: **seven are our reader, two are `R2x-04`
+/// in its already-characterised direction, and two are a genuine 3-1 against us on a mechanism
+/// nobody had named.** This test pins all three so none of them can rot back into "the filter
+/// is too wide".
+///
+/// **The control that separates them is a background colour in the pen, and it is the whole
+/// method.** `Screen::cell` returns `None` for a space with a default background whose only
+/// attributes cannot be seen on a space — `occupies_row` admits `OVERLINE`, `UNDERLINE`,
+/// `STRIKE`, `CURSOR_CELL`, `WIDE_TRAIL` and nothing else — and `our_attrs` reads
+/// `Attrs::default()` whenever the accessor says `None`. So on bold, dim, italic and conceal
+/// over a default-background blank, **`our_attrs` cannot express the axis at all**: it is
+/// `Blind` in R4e's registry, not `Is`. Adding `SGR 41` to the same pen makes `bg != 0`, the
+/// accessor returns the cell, and the same six bits become readable. Whatever the reading
+/// changes to under that control was never a fact about `mt-core`.
+///
+/// **What that does to A14's own numbers, and it is the reason this is a test rather than a
+/// note.** A14 reports 759 `WeAreNotAlone` at 64 seeds and reads it as *"libghostty leaves the
+/// blank unpainted exactly as we do, so the consensus behind A1 is a 2-2 split"*. Under the
+/// control that is false: on the scroll family `mt-core` paints the pen **and libghostty does
+/// not**, so we and libghostty were reading `default` for two unrelated reasons — ours because
+/// the accessor declined to report a cell it had painted, libghostty's because it had painted
+/// nothing. That is `REMEDIATION` §1.9's coincidence arriving one level out, on the
+/// *adjudicator* rather than on the witnesses, and `WeAreNotAlone` is exactly as vulnerable to
+/// it as `Corroborated` was.
+#[cfg(feature = "ghostty")]
+#[test]
+fn the_blank_pen_divergence_is_our_reader_except_where_a_wide_pair_straddles_the_margin() {
+    // ---- 1. The scroll family: our reader, not our engine. ----
+    //
+    // Same mechanism, same pen, twice — once with a default background and once with `SGR 41`.
+    // Every one of these flips from "we carry nothing" to "we carry exactly what both
+    // witnesses carry", which is a statement about `Screen::cell` and not about the scroll.
+    for (name, blind, seeing, col, row) in [
+        ("IL", &b"\x1b[1;3;8m\x1b[1;1H\x1b[L"[..], &b"\x1b[1;3;8;41m\x1b[1;1H\x1b[L"[..], 2, 0),
+        ("DL", &b"\x1b[1;3;8m\x1b[1;1H\x1b[M"[..], &b"\x1b[1;3;8;41m\x1b[1;1H\x1b[M"[..], 2, 7),
+        ("LF", &b"A\x1b[1;3;8m\x1b[8;1H\n"[..], &b"A\x1b[1;3;8;41m\x1b[8;1H\n"[..], 2, 7),
+        ("RI", &b"A\x1b[1;3;8m\x1b[1;1H\x1bM"[..], &b"A\x1b[1;3;8;41m\x1b[1;1H\x1bM"[..], 2, 0),
+    ] {
+        let (mine, rio, wez, gh) = four_attrs(blind, col, row);
+        assert_eq!(mine, Attrs::default(), "{name}: the blind reading is A1's signature");
+        assert_eq!(rio, wez, "{name}: and the two witnesses agree against it");
+        assert_eq!(
+            corroborate(mine, rio, gh),
+            Corroboration::WeAreNotAlone,
+            "{name}: which A14 reads as a 2-2 split with libghostty on our side"
+        );
+
+        let (mine, rio, wez, gh) = four_attrs(seeing, col, row);
+        assert_eq!(
+            mine, rio,
+            "{name}: with a background in the pen we carry exactly what rio carries — the \
+             engine was never the difference"
+        );
+        assert_eq!(mine, wez, "{name}: and exactly what wezterm carries");
+        assert_eq!(
+            gh,
+            Attrs::default(),
+            "{name}: and libghostty is the one engine of the four that paints nothing — so the \
+             `WeAreNotAlone` above is two unrelated routes to one reading, not agreement"
+        );
+    }
+
+    // ---- 2. The wide pair that will not fit at the right margin: a real 3-1 against us. ----
+    //
+    // `term.rs`'s `print_char` blanks the odd column a deferred wide character leaves behind
+    // with `put(col, row, ' ', fg, bg, 0, now)` — the pen's colours, attributes hard-zeroed,
+    // and no `ext` at all. All three other lineages put the whole pen there. The background
+    // control does **not** lift this one: with `SGR 41` the accessor returns the cell (the bg
+    // did travel) and the flags are still empty, so the reader can express the axis and we are
+    // still alone. This is the pass's first `INCORRECT` and it is filed as `R5-01`.
+    //
+    // **Which two of these four rows actually guard, measured rather than assumed.** Injecting
+    // the fix — `put_ext(col, row, ' ', fg, bg, self.pen.write_attrs(), self.pen.ext, now)` at
+    // `term.rs`'s straddle blank — reddens `seed 5 + bg` and `seed 41 + bg` and leaves the two
+    // bare rows **green**, because without a background the accessor still declines to report
+    // the cell whatever the engine put in it. So the bare rows record what the sweep sees and
+    // guard nothing; the `+ bg` rows are the guard. Stated because a row that passes its own
+    // inverse mutation is the false green METHOD §5 exists to catch, and leaving all four
+    // looking alike is how it survives.
+    //
+    // **This test therefore asserts the measured, wrong state on purpose**, the Pass-2
+    // convention (`REMEDIATION` §1.4): the fix session that lands `R5-01` inverts the two
+    // `+ bg` rows to `assert_eq!(mine, rio)` in the same change, or the gate goes red.
+    for (name, bytes, col, row) in [
+        ("seed 5", &b"\x1b[8m\x1b[7;20H\xe6\x9c\xac"[..], 19u16, 6u16),
+        ("seed 5 + bg", &b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac"[..], 19, 6),
+        ("seed 41", &b"\x1b[8m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
+        ("seed 41 + bg", &b"\x1b[8;41m\x1b[4;19Ho\xe6\x9c\xac"[..], 19, 3),
+    ] {
+        let (mine, rio, wez, gh) = four_attrs(bytes, col, row);
+        assert_eq!(mine, Attrs::default(), "{name}: we leave the straddle spacer unpainted");
+        assert_eq!(rio, wez, "{name}: the two witnesses agree");
+        assert_eq!(
+            corroborate(mine, rio, gh),
+            Corroboration::Corroborated,
+            "{name}: and libghostty is with them — three lineages against us"
+        );
+    }
+    // The half of the control that makes the paragraph above a measurement: with a background
+    // in the pen the accessor *does* return the cell, so `Attrs::default()` there is the
+    // engine's answer and not the reader's silence.
+    let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    t.advance(b"\x1b[8;41m\x1b[7;20H\xe6\x9c\xac", 0);
+    assert!(
+        t.cell(19, 6).is_some(),
+        "the straddle spacer is reported by the accessor once the pen has a background — if it \
+         is not, this row's verdict is about the reader after all"
+    );
+
+    // ---- 3. The blind cells really are blind, stated as its own assertion. ----
+    //
+    // METHOD §6: a control that can only say one thing is not a control. `occupies_row`
+    // admits `UNDERLINE`, so the *same* scroll under an underline pen is readable with no
+    // background at all — which proves the silence above is keyed on the attribute rather
+    // than on the scroll.
+    let (mine, _, _, _) = four_attrs(b"A\x1b[4m\x1b[8;1H\n", 2, 7);
+    assert!(
+        mine.underline,
+        "an underline pen must survive the same scroll the bold pen disappeared through, or \
+         the accessor is not the explanation"
+    );
+    let (mine, _, _, _) = four_attrs(b"A\x1b[1m\x1b[8;1H\n", 2, 7);
+    assert!(
+        !mine.bold,
+        "and bold must not, or there is nothing here for the background control to reveal"
+    );
+}
+
+/// **R5 / `R4f-06` — the three 2000-seed cells `random_streams_agree` still calls unexplained.**
+///
+/// `R4f` established what they are *not*: their history depths agree on all three engines, so
+/// `R2x-05`'s row offset does not reach them. This reduces each to its ops and puts the cell to
+/// every witness the tree has, which is what tells "rio is the outlier" from "we are".
+#[cfg(feature = "ghostty")]
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_reduce_the_three_unexplained_2000_seed_cells() {
+    for (seed, row, col) in [(292u64, 4u16, 17u16), (878, 0, 18), (1386, 4, 16)] {
+        let ops = random_ops(seed, 400);
+        // **The predicate is the sweep's own classifier, not "a mismatch here".** Reducing
+        // under the looser condition finds a shorter stream that reproduces *a* divergence at
+        // the cell — which is very often an ordinary `R2x-01` the classifier does explain, and
+        // the reduction then answers a question nobody asked. This mirrors
+        // `random_streams_agree`'s three branches exactly.
+        let fails = move |ops: &[Vec<u8>]| {
+            let bytes = ops.concat();
+            let mismatches = all_mismatches(&bytes, SWEEP_COLS, SWEEP_ROWS);
+            if mismatches.is_empty() {
+                return false;
+            }
+            let wez = mismatches
+                .iter()
+                .any(|m| !is_known_pending_wrap_el_divergence(m))
+                .then(|| wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+            let wez_alignment = wez.as_ref().map(|_| {
+                let (mine, _rio, w) = history_depths(&bytes, SWEEP_COLS, SWEEP_ROWS);
+                aligned(mine, w)
+            });
+            mismatches.iter().any(|m| {
+                m.row == row
+                    && m.col == col
+                    && !is_known_pending_wrap_el_divergence(m)
+                    && !(wez_alignment == Some(Aligned::Blind)
+                        && m.col >= SWEEP_COLS - MAX_EDIT_COUNT
+                        && m.theirs == " "
+                        && m.ours != " ")
+                    && !wez.as_ref().is_some_and(|w| is_rio_dch_right_edge_overerase(m, w))
+            })
+        };
+        let reduced = minimise_ops(&ops, &fails);
+        if reduced.is_empty() {
+            println!("seed {seed}: did not reduce");
+            continue;
+        }
+        let bytes = reduced.concat();
+        println!(
+            "seed {seed} row {row} col {col}: {} ops -> {} ops: {}",
+            ops.len(),
+            reduced.len(),
+            describe_ops(&reduced)
+        );
+        let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine.advance(&bytes, 0);
+        let rio = rio_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let gh = {
+            use libghostty_vt::terminal::{
+                Options as GhosttyOptions, Point, PointCoordinate, Terminal as GhosttyTerminal,
+            };
+            let mut t = GhosttyTerminal::new(GhosttyOptions {
+                cols: SWEEP_COLS,
+                rows: SWEEP_ROWS,
+                max_scrollback: 1 << 20,
+            })
+            .expect("ghostty terminal");
+            t.vt_write(&bytes);
+            (0..SWEEP_ROWS)
+                .map(|r| {
+                    (0..SWEEP_COLS)
+                        .map(|c| {
+                            let cell = t
+                                .grid_ref(Point::Active(PointCoordinate { x: c, y: u32::from(r) }))
+                                .and_then(|g| g.cell());
+                            match cell.and_then(|c| c.codepoint()) {
+                                Ok(0) | Err(_) => ' ',
+                                Ok(cp) => char::from_u32(cp).unwrap_or(' '),
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let (m, r, w) = history_depths(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        println!("  глубина истории: наш {m}, rio {r}, wez {w}");
+        for rr in 0..SWEEP_ROWS {
+            let ours_row: String = (0..SWEEP_COLS).map(|c| ours(&mine, c, rr)).collect();
+            let mark = if rr == row { '>' } else { ' ' };
+            println!("  {mark}{rr} mt  {:?}", ours_row);
+            println!("   {rr} rio {:?}", rio[usize::from(rr)].concat());
+            println!("   {rr} wez {:?}", wez[usize::from(rr)].concat());
+            println!("   {rr} gh  {:?}", gh[usize::from(rr)]);
+        }
+    }
+}
+
+/// **`R4f-06`, characterised — the three cells that keep the 2000-seed corpus red are all
+/// `R2x-01`, and none of them is ours.**
+///
+/// `R4f` established what they are not: their history depths **agree** on all three engines, so
+/// `R2x-05`'s row offset does not reach them and the `Aligned::Blind` branch of
+/// `random_streams_agree` cannot fire. Reduced under the sweep's own classifier — not under
+/// "a mismatch exists here", which finds a shorter stream reproducing an ordinary explained
+/// `R2x-01` and answers a question nobody asked — all three come back with one shape:
+///
+/// 1. the stream carries a `CSI n P` within `n` columns of the right edge, so **rio's
+///    `delete_chars` over-erase** (`R2x-01`) blanks a cell no shift ever vacated;
+/// 2. **wezterm — the witness whose agreement is what `is_rio_dch_right_edge_overerase`
+///    requires — has its row shifted two columns** by a wide character it placed at the last
+///    column where we and rio wrapped it (`R2x-05`'s mechanism), so its reading at that column
+///    names a different cell and the clause fails;
+/// 3. the shift is **inside the row**. The history depths are equal, so `Aligned`, which
+///    measures depth alone, reports `Is` and the blindness branch does not excuse it either;
+/// 4. **libghostty, which the classifier never consults, reads exactly what we read.**
+///
+/// So the answer to the row's question — *"is the 2000-seed corpus now green, and if not what
+/// else is left"* — is: **it is still red, three cells, and nothing else is left.** Every one is
+/// rio's defect with our reading corroborated by a third lineage. What stands between the
+/// corpus and green is not a bug of ours but `Aligned`'s depth-only definition of alignment;
+/// filed as `R5-04`, not fixed here, because a gate filter widened without the reading behind
+/// it is exactly what `REMEDIATION` §1.9 and `R4f-02` are about.
+#[test]
+fn the_three_unexplained_2000_seed_cells_are_rios_over_erase_with_wezterm_shifted_inside_the_row() {
+    for (name, bytes, row, col) in r4f06_cells() {
+        let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine.advance(bytes, 0);
+        let rio = rio_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let (r, c) = (usize::from(*row), usize::from(*col));
+
+        let ours_cell = ours(&mine, *col, *row);
+        assert_ne!(ours_cell, " ", "{name}: we hold a character at the cell in question");
+        assert_eq!(rio[r][c], " ", "{name}: rio has blanked it — the `R2x-01` shape");
+
+        // The reason the existing classifier cannot fire: wezterm's row is offset **inside
+        // the row**, so the column that would confirm us names something else.
+        assert_ne!(
+            wez[r][c], ours_cell,
+            "{name}: wezterm's row is no longer shifted — `is_rio_dch_right_edge_overerase` \
+             would now fire and this cell is not what this test characterises"
+        );
+        // And the offset really is a *column* one: wezterm still holds the row, displaced
+        // along it, rather than agreeing with rio that the cell is empty. The displacement is
+        // not one fixed number — seed 878 and seed 1386 are two columns out, seed 292 is
+        // three and has lost characters to its own `DCH` besides — so what is asserted is
+        // that the row is not ours cell-for-cell while its *depth* is, which is exactly the
+        // condition `Aligned` cannot see.
+        let wez_row = wez[r].concat();
+        let our_row: String = (0..SWEEP_COLS).map(|x| ours(&mine, x, *row)).collect();
+        assert_ne!(
+            wez_row, our_row,
+            "{name}: wezterm's row is ours after all, so the cross-check is readable and this              cell is not what this test characterises"
+        );
+
+        // The depth axis, which is what `Aligned` measures, agrees — which is precisely why
+        // the `Blind` branch does not excuse these three.
+        let (m, _rio_depth, w) = history_depths(bytes, SWEEP_COLS, SWEEP_ROWS);
+        assert_eq!(
+            aligned(m, w),
+            Aligned::Is,
+            "{name}: the depths disagree after all, and then this is `R2x-05` and not a new shape"
+        );
+    }
+}
+
+/// The third lineage on the same three cells — the reading that settles whose defect it is.
+#[cfg(feature = "ghostty")]
+#[test]
+fn the_three_unexplained_2000_seed_cells_are_corroborated_against_rio_by_libghostty() {
+    use libghostty_vt::terminal::{
+        Options as GhosttyOptions, Point, PointCoordinate, Terminal as GhosttyTerminal,
+    };
+    for (name, bytes, row, col) in r4f06_cells() {
+        let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine.advance(bytes, 0);
+        let mut g = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        g.vt_write(bytes);
+        let gh = g
+            .grid_ref(Point::Active(PointCoordinate { x: *col, y: u32::from(*row) }))
+            .and_then(|r| r.cell())
+            .and_then(|c| c.codepoint())
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(|| " ".to_string(), |c| c.to_string());
+        assert_eq!(
+            gh,
+            ours(&mine, *col, *row),
+            "{name}: libghostty no longer reads the cell as we do — the verdict that these are \
+             rio's and not ours rests on this line"
+        );
+    }
+}
+
+/// The three streams, reduced from 400 ops each by `minimise_ops` under
+/// `random_streams_agree`'s own classifier, with the cell each one is about.
+#[allow(clippy::type_complexity)]
+fn r4f06_cells() -> &'static [(&'static str, &'static [u8], u16, u16)] {
+    &[
+        (
+            "seed 292",
+            b"\x1b[3;7r\x1b[8;8H\xe6\x97\xa5\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\xe6\x9c\xac\x1b[3@\x1b[r\x1b[3M\x1b[5;19H\x1b[3P",
+            4,
+            17,
+        ),
+        (
+            "seed 878",
+            b"\x1b[2;4H\xe8\xaa\x9e\xe8\xaa\x9ej\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\xe6\x97\xa5xn\x1b[4P\x1b[3;8r\r\n\x1b[2@\x1b[1;3r\x1b[3;10H\r\n",
+            0,
+            18,
+        ),
+        (
+            "seed 1386",
+            b"\x1b[1;7r\x1b[5;20H\xe8\xaa\x9e\xe6\x9c\xac\xe6\x97\xa5\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\xd0\xb0\xd0\xb1\xd0\xb2\xd0\xb3\xd0\xb4\xe6\x97\xa5\x1b[4P\r\n\r\n",
+            4,
+            16,
+        ),
+    ]
+}
+
+/// **R5 / `R4f-05` — A12's uncharacterised remainder, grouped by shape and then minimised.**
+///
+/// The comment above A12's gate says the remainder *"was one shape when it was 7"* and that at 60
+/// it is at least two. This answers the question the comment leaves open: it classifies every
+/// remaining cell by **which axes differ and in which direction**, prints the histogram, and then
+/// reduces one representative of each shape with `minimise_ops` (`D-04`, `R1e-01`).
+#[cfg(feature = "ghostty")]
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_characterise_the_a12_tie_remainder() {
+    use std::collections::BTreeMap;
+    let mut shapes: BTreeMap<String, Vec<(u64, u16, u16)>> = BTreeMap::new();
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        for (row, col, mine, m, blank) in a12_remainder(&bytes) {
+            shapes.entry(format!("{:6} {}", if blank { "blank" } else { "CHAR" }, a12_shape(mine, m)))
+                .or_default()
+                .push((seed, row, col));
+        }
+    }
+    println!("A12 remainder over {} сидов: {} ячеек, {} форм", seed_count(),
+             shapes.values().map(Vec::len).sum::<usize>(), shapes.len());
+    for (shape, cells) in &shapes {
+        println!("  {shape:52} x{:<5} first {:?}", cells.len(), &cells[..cells.len().min(3)]);
+    }
+    for (shape, cells) in &shapes {
+        let (seed, row, col) = cells[0];
+        let ops = random_ops(seed, 400);
+        let fails =
+            move |ops: &[Vec<u8>]| a12_remainder(&ops.concat()).iter().any(|(r, c, ..)| *r == row && *c == col);
+        let reduced = minimise_ops(&ops, &fails);
+        if reduced.is_empty() {
+            println!("\n{shape}: seed {seed} did not reduce");
+            continue;
+        }
+        let bytes = reduced.concat();
+        let one = a12_remainder(&bytes).into_iter().find(|(r, c, ..)| *r == row && *c == col);
+        println!(
+            "\n{shape}\n  seed {seed} row {row} col {col}: {} ops -> {} ops: {}\n  {:?}",
+            ops.len(),
+            reduced.len(),
+            describe_ops(&reduced),
+            one
+        );
+    }
+}
+
+/// One shape name for a remainder cell: which of the six axes differ, and which side holds each.
+#[cfg(feature = "ghostty")]
+fn a12_shape(mine: Attrs, m: Attrs) -> String {
+    let axes = [
+        ("bold", mine.bold, m.bold),
+        ("dim", mine.dim, m.dim),
+        ("italic", mine.italic, m.italic),
+        ("underline", mine.underline, m.underline),
+        ("strike", mine.strike, m.strike),
+        ("hidden", mine.hidden, m.hidden),
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for (name, a, b) in axes {
+        if a != b {
+            parts.push(format!("{name}:{}", if a { "ours" } else { "theirs" }));
+        }
+    }
+    if parts.is_empty() { "identical?".to_string() } else { parts.join("+") }
+}
+
+/// Every cell of one stream that A12 counts in `против нас необъяснённых`, as
+/// `(row, col, ours, the majority's)`. A restatement of A12's own match arms — a second copy
+/// would drift, so this is written once and the probe above is the only caller.
+#[cfg(feature = "ghostty")]
+fn a12_remainder(bytes: &[u8]) -> Vec<(u16, u16, Attrs, Attrs, bool)> {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(bytes, 0);
+    let mut rio_term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut rio_term, bytes);
+    let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS);
+    let mut g = GhosttyTerminal::new(GhosttyOptions {
+        cols: SWEEP_COLS,
+        rows: SWEEP_ROWS,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
+    g.vt_write(bytes);
+
+    let mut out = Vec::new();
+    for row in 0..SWEEP_ROWS {
+        for col in 0..SWEEP_COLS {
+            let mine = our_attrs(&mine_term, col, row);
+            let rio = rio_attrs(&rio_term, usize::from(col), usize::from(row));
+            let w = wez[usize::from(row)][usize::from(col)];
+            if rio == w {
+                continue;
+            }
+            let gh = ghostty_attrs(&g, col, row);
+            let Some(m) = (if gh == rio {
+                Some(rio)
+            } else if gh == w {
+                Some(w)
+            } else {
+                None
+            }) else {
+                continue;
+            };
+            if m == mine {
+                continue;
+            }
+            if m.underline && !mine.underline && (Attrs { underline: false, ..m }) == mine {
+                continue; // SGR 21
+            }
+            if m.bold && m.dim && (mine.bold ^ mine.dim) && (Attrs { bold: mine.bold, dim: mine.dim, ..m }) == mine {
+                continue; // intensity, A1
+            }
+            let text = ours(&mine_term, col, row);
+            if is_known_blank_pen_divergence(&text, mine, m)
+                || is_known_blank_pen_divergence(&text, m, mine)
+            {
+                continue;
+            }
+            out.push((row, col, mine, m, text.trim().is_empty()));
+        }
+    }
+    out
 }
 
 // ================== A15 (R4a-01): the ink partition, at the random-op sweep ==================
