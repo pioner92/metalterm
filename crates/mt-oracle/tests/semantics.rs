@@ -7975,14 +7975,23 @@ fn control_the_paste_encoders_bracket_and_do_not_bracket() {
 /// `crates/mt-shell/src/keys.rs:391-408` — three lines, unconditional, unambiguous — not a run.
 /// `ADDENDUM.md` §3.4 says so in those words and H4's confidence is set accordingly.
 ///
-/// **The finding: inside a bracketed paste both witnesses deliver the payload literally, and
-/// we rewrite it.** `encode_paste` normalises `\r\n` and `\n` to `\r` **before** the
-/// `if bracketed` branch, so a multi-line paste reaches the child as `CR` on MetalTerm and as
-/// `LF` on wezterm and on ghostty. The normalisation's own comment — *"a pty expects CR, and a
-/// paste from a browser often carries CRLF or bare LF"* — is an argument about the
-/// **unbracketed** path, where the bytes arrive as if typed; a program that turned `?2004` on
-/// has asked to receive the payload raw. That the rationale does not reach the branch it
-/// governs is why this is filed as a defect (`R4d-05`) rather than as a difference of design.
+/// **The finding, and it is now fixed.** Inside a bracketed paste both witnesses delivered the
+/// payload literally and we rewrote it: `encode_paste` normalised `\r\n` and `\n` to `\r`
+/// **before** the `if bracketed` branch, so a multi-line paste reached the child as `CR` on
+/// MetalTerm and as `LF` on wezterm and on ghostty. The normalisation's own comment — *"a pty
+/// expects CR, and a paste from a browser often carries CRLF or bare LF"* — is an argument
+/// about the **unbracketed** path, where the bytes arrive as if typed; a program that turned
+/// `?2004` on has asked to receive the payload raw. That the rationale did not reach the branch
+/// it governed is why it was filed as a defect (`R4d-05`) rather than as a difference of design.
+///
+/// **Session R3f moved the normalisation into the `else` branch** and guarded both directions
+/// in `mt-shell`'s own tests — `a_bracketed_paste_delivers_the_payload_s_own_line_endings`
+/// (bracketed keeps `\n` and `\r\n`) beside the standing
+/// `pasted_newlines_become_carriage_returns` (unbracketed still converts). Ours was **run**
+/// before the fix, not read: `encode_paste("one\ntwo", true)` returned byte `13` where both
+/// witnesses return `10`. **Nothing in this test inverted**, because nothing in it asserts our
+/// answer — it measures the witnesses, and it stays as written so that the fix's premise
+/// reddens if either lineage ever starts normalising. `ADDENDUM.md` §1.6 carries H4's re-grade.
 ///
 /// **REMEDIATION §1.9 does not gate it**: that rule applies where *we* hold the majority
 /// reading, and here we hold no part of it — two lineages against one. Recorded anyway,
@@ -8544,4 +8553,185 @@ impl<T: std::fmt::Debug> Seen<T> {
             other => panic!("{who} is not answering this axis: {other:?}"),
         }
     }
+}
+
+// ============================== R3e-01 — a combining mark in scrollback ===
+//
+// Session **R3f**. One row, and the reason it needed a section of its own is stated at
+// `:4648-4649`: the history readers ported from `oracle.rs` read **one `char` per column**,
+// so "combining marks in scrollback are outside what this axis can say". That narrowing is
+// **ours alone** — `rio_history_of` already goes through `rio_cell`, which appends the
+// zero-width chars `cell_text` yields, and `wez_history_of` already reads `cell.str()`,
+// which is the whole grapheme cluster. Only our side was blind, and only because
+// `LineRef::write_chars` is the fixed-width shape a search needs.
+//
+// The fix is a second reader, not a change to the first: `LineRef::write_text` is the
+// public accessor that folds marks in, and it has been there all along.
+//
+// Appended past the end, as R4c's, R4d's and R4e's sections were: **no anchor above this
+// line moved by this section.**
+
+/// Our history, one string per column, **marks folded in** — the shape `rio_history_of` and
+/// `wez_history_of` already answer in.
+///
+/// `write_text` over a single column is the per-cell form of the accessor: it appends the
+/// base character and then that column's marks. Two of its documented behaviours matter
+/// here and neither is incidental. It **trims a trailing blank**, so a column holding an
+/// unmarked space comes back empty and is folded to `" "` — which is exactly how `ours`,
+/// `rio_cell` and wezterm's `cell.str()` spell an untouched cell. And a column holding a
+/// space that *carries a mark* does not end with a blank, so it survives the trim: the one
+/// case this axis exists to read. A continuation column emits nothing and folds to `" "`
+/// too, which is a reader limit rather than a reading — there are no wide characters on
+/// this axis.
+fn our_history_text_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
+    let range = term.line_range();
+    let history_end = range.end.saturating_sub(u64::from(term.rows()));
+    let mut out = Vec::new();
+    for number in range.start..history_end {
+        let line = term
+            .absolute_line(number)
+            .expect("absolute_line answers over exactly the domain line_range names");
+        let mut row = Vec::with_capacity(cols as usize);
+        for col in 0..cols {
+            let mut text = String::new();
+            line.write_text(col, col + 1, &mut text);
+            row.push(if text.is_empty() { " ".to_string() } else { text });
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// The three engines' history with a reader that can express a mark on each.
+///
+/// `gh: None`, and for two independent reasons: this file has no `gh_history` at all
+/// (`:4636-4641`), and `control_the_ghostty_row_reader_cannot_see_a_combining_mark` measured
+/// that the ghostty row reader returns `cell.codepoint()` and cannot express a mark anywhere.
+/// So this is a **two-witness** axis and REMEDIATION §1.9 governs any conviction on it.
+fn three_history_text(bytes: &[u8]) -> Three<Vec<Vec<String>>> {
+    let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+
+    Three {
+        mt: our_history_text_of(&mine, SWEEP_COLS),
+        rio: rio_history_of(&rio, SWEEP_COLS),
+        wez: wez_history_of(&mut wez, SWEEP_COLS),
+        gh: None,
+    }
+}
+
+/// Twelve lines on six rows, as `LADDER`, with line 2 replaced by the payload under test —
+/// so the marked line is the second oldest thing in history on every engine.
+fn mark_ladder(second_line: &str) -> Vec<u8> {
+    format!("L01\r\n{second_line}\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\nL09\r\nL10\r\nL11\r\nL12")
+        .into_bytes()
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_a_combining_mark_in_scrollback() {
+    for (name, payload) in [
+        ("mid-line mark", "e\u{301}X"),
+        ("mark on a trailing space", "X \u{301}"),
+        ("no mark at all", "X"),
+    ] {
+        let three = three_history_text(&mark_ladder(payload));
+        let row = |rows: &Vec<Vec<String>>| rows.get(1).map(|r| r.concat().trim_end().to_string());
+        println!(
+            "{name}: mt {:?} · rio {:?} · wez {:?}",
+            row(&three.mt),
+            row(&three.rio),
+            row(&three.wez)
+        );
+    }
+}
+
+/// **Positive control for the mark-in-scrollback reader** — METHOD §6, and on this axis the
+/// `0 vs 0` failure would be three readers that cannot express a mark anywhere agreeing that
+/// no line in history carries one.
+///
+/// Two directions, because a reader stuck at "yes" passes as quietly as one stuck at "no":
+/// a mark **mid-line** must be visible in every engine's history, and a line with no mark
+/// must come back without one. The mid-line case is also what proves our own history
+/// *representation* can carry a mark at all — `push_history` copies the marks slice — so a
+/// verdict about the trailing column is about the trimming rule and not about storage.
+#[test]
+fn control_the_history_readers_can_see_a_combining_mark_and_its_absence() {
+    let marked = three_history_text(&mark_ladder("e\u{301}X"));
+    let plain = three_history_text(&mark_ladder("eX"));
+    let row = |rows: &Vec<Vec<String>>| {
+        rows.get(1).map(|r| r.concat().trim_end().to_string()).unwrap_or_default()
+    };
+    for (name, m, p) in [
+        ("mt", row(&marked.mt), row(&plain.mt)),
+        ("rio", row(&marked.rio), row(&plain.rio)),
+        ("wez", row(&marked.wez), row(&plain.wez)),
+    ] {
+        assert!(
+            m.contains('\u{301}'),
+            "{name}: the history reader cannot see a mark even mid-line — every reading below \
+             it is the instrument, not the engine: {m:?}"
+        );
+        assert!(
+            !p.contains('\u{301}'),
+            "{name}: the history reader reports a mark on a line that has none — it is stuck \
+             at yes: {p:?}"
+        );
+    }
+    println!(
+        "control marks in history: mt {:?}/{:?} · rio {:?}/{:?} · wez {:?}/{:?}  (marked/plain)",
+        row(&marked.mt),
+        row(&plain.mt),
+        row(&marked.rio),
+        row(&plain.rio),
+        row(&marked.wez),
+        row(&plain.wez)
+    );
+}
+
+/// **`R3e-01` — a combining mark on a trailing space survives into history.**
+///
+/// The measurement, taken before the fix: `mt "X"` against `rio "X \u{301}"` and
+/// `wez "X \u{301}"`. Ours trimmed the line at the last cell `Cell::occupies_row` calls
+/// occupied, and the mark on the blank past it went with the column. **Two lineages against
+/// one and we held no part of the reading** — the position `R4c-01` and `R4d-05` are in — so
+/// REMEDIATION §1.9 does not gate it. Run anyway, because it is cheap: the two agree for one
+/// rule, *a cell that carries a mark is not a blank*, which rio reaches through `cell_text`
+/// yielding the column's zero-width chars and wezterm through `Cell::str` returning the whole
+/// grapheme cluster. Two spellings of one rule, not two unrelated routes.
+///
+/// **What the fix is not.** `Cell::occupies_row` was left exactly as it was: it is the live
+/// grid's content boundary through `row_content` and `last_content_row`, which is what reflow
+/// and resize measure, and `R4c-02` kept it narrow on purpose.
+/// `a_marked_trailing_space_does_not_extend_the_line` in `screen.rs` holds both halves — the
+/// extent readers still ignore the mark, and the history trim no longer does.
+#[test]
+fn r3e01_a_marked_trailing_space_survives_into_scrollback() {
+    let three = three_history_text(&mark_ladder("X \u{301}"));
+    let row = |rows: &Vec<Vec<String>>| {
+        rows.get(1).map(|r| r.concat().trim_end().to_string()).unwrap_or_default()
+    };
+    let (mt, rio, wez) = (row(&three.mt), row(&three.rio), row(&three.wez));
+    println!("R3e-01 marked trailing space in history: mt {mt:?} · rio {rio:?} · wez {wez:?} · gh None");
+    assert_eq!(
+        rio, wez,
+        "the two witnesses no longer agree about a marked trailing space in scrollback — this \
+         row's consensus is gone and the verdict must be re-taken: rio {rio:?} wez {wez:?}"
+    );
+    assert!(
+        rio.contains('\u{301}'),
+        "both witnesses have stopped keeping the mark through history — the direction of this \
+         fix rested on them keeping it: {rio:?}"
+    );
+    assert_eq!(
+        mt, rio,
+        "a combining mark on a trailing space is trimmed out of our history and kept in both \
+         witnesses' — `R3e-01`"
+    );
 }

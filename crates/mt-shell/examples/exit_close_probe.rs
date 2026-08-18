@@ -130,6 +130,11 @@ fn status_of(input: &str) -> Option<mt_core::ChildExit> {
 }
 
 fn main() {
+    // `R3e-04`. A second entry point that opens panes: it is not `mt_shell::run`, so it must
+    // say which settings source its spawns read. The probe's subject is the window closing,
+    // not the user's config, so it declares the defaults — and declaring them is what makes
+    // it a choice rather than the silent state a spawn falls into.
+    mt_core::set_shell_settings(mt_core::ShellSettings::Defaults);
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);

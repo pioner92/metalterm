@@ -25,7 +25,7 @@ pub use gitstatus::{GitStatus, GitStatusWatcher};
 pub use inline::{ElementId, InlineObject, LinkTable, MAX_LINKS, MAX_OBJECT_ROWS, MAX_OBJECTS, ObjectTable};
 pub use material::Material;
 pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
-pub use pty::{Pty, ShellSettings, WinSize, set_shell_settings};
+pub use pty::{Pty, ShellSettings, WinSize, set_shell_settings, shell_settings_declared};
 pub use reflow::ReflowMap;
 pub use screen::{BatchAnimations, Deletion, LinkId, NO_LINK, Reflowed, Screen, ScreenMode, ext_flags, flags};
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};

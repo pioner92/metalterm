@@ -607,38 +607,87 @@ pub enum ShellSettings {
     UserConfig,
 }
 
-/// `Defaults`. An `AtomicU8` rather than a lock: it is read on the call that is about to
-/// `forkpty`, and a poisoned mutex there would be a failed spawn.
-static SHELL_SETTINGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// **Three states, not two, and the third is the invariant `R3e-04` exists for.** `UNDECLARED`
+/// is the value a process has before any entry point chooses, and it *behaves* exactly as
+/// [`ShellSettings::Defaults`] — `R9e-07`'s inversion is untouched, and nothing here ever reads
+/// the user's file on its own initiative. What it adds is that the state is **distinguishable**,
+/// so a spawn that happens without anyone having chosen can say so instead of looking like a
+/// deliberate `Defaults`.
+///
+/// An `AtomicU8` rather than a lock: it is read on the call that is about to `forkpty`, and a
+/// poisoned mutex there would be a failed spawn.
+const UNDECLARED: u8 = 0;
+const DEFAULTS: u8 = 1;
+const USER_CONFIG: u8 = 2;
+static SHELL_SETTINGS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(UNDECLARED);
+
+/// Raised the first time a spawn runs against `UNDECLARED`, so the diagnostic is one line per
+/// process rather than one per pane.
+static WARNED_UNDECLARED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Installs `source` for every later spawn in this process, returning what it replaced.
 ///
 /// Process-wide, like the `$SHELL` it sits beside, so a test that changes it either owns the
 /// process or takes the same turn-taking lock `$SHELL`'s do. The return value is what makes
-/// the restore possible.
+/// the restore possible — and `UNDECLARED` reports as [`ShellSettings::Defaults`], because
+/// that is the behaviour it stands for and callers restore behaviour, not bookkeeping.
 pub fn set_shell_settings(source: ShellSettings) -> ShellSettings {
     let was = SHELL_SETTINGS.swap(
         match source {
-            ShellSettings::Defaults => 0,
-            ShellSettings::UserConfig => 1,
+            ShellSettings::Defaults => DEFAULTS,
+            ShellSettings::UserConfig => USER_CONFIG,
         },
         std::sync::atomic::Ordering::Relaxed,
     );
-    if was == 0 { ShellSettings::Defaults } else { ShellSettings::UserConfig }
+    if was == USER_CONFIG { ShellSettings::UserConfig } else { ShellSettings::Defaults }
 }
 
-/// What [`set_shell_settings`] last installed.
+/// What [`set_shell_settings`] last installed — `Defaults` when nothing has.
 #[must_use]
 pub fn shell_settings() -> ShellSettings {
-    if SHELL_SETTINGS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        ShellSettings::Defaults
-    } else {
+    if SHELL_SETTINGS.load(std::sync::atomic::Ordering::Relaxed) == USER_CONFIG {
         ShellSettings::UserConfig
+    } else {
+        ShellSettings::Defaults
     }
 }
 
+/// Whether any entry point in this process has chosen a settings source.
+///
+/// **The invariant `R3e-04` names, made askable.** `mt_shell::run` is the one production
+/// caller of [`set_shell_settings`]; a second binary, an example or a future harness that
+/// opens a pane without calling it gets `$SHELL` and no `shell.command`, and every visible
+/// sign — a pane opens, a shell runs — says it worked. A process that *wants* the defaults
+/// declares them and this answers `true`; only the one nobody thought about answers `false`.
+#[must_use]
+pub fn shell_settings_declared() -> bool {
+    SHELL_SETTINGS.load(std::sync::atomic::Ordering::Relaxed) != UNDECLARED
+}
+
 /// The settings the spawn path reads `shell.*` out of, per [`shell_settings`].
+///
+/// **Where the invariant is enforced**, and it is enforced here because this is the place a
+/// second entry point actually arrives at: every pane, in every binary, comes through
+/// [`Pty::spawn_in`] to this call. A doc line on `spawn_in` would be read by whoever went
+/// looking, which is not the failure — the failure is a spawn that nobody knew to look at.
+///
+/// It is a diagnostic and not a default: `UNDECLARED` still reads no file, so a process that
+/// never asked still cannot be steered by the machine's config (`R9e-07`). Nor does it sniff
+/// for a test binary; it reports the state it is in.
 fn spawn_settings() -> crate::settings::Settings {
+    if !shell_settings_declared()
+        && !WARNED_UNDECLARED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!(
+            "metalterm: spawning a shell before any entry point called \
+             `set_shell_settings`; using §8's defaults and reading no `settings.toml`. \
+             `mt_shell::run` installs `ShellSettings::UserConfig`; a second entry point that \
+             wants the same must say so, and one that wants the defaults should install \
+             `ShellSettings::Defaults` to say it meant them (`R3e-04`)."
+        );
+    }
     match shell_settings() {
         ShellSettings::Defaults => crate::settings::Settings::default(),
         ShellSettings::UserConfig => crate::settings::Settings::load(),

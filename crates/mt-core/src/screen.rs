@@ -587,14 +587,39 @@ fn record_settle(settle: &mut Settle, live: u16, cols: u16, from: &[u32], first_
     }
 }
 
-/// A history line keeps no blank tail — 10 000 lines at 200 columns would be 40 MB of
-/// mostly spaces.
-fn trim_trailing(cells: &[Cell]) -> Vec<Cell> {
-    let keep = cells
+/// How many columns a line keeps on the way into history — `R3e-01`.
+///
+/// `Cell::occupies_row` alone cuts a trailing space that carries a combining mark: the mark
+/// lives in a side table the cell type cannot see (`R4c-02`), so the column reads blank and
+/// goes, and the mark goes with it. Both witnesses keep it — rio and wezterm read
+/// `"X \u{301}"` out of scrollback where we read `"X"`.
+///
+/// **Consulted here, at the sites that have the marks in hand**, and deliberately not by
+/// widening `occupies_row`: that predicate is also the *live grid's* content boundary
+/// (`row_content`, `last_content_row`, and `content_rows` through them), which is what
+/// reflow and resize measure. Widening it would move the extent of every row on screen to
+/// fix what a row keeps on the way off it. `a_marked_trailing_space_does_not_extend_the_line`
+/// pins both halves: the extent readers still ignore the mark, and this one does not.
+fn content_len(cells: &[Cell], marks: Option<&[Marks]>) -> usize {
+    let by_cell = cells
         .iter()
         .rposition(|cell| cell.occupies_row())
         .map_or(0, |last| last + 1);
-    cells[..keep].to_vec()
+    // Bounded by `cells` because a rewrapped row can hand over a marks array longer than the
+    // cells it kept; a mark with no column is not content.
+    let by_mark = marks.map_or(0, |marks| {
+        marks[..marks.len().min(cells.len())]
+            .iter()
+            .rposition(|m| *m != NO_MARKS)
+            .map_or(0, |last| last + 1)
+    });
+    by_cell.max(by_mark)
+}
+
+/// A history line keeps no blank tail — 10 000 lines at 200 columns would be 40 MB of
+/// mostly spaces. A blank that carries a mark is not a blank tail; see [`content_len`].
+fn trim_trailing(cells: &[Cell], marks: Option<&[Marks]>) -> Vec<Cell> {
+    cells[..content_len(cells, marks)].to_vec()
 }
 
 impl HistoryLine {
@@ -1413,7 +1438,7 @@ impl Screen {
             let at = base + index as u64;
             if at < live_start {
                 self.history.push_back(HistoryLine {
-                    cells: trim_trailing(&row.cells).into_boxed_slice(),
+                    cells: trim_trailing(&row.cells, row.marks.as_deref()).into_boxed_slice(),
                     extras: LineExtras::pack(
                         row.marks.map(Vec::into_boxed_slice),
                         row.links.map(Vec::into_boxed_slice),
@@ -1722,11 +1747,11 @@ impl Screen {
         let base = self.row_start(row);
         let full = &self.cells[base..base + usize::from(self.cols)];
         // A cell is worth keeping if it draws anything: a character, a background, or a
-        // decoration. `written` is not enough — an erased cell is written but blank.
-        let keep = full
-            .iter()
-            .rposition(|cell| cell.occupies_row())
-            .map_or(0, |last| last + 1);
+        // decoration. `written` is not enough — an erased cell is written but blank. A blank
+        // carrying a combining mark is kept too, which is why the marks are read first.
+        let row_marks = (!self.marks.is_empty())
+            .then(|| &self.marks[base..base + usize::from(self.cols)]);
+        let keep = content_len(full, row_marks);
 
         let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
             .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
@@ -3534,12 +3559,60 @@ mod combining_tests {
             "the marked space was counted as this line's content; the predicate was widened"
         );
         assert_eq!(s.content_rows(), 1, "the marked space moved the buffer's content extent");
-        let trimmed = trim_trailing(&s.cells[s.row_start(0)..s.row_start(0) + usize::from(s.cols)]);
+        let at = s.row_start(0);
+        let cells = &s.cells[at..at + usize::from(s.cols)];
+        let trimmed = trim_trailing(cells, Some(&s.marks[at..at + usize::from(s.cols)]));
         assert_eq!(
             trimmed.len(),
+            2,
+            "the marked space was cut out of history's trimmed tail; that is `R3e-01`, and \
+             both witnesses keep it"
+        );
+    }
+
+    /// **The rewrap path loses the mark one layer earlier than `trim_trailing`, and this
+    /// test asserts that wrong state deliberately** — the shape Pass 2's defect tests use, so
+    /// the suite stays green while the defect stands and this reddens when it is fixed.
+    ///
+    /// `trim_trailing` has two production callers reached by different routes: `push_history`
+    /// when a line scrolls off the top, and the reflow push at `:1441` when a resize rewraps
+    /// the buffer. `R3e-01` fixed the rule for both, and the scroll path is guarded by
+    /// `a_marked_trailing_space_does_not_extend_the_line` above and by the oracle's
+    /// `r3e01_a_marked_trailing_space_survives_into_scrollback`. **The reflow push is inert**:
+    /// `reflow.rs:184-190` computes each logical line's last column with its own inline copy of
+    /// the content rule — `cell.ch != ' ' || cell.bg != 0 || cell.flags & WIDE_TRAIL != 0` —
+    /// which cannot see a mark either, so the column is gone before `trim_trailing` is called
+    /// and the marks array arriving there is all `NO_MARKS`. Measured, not reasoned: the row
+    /// reaching history reads `cells ['a']` with ten empty mark slots.
+    ///
+    /// Fixing it means changing `reflow.rs`, which is outside session `R3f`'s file list, so it
+    /// is filed as `R3f-04` rather than done on the way past. Passing `row.marks` at `:1441` is
+    /// kept regardless: it makes both callers obey one rule and it costs nothing to be right
+    /// before the third reader is.
+    #[test]
+    fn a_rewrap_still_drops_a_marked_trailing_space_r3f_04() {
+        let mut s = Screen::new(10, 3, FG);
+        s.put(0, 0, 'a', FG, 0, 0, 100);
+        s.put(1, 0, ' ', FG, 0, 0, 100);
+        s.add_combining(1, 0, '\u{0301}');
+        s.write_row(1, "second", 100);
+        s.write_row(2, "third", 100);
+
+        // Three rows of content laid back down on one live row: the first two go to history
+        // through the reflow push, not through `push_history`.
+        s.reflow(10, 1, (0, 2), None, 0);
+
+        let line = s.history.front().expect("the marked row never reached history");
+        assert_eq!(
+            line.cells.len(),
             1,
-            "the marked space survived into history's trimmed tail; that is `R3e-01`'s subject \
-             and it is not what this fix changed"
+            "the rewrap now keeps the marked trailing space — `R3f-04` is fixed and this test \
+             must be inverted to assert `2` and the mark at column 1"
+        );
+        assert!(
+            line.marks_slice().is_none_or(|m| m.iter().all(|mark| *mark == NO_MARKS)),
+            "the rewrap carried a mark into history while dropping its column — that is a \
+             third state, neither the defect nor the fix"
         );
     }
 

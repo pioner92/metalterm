@@ -26,7 +26,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mt_core::{Pty, ShellSettings, WinSize, default_theme, set_shell_settings};
+use mt_core::{
+    Pty, ShellSettings, WinSize, default_theme, set_shell_settings, shell_settings_declared,
+};
 
 const SIZE: WinSize = WinSize {
     rows: 24,
@@ -98,10 +100,28 @@ fn the_configured_shell_is_the_program_a_session_execs() {
     let alpha = write_probe_shell(&root, "alpha-shell", "mt-probe-alpha");
     let bravo = write_probe_shell(&root, "bravo-shell", "mt-probe-bravo");
 
+    // 0. `R3e-04`. Before anything installs a source, the process is in the state a second
+    //    entry point would spawn from — and it is *distinguishable* from a deliberate
+    //    `Defaults` rather than identical to it. This binary is the only place in the tree
+    //    that can assert it: it holds one test, so nothing has run before this line.
+    assert!(
+        !shell_settings_declared(),
+        "a process that has installed nothing must report the undeclared state — without \
+         that distinction a spawn from a second entry point is indistinguishable from one \
+         that chose the defaults, which is `R3e-04`"
+    );
+
     // SAFETY: single-threaded — this binary holds exactly one test, for this reason.
     unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
     // The file is this test's subject, so this is one of the two binaries that asks for it.
     set_shell_settings(ShellSettings::UserConfig);
+    // The other half of the control: the reader has to be able to say **both**, or a
+    // predicate stuck at `false` would pass the assertion above witnessing nothing
+    // (METHOD §6).
+    assert!(
+        shell_settings_declared(),
+        "installing a source did not make the process report one"
+    );
 
     // 1. The file names alpha, so alpha is what runs.
     write_settings(
@@ -166,6 +186,12 @@ fn the_configured_shell_is_the_program_a_session_execs() {
     );
     let was = set_shell_settings(ShellSettings::Defaults);
     assert_eq!(was, ShellSettings::UserConfig, "phase 1 never installed the file source");
+    // `Defaults` is a **declaration**, not an absence: a process that says it wants the
+    // defaults has met `R3e-04`'s invariant and must not be reported as one that never chose.
+    assert!(
+        shell_settings_declared(),
+        "asking for the defaults reported as never having asked"
+    );
     let pty = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the unasked shell");
     let said = drain(&pty, Duration::from_secs(10));
     drop(pty);
