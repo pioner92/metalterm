@@ -527,6 +527,10 @@ pub fn default_shell() -> OsString {
 /// The program [`Pty::spawn_in`] execs: `shell.command` from the settings file when it
 /// names one, otherwise [`default_shell`].
 ///
+/// **Which settings file, and whether there is one at all, is [`ShellSettings`]'s answer.**
+/// A process that has not installed [`ShellSettings::UserConfig`] reads no file — see there
+/// for why the default is that way round (`R9e-07`).
+///
 /// **Read here rather than passed in by the caller**, and the choice was forced: the only
 /// caller is `Session::spawn_in`, which lives in a file this session does not own, so the
 /// "caller passes it" branch of `R9b-03`'s routing question was not available. It has one
@@ -565,18 +569,79 @@ pub fn default_shell() -> OsString {
 ///
 /// One small file read per spawn, like [`configured_shell`], and for the same reason.
 fn configured_startup_command() -> Option<String> {
-    let value = crate::settings::Settings::load().get(crate::settings::Field::ShellStartupCommand);
+    let value = spawn_settings().get(crate::settings::Field::ShellStartupCommand);
     let command = value.as_text().unwrap_or_default().trim();
     (!command.is_empty()).then(|| command.to_string())
 }
 
 fn configured_shell() -> OsString {
-    let value = crate::settings::Settings::load().get(crate::settings::Field::ShellCommand);
+    let value = spawn_settings().get(crate::settings::Field::ShellCommand);
     let named = value.as_text().unwrap_or_default().trim();
     if named.is_empty() {
         default_shell()
     } else {
         OsString::from(named)
+    }
+}
+
+/// Where the spawn path reads `shell.*` from — and the reason it is a choice at all.
+///
+/// `Settings::load()` resolves `$XDG_CONFIG_HOME`/`$HOME`, so *any* process that spawns a
+/// shell through [`Pty::spawn_in`] reads whatever config the machine it runs on happens to
+/// have. That is right for the app and wrong for a test suite: `mt-core`'s real-shell tests
+/// were reading the developer's own `settings.toml`, and they were green only because that
+/// file named no shell (`R9e-07`).
+///
+/// **The default is [`ShellSettings::Defaults`], and that is the whole fix.** An XDG
+/// redirect per test binary would be the same ambient dependency with more places to forget
+/// it; inverting the default means a process that never asks for the user's config cannot be
+/// steered by it, and no suite has to remember anything. The application asks — one call in
+/// `mt_shell::run` — and so do the two test binaries whose subject *is* the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellSettings {
+    /// §8's defaults, reading nothing from disk. `shell.command` is empty, so
+    /// [`configured_shell`] falls through to [`default_shell`].
+    Defaults,
+    /// The user's `settings.toml`, re-read at every spawn — see [`configured_shell`] for why
+    /// the read is per-spawn rather than cached.
+    UserConfig,
+}
+
+/// `Defaults`. An `AtomicU8` rather than a lock: it is read on the call that is about to
+/// `forkpty`, and a poisoned mutex there would be a failed spawn.
+static SHELL_SETTINGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Installs `source` for every later spawn in this process, returning what it replaced.
+///
+/// Process-wide, like the `$SHELL` it sits beside, so a test that changes it either owns the
+/// process or takes the same turn-taking lock `$SHELL`'s do. The return value is what makes
+/// the restore possible.
+pub fn set_shell_settings(source: ShellSettings) -> ShellSettings {
+    let was = SHELL_SETTINGS.swap(
+        match source {
+            ShellSettings::Defaults => 0,
+            ShellSettings::UserConfig => 1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if was == 0 { ShellSettings::Defaults } else { ShellSettings::UserConfig }
+}
+
+/// What [`set_shell_settings`] last installed.
+#[must_use]
+pub fn shell_settings() -> ShellSettings {
+    if SHELL_SETTINGS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        ShellSettings::Defaults
+    } else {
+        ShellSettings::UserConfig
+    }
+}
+
+/// The settings the spawn path reads `shell.*` out of, per [`shell_settings`].
+fn spawn_settings() -> crate::settings::Settings {
+    match shell_settings() {
+        ShellSettings::Defaults => crate::settings::Settings::default(),
+        ShellSettings::UserConfig => crate::settings::Settings::load(),
     }
 }
 

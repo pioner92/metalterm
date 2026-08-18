@@ -1630,7 +1630,7 @@ impl Renderer {
         let viewport = self.layout.viewport;
         self.overlay
             .scroll(lines, viewport, self.layout.scale * self.layout.ui_scale);
-        self.pacer.note_activity(now);
+        self.pacer.note_input_activity(now);
     }
 
     /// Runs one palette or settings action. Returns the part only the window can do.
@@ -2668,7 +2668,7 @@ impl Renderer {
         let accepted = !sent || session.write(&out);
         if sent {
             if accepted {
-                self.pacer.note_activity(now);
+                self.pacer.note_input_activity(now);
             } else {
                 eprintln!("mt-gpu: input queue rejected a mouse report");
             }
@@ -2719,7 +2719,7 @@ impl Renderer {
         }
         let accepted = session.write(&out);
         if accepted {
-            self.pacer.note_activity(now);
+            self.pacer.note_input_activity(now);
         }
         self.mouse_scratch = out;
         Some(accepted)

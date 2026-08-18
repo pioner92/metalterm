@@ -157,6 +157,9 @@ pub fn run() {
     // First thing, before any window exists: a failure during start-up is exactly the one
     // a tester cannot report, because nothing is on screen yet to report it from.
     crate::diag::init();
+    // The app is the process that *should* read the user's `shell.*`; a test binary is not,
+    // and `mt-core` defaults to reading no file so that it cannot be. `R9e-07`.
+    mt_core::set_shell_settings(mt_core::ShellSettings::UserConfig);
     let mtm = MainThreadMarker::new().expect("mt-shell::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);

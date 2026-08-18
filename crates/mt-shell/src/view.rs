@@ -880,6 +880,12 @@ define_class!(
                 iv.scroll_carry_owner.set(0);
                 let now = current_time();
                 let mut renderer = iv.renderer.borrow_mut();
+                // `scroll_drag`/`scroll_glide` share `apply_scroll` with reflow and
+                // output-driven adjustments, so its own `note_activity` can't be the
+                // pointer's wake signal — the same reasoning as `Pacer::
+                // input_last_activity`. This is the wheel/trackpad gesture itself, so
+                // it gets the explicit call.
+                renderer.pacer.note_input_activity(now);
                 // Positive deltaY is a push away from the user, which walks back through
                 // history.
                 if precise {

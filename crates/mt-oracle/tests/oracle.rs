@@ -2416,6 +2416,9 @@ fn overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence() {
 fn the_wrap_flag_agrees_under_the_consensus_rule() {
     let mut ours_against_both = Vec::new();
     let mut we_hold_it_alone = 0usize;
+    // The same divergence with a blanked tail rather than a written one — `R4b-03`. Counted
+    // apart from `we_hold_it_alone` so the log still tells the two spellings apart.
+    let mut we_hold_after_a_blanking = 0usize;
     let mut one_sided = 0usize;
     let mut lines_compared = 0usize;
     let mut wrapped_seen = 0usize;
@@ -2465,11 +2468,31 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
                 we_hold_it_alone += 1;
                 continue;
             }
-            // **The `blank_tail` bucket lived here and was deleted with R2x-02's fix**
-            // (`if mine && !rio && !last_column_written { blank_tail += 1; continue; }`). It
-            // excluded the vacated-tail direction while that defect stood; the flag is now
-            // derived from the last column, so a blank tail cannot leave us holding the flag
-            // and the case falls through to the conviction below, where it belongs.
+            // **The blank spelling of the same divergence, restored by `R4b-03` — and it is a
+            // decision, not a defect.** This bucket existed for R2x-02, was deleted when R3c
+            // fixed it, and comes back because D-10 settled that our continuation is a fact
+            // about the **row**: since R3e a *partial* erase over the continuation column no
+            // longer ends the logical line, any more than printing over that column does, so
+            // an `EL` from part-way along the row leaves us holding a flag both cell-borne
+            // witnesses lose with the cell. A **whole-row** erase still clears — the row stops
+            // being the line it was — which is why this bucket is 16 rows of 1078 over 64
+            // seeds, against the **35** the first version of `R4b-03` put here by preserving
+            // over every erase, whole-row ones included.
+            //
+            // **What it costs (REMEDIATION §1.9): the vacated-tail direction goes back into a
+            // bucket.** A `shift_wrap` regression that left the flag on a row whose last
+            // column an `ICH`/`DL` pushed away would land here instead of convicting. That
+            // class keeps its hand-built guards, which no bucketing can dilute —
+            // `inserting_cells_pushes_the_flag_off_the_edge` and `deleting_cells_clears_the_flag`
+            // in `screen.rs`'s `wrap_flag_tests`, and `a_recycled_row_does_not_inherit_a_wrap_flag`
+            // below for the two scroll paths. The gate's own direction is untouched: both
+            // witnesses holding a flag we lost still convicts, and that is the direction the
+            // doc above calls the gate, because a cell-borne flag can be *lost* relative to a
+            // row-borne one and never gained.
+            if mine && !rio {
+                we_hold_after_a_blanking += 1;
+                continue;
+            }
             ours_against_both.push(format!(
                 "seed {seed}, {back}-я строка от низа буфера: наш {mine}, оба они {rio}"
             ));
@@ -2481,7 +2504,8 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
     eprintln!(
         "wrap flag over {} сидов: строк сравнено {lines_compared}, из них перенесённых у нас \
          {wrapped_seen}, наших багов {}, известных (держим мы одни, последняя колонка \
-         перезаписана) {we_hold_it_alone}, односторонних {one_sided}",
+         перезаписана) {we_hold_it_alone}, известных (последняя колонка стёрта, R4b-03) \
+         {we_hold_after_a_blanking}, односторонних {one_sided}",
         seed_count(),
         ours_against_both.len()
     );
@@ -2492,7 +2516,7 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
          консенсуса это наш баг. Известных (держим мы одни): {}. Односторонних: {}. \
          Сравнено строк: {}.\n{}",
         ours_against_both.len(),
-        we_hold_it_alone,
+        we_hold_it_alone + we_hold_after_a_blanking,
         one_sided,
         lines_compared,
         ours_against_both.iter().take(10).map(String::as_str).collect::<Vec<_>>().join("\n")
@@ -2515,6 +2539,13 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
 /// bucketing cannot dilute.
 ///
 /// Both readings, per METHOD §6: the same row reads `true` one op earlier.
+///
+/// **Untouched by `R4b-03`, and the reason is the size of that change.** Both tails below cover
+/// the whole row, and a row erased in its entirety stops being the line it was — every engine
+/// ends the line there and so do we. What D-10's direction changed is the *partial* erase, an
+/// `ECH` over the continuation column alone, which `semantics.rs`'s F12 measures against the
+/// other lineages and `screen.rs`'s
+/// `erasing_only_the_continuation_column_keeps_the_flag_as_a_print_does` pins here.
 #[test]
 fn an_erase_through_the_last_column_still_clears_our_wrap_flag() {
     let wrapped = "a".repeat(SWEEP_COLS as usize + 1);
@@ -2526,7 +2557,7 @@ fn an_erase_through_the_last_column_still_clears_our_wrap_flag() {
         let after = our_wraps(erased.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
         assert!(
             !after[0],
-            "{name} through the last column must clear the row's wrap bit (screen.rs:2254-2257)"
+            "{name} through the last column must clear the row's wrap bit"
         );
     }
 }

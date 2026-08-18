@@ -4998,7 +4998,20 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
             "F12 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    gh  {:?}",
             three.mt, three.rio, three.wez, three.gh
         );
-        if three.ours_alone() && name != "the last column overwritten after wrapping" {
+        // **Three characterised cases now, not one — `R4b-03`, session R3e.** The list was
+        // just the overwrite while an erase still ended the line here; D-10 settled that our
+        // continuation is row data and R3e made the erase path agree with the print path, so
+        // the two erase cases join it. All three are the same fact seen three ways: a flag
+        // kept on the row survives a write to the last column, and a flag kept on the cell —
+        // rio's `Square`, wezterm's last cell, and ghostty's on this axis — cannot. What is
+        // *not* excused is the other direction, a case where both witnesses keep a flag we
+        // lost, which is what this sweep exists to catch and what it still catches.
+        const CHARACTERISED: [&str; 3] = [
+            "the last column overwritten after wrapping",
+            "the last column erased after wrapping",
+            "EL to end of line on the wrapped row",
+        ];
+        if three.ours_alone() && !CHARACTERISED.contains(&name) {
             divergent.push(format!("F12 {name}\n      mt   {:?}\n      both {:?}", three.mt, three.rio));
         }
         if three.witnesses_split() {
@@ -5037,11 +5050,22 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
 /// range rule was chosen because "their flag is a cell, and an erase that reaches that cell
 /// replaces it") but which an ordinary print does not touch.
 ///
-/// So this row is **filed, not decided** — `R4b-03`. The two readings are not obviously
-/// ranked: ours preserves the fact that the text below is still a continuation, theirs falls
-/// out of where they put the bit. What is certainly true is that our own two paths disagree
-/// with each other — erase clears, print does not — and that asymmetry is the part that wants
-/// an owner. Asserts the measured state so it reddens if either side moves.
+/// **Decided and landed by session R3e — D-10's direction, not this file's.** `R4b-03` was
+/// filed rather than graded because the two readings are not obviously ranked; the owner's
+/// rule (D-10) is the majority of the oracles that can witness the axis, and `ADDENDUM.md`
+/// §2.8's count with the fourth witness came back 2–1 with ghostty *keeping* the flag as we
+/// do — two storage choices against two, not three engines against one. So we keep ours, and
+/// the asymmetry that was ours either way is closed **on the preserving side**: since R3e an
+/// erase of *part* of the row no longer ends the logical line, any more than printing over
+/// that column does, and our two paths give one answer. A **whole-row** erase still clears —
+/// the row stops being the line it was — so this is one cell wide, not the erase axis.
+///
+/// **What that costs, asserted below rather than argued.** On this case — `ECH` over the
+/// continuation column — every engine drops the flag, ghostty included, which is the reading
+/// this test used to print and not check. So we are the one engine of four that keeps it
+/// *here*. That is the price of the symmetry under D-10's direction, it is recorded in
+/// `R4b-03`, and the erase block below pins all four readings so a change on any side
+/// reddens.
 #[test]
 fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     let wrapped: Vec<u8> = b"w".repeat(SWEEP_COLS as usize + 2);
@@ -5054,20 +5078,42 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     assert!(overwritten.mt[0], "we no longer keep the continuation over an overwrite");
     assert!(!overwritten.rio[0] && !overwritten.wez[0], "a witness now keeps it too — re-measure");
 
-    // The neighbour that makes the asymmetry visible: same column, erased instead of printed.
+    // The neighbour that used to make the asymmetry visible, and now measures what closing it
+    // cost: same column, erased instead of printed.
     let erased = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H\x1b[X"].concat());
     println!(
         "F12 erase the same column:              mt {:?} rio {:?} wez {:?} gh {:?}",
         erased.mt, erased.rio, erased.wez, erased.gh
     );
+    // **Inverted by R3e**: this read `!erased.mt[0] && !erased.rio[0] && !erased.wez[0]` with
+    // "the erase case is no longer unanimous". It no longer is, and we are the reason. Note
+    // the bytes: `\e[1;20H\e[X` is an `ECH` of **one column**, not a row erase — a row erase
+    // still ends the line on every engine including ours
+    // (`an_erase_through_the_last_column_still_clears_our_wrap_flag` in `oracle.rs`).
     assert!(
-        !erased.mt[0] && !erased.rio[0] && !erased.wez[0],
-        "the erase case is no longer unanimous, which changes what the print case means: {erased:?}"
+        erased.mt[0],
+        "an ECH over the continuation column ended the logical line again — R4b-03's change to \
+         `erase_cells_inner` has been reverted: {erased:?}"
     );
-    assert_ne!(
+    assert!(
+        !erased.rio[0] && !erased.wez[0],
+        "a witness now keeps the flag over an erase too — re-measure, the cost recorded in \
+         R4b-03 has changed: {erased:?}"
+    );
+    // ghostty's erase answer was printed and never checked while this row was open, and it is
+    // the number that says what D-10's direction costs: our storage-mate on the *print* axis
+    // parts company with us on this one. Pinned so the cost cannot change unnoticed.
+    if let Some(gh) = &erased.gh {
+        assert!(
+            !gh[0],
+            "libghostty now keeps the continuation over an erase as well, which would make us \
+             two of four rather than one — regrade R4b-03's cost"
+        );
+    }
+    assert_eq!(
         overwritten.mt[0], erased.mt[0],
-        "our two paths now agree with each other, so the asymmetry this row was filed for is \
-         gone and `R4b-03` should be closed"
+        "our print and erase paths answer differently about the same column again — the \
+         asymmetry `R4b-03` closed is back"
     );
 }
 
@@ -5737,12 +5783,18 @@ fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
 /// worth a decision rather than a shrug: a malformed `ICH` shifts a row on MetalTerm and does
 /// nothing on either witness, and a malformed `EL` erases text both witnesses keep.
 ///
-/// This test asserts the **measured, wrong state** in Pass 2's idiom, so the suite stays green
-/// while `R4c-01` stands and reddens the day either side of it moves.
+/// **Fixed and inverted by session R3e (REMEDIATION §1.4).** This asserted the measured, wrong
+/// state in Pass 2's idiom — `mt` acting where both independent lineages dropped the sequence,
+/// and `ours_alone(Surface::Parser)` at every case. `term.rs`'s `csi_dispatch` now rejects a
+/// sequence carrying more parameters than the control function's declared arity, so the
+/// readings below are inverted: we answer what wezterm, qwertty and libghostty answer, and
+/// `rio` is left holding the vte-lenient reading alone. The negative half at the end is
+/// unchanged, and it is what keeps the fix from having been a widening.
 #[test]
 fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_both_witnesses() {
-    // Caret cases: we act, both independent lineages do not.
-    for (name, bytes, ours, theirs) in [
+    // Caret cases. `lenient` is what vte's 32-parameter rule produced and what rio still
+    // produces; `strict` is the arity answer, and ours since R3e.
+    for (name, bytes, lenient, strict) in [
         ("CUP with a third parameter", &b"\x1b[3;5;1H"[..], (4u16, 2u16), (0u16, 0u16)),
         ("CUP with two surplus parameters", &b"\x1b[3;5;1;1H"[..], (4, 2), (0, 0)),
         ("CHA with a second parameter", &b"\x1b[5;1G"[..], (4, 0), (0, 0)),
@@ -5750,38 +5802,43 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
     ] {
         let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7/R4c-01 {name}"));
-        assert_eq!(seen.mt, ours, "{name}: our measured state moved — R4c-01 may be fixed, invert this test");
-        assert_eq!(seen.rio, ours, "{name}: rio left our lineage — it shares vte's parameter handling with us");
-        assert_eq!(seen.wez, theirs, "{name}: wezterm no longer rejects a surplus parameter");
-        assert_eq!(seen.qw, theirs, "{name}: qwertty no longer rejects a surplus parameter");
+        assert_eq!(seen.mt, strict, "{name}: a surplus parameter is being honoured again — R4c-01 has regressed");
+        assert_eq!(seen.rio, lenient, "{name}: rio left the vte reading — R4c-01's minority is no longer us and rio");
+        assert_eq!(seen.wez, strict, "{name}: wezterm no longer rejects a surplus parameter");
+        assert_eq!(seen.qw, strict, "{name}: qwertty no longer rejects a surplus parameter");
         if let Some(gh) = seen.gh {
-            assert_eq!(gh, theirs, "{name}: libghostty no longer rejects a surplus parameter");
+            assert_eq!(gh, strict, "{name}: libghostty no longer rejects a surplus parameter");
         }
         assert!(
-            seen.ours_alone(Surface::Parser),
-            "{name}: the conviction R4c-01 records has evaporated — regrade the row"
+            seen.unanimous(Surface::Parser),
+            "{name}: we and the parser-surface witnesses no longer agree — R4c-01 has regressed"
         );
     }
 
-    // Content cases, which are the reason the row carries a severity at all.
-    for (name, bytes, ours, theirs) in [
-        ("ICH with a second parameter shifts a row on us alone", &b"abcde\x1b[1;1H\x1b[2;1@"[..], "  abcde", "abcde"),
-        ("EL with a second parameter erases text both witnesses keep", &b"abcde\x1b[1;3H\x1b[0;1K"[..], "ab", "abcde"),
+    // Content cases, which are the reason the row carried a severity at all: these were data
+    // loss, not a misplaced caret.
+    for (name, bytes, lenient, strict) in [
+        ("ICH with a second parameter no longer shifts a row", &b"abcde\x1b[1;1H\x1b[2;1@"[..], "  abcde", "abcde"),
+        ("EL with a second parameter no longer erases", &b"abcde\x1b[1;3H\x1b[0;1K"[..], "ab", "abcde"),
     ] {
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7/R4c-01 {name}"));
-        assert_eq!(seen.mt[0], ours, "{name}: our measured state moved — R4c-01 may be fixed, invert this test");
-        assert_eq!(seen.wez[0], theirs, "{name}: wezterm no longer rejects a surplus parameter");
-        assert_eq!(seen.qw[0], theirs, "{name}: qwertty no longer rejects a surplus parameter");
-        assert!(seen.ours_alone(Surface::Parser), "{name}: the conviction R4c-01 records has evaporated");
+        assert_eq!(seen.mt[0], strict, "{name}: a surplus parameter is changing content again — R4c-01 has regressed");
+        assert_eq!(seen.rio[0], lenient, "{name}: rio left the vte reading");
+        assert_eq!(seen.wez[0], strict, "{name}: wezterm no longer rejects a surplus parameter");
+        assert_eq!(seen.qw[0], strict, "{name}: qwertty no longer rejects a surplus parameter");
+        assert!(seen.unanimous(Surface::Parser), "{name}: we and the parser-surface witnesses no longer agree");
     }
 
     // **What the file's existing rule would have said about `R4c-01`, measured.** This is the
     // group-A blindness `SEM-C:1172` predicts, on a live defect rather than in the abstract.
-    // `Four::ours_alone` requires `rio == wez == qw == gh`; rio holds *our* answer here because
-    // it shares vte's parameter handling with us, so the equality fails and the comparison
-    // reports **no verdict at all** on a divergence both independent lineages agree about.
-    // Counting rio as a witness on a parser row is not a weaker verdict — it is none.
+    // `Four::ours_alone` requires `rio == wez == qw == gh`; rio held *our* answer here because
+    // it shares vte's parameter handling with us, so the equality failed and the comparison
+    // reported **no verdict at all** on a divergence both independent lineages agreed about.
+    // Counting rio as a witness on a parser row was not a weaker verdict — it was none. The
+    // reading below still fails the four-engine rule, now because rio is the one out of step;
+    // what changed is the parser-surface rule, which said `ours_alone` and now says
+    // `unanimous`.
     let surplus = four_rows(b"\x1b[3;5;1H", SWEEP_COLS, SWEEP_ROWS);
     let surplus_caret = lineage_cursor(b"\x1b[3;5;1H", SWEEP_COLS, SWEEP_ROWS);
     let as_four = Four {
@@ -5797,13 +5854,13 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
         "the premise of `Surface::Parser` moved: rio has left our lineage on the parameter rule"
     );
     assert!(
-        surplus_caret.ours_alone(Surface::Parser),
-        "the parser-surface rule should convict where the four-engine rule cannot"
+        surplus_caret.unanimous(Surface::Parser),
+        "the parser-surface rule convicted where it should now find agreement"
     );
     println!(
-        "A7/R4c-01 the same bytes, two rules: Four::ours_alone = {} · Lineages::ours_alone(Parser) = {}",
+        "A7/R4c-01 the same bytes, two rules: Four::ours_alone = {} · Lineages::unanimous(Parser) = {} (rio alone holds the vte reading)",
         as_four.ours_alone(),
-        surplus_caret.ours_alone(Surface::Parser)
+        surplus_caret.unanimous(Surface::Parser)
     );
 
     // **The negative half, and it is what keeps the row narrow.** A variadic final takes as
@@ -6006,24 +6063,41 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     assert_eq!(caret.mt, (2, 0), "a combining mark should consume no column");
     assert!(caret.unanimous(Surface::Text), "the lineages disagree about a mark's column cost");
 
-    // **The one case where every witness keeps a mark and we lose it — filed as `R4c-02`.**
-    // A mark on a *plain space* is stored and then discarded on the way out, and the second
-    // half of this block is the experiment that separates those two possibilities.
+    // **`R4c-02`, fixed by session R3e — inverted here in the same change (REMEDIATION §1.4).**
+    // This read `assert_eq!(on_a_space.mt[0], " X")` and `assert!(ours_alone(Text))`: a mark on
+    // a *plain space* was stored and then discarded on the way out, by the one accessor the
+    // renderer's instance builder reads through. `GridSource::cell` now consults the marks
+    // before it calls a cell empty (`screen.rs`, the `!cell.occupies_row() && marks[0] ==
+    // '\0'` test), so we answer what all three witnesses answer.
     let on_a_space = marks(" \u{301}X".as_bytes());
     println!(
         "B3/R4c-02 a mark on a plain space: mt {:?} · rio {:?} · wez {:?} · qw {:?}",
         on_a_space.mt[0], on_a_space.rio[0], on_a_space.wez[0], on_a_space.qw[0]
     );
-    assert_eq!(on_a_space.mt[0], " X", "our measured state moved — R4c-02 may be fixed, invert this test");
+    assert_eq!(on_a_space.mt[0], " \u{301}X", "the mark on a plain space is being dropped again — R4c-02 has regressed");
     for (name, rows) in [("rio", &on_a_space.rio), ("wez", &on_a_space.wez), ("qw", &on_a_space.qw)] {
         assert_eq!(rows[0], " \u{301}X", "{name} no longer keeps a mark on a space");
     }
-    assert!(on_a_space.ours_alone(Surface::Text), "the conviction R4c-02 records has evaporated — regrade B3");
+    assert!(!on_a_space.ours_alone(Surface::Text), "we are alone on the mark-on-a-space case again — R4c-02 has regressed");
+
+    // **The row-shape control.** A space with no mark is still a space on every lineage — this
+    // pins the reading, not the predicate. The claim that the *predicate* was not widened into
+    // "any cell is occupied" is not measurable from a row of text at all, because `our_rows`
+    // renders a reported blank and an unreported one identically; it is measured where it can
+    // be, in `mt-core`'s own `a_marked_trailing_space_does_not_extend_the_line` and by this
+    // fix's injection leaving `mt-core --lib` unmoved.
+    let plain = marks("  X".as_bytes());
+    println!("B3/R4c-02 negative control — two plain spaces: mt {:?}", plain.mt[0]);
+    assert_eq!(plain.mt[0], "  X", "an unmarked space became content — the fix was widened");
+    assert!(plain.unanimous(Surface::Text), "the lineages disagree about a plain space");
 
     // **And what the file's existing rule would have said about `R4c-02`.** `Four` carries the
-    // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answers
-    // `" X"` — our answer — and the conviction three engines support disappears. Same shape as
-    // `R4c-03` one row over, and the reason every mark case here sets `gh: None` by hand.
+    // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answered
+    // `" X"` — which was *our* answer while the defect stood, and the conviction three engines
+    // support disappeared into an agreement. Now that we keep the mark, ghostty's reader is the
+    // only one answering `" X"`, so the four-engine rule still reports nothing here — for the
+    // opposite reason. Same shape as `R4c-03` one row over, and the reason every mark case here
+    // sets `gh: None` by hand.
     let as_four = four_rows(" \u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     if as_four.gh.is_some() {
         assert!(
@@ -6038,19 +6112,22 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
         );
     }
 
-    // **The mechanism, measured rather than read.** The mark is *stored*: give the same space
-    // anything that makes `Cell::occupies_row` (`screen.rs:365-375`) answer `true` — a
-    // background, an underline, a strike — and the identical mark comes back. Its
-    // `VISIBLE_SPACE_ATTRS` list is the site: it decides "nothing here" from `ch`, `bg` and
-    // five flags and **does not consult the marks**, so `GridSource::cell`
-    // (`screen.rs:2654-2662`) returns `None` and the mark is dropped by the same accessor the
-    // renderer's instance builder reads through. Bold is the negative control — it is not in
-    // that list, and the mark stays invisible.
+    // **The mechanism, kept because it is what named the site — and inverted with the fix.**
+    // The mark was always *stored*: giving the same space anything that made
+    // `Cell::occupies_row` answer `true` — a background, an underline, a strike — brought the
+    // identical mark back, while **bold**, which is not in that function's
+    // `VISIBLE_SPACE_ATTRS` list, left it invisible. That difference *was* the defect: the
+    // list decided "nothing here" from `ch`, `bg` and five flags and never consulted the
+    // marks, so `GridSource::cell` returned `None` for the bold case alone.
+    //
+    // All four now read `true`, and the row below is the one that moved. Kept as four cases
+    // rather than collapsed into one, because a fix that re-introduced any attribute
+    // dependence here would show up as three greens and a red exactly as it did before.
     for (name, bytes, visible) in [
         ("a background", "\u{1b}[41m \u{301}\u{1b}[0mX", true),
         ("an underline", "\u{1b}[4m \u{301}\u{1b}[0mX", true),
         ("a strike", "\u{1b}[9m \u{301}\u{1b}[0mX", true),
-        ("bold, which is not in VISIBLE_SPACE_ATTRS", "\u{1b}[1m \u{301}\u{1b}[0mX", false),
+        ("bold, which is not in VISIBLE_SPACE_ATTRS — the case R4c-02 was", "\u{1b}[1m \u{301}\u{1b}[0mX", true),
     ] {
         let row = trimmed(&our_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS))[0].clone();
         println!("B3/R4c-02 mechanism — space with {name}: {row:?}");
@@ -6392,7 +6469,7 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
         rio_differs.len(),
         rio_differs
     );
-    // **Measured: 5 of 76, and none of the five is rio independently witnessing our parser.**
+    // **Measured: 9 of 76, and none of the nine is rio independently witnessing our parser.**
     // Written as an exact list rather than a count, because the *kind* of each exception is what
     // the claim rests on and a bare number would let a new one slip in unexamined:
     //
@@ -6401,10 +6478,27 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
     // * `ESC # 8` is a **handler rio has and we do not** — matrix row **R5**, `NO` / `MISSING`,
     //   so it is a recorded capability gap and not a parser divergence;
     // * `HT` is a **rio storage quirk**: it writes a literal `\t` into the landed cell where we,
-    //   wezterm and qwertty all leave a blank, so it is visible in rio's dump and nowhere else.
+    //   wezterm and qwertty all leave a blank, so it is visible in rio's dump and nowhere else;
+    // * **four are `R4c-01`, added by session R3e, and they are the one kind that runs the other
+    //   way**: rio still honours a surplus parameter on a fixed-arity final because that is what
+    //   vte's 32-parameter rule leaves it doing, and we no longer do. It is still not rio
+    //   witnessing our parser — it is rio holding the reading we left, which is the same fact
+    //   about shared ancestry seen from the far side. `SEM-C:1172`'s claim is unchanged in
+    //   substance and its arithmetic is not: 71 of 76 rather than 71 of 71.
     //
-    // This list is what corrected the first draft of `ADDENDUM.md` §3.3, which said three.
-    let expected = ["\tX", "\\e#8", "a\u{fffd}\u{fffd}b", "a\u{fffd}\u{fffd}\u{fffd}b", "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"];
+    // The five-entry version of this list is what corrected the first draft of `ADDENDUM.md`
+    // §3.3, which said three.
+    let expected = [
+        "\tX",
+        "\\e#8",
+        "\\e[3;5;1H",
+        "\\e[5;1G",
+        "abcde\\e[1;1H\\e[2;1@",
+        "abcde\\e[1;3H\\e[0;1K",
+        "a\u{fffd}\u{fffd}b",
+        "a\u{fffd}\u{fffd}\u{fffd}b",
+        "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}b",
+    ];
     assert_eq!(
         rio_differs, expected,
         "the parser-surface premise has moved: rio leaves our answer on a case not in the list \
@@ -6413,11 +6507,16 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
     );
 
     // The other half of the control: the container is not simply reporting "everything agrees".
-    // Both independent lineages leave our answer on the two defects this session filed.
-    for (row, bytes) in [("R4c-01", &b"\x1b[3;5;1H"[..])] {
-        let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
+    // It read `R4c-01` until session R3e fixed that row, at which point a control resting on a
+    // live defect stopped working — the reason a control is picked for what it *measures* and
+    // not for what is convenient. `ESC # 8` replaces it: a handler rio, wezterm and qwertty all
+    // have and we do not (matrix row **R5**, `NO`/`MISSING`), so the reader still has to be
+    // able to say "ours alone" for this test to mean anything.
+    for (row, bytes) in [("R5/DECALN", &b"\x1b#8"[..])] {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        seen.report(&format!("parser-corpus control {row}"));
         assert!(seen.ours_alone(Surface::Parser), "{row}: the corpus reader cannot see a conviction");
-        assert_eq!(seen.rio, seen.mt, "{row}: rio is on our side of it, which is the whole point");
+        assert_ne!(seen.rio, seen.mt, "{row}: rio agrees with us, so this is not a conviction at all");
     }
 }
 
