@@ -394,14 +394,26 @@ fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
 /// Widen with `MT_ORACLE_SEEDS`, the same convention `fuzz.rs` uses for `MT_FUZZ_SEEDS`.
 ///
 /// **`MT_ORACLE_SEEDS=2000` is red on purpose as of R1c, and that is the knob's positive
-/// control, not a broken tree.** The default 64 is green. At 2000 the widened alphabet
-/// reaches four further divergences — R2x-04 (a pen left on a blank cell the witnesses
-/// cleared), R2x-05 (a wide character at the last column, wezterm against the other two),
-/// R2x-06 (a wrap flag `DCH` drops and `ICH` does not restore) and six R2x-01 cells whose
-/// wezterm cross-check R2x-05 defeats. Each is characterised by a named test below;
-/// enumerating and fixing them is **R2-01**'s charter, not this file's. Before deciding the
+/// control, not a broken tree.** The default 64 is green.
+///
+/// **What is red at 2000 has shrunk to one test, and this paragraph said four until `R4f`
+/// re-ran it.** It read: *"at 2000 the widened alphabet reaches four further divergences —
+/// R2x-04 (a pen left on a blank cell the witnesses cleared), R2x-05 (a wide character at the
+/// last column, wezterm against the other two), R2x-06 (a wrap flag `DCH` drops and `ICH`
+/// does not restore) and six R2x-01 cells whose wezterm cross-check R2x-05 defeats."* Three of
+/// those four have since been characterised and bucketed — `attributes_agree_…`,
+/// `the_wrap_flag_agrees_…` and `scrollback_agrees_…` all report *наших багов 0* at 2000
+/// seeds — and `R4f` moved the fourth from six cells to **three** by declaring a witness at a
+/// different buffer depth `Blind` (`R2x-05`). So the corpus is red on **`random_streams_agree`
+/// alone**, and its remainder is the three seeds whose depths agree and whose wezterm
+/// cross-check fails on a column shift inside the row instead (`R4f-06`).
+///
+/// Enumerating and fixing them is **R2-01**'s charter, not this file's. Before deciding the
 /// suite is broken, run it at the default and compare: the knob changing the result is the
-/// whole point of ORA-01.
+/// whole point of ORA-01. **The knob's control does not rest on the red alone** — every sweep
+/// below prints a count that moves with it (5 945 attribute ties at 64 against 170 897 at
+/// 2000, 1 078 wrap-flag rows against 33 785), so it stays a positive control on the day the
+/// last 2000-seed failure closes.
 fn seed_count() -> u64 {
     std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
 }
@@ -714,6 +726,44 @@ fn is_rio_dch_right_edge_overerase(m: &Mismatch, wez: &[Vec<String>]) -> bool {
         && wez[m.row as usize][m.col as usize] == m.ours
 }
 
+/// **`R2x-05`: a witness whose buffer is a different depth is unreadable on a row-aligned
+/// axis, and that is `Blind`, not disagreement.**
+///
+/// Restated locally rather than shared — R4e's `Seen`/`Panel` registry lives in
+/// `semantics.rs`, a separate integration test target (`R4f-01`).
+///
+/// A wide character printed at the last column splits the three engines: mt-core and rio blank
+/// the column and wrap the pair to the next row, **wezterm places it in the last column
+/// itself** (`a_wide_character_at_the_last_column_splits_all_three_engines`). That convicts
+/// nobody — 2-1 in our favour and one-sided on every axis — but it shifts wezterm's buffer by a
+/// row against the other two, and every comparison that lines rows up by position then lines up
+/// rows that are not each other. The reading that catches it already exists: the history depth,
+/// which `scrollback_agrees_under_the_consensus_rule` has printed beside its content tally all
+/// along. What was missing was that the *content* comparisons never consulted it.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum Aligned {
+    /// Same depth as ours, so row `n` is row `n` and the comparison means something.
+    Is,
+    /// A different depth: the rows this witness holds are offset against ours and it can say
+    /// nothing about a cell at a given coordinate. Not a disagreement — no reading at all.
+    Blind,
+}
+
+/// Whether a witness's buffer lines up with ours for this stream.
+fn aligned(mine: usize, witness: usize) -> Aligned {
+    if mine == witness { Aligned::Is } else { Aligned::Blind }
+}
+
+/// The three engines' history depths for one stream — the reading every row-aligned axis
+/// below consults before it compares.
+fn history_depths(bytes: &[u8], cols: u16, rows: u16) -> (usize, usize, usize) {
+    (
+        our_history(bytes, cols, rows).len(),
+        rio_history(bytes, cols, rows).len(),
+        wez_history(bytes, cols, rows).len(),
+    )
+}
+
 #[test]
 fn random_streams_agree() {
     // `all_mismatches`, not `grids_match`: a seed can carry more than one mismatching
@@ -724,6 +774,7 @@ fn random_streams_agree() {
     let mut unexplained: Vec<String> = Vec::new();
     let mut known = 0usize;
     let mut rio_alone = 0usize;
+    let mut wez_blind = 0usize;
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
         let mismatches = all_mismatches(&bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -738,9 +789,35 @@ fn random_streams_agree() {
             .iter()
             .any(|m| !is_known_pending_wrap_el_divergence(m))
             .then(|| wez_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
+        // **`R2x-05`.** The cross-check below reads wezterm's viewport at the *same row
+        // number* as ours. A wide character at the last column shifts wezterm's buffer by a
+        // row against the other two, and from then on that coordinate names a different line
+        // in the two engines — so a wezterm reading taken across a depth mismatch is not
+        // evidence, in either direction. Asked once per diverging seed, and only for seeds
+        // that already carry a mismatch the EL signature does not explain, so the sweep pays
+        // for three history parses on 45 seeds of 2000 rather than on all of them.
+        let wez_alignment = wez.as_ref().map(|_| {
+            let (mine, _rio, w) = history_depths(&bytes, SWEEP_COLS, SWEEP_ROWS);
+            aligned(mine, w)
+        });
         for m in &mismatches {
             if is_known_pending_wrap_el_divergence(m) {
                 known += 1;
+            } else if wez_alignment == Some(Aligned::Blind)
+                && m.col >= SWEEP_COLS - MAX_EDIT_COUNT
+                && m.theirs == " "
+                && m.ours != " "
+            {
+                // **The shape is required before the blindness excuses anything, and that is
+                // §1.9's warning turned on this filter.** This sweep compares us against
+                // *rio*; wezterm is only the cross-check that tells "rio is the outlier" from
+                // "we are". So a wezterm buffer offset by a row makes the *exclusion*
+                // unreadable — it cannot make an mt-vs-rio disagreement unreadable. Excusing
+                // every mismatch on a blind seed would let a bug of ours with nothing to do
+                // with wezterm's offset out of the gate; requiring `is_rio_dch_right_edge_
+                // overerase`'s own coordinates and cell values, with only its wezterm clause
+                // dropped, excuses exactly the cells whose evidence went missing.
+                wez_blind += 1;
             } else if wez.as_ref().is_some_and(|w| is_rio_dch_right_edge_overerase(m, w)) {
                 rio_alone += 1;
             } else {
@@ -750,7 +827,8 @@ fn random_streams_agree() {
     }
     eprintln!(
         "rio grid over {} сидов: расхождений известной сигнатуры EL {known}, rio один против \
-         нас и wezterm (DCH у правого края, R2x-01) {rio_alone}, необъяснённых {}",
+         нас и wezterm (DCH у правого края, R2x-01) {rio_alone}, wezterm слеп по глубине \
+         буфера (R2x-05) {wez_blind}, необъяснённых {}",
         seed_count(),
         unexplained.len()
     );
@@ -804,13 +882,15 @@ fn rios_dch_blanks_columns_left_of_the_cursor_and_the_third_lineage_says_it_is_w
 
 /// **R2x-02 — closed.** `ICH`/`IL`/`DL` vacated a wrapped row's last column without clearing
 /// `Screen::wrapped`, while `erase_cells_inner` cleared it for the identical blank
-/// (`screen.rs:2254-2257`, whose comment claimed to be "the only place that needs to say so" —
+/// (`erase_cells_inner`, whose comment claimed to be "the only place that needs to say so" —
 /// the sentence this disproved). Both witnesses keep the flag on the cell and lose it with the
 /// cell. Reduced from seed 50.
 ///
-/// **Inverted by session R3c in the same change as the fix**, together with R2x-06: `wrapped`
-/// is no longer maintained at each mutation site but derived from the row's last column
-/// (`Screen::row_wrapped`), which closes both directions at once. The assertion below read
+/// **Inverted by session R3c in the same change as the fix**, together with R2x-06: the
+/// continuation is no longer maintained by a premise at each mutation site. `Screen` stores it
+/// as `wrap_col` — *which column* carries the row's continuation, `NO_WRAP` when none — read
+/// back by `Screen::is_wrapped` and carried sideways with the cells by `Screen::shift_wrap`.
+/// That closes both directions at once. The assertion below read
 /// `assert!(mine[0], "we keep the wrap bit on a row with a blank tail")`; the `blank_tail`
 /// bucket in `the_wrap_flag_agrees_under_the_consensus_rule` went with it.
 #[test]
@@ -881,7 +961,8 @@ fn a_scroll_region_at_the_top_of_the_screen_feeds_history_as_both_witnesses_do()
 /// the default sweep was green and the widened one was not.
 ///
 /// **Inverted by session R3c in the same change as R2x-02 and as the fix.** `delete_cells` no
-/// longer clears the flag at all; `Screen::row_wrapped` reads the last column, so this row
+/// longer clears the flag at all; it moves it with the cells (`Screen::shift_wrap`) and
+/// `Screen::is_wrapped` asks whether `wrap_col` still names the last column, so this row
 /// reads unwrapped while the `DCH`'s blank tail stands and wrapped again the moment the `ICH`
 /// refills it. The assertion read `assert!(!mine[2], "mt-core dropped the flag at the DCH and
 /// never put it back")`.
@@ -1564,6 +1645,16 @@ fn wez_attr_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<Attrs>> {
 /// Excluded from the gate for the same reason the deferred-wrap signature is: a permanently
 /// red test gates nothing. Recorded in `oracle-divergences.md` (A1) with a B-stream item —
 /// it is a real difference, narrow and low-severity, not a thing to leave unnamed.
+/// **`R2x-04` / `REMEDIATION` §1.9 — the limit, written where the rule is relied on, and it
+/// is a measurement rather than a caution.** This filter takes a two-witness agreement out of
+/// the gate, and §1.9's finding is that such an agreement can be a coincidence. Asked of the
+/// third lineage by `attribute_agreement_is_corroborated_by_a_third_lineage` (A14 below), the
+/// cells this signature excludes come back **759 of 768 at 64 seeds `WeAreNotAlone`** — that
+/// is, libghostty leaves the inserted or scrolled-in blank unpainted exactly as we do, so the
+/// "consensus" behind A1 is a **2-2 split between lineages**, not two independent engines
+/// agreeing. The remaining **9 are `Corroborated`**: three lineages against us, absorbed by
+/// this filter before the gate can see them. Both numbers are from the default corpus and are
+/// reported, not gated, for the reason A12 gives.
 fn is_known_blank_pen_divergence(text: &str, mine: Attrs, witness: Attrs) -> bool {
     text.trim().is_empty() && mine == Attrs::default() && witness != Attrs::default()
 }
@@ -1590,10 +1681,41 @@ fn is_known_blank_pen_divergence(text: &str, mine: Attrs, witness: Attrs) -> boo
 /// `MAX_EDIT_COUNT` columns and was wrong, because a later `DCH` shifts rio's over-erased
 /// cells arbitrarily far left. What is left gated is a blank cell where our pen and the
 /// witnesses' are *both* non-default and different, and every cell that holds a character.
+/// **`R2x-04`'s own limit, and the answer to whether A14 subsumes this filter: it does not,
+/// and the measurement says so rather than a reading of the mechanism.** The row asked that a
+/// named filter a third lineage now decides properly should shrink or go. Asked of libghostty,
+/// the two cells this row reduced to — `\e[4m\e[4M\e[7;20H\e[3P\e[1L\e[8;10H\e[3P`, row 7
+/// columns 14-15 — come back **`Corroborated`**: libghostty reads them `default` with rio and
+/// wezterm. Pinned in `the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement`.
+///
+/// **So the filter stays, and the reason is the instrument's limit rather than this row's
+/// doubt.** A third lineage adjudicates the *answer*, never the *route*: the mechanism above —
+/// `DL` under the pen meeting rio's over-erase — is still two unrelated routes to one reading,
+/// and libghostty arriving at the same reading by a third route does not make it one. What the
+/// adjudicator can settle is the negative (`WeAreNotAlone` ⇒ 2-2 ⇒ nobody is convicted); a
+/// `Corroborated` verdict is a stronger majority and not a proof of shared mechanism. Deleting
+/// this filter on the strength of A14 would therefore convict us on a coincidence with one more
+/// witness in it — and would redden the featureless build besides, where A14 does not compile.
 fn is_pen_on_a_blank_the_witnesses_cleared(text: &str, mine: Attrs, w: Attrs) -> bool {
     text.trim().is_empty() && w == Attrs::default() && mine != Attrs::default()
 }
 
+/// **The consensus rule, and the one thing it cannot do — `REMEDIATION` §1.9 / `R2x-04`.**
+///
+/// Everything below rests on "both witnesses agree and we differ ⇒ our bug". That inference
+/// assumes the witnesses are *agreeing*; twice it has been measured that they can reach the
+/// same six bits by unrelated routes (`R2x-04` here, `R2x-09` in
+/// `the_seed_1014_conviction_is_two_divergences_arriving_at_one_answer`), and in both we held
+/// the reading the majority of engines implement. The two exclusions below each narrow this
+/// gate and each widen that blind spot, because a filtered divergence is one the next
+/// coincidence can hide behind.
+///
+/// **What this sweep does about it: nothing, deliberately, and the adjudication is a separate
+/// pass.** `attribute_agreement_is_corroborated_by_a_third_lineage` (A14) reads the same cells
+/// with libghostty as a third lineage and separates a 3-1 from a 2-2. It is not folded in here
+/// for two reasons: it is `#[cfg(feature = "ghostty")]` and this gate must stand in a build
+/// without a Zig toolchain, and folding it in would move every count A1, A3, A4 and A8 have
+/// recorded — the reason A6 gives for keeping the consensus rule itself unchanged.
 #[test]
 fn attributes_agree_under_the_consensus_rule() {
     let mut ours_against_both = Vec::new();
@@ -2069,6 +2191,7 @@ fn scrollback_agrees_under_the_consensus_rule() {
     let mut one_sided = 0usize;
     let mut depth_one_sided = 0usize;
     let mut lines_compared = 0usize;
+    let mut seeds_blind = 0usize;
     let mut full_width_agreeing = 0usize;
 
     for seed in 0..seed_count() {
@@ -2096,6 +2219,20 @@ fn scrollback_agrees_under_the_consensus_rule() {
         // three, and that is the only end that lines up without first assuming the depths
         // match; aligning from the top would report a one-line offset as a content
         // divergence on every line at once.
+        //
+        // **`R2x-05`: bottom alignment is not enough, and until this it was all there was.**
+        // A wide character at the last column shifts wezterm's buffer by a row, and then even
+        // the *newest* history line is not the same line in the two engines — the shared tail
+        // is a tail of different sequences. The depth reading directly above already knows
+        // this; the content comparison simply did not consult it. A witness at a different
+        // depth is `Blind` on this axis for this seed, and with fewer than two readable
+        // witnesses the consensus rule declines rather than comparing across the offset.
+        if aligned(mine.len(), rio.len()) == Aligned::Blind
+            || aligned(mine.len(), wez.len()) == Aligned::Blind
+        {
+            seeds_blind += 1;
+            continue;
+        }
         let depth = mine.len().min(rio.len()).min(wez.len());
         for back in 1..=depth {
             let mine = &mine[mine.len() - back];
@@ -2139,7 +2276,8 @@ fn scrollback_agrees_under_the_consensus_rule() {
     eprintln!(
         "scrollback over {} сидов: строк истории сравнено {lines_compared}, наших багов {}, \
          известных {known}, односторонних {one_sided}, полноширинных совпавших \
-         {full_width_agreeing}; глубина: наших багов {}, односторонних {depth_one_sided}",
+         {full_width_agreeing}, сидов пропущено по слепоте свидетеля (R2x-05) {seeds_blind}; \
+         глубина: наших багов {}, односторонних {depth_one_sided}",
         seed_count(),
         ours_against_both.len(),
         depth_ours_against_both.len()
@@ -2398,8 +2536,10 @@ fn overwriting_the_last_column_of_a_wrapped_row_is_a_known_divergence() {
 /// mt-core was **internally inconsistent** here, which is why it was filed as ours rather
 /// than accepted: `erase_cells_inner` cleared `wrapped` when an erase reached through the last
 /// column, and `insert_cells`/the scrolls did not, though both leave the same blank. Filed as
-/// **R2x-02** and **closed by session R3c**, which stopped maintaining the flag at each site
-/// and derives it from the row's last column instead (`Screen::row_wrapped`).
+/// **R2x-02** and **closed by session R3c**, which stopped maintaining the flag by a premise
+/// at each site. `Screen` stores the continuation as `wrap_col` — the column that carries it,
+/// `NO_WRAP` when the logical line ends with the row — and `Screen::shift_wrap` moves it with
+/// the cells it is a fact about (`R2x-06`); `Screen::is_wrapped` is the read-back.
 ///
 /// **So the `blank_tail` bucket is gone**, and with it the direction the exclusion cost: an
 /// `erase_cells_inner` regression that stopped clearing the flag now reddens this test again,
@@ -2420,6 +2560,7 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
     // apart from `we_hold_it_alone` so the log still tells the two spellings apart.
     let mut we_hold_after_a_blanking = 0usize;
     let mut one_sided = 0usize;
+    let mut seeds_blind = 0usize;
     let mut lines_compared = 0usize;
     let mut wrapped_seen = 0usize;
 
@@ -2435,6 +2576,16 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
         text.extend(our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS));
         assert_eq!(mine.len(), text.len(), "seed {seed}: флаги и текст разошлись по длине");
 
+        // **`R2x-05`, the same reading as the scrollback axis above.** This comparison is
+        // bottom-aligned over history *and* the live rows, so a witness whose buffer is a
+        // different depth has every row offset against ours and is `Blind` here for this
+        // seed rather than disagreeing.
+        if aligned(mine.len(), rio.len()) == Aligned::Blind
+            || aligned(mine.len(), wez.len()) == Aligned::Blind
+        {
+            seeds_blind += 1;
+            continue;
+        }
         let depth = mine.len().min(rio.len()).min(wez.len());
         for back in 1..=depth {
             // **A wide pair's continuation column counts as written**, and the sweep has to say
@@ -2505,7 +2656,8 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
         "wrap flag over {} сидов: строк сравнено {lines_compared}, из них перенесённых у нас \
          {wrapped_seen}, наших багов {}, известных (держим мы одни, последняя колонка \
          перезаписана) {we_hold_it_alone}, известных (последняя колонка стёрта, R4b-03) \
-         {we_hold_after_a_blanking}, односторонних {one_sided}",
+         {we_hold_after_a_blanking}, односторонних {one_sided}, сидов пропущено по слепоте \
+         свидетеля (R2x-05) {seeds_blind}",
         seed_count(),
         ours_against_both.len()
     );
@@ -2524,14 +2676,14 @@ fn the_wrap_flag_agrees_under_the_consensus_rule() {
 }
 
 /// The direction R2x-02's exclusion gives up, pinned on a hand-built case the sweep cannot
-/// dilute. `screen.rs:2254-2257` states the rule — "a row whose final cell is blank has no
-/// continuation. EL, ED and both scrolls' blanking all arrive here, so this is the only place
-/// that needs to say so" — and R2x-02 is precisely that last sentence being false for the
-/// editing primitives. Until it is fixed, the sweep can no longer tell an `erase_cells_inner`
+/// dilute. `erase_cells_inner` in `screen.rs` states the rule — a row whose final cell is
+/// blank has no continuation, and `EL`, `ED` and both scrolls' blanking all arrive there — and
+/// R2x-02 was that rule being false for the editing primitives, which reached the same blank by
+/// another route. Until it is fixed, the sweep can no longer tell an `erase_cells_inner`
 /// regression from R2x-02's blank tails; this can, because it erases and nothing else does.
 ///
-/// **All the erasing paths that sentence names, not one of them.** It says *"EL, ED and both
-/// scrolls' blanking all arrive here"*, so a test covering only `EL` would leave two thirds of
+/// **All the erasing paths that rule names, not one of them.** `EL`, `ED` and both scrolls'
+/// blanking arrive at the same place, so a test covering only `EL` would leave two thirds of
 /// the rule inside the R2x-02 bucket and guarded by nothing. `EL` and `ED` are both here; **the
 /// two scroll paths are guarded by `a_recycled_row_does_not_inherit_a_wrap_flag`** above, which
 /// drives them through `ESC M` and `CSI L` and asserts the recycled row is not wrapped. Between
@@ -4576,15 +4728,22 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
     // and `wezterm` implement it, `rio` and `libghostty` keep both bits. Convicting on 2-1
     // would have reverted A1. A majority is a question exactly as one witness was — the two
     // agreeing engines are independent lineages here, so it is not even shared ancestry.
-    // **Reported, not gated, and the number says why.** At 64 seeds every tie is named and
-    // this would gate; at 2000 seeds **7 of 177 699** are not, so gating would either stand
-    // red or need an allowance — and an allowance is the tool bent to fit the answer, which
-    // section 1 forbids outright.
+    // **Reported, not gated, and the number says why — re-measured by `R4f`, because both
+    // figures had gone stale and the second was the load-bearing one.** This paragraph read
+    // *"at 64 seeds every tie is named and this would gate; at 2000 seeds 7 of 177 699 are
+    // not"*. On the tree as of 2026-08-18 it is **3 uncharacterised of 5 945 at 64 seeds** and
+    // **60 of 170 897 at 2000** — so the default corpus would *also* stand red were this
+    // gated, and the case for reporting is stronger than when it was written, not weaker.
+    // Gating would either stand red or need an allowance, and an allowance is the tool bent
+    // to fit the answer, which section 1 forbids outright.
     //
-    // The 7 are one shape: we alone keep `bold` where `rio` and `libghostty` have cleared it
-    // and `wezterm` is with us. A single follow-on code does not reproduce it — the probe
-    // walks `\e[1m` against every candidate and nothing but `0` and `22` clears bold
-    // anywhere — so it needs a multi-step minimisation, and that is the next piece of work.
+    // The remainder was one shape when it was 7: we alone keep `bold` where `rio` and
+    // `libghostty` have cleared it and `wezterm` is with us. A single follow-on code does not
+    // reproduce it — the probe walks `\e[1m` against every candidate and nothing but `0` and
+    // `22` clears bold anywhere — so it needs a multi-step minimisation, and that is still the
+    // next piece of work. **At 60 it is no longer only that shape**: `R4f`'s run shows at
+    // least an underline direction as well (`seed 18`, ours and wezterm underlined against rio
+    // and libghostty). Re-characterising it is filed, not done here.
     //
     // **Two of the named shapes are not verdicts against us, which is the finding rather
     // than a softening.** On intensity the majority stands against a change *this oracle
@@ -4773,3 +4932,764 @@ fn the_caret_comes_back_from_a_split_at_the_new_width_as_the_majority_brings_it(
 }
 
 
+
+// ============ A14 (R2y-01): the consensus rule cannot tell agreement from ============
+// ============            coincidence, so the third lineage is asked      ============
+//
+// `attribute_ties_are_broken_by_a_third_lineage` above reads the cells the two witnesses
+// **split** on. This pass reads the other half — the cells they **agree** on, which is
+// exactly where the consensus rule convicts us and exactly where `REMEDIATION` §1.9 says
+// agreement and coincidence are indistinguishable. Two measured instances (`R2x-04`,
+// `R2x-09`) reached the same six bits by unrelated routes, and in both we held the reading
+// the majority of engines implement.
+//
+// **The vocabulary is restated here rather than shared.** `Seen`/`Panel` — R4e's reader
+// registry, with `Is`/`Absent`/`Blind`/`Pinned` — lives in `semantics.rs`, and `oracle.rs`
+// and `semantics.rs` are separate integration test targets: a type in one is not visible in
+// the other. Moving the registry into `tests/attrs/mod.rs` would change what `semantics.rs`
+// compiles, which is not this session's to do. Filed as `R4f-01`.
+//
+// **What corroboration is and is not, and the distinction is the whole of the instrument's
+// limit.** A third lineage adjudicates the *answer*, never the *route*. `Corroborated`
+// raises a 2-1 to a 3-1 and says nothing about whether the three arrived by one mechanism —
+// `R2x-04`'s own cells are corroborated (measured below) and are still a coincidence of two
+// mechanisms in the two witnesses. What the reader can say with authority is the negative:
+// `WeAreNotAlone` means the "consensus" is 2-2 and convicts nobody, and `ThreeWays` means
+// the two witnesses' agreement is not a shared reading of the standard.
+
+/// How a two-witness agreement against us looks to the third lineage.
+#[cfg(feature = "ghostty")]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum Corroboration {
+    /// Three independent lineages hold one reading and we hold another. A real 3-1.
+    Corroborated,
+    /// The third lineage reads the cell the way **we** do. The witnesses' agreement is a
+    /// 2-2 split, and the consensus rule would convict us on a tie.
+    WeAreNotAlone,
+    /// Three answers among the four. The two witnesses agree, but not as a shared reading —
+    /// which is the shape `R2x-09` has.
+    ThreeWays,
+}
+
+/// The adjudication, for one reading the two witnesses already agree on. Generic over the
+/// axis: `Attrs` for A1's six flags, and a row's ink partition for `A15` below.
+#[cfg(feature = "ghostty")]
+fn corroborate<T: PartialEq>(mine: T, witnesses: T, third: T) -> Corroboration {
+    if third == witnesses {
+        Corroboration::Corroborated
+    } else if third == mine {
+        Corroboration::WeAreNotAlone
+    } else {
+        Corroboration::ThreeWays
+    }
+}
+
+/// **The pass `REMEDIATION` §1.9 asks for, over the cells where the two witnesses agree.**
+///
+/// It reads *every* such cell, including the ones the two named filters absorb before the
+/// gate sees them — `is_known_blank_pen_divergence` and `is_pen_on_a_blank_the_witnesses_
+/// cleared`. That is deliberate and it is METHOD §6: on the tree as it stands
+/// `attributes_agree_under_the_consensus_rule` reports **0 bugs of ours**, so a reader that
+/// looked only at cells surviving the filters would see nothing and report `0 vs 0`. The
+/// filters are where the coincidences went; that is where the question lives.
+///
+/// **Reported, not gated, and it inherits the reason from the pass above** (`A12`): at 64
+/// seeds this pass names every cell it sees, but the corpus is a moving thing and a gate that
+/// reddens the default run for a remainder nobody has characterised is the tool bent to fit
+/// the answer. What is asserted is that the reader reaches both verdicts on a real corpus —
+/// a corroboration reader stuck on "corroborated" would silently green-light every future
+/// conviction, and one stuck on "not alone" would silently excuse every real defect.
+#[cfg(feature = "ghostty")]
+#[test]
+fn attribute_agreement_is_corroborated_by_a_third_lineage() {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    let (mut agreements, mut corroborated, mut not_alone, mut three_ways) = (0u64, 0u64, 0u64, 0u64);
+    // The same counts again, restricted to the cells the named filters take out of the gate.
+    let (mut filtered_corroborated, mut filtered_not_alone, mut filtered_three_ways) = (0u64, 0u64, 0u64);
+    let mut corroborated_examples: Vec<String> = Vec::new();
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+
+        let size = Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize };
+        let mut rio_term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio_term, &bytes);
+
+        let wez = wez_attr_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        let mut ghostty_term = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        ghostty_term.vt_write(&bytes);
+
+        for row in 0..SWEEP_ROWS {
+            for col in 0..SWEEP_COLS {
+                let mine = our_attrs(&mine_term, col, row);
+                let rio = rio_attrs(&rio_term, usize::from(col), usize::from(row));
+                let wez = wez[usize::from(row)][usize::from(col)];
+                // Only the agreements against us. The splits are `A12`'s, above.
+                if rio != wez || mine == rio {
+                    continue;
+                }
+                agreements += 1;
+
+                let text = ours(&mine_term, col, row);
+                let filtered = is_known_blank_pen_divergence(&text, mine, rio)
+                    || is_pen_on_a_blank_the_witnesses_cleared(&text, mine, rio);
+
+                match corroborate(mine, rio, ghostty_attrs(&ghostty_term, col, row)) {
+                    Corroboration::Corroborated => {
+                        corroborated += 1;
+                        filtered_corroborated += u64::from(filtered);
+                        if corroborated_examples.len() < 6 {
+                            corroborated_examples.push(format!(
+                                "seed {seed} row {row} col {col} текст {text:?} фильтр {filtered}\n     наш   {mine:?}\n     трое  {rio:?}"
+                            ));
+                        }
+                    }
+                    Corroboration::WeAreNotAlone => {
+                        not_alone += 1;
+                        filtered_not_alone += u64::from(filtered);
+                    }
+                    Corroboration::ThreeWays => {
+                        three_ways += 1;
+                        filtered_three_ways += u64::from(filtered);
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "attribute agreement over {} сидов: согласий эталонов против нас {agreements}, из них \
+         подтверждено третьей линией {corroborated} (под фильтрами {filtered_corroborated}), \
+         третья линия с нами — согласие мнимое {not_alone} (под фильтрами {filtered_not_alone}), \
+         раскол на троих {three_ways} (под фильтрами {filtered_three_ways})",
+        seed_count()
+    );
+    if !corroborated_examples.is_empty() {
+        println!("подтверждённые (3-1 против нас):\n{}", corroborated_examples.join("\n"));
+    }
+
+    // The plausibility gate. A corpus or a reader that stopped producing agreements would
+    // report a clean sweep over nothing — METHOD §6's `0 vs 0`.
+    assert!(agreements > 0, "эталоны ни разу не сошлись против нас — арбитражу нечего читать");
+
+    // **Both verdicts, from one corpus.** This is the control and it is structural rather
+    // than hand-built: the same reader answers `Corroborated` on some cells of this corpus
+    // and `WeAreNotAlone` on others, so it is stuck on neither. The hand-built pair with a
+    // known cause is `the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement`.
+    assert!(
+        corroborated > 0 && not_alone > 0,
+        "арбитр застрял на одном ответе: подтверждено {corroborated}, согласие мнимое {not_alone}"
+    );
+}
+
+/// **The positive control, hand-built, and it is the deliverable rather than an extra**
+/// (METHOD §6). An adjudicator that cannot say *"these two agree for unrelated reasons"* is
+/// the same nothing as no adjudicator, and one that says it everywhere excuses every real
+/// defect. Three streams, three causes, three verdicts, and each cause is established
+/// independently by a test already in this file.
+///
+/// - **A coincidence, and the reader fires.** `\e[1;3;8m\e[1;1H\e[L` — `IL` under a pen.
+///   rio and wezterm paint the pen into the row they insert; we do not, and neither does
+///   libghostty. That is `A1`'s blank-pen signature, the one
+///   `is_known_blank_pen_divergence` excludes from the gate — and the third lineage puts it
+///   at **2-2**, not 2-1.
+/// - **A genuine three-lineage agreement, and the reader stays quiet.** `R2x-04`'s own
+///   reduced stream. The two witnesses reach `default` by unrelated routes — `DL` under the
+///   pen meeting rio's `DCH` over-erase — and libghostty reaches it too. **So the mechanism
+///   is still a coincidence and the answer is still 3-1**, which is precisely the limit
+///   written above `Corroboration`: a third lineage adjudicates the answer, not the route.
+/// - **Two witnesses agreeing without a shared reading.** `R2x-09`'s committed fixture,
+///   where all four engines read `SGR 21` differently and libghostty agrees with neither
+///   side. The row said extending this adjudicator *"would have called `R2x-09` in one
+///   line"*; this is that line, and it names it `ThreeWays` rather than a conviction.
+#[cfg(feature = "ghostty")]
+#[test]
+fn the_corroboration_reader_tells_a_coincidence_from_a_three_way_agreement() {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    /// All four readings of one cell, built the way every other axis in this file builds them.
+    fn four(bytes: &[u8], col: u16, row: u16) -> (Attrs, Attrs, Attrs, Attrs) {
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(bytes, 0);
+        let mut rio_term = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio_term, bytes);
+        let wez = wez_attr_grid(bytes, SWEEP_COLS, SWEEP_ROWS)[usize::from(row)][usize::from(col)];
+        let mut g = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        g.vt_write(bytes);
+        (
+            our_attrs(&mine_term, col, row),
+            rio_attrs(&rio_term, usize::from(col), usize::from(row)),
+            wez,
+            ghostty_attrs(&g, col, row),
+        )
+    }
+
+    // 1. The coincidence. Three columns of the inserted row, so this cannot pass on one cell.
+    let il_under_a_pen = b"\x1b[1;3;8m\x1b[1;1H\x1b[L";
+    for col in 0..3u16 {
+        let (mine, rio, wez, gh) = four(il_under_a_pen, col, 0);
+        assert_eq!(mine, Attrs::default(), "col {col}: we leave the inserted blank unpainted");
+        assert_eq!(rio, wez, "col {col}: the two witnesses agree, which is what the rule reads");
+        assert_ne!(rio, mine, "col {col}: and they agree against us — the rule would convict");
+        assert_eq!(
+            corroborate(mine, rio, gh),
+            Corroboration::WeAreNotAlone,
+            "col {col}: libghostty reads the inserted blank as we do, so the consensus is 2-2"
+        );
+    }
+
+    // 2. The genuine three-lineage agreement — `R2x-04`'s own reduced stream.
+    let r2x04 = b"\x1b[4m\x1b[4M\x1b[7;20H\x1b[3P\x1b[1L\x1b[8;10H\x1b[3P";
+    for col in 14..=15u16 {
+        let (mine, rio, wez, gh) = four(r2x04, col, 7);
+        assert_ne!(mine, rio, "col {col}: R2x-04's cell is a conviction under the rule");
+        assert_eq!(rio, wez, "col {col}: and the two witnesses agree on it");
+        assert_eq!(
+            corroborate(mine, rio, gh),
+            Corroboration::Corroborated,
+            "col {col}: the third lineage is with the witnesses — the answer is 3-1 even though \
+             the two witnesses reached it by unrelated routes"
+        );
+    }
+
+    // 3. Two witnesses agreeing without a shared reading — `R2x-09`'s fixture.
+    let r2x09 = include_bytes!("fixtures/r2x09-seed-1014.vt");
+    for col in 2..=5u16 {
+        let (mine, rio, wez, gh) = four(r2x09, col, 2);
+        assert_ne!(mine, rio, "col {col}: R2x-09's convicted cell");
+        assert_eq!(rio, wez, "col {col}: the witnesses agree");
+        assert_eq!(
+            corroborate(mine, rio, gh),
+            Corroboration::ThreeWays,
+            "col {col}: libghostty agrees with neither side, so the agreement is not a shared reading"
+        );
+    }
+}
+
+// ================== A15 (R4a-01): the ink partition, at the random-op sweep ==================
+//
+// **Before this, no sweep in this file read a cell's colour at all.** `Attrs` excludes it by
+// design and correctly (`attrs/mod.rs`: we store `fg`/`bg` already resolved through the theme,
+// rio stores an `AnsiColor` and wezterm a `ColorAttribute`, so comparing values *"would measure
+// whose default palette is whose"*). Session R4a's answer for the aimed probes in
+// `semantics.rs` was the **ink partition** — which cells of a row carry the same ink as which
+// others — a reading every engine gives inside its own representation, whose answer is a
+// sequence of small integers with no palette in it. `[0, 0, 1, 0]` means "cells 0, 1 and 3
+// share an ink and cell 2 does not", and that sentence is true or false independently of what
+// the ink is.
+//
+// `R4a-01` is the same reader one axis over: the random-op sweep walks every cell of every seed
+// comparing text and six flags and **would not notice a colour regression on any of them**.
+//
+// **Restated here rather than shared, for the reason A14 gives**: `classes`/`our_inks`/
+// `rio_inks`/`wez_inks` live in `semantics.rs`, and the two files are separate integration test
+// targets. They are not moved into `tests/attrs/mod.rs` because that file compiles into both
+// binaries and changing it changes what `semantics.rs` compiles. Filed as `R4f-01`.
+//
+// **What the partition cannot see, stated so it is not mistaken for coverage.** Two *distinct*
+// SGR spellings resolving to one value — `\e[31m` and a `38;2` triple equal to the theme's red
+// — is one class for us and two for the witnesses. `random_ops` emits `SGR` from a fixed small
+// set and never mixes spellings inside a row, so this corpus cannot produce it; a corpus that
+// does needs the value axis, which is `i9`'s subject in `semantics.rs` and not this reader's.
+
+/// The equivalence classes of a sequence, in first-appearance order. The one comparison that
+/// crosses engines: the keys never do, only the shape they induce.
+fn classes<T: PartialEq>(keys: &[T]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(keys.len());
+    let mut seen: Vec<&T> = Vec::new();
+    for k in keys {
+        let id = match seen.iter().position(|s| *s == k) {
+            Some(i) => i,
+            None => {
+                seen.push(k);
+                seen.len() - 1
+            }
+        };
+        out.push(id);
+    }
+    out
+}
+
+/// One row's `(foreground, background)` pairs in our own vocabulary — only ever consumed by
+/// [`classes`], never compared against another engine's spelling.
+fn our_ink_row(term: &Term, cols: u16, row: u16) -> Vec<String> {
+    (0..cols)
+        .map(|col| match term.cell(col, row) {
+            Some(cell) => format!("{:08x}/{:08x}", cell.fg, cell.bg),
+            None => "none".to_string(),
+        })
+        .collect()
+}
+
+fn rio_ink_row(term: &Crosswords<VoidListener>, cols: u16, row: u16) -> Vec<String> {
+    let styles = term.grid.style_set.styles();
+    (0..cols)
+        .map(|col| {
+            let square = term.grid[Line(i32::from(row))][Column(usize::from(col))];
+            match styles.get(square.style_id() as usize) {
+                Some(style) => format!(
+                    "{:?}/{:?}/{}",
+                    style.fg,
+                    style.bg,
+                    style.flags.contains(rio_vt::crosswords::style::StyleFlags::INVERSE)
+                ),
+                None => "none".to_string(),
+            }
+        })
+        .collect()
+}
+
+/// wezterm's whole grid at once, built through this file's `wez_term` — the constructor with
+/// the `?7h` equaliser, the same one `wez_attr_grid` uses, so the two axes read one terminal
+/// shape and a divergence cannot come from the harness.
+fn wez_ink_grid(bytes: &[u8], cols: u16, rows: u16) -> Vec<Vec<String>> {
+    let mut term = wez_term(bytes, cols, rows);
+    let screen = term.screen_mut();
+    (0..rows)
+        .map(|row| {
+            (0..cols)
+                .map(|col| match screen.get_cell(usize::from(col), i64::from(row)) {
+                    Some(cell) => format!(
+                        "{:?}/{:?}/{}",
+                        cell.attrs().foreground(),
+                        cell.attrs().background(),
+                        cell.attrs().reverse()
+                    ),
+                    None => "none".to_string(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The positive control the axis cannot go without, in both directions (METHOD §6). A reader
+/// that returned one class for everything would agree with the other two on every row and
+/// measure nothing; a reader that returned a fresh class per cell would do the same. Both are
+/// ruled out here: a row painted in two inks must split for all three engines *at the same
+/// columns*, and a row painted in one must not split at all.
+#[test]
+fn the_ink_partition_readers_actually_see_a_partition() {
+    let two_inks = b"\x1b[31mAB\x1b[32mCD\x1b[0mEF";
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(two_inks, 0);
+    let mut rio_term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut rio_term, two_inks);
+    let wez = wez_ink_grid(two_inks, SWEEP_COLS, SWEEP_ROWS);
+
+    for (name, row) in [
+        ("наш", classes(&our_ink_row(&mine_term, SWEEP_COLS, 0))),
+        ("rio", classes(&rio_ink_row(&rio_term, SWEEP_COLS, 0))),
+        ("wez", classes(&wez[0])),
+    ] {
+        assert_eq!(row[0], row[1], "{name}: `\\e[31mAB` is one ink");
+        assert_eq!(row[2], row[3], "{name}: `\\e[32mCD` is one ink");
+        assert_ne!(row[0], row[2], "{name}: red and green are not the same class");
+        assert_ne!(row[2], row[4], "{name}: `SGR 0` starts a third class");
+        assert!(
+            row.iter().copied().max().unwrap_or(0) >= 2,
+            "{name}: three inks on the row and the reader found fewer than three classes"
+        );
+    }
+
+    // The other direction: a row written in one ink must read as one class everywhere. A
+    // reader keyed on something that is not the ink — a cell's character, say — would split
+    // here and pass everything above.
+    let one_ink = b"\x1b[31mABCDEF";
+    let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    mine_term.advance(one_ink, 0);
+    let mut rio_term = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        VoidListener,
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut rio_term, one_ink);
+    let wez = wez_ink_grid(one_ink, SWEEP_COLS, SWEEP_ROWS);
+    for (name, row) in [
+        ("наш", classes(&our_ink_row(&mine_term, SWEEP_COLS, 0))),
+        ("rio", classes(&rio_ink_row(&rio_term, SWEEP_COLS, 0))),
+        ("wez", classes(&wez[0])),
+    ] {
+        assert!(
+            row[..6].iter().all(|&c| c == row[0]),
+            "{name}: six cells written in one ink split into {row:?}"
+        );
+    }
+
+    // **The fourth reader needs the same control and for the same reason `ghostty_attrs` does**
+    // (`the_ghostty_attribute_reader_actually_sees_attributes`): a partition reader stuck at
+    // one class is not distinguishable from one that read the row — and on the theme-collision
+    // rows *our* partition is one class too, so a stuck `gh` would answer `WeAreNotAlone` and
+    // look like a reading rather than a blindness.
+    #[cfg(feature = "ghostty")]
+    {
+        use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+        let mut g = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        g.vt_write(two_inks);
+        let row = classes(&ghostty_ink_row(&g, SWEEP_COLS, 0));
+        assert_eq!(row[0], row[1], "gh: `\\e[31mAB` is one ink");
+        assert_eq!(row[2], row[3], "gh: `\\e[32mCD` is one ink");
+        assert_ne!(row[0], row[2], "gh: red and green are not the same class");
+        assert_ne!(row[2], row[4], "gh: `SGR 0` starts a third class");
+
+        let mut g = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        g.vt_write(one_ink);
+        let row = classes(&ghostty_ink_row(&g, SWEEP_COLS, 0));
+        assert!(
+            row[..6].iter().all(|&c| c == row[0]),
+            "gh: six cells written in one ink split into {row:?}"
+        );
+    }
+}
+
+/// **The ink spellings rio tells apart and our own theme does not** — derived at run time, as
+/// a set of *pairs*, and the pairing is what makes this narrow enough to be safe.
+///
+/// The partition reader's one real blind spot is a *theme* fact, not a code fact: `\e[37m`
+/// (white), a bare `\e[38m` (no colour spec, so the pen is untouched) and `\e[39m` (default)
+/// all resolve to one value in the shipped theme, while rio spells them `Named(White)` and
+/// `Named(Foreground)`. On a row carrying both, the witnesses split where we merge, through no
+/// fault of the engine.
+///
+/// **Keyed on the pair, not on our value, and that is the whole safety argument.** Excusing
+/// every merge that lands on a colliding ink would excuse a regression too: an `SGR 31` arm
+/// that stopped painting would put its cells at the *default* ink, which is one of the
+/// colliding values, and the excuse would swallow it — exactly the failure `R2y-01` refuses
+/// option (a) for. Requiring the two spellings the witnesses used to be a pair this theme is
+/// measured to conflate means an unpainted red convicts, because `Named(Red)` is not in the
+/// set. Verified by injection; see the row's evidence.
+fn theme_collision_pairs() -> Vec<(String, String)> {
+    let mut ours: Vec<String> = Vec::new();
+    let mut theirs: Vec<String> = Vec::new();
+    // **Both states of the inverse bit.** The witnesses spell an inverted cell differently
+    // from an uninverted one and the ink key carries that bit (it has to — `SGR 7` is baked
+    // into our `fg`/`bg` at write time), so the same theme collision appears twice under two
+    // different pairs of strings. Deriving from the uninverted probe alone missed the
+    // inverted half and left three rows of 16 000 convicted at 2000 seeds by the theme.
+    for (prefix, code) in ["", "\x1b[7m"].into_iter().flat_map(|p| (30..=39u32).map(move |c| (p, c)))
+    {
+        let bytes = format!("{prefix}\x1b[{code}mX").into_bytes();
+        let mut term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        term.advance(&bytes, 0);
+        ours.push(our_ink_row(&term, SWEEP_COLS, 0)[0].clone());
+        let mut rio = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio, &bytes);
+        theirs.push(rio_ink_row(&rio, SWEEP_COLS, 0)[0].clone());
+    }
+    let mut out = Vec::new();
+    for i in 0..ours.len() {
+        for j in (i + 1)..ours.len() {
+            if ours[i] == ours[j] && theirs[i] != theirs[j] {
+                let pair = if theirs[i] < theirs[j] {
+                    (theirs[i].clone(), theirs[j].clone())
+                } else {
+                    (theirs[j].clone(), theirs[i].clone())
+                };
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// **A15: the ink partition swept exactly as text and the six flags are, under the same
+/// consensus rule.** One reading per row: the sequence of equivalence classes over the row's
+/// twenty cells. Two rows agree when their sequences are equal, which is a statement about
+/// *shape* and carries no palette across the boundary.
+#[test]
+fn ink_partitions_agree_under_the_consensus_rule() {
+    let mut ours_against_both: Vec<String> = Vec::new();
+    let mut one_sided = 0usize;
+    let mut known_collision = 0usize;
+    let colliding = theme_collision_pairs();
+    let mut rows_compared = 0usize;
+    let mut rows_with_two_inks = 0usize;
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+        let mut rio_term = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio_term, &bytes);
+        let wez = wez_ink_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+
+        for row in 0..SWEEP_ROWS {
+            // **Only the columns that hold a character**, and the restriction is the axis's
+            // one named limit rather than a convenience. A *blank* cell's ink is a
+            // representation choice — whether the pen is painted into a cell with nothing in
+            // it — not a colour reading, and it is the same difference `A1`'s blank-pen
+            // signature already measures on the flag axis. Measured before it was named:
+            // unrestricted, this sweep reports **82 rows of 512 at 64 seeds**, every sampled
+            // one a blank taking part of an inverted pen (`SGR 7` is applied by swapping
+            // `fg`/`bg` at write time for us and stored as a bit by both witnesses), and
+            // none of them a disagreement about a *written* cell's colour.
+            let written: Vec<bool> = (0..SWEEP_COLS)
+                .map(|col| !ours(&mine_term, col, row).trim().is_empty())
+                .collect();
+            let keep = |keys: &[String]| -> Vec<String> {
+                keys.iter().zip(&written).filter(|(_, w)| **w).map(|(k, _)| k.clone()).collect()
+            };
+            let mine = classes(&keep(&our_ink_row(&mine_term, SWEEP_COLS, row)));
+            let rio = classes(&keep(&rio_ink_row(&rio_term, SWEEP_COLS, row)));
+            let wez = classes(&keep(&wez[usize::from(row)]));
+            rows_compared += 1;
+            // The plausibility number for this axis: a corpus whose every row is one ink
+            // would agree everywhere while measuring nothing.
+            if mine.iter().any(|&c| c != mine[0]) {
+                rows_with_two_inks += 1;
+            }
+
+            if mine == rio && mine == wez {
+                continue;
+            }
+            if rio != wez {
+                one_sided += 1;
+                continue;
+            }
+            // **The one excuse, and it is keyed on the cause rather than the direction.** We
+            // may *merge* two classes the witnesses separate when — and only when — the cells
+            // sit at an ink our own theme spells the same way for two SGR codes. We may never
+            // *split* a class they hold together, and a merge at any other ink is not excused
+            // either, so a regression that painted cells one colour is still convicted.
+            let rio_keys = keep(&rio_ink_row(&rio_term, SWEEP_COLS, row));
+            let mut we_split = false;
+            let mut unexplained_merge = false;
+            for i in 0..mine.len() {
+                for j in (i + 1)..mine.len() {
+                    if mine[i] != mine[j] && rio[i] == rio[j] {
+                        we_split = true;
+                    }
+                    if mine[i] == mine[j] && rio[i] != rio[j] {
+                        let (a, b) = (&rio_keys[i], &rio_keys[j]);
+                        let pair = if a < b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) };
+                        if !colliding.contains(&pair) {
+                            unexplained_merge = true;
+                        }
+                    }
+                }
+            }
+            if !we_split && !unexplained_merge {
+                known_collision += 1;
+                continue;
+            }
+            ours_against_both.push(format!(
+                "seed {seed} строка {row}:\n  наш       {mine:?}\n  оба они   {rio:?}\n  текст     {:?}",
+                ours_row(&mine_term, row)
+            ));
+        }
+    }
+
+    eprintln!(
+        "ink partition over {} сидов: строк сравнено {rows_compared}, из них с более чем одной \
+         краской {rows_with_two_inks}, наших багов {}, известных (краски \
+         темы неразличимы, таких пар {}) {known_collision}, односторонних {one_sided}",
+        seed_count(),
+        ours_against_both.len(),
+        colliding.len()
+    );
+
+    assert!(
+        rows_with_two_inks > 0,
+        "ни одной строки более чем в одну краску: разбиение измеряет пустоту"
+    );
+    assert!(
+        ours_against_both.is_empty(),
+        "{} строк(и), где наше разбиение по краскам расходится с обоими эталонами при их \
+         согласии — по правилу консенсуса это наш баг. Односторонних: {}. Сравнено строк: \
+         {}.\n{}",
+        ours_against_both.len(),
+        one_sided,
+        rows_compared,
+        ours_against_both.iter().take(6).map(String::as_str).collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// One row of our grid as text, for a failure message only.
+fn ours_row(term: &Term, row: u16) -> String {
+    (0..SWEEP_COLS).map(|col| ours(term, col, row)).collect::<String>().trim_end().to_string()
+}
+
+
+/// One row's ink spellings as `libghostty` holds them, in the shape the other three use.
+#[cfg(feature = "ghostty")]
+fn ghostty_ink_row(term: &libghostty_vt::terminal::Terminal, cols: u16, row: u16) -> Vec<String> {
+    use libghostty_vt::terminal::{Point, PointCoordinate};
+    (0..cols)
+        .map(|col| {
+            match term
+                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                .and_then(|r| r.style())
+            {
+                Ok(style) => format!("{:?}/{:?}/{}", style.fg_color, style.bg_color, style.inverse),
+                Err(_) => "none".to_string(),
+            }
+        })
+        .collect()
+}
+
+/// **A15 read through A14 — `R4a-01`'s own warning, discharged rather than repeated.** The row
+/// says a partition reader convicts on agreement between two witnesses and therefore *"inherits
+/// the same false-consensus blind spot"*, and that the two rows should be taken together and in
+/// that order. This is the second half: every row where the two witnesses hold one partition
+/// and we hold another is put to the third lineage, **including the rows the theme-collision
+/// filter takes out of the gate** — for the reason A14 gives, that a reader looking only at
+/// what survives the filters would report METHOD §6's `0 vs 0`.
+///
+/// Reported, not gated, exactly as A14 is.
+#[cfg(feature = "ghostty")]
+#[test]
+fn ink_partition_agreement_is_corroborated_by_a_third_lineage() {
+    use libghostty_vt::terminal::{Options as GhosttyOptions, Terminal as GhosttyTerminal};
+
+    let (mut agreements, mut corroborated, mut not_alone, mut three_ways) = (0u64, 0u64, 0u64, 0u64);
+
+    for seed in 0..seed_count() {
+        let bytes = random_stream(seed, 400);
+        let mut mine_term = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine_term.advance(&bytes, 0);
+        let mut rio_term = Crosswords::new(
+            Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0u64),
+            0,
+            DEFAULT_SCROLLBACK_LIMIT,
+        );
+        Processor::default().advance(&mut rio_term, &bytes);
+        let wez = wez_ink_grid(&bytes, SWEEP_COLS, SWEEP_ROWS);
+        let mut g = GhosttyTerminal::new(GhosttyOptions {
+            cols: SWEEP_COLS,
+            rows: SWEEP_ROWS,
+            max_scrollback: 1 << 20,
+        })
+        .expect("ghostty terminal");
+        g.vt_write(&bytes);
+
+        for row in 0..SWEEP_ROWS {
+            let written: Vec<bool> = (0..SWEEP_COLS)
+                .map(|col| !ours(&mine_term, col, row).trim().is_empty())
+                .collect();
+            let keep = |keys: &[String]| -> Vec<String> {
+                keys.iter().zip(&written).filter(|(_, w)| **w).map(|(k, _)| k.clone()).collect()
+            };
+            let mine = classes(&keep(&our_ink_row(&mine_term, SWEEP_COLS, row)));
+            let rio = classes(&keep(&rio_ink_row(&rio_term, SWEEP_COLS, row)));
+            let wez = classes(&keep(&wez[usize::from(row)]));
+            if rio != wez || mine == rio {
+                continue;
+            }
+            agreements += 1;
+            let gh = classes(&keep(&ghostty_ink_row(&g, SWEEP_COLS, row)));
+            match corroborate(mine, rio, gh) {
+                Corroboration::Corroborated => corroborated += 1,
+                Corroboration::WeAreNotAlone => not_alone += 1,
+                Corroboration::ThreeWays => three_ways += 1,
+            }
+        }
+    }
+
+    println!(
+        "ink partition agreement over {} сидов: согласий эталонов против нас {agreements}, \
+         подтверждено третьей линией {corroborated}, третья линия с нами {not_alone}, \
+         раскол на троих {three_ways}",
+        seed_count()
+    );
+    assert!(agreements > 0, "эталоны ни разу не сошлись против нас по краскам — читать нечего");
+}
+
+/// **`R2x-05`'s positive control, both directions (METHOD §6).** An alignment reader stuck on
+/// `Is` would let every offset comparison through exactly as before it existed, and one stuck
+/// on `Blind` would silently empty three sweeps while every one of them still reported green.
+/// Two streams, one cause, and the cause is the one this row names.
+#[test]
+fn a_depth_mismatch_is_blind_and_an_agreeing_depth_is_not() {
+    // A wide character at the last column: we and rio blank the column and wrap the pair to
+    // the next row, wezterm keeps it where it was printed. One line more consumed on two
+    // engines than on the third, so once the buffer scrolls the depths part.
+    let shifting = format!("\x1b[1;20H本{}", "\n".repeat(12));
+    let (mine, rio, wez) = history_depths(shifting.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    assert_eq!(
+        aligned(mine, rio),
+        Aligned::Is,
+        "rio wraps the pair as we do, so its buffer is the same depth: наш {mine}, rio {rio}"
+    );
+    assert_eq!(
+        aligned(mine, wez),
+        Aligned::Blind,
+        "wezterm kept the pair on the row it was printed on, so its rows are offset against \
+         ours from here on: наш {mine}, wez {wez}"
+    );
+
+    // The other direction, on a stream with nothing wide in it: the same reader must say the
+    // buffers line up, or the three sweeps that consult it would skip every seed.
+    let plain = "abc\n".repeat(12);
+    let (mine, rio, wez) = history_depths(plain.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    assert_eq!(aligned(mine, rio), Aligned::Is, "наш {mine}, rio {rio}");
+    assert_eq!(aligned(mine, wez), Aligned::Is, "наш {mine}, wez {wez}");
+    assert!(mine > 0, "the fixture must scroll, or both readings are of an empty history");
+}
