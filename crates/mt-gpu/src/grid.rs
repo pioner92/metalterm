@@ -1047,6 +1047,14 @@ fn fill_row(
         // atlas, not after: a concealed glyph should never be rasterised at all.
         let glyph = if cell.ext & mt_core::screen::ext_flags::HIDDEN != 0 {
             BLANK_INDEX
+        } else if cell.cluster != mt_core::NO_CLUSTER {
+            // **Before the mark test, and the order is the correctness constraint.** A cell
+            // can carry both — a cluster id and a stray mark — and taking the stacking path
+            // for it is exactly the regression storing a cluster was supposed to end: the
+            // parts drawn on top of each other at one pen origin. One comparison against
+            // zero, false for every cell of an ordinary session, and the virtual call to
+            // resolve the text happens only inside this arm.
+            atlas.index_for_shaped(source.cluster(cell.cluster), style, bucket)
         } else if cell.marks[0] == '\0' {
             // The mark check is one comparison, and it is false for every cell of an
             // ordinary session — the cluster path never gets walked there.

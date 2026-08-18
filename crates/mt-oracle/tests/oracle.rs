@@ -51,16 +51,30 @@ impl Dimensions for Size {
     }
 }
 
-/// A cell's full text: base character plus combining marks. Comparing `.ch`/`c()` alone
-/// (the original version of this function) drops marks silently — both engines could
-/// disagree about a combining accent and this comparison would never see it. A blank base
-/// folds to a space; marks, which never occur without one, pass through unchanged.
+/// A cell's full text: base character plus combining marks, **or the grapheme cluster it
+/// carries**. Comparing `.ch`/`c()` alone (the original version of this function) drops
+/// marks silently — both engines could disagree about a combining accent and this
+/// comparison would never see it. A blank base folds to a space; marks, which never occur
+/// without one, pass through unchanged.
+///
+/// **The cluster arm is `R7-02g`'s and it is not cosmetic.** Once a family emoji is stored
+/// as one cell with an id into the screen's cluster table, `cell.ch` is the first scalar and
+/// `cell.marks` is empty — so a reader that stops there reports `"👨"` for a cell holding
+/// the whole family, and the oracle would convict us of a divergence the model does not
+/// have. This is the same fold `LineRef::write_text` does for a ⌘C, applied to the
+/// comparison: it reads what the cell *holds*, which is what rio's `Extras::zerowidth` arm
+/// on the other side reads too.
 fn ours(term: &Term, col: u16, row: u16) -> String {
     let mut out = String::new();
     match term.cell(col, row) {
         Some(cell) if cell.ch != '\0' => {
-            out.push(cell.ch);
-            out.extend(cell.marks.into_iter().filter(|&m| m != '\0'));
+            let cluster = mt_core::GridSource::cluster(term, cell.cluster);
+            if cluster.is_empty() {
+                out.push(cell.ch);
+                out.extend(cell.marks.into_iter().filter(|&m| m != '\0'));
+            } else {
+                out.extend(cluster);
+            }
         }
         _ => out.push(' '),
     }
@@ -245,15 +259,42 @@ fn three_marks_now_agree_with_both_witnesses() {
 /// Verdict: design difference — rio clusters graphemes, mt-core does not. Recorded in
 /// `docs/superpowers/plans/oracle-divergences.md`.
 #[test]
-fn zwj_emoji_sequence_is_a_known_divergence() {
+fn zwj_emoji_sequence_agrees_with_rio() {
     let bytes = "👨\u{200D}👩\u{200D}👧\u{200D}👦".as_bytes(); // family: man, woman, girl, boy
-    let err = grids_match(bytes, 20, 6).expect_err("rio should cluster the sequence, mt-core should not");
-    let expected = format!(
-        "row 0 col 0: наш {:?}, rio {:?}",
-        "👨\u{200D}",
-        "👨\u{200D}👩\u{200D}👧\u{200D}👦"
-    );
-    assert_eq!(err, expected);
+    grids_match(bytes, 20, 6).expect("mt-core and rio must now fold the family into one cell");
+}
+
+/// The written corpus the inversion above needs, and it is written rather than seeded.
+///
+/// **METHOD §6 is the whole reason.** `random_ops` emits three CSI finals plus ASCII and
+/// Cyrillic and **no wide characters at any seed count**, so "N seeds, 0 divergences" says
+/// nothing whatever about clusters — it is `0 vs 0`, the signature of a reader that sees
+/// nothing. Every sequence below is named.
+///
+/// The families are the three the row names plus the two the original test never reached:
+/// a subdivision flag, whose payload is tag characters, and a profession sequence, which is
+/// the shape a `gh` review comment actually prints.
+#[test]
+fn the_emoji_families_agree_with_rio_cell_for_cell() {
+    for (name, text) in [
+        ("family", "👨\u{200D}👩\u{200D}👧\u{200D}👦"),
+        ("skin tone", "👍\u{1F3FD}"),
+        ("profession + tone", "\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}"),
+        ("flag", "🇺🇸"),
+        ("two flags", "🇺🇸🇬🇧"),
+        ("subdivision flag", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}"),
+        // The negative half, and it is the half that makes the rest mean something: an
+        // ordinary base with a combining mark must **not** become a cluster, and a ZWJ
+        // after a letter is a shaping control that must not drag the emoji after it in.
+        ("letter + acute", "e\u{0301}"),
+        ("CJK + acute", "中\u{0301}"),
+        ("ZWJ after a letter", "a\u{200D}👩"),
+        ("mixed line", "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸"),
+    ] {
+        if let Err(diff) = grids_match(text.as_bytes(), 20, 6) {
+            panic!("{name}: {diff}");
+        }
+    }
 }
 
 // ------------------------------------------------------- fuzz corpus sweep ---

@@ -75,6 +75,22 @@ pub type LinkId = u16;
 /// here", so allocating it costs no second pass.
 pub const NO_LINK: LinkId = 0;
 
+/// A cell's grapheme cluster, as an index into the session's
+/// [`ClusterTable`](crate::inline::ClusterTable).
+///
+/// An index rather than the scalars, and the arithmetic is [`LinkId`]'s exactly: a family
+/// emoji is seven scalars and the cells that show it are one per occurrence, so two bytes
+/// in a lazily-allocated parallel array buys what an inline `[char; 8]` would charge every
+/// cell in the grid. `Cell` never moves off its twenty bytes for this.
+pub type ClusterId = u16;
+
+/// The id carried by a cell whose character is the whole of its own grapheme cluster —
+/// which is every cell of an ordinary session.
+///
+/// Zero for [`NO_LINK`]'s reason: the array's lazy `vec![0; len]` fill already means
+/// "nothing here", so allocating it costs no second pass.
+pub const NO_CLUSTER: ClusterId = 0;
+
 /// A row whose logical line ends where the row does. The sentinel of [`Screen`]'s `wrap_col`,
 /// which stores *which column* carries a row's continuation rather than a bare bool — see the
 /// field for why the column is the answer and a bit is not.
@@ -132,6 +148,20 @@ pub mod ext_flags {
     /// is what lets a `⌘C` of a password prompt still copy what was typed. Cleared by
     /// SGR 28.
     pub const HIDDEN: u8 = 1 << 1;
+    /// The blank a deferred wide pair left at the margin; dropped by the rewrap, invisible
+    /// to everything else.
+    ///
+    /// **Not an attribute — a provenance**, and that is the whole reason it exists.
+    /// `R3j` measured that the witnesses drop a *spacer* and keep a *genuine space* a
+    /// program printed at the same column, while `Screen`'s state after the two writes is
+    /// byte-for-byte identical: cells, `ext`, `wrap_col`, marks, links. No function of the
+    /// reflow's input can tell them apart, so the fact is marked where it is known — at
+    /// the one `print_char` write that creates it — which is rio's design
+    /// (`Wide::LeadingSpacer`, set at print time) at zero size cost.
+    ///
+    /// Shed for free: every other write path hands `put_ext` a fresh `ext` off the pen, so
+    /// an overwritten or erased spacer loses the bit with no cleanup code anywhere.
+    pub const WIDE_SPACER: u8 = 1 << 2;
 }
 
 /// SGR 4:x underline styles. The numbers are the sub-parameter itself, which is what
@@ -444,13 +474,27 @@ pub(crate) struct LineExtras {
     pub(crate) marks: Option<Box<[Marks]>>,
     /// OSC 8 hyperlink ids, indexed exactly like the line's cells.
     pub(crate) links: Option<Box<[LinkId]>>,
+    /// Grapheme cluster ids, indexed exactly like the line's cells. The third array is
+    /// **free for every line that has none** — that is what the box around this struct
+    /// bought, and B5 is the case it was bought for.
+    pub(crate) clusters: Option<Box<[ClusterId]>>,
 }
 
 impl LineExtras {
     /// Wraps what a line carries, or `None` when it carries nothing — which is what keeps
     /// the common line free of the allocation.
-    fn pack(marks: Option<Box<[Marks]>>, links: Option<Box<[LinkId]>>) -> Option<Box<Self>> {
-        (marks.is_some() || links.is_some()).then(|| Box::new(Self { marks, links }))
+    fn pack(
+        marks: Option<Box<[Marks]>>,
+        links: Option<Box<[LinkId]>>,
+        clusters: Option<Box<[ClusterId]>>,
+    ) -> Option<Box<Self>> {
+        (marks.is_some() || links.is_some() || clusters.is_some()).then(|| {
+            Box::new(Self {
+                marks,
+                links,
+                clusters,
+            })
+        })
     }
 }
 
@@ -465,6 +509,10 @@ pub struct LineRef<'a> {
     cells: &'a [Cell],
     marks: Option<&'a [Marks]>,
     links: Option<&'a [LinkId]>,
+    clusters: Option<&'a [ClusterId]>,
+    /// The pool the ids index. Borrowed rather than resolved per cell because a line has
+    /// one table and up to `cols` cluster cells.
+    cluster_table: Option<&'a crate::inline::ClusterTable>,
     wrapped: bool,
 }
 
@@ -504,6 +552,23 @@ impl LineRef<'_> {
         for i in usize::from(from_col)..to {
             let cell = self.cells[i];
             if cell.flags & flags::WIDE_TRAIL != 0 {
+                continue;
+            }
+            // A cluster cell writes **its whole sequence**, not its base character.
+            //
+            // This is not a nicety, it is the regression B5's storage would otherwise
+            // introduce on the path ⌘C takes. Before the cluster existed, 👨‍👩‍👧‍👦 was four
+            // pictographs in four cells with the joiners in `marks`, and this loop already
+            // round-tripped the lot. Fold it into one cell, emit `cell.ch`, and a copy
+            // silently drops four scalars — the same class of silent loss the link ids in
+            // `write_reflowed_row` are guarded against.
+            if let Some(text) = self
+                .clusters
+                .and_then(|c| c.get(i))
+                .filter(|&&id| id != NO_CLUSTER)
+                .and_then(|&id| self.cluster_table?.text(id))
+            {
+                out.extend(text);
                 continue;
             }
             out.push(cell.ch);
@@ -640,10 +705,21 @@ impl HistoryLine {
         self.extras.as_ref().and_then(|e| e.links.as_deref())
     }
 
+    /// This line's grapheme cluster ids, taken once, for the same reason.
+    fn clusters_slice(&self) -> Option<&[ClusterId]> {
+        self.extras.as_ref().and_then(|e| e.clusters.as_deref())
+    }
+
     fn marks(&self, col: u16) -> Marks {
         self.marks_slice()
             .and_then(|m| m.get(usize::from(col)).copied())
             .unwrap_or(NO_MARKS)
+    }
+
+    fn cluster(&self, col: u16) -> ClusterId {
+        self.clusters_slice()
+            .and_then(|c| c.get(usize::from(col)).copied())
+            .unwrap_or(NO_CLUSTER)
     }
 }
 
@@ -673,6 +749,24 @@ pub struct Screen {
     /// click target that is no longer there, and a separate helper per array is an
     /// invitation to update one of them.
     links: Vec<u16>,
+    /// Grapheme cluster ids, indexed exactly like `cells`. [`NO_CLUSTER`] is "this cell's
+    /// character is the whole cluster", which is every cell of an ordinary session.
+    ///
+    /// Parallel and lazy for `marks`'s reasons and `links`'s arithmetic: **a screen that
+    /// never met a cluster never allocates this at all**, and one that has spends two
+    /// bytes a cell — 20 KB on a 200×50 grid — rather than widening every `Cell` in the
+    /// scrollback. It shares the same lifecycle as the other two and travels in the same
+    /// calls, which is why the helpers below take all three at once.
+    clusters: Vec<ClusterId>,
+    /// The distinct cluster texts this screen's cells and history lines point at.
+    ///
+    /// **On the screen and not on the terminal**, unlike mode `?2027`'s bool, and the
+    /// reason is the copy path: `LineRef` is built here, `write_text` is what a ⌘C runs,
+    /// and a table one level up could not be handed to it without an argument on every
+    /// caller. Coherent because screens are moved whole (`mem::replace` at the alternate
+    /// swap) and never cell-copied, and because `rewrap` moves ids without ever resolving
+    /// one — so no id crosses a table. Empty for any session that never printed a cluster.
+    cluster_table: crate::inline::ClusterTable,
     cols: u16,
     rows: u16,
     default_fg: u32,
@@ -770,6 +864,8 @@ impl Screen {
             last_content_row: None,
             marks: Vec::new(),
             links: Vec::new(),
+            clusters: Vec::new(),
+            cluster_table: crate::inline::ClusterTable::default(),
             cols,
             rows,
             default_fg,
@@ -829,6 +925,8 @@ impl Screen {
         let mut cells = vec![Cell::blank(self.default_fg); self.cells.len()];
         let mut marks = if self.marks.is_empty() { Vec::new() } else { vec![NO_MARKS; self.marks.len()] };
         let mut links = if self.links.is_empty() { Vec::new() } else { vec![NO_LINK; self.links.len()] };
+        let mut clusters =
+            if self.clusters.is_empty() { Vec::new() } else { vec![NO_CLUSTER; self.clusters.len()] };
         // Indexed exactly like `cells`, so they travel with the cell they describe.
         let mut birth = vec![0u32; self.birth.len()];
         let mut batch_mark = vec![0u32; self.batch_mark.len()];
@@ -846,6 +944,9 @@ impl Screen {
             if !links.is_empty() {
                 links[to..to + cols].copy_from_slice(&self.links[from..from + cols]);
             }
+            if !clusters.is_empty() {
+                clusters[to..to + cols].copy_from_slice(&self.clusters[from..from + cols]);
+            }
             birth[to..to + cols].copy_from_slice(&self.birth[from..from + cols]);
             batch_mark[to..to + cols].copy_from_slice(&self.batch_mark[from..from + cols]);
             deletion_mark[to..to + cols].copy_from_slice(&self.deletion_mark[from..from + cols]);
@@ -860,6 +961,9 @@ impl Screen {
         }
         if !links.is_empty() {
             self.links = links;
+        }
+        if !clusters.is_empty() {
+            self.clusters = clusters;
         }
         self.birth = birth;
         self.batch_mark = batch_mark;
@@ -1182,6 +1286,11 @@ impl Screen {
         } else {
             vec![NO_LINK; count]
         };
+        let mut next_clusters = if self.clusters.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_CLUSTER; count]
+        };
         let copy_rows = rows.min(self.rows.saturating_sub(drop_top));
         for row in 0..copy_rows {
             let src_row = row + drop_top;
@@ -1205,6 +1314,9 @@ impl Screen {
                 if !next_links.is_empty() {
                     next_links[dst] = if trail_cut { NO_LINK } else { self.links[src] };
                 }
+                if !next_clusters.is_empty() {
+                    next_clusters[dst] = if trail_cut { NO_CLUSTER } else { self.clusters[src] };
+                }
                 // The timing travels with the cell it describes, exactly as the marks and
                 // the links above do. Before D3 this was free — it rode inside `Cell` — and
                 // rebuilding the array empty here would have made every cell on screen read
@@ -1220,6 +1332,7 @@ impl Screen {
         self.row_content = next_row_content;
         self.marks = next_marks;
         self.links = next_links;
+        self.clusters = next_clusters;
         self.birth = next_birth;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
@@ -1305,6 +1418,7 @@ impl Screen {
                 cells: &line.cells,
                 marks: line.marks_slice(),
                 links: line.links_slice(),
+                clusters: line.clusters_slice(),
                 wrapped: line.wrapped,
             });
         }
@@ -1315,6 +1429,7 @@ impl Screen {
                 cells: &self.cells[at..at + stride],
                 marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
                 links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
+                clusters: (!self.clusters.is_empty()).then(|| &self.clusters[at..at + stride]),
                 wrapped: self.is_wrapped(row),
             });
         }
@@ -1393,6 +1508,7 @@ impl Screen {
         self.cells = vec![Cell::blank(self.default_fg); usize::from(cols) * usize::from(rows)];
         self.marks = Vec::new();
         self.links = Vec::new();
+        self.clusters = Vec::new();
         self.row_content = vec![0; usize::from(rows)];
         self.wrap_col = vec![NO_WRAP; usize::from(rows)];
 
@@ -1442,6 +1558,7 @@ impl Screen {
                     extras: LineExtras::pack(
                         row.marks.map(Vec::into_boxed_slice),
                         row.links.map(Vec::into_boxed_slice),
+                        row.clusters.map(Vec::into_boxed_slice),
                     ),
                     wrapped: row.wrapped,
                 });
@@ -1502,6 +1619,16 @@ impl Screen {
             }
             let n = links.len().min(stride);
             self.links[at..at + n].copy_from_slice(&links[..n]);
+        }
+        // The cluster ids, on exactly the same terms and for the same reason: a rewrap
+        // that dropped them would leave every family emoji on screen showing its first
+        // scalar, with the rest of the sequence still in the table nothing points at.
+        if let Some(clusters) = &source.clusters {
+            if self.clusters.is_empty() {
+                self.clusters = vec![NO_CLUSTER; self.cells.len()];
+            }
+            let n = clusters.len().min(stride);
+            self.clusters[at..at + n].copy_from_slice(&clusters[..n]);
         }
         self.set_wrapped(row, source.wrapped);
         self.row_content[usize::from(row)] = self.cells[at..at + stride]
@@ -1620,6 +1747,8 @@ impl Screen {
                 cells: &line.cells,
                 marks: line.marks_slice(),
                 links: line.links_slice(),
+                clusters: line.clusters_slice(),
+                cluster_table: Some(&self.cluster_table),
                 wrapped: line.wrapped,
             });
         }
@@ -1633,6 +1762,8 @@ impl Screen {
             cells: &self.cells[at..at + stride],
             marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
             links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
+            clusters: (!self.clusters.is_empty()).then(|| &self.clusters[at..at + stride]),
+            cluster_table: Some(&self.cluster_table),
             wrapped: self.is_wrapped(row as u16),
         })
     }
@@ -1760,6 +1891,13 @@ impl Screen {
         let links = (!self.links.is_empty()
             && self.links[base..base + keep].iter().any(|id| *id != NO_LINK))
         .then(|| self.links[base..base + keep].to_vec().into_boxed_slice());
+        // And again for the cluster ids. A cluster's base character is a pictograph, never
+        // a blank, so `content_len` above already counts the column it sits on and the
+        // extent needs no third dimension — what would be lost without this is the *id*,
+        // and a family emoji that scrolls into history would come back as its first scalar.
+        let clusters = (!self.clusters.is_empty()
+            && self.clusters[base..base + keep].iter().any(|id| *id != NO_CLUSTER))
+        .then(|| self.clusters[base..base + keep].to_vec().into_boxed_slice());
 
         // A line leaving the top for history makes the two contiguous again: the screen
         // now continues exactly what was just pushed.
@@ -1769,7 +1907,7 @@ impl Screen {
         }
         self.history.push_back(HistoryLine {
             cells: full[..keep].to_vec().into_boxed_slice(),
-            extras: LineExtras::pack(marks, links),
+            extras: LineExtras::pack(marks, links, clusters),
             // Read through `is_wrapped`, not off the array: the line is about to lose its blank
             // tail, so after this push nothing can ask its last column again.
             wrapped: self.is_wrapped(row),
@@ -1805,7 +1943,7 @@ impl Screen {
     ///
     /// A history line answers `0` — see [`Self::birth`]: settled by definition, and `0` is
     /// what stops a scrolled-off row re-animating.
-    fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, u32)> {
+    fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, ClusterId, u32)> {
         // One row past the bottom is addressable: a sub-line scroll offset slides the grid
         // up by part of a cell and needs the row that comes into view underneath. With the
         // view at the bottom it resolves to nothing, as it should.
@@ -1816,11 +1954,21 @@ impl Screen {
         if usize::from(row) < offset {
             let index = self.history.len() - offset + usize::from(row);
             let line = self.history.get(index)?;
-            return Some((line.cell(col, self.default_fg), line.marks(col), 0));
+            return Some((
+                line.cell(col, self.default_fg),
+                line.marks(col),
+                line.cluster(col),
+                0,
+            ));
         }
         let live_row = row.checked_sub(offset as u16)?;
         let index = self.index(col, live_row)?;
-        Some((self.cells[index], self.marks_at(index), self.birth[index]))
+        Some((
+            self.cells[index],
+            self.marks_at(index),
+            self.clusters.get(index).copied().unwrap_or(NO_CLUSTER),
+            self.birth[index],
+        ))
     }
 
     // ---- combining marks -------------------------------------------------------
@@ -1854,6 +2002,66 @@ impl Screen {
             self.links = vec![NO_LINK; self.cells.len()];
         }
         self.links[index] = id;
+    }
+
+    /// Bytes held by the grapheme-cluster id table. **Zero until the first cluster
+    /// arrives**, which is the owner's RAM constraint stated as a number a test can read.
+    pub fn cluster_storage_bytes(&self) -> usize {
+        self.clusters.len() * size_of::<ClusterId>()
+    }
+
+    /// Interns a cluster's scalars, handing back the id its cells carry.
+    ///
+    /// `None` once [`MAX_CLUSTERS`](crate::inline::MAX_CLUSTERS) distinct clusters have
+    /// been seen; the caller then stores the base character alone and the tail spells
+    /// itself out per codepoint, exactly as this engine did before B5 — degradation, never
+    /// a recycled id pointing a cell at somebody else's text.
+    ///
+    /// One hash probe per cluster printed; **one allocation on first sight of that text and
+    /// none ever again**, so a `git log` whose every line carries the same emoji pays once.
+    pub fn intern_cluster(&mut self, text: &[char]) -> Option<ClusterId> {
+        self.cluster_table.intern(text)
+    }
+
+    /// The scalars behind a cluster id, or `None` for [`NO_CLUSTER`] and for anything this
+    /// screen never interned.
+    #[must_use]
+    pub fn cluster_text(&self, id: ClusterId) -> Option<&[char]> {
+        self.cluster_table.text(id)
+    }
+
+    /// Distinct clusters interned. **Zero for any session that never printed one** — the
+    /// number the RAM guard reads beside [`Self::cluster_storage_bytes`].
+    #[must_use]
+    pub fn cluster_count(&self) -> usize {
+        self.cluster_table.len()
+    }
+
+    /// Marks one cell as showing grapheme cluster `id`, allocating the table on first use.
+    ///
+    /// [`Self::set_link`]'s shape exactly, and it is called on the same schedule — once
+    /// per printed cell — so the common case (no cluster, `id == NO_CLUSTER`, table empty)
+    /// costs **one comparison and no branch anything else can see**.
+    #[inline]
+    pub fn set_cluster(&mut self, col: u16, row: u16, id: ClusterId) {
+        if id == NO_CLUSTER && self.clusters.is_empty() {
+            return;
+        }
+        let Some(index) = self.index(col, row) else {
+            return;
+        };
+        if self.clusters.is_empty() {
+            self.clusters = vec![NO_CLUSTER; self.cells.len()];
+        }
+        self.clusters[index] = id;
+    }
+
+    /// The grapheme cluster id under a cell in buffer coordinates, or [`NO_CLUSTER`].
+    #[must_use]
+    pub fn cluster_at(&self, col: u16, row: u16) -> ClusterId {
+        self.index(col, row)
+            .and_then(|index| self.clusters.get(index).copied())
+            .unwrap_or(NO_CLUSTER)
     }
 
     /// The hyperlink id under a cell, in buffer coordinates, plus the columns the run
@@ -1897,6 +2105,12 @@ impl Screen {
         if let Some(slot) = self.links.get_mut(index) {
             *slot = NO_LINK;
         }
+        // The cluster id joins the same call for the same reason, one axis over: a cell
+        // left pointing at a family emoji whose character has been overwritten draws
+        // somebody else's text.
+        if let Some(slot) = self.clusters.get_mut(index) {
+            *slot = NO_CLUSTER;
+        }
     }
 
     #[inline]
@@ -1906,6 +2120,9 @@ impl Screen {
         }
         if !self.links.is_empty() {
             self.links[range.clone()].fill(NO_LINK);
+        }
+        if !self.clusters.is_empty() {
+            self.clusters[range.clone()].fill(NO_CLUSTER);
         }
         // The batch marks say "the cell **currently** at this address has already been
         // counted this batch", so anything that puts different content at the address has to
@@ -1924,6 +2141,9 @@ impl Screen {
         }
         if !self.links.is_empty() {
             self.links.copy_within(src.clone(), dst);
+        }
+        if !self.clusters.is_empty() {
+            self.clusters.copy_within(src.clone(), dst);
         }
         // The per-cell batch marks travel too, and the reason is the one `batch_mark` was
         // added for. It says "this cell's rewrite has already been counted in this batch",
@@ -2650,6 +2870,11 @@ impl Screen {
         self.last_content_row = None;
         self.marks.clear();
         self.marks.shrink_to_fit();
+        // The per-cell ids go with the marks; **the table stays**. History lines keep their
+        // own packed id arrays and a `clear` does not touch history, so dropping the pool
+        // would leave every cluster scrolled above the screen resolving to nothing.
+        self.clusters.clear();
+        self.clusters.shrink_to_fit();
         self.touch_rows(0, self.rows);
     }
 
@@ -2709,7 +2934,7 @@ impl GridSource for Screen {
     }
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
-        let (cell, marks, birth) = self.view_cell_with_birth(col, row)?;
+        let (cell, marks, cluster, birth) = self.view_cell_with_birth(col, row)?;
         // "Nothing here" means no glyph, no background, no decoration, no combining mark,
         // and not a continuation column:
         //
@@ -2742,7 +2967,12 @@ impl GridSource for Screen {
             ext: cell.ext,
             birth_ms: birth,
             marks,
+            cluster,
         })
+    }
+
+    fn cluster(&self, id: ClusterId) -> &[char] {
+        self.cluster_text(id).unwrap_or(&[])
     }
 }
 
@@ -3857,7 +4087,14 @@ mod combining_tests {
         // The per-frame side of the same cost: `SourceCell` is built for every visible
         // cell each frame, and it carries `Marks` inline. Measured, not derived — `[char; 3]`
         // is 12 bytes but where the struct lands depends on field order and padding.
-        assert_eq!(size_of::<crate::SourceCell>(), 32, "was 28 at MAX_MARKS = 2");
+        // 36 since B5 (`R7-02g`), 32 before it, 28 at `MAX_MARKS = 2`. The four bytes are
+        // the `ClusterId` and its alignment padding, and this is the one place in the change
+        // where a number went **up** — stated rather than absorbed, which is what this
+        // assertion exists for. It is not a per-cell storage cost: `SourceCell` is a
+        // by-value temporary the glyph pass builds and drops per cell, never an array, so
+        // this is stack traffic and not scrollback. The stored cost is unchanged — `Cell`
+        // is still 20 bytes, and `the_cell_stays_twenty_bytes` was not touched.
+        assert_eq!(size_of::<crate::SourceCell>(), 36, "was 32 before B5, 28 at MAX_MARKS = 2");
 
         let mut s = screen();
         assert_eq!(s.mark_storage_bytes(), 0, "no marks, no array");
@@ -4279,6 +4516,77 @@ mod tests {
         );
     }
 
+}
+
+/// **The owner's RAM constraint, as three assertions rather than one.**
+///
+/// "A screen with no cluster costs nothing" is three independent facts, and any one of them
+/// passing alone would hide a leak in the other two: the per-cell id array can stay
+/// unallocated while the pool fills, the pool can stay empty while every history line
+/// allocates an array of zeroes, and either can hold while `Cell` quietly grows. Each is
+/// read off a different accessor below.
+#[cfg(test)]
+mod cluster_storage_tests {
+    use super::*;
+
+    const FG: u32 = 0xefec_e7ff;
+
+    fn screen() -> Screen {
+        Screen::new(20, 4, FG)
+    }
+
+    /// Fact one: an ASCII-only screen allocates **no cluster table at all**.
+    #[test]
+    fn a_screen_with_no_cluster_pays_nothing() {
+        let mut s = screen();
+        for (col, ch) in "hello world".chars().enumerate() {
+            s.put(col as u16, 0, ch, FG, 0, 0, 100);
+        }
+        assert_eq!(s.cluster_storage_bytes(), 0, "no cluster, no per-cell array");
+        assert_eq!(s.cluster_count(), 0, "no cluster, no interned text");
+    }
+
+    /// Fact two: interning is by content, so a screen full of one family emoji spends
+    /// **one** entry — `LinkTable`'s argument, one axis over.
+    #[test]
+    fn the_same_cluster_twenty_times_interns_once() {
+        let mut s = screen();
+        let family = ['\u{1F468}', '\u{200D}', '\u{1F469}'];
+        for col in 0..20u16 {
+            let id = s.intern_cluster(&family).expect("well under the cap");
+            s.set_cluster(col, 0, id);
+        }
+        assert_eq!(s.cluster_count(), 1, "interned by content, not by occurrence");
+        // The array is whole-grid and lazy: nothing until the first cluster, everything
+        // after it — the same trade `marks` makes.
+        assert_eq!(s.cluster_storage_bytes(), 20 * 4 * size_of::<ClusterId>());
+    }
+
+    /// Fact three: a history line **without** a cluster packs `None` and allocates no
+    /// third array, which is what makes the id free for the overwhelming majority of
+    /// scrollback.
+    #[test]
+    fn a_history_line_without_a_cluster_packs_none() {
+        assert!(LineExtras::pack(None, None, None).is_none());
+        let with = LineExtras::pack(None, None, Some(Box::new([1 as ClusterId])));
+        assert!(with.as_ref().is_some_and(|e| e.clusters.is_some()));
+        assert!(with.is_some_and(|e| e.marks.is_none() && e.links.is_none()));
+    }
+
+    /// Past the cap a cluster is not stored as one and the cell keeps a coherent
+    /// character — **degradation, never a recycled id pointing at somebody else's text**.
+    #[test]
+    fn the_cluster_pool_declines_rather_than_recycles_when_full() {
+        let mut s = screen();
+        for n in 0..crate::inline::MAX_CLUSTERS {
+            let text = [char::from_u32(0x1_0000 + n as u32).expect("a scalar"), '\u{200D}'];
+            assert!(s.intern_cluster(&text).is_some(), "under the cap at {n}");
+        }
+        assert_eq!(s.cluster_count(), crate::inline::MAX_CLUSTERS);
+        assert_eq!(s.intern_cluster(&['\u{1F600}', '\u{200D}']), None, "declines");
+        // And still answers for everything it did intern.
+        assert!(s.cluster_text(1).is_some());
+    }
 }
 
 #[cfg(test)]

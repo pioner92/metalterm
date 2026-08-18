@@ -18,7 +18,7 @@ use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
 use crate::source::{GridSource, RowSemantic, SourceCell, row_flags};
 use crate::theme::{Theme, default_theme};
 use crate::mouse::{MouseEvent, Tracking};
-use crate::width::char_width;
+use crate::width::{bulk_run_takes, char_width, cluster_continues, joins_as_emoji};
 
 /// A transparent background means "the grid clear already painted this".
 const DEFAULT_BG: u32 = 0;
@@ -480,6 +480,29 @@ pub struct TermState {
     shifted_out: bool,
     /// The last character `print()` placed, for `REP` (`CSI Ps b`) to repeat.
     last_printed: Option<char>,
+    /// The scalars of the grapheme cluster the cursor's cell is still open to extend.
+    ///
+    /// **Not [`Self::last_printed`], deliberately.** That field is `REP`'s and means "the
+    /// character to repeat"; `add_combining` pointedly does not set it, and overloading it
+    /// would move `rep_repeats_the_last_printed_character` for a reason nobody reading it
+    /// would connect. This one answers a different question — *what has been appended to
+    /// the cell under the cursor* — and it exists for the run straddle: a cluster split by
+    /// an SGR in the middle of it, or by a PTY read boundary, arrives as two print runs,
+    /// and the predicate in `width.rs` can only see inside one.
+    ///
+    /// Cleared by anything that moves the cursor off that cell or writes something else
+    /// there, because a cluster cannot continue across a gap. Reused rather than
+    /// reallocated: it is the one scratch buffer this path keeps.
+    open_cluster: Vec<char>,
+    /// Where the cursor stood when [`Self::open_cluster`] was last written. A continuation
+    /// only extends a cell the cursor has not moved off.
+    open_cluster_at: Option<(u16, u16)>,
+    /// `?2027`, grapheme clustering. **Default set**, which is rio's default
+    /// (`crosswords/mod.rs:522`, `grapheme_clustering_default: true`) and, by rio's own
+    /// note, ghostty's and contour's — so parity is the mode being *on* unless a program
+    /// turns it off, not the reverse. On the terminal rather than the grid, so it is
+    /// shared by the primary and alternate screens; `RIS` restores it to the default.
+    grapheme_clustering: bool,
     pub cursor_visible: bool,
     /// Which pointer events the child has asked to see. Inactive almost always, and
     /// that is what leaves selection and wheel-scrolling to the terminal.
@@ -667,6 +690,9 @@ impl TermState {
             g1_is_dec_graphics: false,
             shifted_out: false,
             last_printed: None,
+            open_cluster: Vec::new(),
+            open_cluster_at: None,
+            grapheme_clustering: true,
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
@@ -1034,6 +1060,119 @@ impl TermState {
         self.screen.add_combining(col, self.row, mark);
     }
 
+    /// Extends the grapheme cluster under the cursor with `c`, or reports that `c` starts
+    /// one of its own.
+    ///
+    /// The model half of B5 and mode `?2027`. A cluster is stored in **one cell**: the
+    /// lead keeps the first scalar as its character and an id into the screen's cluster
+    /// table carries the whole sequence, so a family emoji occupies the two columns every
+    /// other engine gives it instead of the eight a per-codepoint walk charges.
+    ///
+    /// **The lookback lives here rather than in the run, and that is what answers the
+    /// straddle.** `width::cluster_continues` can only see inside the slice it is handed,
+    /// and a cluster split by an SGR in the middle of it — or by a PTY read boundary —
+    /// arrives as two runs. `open_cluster` holds the current cluster's own scalars, which
+    /// is exactly the window every rule in that predicate needs, so the split case and the
+    /// contiguous case take the same path and there is no second implementation to drift.
+    ///
+    /// `open_cluster_at` is the cursor position `print_char` left behind. Any cursor
+    /// movement, wrap, scroll or write elsewhere moves it, and a continuation that arrives
+    /// against a moved cursor starts a fresh cluster instead of extending a cell that is
+    /// no longer there.
+    ///
+    /// Costs nothing to anything that is not already non-ASCII: the caller reaches this
+    /// only on the per-character path, and the first thing that path did before this
+    /// existed was ask `char_width`.
+    fn extend_cluster(&mut self, c: char) -> bool {
+        if self.open_cluster.is_empty() || self.open_cluster_at != Some((self.col, self.row)) {
+            return false;
+        }
+        let prev = self.open_cluster[self.open_cluster.len() - 1];
+        // Two questions, and they are different ones. `cluster_continues` answers UAX #29 —
+        // does this scalar belong to the cluster at all — and `joins_as_emoji` answers what
+        // B5 is actually about: is this one of the families the per-codepoint path draws
+        // wrong. An `e` and its acute pass the first and fail the second, which is what
+        // leaves them on the `marks` path they have always been drawn correctly by.
+        if !joins_as_emoji(prev, c) {
+            return false;
+        }
+        self.open_cluster.push(c);
+        let at = self.open_cluster.len() - 1;
+        if !cluster_continues(&self.open_cluster, at) {
+            self.open_cluster.pop();
+            return false;
+        }
+        let Some(lead) = self.cluster_lead_col() else {
+            self.open_cluster.pop();
+            return false;
+        };
+        // A cluster is worth at most two columns however many scalars it has — the width
+        // the witnesses give it, and `b5_gap_tests`'s own model. The only sequence that
+        // *reaches* two by accumulation is the flag: two regional indicators of one column
+        // each. Every other family starts on a wide base and is already there.
+        let width: u16 = self
+            .open_cluster
+            .iter()
+            .map(|&part| u16::from(char_width(part)))
+            .sum::<u16>()
+            .min(2);
+        let already_wide = self
+            .screen
+            .cell(lead, self.row)
+            .is_some_and(|cell| cell.flags & crate::screen::flags::WIDE != 0);
+        if width == 2 && !already_wide && lead + 1 < self.cols() {
+            // The flag, and only the flag: the pair has to claim the column the second
+            // indicator would otherwise have taken, so the cell is rewritten as a wide one
+            // and the cursor advances over the trail. Refused rather than forced when the
+            // trail column does not exist — a cluster squeezed into one column draws small,
+            // where a pair written past the margin corrupts the row.
+            let (fg, bg) = self.pen.resolved(&self.theme);
+            let (attrs, ext, now) = (self.pen.write_attrs(), self.pen.ext, self.now_ms);
+            let base = self.open_cluster[0];
+            self.screen
+                .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
+            self.screen.set_link(lead, self.row, self.link_id);
+            self.screen.set_link(lead + 1, self.row, self.link_id);
+            if self.col + 1 < self.cols() {
+                self.col += 1;
+            } else {
+                self.col = self.cols().saturating_sub(1);
+                self.wrap_pending = self.autowrap;
+            }
+            self.open_cluster_at = Some((self.col, self.row));
+        }
+        // Past the cap the cluster is not stored as one, and the tail spells itself out per
+        // codepoint exactly as it did before B5 — the cell keeps a coherent character
+        // either way, which is why this is a degradation and not a corruption.
+        if let Some(id) = self.screen.intern_cluster(&self.open_cluster) {
+            self.screen.set_cluster(lead, self.row, id);
+        }
+        true
+    }
+
+    /// The column of the cell a cluster continuation attaches to.
+    ///
+    /// [`Self::add_combining`]'s arithmetic, and deliberately the same: the column before
+    /// the cursor, except with a wrap deferred — where the cursor is still on the cell it
+    /// wrote — and except after a double-width character, where the column before the
+    /// cursor is a continuation and the cluster belongs on the lead.
+    fn cluster_lead_col(&self) -> Option<u16> {
+        let col = if self.wrap_pending {
+            self.col
+        } else {
+            self.col.checked_sub(1)?
+        };
+        if self
+            .screen
+            .cell(col, self.row)
+            .is_some_and(|cell| cell.is_wide_trail())
+        {
+            col.checked_sub(1)
+        } else {
+            Some(col)
+        }
+    }
+
     /// Whether a full-screen program has the alternate screen up — `saved_primary` is
     /// `Some` for exactly that long, so this is a name for the same invariant `resize`
     /// already relies on, not a second source of truth.
@@ -1277,10 +1416,20 @@ impl TermState {
             if plain_state && char_width(run[i]) == 1 {
                 self.flush_wrap();
                 let room = usize::from(self.cols().saturating_sub(self.col));
+                // **The bulk run pays nothing for the cluster machinery.** For an ASCII
+                // character this is the same two comparisons `char_width` made before —
+                // `is_ascii_graphic() || c == ' '` — with the `== 1` folded into the arm,
+                // and an ASCII byte never reaches the cluster test at all. Only the
+                // non-ASCII arm asks the second question, and it asks it of exactly one
+                // family: a regional indicator is the only *one-column* character that can
+                // continue a cluster, so an unbroken run of them would otherwise be
+                // swallowed here and a flag would never form. Everything else that joins is
+                // zero-width (Extend, ZWJ, a tag) or two-column (a skin-tone modifier), and
+                // both end this run on the width test that was already here.
                 let span = run[i..]
                     .iter()
                     .take(room)
-                    .take_while(|&&c| char_width(c) == 1)
+                    .take_while(|&&c| bulk_run_takes(c))
                     .count();
                 if span > 0 {
                     let (col, row, now) = (self.col, self.row, self.now_ms);
@@ -1308,6 +1457,15 @@ impl TermState {
             // program that drew it believes it is. Checked on the untranslated codepoint —
             // DEC special graphics only remaps printable ASCII, so this can never disagree
             // with the translated form.
+            // **Before the zero-width branch, and the order is the correctness
+            // constraint.** A ZWJ is zero-width, so left below this it would land in
+            // `marks` and no cluster could ever form; a skin-tone modifier is two columns
+            // wide and would print a cell of its own. Checked on the untranslated
+            // codepoint for `char_width`'s own reason — DEC special graphics only remaps
+            // printable ASCII, which can never join anything.
+            if self.grapheme_clustering && self.extend_cluster(c) {
+                continue;
+            }
             if char_width(c) == 0 {
                 self.add_combining(c);
                 continue;
@@ -1345,6 +1503,18 @@ impl TermState {
             let (fg, bg) = self.pen.resolved(&self.theme);
             let (col, row, attrs, now) = (self.col, self.row, self.pen.write_attrs(), self.now_ms);
             let ext = self.pen.ext;
+            // **Marked as a spacer, and the mark is the whole of `R6-02`'s fix.** The
+            // rewrap drops a continued row's trailing spacer, because the pair that left it
+            // is asked to fit again at the new width — and both witnesses drop it, rio by
+            // typing the cell (`Wide::LeadingSpacer`) and wezterm by never writing one.
+            // Neither *infers* it from the blank, and `R3j` measured why they cannot be
+            // imitated by a rule that does: a genuine space printed at this same column is
+            // **kept** by all three engines, and after the two writes `Screen`'s state is
+            // byte-for-byte identical. So the fact is recorded here, at the one write that
+            // knows it, and `reflow::rewrap` only reads it. One `|` into a register already
+            // in hand; the bit costs nothing — `Cell.ext` had six free and `Cell` stays 20
+            // bytes. Shed for free too: every other write path hands a fresh `ext`.
+            let ext = ext | crate::screen::ext_flags::WIDE_SPACER;
             self.screen.put_ext(col, row, ' ', fg, bg, attrs, ext, now);
             self.wrap_pending = true;
             self.flush_wrap();
@@ -1388,6 +1558,11 @@ impl TermState {
             self.wrap_pending = self.autowrap;
         }
         self.last_printed = Some(c);
+        // This cell is now the one a continuation would extend. Cleared implicitly by the
+        // position test: anything that moves the cursor makes `open_cluster_at` stale.
+        self.open_cluster.clear();
+        self.open_cluster.push(c);
+        self.open_cluster_at = Some((self.col, self.row));
     }
 
     fn enter_alternate(&mut self, mode: u16) {
@@ -2618,6 +2793,15 @@ impl Perform for Performer<'_> {
                         // idempotence-checked — a program that sends `h` twice means the
                         // second one too, and the renderer's deadline is what bounds it.
                         2026 => t.synchronized_output = set,
+                        // `?2027`, grapheme clustering. Settable since `R7-02g` landed the
+                        // machinery, and **default set** — which is rio's default
+                        // (`crosswords/mod.rs:522`, `grapheme_clustering_default: true`) and,
+                        // by rio's own note there, ghostty's and contour's too. Parity is
+                        // therefore the mode being *on* unless a program turns it off, not
+                        // the reverse. Reset restores the per-codepoint spelling for
+                        // everything printed afterwards; cells already stored keep theirs,
+                        // exactly as a mode change never rewrites what is already on screen.
+                        2027 => t.grapheme_clustering = set,
                         code if t.mouse.set_mode(code, set) => {}
                         // `?1048` is the cursor half of `1049` on its own: xterm splits
                         // `1047` (switch the screen), `1048` (save/restore the cursor)
@@ -2717,19 +2901,14 @@ impl Perform for Performer<'_> {
                     // mode on in the wild.
                     2026 => Some(t.synchronized_output),
                     2004 => Some(t.bracketed_paste),
+                    // Answered off the same field the `'h'|'l'` arm writes, for the reason
+                    // the arm below gives about every other mode: a second table drifts.
+                    2027 => Some(t.grapheme_clustering),
                     _ => None,
                 };
                 let status = match owned {
                     Some(true) => 1,
                     Some(false) => 2,
-                    // `?2027`, grapheme clustering: **recognized and permanently
-                    // reset** — DEC's status for "the terminal knows this mode and
-                    // will not set it". The cluster machinery is not landed (R7-02g);
-                    // a stored bit that answered "set" here would lie to every
-                    // program that probes before relying on cluster-aware width.
-                    // When R7-02g lands the machinery, it adds the field and the
-                    // `'h'|'l'` arm and flips this answer to 1/2 in the same change.
-                    None if mode == 2027 => 4,
                     None => 0,
                 };
                 t.reply
@@ -2924,6 +3103,13 @@ impl Perform for Performer<'_> {
                 // what `reset` is for: a program that died holding the protocol has left
                 // every keystroke encoded in a form the shell does not speak.
                 t.keyboard = KeyboardProtocol::default();
+                // Back to the *default*, not to false — the same shape `alternate_scroll`
+                // above takes, and rio does exactly this on its own full reset
+                // (`crosswords/mod.rs:3350`, `set(GRAPHEME_CLUSTER, grapheme_clustering_default)`).
+                // A reset that cleared it would leave every program started afterwards
+                // measuring emoji per codepoint. **DECSTR deliberately does not touch it**:
+                // the soft reset's list is DEC's, and rio's soft path leaves it alone too.
+                t.grapheme_clustering = true;
                 t.reset_tab_stops();
                 t.cursor_shape = None;
                 t.cursor_blink = None;
@@ -3515,6 +3701,11 @@ impl GridSource for Term {
         self.state.screen.cell(col, row)
     }
 
+    /// Reached only for a cell that carries an id, so an ordinary session never calls it.
+    fn cluster(&self, id: crate::screen::ClusterId) -> &[char] {
+        self.state.screen.cluster_text(id).unwrap_or(&[])
+    }
+
     fn row_semantic(&self, row: u16) -> RowSemantic {
         if row >= self.rows() || self.state.screen.mode() == ScreenMode::Alternate {
             return RowSemantic::default();
@@ -3786,6 +3977,75 @@ mod osc_and_mouse_tests {
             text, "\u{05E9}\u{05C1}\u{05B4}\u{0596}",
             "history dropped a mark the live grid had kept"
         );
+    }
+
+    /// **A ⌘C of a family emoji copies the whole sequence, not its first person.**
+    ///
+    /// This is the regression B5's storage would otherwise have introduced, and it is a
+    /// data loss rather than a cosmetic one. Before the cluster existed, 👨‍👩‍👧‍👦 was four
+    /// pictographs in four cells with the joiners in `marks`, and `write_text` already
+    /// round-tripped every scalar. Folding the sequence into one cell and emitting
+    /// `cell.ch` would have dropped six of the seven — silently, on the path a copy takes,
+    /// with the buffer holding text the clipboard does not. `LineRef` therefore carries the
+    /// pool as well as the ids.
+    ///
+    /// Both paths, because they are different code: the live grid, and the same line after
+    /// it has scrolled into history through `LineExtras::pack`.
+    #[test]
+    fn copying_a_cluster_yields_every_scalar_live_and_from_history() {
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        let mut t = Term::new(20, 4);
+        feed(&mut t, family);
+        let mut live = String::new();
+        t.absolute_line(t.line_range().start)
+            .expect("the live line")
+            .write_text(0, 20, &mut live);
+        assert_eq!(live, family, "a copy off the live grid lost part of the cluster");
+
+        feed(&mut t, "\r\n");
+        for _ in 0..6 {
+            feed(&mut t, "x\r\n");
+        }
+        let oldest = t.line_range().start;
+        let mut scrolled = String::new();
+        t.absolute_line(oldest)
+            .expect("the scrolled-off line is still readable")
+            .write_text(0, 20, &mut scrolled);
+        assert_eq!(scrolled, family, "history dropped part of a cluster the grid had kept");
+    }
+
+    /// **The renderer's seam, asserted from the model side.**
+    ///
+    /// `mt-gpu`'s golden proves the picture and `mt-atlas`'s test proves the ligature; this
+    /// is the join between them, and it is the one a unit test in either crate cannot see.
+    /// `fill_row` reads exactly these three things — the id on the cell, the text behind the
+    /// id, and the column the next character starts at — so if any of them is wrong the
+    /// glyph pass draws the wrong thing with every test in both crates still green.
+    #[test]
+    fn a_cluster_reaches_the_render_seam_whole() {
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        let mut t = Term::new(20, 4);
+        feed(&mut t, &format!("{family}M"));
+
+        let lead = crate::source::GridSource::cell(&t, 0, 0).expect("the family's lead cell");
+        assert_ne!(lead.cluster, crate::screen::NO_CLUSTER, "no id on the lead cell");
+        assert_eq!(lead.ch, '\u{1F468}', "the lead keeps the first scalar as its character");
+        assert_eq!(
+            lead.marks, crate::screen::NO_MARKS,
+            "the joiners must be in the cluster, not in `marks` — a cell carrying both takes \
+             the stacking path in `fill_row` and draws the parts on top of each other"
+        );
+        assert_eq!(
+            crate::source::GridSource::cluster(&t, lead.cluster),
+            family.chars().collect::<Vec<_>>(),
+            "the seam resolved the id to something other than the whole sequence"
+        );
+
+        // And the fold, read where a program reads it: the next character is at column 2,
+        // not at column 8.
+        let next = crate::source::GridSource::cell(&t, 2, 0).expect("the letter after it");
+        assert_eq!(next.ch, 'M');
+        assert_eq!(next.cluster, crate::screen::NO_CLUSTER);
     }
 
     /// The cap is still a cap, and the fourth mark still goes. Pinned rather than left
@@ -6576,25 +6836,55 @@ mod tests {
 
     // --- grapheme clustering (?2027) ---
 
-    /// `?2027` is known and **permanently reset** — DECRQM status 4, "recognized, will
-    /// not be set". The cluster machinery is R7-02g's; until it lands, a mode that
-    /// answered "set" while width behaviour stayed legacy would lie to every program
-    /// that probes before relying on cluster-aware width. `h` must not move the answer.
+    /// `?2027` is **set by default and settable**, since `R7-02g` landed the machinery.
+    ///
+    /// The inversion of `decrqm_reports_grapheme_clustering_as_permanently_reset`, which
+    /// answered DECRQM status 4 ("recognized, will not be set") and carried the flip
+    /// contract in its own doc comment. Default *set* is the parity reading, measured
+    /// rather than chosen: rio ships `grapheme_clustering_default: true`
+    /// (`crosswords/mod.rs:522`) and its own comment there says the mode "lives on the
+    /// terminal, not the grid, matching ghostty and contour". A terminal whose width is
+    /// cluster-aware and which answered "permanently reset" would now be lying in the
+    /// opposite direction.
     #[test]
-    fn decrqm_reports_grapheme_clustering_as_permanently_reset() {
+    fn decrqm_reports_grapheme_clustering_as_set_and_settable() {
         let mut t = term(20, 5);
         feed(&mut t, "\x1b[?2027$p");
         assert_eq!(
             String::from_utf8(t.state.reply.clone()).unwrap(),
-            "\x1b[?2027;4$y"
+            "\x1b[?2027;1$y",
+            "set by default — was status 4, permanently reset, before the machinery landed"
+        );
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2027l\x1b[?2027$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2027;2$y",
+            "an `l` reaches the same field the report reads"
         );
         t.state.reply.clear();
         feed(&mut t, "\x1b[?2027h\x1b[?2027$p");
-        assert_eq!(
-            String::from_utf8(t.state.reply.clone()).unwrap(),
-            "\x1b[?2027;4$y",
-            "not settable until the machinery lands — an `h` does not move it"
-        );
+        assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[?2027;1$y");
+    }
+
+    /// And the mode **does** what it reports, which is the half a status byte cannot show:
+    /// reset, the same family emoji goes back to costing one cell per person.
+    #[test]
+    fn resetting_grapheme_clustering_returns_the_legacy_width() {
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        let mut t = term(20, 5);
+        feed(&mut t, family);
+        assert_eq!(t.cursor().0, 2, "clustered by default");
+
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2027l");
+        feed(&mut t, family);
+        assert_eq!(t.cursor().0, 8, "reset: four wide cells, one per person");
+
+        // And `RIS` puts the default back, where DECSTR leaves the program's choice alone.
+        feed(&mut t, "\x1bc");
+        feed(&mut t, family);
+        assert_eq!(t.cursor().0, 2, "RIS restores the default");
     }
 
     /// The fallback, R7-02a's shape: this session's mode sequences are invisible to

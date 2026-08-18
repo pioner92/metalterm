@@ -397,10 +397,19 @@ fn probe_reflow_over_a_wide_pair() {
 /// Measured at three target widths (`probe_reflow_over_a_wide_pair`):
 ///
 /// ```text
+/// before R7-02g:
 /// 20 → 12   mt "     ab 日 cd"   rio "     ab日 cd "   wez "     ab日 cd "
 /// 20 →  9   mt "b 日 cd   "      rio "b日 cd    "      wez "b日 cd    "
 /// 20 →  6   mt "b 日 cd"         rio "b日 cd "         wez "b日 cd "
 /// ```
+///
+/// **Inverted by `R7-02g` in the same change as the fix** (`REMEDIATION` §1.4), exactly as
+/// the assertion's own message instructed: it now asserts three-engine agreement instead of
+/// the one-column gap, and reddens if the spacer is ever carried again. Its companion —
+/// `a_genuine_space_at_the_margin_is_kept_by_all_three` below — is what stops that agreement
+/// being reachable by the wrong mechanism: a structural rule that drops any continued row's
+/// trailing blank passes *this* test and fails that one. Without the pair, nothing in the
+/// tree distinguishes the fix from the heuristic `R3j` measured wrong.
 ///
 /// Two independent lineages against one, so this is a defect of ours under the consensus rule,
 /// not a divergence. **It asserts the measured, wrong state on purpose** — the idiom
@@ -428,10 +437,57 @@ fn a_wide_pair_that_wrapped_leaves_mt_core_a_spacer_the_reflow_should_have_dropp
         assert_eq!(r, w, "{narrow} wide: the two witnesses must agree before either convicts us");
         assert!(r.contains("b日"), "{narrow} wide: the witnesses stopped dropping the spacer: {r:?}");
         assert_eq!(
-            m,
-            r.replace("b日", "b 日"),
-            "{narrow} wide: mt-core's spacer behaviour changed — if the fix landed, invert this \
-             assertion to `assert_eq!(m, r)` rather than deleting the test"
+            m, r,
+            "{narrow} wide: three-engine agreement — mt-core carried the spacer through the \
+             reflow until `R7-02g` marked it at the write (`ext_flags::WIDE_SPACER`)"
+        );
+    }
+}
+
+/// **The other half of `R6-02`, and the reason the fix is a mark and not a rule.**
+///
+/// The same shape as the test above with **one printed space** in front of the pair: `ab `
+/// then `日cd` from column 18 of a 20-column screen. `Screen`'s state after the two writes is
+/// byte-for-byte identical — same `put_ext`, same pen, same `wrap_col`, same `now_ms` — so
+/// no function of the reflow's input can tell this row from the one above. The *answers*
+/// differ: here all three engines **keep** the space, measured 3-0 at 6, 9 and 12
+/// (`INBOX-R3j.md` §3), and rio's and wezterm's mechanisms both explain why — rio drops only
+/// cells typed `Wide::LeadingSpacer` (`grid/resize.rs:457`) and wezterm never writes a spacer
+/// at all.
+///
+/// So this is the **positive control** for `ext_flags::WIDE_SPACER`, in METHOD §6's sense: it
+/// is the reading that shows the new measure can say *no* as well as *yes*. A heuristic that
+/// drops a continued row's trailing blank whenever the next row opens wide would close the
+/// three widths above and open three fresh divergences here, on ordinary mixed Latin/CJK text
+/// whose inter-word space lands on the margin — a shape output reaches constantly.
+///
+/// Landed by `R7-02g`; `R3j` ran it as a temporary probe, measured it, and deleted it,
+/// because adding a test was outside that session's file list.
+#[test]
+fn a_genuine_space_at_the_margin_is_kept_by_all_three() {
+    for narrow in [6u16, 9, 12] {
+        let mut t = Trio::new(20, 4);
+        // `ab` at columns 18-19, a **printed** space at column 20, then the pair wraps.
+        t.feed(b"\x1b[?7h\x1b[1;18Hab \xe6\x97\xa5cd");
+        t.resize(narrow, 4);
+        let (mt, rio, wez) = t.text();
+        let line = |rows: &[String]| {
+            rows.iter().find(|r| r.contains('日')).cloned().unwrap_or_default().trim_end().to_string()
+        };
+        let (m, r, w) = (line(&mt), line(&rio), line(&wez));
+        assert_eq!(r, w, "{narrow} wide: the two witnesses must agree before either convicts us");
+        assert!(
+            r.contains("b 日"),
+            "{narrow} wide: the witnesses stopped keeping a genuine space — the control this \
+             test exists to be is gone, and `WIDE_SPACER` would no longer be distinguishable \
+             from a structural rule: {r:?}"
+        );
+        assert_eq!(
+            m, r,
+            "{narrow} wide: mt-core dropped a space a program printed. The spacer fix must key \
+             on `ext_flags::WIDE_SPACER`, which only `print_char`'s deferred-wrap write sets — \
+             any rule that reads the blank itself fails here while passing \
+             `a_wide_pair_that_wrapped_leaves_mt_core_a_spacer_the_reflow_should_have_dropped`"
         );
     }
 }

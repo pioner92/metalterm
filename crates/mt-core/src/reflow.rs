@@ -5,7 +5,7 @@
 //! line — are properties of the rewrap itself, and testing them through a screen would
 //! only add ways to be wrong.
 
-use crate::screen::{Cell, LinkId, Marks, NO_LINK, NO_MARKS, flags};
+use crate::screen::{Cell, ClusterId, LinkId, Marks, NO_CLUSTER, NO_LINK, NO_MARKS, ext_flags, flags};
 
 /// One row going in.
 ///
@@ -16,6 +16,8 @@ pub(crate) struct SourceRow<'a> {
     pub marks: Option<&'a [Marks]>,
     /// OSC 8 hyperlink ids, indexed like `cells`.
     pub links: Option<&'a [LinkId]>,
+    /// Grapheme cluster ids, indexed like `cells`.
+    pub clusters: Option<&'a [ClusterId]>,
     /// This row's logical line continues on the next.
     pub wrapped: bool,
 }
@@ -25,6 +27,7 @@ pub(crate) struct OutRow {
     pub cells: Vec<Cell>,
     pub marks: Option<Vec<Marks>>,
     pub links: Option<Vec<LinkId>>,
+    pub clusters: Option<Vec<ClusterId>>,
     pub wrapped: bool,
     /// Where each cell of this row sat before the rewrap, as an index into the input
     /// rows and a column, packed. [`NO_SOURCE`] for a column nothing landed in.
@@ -165,6 +168,9 @@ pub(crate) fn rewrap(
     let any_marks = rows.iter().any(|row| row.marks.is_some());
     // Same lazy rule as the marks: a rewrap of link-free content allocates no id array.
     let any_links = rows.iter().any(|row| row.links.is_some());
+    // And the same rule a third time: a rewrap of cluster-free content — every ordinary
+    // session — allocates no id array at all.
+    let any_clusters = rows.iter().any(|row| row.clusters.is_some());
 
     // Cursor into the row currently being filled. Set when the first row is opened.
     let mut col: usize;
@@ -248,14 +254,42 @@ pub(crate) fn rewrap(
             cells: vec![Cell::blank(default_fg); width],
             marks: any_marks.then(|| vec![NO_MARKS; width]),
             links: any_links.then(|| vec![NO_LINK; width]),
+            clusters: any_clusters.then(|| vec![NO_CLUSTER; width]),
             wrapped: false,
             from: vec![NO_SOURCE; width],
         });
         col = 0;
 
         for (n, source) in rows[start..=end].iter().enumerate() {
+            // A **continued** row whose last cell is the blank a deferred wide pair left at
+            // the old margin contributes one column less: that blank exists only because the
+            // pair did not fit the width the row was written at, and at the new width the
+            // question is asked again. `R6-02`, and it is the one conviction Pass 4 returned
+            // against us — rio and wezterm both read `"b日 cd"` where we read `"b 日 cd"`
+            // at 20→12, 20→9 and 20→6.
+            //
+            // **Read off a bit rather than inferred from the blank, and that distinction is
+            // the whole fix.** `R3j` measured the other half: a genuine space a program
+            // printed at that same column is *kept* by all three engines (3-0 at 6/9/12), and
+            // after the two writes `Screen`'s state is byte-for-byte identical. A structural
+            // rule here — "drop a continued row's trailing blank before a wide lead" — closes
+            // the three measured widths and opens three fresh divergences on ordinary mixed
+            // Latin/CJK text. So the provenance is marked at the one write that knows it
+            // (`term.rs`'s spacer write) and only read here.
+            //
+            // The spacer is always on a continued row: `print_char` sets `wrap_pending` and
+            // flushes it in the same call. `R3g`/`R3h`'s last-row extent (`by_cell.max(by_mark)`
+            // above) is untouched, so the four-axes warning does not fire.
+            //
+            // Cost: one `u8` AND-test per **continued** row, no allocation, nothing per cell.
             let len = if start + n == end {
                 last_len
+            } else if source
+                .cells
+                .last()
+                .is_some_and(|cell| cell.ext & ext_flags::WIDE_SPACER != 0)
+            {
+                source.cells.len() - 1
             } else {
                 source.cells.len()
             };
@@ -298,6 +332,7 @@ pub(crate) fn rewrap(
                         cells: vec![Cell::blank(default_fg); width],
                         marks: any_marks.then(|| vec![NO_MARKS; width]),
                         links: any_links.then(|| vec![NO_LINK; width]),
+                        clusters: any_clusters.then(|| vec![NO_CLUSTER; width]),
                         wrapped: false,
                         from: vec![NO_SOURCE; width],
                     });
@@ -316,6 +351,9 @@ pub(crate) fn rewrap(
                 if let (Some(dst), Some(src)) = (target.links.as_mut(), source.links) {
                     dst[col] = src.get(i).copied().unwrap_or(NO_LINK);
                 }
+                if let (Some(dst), Some(src)) = (target.clusters.as_mut(), source.clusters) {
+                    dst[col] = src.get(i).copied().unwrap_or(NO_CLUSTER);
+                }
                 col += 1;
                 i += 1;
                 // The trail rides with its lead, always into the next column.
@@ -328,6 +366,9 @@ pub(crate) fn rewrap(
 
                     if let (Some(dst), Some(src)) = (target.links.as_mut(), source.links) {
                         dst[col] = src.get(i).copied().unwrap_or(NO_LINK);
+                    }
+                    if let (Some(dst), Some(src)) = (target.clusters.as_mut(), source.clusters) {
+                        dst[col] = src.get(i).copied().unwrap_or(NO_CLUSTER);
                     }
                     col += 1;
                     i += 1;
@@ -372,6 +413,7 @@ mod tests {
             cells,
             marks: None,
             links: None,
+            clusters: None,
             wrapped,
         }
     }
@@ -524,6 +566,7 @@ mod tests {
             cells: &cells,
             marks: Some(&marks),
             links: None,
+            clusters: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0, None);
@@ -545,6 +588,7 @@ mod tests {
             cells: &cells,
             marks: None,
             links: Some(&links),
+            clusters: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0, None);
@@ -570,6 +614,7 @@ mod tests {
             cells: &cells,
             marks: None,
             links: None,
+            clusters: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0, None);
@@ -632,6 +677,7 @@ mod tests {
             cells: &[wide_cell, trail],
             marks: None,
             links: None,
+            clusters: None,
             wrapped: false,
         };
         // Must not panic; a wide cell that cannot fit a 1-column row is dropped/blanked,

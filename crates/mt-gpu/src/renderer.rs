@@ -12887,6 +12887,17 @@ line {line}"));
     /// of the old one**: `set_font_family` runs to completion, every `mt-atlas` test of
     /// `FontSet::preferred` still passes, and the setting silently does nothing. That is
     /// the one failure here that no test below the renderer can see.
+    ///
+    /// **`R7-02d-05`: it used to read `ctx.atlas_count() > atlases_before` as well, and
+    /// that half was an instrument fault.** `GpuContext` is **shared** across the tests in
+    /// a process, so if any earlier test had already opened a Helvetica atlas the count did
+    /// not move and this reddened — inside the gate, under load, and never on its own
+    /// (measured 11 green runs against 1 red). A gate step that fails by neighbour lands on
+    /// whichever session runs next. What the row actually needs is that the atlas the
+    /// renderer is **handed** is keyed on the family it asked for, and that is asserted
+    /// directly, three times, with no reference to the shared context's history: away from
+    /// the default, back to it, and to Helvetica again — the last of which is a **cache
+    /// hit**, so it is exactly the reading a count can never give.
     #[test]
     fn changing_the_family_opens_a_different_atlas_rather_than_the_cached_one() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
@@ -12902,8 +12913,6 @@ line {line}"));
             eprintln!("the design chain already resolves to Helvetica; skipping");
             return;
         }
-        let atlases_before = ctx.atlas_count();
-
         // A real, installed family that is deliberately **not** in `FALLBACK_CHAIN`, so
         // resolving it can only have come from the request.
         renderer.set_font_family("Helvetica");
@@ -12914,15 +12923,24 @@ line {line}"));
             "the family changed but the atlas did not: {before} was handed back from the \
              cache, so `font.family` applied to nothing"
         );
-        assert!(
-            ctx.atlas_count() > atlases_before,
-            "no new atlas was opened for the new family"
-        );
 
         // And back: the original atlas is still keyed where it was, so returning is a
         // cache hit rather than a second 16 MB texture.
         renderer.set_font_family("");
         assert_eq!(renderer.atlas().font().family(), before);
+
+        // And once more to Helvetica, which is the half the count could never say. With
+        // the family out of `AtlasKey` this hands back whatever `(size, scale)` last
+        // resolved to — `before` — so the assertion above and this one both fail on the
+        // mutation `R9b-05` was filed for, and neither depends on how many atlases the
+        // shared context happens to hold.
+        renderer.set_font_family("Helvetica");
+        assert_eq!(
+            renderer.atlas().font().family(),
+            "Helvetica",
+            "returning to a family already cached handed back {before}: `AtlasKey` is not \
+             keyed on the family"
+        );
     }
 
     /// The user-visible bug, end to end through a real shell: narrowing the window used

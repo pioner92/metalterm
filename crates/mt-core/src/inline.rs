@@ -106,6 +106,80 @@ impl LinkTable {
     }
 }
 
+/// How many distinct grapheme clusters one session interns.
+///
+/// The same cap and the same reasoning as [`MAX_LINKS`], one axis over: past it a cluster
+/// is still *printed*, it just stops being stored as one unit and falls back to the
+/// per-codepoint spelling this engine had before B5 — degradation, not corruption, and
+/// never a recycled id pointing a cell at someone else's text.
+///
+/// A cluster is a handful of scalars, so the ceiling costs at most ~1 MB and is reached
+/// only by a session that really met that many distinct sequences. The table starts empty.
+pub const MAX_CLUSTERS: usize = 16_384;
+
+/// The grapheme clusters a session's cells point at, addressed by the
+/// [`ClusterId`](crate::screen::ClusterId) they carry.
+///
+/// [`LinkTable`]'s shape, and for [`LinkTable`]'s reason: one entry covers every cell that
+/// ever shows that sequence, and a screen full of the *same* family emoji spends one
+/// allocation. Two bytes a cell in a lazily-allocated parallel array is the whole per-cell
+/// cost, against the twenty-four an inline `[char; 6]` would spend on every cell in the
+/// grid whether or not anything is a cluster.
+///
+/// `Arc<[char]>` rather than `Box<[char]>` so the map key and the table entry are **one**
+/// allocation instead of two — exactly what [`LinkTable`] does with its `Arc<str>`.
+#[derive(Debug, Default, Clone)]
+pub struct ClusterTable {
+    /// Index `n` holds the text of id `n + 1`; id 0 is
+    /// [`NO_CLUSTER`](crate::screen::NO_CLUSTER).
+    texts: Vec<std::sync::Arc<[char]>>,
+    /// Text → id, so a `git log` that prints the same emoji on every line spends one
+    /// entry rather than one per line. Without it the cap above is reached by repetition
+    /// instead of by variety.
+    index: std::collections::HashMap<std::sync::Arc<[char]>, u16>,
+}
+
+impl ClusterTable {
+    /// The id for `text`, interning it on first sight. `None` once the table is full.
+    ///
+    /// One hash probe on the hot path; the allocation happens **only on first sight of
+    /// that cluster's text** and never again.
+    pub fn intern(&mut self, text: &[char]) -> Option<u16> {
+        if let Some(&id) = self.index.get(text) {
+            return Some(id);
+        }
+        if self.texts.len() >= MAX_CLUSTERS {
+            return None;
+        }
+        let text: std::sync::Arc<[char]> = std::sync::Arc::from(text);
+        // Ids start at 1 so that zero can mean "not a cluster" and the lazily-zeroed id
+        // array needs no second pass to initialise — `NO_LINK`'s trick, same reason.
+        let id = self.texts.len() as u16 + 1;
+        self.texts.push(std::sync::Arc::clone(&text));
+        self.index.insert(text, id);
+        Some(id)
+    }
+
+    /// The scalars behind an id, or `None` for `NO_CLUSTER` and for anything never
+    /// interned.
+    #[must_use]
+    pub fn text(&self, id: u16) -> Option<&[char]> {
+        self.texts.get(usize::from(id).checked_sub(1)?).map(AsRef::as_ref)
+    }
+
+    /// Distinct clusters held. Zero for any session that never printed one — the number
+    /// the RAM guard reads.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.texts.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+}
+
 impl ObjectTable {
     /// Anchors `object` at absolute line `line`, replacing any object already anchored
     /// there. Returns its index.

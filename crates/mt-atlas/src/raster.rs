@@ -8,9 +8,17 @@
 //! Everything in this module is in **device pixels**. Points appear only in the layout
 //! maths on the way in.
 
+use core_foundation::attributed_string::CFMutableAttributedString;
+use core_foundation::base::{CFRange, TCFType};
+use core_foundation::string::CFString;
+use core_graphics::base::CGGlyph;
 use core_graphics::color_space::CGColorSpace;
 use core_graphics::context::CGContext;
 use core_graphics::geometry::CGPoint;
+use core_text::font::CTFont;
+use core_text::font_descriptor::kCTFontDefaultOrientation;
+use core_text::line::CTLine;
+use core_text::string_attributes::kCTFontAttributeName;
 
 use crate::font::Font;
 
@@ -235,6 +243,201 @@ impl Rasterizer {
         })
     }
 
+    /// Rasterizes a grapheme cluster as **one shaped glyph**, into coverage.
+    ///
+    /// The text sibling of [`Self::rasterize_colour_shaped`]; see [`Self::shape`] for why
+    /// this cannot be [`Self::rasterize_cluster`] with more parts.
+    pub fn rasterize_shaped(&self, font: &Font, text: &[char], bucket: u8) -> Option<RasterGlyph> {
+        let subpixel = f64::from(bucket % SUBPIXEL_BUCKETS) / f64::from(SUBPIXEL_BUCKETS);
+        let (shaped, ct) = Self::shape(font, text)?;
+        let GlyphBox {
+            left,
+            bottom,
+            top,
+            width,
+            height,
+            scale,
+        } = Self::shaped_box(font, &shaped, &ct)?;
+
+        let mut ctx = CGContext::create_bitmap_context(
+            None,
+            width as usize,
+            height as usize,
+            8,
+            width as usize,
+            &self.gray,
+            core_graphics::base::kCGImageAlphaNone,
+        );
+        ctx.set_should_antialias(true);
+        ctx.set_allows_antialiasing(true);
+        ctx.set_should_smooth_fonts(false);
+        ctx.set_allows_font_smoothing(false);
+        ctx.set_allows_font_subpixel_positioning(true);
+        ctx.set_should_subpixel_position_fonts(true);
+        ctx.set_allows_font_subpixel_quantization(false);
+        ctx.set_should_subpixel_quantize_fonts(false);
+        ctx.set_gray_fill_color(1.0, 1.0);
+        ctx.scale(scale, scale);
+
+        // Each glyph at the pen the shaper chose, offset by the box origin — the one
+        // difference from the stacking path, which puts every part at the same point.
+        let origin = ((f64::from(-left) + subpixel) / scale, f64::from(-bottom) / scale);
+        for (glyph, at) in &shaped {
+            let position = CGPoint::new(origin.0 + at.x, origin.1 + at.y);
+            ct.draw_glyphs(&[*glyph], &[position], ctx.clone());
+        }
+
+        let stride = width as usize;
+        let coverage = ctx.data()[..stride * height as usize].to_vec();
+        Some(RasterGlyph {
+            coverage,
+            width,
+            height,
+            left,
+            top: -top,
+        })
+    }
+
+    /// Rasterizes a grapheme cluster as **one shaped glyph**, into premultiplied RGBA.
+    ///
+    /// The live path for every emoji family: a ZWJ sequence, a flag and a skin-tone
+    /// modifier all resolve into the colour face, and `R9k`'s colour store takes them
+    /// through the same detection a single colour glyph uses — the base decides the store.
+    pub fn rasterize_colour_shaped(&self, font: &Font, text: &[char]) -> Option<ColourGlyph> {
+        let (shaped, ct) = Self::shape(font, text)?;
+        let GlyphBox {
+            left,
+            bottom,
+            top,
+            width,
+            height,
+            scale,
+        } = Self::shaped_box(font, &shaped, &ct)?;
+
+        let srgb = self.srgb.get_or_init(|| {
+            CGColorSpace::create_with_name(unsafe {
+                core_graphics::color_space::kCGColorSpaceSRGB
+            })
+            .unwrap_or_else(CGColorSpace::create_device_rgb)
+        });
+        let stride = width as usize * 4;
+        let mut ctx = CGContext::create_bitmap_context(
+            None,
+            width as usize,
+            height as usize,
+            8,
+            stride,
+            srgb,
+            core_graphics::base::kCGImageAlphaPremultipliedLast,
+        );
+        ctx.set_should_antialias(true);
+        ctx.set_allows_antialiasing(true);
+        ctx.set_should_smooth_fonts(false);
+        ctx.set_allows_font_smoothing(false);
+        ctx.scale(scale, scale);
+
+        let origin = (f64::from(-left) / scale, f64::from(-bottom) / scale);
+        for (glyph, at) in &shaped {
+            let position = CGPoint::new(origin.0 + at.x, origin.1 + at.y);
+            ct.draw_glyphs(&[*glyph], &[position], ctx.clone());
+        }
+
+        debug_assert_eq!(
+            ctx.bytes_per_row(),
+            stride,
+            "CoreGraphics padded the shaped colour bitmap's rows"
+        );
+        let pixels = ctx.data()[..stride * height as usize].to_vec();
+        Some(ColourGlyph {
+            pixels,
+            width,
+            height,
+            left,
+            top: -top,
+        })
+    }
+
+    /// Lays a grapheme cluster out with CoreText and returns the shaped run's glyphs and pen
+    /// offsets, plus the union of their bounding boxes.
+    ///
+    /// **This is the call `index_for_cluster` could not be widened into, and the difference
+    /// is shaping.** That path resolves each part separately and draws them all at one pen
+    /// origin, which is exactly right for a combining mark — zero advance, outline designed
+    /// against the base — and exactly wrong for an emoji family, whose parts are separate
+    /// spacing characters that the font's own `GSUB` ligature turns into a single glyph.
+    /// Handed 👨‍👩‍👧‍👦 as seven parts, the stacking path draws four people and three joiners on
+    /// top of each other. `CTLine` runs the substitution, so the same sequence comes back as
+    /// **one glyph** — the font's own — at one position.
+    ///
+    /// Runs **once per distinct cluster**, behind the atlas's cache, never per frame.
+    fn shape(font: &Font, text: &[char]) -> Option<(Vec<(CGGlyph, CGPoint)>, CTFont)> {
+        let string: String = text.iter().collect();
+        let mut attributed = CFMutableAttributedString::new();
+        attributed.replace_str(&CFString::new(&string), CFRange::init(0, 0));
+        let full = CFRange::init(0, attributed.char_len());
+        unsafe {
+            attributed.set_attribute(full, kCTFontAttributeName, font.ct());
+        }
+        let line = CTLine::new_with_attributed_string(attributed.as_concrete_TypeRef());
+
+        // One run per font CoreText chose. A cascade inside the cluster is normal — the
+        // base can come from the emoji face and a stray part from the text family — so the
+        // glyphs are collected per run and each run keeps the font it was shaped in.
+        let mut out: Vec<(CGGlyph, CGPoint)> = Vec::new();
+        let mut run_font: Option<CTFont> = None;
+        for run in line.glyph_runs().iter() {
+            let glyphs = run.glyphs();
+            let positions = run.positions();
+            if run_font.is_none() {
+                run_font = run.attributes().and_then(|attrs| {
+                    attrs
+                        .find(unsafe { CFString::wrap_under_get_rule(kCTFontAttributeName) })
+                        .map(|f| unsafe { CTFont::wrap_under_get_rule(f.as_CFTypeRef().cast()) })
+                });
+            }
+            for (&glyph, &position) in glyphs.iter().zip(positions.iter()) {
+                out.push((glyph, position));
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        Some((out, run_font.unwrap_or_else(|| font.ct().clone())))
+    }
+
+    /// The device-pixel box a shaped run occupies, padded like every other glyph's.
+    fn shaped_box(font: &Font, shaped: &[(CGGlyph, CGPoint)], ct: &CTFont) -> Option<GlyphBox> {
+        let scale = font.scale();
+        let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+        let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+        for &(glyph, at) in shaped {
+            let rect = ct.get_bounding_rects_for_glyphs(kCTFontDefaultOrientation, &[glyph]);
+            if !rect.size.width.is_finite() || !rect.size.height.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(rect.origin.x + at.x);
+            min_y = min_y.min(rect.origin.y + at.y);
+            max_x = max_x.max(rect.origin.x + at.x + rect.size.width);
+            max_y = max_y.max(rect.origin.y + at.y + rect.size.height);
+        }
+        let left = (min_x * scale).floor() as i32 - PAD;
+        let right = (max_x * scale).ceil() as i32 + PAD + 1;
+        let bottom = (min_y * scale).floor() as i32 - PAD;
+        let top = (max_y * scale).ceil() as i32 + PAD;
+        let (width, height) = ((right - left) as u32, (top - bottom) as u32);
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return None;
+        }
+        Some(GlyphBox {
+            left,
+            bottom,
+            top,
+            width,
+            height,
+            scale,
+        })
+    }
+
     /// Rasterizes one glyph from a **colour** face into premultiplied RGBA.
     ///
     /// No subpixel bucket, and that is a decision rather than an omission: an emoji is
@@ -320,6 +523,90 @@ mod tests {
 
     fn font() -> Font {
         Font::new(15.0, 2.0).expect("no usable monospace font")
+    }
+
+    /// Runs `body` against the colour face, or reports the machine has none and skips.
+    /// `Font` is not `Clone` — it owns a `CTFont` — so the set stays alive around the call.
+    fn with_emoji_font(body: impl FnOnce(&Font)) -> bool {
+        let Ok(mut set) = crate::FontSet::new(15.0, 2.0) else {
+            return false;
+        };
+        let Some(resolved) = set.resolve_in_emoji_face('\u{1F600}') else {
+            return false;
+        };
+        body(set.font(resolved.font));
+        true
+    }
+
+    /// **`R7-02d-02`'s acceptance, measured where the claim actually lives.**
+    ///
+    /// "One shaped glyph, the font's own ligature" is a statement about `GSUB`, and this is
+    /// the direct reading of it: shaping a family emoji's **seven** scalars returns **one**
+    /// glyph. The stacking path cannot produce that number — `index_for_cluster` resolves
+    /// each part separately and would hand the rasterizer seven, drawn at one pen origin,
+    /// which is the "four people and three joiners on top of each other" `R7-02d` measured.
+    ///
+    /// Pixel forensics would be a weaker witness for the same fact: a stacked family and a
+    /// ligated one both have ink in the same cell, and telling them apart by chroma depends
+    /// on which font version is installed. A glyph count does not.
+    #[test]
+    fn a_family_emoji_shapes_to_the_fonts_own_single_glyph() {
+        let ran = with_emoji_font(|f| {
+        let family: Vec<char> = "👨\u{200D}👩\u{200D}👧\u{200D}👦".chars().collect();
+        assert_eq!(family.len(), 7, "the corpus is the seven-scalar spelling");
+        let (shaped, _) = Rasterizer::shape(f, &family).expect("the family must shape");
+        assert_eq!(
+            shaped.len(),
+            1,
+            "seven scalars came back as {} glyphs — the ligature did not run, which is the \
+             stacking path's picture with a shaping call in front of it",
+            shaped.len()
+        );
+
+        // The other two families in the row, on the same reading.
+        let flag: Vec<char> = "🇺🇸".chars().collect();
+        assert_eq!(flag.len(), 2);
+        let (shaped, _) = Rasterizer::shape(f, &flag).expect("the flag must shape");
+        assert_eq!(shaped.len(), 1, "two regional indicators are one flag glyph");
+
+        let tone: Vec<char> = "👍\u{1F3FD}".chars().collect();
+        let (shaped, _) = Rasterizer::shape(f, &tone).expect("the modifier must shape");
+        assert_eq!(shaped.len(), 1, "base plus skin tone is one glyph, not a swatch on top");
+        });
+        if !ran {
+            eprintln!("no colour emoji face on this machine; skipping");
+        }
+    }
+
+    /// And the shaped picture has ink, in colour, at a sane size — the glyph count above
+    /// says the ligature ran, this says the result is drawable.
+    #[test]
+    fn a_shaped_family_rasterises_to_a_colour_picture() {
+        let ran = with_emoji_font(|f| {
+        let family: Vec<char> = "👨\u{200D}👩\u{200D}👧\u{200D}👦".chars().collect();
+        let g = Rasterizer::new()
+            .rasterize_colour_shaped(f, &family)
+            .expect("the family must rasterise");
+        assert!(!g.is_blank(), "the shaped family drew nothing");
+        assert!(g.width > 0 && g.height > 0 && g.width < 4096);
+        // Chromatic, on the same measure `R9k`'s golden uses: a monochrome silhouette has
+        // r == g == b at every pixel.
+        let spread = g
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| px[3] > 0)
+            .map(|px| {
+                let hi = i32::from(*px[..3].iter().max().unwrap());
+                let lo = i32::from(*px[..3].iter().min().unwrap());
+                hi - lo
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(spread > 40, "the shaped family came back monochrome, spread {spread}");
+        });
+        if !ran {
+            eprintln!("no colour emoji face on this machine; skipping");
+        }
     }
 
     #[test]
