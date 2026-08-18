@@ -958,6 +958,12 @@ pub struct Renderer {
     /// updates reuse it instead of allocating and filling a `Vec` for every PTY pump.
     column_buckets: Vec<u8>,
     cells: Vec<CellInstance>,
+    /// SGR 58's underline colours for the frame in `cells`, indexed the same way.
+    ///
+    /// **Empty for every frame of every session that never met an `SGR 58`**, which is what
+    /// keeps the colour out of `CellInstance`: no bytes here, no upload, no bind, and the
+    /// rule shader told not to look (`Uniforms::ul_colours`).
+    cell_ul: crate::grid::UnderlineColours,
     rows: Vec<RowInfo>,
     /// Keyboard-selected command block. Other blocks become a low-contrast focus lane.
     focused_block: Option<u32>,
@@ -1490,6 +1496,7 @@ impl Renderer {
             layout,
             column_buckets,
             cells: Vec::new(),
+            cell_ul: crate::grid::UnderlineColours::new(),
             rows: Vec::new(),
             focused_block: None,
             folded_blocks: HashSet::new(),
@@ -4374,6 +4381,7 @@ impl Renderer {
                         &self.column_buckets,
                         &self.settle.prev_col,
                         &mut self.cells,
+                        &mut self.cell_ul,
                     );
                     for &row in &changed_rows {
                         self.flag_rows.update(&self.cells, self.layout.cols, row);
@@ -5373,11 +5381,13 @@ impl Renderer {
                 &self.column_buckets,
                 &self.settle.prev_col,
                 &mut self.cells,
+                &mut self.cell_ul,
             );
         } else {
             self.cells.clear();
             self.cells
                 .resize(self.layout.cell_count(), CellInstance::blank());
+            self.cell_ul.clear();
         }
         // The return is ignored here on purpose: every row is being rebuilt and the
         // `mark_all` above owes every slot all of them, so there is nothing left for a
@@ -5523,6 +5533,9 @@ impl Renderer {
             u.typed_row = crate::grid::NO_TYPED_ROW;
         }
         u.cell_count = self.cells.len().min(u32::MAX as usize) as u32;
+        // The gate on the rule shader's fourth buffer: zero unless a cell on screen carries
+        // an `SGR 58` colour, and zero is what every frame of an ordinary session sets.
+        u.ul_colours = u32::from(!self.cell_ul.is_empty());
         let (from, at) = self.new_rows;
         u.new_rows_from = from;
         u.new_rows_ms = at;
@@ -5581,6 +5594,15 @@ impl Renderer {
             let atlas = Rc::clone(&self.atlas_handle.atlas);
             self.text
                 .sync_glyph_table_for_slot(&self.ctx.gpu, slot, &atlas.borrow())?;
+        }
+        // SGR 58's colours, before the match and beside the glyph table for the same reason:
+        // they are read by the rule pass whatever kind of dirt the slot has, and the call
+        // returns on an empty slice — so an ordinary frame reaches one length test and
+        // stops. A `SlotWork::None` slot is skipped with everything else below; nothing on
+        // screen changed, so what that slot already holds is what this frame wants.
+        if !matches!(self.slot_dirty.work(slot), SlotWork::None) {
+            self.text
+                .write_ul_colours_for_slot(&self.ctx.gpu, slot, &self.cell_ul)?;
         }
         match self.slot_dirty.work(slot) {
             SlotWork::None => {}

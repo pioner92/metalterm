@@ -11,7 +11,7 @@ use vte::{Params, Perform};
 
 use crate::editline::{self, EditLine};
 use crate::screen::{
-    Blank, LinkId, NO_LINK, Screen, ScreenMode, UnderlineStyle, ext_flags, flags,
+    Blank, LinkId, NO_LINK, NO_UL_COLOUR, Screen, ScreenMode, UnderlineStyle, ext_flags, flags,
 };
 use crate::semantic::{CommandBlock, SemanticPhase, SemanticPoint, SemanticTracker};
 use crate::inline::{InlineObject, LinkTable, ObjectTable, row_tag_for};
@@ -113,6 +113,20 @@ struct Pen {
     ext: u8,
     /// Set by SGR 7; swaps fg and bg at write time.
     inverse: bool,
+    /// SGR 58's underline colour, resolved, or [`NO_UL_COLOUR`] for "the underline follows
+    /// the foreground" — SGR 59, and the state every pen starts in.
+    ///
+    /// On the pen rather than in a side structure, which is what makes DECSC/DECRC, the
+    /// alternate-screen swap and `SGR 0` correct for free: `saved_pen`, `alternate_pen` and
+    /// `primary_dec_saved` all copy a whole `Pen`, and `SGR 0` replaces it with `Pen::new`.
+    /// A field added here is saved, restored and reset by that machinery without a line of
+    /// new code — and one added anywhere else would have had to be threaded through all
+    /// three, which is the shape of bug that goes unnoticed until a program restores its
+    /// cursor and keeps a colour it had cleared.
+    ul_colour: u32,
+    /// The palette entry behind `ul_colour`, when an SGR named one. Read **only** by
+    /// [`TermState::sgr_report`], on the same terms as `fg_index`/`bg_index` above.
+    ul_index: Option<IndexedColour>,
 }
 
 impl Pen {
@@ -125,6 +139,8 @@ impl Pen {
             attrs: flags::DEFAULT_FG,
             ext: 0,
             inverse: false,
+            ul_colour: NO_UL_COLOUR,
+            ul_index: None,
         }
     }
 
@@ -152,6 +168,19 @@ impl Pen {
     fn set_default_bg(&mut self) {
         self.bg = DEFAULT_BG;
         self.bg_index = None;
+    }
+
+    /// SGR 58. The remembered spelling goes with the colour, for `set_fg`'s reason.
+    fn set_ul_colour(&mut self, colour: u32, index: Option<IndexedColour>) {
+        self.ul_colour = colour;
+        self.ul_index = index;
+    }
+
+    /// SGR 59: back to the foreground. The one state a fresh pen is already in, which is why
+    /// nothing else has to call this.
+    fn clear_ul_colour(&mut self) {
+        self.ul_colour = NO_UL_COLOUR;
+        self.ul_index = None;
     }
 
     /// Follows a theme change, for a pen still on the default foreground. The spelling is
@@ -1133,6 +1162,10 @@ impl TermState {
                 .put_wide_ext(lead, self.row, base, fg, bg, attrs, ext, now);
             self.screen.set_link(lead, self.row, self.link_id);
             self.screen.set_link(lead + 1, self.row, self.link_id);
+            // The promotion rewrites the lead cell, which clears its side arrays — so the
+            // pen's underline colour is restamped here beside the link for the same reason.
+            self.screen.set_ul_colour(lead, self.row, self.pen.ul_colour);
+            self.screen.set_ul_colour(lead + 1, self.row, self.pen.ul_colour);
             if self.col + 1 < self.cols() {
                 self.col += 1;
             } else {
@@ -1401,10 +1434,16 @@ impl TermState {
         let attrs = self.pen.write_attrs();
         let ext = self.pen.ext;
         // What makes a character ordinary enough for the bulk path. Insert mode shifts the
-        // row per character, an open hyperlink has to be stamped onto each cell, and the
-        // line-drawing set replaces the character — all three are rare and all three are
-        // left to the path that has always handled them.
-        let plain_state = !self.insert_mode && self.link_id == NO_LINK && !dec_graphics;
+        // row per character, an open hyperlink has to be stamped onto each cell, an `SGR 58`
+        // underline colour has to be stamped onto each cell for exactly the same reason, and
+        // the line-drawing set replaces the character — all four are rare and all four are
+        // left to the path that has always handled them. The test costs one compare against
+        // a register, and the run is not entered at all while a colour is set: an undercurl
+        // run is a handful of cells under a diagnostic, not a build log.
+        let plain_state = !self.insert_mode
+            && self.link_id == NO_LINK
+            && self.pen.ul_colour == NO_UL_COLOUR
+            && !dec_graphics;
 
         let mut i = 0;
         while i < run.len() {
@@ -1548,6 +1587,14 @@ impl TermState {
         self.screen.set_link(col, row, self.link_id);
         if wide {
             self.screen.set_link(col + 1, row, self.link_id);
+        }
+        // SGR 58's colour, onto the same cells and after the `put` for the same reason: the
+        // write clears the side arrays for the cell it replaces, so a colour stamped first
+        // would be thrown away by the character's own write. One comparison when no colour
+        // is set, which is every cell of an ordinary session (`Screen::set_ul_colour`).
+        self.screen.set_ul_colour(col, row, self.pen.ul_colour);
+        if wide {
+            self.screen.set_ul_colour(col + 1, row, self.pen.ul_colour);
         }
 
         if self.col + advance < self.cols() {
@@ -1708,6 +1755,21 @@ impl TermState {
                     }
                 }
                 49 => self.pen.set_default_bg(),
+                // **SGR 58/59, underline colour — the same parameter walk as 38/48.**
+                // `extended_colour` reads both spellings a program can use (`58;2;r;g;b`
+                // and `58:2::r:g:b`, `58;5;n` and `58:5:n`), so this arm is a call and a
+                // store rather than a second copy of the parser: one reader means the
+                // colon form cannot be right for the foreground and wrong here. 59 clears
+                // it, and the pen's default is cleared, so `SGR 0` and DECRC need no arm
+                // of their own.
+                58 => {
+                    if let Some((c, index)) =
+                        extended_colour(p, &mut iter, &self.ansi, &self.theme)
+                    {
+                        self.pen.set_ul_colour(c, index);
+                    }
+                }
+                59 => self.pen.clear_ul_colour(),
                 n @ 90..=97 => {
                     let i = (n - 90 + 8) as u8;
                     self.pen.set_fg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
@@ -1716,8 +1778,6 @@ impl TermState {
                     let i = (n - 100 + 8) as u8;
                     self.pen.set_bg(self.ansi[usize::from(i)], Some(IndexedColour::Ansi(i)));
                 }
-                // 58/59 (underline colour) land here on purpose — no per-cell colour
-                // storage yet, so the terminfo entry doesn't advertise them either.
                 _ => {}
             }
         }
@@ -4478,6 +4538,89 @@ mod osc_and_mouse_tests {
             let cell = t.state.screen.cell(0, 0).unwrap();
             assert!(cell.flags & flags::UNDERLINE != 0, "4:{param} set no underline");
             assert_eq!(UnderlineStyle::from_flags(cell.flags), want, "4:{param}");
+        }
+    }
+
+    /// **G6: every spelling `SGR 58` has, through the parser `38`/`48` already use.**
+    ///
+    /// The arm calls `extended_colour`, so this is as much a test that the two colours are
+    /// read by *one* reader as it is a test of the values: a second parser would be free to
+    /// accept the colon form for the foreground and not here, which is the divergence a
+    /// shared walk cannot have. The colon form's empty colour-space id (`58:2::r:g:b`) is
+    /// the spelling neovim actually emits.
+    #[test]
+    fn sgr_58_reads_every_form_38_reads() {
+        for (name, seq) in [
+            ("semicolon truecolour", "\x1b[4;58;2;255;0;0mx"),
+            ("colon truecolour", "\x1b[4;58:2::255:0:0mx"),
+            ("colon truecolour, no colour space", "\x1b[4;58:2:255:0:0mx"),
+        ] {
+            let mut t = term(80, 24);
+            feed(&mut t, seq);
+            assert_eq!(
+                t.state.screen.ul_colour_at(0, 0),
+                0xff00_00ff,
+                "{name}: SGR 58 did not reach the cell"
+            );
+        }
+        // The indexed forms resolve through the *same* palette `38;5;n` does — one
+        // `palette_colour`, so `\e[38;5;1m` and `\e[58;5;1m` cannot disagree about index 1.
+        for (name, seq) in [
+            ("semicolon indexed", "\x1b[4;58;5;1mx"),
+            ("colon indexed", "\x1b[4;58:5:1mx"),
+        ] {
+            let mut t = term(80, 24);
+            let want = t.state.ansi[1];
+            feed(&mut t, seq);
+            assert_eq!(t.state.screen.ul_colour_at(0, 0), want, "{name}");
+        }
+    }
+
+    /// SGR 59 clears it, and the three resets that clear it without an arm of their own:
+    /// `SGR 0`, DECRC, and leaving the alternate screen. Each of those copies a whole
+    /// `Pen`, which is why the colour was put there — and this is the test that says so.
+    #[test]
+    fn sgr_59_and_the_pen_resets_clear_the_underline_colour() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4;58;2;255;0;0mx\x1b[59my");
+        assert_eq!(t.state.screen.ul_colour_at(0, 0), 0xff00_00ff, "the fixture must set one");
+        assert_eq!(t.state.screen.ul_colour_at(1, 0), NO_UL_COLOUR, "SGR 59 did not clear it");
+
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4;58;2;255;0;0mx\x1b[0m\x1b[4my");
+        assert_eq!(t.state.screen.ul_colour_at(1, 0), NO_UL_COLOUR, "SGR 0 did not clear it");
+
+        // DECSC with no colour, set one, DECRC: the restore must take the colour away.
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b7\x1b[4;58;2;255;0;0mx\x1b8y");
+        assert_eq!(
+            t.state.screen.ul_colour_at(0, 0),
+            NO_UL_COLOUR,
+            "DECRC restored a pen that still carried the colour — `y` overwrote `x`"
+        );
+    }
+
+    /// **The colour is a property of the cell, not of the run**, which is what makes it
+    /// survive in the buffer at all — and the bulk print path is where that could quietly
+    /// stop being true. `flush_print_run` refuses the run while a colour is set, exactly as
+    /// it refuses one while a hyperlink is open, so this is the test that the refusal is
+    /// wired: without it every character after the first would land on the fast path and
+    /// reach the screen with no colour on it.
+    #[test]
+    fn a_run_of_characters_all_carry_the_underline_colour() {
+        let mut t = term(80, 24);
+        feed(&mut t, "\x1b[4;58;2;0;255;0mabcdefgh");
+        for col in 0..8 {
+            assert_eq!(
+                t.state.screen.ul_colour_at(col, 0),
+                0x00ff_00ff,
+                "column {col} of the run lost the colour — the bulk path took it"
+            );
+        }
+        // And the run resumes once the colour is cleared, with nothing left behind.
+        feed(&mut t, "\x1b[59m\r\nijkl");
+        for col in 0..4 {
+            assert_eq!(t.state.screen.ul_colour_at(col, 1), NO_UL_COLOUR, "column {col}");
         }
     }
 
@@ -8233,12 +8376,13 @@ mod resize_tests {
     /// survives; we read that case the other way until A4 measured it
     /// (`oracle-divergences.md`).
     ///
-    /// **The erase half is unchanged by `R4b-03` and that is worth a sentence**, because the
-    /// row is about erases. `\e[1;1H\e[K` covers the whole row, and a row erased in its
-    /// entirety stops being the line it was — every engine ends the line there and so do we.
-    /// What D-10's direction changed is the *partial* erase, an `ECH` over the continuation
-    /// column alone, which is the same shape as printing over it:
-    /// `screen.rs`'s `erasing_only_the_continuation_column_keeps_the_flag_as_a_print_does`.
+    /// **The erase half is unchanged by either `R4b-03` or `R3e-02` and that is worth a
+    /// sentence**, because the row is about erases. `\e[1;1H\e[K` covers the whole row, and a
+    /// row erased in its entirety stops being the line it was — every engine ends the line
+    /// there and so do we. What moved is the *partial* erase, an `ECH` over the continuation
+    /// column alone, which `R3e-02` returned to dropping the flag while a print over the same
+    /// column still keeps it:
+    /// `screen.rs`'s `erasing_only_the_continuation_column_drops_the_flag_and_a_print_keeps_it`.
     #[test]
     fn a_line_feed_on_a_wrapped_row_does_not_unwrap_it() {
         let mut t = Term::new(5, 4);

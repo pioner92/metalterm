@@ -90,6 +90,10 @@ struct Uniforms {
     // window, so its background covers them. `GridLayout::bleed_right` decides; 0 on the
     // primary screen, where that strip is the designed inset.
     float  bleedRight;
+    // Non-zero when a cell on screen carries an SGR 58 underline colour, which is the only
+    // thing that makes `buffer(4)` worth reading. Zero for every frame of every session
+    // that never met one, and then the buffer bound there is a four-byte stub.
+    uint   ulColours;
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
@@ -849,7 +853,8 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
                                 uint iid                          [[instance_id]],
                                 const device CellInstance* cells  [[buffer(0)]],
                                 const device RowInfo*      rows   [[buffer(2)]],
-                                constant Uniforms&         U      [[buffer(3)]])
+                                constant Uniforms&         U      [[buffer(3)]],
+                                const device uint*         ulCols [[buffer(4)]])
 {
     // Three quads per cell: 0 underline, 1 strike, 2 overline.
     const uint cell = iid / 3u;
@@ -918,6 +923,21 @@ vertex RuleOut cell_rule_vertex(uint vid                          [[vertex_id]],
     out.thickness = U.ruleThickness;
 
     float4 fg = unpackSrgb(semanticForeground(U, ri, col, ci.fg));
+    // **SGR 58: the underline draws in its own colour, and only the underline.** Read
+    // here, past the `CF_UNDERLINE` test and inside `which == 0`, so a strike, an
+    // overline and every plain glyph in the frame reach none of it — and past
+    // `U.ulColours`, which is zero for every frame of a session that never met an
+    // `SGR 58` and leaves `ulCols` the four-byte stub the binding needs. A cell without a
+    // colour stores 0, which is not a colour `pack` can produce (its alpha is always
+    // 0xff), so the sentinel needs no flag of its own.
+    if (which == 0u && U.ulColours != 0u) {
+        const uint ul = ulCols[cell];
+        if (ul != 0u) {
+            // The alpha stays the foreground's: a dim or blinking undercurl fades with
+            // its text below, and the two lines that do that read `fg.a`.
+            fg.rgb = unpackSrgb(ul).rgb;
+        }
+    }
     // A faint underline has to be as faint as the glyph it belongs to; leaving this out
     // would draw a full-strength rule under dimmed text.
     if (ci.flags & CF_DIM) {

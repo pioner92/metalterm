@@ -649,6 +649,68 @@ impl TextHarness {
         sum
     }
 
+    /// As [`Self::draw_source`], but keeping the frame's SGR 58 underline colours and
+    /// telling the shader they are there — the whole of G6's render half in one call.
+    fn draw_source_with_underline_colours(
+        &mut self,
+        source: &dyn GridSource,
+        time_ms: u32,
+    ) -> Vec<u8> {
+        let mut cells = Vec::new();
+        let mut ul = mt_gpu::grid::UnderlineColours::new();
+        mt_gpu::grid::build_instances_with_underline_colours(
+            &mut self.atlas,
+            &self.layout,
+            source,
+            &mut cells,
+            &mut ul,
+        );
+        let mut rows = Vec::with_capacity(self.layout.render_rows() as usize);
+        self.layout.write_row_infos_from(source, &mut rows);
+
+        self.flush_atlas();
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.text.write_rows(&self.gpu, &rows).unwrap();
+        self.text.write_instances(&self.gpu, 0, &cells).unwrap();
+        self.text.write_ul_colours_for_slot(&self.gpu, 0, &ul).unwrap();
+
+        let mut uniforms = self.layout.uniforms();
+        uniforms.time_ms = time_ms;
+        uniforms.cell_count = cells.len() as u32;
+        uniforms.ul_colours = u32::from(!ul.is_empty());
+        let strip = self.atlas.scramble();
+        uniforms.scramble_count = strip.count.max(1);
+        let count = cells.len();
+        let mut flag_rows = FlagRows::default();
+        flag_rows.update_all(&cells, self.layout.cols, self.layout.render_rows());
+        let rules = flag_rows.span();
+        self.target.render(&self.gpu, black(), |enc| {
+            self.text.encode_below_text(enc, 0, count, &uniforms);
+            self.text.encode_text(enc, 0, count, &uniforms, rules);
+        });
+        self.target.read_bgra8()
+    }
+
+    /// The reddest, greenest and bluest a band under `row` gets — enough to say *which*
+    /// colour a rule was drawn in, which ink totals cannot.
+    fn band_peak_rgb(&self, pixels: &[u8], row: u16, cols: u16, top: f64, bottom: f64) -> (u8, u8, u8) {
+        let x0 = self.layout.column_x(0).floor().max(0.0) as usize;
+        let x1 = ((self.layout.column_x(cols)).ceil() as usize).min(TEXT_W);
+        let y0 = (self.layout.row_y(row) + self.layout.cell_h * top).max(0.0) as usize;
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h * bottom) as usize).min(self.height);
+        let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = self.target.pixel(pixels, x, y);
+                r = r.max(p.0);
+                g = g.max(p.1);
+                b = b.max(p.2);
+            }
+        }
+        (r, g, b)
+    }
+
     fn cell_ink(&self, pixels: &[u8], col: u16, row: u16) -> u64 {
         let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
         let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize)
@@ -1391,6 +1453,69 @@ fn a_combining_mark_does_not_displace_the_text_after_it() {
     assert_eq!(
         plain_ink, accented_ink,
         "the accent moved the following 'M' off its column"
+    );
+}
+
+/// **G6, the render half: the rule is drawn in SGR 58's colour, and the glyph is not.**
+///
+/// The one test in the tree that can say the colour reaches a *pixel*. Everything else about
+/// G6 — the parser arm, the side array, the instance buffer, the four-engine agreement — is a
+/// buffer holding the right number; this draws through the real Metal pipeline and reads the
+/// framebuffer back.
+///
+/// Both directions, per METHOD §6: a green underline under a **white** glyph must make the
+/// band greener than the same text underlined without a colour, and must leave the glyph's
+/// own band white. A shader that ignored the colour would pass the first half of that on the
+/// wrong evidence — the glyph's own ink is in the band too — which is why the plain-underline
+/// control is measured in the same run and the glyph band is asserted separately.
+#[test]
+fn an_underline_colour_reaches_the_rule_and_not_the_glyph() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    // White text, underlined, no colour: the reference.
+    let mut plain = Term::new(h.layout.cols, h.layout.rows);
+    plain.advance(b"\x1b[4mMMMM\x1b[0m", 0);
+    let plain_px = h.draw_source_with_underline_colours(&plain, SETTLED_MS);
+    let plain_rule = h.band_peak_rgb(&plain_px, 0, 4, 0.75, 1.0);
+
+    // The same text with a pure-green underline colour.
+    let mut green = Term::new(h.layout.cols, h.layout.rows);
+    green.advance(b"\x1b[4;58;2;0;255;0mMMMM\x1b[0m", 0);
+    let green_px = h.draw_source_with_underline_colours(&green, SETTLED_MS);
+    let green_rule = h.band_peak_rgb(&green_px, 0, 4, 0.75, 1.0);
+    let green_glyph = h.band_peak_rgb(&green_px, 0, 4, 0.1, 0.5);
+
+    println!(
+        "G6 render: plain rule band {plain_rule:?}, coloured rule band {green_rule:?}, \
+         coloured glyph band {green_glyph:?}"
+    );
+
+    // The band has to contain something in both runs, or the two readings are 0 vs 0 and
+    // the test is measuring its own blindness (METHOD §6).
+    assert!(
+        plain_rule.0 > 0 && plain_rule.1 > 0 && plain_rule.2 > 0,
+        "the plain underline band is empty — the rule is outside it on this face, so this \
+         test can say nothing either way: {plain_rule:?}"
+    );
+    // The reference rule is white-ish: red and blue are as strong as green.
+    assert!(
+        plain_rule.0 + 16 >= plain_rule.1 && plain_rule.2 + 16 >= plain_rule.1,
+        "the reference underline is not being drawn in the foreground: {plain_rule:?}"
+    );
+    // The coloured one is not: green survives, red and blue drop away. The glyph above is
+    // still in the frame, so this is a comparison of the band's *balance*, not of totals.
+    assert!(
+        green_rule.1 > green_rule.0 + 64 && green_rule.1 > green_rule.2 + 64,
+        "the underline was not drawn in SGR 58's colour: {green_rule:?} against a plain \
+         {plain_rule:?}"
+    );
+    // And the glyph itself is untouched — the colour is the rule's, not the cell's.
+    assert!(
+        green_glyph.0 + 16 >= green_glyph.1 && green_glyph.2 + 16 >= green_glyph.1,
+        "SGR 58 tinted the glyph as well as its underline: {green_glyph:?}"
     );
 }
 

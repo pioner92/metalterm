@@ -18,6 +18,8 @@ pub(crate) struct SourceRow<'a> {
     pub links: Option<&'a [LinkId]>,
     /// Grapheme cluster ids, indexed like `cells`.
     pub clusters: Option<&'a [ClusterId]>,
+    /// SGR 58 underline colours, indexed like `cells`.
+    pub ul_colours: Option<&'a [u32]>,
     /// This row's logical line continues on the next.
     pub wrapped: bool,
 }
@@ -28,6 +30,7 @@ pub(crate) struct OutRow {
     pub marks: Option<Vec<Marks>>,
     pub links: Option<Vec<LinkId>>,
     pub clusters: Option<Vec<ClusterId>>,
+    pub ul_colours: Option<Vec<u32>>,
     pub wrapped: bool,
     /// Where each cell of this row sat before the rewrap, as an index into the input
     /// rows and a column, packed. [`NO_SOURCE`] for a column nothing landed in.
@@ -171,6 +174,9 @@ pub(crate) fn rewrap(
     // And the same rule a third time: a rewrap of cluster-free content — every ordinary
     // session — allocates no id array at all.
     let any_clusters = rows.iter().any(|row| row.clusters.is_some());
+    // And a fourth time: a rewrap of content with no `SGR 58` in it — every ordinary session
+    // — allocates no colour array at all.
+    let any_ul_colours = rows.iter().any(|row| row.ul_colours.is_some());
 
     // Cursor into the row currently being filled. Set when the first row is opened.
     let mut col: usize;
@@ -255,6 +261,7 @@ pub(crate) fn rewrap(
             marks: any_marks.then(|| vec![NO_MARKS; width]),
             links: any_links.then(|| vec![NO_LINK; width]),
             clusters: any_clusters.then(|| vec![NO_CLUSTER; width]),
+            ul_colours: any_ul_colours.then(|| vec![crate::screen::NO_UL_COLOUR; width]),
             wrapped: false,
             from: vec![NO_SOURCE; width],
         });
@@ -333,6 +340,8 @@ pub(crate) fn rewrap(
                         marks: any_marks.then(|| vec![NO_MARKS; width]),
                         links: any_links.then(|| vec![NO_LINK; width]),
                         clusters: any_clusters.then(|| vec![NO_CLUSTER; width]),
+                        ul_colours: any_ul_colours
+                            .then(|| vec![crate::screen::NO_UL_COLOUR; width]),
                         wrapped: false,
                         from: vec![NO_SOURCE; width],
                     });
@@ -354,6 +363,9 @@ pub(crate) fn rewrap(
                 if let (Some(dst), Some(src)) = (target.clusters.as_mut(), source.clusters) {
                     dst[col] = src.get(i).copied().unwrap_or(NO_CLUSTER);
                 }
+                if let (Some(dst), Some(src)) = (target.ul_colours.as_mut(), source.ul_colours) {
+                    dst[col] = src.get(i).copied().unwrap_or(crate::screen::NO_UL_COLOUR);
+                }
                 col += 1;
                 i += 1;
                 // The trail rides with its lead, always into the next column.
@@ -369,6 +381,11 @@ pub(crate) fn rewrap(
                     }
                     if let (Some(dst), Some(src)) = (target.clusters.as_mut(), source.clusters) {
                         dst[col] = src.get(i).copied().unwrap_or(NO_CLUSTER);
+                    }
+                    if let (Some(dst), Some(src)) =
+                        (target.ul_colours.as_mut(), source.ul_colours)
+                    {
+                        dst[col] = src.get(i).copied().unwrap_or(crate::screen::NO_UL_COLOUR);
                     }
                     col += 1;
                     i += 1;
@@ -414,6 +431,7 @@ mod tests {
             marks: None,
             links: None,
             clusters: None,
+            ul_colours: None,
             wrapped,
         }
     }
@@ -567,6 +585,7 @@ mod tests {
             marks: Some(&marks),
             links: None,
             clusters: None,
+            ul_colours: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0, None);
@@ -589,6 +608,7 @@ mod tests {
             marks: None,
             links: Some(&links),
             clusters: None,
+            ul_colours: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0, None);
@@ -615,6 +635,7 @@ mod tests {
             marks: None,
             links: None,
             clusters: None,
+            ul_colours: None,
             wrapped: false,
         }];
         let (out, _) = rewrap(&rows, 3, 0, 0, None);
@@ -678,6 +699,7 @@ mod tests {
             marks: None,
             links: None,
             clusters: None,
+            ul_colours: None,
             wrapped: false,
         };
         // Must not panic; a wide cell that cannot fit a 1-column row is dropped/blanked,

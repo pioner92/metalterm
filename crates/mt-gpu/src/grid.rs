@@ -385,6 +385,17 @@ pub struct Uniforms {
     /// last column's **background** covers. [`GridLayout::bleed_right`] owns the policy
     /// and is where the reasoning lives; 0 means the strip is the window's.
     pub bleed_right: f32,
+
+    /// Non-zero when a cell on screen carries an `SGR 58` underline colour, which is what
+    /// tells the rule shader the colour buffer at index 4 is real and worth reading.
+    ///
+    /// **A uniform rather than a flag bit**, because there is no bit: `mt_core`'s
+    /// `DEFAULT_FG` freed bit 15 of the flag word and `BLINK` took it the same day. And a
+    /// uniform is the cheaper gate anyway — the buffer stays a four-byte stub while this is
+    /// zero, so an ordinary frame uploads nothing, binds nothing and reads nothing.
+    /// Appended, like every field above it, so no offset the shader's struct already knows
+    /// moves.
+    pub ul_colours: u32,
 }
 
 /// Inspector pass toggles (EFFECTS: each pass has one, default on).
@@ -927,6 +938,7 @@ impl GridLayout {
             // and a caller that never runs the blink would hide the cells instead.
             blink_alpha: 1.0,
             bleed_right: self.bleed_right() as f32,
+            ul_colours: 0,
             ..Default::default()
         }
     }
@@ -975,6 +987,15 @@ pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
 ///
 /// The source is the seam: S4 swaps `StaticGrid` for the real `Term` without touching
 /// this function.
+/// The underline colours for one frame, indexed exactly like the instance buffer.
+///
+/// **Empty is the answer for every frame of every ordinary session**, and that is the whole
+/// design: `CellInstance` stays 20 bytes, the buffer stays a 4-byte stub, and the shader is
+/// told not to look. It fills only when a cell on screen carries an `SGR 58` colour, and then
+/// it costs four bytes a cell for that frame's grid — 40 KB at 200×50 — against the 20% every
+/// cell would have paid had the colour gone into the instance.
+pub type UnderlineColours = Vec<u32>;
+
 pub fn build_instances(
     atlas: &mut Atlas,
     layout: &GridLayout,
@@ -983,7 +1004,34 @@ pub fn build_instances(
 ) {
     let mut buckets = Vec::new();
     write_column_buckets(layout, &mut buckets);
-    build_instances_with_buckets(atlas, layout, source, &buckets, &[], out);
+    // The colours are dropped on the floor here: this wrapper is the tests' and the
+    // golden harness's entry point, and neither draws a rule. The renderer calls the
+    // `_with_buckets` form and keeps them.
+    build_instances_with_buckets(
+        atlas,
+        layout,
+        source,
+        &buckets,
+        &[],
+        out,
+        &mut UnderlineColours::new(),
+    );
+}
+
+/// [`build_instances`], keeping the underline colours the plain form drops.
+///
+/// Exists for the golden harness, which draws a `GridSource` through the real pipeline and is
+/// therefore the only test that can say the colour reaches a **pixel** rather than a buffer.
+pub fn build_instances_with_underline_colours(
+    atlas: &mut Atlas,
+    layout: &GridLayout,
+    source: &dyn GridSource,
+    out: &mut Vec<CellInstance>,
+    out_ul: &mut UnderlineColours,
+) {
+    let mut buckets = Vec::new();
+    write_column_buckets(layout, &mut buckets);
+    build_instances_with_buckets(atlas, layout, source, &buckets, &[], out, out_ul);
 }
 
 /// Writes the subpixel bucket for every column, retaining `out` for later layouts.
@@ -1004,13 +1052,18 @@ pub(crate) fn build_instances_with_buckets(
     buckets: &[u8],
     prev_cols: &[u16],
     out: &mut Vec<CellInstance>,
+    out_ul: &mut UnderlineColours,
 ) {
     debug_assert_eq!(buckets.len(), usize::from(layout.cols));
     out.clear();
     out.resize(layout.cell_count(), CellInstance::blank());
+    // Emptied rather than zeroed: a frame with no underline colour left on screen must go
+    // back to costing nothing, and `fill_row` allocates this again on the first cell that
+    // needs it.
+    out_ul.clear();
 
     for row in 0..layout.render_rows() {
-        fill_row(atlas, layout, source, buckets, prev_cols, row, out);
+        fill_row(atlas, layout, source, buckets, prev_cols, row, out, out_ul);
     }
 }
 
@@ -1027,7 +1080,16 @@ pub fn build_instance_rows(
 ) {
     let mut buckets = Vec::new();
     write_column_buckets(layout, &mut buckets);
-    build_instance_rows_with_buckets(atlas, layout, source, rows, &buckets, &[], out);
+    build_instance_rows_with_buckets(
+        atlas,
+        layout,
+        source,
+        rows,
+        &buckets,
+        &[],
+        out,
+        &mut UnderlineColours::new(),
+    );
 }
 
 pub(crate) fn build_instance_rows_with_buckets(
@@ -1038,10 +1100,14 @@ pub(crate) fn build_instance_rows_with_buckets(
     buckets: &[u8],
     prev_cols: &[u16],
     out: &mut Vec<CellInstance>,
+    out_ul: &mut UnderlineColours,
 ) {
     debug_assert_eq!(buckets.len(), usize::from(layout.cols));
     if out.len() != layout.cell_count() {
         out.resize(layout.cell_count(), CellInstance::blank());
+    }
+    if !out_ul.is_empty() && out_ul.len() != layout.cell_count() {
+        out_ul.resize(layout.cell_count(), 0);
     }
 
     for &row in rows {
@@ -1050,7 +1116,14 @@ pub(crate) fn build_instance_rows_with_buckets(
         }
         let start = usize::from(row) * usize::from(layout.cols);
         out[start..start + usize::from(layout.cols)].fill(CellInstance::blank());
-        fill_row(atlas, layout, source, buckets, prev_cols, row, out);
+        // Blanked with the instances, and only when the array exists: a row that *had* an
+        // underline colour and no longer does must lose it, and `fill_row` writes only the
+        // cells that have one. Left out, a cleared diagnostic keeps its undercurl colour
+        // under whatever the program draws next.
+        if !out_ul.is_empty() {
+            out_ul[start..start + usize::from(layout.cols)].fill(0);
+        }
+        fill_row(atlas, layout, source, buckets, prev_cols, row, out, out_ul);
     }
 }
 
@@ -1062,6 +1135,7 @@ fn fill_row(
     prev_cols: &[u16],
     row: u16,
     out: &mut [CellInstance],
+    out_ul: &mut UnderlineColours,
 ) {
     for col in 0..layout.cols {
         let Some(cell) = source.cell(col, row) else {
@@ -1111,6 +1185,18 @@ fn fill_row(
             continue;
         }
         let at = usize::from(row) * usize::from(layout.cols) + usize::from(col);
+        // **SGR 58's colour, and the only cell that pays for it is one that has one.** The
+        // model answers `NO_UL_COLOUR` for every cell without an underline — it reads the
+        // side array behind the `UNDERLINE` bit — so this is one compare against zero on a
+        // value already in hand, and the array below is not allocated at all until a cell
+        // that has a colour arrives. That is why the colour is *not* a `CellInstance` field:
+        // four bytes there would be four bytes on every cell of every frame.
+        if cell.ul_colour != mt_core::screen::NO_UL_COLOUR {
+            if out_ul.is_empty() {
+                out_ul.resize(out.len(), 0);
+            }
+            out_ul[at] = cell.ul_colour;
+        }
         out[at] = CellInstance {
             glyph,
             fg: cell.fg,
@@ -1799,6 +1885,9 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, typed_ms), 208);
         // SGR 5's ink, appended into the tail padding.
         assert_eq!(offset_of!(Uniforms, blink_alpha), 212);
+        // SGR 58's gate, appended after the bleed for the same reason everything above it
+        // was appended: nothing the shader already reads moves.
+        assert_eq!(offset_of!(Uniforms, ul_colours), 220);
         assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
     }
 
@@ -2087,6 +2176,94 @@ mod tests {
             assert_eq!(f64::from(r.y), l.row_y(i as u16));
             assert_eq!(r.y, r.prev_y, "prev_y should start equal to y");
         }
+    }
+}
+
+/// **G6's render half: the frame pays for an underline colour only when it has one.**
+///
+/// The storage decision was taken in `mt-core` (`underline_colour_storage_tests`); this is the
+/// same decision one layer down, where it would have been easiest to lose — a `u32` on
+/// `CellInstance` would have been four bytes on every cell of every frame, and nothing would
+/// have failed.
+#[cfg(test)]
+mod underline_colour_instance_tests {
+    use super::*;
+    use mt_atlas::FontSet;
+    use mt_core::Term;
+
+    fn atlas() -> Atlas {
+        Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"))
+    }
+
+    fn build(bytes: &[u8]) -> (Vec<CellInstance>, UnderlineColours, GridLayout) {
+        let mut a = atlas();
+        let l = GridLayout::new(&a, 1200.0, 600.0);
+        let mut term = Term::new(l.cols, l.rows);
+        term.advance(bytes, 100);
+        let mut buckets = Vec::new();
+        write_column_buckets(&l, &mut buckets);
+        let mut cells = Vec::new();
+        let mut ul = UnderlineColours::new();
+        build_instances_with_buckets(&mut a, &l, &term, &buckets, &[], &mut cells, &mut ul);
+        (cells, ul, l)
+    }
+
+    /// The instance stayed 20 bytes, which is the whole reason the colour went beside it.
+    #[test]
+    fn the_instance_did_not_grow_for_the_colour() {
+        assert_eq!(
+            size_of::<CellInstance>(),
+            20,
+            "an SGR 58 colour in `CellInstance` would be 4 bytes on every cell of every frame"
+        );
+    }
+
+    /// Underlined text with no colour allocates no array at all — the frame-side twin of
+    /// `a_screen_with_no_underline_colour_pays_nothing`.
+    #[test]
+    fn a_frame_with_no_underline_colour_allocates_nothing() {
+        let (cells, ul, _) = build(b"\x1b[4mhello");
+        assert!(cells[0].flags & flags::UNDERLINE != 0, "the fixture must underline");
+        assert!(ul.is_empty(), "an underline with no SGR 58 allocated a colour array");
+    }
+
+    /// And a coloured one fills exactly the cells that have a colour, leaving the rest at the
+    /// sentinel the shader tests against.
+    #[test]
+    fn a_coloured_underline_reaches_the_instance_buffer() {
+        let (_, ul, l) = build(b"\x1b[4;58;2;255;0;0mab\x1b[59mcd");
+        assert!(!ul.is_empty(), "the colour never reached the frame");
+        assert_eq!(ul.len(), l.cell_count(), "the array is indexed like the instances");
+        assert_eq!(ul[0], 0xff00_00ff);
+        assert_eq!(ul[1], 0xff00_00ff);
+        assert_eq!(ul[2], 0, "SGR 59 must leave the sentinel, not a colour");
+        assert_eq!(ul[3], 0);
+        assert_eq!(ul[usize::from(l.cols)], 0, "a row nothing was written to");
+    }
+
+    /// A row rebuilt after its colour went away must lose it. Without the blanking in
+    /// `build_instance_rows_with_buckets` the cell keeps the old colour and the shader keeps
+    /// drawing it, because the flag that gates the read is per **frame**, not per cell.
+    #[test]
+    fn a_rebuilt_row_drops_a_colour_that_is_gone() {
+        let mut a = atlas();
+        let l = GridLayout::new(&a, 1200.0, 600.0);
+        let mut term = Term::new(l.cols, l.rows);
+        term.advance(b"\x1b[4;58;2;255;0;0mab", 100);
+        let mut buckets = Vec::new();
+        write_column_buckets(&l, &mut buckets);
+        let mut cells = Vec::new();
+        let mut ul = UnderlineColours::new();
+        build_instances_with_buckets(&mut a, &l, &term, &buckets, &[], &mut cells, &mut ul);
+        assert_eq!(ul[0], 0xff00_00ff);
+
+        // Same row, rewritten without the colour.
+        term.advance(b"\x1b[59m\x1b[1;1Hxy", 200);
+        build_instance_rows_with_buckets(
+            &mut a, &l, &term, &[0], &buckets, &[], &mut cells, &mut ul,
+        );
+        assert_eq!(ul[0], 0, "the rebuilt row kept a colour the model no longer has");
+        assert_eq!(ul[1], 0);
     }
 }
 

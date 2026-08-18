@@ -127,6 +127,16 @@ pub struct TextResources {
     glyph_uploaded: [usize; FRAMES_IN_FLIGHT],
     row_buffers: Vec<Buffer>,
     row_capacities: [usize; FRAMES_IN_FLIGHT],
+    /// SGR 58's per-cell underline colours, bound at vertex index 4 and read by the rule
+    /// shader alone.
+    ///
+    /// **One `u32` until an `SGR 58` is actually on screen.** Metal requires *something*
+    /// bound at an index the shader names, so the stub exists to satisfy that and nothing
+    /// else — `Uniforms::ul_colours` is what tells the shader whether the contents mean
+    /// anything, and while it is zero this buffer is never read, never grown and never
+    /// uploaded to.
+    ul_buffers: Vec<Buffer>,
+    ul_capacities: [usize; FRAMES_IN_FLIGHT],
     instances: Vec<Buffer>,
     instance_capacity: usize,
     bg_pipeline: Pipeline,
@@ -231,6 +241,11 @@ impl TextResources {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // One element each: the stub above. It grows on the first frame that has a colour
+        // and never shrinks, which is the same bargain every other ring here takes.
+        let ul_buffers = (0..FRAMES_IN_FLIGHT)
+            .map(|i| make_buffer(gpu, size_of::<u32>(), &format!("mt.ulcolours.{i}")))
+            .collect::<Result<Vec<_>, _>>()?;
         let instances = (0..FRAMES_IN_FLIGHT)
             .map(|i| {
                 make_buffer(
@@ -251,6 +266,8 @@ impl TextResources {
             glyph_uploaded: [0; FRAMES_IN_FLIGHT],
             row_buffers,
             row_capacities: [row_capacity; FRAMES_IN_FLIGHT],
+            ul_buffers,
+            ul_capacities: [1; FRAMES_IN_FLIGHT],
             instances,
             instance_capacity,
             bg_pipeline,
@@ -527,6 +544,46 @@ impl TextResources {
             );
         }
         self.bytes_uploaded = self.bytes_uploaded.saturating_add(bytes as u32);
+        Ok(())
+    }
+
+    /// Uploads the frame's underline colours into `slot`, growing the stub on first use.
+    ///
+    /// **Called only when there is something to upload**: an empty slice returns before it
+    /// touches anything, so a session that never meets an `SGR 58` pays one length test per
+    /// frame and no bytes. When it does upload, it uploads the whole grid rather than the
+    /// dirty rows — 40 KB at 200×50, beside an instance upload of 200 KB that a coloured
+    /// frame is making anyway, and it keeps this array out of the dirty-row coalescing
+    /// where a missed span would leave one cell drawing last program's colour.
+    pub fn write_ul_colours_for_slot(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        colours: &[u32],
+    ) -> Result<(), GpuError> {
+        if colours.is_empty() {
+            return Ok(());
+        }
+        let slot = slot % FRAMES_IN_FLIGHT;
+        if colours.len() > self.ul_capacities[slot] {
+            let capacity = colours.len().next_power_of_two();
+            self.ul_buffers[slot] = make_buffer(
+                gpu,
+                capacity * size_of::<u32>(),
+                &format!("mt.ulcolours.{slot}"),
+            )?;
+            self.ul_capacities[slot] = capacity;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                colours.as_ptr(),
+                self.ul_buffers[slot].contents().as_ptr().cast::<u32>(),
+                colours.len(),
+            );
+        }
+        self.bytes_uploaded = self
+            .bytes_uploaded
+            .saturating_add(std::mem::size_of_val(colours) as u32);
         Ok(())
     }
 
@@ -940,6 +997,10 @@ impl TextResources {
                 size_of::<Uniforms>(),
                 3,
             );
+            // SGR 58's colours. Bound unconditionally because Metal validates the binding
+            // and not the reading; it is the four-byte stub until a colour is on screen,
+            // and `uniforms.ul_colours` is what stops the shader indexing it.
+            encoder.setVertexBuffer_offset_atIndex(Some(&self.ul_buffers[slot]), 0, 4);
             encoder.setFragmentBytes_length_atIndex(
                 std::ptr::NonNull::from(uniforms).cast(),
                 size_of::<Uniforms>(),
