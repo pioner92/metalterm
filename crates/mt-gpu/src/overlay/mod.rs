@@ -428,7 +428,10 @@ impl Overlay {
         now: f64,
         time_ms: u32,
     ) {
-        list.clear();
+        // **The list is not ours to clear.** `rebuild_overlay_layer` clears `self.top`
+        // itself and then draws the header band, the status bar and the input dock into
+        // it before calling us — a `list.clear()` here wipes all three, which is exactly
+        // what an open `⌘F` or `⌘⇧P` did until 2026-08-18: panel on screen, chrome gone.
         if !self.is_visible() {
             return;
         }

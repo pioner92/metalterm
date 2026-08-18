@@ -5943,6 +5943,26 @@ impl Renderer {
         (needed, self.text.glyph_table_uploaded(slot))
     }
 
+    /// Whether the chrome layer still carries §4's header band — full window width, from
+    /// the top down to `chrome_top`, the shape `draw_header_rule` pushes first.
+    ///
+    /// It is the cheapest witness that the chrome survived the frame: `Overlay::build`
+    /// used to clear the list it was handed, and that list is the one the band, the status
+    /// bar and the dock had just been drawn into.
+    ///
+    /// `false` on a material theme is not a defect — pass 0 paints the band there and
+    /// `draw_header_rule` returns early. A test asserting on this must take its own
+    /// positive control with the panel closed.
+    #[must_use]
+    pub fn header_band_drawn(&self) -> bool {
+        let width = self.layout.viewport[0] as f32;
+        let height = self.layout.chrome_top.round() as f32;
+        self.top
+            .shapes
+            .iter()
+            .any(|shape| shape.origin == [0.0, 0.0] && shape.size == [width, height])
+    }
+
     /// Advances the overlay's own curves — the 140 ms open, the eased selection band,
     /// the `press again` countdown — and reports whether any of them is still moving.
     ///

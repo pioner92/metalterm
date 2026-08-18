@@ -297,6 +297,61 @@ fn a_panel_opened_on_a_quiet_terminal_gets_its_glyphs() {
     }
 }
 
+/// The chrome layer survives an open panel.
+///
+/// `Overlay::build` cleared the `DrawList` it was handed. That list is `self.top`, which
+/// `rebuild_overlay_layer` has already cleared itself and then drawn §4's header band, the
+/// status bar and the input dock into — so from the frame a panel became visible, all
+/// three were wiped and the window showed a panel floating over a bare feed. Closed, the
+/// chrome was fine, because `build` is only called while the overlay is visible; that is
+/// why it survived every test in this file.
+///
+/// The closed reading is the positive control METHOD §6 asks for: on a theme with a
+/// material `draw_header_rule` returns early and the band is pass 0's, so a bare
+/// "the band is there with a panel open" could pass by never having been there at all.
+#[test]
+fn an_open_panel_leaves_the_chrome_alone() {
+    let Some(Harness { mut renderer, .. }) = harness("chrome") else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+
+    let mut now = 0.0;
+    let settle = |renderer: &mut Renderer, now: &mut f64| {
+        for _ in 0..8 {
+            *now += 1.0 / 60.0;
+            renderer.pacer.note_activity(*now);
+            renderer.prepare_frame(*now, 1.0 / 60.0);
+        }
+    };
+
+    settle(&mut renderer, &mut now);
+    assert!(
+        renderer.header_band_drawn(),
+        "the control failed: no header band with every panel closed, so this test could \
+         not have caught the panel clearing it"
+    );
+
+    // Both panels, because they reach `build` by different routes — the palette scrims
+    // and the find panel deliberately does not (§7), and the clear was before that branch.
+    for kind in [overlay::Kind::Palette, overlay::Kind::Find] {
+        renderer.toggle_overlay(kind, now);
+        settle(&mut renderer, &mut now);
+        assert!(
+            renderer.header_band_drawn(),
+            "{kind:?} on screen took the header band with it — and the status bar and the \
+             input dock are drawn into the same list"
+        );
+        renderer.toggle_overlay(kind, now);
+        settle(&mut renderer, &mut now);
+        assert!(
+            renderer.header_band_drawn(),
+            "{kind:?} closed and the chrome did not come back"
+        );
+    }
+}
+
 /// `⌘K` takes the screen and the scrollback and keeps the prompt row — and, unlike the
 /// palette row behind the same action, it does it on the first press.
 #[test]
