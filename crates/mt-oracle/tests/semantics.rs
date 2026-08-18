@@ -4998,7 +4998,20 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
             "F12 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    gh  {:?}",
             three.mt, three.rio, three.wez, three.gh
         );
-        if three.ours_alone() && name != "the last column overwritten after wrapping" {
+        // **Three characterised cases now, not one — `R4b-03`, session R3e.** The list was
+        // just the overwrite while an erase still ended the line here; D-10 settled that our
+        // continuation is row data and R3e made the erase path agree with the print path, so
+        // the two erase cases join it. All three are the same fact seen three ways: a flag
+        // kept on the row survives a write to the last column, and a flag kept on the cell —
+        // rio's `Square`, wezterm's last cell, and ghostty's on this axis — cannot. What is
+        // *not* excused is the other direction, a case where both witnesses keep a flag we
+        // lost, which is what this sweep exists to catch and what it still catches.
+        const CHARACTERISED: [&str; 3] = [
+            "the last column overwritten after wrapping",
+            "the last column erased after wrapping",
+            "EL to end of line on the wrapped row",
+        ];
+        if three.ours_alone() && !CHARACTERISED.contains(&name) {
             divergent.push(format!("F12 {name}\n      mt   {:?}\n      both {:?}", three.mt, three.rio));
         }
         if three.witnesses_split() {
@@ -5037,11 +5050,22 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
 /// range rule was chosen because "their flag is a cell, and an erase that reaches that cell
 /// replaces it") but which an ordinary print does not touch.
 ///
-/// So this row is **filed, not decided** — `R4b-03`. The two readings are not obviously
-/// ranked: ours preserves the fact that the text below is still a continuation, theirs falls
-/// out of where they put the bit. What is certainly true is that our own two paths disagree
-/// with each other — erase clears, print does not — and that asymmetry is the part that wants
-/// an owner. Asserts the measured state so it reddens if either side moves.
+/// **Decided and landed by session R3e — D-10's direction, not this file's.** `R4b-03` was
+/// filed rather than graded because the two readings are not obviously ranked; the owner's
+/// rule (D-10) is the majority of the oracles that can witness the axis, and `ADDENDUM.md`
+/// §2.8's count with the fourth witness came back 2–1 with ghostty *keeping* the flag as we
+/// do — two storage choices against two, not three engines against one. So we keep ours, and
+/// the asymmetry that was ours either way is closed **on the preserving side**: since R3e an
+/// erase of *part* of the row no longer ends the logical line, any more than printing over
+/// that column does, and our two paths give one answer. A **whole-row** erase still clears —
+/// the row stops being the line it was — so this is one cell wide, not the erase axis.
+///
+/// **What that costs, asserted below rather than argued.** On this case — `ECH` over the
+/// continuation column — every engine drops the flag, ghostty included, which is the reading
+/// this test used to print and not check. So we are the one engine of four that keeps it
+/// *here*. That is the price of the symmetry under D-10's direction, it is recorded in
+/// `R4b-03`, and the erase block below pins all four readings so a change on any side
+/// reddens.
 #[test]
 fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     let wrapped: Vec<u8> = b"w".repeat(SWEEP_COLS as usize + 2);
@@ -5054,20 +5078,42 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     assert!(overwritten.mt[0], "we no longer keep the continuation over an overwrite");
     assert!(!overwritten.rio[0] && !overwritten.wez[0], "a witness now keeps it too — re-measure");
 
-    // The neighbour that makes the asymmetry visible: same column, erased instead of printed.
+    // The neighbour that used to make the asymmetry visible, and now measures what closing it
+    // cost: same column, erased instead of printed.
     let erased = three_wraps(&[wrapped.as_slice(), b"\x1b[1;20H\x1b[X"].concat());
     println!(
         "F12 erase the same column:              mt {:?} rio {:?} wez {:?} gh {:?}",
         erased.mt, erased.rio, erased.wez, erased.gh
     );
+    // **Inverted by R3e**: this read `!erased.mt[0] && !erased.rio[0] && !erased.wez[0]` with
+    // "the erase case is no longer unanimous". It no longer is, and we are the reason. Note
+    // the bytes: `\e[1;20H\e[X` is an `ECH` of **one column**, not a row erase — a row erase
+    // still ends the line on every engine including ours
+    // (`an_erase_through_the_last_column_still_clears_our_wrap_flag` in `oracle.rs`).
     assert!(
-        !erased.mt[0] && !erased.rio[0] && !erased.wez[0],
-        "the erase case is no longer unanimous, which changes what the print case means: {erased:?}"
+        erased.mt[0],
+        "an ECH over the continuation column ended the logical line again — R4b-03's change to \
+         `erase_cells_inner` has been reverted: {erased:?}"
     );
-    assert_ne!(
+    assert!(
+        !erased.rio[0] && !erased.wez[0],
+        "a witness now keeps the flag over an erase too — re-measure, the cost recorded in \
+         R4b-03 has changed: {erased:?}"
+    );
+    // ghostty's erase answer was printed and never checked while this row was open, and it is
+    // the number that says what D-10's direction costs: our storage-mate on the *print* axis
+    // parts company with us on this one. Pinned so the cost cannot change unnoticed.
+    if let Some(gh) = &erased.gh {
+        assert!(
+            !gh[0],
+            "libghostty now keeps the continuation over an erase as well, which would make us \
+             two of four rather than one — regrade R4b-03's cost"
+        );
+    }
+    assert_eq!(
         overwritten.mt[0], erased.mt[0],
-        "our two paths now agree with each other, so the asymmetry this row was filed for is \
-         gone and `R4b-03` should be closed"
+        "our print and erase paths answer differently about the same column again — the \
+         asymmetry `R4b-03` closed is back"
     );
 }
 
@@ -5737,12 +5783,18 @@ fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
 /// worth a decision rather than a shrug: a malformed `ICH` shifts a row on MetalTerm and does
 /// nothing on either witness, and a malformed `EL` erases text both witnesses keep.
 ///
-/// This test asserts the **measured, wrong state** in Pass 2's idiom, so the suite stays green
-/// while `R4c-01` stands and reddens the day either side of it moves.
+/// **Fixed and inverted by session R3e (REMEDIATION §1.4).** This asserted the measured, wrong
+/// state in Pass 2's idiom — `mt` acting where both independent lineages dropped the sequence,
+/// and `ours_alone(Surface::Parser)` at every case. `term.rs`'s `csi_dispatch` now rejects a
+/// sequence carrying more parameters than the control function's declared arity, so the
+/// readings below are inverted: we answer what wezterm, qwertty and libghostty answer, and
+/// `rio` is left holding the vte-lenient reading alone. The negative half at the end is
+/// unchanged, and it is what keeps the fix from having been a widening.
 #[test]
 fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_both_witnesses() {
-    // Caret cases: we act, both independent lineages do not.
-    for (name, bytes, ours, theirs) in [
+    // Caret cases. `lenient` is what vte's 32-parameter rule produced and what rio still
+    // produces; `strict` is the arity answer, and ours since R3e.
+    for (name, bytes, lenient, strict) in [
         ("CUP with a third parameter", &b"\x1b[3;5;1H"[..], (4u16, 2u16), (0u16, 0u16)),
         ("CUP with two surplus parameters", &b"\x1b[3;5;1;1H"[..], (4, 2), (0, 0)),
         ("CHA with a second parameter", &b"\x1b[5;1G"[..], (4, 0), (0, 0)),
@@ -5750,38 +5802,43 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
     ] {
         let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7/R4c-01 {name}"));
-        assert_eq!(seen.mt, ours, "{name}: our measured state moved — R4c-01 may be fixed, invert this test");
-        assert_eq!(seen.rio, ours, "{name}: rio left our lineage — it shares vte's parameter handling with us");
-        assert_eq!(seen.wez, theirs, "{name}: wezterm no longer rejects a surplus parameter");
-        assert_eq!(seen.qw, theirs, "{name}: qwertty no longer rejects a surplus parameter");
+        assert_eq!(seen.mt, strict, "{name}: a surplus parameter is being honoured again — R4c-01 has regressed");
+        assert_eq!(seen.rio, lenient, "{name}: rio left the vte reading — R4c-01's minority is no longer us and rio");
+        assert_eq!(seen.wez, strict, "{name}: wezterm no longer rejects a surplus parameter");
+        assert_eq!(seen.qw, strict, "{name}: qwertty no longer rejects a surplus parameter");
         if let Some(gh) = seen.gh {
-            assert_eq!(gh, theirs, "{name}: libghostty no longer rejects a surplus parameter");
+            assert_eq!(gh, strict, "{name}: libghostty no longer rejects a surplus parameter");
         }
         assert!(
-            seen.ours_alone(Surface::Parser),
-            "{name}: the conviction R4c-01 records has evaporated — regrade the row"
+            seen.unanimous(Surface::Parser),
+            "{name}: we and the parser-surface witnesses no longer agree — R4c-01 has regressed"
         );
     }
 
-    // Content cases, which are the reason the row carries a severity at all.
-    for (name, bytes, ours, theirs) in [
-        ("ICH with a second parameter shifts a row on us alone", &b"abcde\x1b[1;1H\x1b[2;1@"[..], "  abcde", "abcde"),
-        ("EL with a second parameter erases text both witnesses keep", &b"abcde\x1b[1;3H\x1b[0;1K"[..], "ab", "abcde"),
+    // Content cases, which are the reason the row carried a severity at all: these were data
+    // loss, not a misplaced caret.
+    for (name, bytes, lenient, strict) in [
+        ("ICH with a second parameter no longer shifts a row", &b"abcde\x1b[1;1H\x1b[2;1@"[..], "  abcde", "abcde"),
+        ("EL with a second parameter no longer erases", &b"abcde\x1b[1;3H\x1b[0;1K"[..], "ab", "abcde"),
     ] {
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7/R4c-01 {name}"));
-        assert_eq!(seen.mt[0], ours, "{name}: our measured state moved — R4c-01 may be fixed, invert this test");
-        assert_eq!(seen.wez[0], theirs, "{name}: wezterm no longer rejects a surplus parameter");
-        assert_eq!(seen.qw[0], theirs, "{name}: qwertty no longer rejects a surplus parameter");
-        assert!(seen.ours_alone(Surface::Parser), "{name}: the conviction R4c-01 records has evaporated");
+        assert_eq!(seen.mt[0], strict, "{name}: a surplus parameter is changing content again — R4c-01 has regressed");
+        assert_eq!(seen.rio[0], lenient, "{name}: rio left the vte reading");
+        assert_eq!(seen.wez[0], strict, "{name}: wezterm no longer rejects a surplus parameter");
+        assert_eq!(seen.qw[0], strict, "{name}: qwertty no longer rejects a surplus parameter");
+        assert!(seen.unanimous(Surface::Parser), "{name}: we and the parser-surface witnesses no longer agree");
     }
 
     // **What the file's existing rule would have said about `R4c-01`, measured.** This is the
     // group-A blindness `SEM-C:1172` predicts, on a live defect rather than in the abstract.
-    // `Four::ours_alone` requires `rio == wez == qw == gh`; rio holds *our* answer here because
-    // it shares vte's parameter handling with us, so the equality fails and the comparison
-    // reports **no verdict at all** on a divergence both independent lineages agree about.
-    // Counting rio as a witness on a parser row is not a weaker verdict — it is none.
+    // `Four::ours_alone` requires `rio == wez == qw == gh`; rio held *our* answer here because
+    // it shares vte's parameter handling with us, so the equality failed and the comparison
+    // reported **no verdict at all** on a divergence both independent lineages agreed about.
+    // Counting rio as a witness on a parser row was not a weaker verdict — it was none. The
+    // reading below still fails the four-engine rule, now because rio is the one out of step;
+    // what changed is the parser-surface rule, which said `ours_alone` and now says
+    // `unanimous`.
     let surplus = four_rows(b"\x1b[3;5;1H", SWEEP_COLS, SWEEP_ROWS);
     let surplus_caret = lineage_cursor(b"\x1b[3;5;1H", SWEEP_COLS, SWEEP_ROWS);
     let as_four = Four {
@@ -5797,13 +5854,13 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
         "the premise of `Surface::Parser` moved: rio has left our lineage on the parameter rule"
     );
     assert!(
-        surplus_caret.ours_alone(Surface::Parser),
-        "the parser-surface rule should convict where the four-engine rule cannot"
+        surplus_caret.unanimous(Surface::Parser),
+        "the parser-surface rule convicted where it should now find agreement"
     );
     println!(
-        "A7/R4c-01 the same bytes, two rules: Four::ours_alone = {} · Lineages::ours_alone(Parser) = {}",
+        "A7/R4c-01 the same bytes, two rules: Four::ours_alone = {} · Lineages::unanimous(Parser) = {} (rio alone holds the vte reading)",
         as_four.ours_alone(),
-        surplus_caret.ours_alone(Surface::Parser)
+        surplus_caret.unanimous(Surface::Parser)
     );
 
     // **The negative half, and it is what keeps the row narrow.** A variadic final takes as
@@ -6006,24 +6063,41 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     assert_eq!(caret.mt, (2, 0), "a combining mark should consume no column");
     assert!(caret.unanimous(Surface::Text), "the lineages disagree about a mark's column cost");
 
-    // **The one case where every witness keeps a mark and we lose it — filed as `R4c-02`.**
-    // A mark on a *plain space* is stored and then discarded on the way out, and the second
-    // half of this block is the experiment that separates those two possibilities.
+    // **`R4c-02`, fixed by session R3e — inverted here in the same change (REMEDIATION §1.4).**
+    // This read `assert_eq!(on_a_space.mt[0], " X")` and `assert!(ours_alone(Text))`: a mark on
+    // a *plain space* was stored and then discarded on the way out, by the one accessor the
+    // renderer's instance builder reads through. `GridSource::cell` now consults the marks
+    // before it calls a cell empty (`screen.rs`, the `!cell.occupies_row() && marks[0] ==
+    // '\0'` test), so we answer what all three witnesses answer.
     let on_a_space = marks(" \u{301}X".as_bytes());
     println!(
         "B3/R4c-02 a mark on a plain space: mt {:?} · rio {:?} · wez {:?} · qw {:?}",
         on_a_space.mt[0], on_a_space.rio[0], on_a_space.wez[0], on_a_space.qw[0]
     );
-    assert_eq!(on_a_space.mt[0], " X", "our measured state moved — R4c-02 may be fixed, invert this test");
+    assert_eq!(on_a_space.mt[0], " \u{301}X", "the mark on a plain space is being dropped again — R4c-02 has regressed");
     for (name, rows) in [("rio", &on_a_space.rio), ("wez", &on_a_space.wez), ("qw", &on_a_space.qw)] {
         assert_eq!(rows[0], " \u{301}X", "{name} no longer keeps a mark on a space");
     }
-    assert!(on_a_space.ours_alone(Surface::Text), "the conviction R4c-02 records has evaporated — regrade B3");
+    assert!(!on_a_space.ours_alone(Surface::Text), "we are alone on the mark-on-a-space case again — R4c-02 has regressed");
+
+    // **The row-shape control.** A space with no mark is still a space on every lineage — this
+    // pins the reading, not the predicate. The claim that the *predicate* was not widened into
+    // "any cell is occupied" is not measurable from a row of text at all, because `our_rows`
+    // renders a reported blank and an unreported one identically; it is measured where it can
+    // be, in `mt-core`'s own `a_marked_trailing_space_does_not_extend_the_line` and by this
+    // fix's injection leaving `mt-core --lib` unmoved.
+    let plain = marks("  X".as_bytes());
+    println!("B3/R4c-02 negative control — two plain spaces: mt {:?}", plain.mt[0]);
+    assert_eq!(plain.mt[0], "  X", "an unmarked space became content — the fix was widened");
+    assert!(plain.unanimous(Surface::Text), "the lineages disagree about a plain space");
 
     // **And what the file's existing rule would have said about `R4c-02`.** `Four` carries the
-    // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answers
-    // `" X"` — our answer — and the conviction three engines support disappears. Same shape as
-    // `R4c-03` one row over, and the reason every mark case here sets `gh: None` by hand.
+    // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answered
+    // `" X"` — which was *our* answer while the defect stood, and the conviction three engines
+    // support disappeared into an agreement. Now that we keep the mark, ghostty's reader is the
+    // only one answering `" X"`, so the four-engine rule still reports nothing here — for the
+    // opposite reason. Same shape as `R4c-03` one row over, and the reason every mark case here
+    // sets `gh: None` by hand.
     let as_four = four_rows(" \u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     if as_four.gh.is_some() {
         assert!(
@@ -6038,19 +6112,22 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
         );
     }
 
-    // **The mechanism, measured rather than read.** The mark is *stored*: give the same space
-    // anything that makes `Cell::occupies_row` (`screen.rs:365-375`) answer `true` — a
-    // background, an underline, a strike — and the identical mark comes back. Its
-    // `VISIBLE_SPACE_ATTRS` list is the site: it decides "nothing here" from `ch`, `bg` and
-    // five flags and **does not consult the marks**, so `GridSource::cell`
-    // (`screen.rs:2654-2662`) returns `None` and the mark is dropped by the same accessor the
-    // renderer's instance builder reads through. Bold is the negative control — it is not in
-    // that list, and the mark stays invisible.
+    // **The mechanism, kept because it is what named the site — and inverted with the fix.**
+    // The mark was always *stored*: giving the same space anything that made
+    // `Cell::occupies_row` answer `true` — a background, an underline, a strike — brought the
+    // identical mark back, while **bold**, which is not in that function's
+    // `VISIBLE_SPACE_ATTRS` list, left it invisible. That difference *was* the defect: the
+    // list decided "nothing here" from `ch`, `bg` and five flags and never consulted the
+    // marks, so `GridSource::cell` returned `None` for the bold case alone.
+    //
+    // All four now read `true`, and the row below is the one that moved. Kept as four cases
+    // rather than collapsed into one, because a fix that re-introduced any attribute
+    // dependence here would show up as three greens and a red exactly as it did before.
     for (name, bytes, visible) in [
         ("a background", "\u{1b}[41m \u{301}\u{1b}[0mX", true),
         ("an underline", "\u{1b}[4m \u{301}\u{1b}[0mX", true),
         ("a strike", "\u{1b}[9m \u{301}\u{1b}[0mX", true),
-        ("bold, which is not in VISIBLE_SPACE_ATTRS", "\u{1b}[1m \u{301}\u{1b}[0mX", false),
+        ("bold, which is not in VISIBLE_SPACE_ATTRS — the case R4c-02 was", "\u{1b}[1m \u{301}\u{1b}[0mX", true),
     ] {
         let row = trimmed(&our_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS))[0].clone();
         println!("B3/R4c-02 mechanism — space with {name}: {row:?}");
@@ -6392,7 +6469,7 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
         rio_differs.len(),
         rio_differs
     );
-    // **Measured: 5 of 76, and none of the five is rio independently witnessing our parser.**
+    // **Measured: 9 of 76, and none of the nine is rio independently witnessing our parser.**
     // Written as an exact list rather than a count, because the *kind* of each exception is what
     // the claim rests on and a bare number would let a new one slip in unexamined:
     //
@@ -6401,10 +6478,27 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
     // * `ESC # 8` is a **handler rio has and we do not** — matrix row **R5**, `NO` / `MISSING`,
     //   so it is a recorded capability gap and not a parser divergence;
     // * `HT` is a **rio storage quirk**: it writes a literal `\t` into the landed cell where we,
-    //   wezterm and qwertty all leave a blank, so it is visible in rio's dump and nowhere else.
+    //   wezterm and qwertty all leave a blank, so it is visible in rio's dump and nowhere else;
+    // * **four are `R4c-01`, added by session R3e, and they are the one kind that runs the other
+    //   way**: rio still honours a surplus parameter on a fixed-arity final because that is what
+    //   vte's 32-parameter rule leaves it doing, and we no longer do. It is still not rio
+    //   witnessing our parser — it is rio holding the reading we left, which is the same fact
+    //   about shared ancestry seen from the far side. `SEM-C:1172`'s claim is unchanged in
+    //   substance and its arithmetic is not: 71 of 76 rather than 71 of 71.
     //
-    // This list is what corrected the first draft of `ADDENDUM.md` §3.3, which said three.
-    let expected = ["\tX", "\\e#8", "a\u{fffd}\u{fffd}b", "a\u{fffd}\u{fffd}\u{fffd}b", "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}b"];
+    // The five-entry version of this list is what corrected the first draft of `ADDENDUM.md`
+    // §3.3, which said three.
+    let expected = [
+        "\tX",
+        "\\e#8",
+        "\\e[3;5;1H",
+        "\\e[5;1G",
+        "abcde\\e[1;1H\\e[2;1@",
+        "abcde\\e[1;3H\\e[0;1K",
+        "a\u{fffd}\u{fffd}b",
+        "a\u{fffd}\u{fffd}\u{fffd}b",
+        "a\u{fffd}\u{fffd}\u{fffd}\u{fffd}b",
+    ];
     assert_eq!(
         rio_differs, expected,
         "the parser-surface premise has moved: rio leaves our answer on a case not in the list \
@@ -6413,10 +6507,1524 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
     );
 
     // The other half of the control: the container is not simply reporting "everything agrees".
-    // Both independent lineages leave our answer on the two defects this session filed.
-    for (row, bytes) in [("R4c-01", &b"\x1b[3;5;1H"[..])] {
-        let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
+    // It read `R4c-01` until session R3e fixed that row, at which point a control resting on a
+    // live defect stopped working — the reason a control is picked for what it *measures* and
+    // not for what is convenient. `ESC # 8` replaces it: a handler rio, wezterm and qwertty all
+    // have and we do not (matrix row **R5**, `NO`/`MISSING`), so the reader still has to be
+    // able to say "ours alone" for this test to mean anything.
+    for (row, bytes) in [("R5/DECALN", &b"\x1b#8"[..])] {
+        let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
+        seen.report(&format!("parser-corpus control {row}"));
         assert!(seen.ours_alone(Surface::Parser), "{row}: the corpus reader cannot see a conviction");
-        assert_eq!(seen.rio, seen.mt, "{row}: rio is on our side of it, which is the whole point");
+        assert_ne!(seen.rio, seen.mt, "{row}: rio agrees with us, so this is not a conviction at all");
+    }
+}
+
+// ================================================= H. modes · J. OSC ===
+// Session **R4d**, Pass 2 completion for groups H and J. Appended past the end for the
+// reason R4c's section states: inserting these where they belong topically would shift
+// every anchor another row cites, and appending shifts nothing.
+
+// ------------------------------------------ the mode bit, as each engine models it ---
+
+/// One mode's bit in one engine's model.
+///
+/// **`Unmodelled` is not `Is(false)`** and the distinction is the whole reason this type
+/// exists rather than a bare `bool`. `oracle.rs`'s mode gate already measured what happens
+/// without it: an engine that answers a constant "reset" is indistinguishable from one that
+/// tracks the mode and finds it reset, and the consensus rule convicts on the coincidence.
+/// Nine of twenty private modes are in that state for at least one witness there — the
+/// `deaf_modes` list — and three of them are R4d's rows.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum Bit {
+    /// The engine models this mode and its model holds this value.
+    Is(bool),
+    /// The engine has no such mode. A capability fact, never an answer, and never equal to
+    /// `Is(false)`.
+    Unmodelled,
+    /// The engine answered, and answered the **same thing after `h` as after `l`**. Its
+    /// reply is a constant, not a reading, and a constant cannot witness anything.
+    ///
+    /// **This is the variant `Unmodelled` alone would have missed, and it was measured
+    /// rather than anticipated.** wezterm answers `?2026` from a hard-coded `false` with a
+    /// source comment saying so — status `2`, not status `0` — so it presents as an engine
+    /// that models the mode and holds it reset. Counting it left `?2026` looking like two
+    /// modelling lineages when it has one. Same shape as `R4b-05`'s `?12`, which is the row
+    /// that wants this made general; here it is applied to one axis, which is what that
+    /// row's own "narrow fix" note asks a session to do until it lands.
+    Pinned,
+}
+
+/// One mode read five ways, each engine asked in the **one vocabulary it has**.
+///
+/// **The mixing is deliberate and it is what un-deafens three of this session's rows.**
+/// `oracle.rs`'s gate asks every engine by `DECRQM`, which is right for "what does a program
+/// that probes get told" and wrong for "does the engine model the mode at all": rio carries
+/// `APP_KEYPAD` in its mode word and never reports it, so `?66` reads as a mode rio does not
+/// have. Reading the *field* where an engine exposes one and the *reply* where it does not is
+/// the shape `alternate_scroll_defaults_on_in_every_engine_that_models_it` already uses in
+/// `oracle.rs`, and its doc comment defends it: each default comes off a constructed engine
+/// rather than off a quoted source line.
+///
+/// Who is read how, and why:
+///
+/// | engine | read | why |
+/// | --- | --- | --- |
+/// | `mt` | `DECRQM` | the program-visible answer, and the half the H rows are actually about |
+/// | `rio` | `Crosswords::mode()` bitflags | its `DECRQM` arm reports a strict subset of what it models |
+/// | `wez` | `DECRQM` | `wezterm-term` exposes no public mode accessor; the reply is the only reading there is |
+/// | `qw` | `modes.get()` | ghostty's mode table, ported |
+/// | `gh` | `Terminal::mode()` | ghostty's own, through the C ABI |
+///
+/// `gh: None` means **not witnessed here** — the crate was built without `--features
+/// ghostty` — and is never read as agreement, the rule `Three` and `Four` already obey.
+#[derive(Debug)]
+struct ModeBits {
+    mt: Bit,
+    rio: Bit,
+    wez: Bit,
+    qw: Bit,
+    gh: Option<Bit>,
+}
+
+impl ModeBits {
+    fn report(&self, label: &str) {
+        println!(
+            "{label}: mt {:?} · rio {:?} · wez {:?} · qw {:?} · gh {:?}",
+            self.mt, self.rio, self.wez, self.qw, self.gh
+        );
+    }
+
+    /// The ghostty lineage's vote: one entry when its two readers agree (or when only
+    /// `qwertty` is present), **both** when they split — `Lineages::ghostty_family`'s rule,
+    /// for the same reason. A split lineage cannot support a consensus.
+    fn ghostty_family(&self) -> Vec<Bit> {
+        match self.gh {
+            Some(g) if g != self.qw => vec![self.qw, g],
+            _ => vec![self.qw],
+        }
+    }
+
+    /// Every witness reading, in lineage order. rio **is** a witness here: group H is engine
+    /// state, not vte's ground dispatch, so `SEM-C:1172`'s parser-layer exclusion does not
+    /// reach it.
+    fn witnesses(&self) -> Vec<Bit> {
+        let mut w = vec![self.rio, self.wez];
+        w.extend(self.ghostty_family());
+        w
+    }
+
+    /// The witnesses that actually **witness** the mode — the only ones whose agreement can
+    /// mean anything. `R4b-05`'s narrow fix, applied per axis: a witness pinned to one answer,
+    /// whether because it has no such mode or because it answers a constant, is not a witness,
+    /// and counting it is how `?12` left a dead setter green for the length of a session.
+    fn modelling_witnesses(&self) -> Vec<bool> {
+        self.witnesses()
+            .into_iter()
+            .filter_map(|b| match b {
+                Bit::Is(v) => Some(v),
+                Bit::Unmodelled | Bit::Pinned => None,
+            })
+            .collect()
+    }
+
+    /// How many **independent lineages** model this mode. `qwertty` and `libghostty` are one
+    /// architecture and vote once (`MATRIX:28-37`), so three readers can be two lineages.
+    fn modelling_lineages(&self) -> usize {
+        let live = |b: Bit| matches!(b, Bit::Is(_));
+        usize::from(live(self.rio))
+            + usize::from(live(self.wez))
+            + usize::from(self.ghostty_family().into_iter().any(live))
+    }
+
+    /// The witnesses that can see this axis at all, named — so a row with one witness can
+    /// say which one in its own assertion message rather than in a comment.
+    fn witnessing_lineages(&self) -> Vec<&'static str> {
+        let live = |b: Bit| matches!(b, Bit::Is(_));
+        let mut out = Vec::new();
+        if live(self.rio) {
+            out.push("rio");
+        }
+        if live(self.wez) {
+            out.push("wez");
+        }
+        if self.ghostty_family().into_iter().any(live) {
+            out.push("ghostty");
+        }
+        out
+    }
+
+    /// The consensus rule, restricted to the witnesses that model the mode, and **refusing
+    /// to speak below two independent lineages**. Returns `None` where no verdict can form —
+    /// which the caller must handle, rather than reading a quiet `false` as acquittal.
+    fn ours_alone(&self) -> Option<bool> {
+        if self.modelling_lineages() < 2 {
+            return None;
+        }
+        let w = self.modelling_witnesses();
+        let first = *w.first()?;
+        Some(w.iter().all(|v| *v == first) && self.mt != Bit::Is(first))
+    }
+
+    /// Everything that models the mode agrees, us included.
+    fn unanimous(&self) -> Option<bool> {
+        if self.modelling_lineages() < 2 {
+            return None;
+        }
+        let w = self.modelling_witnesses();
+        let first = *w.first()?;
+        Some(w.iter().all(|v| *v == first) && self.mt == Bit::Is(first))
+    }
+}
+
+/// The mode named in every vocabulary at once.
+///
+/// `qw` and `gh` are looked up **from the number, by the engine** — `modes::mode_from_int`
+/// and `Mode::new` + `Terminal::mode`'s own error — so "this engine has no such mode" is the
+/// engine's answer, not this file's opinion. `rio` is the one hand mapping: its mode word is
+/// a `bitflags!` block with no lookup by number, so the association is a reading of
+/// `rio-vt-0.5.24/src/crosswords/mod.rs:73-113`. That block is a complete list of what rio
+/// models, which is what makes a `None` here sound; the control below proves every `Some`
+/// actually flips.
+struct ModeRef {
+    number: u16,
+    private: bool,
+    rio: Option<rio_vt::crosswords::Mode>,
+}
+
+const M_DECCKM: ModeRef =
+    ModeRef { number: 1, private: true, rio: Some(rio_vt::crosswords::Mode::APP_CURSOR) };
+const M_DECNKM: ModeRef =
+    ModeRef { number: 66, private: true, rio: Some(rio_vt::crosswords::Mode::APP_KEYPAD) };
+const M_FOCUS: ModeRef =
+    ModeRef { number: 1004, private: true, rio: Some(rio_vt::crosswords::Mode::FOCUS_IN_OUT) };
+const M_ALT_SCROLL: ModeRef =
+    ModeRef { number: 1007, private: true, rio: Some(rio_vt::crosswords::Mode::ALTERNATE_SCROLL) };
+const M_PASTE: ModeRef =
+    ModeRef { number: 2004, private: true, rio: Some(rio_vt::crosswords::Mode::BRACKETED_PASTE) };
+/// `?2026` has **no bit in rio's mode word at all** — the `bitflags!` block runs
+/// `SHOW_CURSOR`..`GRAPHEME_CLUSTER` and synchronised output is not in it. That is why
+/// `oracle.rs`'s gate files 2026 as a mode with no live witness, and it is a fact about rio
+/// rather than about the reader.
+const M_SYNC: ModeRef = ModeRef { number: 2026, private: true, rio: None };
+const M_LNM: ModeRef =
+    ModeRef { number: 20, private: false, rio: Some(rio_vt::crosswords::Mode::LINE_FEED_NEW_LINE) };
+
+/// What one `DECRQM` answer means as a model bit. `Silent` and `Malformed` are **not**
+/// folded into `Unmodelled`: an engine that says nothing is an instrument failure or a hung
+/// client, and turning it into a quiet capability fact is METHOD §6's `0 vs 0` exactly.
+fn bit_of(answer: ModeAnswer, who: &str, at: &str) -> Bit {
+    match answer {
+        ModeAnswer::Set => Bit::Is(true),
+        ModeAnswer::Reset => Bit::Is(false),
+        ModeAnswer::Unrecognized => Bit::Unmodelled,
+        ModeAnswer::Silent => panic!("{who} said nothing at all to DECRQM {at} — a program that probes and waits hangs, and this reader must not record it as a capability"),
+        ModeAnswer::Malformed => panic!("{who}'s answer to DECRQM {at} is not a DECRPM — the reader is misparsing, not measuring"),
+    }
+}
+
+fn qw_mode_bit(term: &qwertty_term_vt::terminal::Terminal, m: &ModeRef) -> Bit {
+    match qwertty_term_vt::modes::mode_from_int(m.number, !m.private) {
+        Some(mode) => Bit::Is(term.modes.get(mode)),
+        None => Bit::Unmodelled,
+    }
+}
+
+fn gh_mode_bit(bytes: &[u8], m: &ModeRef) -> Option<Bit> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = (bytes, m);
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        use libghostty_vt::terminal::{Mode, ModeKind};
+        let term = gh_term(SWEEP_COLS, SWEEP_ROWS, bytes);
+        let kind = if m.private { ModeKind::Dec } else { ModeKind::Ansi };
+        Some(match term.mode(Mode::new(m.number, kind)) {
+            Ok(value) => Bit::Is(value),
+            // libghostty's own refusal: the mode is not in its table.
+            Err(_) => Bit::Unmodelled,
+        })
+    }
+}
+
+/// One mode, after `setup`, on every engine that can be asked.
+fn mode_bits(m: &ModeRef, setup: &[u8]) -> ModeBits {
+    let at = format!("{}{}", if m.private { "?" } else { "" }, m.number);
+    let query = format!("\x1b[{}{}$p", if m.private { "?" } else { "" }, m.number);
+    let mut asked = setup.to_vec();
+    asked.extend_from_slice(query.as_bytes());
+
+    let mt = bit_of(parse_mode_answer(&our_reply(&asked), m.number, m.private), "mt-core", &at);
+    let wez = bit_of(parse_mode_answer(&wez_reply(&asked), m.number, m.private), "wezterm", &at);
+
+    let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, setup);
+    let rio = match m.rio {
+        Some(flag) => Bit::Is(rio.mode().contains(flag)),
+        None => Bit::Unmodelled,
+    };
+
+    let mut qw = qw_stream(SWEEP_COLS, SWEEP_ROWS);
+    qw.feed(setup);
+    let qw = qw_mode_bit(&qw.handler.terminal, m);
+
+    ModeBits { mt, rio, wez, qw, gh: gh_mode_bit(setup, m) }
+}
+
+/// **Positive control for the mode-bit reader — METHOD §6.** Every engine that models a mode
+/// must be seen saying *both* things about it, or a reader stuck at one value is
+/// indistinguishable from agreement. `?25` is the mode `oracle.rs`'s own control uses,
+/// because it certainly flips on all four.
+#[test]
+fn control_the_mode_bit_reader_sees_a_flip_on_every_engine_that_models_it() {
+    const M_VISIBLE: ModeRef =
+        ModeRef { number: 25, private: true, rio: Some(rio_vt::crosswords::Mode::SHOW_CURSOR) };
+    let on = mode_bits(&M_VISIBLE, b"\x1b[?25h");
+    let off = mode_bits(&M_VISIBLE, b"\x1b[?25l");
+    on.report("control ?25h");
+    off.report("control ?25l");
+    for (who, a, b) in [
+        ("mt", on.mt, off.mt),
+        ("rio", on.rio, off.rio),
+        ("wez", on.wez, off.wez),
+        ("qw", on.qw, off.qw),
+    ] {
+        assert_eq!(a, Bit::Is(true), "{who} did not read ?25 as set");
+        assert_eq!(b, Bit::Is(false), "{who} did not read ?25 as reset");
+    }
+    if let (Some(a), Some(b)) = (on.gh, off.gh) {
+        assert_eq!(a, Bit::Is(true), "gh did not read ?25 as set");
+        assert_eq!(b, Bit::Is(false), "gh did not read ?25 as reset");
+    }
+    assert_eq!(on.modelling_lineages(), 3, "?25 must be modelled by all three witness lineages");
+    assert_eq!(on.unanimous(), Some(true), "?25 set must be unanimous");
+}
+
+/// **The other half of the same control, and the one that matters more here.**
+///
+/// [`Bit`] has three states and a reader that could only ever reach one of them would put
+/// this whole axis back where `oracle.rs`'s deaf gate left it. So each of the three is
+/// demanded on a case whose cause is established independently, and each cause is different:
+///
+/// * `Is` — rio and the ghostty lineage on `?1007`.
+/// * `Unmodelled` — wezterm on `?1007`, whose `DecPrivateModeCode` has no 1007 at all
+///   (`MATRIX:283`), and rio on `?2026`, absent from its mode word.
+/// * `Pinned` — wezterm on `?2026`, which answers status `2` unconditionally from a
+///   hard-coded `false`. **This is the state the first version of this control could not
+///   see**: it asserted against `mode_bits`, where no `h`/`l` pair exists, so wezterm's
+///   constant read as `Is(false)` and the mode presented as two modelling lineages. The
+///   pin is computed in `mode_axis` and the control has to be taken there.
+///
+/// And the rule must **decline** rather than acquit when it is left with one lineage.
+#[test]
+fn control_the_mode_bit_reader_says_unmodelled_only_where_the_engine_says_so() {
+    // `?1007`: present on two lineages, absent from wezterm's table entirely.
+    let scroll = mode_axis(&M_ALT_SCROLL);
+    scroll.report("control ?1007");
+    assert_eq!(scroll.default.wez, Bit::Unmodelled, "wezterm has started modelling ?1007");
+    assert_eq!(scroll.after_h.rio, Bit::Is(true), "rio models ?1007 — the reader lost it");
+    assert_eq!(scroll.after_h.qw, Bit::Is(true), "qwertty models ?1007 — the reader lost it");
+    assert_eq!(scroll.default.modelling_lineages(), 2, "?1007 has two modelling lineages");
+
+    // `?2026`: two silences from two different causes, and only one of them is an absence.
+    let sync = mode_axis(&M_SYNC);
+    sync.report("control ?2026");
+    assert_eq!(sync.after_h.rio, Bit::Unmodelled, "rio has grown a ?2026 bit");
+    assert_eq!(
+        sync.after_h.wez,
+        Bit::Pinned,
+        "wezterm's ?2026 used to be a constant — the pin pass must mark it, or a hard-coded \
+         `false` counts as a witness"
+    );
+
+    // All three states reached, on live bytes, in one run.
+    let seen = [scroll.after_h.rio, scroll.default.wez, sync.after_h.wez];
+    assert!(seen.contains(&Bit::Is(true)), "the reader never said `Is`");
+    assert!(seen.contains(&Bit::Unmodelled), "the reader never said `Unmodelled`");
+    assert!(seen.contains(&Bit::Pinned), "the reader never said `Pinned`");
+
+    // And the rule declines rather than acquitting: one lineage left, no verdict.
+    assert_eq!(
+        sync.after_h.modelling_lineages(),
+        1,
+        "?2026 is modelled by exactly one witnessing lineage — ghostty's"
+    );
+    assert_eq!(
+        sync.after_h.ours_alone(),
+        None,
+        "with one modelling lineage the consensus rule must return no verdict, not `false` — \
+         a quiet `false` reads as an acquittal and is R4b-05's failure exactly"
+    );
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_the_h_group_mode_bits() {
+    for (name, m) in [
+        ("H1 ?1 DECCKM", &M_DECCKM),
+        ("H3 ?66 DECNKM", &M_DECNKM),
+        ("H5 ?1004 focus", &M_FOCUS),
+        ("H6 ?1007 alt-scroll", &M_ALT_SCROLL),
+        ("H4 ?2004 paste", &M_PASTE),
+        ("H7 ?2026 sync", &M_SYNC),
+        ("H8 20 LNM", &M_LNM),
+    ] {
+        let axis = mode_axis(m);
+        axis.report(name);
+        println!(
+            "      witnessing lineages {:?} · ours_alone(h) {:?} · unanimous(h) {:?}",
+            axis.after_h.witnessing_lineages(),
+            axis.after_h.ours_alone(),
+            axis.after_h.unanimous()
+        );
+    }
+}
+
+/// The three readings `oracle.rs`'s mode gate takes — default, after `h`, after `l` — with
+/// the third doing the work the first two cannot.
+///
+/// **An engine whose answer after `h` equals its answer after `l` is not reporting this
+/// mode's state; it is answering a constant.** That engine is marked [`Bit::Pinned`] in all
+/// three readings, so no later comparison can mistake its constant for agreement. Without
+/// the pass, `?2026` presents as two modelling lineages and has one.
+///
+/// **The pass applies to the `mt` slot too, and that turns out to be the useful half.**
+/// Measured, with `66 => {}` and `2026 => {}` injected over `term.rs:2257` and `:2270`: our
+/// own slot reads `Pinned` and the consensus rule answers `None` on both rows — *no verdict
+/// at all*, which is `R4b-05`'s blind spot reproduced exactly. What reddens is
+/// `assert_tracks_and_agrees`'s `mt == Is(true)`, because `Pinned != Is(true)`. So a dead
+/// setter on a one-witness mode is caught by **our own reader answering a constant**, not by
+/// the comparison — and that detector needs no witness at all.
+struct ModeAxis {
+    default: ModeBits,
+    after_h: ModeBits,
+    after_l: ModeBits,
+}
+
+fn mode_axis(m: &ModeRef) -> ModeAxis {
+    let p = if m.private { "?" } else { "" };
+    mode_axis_spelled(
+        m,
+        format!("\x1b[{p}{}h", m.number).as_bytes(),
+        format!("\x1b[{p}{}l", m.number).as_bytes(),
+    )
+}
+
+/// The same axis reached through a **different spelling** of the same mode — `ESC =` / `ESC >`
+/// against `?66h` / `?66l`. H3's whole claim is that the two spellings cannot drift, and it
+/// cannot be graded without asking the engines both ways.
+fn mode_axis_spelled(m: &ModeRef, set: &[u8], reset: &[u8]) -> ModeAxis {
+    let d = mode_bits(m, b"");
+    let h = mode_bits(m, set);
+    let l = mode_bits(m, reset);
+
+    let pin = |a: Bit, b: Bit, v: Bit| if a == b && a != Bit::Unmodelled { Bit::Pinned } else { v };
+    // Snapshot the two states the pin is computed from, so the three readings can be rewritten
+    // without borrowing the values being rewritten.
+    let (pmt, prio, pwez, pqw, pgh) = (h.mt, h.rio, h.wez, h.qw, h.gh);
+    let (qmt, qrio, qwez, qqw, qgh) = (l.mt, l.rio, l.wez, l.qw, l.gh);
+    let apply = |x: ModeBits| ModeBits {
+        mt: pin(pmt, qmt, x.mt),
+        rio: pin(prio, qrio, x.rio),
+        wez: pin(pwez, qwez, x.wez),
+        qw: pin(pqw, qqw, x.qw),
+        gh: match (pgh, qgh, x.gh) {
+            (Some(a), Some(b), Some(v)) => Some(pin(a, b, v)),
+            (_, _, v) => v,
+        },
+    };
+    ModeAxis { default: apply(d), after_h: apply(h), after_l: apply(l) }
+}
+
+impl ModeAxis {
+    fn report(&self, label: &str) {
+        self.default.report(&format!("{label} default"));
+        self.after_h.report(&format!("{label} after h"));
+        self.after_l.report(&format!("{label} after l"));
+    }
+
+    /// **The detector that needs no witness at all.** Our own reader answering the same thing
+    /// after `h` as after `l` means the setter is doing nothing — and that is visible in the
+    /// subject's own answer, without any oracle, at one witness or none. Asserted first and
+    /// separately so the `failures:` message names the cause rather than a downstream
+    /// symptom: without it a dead setter reddens whichever equality happens to be checked
+    /// first, with a message about the wrong thing. `R4d-03` is this line.
+    fn assert_our_reader_is_not_stuck(&self, row: &str) {
+        assert_ne!(
+            self.after_h.mt,
+            Bit::Pinned,
+            "{row}: OUR OWN reader answers the same after `h` as after `l` — the setter is \
+             doing nothing. No witness is involved in noticing this"
+        );
+    }
+
+    /// The verdict this session grades an H row on: the mode tracks its own setter on our
+    /// side, every witnessing lineage agrees with us in all three states, and there were at
+    /// least `min_lineages` of them. Panics with the witness list when it cannot.
+    fn assert_tracks_and_agrees(&self, row: &str, min_lineages: usize) {
+        self.assert_our_reader_is_not_stuck(row);
+        assert_eq!(self.after_h.mt, Bit::Is(true), "{row}: our own bit does not follow `h`");
+        assert_eq!(self.after_l.mt, Bit::Is(false), "{row}: our own bit does not follow `l`");
+        let names = self.after_h.witnessing_lineages();
+        assert!(
+            names.len() >= min_lineages,
+            "{row}: only {} witnessing lineage(s) — {names:?}. The row's confidence rests on \
+             this number, so a drop below it is a change in what the verdict means, not a \
+             failure of the code under test",
+            names.len()
+        );
+        for (case, bits) in
+            [("default", &self.default), ("after h", &self.after_h), ("after l", &self.after_l)]
+        {
+            assert_eq!(
+                bits.ours_alone(),
+                Some(false),
+                "{row}, {case}: every witnessing lineage ({names:?}) holds an answer that is \
+                 not ours — {bits:?}"
+            );
+        }
+    }
+}
+
+/// **H1 — DECCKM `?1`.** Three witnessing lineages, unanimous in all three states.
+///
+/// The row's `Why` is *"consumed by the key encoder"*, and the encoder half is graded by
+/// `h1_h6_the_arrows_deccm_selects_are_the_ones_wezterm_sends` below: the bit is what
+/// `mt-core` owns, the encoding is what reads it.
+#[test]
+fn h1_deccm_tracks_its_setter_on_every_lineage() {
+    let axis = mode_axis(&M_DECCKM);
+    axis.report("H1 ?1 DECCKM");
+    axis.assert_tracks_and_agrees("H1 ?1 DECCKM", 3);
+    assert_eq!(axis.default.mt, Bit::Is(false), "H1: DECCKM defaults reset");
+}
+
+/// **H4 — bracketed paste `?2004`.** Three witnessing lineages, unanimous.
+///
+/// **Only the bit is graded here, and the reason is a crate boundary, not an omission.** The
+/// row's `Why` reads *"Mode bit + encoder wrapping"*; the wrapping lives in
+/// `mt-shell/src/keys.rs:391` (`encode_paste`), and `mt-shell` depends on `objc2-app-kit`, so
+/// adding it to this crate's dev-dependencies would drag AppKit into a headless differential
+/// suite. The half `mt-core` owns is measured; the half it does not is named, not assumed.
+#[test]
+fn h4_bracketed_paste_tracks_its_setter_on_every_lineage() {
+    let axis = mode_axis(&M_PASTE);
+    axis.report("H4 ?2004 bracketed paste");
+    axis.assert_tracks_and_agrees("H4 ?2004", 3);
+    assert_eq!(axis.default.mt, Bit::Is(false), "H4: bracketed paste defaults off");
+}
+
+/// **H5 — focus reporting `?1004`.** Three witnessing lineages on the bit, and — unusually
+/// for group H — the *consumer* is inside `mt-core`, so the bytes are graded too. See
+/// `h5_the_focus_report_bytes_agree_with_both_encoders`.
+#[test]
+fn h5_focus_reporting_tracks_its_setter_on_every_lineage() {
+    let axis = mode_axis(&M_FOCUS);
+    axis.report("H5 ?1004 focus events");
+    axis.assert_tracks_and_agrees("H5 ?1004", 3);
+    assert_eq!(axis.default.mt, Bit::Is(false), "H5: focus reporting defaults off");
+}
+
+/// **H8 — LNM, `CSI 20 h`, the ANSI form with no `?`.** Three witnessing lineages on the bit.
+///
+/// The output half — a line feed also returning the carriage — is graded on the grid by
+/// `h8_lnm_makes_a_line_feed_return_the_carriage_on_every_lineage`, which is the one H row
+/// whose behaviour four engines can be compared on directly.
+#[test]
+fn h8_lnm_tracks_its_setter_on_every_lineage() {
+    let axis = mode_axis(&M_LNM);
+    axis.report("H8 20 LNM");
+    axis.assert_tracks_and_agrees("H8 20 LNM", 3);
+    assert_eq!(axis.default.mt, Bit::Is(false), "H8: LNM defaults reset");
+}
+
+/// **H8's observable, on the grid — and the one place group H convicts an engine.**
+///
+/// With LNM set a bare `LF` must return the carriage as well. **rio tracks the bit and never
+/// applies it on that path**, which is a defect of rio's, measured here and then confirmed
+/// against its own source: `performer/handler.rs:1010` routes `C0::LF | C0::VT | C0::FF` to
+/// `linefeed()`, and it is `newline()` — reachable only from `NEL` — that carries the
+/// `if self.mode.contains(Mode::LINE_FEED_NEW_LINE)` arm (`crosswords/mod.rs:4006-4012`). So
+/// rio answers `DECRQM ?20` "set" and then behaves as if it were reset, which is worse for a
+/// program than not modelling the mode at all.
+///
+/// **REMEDIATION §1.9 does not arise and the reason is worth one line**: the rule is about a
+/// two-witness consensus convicting *us*. Here we hold the reading three lineages implement
+/// and one engine dissents alone, so there is no consensus against us to be a coincidence.
+#[test]
+fn h8_lnm_makes_a_line_feed_return_the_carriage_on_every_lineage_but_rio() {
+    // Reset: the second run starts under the first's tail, not at column 0.
+    let off = four_rows(b"\x1b[20labc\ndef", SWEEP_COLS, SWEEP_ROWS);
+    off.report("H8 LNM reset, `abc\\ndef`");
+    assert!(off.unanimous(), "H8: LNM reset must be unanimous — {off:?}");
+
+    // Set: the LF also returns the carriage, so `def` starts at column 0.
+    let on = four_rows(b"\x1b[20habc\ndef", SWEEP_COLS, SWEEP_ROWS);
+    on.report("H8 LNM set, `abc\\ndef`");
+    assert!(
+        !on.ours_alone(),
+        "H8: every witness holds an answer that is not ours on LNM — {on:?}"
+    );
+    assert_eq!(on.mt, on.wez, "H8: wezterm applies LNM to a bare LF and we must match it");
+    assert_eq!(on.mt, on.qw, "H8: the qwertty reading of LNM must match ours");
+    if let Some(gh) = on.gh.as_ref() {
+        assert_eq!(&on.mt, gh, "H8: libghostty's LNM reading must match ours");
+    }
+    assert_ne!(
+        on.mt, on.rio,
+        "H8: rio has started applying LNM to a bare LF — the divergence this row records is \
+         gone, and the verdict's witness count changes with it"
+    );
+
+    // Where rio's own boundary is, measured rather than deduced from the source: `NEL` goes
+    // through `newline()`, which does consult the flag, so rio applies LNM there and only
+    // there. Naming the boundary is what makes this a characterisation of rio's dispatch
+    // rather than a bare "rio differs".
+    let nel = four_rows(b"\x1b[20habc\x1bEdef", SWEEP_COLS, SWEEP_ROWS);
+    nel.report("H8 LNM set, `abc\\x1bEdef` (NEL)");
+    assert!(
+        nel.unanimous(),
+        "H8: `NEL` under LNM must be unanimous — it is the path rio's `newline()` reaches"
+    );
+
+    // The control this pair needs: the two states must not read alike, or the probe would
+    // be asserting unanimity over a mode nothing applied.
+    assert_ne!(
+        off.mt, on.mt,
+        "H8: the grid reads the same with LNM set and reset — the probe is measuring nothing"
+    );
+}
+
+/// **H3 — DECNKM `?66` and DECKPAM/DECKPNM (`ESC =` / `ESC >`).**
+///
+/// The row's claim is *"one bit, two spellings, so they cannot drift"* (`MATRIX:280`), and it
+/// cannot be graded without asking both ways. Both are asked, and the two spellings agree on
+/// our side in every state.
+///
+/// **The witness count is one, and it is not the usual reason.** wezterm reports
+/// `Unrecognized` — it has no `?66`. rio is worse than absent: it carries `APP_KEYPAD` in its
+/// mode word and reaches it **only** through `ESC =` / `ESC >`, so `?66h` moves nothing and
+/// rio's reading is a constant — [`Bit::Pinned`], not [`Bit::Unmodelled`]. That leaves the
+/// ghostty lineage as the sole witness of the `?66` spelling, and it is compared **by name**
+/// below rather than through a consensus rule that cannot form. This is the discipline
+/// `R4b-05` asks for until the general fix lands.
+#[test]
+fn h3_decnkm_and_deckpam_are_one_bit_under_two_spellings() {
+    let csi = mode_axis(&M_DECNKM);
+    csi.report("H3 ?66 (DECNKM)");
+    csi.assert_our_reader_is_not_stuck("H3 ?66");
+    let esc = mode_axis_spelled(&M_DECNKM, b"\x1b=", b"\x1b>");
+    esc.report("H3 ESC = / ESC > (DECKPAM/DECKPNM)");
+
+    // Ours: the two spellings are the same bit, in every state.
+    for (case, a, b) in [
+        ("default", csi.default.mt, esc.default.mt),
+        ("set", csi.after_h.mt, esc.after_h.mt),
+        ("reset", csi.after_l.mt, esc.after_l.mt),
+    ] {
+        assert_eq!(a, b, "H3 {case}: our two spellings of the keypad bit have drifted apart");
+    }
+    assert_eq!(csi.default.mt, Bit::Is(false), "H3: application keypad defaults off");
+    assert_eq!(csi.after_h.mt, Bit::Is(true), "H3: `?66h` must set our bit");
+    assert_eq!(csi.after_l.mt, Bit::Is(false), "H3: `?66l` must reset our bit");
+
+    // The `?66` spelling has exactly one witnessing lineage. Pinned by name, because a
+    // *widening* here — wezterm growing a `?66`, rio wiring it — changes what the verdict
+    // below is worth, and must be noticed rather than silently absorbed.
+    assert_eq!(
+        csi.after_h.witnessing_lineages(),
+        vec!["ghostty"],
+        "H3: the `?66` spelling's witness set has changed"
+    );
+    assert_eq!(csi.after_h.wez, Bit::Unmodelled, "H3: wezterm has grown a `?66`");
+    assert_eq!(
+        csi.after_h.rio, Bit::Pinned,
+        "H3: rio's `?66` used to move nothing — if it now does, rio has become a second witness"
+    );
+
+    // Compared by name against the one witness, in both states.
+    assert_eq!(csi.after_h.qw, Bit::Is(true), "H3: qwertty (ghostty's table) on `?66h`");
+    assert_eq!(csi.after_l.qw, Bit::Is(false), "H3: qwertty on `?66l`");
+    if let Some(gh) = csi.after_h.gh {
+        assert_eq!(gh, Bit::Is(true), "H3: libghostty on `?66h`");
+    }
+
+    // The other spelling is witnessed by two lineages, and rio joins there — which is the
+    // measurement that turns "rio does not model the keypad" into "rio implements one of the
+    // two spellings". The distinction is the row's whole subject.
+    assert_eq!(esc.after_h.rio, Bit::Is(true), "H3: rio must reach APP_KEYPAD through `ESC =`");
+    assert_eq!(esc.after_l.rio, Bit::Is(false), "H3: rio must clear APP_KEYPAD on `ESC >`");
+    assert!(
+        esc.after_h.witnessing_lineages().len() >= 2,
+        "H3: the `ESC =` spelling should have at least two witnessing lineages, got {:?}",
+        esc.after_h.witnessing_lineages()
+    );
+    assert_eq!(esc.after_h.ours_alone(), Some(false), "H3: `ESC =` — {:?}", esc.after_h);
+    assert_eq!(esc.after_l.ours_alone(), Some(false), "H3: `ESC >` — {:?}", esc.after_l);
+}
+
+/// **H6 — alternate scroll `?1007`, whose whole content is its default.**
+///
+/// `oracle.rs` already carries `alternate_scroll_defaults_on_in_every_engine_that_models_it`,
+/// which reads rio through DECRQM and alacritty and qwertty off their mode words. This is the
+/// same question with **libghostty's own answer** added — the engine `MATRIX:283` reads as a
+/// capability — and with the `h`/`l` transitions the other test does not take.
+///
+/// wezterm is `Unmodelled` here and that is a fact about wezterm: `DecPrivateModeCode` has no
+/// 1007 at all, so its wheel handling never passes through the VT layer.
+#[test]
+fn h6_alternate_scroll_defaults_on_and_tracks_its_setter() {
+    let axis = mode_axis(&M_ALT_SCROLL);
+    axis.report("H6 ?1007 alternate scroll");
+
+    // The default is the row's claim, and it is what a pager depends on: `less` enters the
+    // alternate screen and never sends `?1007h`.
+    assert_eq!(axis.default.mt, Bit::Is(true), "H6: `?1007` must default **on**");
+    assert_eq!(axis.default.ours_alone(), Some(false), "H6 default — {:?}", axis.default);
+    assert_eq!(
+        axis.default.unanimous(),
+        Some(true),
+        "H6: every engine that models `?1007` must default it on — {:?}",
+        axis.default
+    );
+    axis.assert_tracks_and_agrees("H6 ?1007", 2);
+    assert_eq!(axis.after_h.wez, Bit::Unmodelled, "H6: wezterm has grown a `?1007`");
+}
+
+/// **H7 — synchronised output `?2026`, the row that is different by design rather than
+/// missing.**
+///
+/// MetalTerm sets a bit and the **renderer** withholds frames (`term.rs:927-931`, read once
+/// per frame); vte and rio buffer in the engine. Same observable to a program, different
+/// layer, and the layer is not charged as a divergence — the verdict is about the bit a
+/// program can probe, which is the only part of the mode that crosses the pty.
+///
+/// **One witnessing lineage, and both of the other two are quiet for different reasons.**
+/// rio has no 2026 bit in its mode word at all — [`Bit::Unmodelled`]. wezterm answers status
+/// `2` unconditionally, from a hard-coded `false` its source comments explain, so it presents
+/// as an engine that models the mode and holds it reset — [`Bit::Pinned`], and exactly the
+/// case METHOD §6 names: *"a witness answering a constant is indistinguishable from a witness
+/// that agrees"*. Without the pin pass this axis would have read as two modelling lineages.
+#[test]
+fn h7_synchronised_output_is_a_bit_a_program_can_probe_with_one_witness() {
+    let axis = mode_axis(&M_SYNC);
+    axis.report("H7 ?2026 synchronised output");
+    axis.assert_our_reader_is_not_stuck("H7 ?2026");
+
+    assert_eq!(axis.default.mt, Bit::Is(false), "H7: no block is open before one is asked for");
+    assert_eq!(axis.after_h.mt, Bit::Is(true), "H7: `?2026h` must open a block we report");
+    assert_eq!(axis.after_l.mt, Bit::Is(false), "H7: `?2026l` must close it");
+
+    // The witness set, pinned by name — the count is what the verdict's confidence rests on.
+    assert_eq!(
+        axis.after_h.witnessing_lineages(),
+        vec!["ghostty"],
+        "H7: the `?2026` witness set has changed"
+    );
+    assert_eq!(axis.after_h.rio, Bit::Unmodelled, "H7: rio has grown a `?2026` bit");
+    assert_eq!(
+        axis.after_h.wez, Bit::Pinned,
+        "H7: wezterm's `?2026` used to be a constant — if it now moves, it is a second witness"
+    );
+    assert_eq!(
+        axis.after_h.ours_alone(),
+        None,
+        "H7: with one witnessing lineage the rule must decline, not acquit"
+    );
+
+    // Compared by name against the one witness, in both states.
+    assert_eq!(axis.after_h.qw, Bit::Is(true), "H7: qwertty on `?2026h`");
+    assert_eq!(axis.after_l.qw, Bit::Is(false), "H7: qwertty on `?2026l`");
+    if let (Some(h), Some(l)) = (axis.after_h.gh, axis.after_l.gh) {
+        assert_eq!(h, Bit::Is(true), "H7: libghostty on `?2026h`");
+        assert_eq!(l, Bit::Is(false), "H7: libghostty on `?2026l`");
+    }
+
+    // **The half that is ours alone, asserted because nothing else can.** A block must not
+    // survive a reset: `end_synchronized_output` exists for the renderer's deadline, and RIS
+    // has to clear the bit too or DECRQM would tell the next program a block is still open.
+    let after_ris = mode_bits(&M_SYNC, b"\x1b[?2026h\x1bc");
+    after_ris.report("H7 ?2026 set, then RIS");
+    assert_eq!(after_ris.mt, Bit::Is(false), "H7: RIS must close an open synchronised block");
+}
+
+// ------------------------------------------------- the consumers of the H bits ---
+// The H rows' `Why` column names a consumer for every mode, and grading only the bit would
+// repeat R4c's finding (e): a row-level `FULL` mistaken for parameter-level parity. Two of
+// the seven consumers are inside `mt-core` and are graded here; the rest are not, and the
+// reason is a crate boundary named in each test rather than an omission.
+//
+// **rio and alacritty encode no input at all** — this file's own module doc says so — so the
+// consumer axis has at most two independent lineages, wezterm and ghostty, whatever the bit
+// axis had.
+
+/// What wezterm puts on the wire when the window's key status changes, with the mode already
+/// set. Same shape as `wez_mouse_after`: an empty answer is a real result (the mode is off),
+/// so the deadline is short rather than the five seconds `wez_reply` can afford.
+///
+/// **The terminal is driven into the opposite state first, and the positive control is what
+/// found out why.** `focus_changed` early-returns when the new state equals the old
+/// (`terminalstate/mod.rs:767-769`) and a fresh `Terminal` starts focused, so
+/// `focus_changed(true)` on it is a no-op and the first version of this reader returned
+/// nothing for "focus gained" — a harness artifact that would have been published as
+/// "wezterm does not report focus". Exactly the failure `wez_mouse_after`'s doc comment
+/// records one row over: a release wezterm drops because it never saw the press.
+fn wez_focus(modes: &[u8], focused: bool) -> Vec<u8> {
+    let replies = WezReplies::default();
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+    term.advance_bytes(modes);
+    // Establish the state the transition starts from, then take the mark past its bytes.
+    term.focus_changed(!focused);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mark = replies.0.lock().expect("sole other holder").len();
+    term.focus_changed(focused);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        {
+            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            if buf.len() > mark {
+                return buf[mark..].to_vec();
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Vec::new();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// ghostty's own focus encoder. **Not mode-gated** — `focus::Event::encode` spells the report
+/// and leaves the decision to the embedder — so it witnesses the *bytes* and not the
+/// gating, which is stated rather than left for a reader to infer.
+fn gh_focus_bytes(focused: bool) -> Option<Vec<u8>> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = focused;
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        let event = if focused {
+            libghostty_vt::focus::Event::Gained
+        } else {
+            libghostty_vt::focus::Event::Lost
+        };
+        let mut buf = [0u8; 32];
+        let n = event.encode(&mut buf).expect("ghostty focus encode");
+        Some(buf[..n].to_vec())
+    }
+}
+
+/// **Positive control for the focus readers.** Each must be seen producing bytes *and*
+/// producing none — a reader stuck at "sends nothing" would make every assertion below pass
+/// over an axis nobody measured, which is METHOD §6's `0 vs 0` on the input side.
+#[test]
+fn control_the_focus_readers_produce_bytes_and_can_also_be_silent() {
+    let mut ours = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    ours.advance(b"\x1b[?1004h", 0);
+    assert!(ours.state.focus_report(true).is_some(), "our focus reader produced nothing");
+
+    let mut off = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    assert!(off.state.focus_report(true).is_none(), "we report focus nobody asked for");
+    off.advance(b"\x1b[?1004h\x1b[?1004l", 0);
+    assert!(off.state.focus_report(true).is_none(), "`?1004l` did not silence us");
+
+    assert!(!wez_focus(b"\x1b[?1004h", true).is_empty(), "wezterm's focus reader is not wired");
+    assert!(wez_focus(b"", true).is_empty(), "wezterm reported focus with the mode off");
+
+    if let Some(gained) = gh_focus_bytes(true) {
+        assert!(!gained.is_empty(), "ghostty's focus encoder produced nothing");
+        assert_ne!(
+            Some(gained),
+            gh_focus_bytes(false),
+            "ghostty's focus encoder answers a constant — it cannot tell the two events apart"
+        );
+    }
+}
+
+/// **H5's consumer — the exact bytes, on every lineage that encodes input.**
+///
+/// `MATRIX:282` says *"Mode bit + `focus_report` emitting `CSI I`/`CSI O`"*. The bit is graded
+/// above; here the bytes are compared against wezterm's writer and ghostty's own encoder.
+/// Both are `mt-core`'s own constants (`term.rs:917-923`), so this is the rare group-H case
+/// where our consumer is inside the crate the oracle links.
+#[test]
+fn h5_the_focus_report_bytes_agree_with_both_encoders() {
+    let mut ours = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    ours.advance(b"\x1b[?1004h", 0);
+
+    for (focused, name) in [(true, "gained"), (false, "lost")] {
+        let mine = ours.state.focus_report(focused).expect("the mode is set").to_vec();
+        let wez = wez_focus(b"\x1b[?1004h", focused);
+        let gh = gh_focus_bytes(focused);
+        println!("H5 focus {name}: mt {} · wez {} · gh {:?}", show(&mine), show(&wez), gh.as_deref().map(show));
+        assert_eq!(mine, wez, "H5 {name}: our bytes differ from wezterm's");
+        if let Some(gh) = gh {
+            assert_eq!(mine, gh, "H5 {name}: our bytes differ from ghostty's");
+        }
+    }
+
+    // The gating, which the byte comparison cannot show: nothing goes out unasked. A shell at
+    // a prompt would *print* `^[[I` at the user, so this is the half with a user-visible cost.
+    let quiet = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    assert!(quiet.state.focus_report(true).is_none(), "H5: we report focus with the mode off");
+    assert!(wez_focus(b"", true).is_empty(), "H5: wezterm's gate has changed");
+}
+
+/// What wezterm puts on the wire for one key press, with the modes already set.
+fn wez_key(modes: &[u8], key: wezterm_term::KeyCode) -> Vec<u8> {
+    let replies = WezReplies::default();
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+    term.advance_bytes(modes);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mark = replies.0.lock().expect("sole other holder").len();
+    term.key_down(key, KeyModifiers::NONE).expect("wezterm rejected the key");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        {
+            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            if buf.len() > mark {
+                return buf[mark..].to_vec();
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Vec::new();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// ghostty's own key encoder, with the two application-mode options set explicitly rather
+/// than lifted off a terminal — the question is what each mode selects, so the input has to
+/// be the mode and not a terminal that was fed it.
+fn gh_key_up_arrow(cursor_application: bool) -> Option<Vec<u8>> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = cursor_application;
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        use libghostty_vt::key::{Action, Encoder, Event, Key};
+        let mut encoder = Encoder::new().expect("ghostty key encoder");
+        encoder.set_cursor_key_application(cursor_application);
+        let mut event = Event::new().expect("ghostty key event");
+        event.set_action(Action::Press).set_key(Key::ArrowUp);
+        let mut out = Vec::with_capacity(32);
+        encoder.encode_to_vec(&event, &mut out).expect("ghostty key encode");
+        Some(out)
+    }
+}
+
+/// **Positive control for the arrow encoders.** Each must be seen saying **both** spellings,
+/// or a reader stuck on one would make DECCKM's whole consumer axis vacuous.
+#[test]
+fn control_the_arrow_encoders_say_both_csi_and_ss3() {
+    let ours = |bytes: &[u8]| {
+        let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        t.advance(bytes, 0);
+        t.state.alternate_scroll_keys(true).map(<[u8]>::to_vec)
+    };
+    // `?1049h` puts the alternate screen up, which is one of `alternate_scroll_keys`'s three
+    // conditions; without it our reader answers `None` for every input.
+    let csi = ours(b"\x1b[?1049h").expect("our arrow encoder produced nothing on the alt screen");
+    let ss3 = ours(b"\x1b[?1049h\x1b[?1h").expect("our arrow encoder produced nothing under DECCKM");
+    assert_ne!(csi, ss3, "our arrow encoder answers a constant — DECCKM is not reaching it");
+
+    let w_csi = wez_key(b"", wezterm_term::KeyCode::UpArrow);
+    let w_ss3 = wez_key(b"\x1b[?1h", wezterm_term::KeyCode::UpArrow);
+    assert!(!w_csi.is_empty(), "wezterm's key encoder is not wired");
+    assert_ne!(w_csi, w_ss3, "wezterm's arrow encoder answers a constant");
+
+    if let (Some(a), Some(b)) = (gh_key_up_arrow(false), gh_key_up_arrow(true)) {
+        assert!(!a.is_empty(), "ghostty's key encoder produced nothing");
+        assert_ne!(a, b, "ghostty's arrow encoder answers a constant");
+    }
+}
+
+/// **H1's consumer, and H6's — DECCKM selects the arrow spelling, on every lineage that
+/// encodes input.**
+///
+/// `MATRIX:278` says DECCKM is *"consumed by the key encoder"*. MetalTerm's keyboard encoder
+/// lives in `mt-shell/src/keys.rs`, which this crate cannot link (it depends on
+/// `objc2-app-kit`); what `mt-core` owns is `alternate_scroll_keys`, the wheel-to-arrow
+/// synthesiser `?1007` drives — and it reads DECCKM through the same field, so the *rule*
+/// DECCKM selects is measurable here even though the keyboard path is not.
+///
+/// Two lineages witness it — wezterm and ghostty. rio and alacritty encode no input at all.
+#[test]
+fn h1_h6_the_arrow_spelling_deccm_selects_agrees_with_both_encoders() {
+    let ours = |bytes: &[u8], up: bool| {
+        let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        t.advance(bytes, 0);
+        t.state.alternate_scroll_keys(up).map(<[u8]>::to_vec)
+    };
+
+    for (application, modes) in [(false, &b"\x1b[?1049h"[..]), (true, &b"\x1b[?1049h\x1b[?1h"[..])] {
+        let mine = ours(modes, true).expect("the alternate screen is up, so the wheel is claimed");
+        let wez = wez_key(if application { b"\x1b[?1h" } else { b"" }, wezterm_term::KeyCode::UpArrow);
+        let gh = gh_key_up_arrow(application);
+        println!(
+            "H1 up arrow, DECCKM {application}: mt {} · wez {} · gh {:?}",
+            show(&mine),
+            show(&wez),
+            gh.as_deref().map(show)
+        );
+        assert_eq!(mine, wez, "H1: our arrow spelling differs from wezterm's under DECCKM {application}");
+        if let Some(gh) = gh {
+            assert_eq!(mine, gh, "H1: our arrow spelling differs from ghostty's under DECCKM {application}");
+        }
+    }
+
+    // Down as well as up, so the pair is not being read off one direction.
+    let down = ours(b"\x1b[?1049h", false).expect("the alt screen is up");
+    assert_eq!(down, wez_key(b"", wezterm_term::KeyCode::DownArrow), "H1: the down arrow");
+
+    // **H6's own half, and it is ours alone — no oracle models `?1007`'s gating.** Stated as
+    // an internal-consistency assertion rather than a differential one: the three conditions
+    // `term.rs:970-985` documents, each shown to withhold the arrows on its own.
+    assert!(
+        ours(b"", true).is_none(),
+        "H6: the wheel must belong to our own scrollback on the primary screen"
+    );
+    assert!(
+        ours(b"\x1b[?1049h\x1b[?1007l", true).is_none(),
+        "H6: `?1007l` must give the wheel back"
+    );
+    assert!(
+        ours(b"\x1b[?1049h\x1b[?1000h", true).is_none(),
+        "H6: a program tracking the mouse already receives the wheel as a button report"
+    );
+}
+
+// ================================================================= J. OSC ===
+
+/// What each engine hands its embedder for an `OSC 52` **write**, in the one shape all three
+/// can be read in: the decoded text, or `None` when nothing was handed over.
+///
+/// Three engines here, not four: qwertty and libghostty are read through this file's grid and
+/// mode surfaces and neither exposes a clipboard callback, so the ghostty lineage cannot
+/// witness this axis and says so with `gh: None` rather than by agreeing.
+///
+/// **A local collector rather than an arm on `Collector::send_event`.** Adding a
+/// `ClipboardStore` arm to the shared listener would insert lines in the middle of the file
+/// and shift every anchor another row cites — the drift REMEDIATION §1.10 exists for. The
+/// reader is a few lines and it keeps this session's anchor shift at zero.
+fn clipboard_writes(bytes: &[u8]) -> Three<Option<String>> {
+    let mut ours = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    ours.advance(bytes, 0);
+
+    #[derive(Clone, Default)]
+    struct RioClip(Rc<RefCell<Option<String>>>);
+    impl EventListener for RioClip {
+        fn send_event(&self, event: RioEvent, _id: WindowId) {
+            if let RioEvent::ClipboardStore(_, text) = event {
+                *self.0.borrow_mut() = Some(text);
+            }
+        }
+    }
+    let clip = RioClip::default();
+    let mut rio = Crosswords::new(
+        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        CursorShape::Block,
+        clip.clone(),
+        WindowId::from(0u64),
+        0,
+        DEFAULT_SCROLLBACK_LIMIT,
+    );
+    Processor::default().advance(&mut rio, bytes);
+
+    #[derive(Default)]
+    struct WezClip(std::sync::Mutex<Option<String>>);
+    impl wezterm_term::Clipboard for WezClip {
+        fn set_contents(
+            &self,
+            _selection: wezterm_term::ClipboardSelection,
+            data: Option<String>,
+        ) -> anyhow::Result<()> {
+            *self.0.lock().expect("sole other holder") = data;
+            Ok(())
+        }
+    }
+    let wez_clip = Arc::new(WezClip::default());
+    let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.set_clipboard(&(wez_clip.clone() as Arc<dyn wezterm_term::Clipboard>));
+    wez.advance_bytes(bytes);
+
+    let rio_text = clip.0.borrow().clone();
+    let wez_text = wez_clip.0.lock().expect("sole other holder").clone();
+    Three { mt: ours.state.clipboard_request.clone(), rio: rio_text, wez: wez_text, gh: None }
+}
+
+/// **Positive control for the clipboard readers.** Each must be seen delivering text *and*
+/// delivering nothing — a reader wired to the wrong sink returns `None` for everything, and
+/// three `None`s agree perfectly while measuring nothing. This is the same trap the OSC
+/// colour reader fell into one group over, where rio answers a query on a different event
+/// entirely.
+#[test]
+fn control_the_clipboard_readers_see_a_write_and_its_absence() {
+    let wrote = clipboard_writes(b"\x1b]52;c;aGVsbG8=\x07");
+    println!("control OSC 52 write: {:?}", wrote);
+    for (who, got) in [("mt", &wrote.mt), ("rio", &wrote.rio), ("wez", &wrote.wez)] {
+        assert!(got.is_some(), "{who}'s clipboard reader saw no write at all");
+    }
+
+    let quiet = clipboard_writes(b"hello");
+    println!("control no OSC at all: {:?}", quiet);
+    for (who, got) in [("mt", &quiet.mt), ("rio", &quiet.rio), ("wez", &quiet.wez)] {
+        assert!(got.is_none(), "{who}'s clipboard reader invents a write from plain text");
+    }
+
+    // And the text must reach the reader, not just a marker: a reader that reports `Some("")`
+    // for everything would pass both checks above.
+    assert_eq!(wrote.mt.as_deref(), Some("hello"), "our reader lost the payload");
+}
+
+/// **J6 — `OSC 52` clipboard write.** `MATRIX:323`: *"base64-decoded into a request"*.
+///
+/// Two independent witnesses, rio and wezterm, each read through the callback its own
+/// embedder would receive. The ghostty lineage cannot witness this axis at all — neither
+/// `qwertty-term-vt` nor `libghostty-vt` exposes a clipboard sink to this file — so `Three`
+/// carries `gh: None` and the witness count is two, stated rather than implied.
+///
+/// **J7 (the clipboard *read*) is not graded here and is not this row**: it is a deliberate
+/// refusal on an exfiltration path, `MT = NO`, and REMEDIATION §1.6 Group 1 keeps it. What is
+/// asserted below is only that the refusal is a refusal — a `?` must not be decoded as
+/// payload — which is a property of the *write* path.
+#[test]
+fn j6_osc52_writes_decode_to_the_same_text_on_every_witness() {
+    for (name, bytes, want) in [
+        ("plain ascii", &b"\x1b]52;c;aGVsbG8=\x07"[..], Some("hello")),
+        // ST-terminated as well as BEL-terminated: A8's two framings, on an OSC that carries
+        // a payload rather than a colour.
+        ("ST-terminated", &b"\x1b]52;c;aGVsbG8=\x1b\\"[..], Some("hello")),
+        // UTF-8 through base64, which is where a byte-wise decoder and a char-wise one part.
+        ("utf-8 payload", &b"\x1b]52;c;0L/RgNC40LLQtdGC\x07"[..], Some("привет")),
+        // The empty payload: a program clearing the selection.
+        ("empty payload", &b"\x1b]52;c;\x07"[..], Some("")),
+    ] {
+        let seen = clipboard_writes(bytes);
+        println!("J6 {name}: mt {:?} · rio {:?} · wez {:?}", seen.mt, seen.rio, seen.wez);
+        assert!(
+            !seen.ours_alone(),
+            "J6 {name}: both witnesses agree on a clipboard write that is not ours — {seen:?}"
+        );
+        assert_eq!(seen.mt.as_deref(), want, "J6 {name}: our decoded text");
+    }
+
+    // The read is refused, and the refusal must not be mistaken for a write of the literal
+    // `?`. Ours is `None`; the witnesses are free to answer it and this does not convict us —
+    // J7 is `MT = NO` by decision, not by omission.
+    let read = clipboard_writes(b"\x1b]52;c;?\x07");
+    println!("J6/J7 read request: mt {:?} · rio {:?} · wez {:?}", read.mt, read.rio, read.wez);
+    assert_eq!(read.mt, None, "J6: a `?` must never be decoded into a clipboard write");
+
+    // Malformed base64 must be dropped, not half-decoded: a partial write would put arbitrary
+    // bytes in the user's clipboard.
+    let bad = clipboard_writes(b"\x1b]52;c;!!!!not base64!!!!\x07");
+    println!("J6 malformed: mt {:?} · rio {:?} · wez {:?}", bad.mt, bad.rio, bad.wez);
+    assert_eq!(bad.mt, None, "J6: malformed base64 reached the clipboard");
+}
+
+/// The URI on one cell of the **buffer**, history included — the axis `oracle.rs`'s link
+/// sweep cannot reach.
+///
+/// `hyperlinks_agree_under_the_consensus_rule` (`oracle.rs`) walks `0..rows` at
+/// `view_offset == 0`, so it reads the viewport and nothing else. `MATRIX:321` claims the ids
+/// *"survive wrap, scroll and rewrap"*, and the scroll leg means **into history** — which is
+/// exactly what that sweep is blind to, and what `term.rs:4092-4101` records as *"the one path
+/// of the four with no witness anywhere"*: making `push_history` carry `None` left every
+/// target of mt-core, mt-gpu and the oracle green.
+///
+/// `Vec` is ordered **oldest history line first, then the live rows** — the order
+/// `three_history` already uses, so the two can be read side by side.
+fn three_history_links(bytes: &[u8], uri_of: &str) -> Three<Vec<Vec<bool>>> {
+    let cols = SWEEP_COLS;
+    let mut mine = Term::new(cols, SWEEP_ROWS);
+    mine.advance(bytes, 0);
+    let mt = {
+        let screen = &mine.state.screen;
+        let total = screen.scrollback_len() + usize::from(SWEEP_ROWS);
+        (0..total)
+            .map(|line| {
+                (0..cols)
+                    .map(|col| {
+                        screen
+                            .link_span(col, line)
+                            .and_then(|(_, _, id)| mine.state.links.uri(id))
+                            == Some(uri_of)
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut rio = rio_term(cols, SWEEP_ROWS);
+    Processor::default().advance(&mut rio, bytes);
+    let rio_out = {
+        let history = rio.grid.history_size() as i32;
+        (-history..i32::from(SWEEP_ROWS))
+            .map(|row| {
+                (0..cols)
+                    .map(|col| {
+                        let square = rio.grid[Pos::new(Line(row), Column(col as usize))];
+                        square
+                            .extras_id()
+                            .filter(|_| !square.is_bg_only())
+                            .and_then(|id| rio.grid.extras_table.get(id))
+                            .and_then(|extras| extras.hyperlink.as_ref())
+                            .map(|link| link.uri().to_string())
+                            == Some(uri_of.to_string())
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut wez = wez_term_raw(cols, SWEEP_ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    let wez_out = {
+        let screen = wez.screen_mut();
+        // Physical index, `0` the oldest line still held — `get_cell` clamps a negative row to
+        // zero and cannot reach history at all, the same limit `wez_history_of` documents.
+        let total = screen.scrollback_rows();
+        (0..total)
+            .map(|phys| {
+                let line = screen.line_mut(phys);
+                (0..cols)
+                    .map(|col| {
+                        line.get_cell(col as usize)
+                            .and_then(|cell| cell.attrs().hyperlink().map(|l| l.uri().to_string()))
+                            == Some(uri_of.to_string())
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    Three { mt, rio: rio_out, wez: wez_out, gh: None }
+}
+
+/// How many cells in a buffer reading carry the link — the plausibility number every link
+/// assertion needs, because agreement over zero linked cells is not agreement.
+fn linked_cells(rows: &[Vec<bool>]) -> usize {
+    rows.iter().flatten().filter(|&&b| b).count()
+}
+
+/// **Positive control for the history link readers.** Each must be seen finding the link
+/// *and* finding its absence, and — the part that matters for this axis — must be seen
+/// reading a line that has actually left the viewport. A reader that silently stopped at the
+/// live rows would report the same "all three agree" as one that read history correctly.
+#[test]
+fn control_the_history_link_readers_reach_a_line_that_left_the_viewport() {
+    const URI: &str = "https://example.com/a";
+    let mut bytes = format!("\x1b]8;;{URI}\x07link\x1b]8;;\x07").into_bytes();
+    // Twelve newlines on a six-row grid: the linked row is well into history.
+    bytes.extend_from_slice(&b"\r\n".repeat(12));
+
+    let seen = three_history_links(&bytes, URI);
+    for (who, rows) in [("mt", &seen.mt), ("rio", &seen.rio), ("wez", &seen.wez)] {
+        assert!(
+            rows.len() > usize::from(SWEEP_ROWS),
+            "{who}'s reader returned {} lines for a six-row grid with twelve newlines — it is \
+             not reading history at all",
+            rows.len()
+        );
+        assert!(linked_cells(rows) > 0, "{who}'s reader found no linked cell anywhere");
+        // The absence half: the row below the link was never inside a run.
+        assert!(
+            rows.iter().any(|row| row.iter().all(|&b| !b)),
+            "{who}'s reader marks every cell linked — it is answering a constant"
+        );
+    }
+
+    // And the link is genuinely out of the viewport: the last six lines carry none of it.
+    let tail = &seen.mt[seen.mt.len() - usize::from(SWEEP_ROWS)..];
+    assert_eq!(
+        linked_cells(tail),
+        0,
+        "the link is still on screen, so this control is not testing history"
+    );
+}
+
+/// **J4 — `OSC 8` hyperlinks, on the leg `oracle.rs` cannot see.**
+///
+/// The viewport legs are already witnessed by `hyperlinks_agree_under_the_consensus_rule`
+/// (`oracle.rs`), which sweeps every viewport cell of every seed on a corpus whose runs wrap
+/// and whose linked rows are printed over. What that sweep cannot reach is the **scroll into
+/// history**, and that is what is graded here, on the two engines that carry a per-cell link
+/// into scrollback. The ghostty lineage cannot witness it — neither reader in this file
+/// exposes a link — so `gh: None`, and the witness count is two.
+///
+/// **The rewrap leg stays ungraded and is named rather than quietly folded in.** A resize
+/// that reflows a linked line is a *compound* behaviour — links × resize — and `PLAN.md` puts
+/// compound cases in Pass 4. `mt-core` carries its own guard for it
+/// (`a_hyperlink_survives_the_resize_that_rewraps_its_line`), which is a self-witness and not
+/// a differential one.
+#[test]
+fn j4_a_hyperlink_survives_the_scroll_into_history_on_both_witnesses() {
+    const URI: &str = "https://example.com/a";
+    let mut bytes = format!("\x1b]8;;{URI}\x07link\x1b]8;;\x07plain").into_bytes();
+    bytes.extend_from_slice(&b"\r\n".repeat(12));
+
+    let seen = three_history_links(&bytes, URI);
+    println!(
+        "J4 linked cells after the scroll into history: mt {} · rio {} · wez {}",
+        linked_cells(&seen.mt),
+        linked_cells(&seen.rio),
+        linked_cells(&seen.wez)
+    );
+
+    // The plausibility gate first, and it is not a formality: without it every assertion
+    // below passes on three readers that all found nothing.
+    for (who, rows) in [("mt", &seen.mt), ("rio", &seen.rio), ("wez", &seen.wez)] {
+        assert_eq!(
+            linked_cells(rows),
+            4,
+            "{who}: the four cells of `link` must still carry the id in history — got {}",
+            linked_cells(rows)
+        );
+    }
+
+    // The run's extent, compared rather than counted: the four linked columns must be the
+    // same four on every engine, and the unlinked text after the close must stay unlinked.
+    let run = |rows: &Vec<Vec<bool>>| -> Vec<(usize, usize)> {
+        rows.iter()
+            .enumerate()
+            .flat_map(|(line, row)| {
+                row.iter().enumerate().filter(|&(_, &b)| b).map(move |(col, _)| (line, col))
+            })
+            .collect()
+    };
+    let (mine, rio, wez) = (run(&seen.mt), run(&seen.rio), run(&seen.wez));
+    println!("J4 run positions: mt {mine:?} · rio {rio:?} · wez {wez:?}");
+    assert_eq!(mine, rio, "J4: our link run in history differs from rio's");
+    assert_eq!(mine, wez, "J4: our link run in history differs from wezterm's");
+    assert_eq!(mine, vec![(0, 0), (0, 1), (0, 2), (0, 3)], "J4: the run must be the four cells of `link` on the oldest line");
+}
+
+/// **J13 — `OSC 7784`, the line-editor buffer. MetalTerm's own extension, and the evidence
+/// form is stated here because it is not a differential one.**
+///
+/// `MATRIX:330` marks it *MT-only*: no oracle models it, so there is no witness to compare an
+/// answer against and this file must not manufacture one. What Pass 2 can still establish, and
+/// what is asserted below, is **two properties, one of them genuinely differential**:
+///
+/// 1. **The private OSC is inert on every other engine — four lineages, measured.** A private
+///    sequence that is not universally *consumed* is not a private sequence; it is corruption
+///    of anyone else's screen. This is the half a differential oracle can witness, and it is
+///    the half that decides whether the extension is safe to emit into a shell profile that
+///    may be run under any terminal. It is also A8's framing question on a payload-carrying
+///    OSC that no engine recognises, which is a harder case than one they all do.
+/// 2. **The protocol contract round-trips inside `mt-core`** — parser to consumer, including
+///    the boundaries where a malformed report must be refused rather than half-applied. That
+///    half is a **self-witness**, the exact shape `REMEDIATION.md` §0 fact 3 records Pass 2's
+///    own `report()` probes for, and it is therefore recorded as internal consistency rather
+///    than as correctness against an oracle. Confidence in the table is set accordingly.
+///
+/// Same evidence class as the R4e rows, and as H7's renderer half.
+#[test]
+fn j13_osc_7784_is_inert_on_every_other_engine_and_round_trips_on_ours() {
+    // 1. Inert everywhere. The payload carries text that would be unmistakable if any engine
+    // painted it, and a `;` structure a naive OSC handler could mis-split.
+    let report = b"before\x1b]7784;buf;5;cargo build\x07after";
+    let seen = four_rows(report, SWEEP_COLS, SWEEP_ROWS);
+    seen.report("J13 OSC 7784 among printable text");
+    assert!(
+        seen.unanimous(),
+        "J13: a private OSC must be consumed by every engine and paint nothing — {seen:?}"
+    );
+    assert_eq!(seen.mt[0], "beforeafter", "J13: the OSC must not displace the text around it");
+
+    // The ST-terminated spelling too: a private OSC that is only consumed under one
+    // terminator would still corrupt a screen under the other.
+    let st = four_rows(b"before\x1b]7784;buf;5;cargo build\x1b\\after", SWEEP_COLS, SWEEP_ROWS);
+    st.report("J13 OSC 7784, ST-terminated");
+    assert!(st.unanimous(), "J13: ST-terminated 7784 must be consumed everywhere — {st:?}");
+
+    // The control the pair needs: `four_rows` must be able to see this payload if it *were*
+    // painted, or "consumed by everyone" would be unfalsifiable here.
+    let painted = four_rows(b"beforecargo buildafter", SWEEP_COLS, SWEEP_ROWS);
+    assert_ne!(
+        painted.mt, seen.mt,
+        "J13: the reader cannot tell a consumed OSC from a painted payload — it is measuring \
+         nothing"
+    );
+
+    // 2. The contract, inside `mt-core`. A self-witness, and labelled as one.
+    let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    t.advance(b"\x1b]7784;buf;5;cargo build\x07", 0);
+    let line = t.edit_line().expect("J13: the report must reach the consumer");
+    assert_eq!(line.text(), "cargo build", "J13: the buffer text");
+    assert_eq!(line.cursor(), 5, "J13: the cursor offset the shell reported");
+    let after_report = t.edit_line_revision();
+    assert_ne!(after_report, 0, "J13: the revision must move, or no redraw is gated on it");
+
+    // `off` retires the report, so the dock stops owning input.
+    t.advance(b"\x1b]7784;off\x07", 0);
+    assert!(t.edit_line().is_none(), "J13: `off` must retire the buffer");
+    assert_ne!(after_report, t.edit_line_revision(), "J13: retiring must move the revision");
+
+    // A sub-command that is neither `buf` nor `off` is ignored rather than half-applied: a
+    // future spelling must not empty the dock on a terminal that predates it.
+    let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    t.advance(b"\x1b]7784;buf;5;cargo build\x07", 0);
+    t.advance(b"\x1b]7784;something-new;1;x\x07", 0);
+    assert_eq!(
+        t.edit_line().map(mt_core::editline::EditLine::text),
+        Some("cargo build"),
+        "J13: an unknown sub-command must leave the reported buffer alone"
+    );
+
+    // A new prompt forgets the buffer rather than emptying it — the `exec bash` case
+    // `term.rs:2712-2719` documents, where the next shell may never report again.
+    let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    t.advance(b"\x1b]7784;buf;5;cargo build\x07", 0);
+    t.advance(b"\x1b]133;A\x07", 0);
+    assert!(t.edit_line().is_none(), "J13: a new prompt must forget the previous buffer");
+}
+
+/// What wezterm puts on the wire for a paste, with bracketed paste already set or not.
+fn wez_paste(modes: &[u8], text: &str) -> Vec<u8> {
+    let replies = WezReplies::default();
+    let mut term = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(replies.clone()));
+    term.advance_bytes(modes);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mark = replies.0.lock().expect("sole other holder").len();
+    term.send_paste(text).expect("wezterm rejected the paste");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        {
+            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            if buf.len() > mark {
+                return buf[mark..].to_vec();
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Vec::new();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// ghostty's own paste encoder.
+fn gh_paste(text: &str, bracketed: bool) -> Option<Vec<u8>> {
+    #[cfg(not(feature = "ghostty"))]
+    {
+        let _ = (text, bracketed);
+        None
+    }
+    #[cfg(feature = "ghostty")]
+    {
+        let mut data = text.as_bytes().to_vec();
+        let mut buf = vec![0u8; data.len() * 4 + 64];
+        let n = libghostty_vt::paste::encode(&mut data, bracketed, &mut buf)
+            .expect("ghostty paste encode");
+        Some(buf[..n].to_vec())
+    }
+}
+
+/// **Positive control for the paste encoders**, and the only one they can have: each must be
+/// seen wrapping *and* not wrapping, or a reader that returned the payload unchanged would
+/// make every comparison below vacuous.
+#[test]
+fn control_the_paste_encoders_bracket_and_do_not_bracket() {
+    let plain = wez_paste(b"", "hi");
+    let wrapped = wez_paste(b"\x1b[?2004h", "hi");
+    assert_eq!(plain, b"hi", "wezterm's paste encoder is not wired");
+    assert_eq!(wrapped, b"\x1b[200~hi\x1b[201~", "wezterm did not bracket under `?2004h`");
+
+    if let (Some(a), Some(b)) = (gh_paste("hi", false), gh_paste("hi", true)) {
+        assert_eq!(a, b"hi", "ghostty's paste encoder produced nothing recognisable");
+        assert_ne!(a, b, "ghostty's paste encoder ignores the `bracketed` flag");
+    }
+}
+
+/// **H4's consumer half — and the one place this session's ten rows are not all `CORRECT`.**
+///
+/// **What is measured here is the witnesses, not us**, and the distinction is the row's whole
+/// caveat: MetalTerm's `encode_paste` lives in `mt-shell`, which depends on `objc2-app-kit`
+/// and cannot be linked into a headless suite (`R4d-04`). So the two independent input
+/// lineages are compared against each other, and our answer is a **reading** of
+/// `crates/mt-shell/src/keys.rs:391-408` — three lines, unconditional, unambiguous — not a run.
+/// `ADDENDUM.md` §3.4 says so in those words and H4's confidence is set accordingly.
+///
+/// **The finding: inside a bracketed paste both witnesses deliver the payload literally, and
+/// we rewrite it.** `encode_paste` normalises `\r\n` and `\n` to `\r` **before** the
+/// `if bracketed` branch, so a multi-line paste reaches the child as `CR` on MetalTerm and as
+/// `LF` on wezterm and on ghostty. The normalisation's own comment — *"a pty expects CR, and a
+/// paste from a browser often carries CRLF or bare LF"* — is an argument about the
+/// **unbracketed** path, where the bytes arrive as if typed; a program that turned `?2004` on
+/// has asked to receive the payload raw. That the rationale does not reach the branch it
+/// governs is why this is filed as a defect (`R4d-05`) rather than as a difference of design.
+///
+/// **REMEDIATION §1.9 does not gate it**: that rule applies where *we* hold the majority
+/// reading, and here we hold no part of it — two lineages against one. Recorded anyway,
+/// because it is cheap: the two agree for **one rule, not two** — "inside the brackets the
+/// payload is literal" — which ghostty spells as an explicit conditional (`paste::encode`
+/// replaces newlines *"only when `bracketed` is false"*) and wezterm by not transforming at
+/// all. One principle, two implementations, not two unrelated routes to the same bytes.
+///
+/// **And the case is unguarded on our side too**, which is the sharper half: every
+/// `encode_paste` assertion in the repository is at `keys.rs:769-787`, and the two that carry
+/// a newline both pass `bracketed = false`. Nothing anywhere asserts what a multi-line
+/// bracketed paste produces.
+#[test]
+fn h4_both_input_lineages_deliver_a_bracketed_paste_payload_literally() {
+    for (name, text) in [("bare LF", "one\ntwo"), ("CRLF", "one\r\ntwo")] {
+        let wez = wez_paste(b"\x1b[?2004h", text);
+        let gh = gh_paste(text, true);
+        println!("H4 bracketed paste, {name}: wez {} · gh {:?}", show(&wez), gh.as_deref().map(show));
+
+        // Both witnesses keep the payload's own line endings inside the brackets.
+        assert!(
+            wez.contains(&b'\n'),
+            "H4 {name}: wezterm has started rewriting a bracketed payload's newlines — the \
+             divergence `R4d-05` records is gone, and its witness count with it"
+        );
+        if let Some(gh) = gh {
+            assert!(
+                gh.contains(&b'\n'),
+                "H4 {name}: ghostty has started rewriting a bracketed payload's newlines"
+            );
+            assert_eq!(wez, gh, "H4 {name}: the two input lineages must agree byte for byte");
+        }
+    }
+
+    // The neighbouring case, and it is a **witness split** rather than a second finding: the
+    // embedded end-marker. wezterm removes it; ghostty neutralises the ESC and leaves
+    // `[201~` visible. MetalTerm removes it, as wezterm does (`keys.rs:400`). No consensus
+    // exists here, so nothing is charged to anyone — printed so the next session does not
+    // re-derive it.
+    let wez = wez_paste(b"\x1b[?2004h", "a\x1b[201~b");
+    let gh = gh_paste("a\x1b[201~b", true);
+    println!("H4 embedded end-marker: wez {} · gh {:?}", show(&wez), gh.as_deref().map(show));
+    if let Some(gh) = gh {
+        assert_ne!(
+            wez, gh,
+            "H4: the two lineages used to disagree about an embedded `\\e[201~` — if they now \
+             agree there is a consensus to compare ourselves against, and this row must be \
+             re-graded rather than left as a split"
+        );
+    }
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_the_paste_encoders() {
+    for text in ["one\ntwo", "one\r\ntwo", "a\x1b[201~b", "a\x1bb"] {
+        for bracketed in [false, true] {
+            let modes: &[u8] = if bracketed { b"\x1b[?2004h" } else { b"" };
+            println!(
+                "paste {text:?} bracketed={bracketed}: wez {:?} · gh {:?}",
+                show(&wez_paste(modes, text)),
+                gh_paste(text, bracketed).as_deref().map(show)
+            );
+        }
     }
 }
