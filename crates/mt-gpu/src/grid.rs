@@ -579,7 +579,12 @@ impl GridLayout {
     /// the dock stands down while one is running. Holding its 48 pt back anyway would
     /// leave a dead strip along the bottom of the window and give the program two fewer
     /// rows than the window can show, for a surface that is not on screen. The same
-    /// argument retires the padding, which is why `Chrome` carries both.
+    /// argument retires the side padding, which is why `Chrome` carries both.
+    ///
+    /// The bottom inset is on the other axis entirely: it is reserved exactly when the
+    /// dock is **not** drawn, because the dock's own top padding is what holds the feed
+    /// off the card, and with no dock nothing else does. `with_chrome_ui` is where that
+    /// split is written down.
     ///
     /// Flipping either regrids and sends `SIGWINCH`, which is the same thing a window
     /// resize does and is what the program is already prepared for.
@@ -651,13 +656,30 @@ impl GridLayout {
         let cell_w = font.cell_width() * scale;
         let cell_h = font.cell_height() * scale;
         // A program on the alternate screen draws its own frame, gutters and status line,
-        // so every inset here is a column it cannot use. The chrome bands are surfaces
-        // rather than padding and stay put.
-        let (pad_left_pt, pad_right_pt, pad_bottom_pt) = if chrome.alt {
-            (0.0, 0.0, 0.0)
+        // so every side inset here is a column it cannot use. The chrome bands are
+        // surfaces rather than padding and stay put.
+        let (pad_left_pt, pad_right_pt) = if chrome.alt {
+            (0.0, 0.0)
         } else {
-            (PAD_X_POINTS, PAD_RIGHT_POINTS, PAD_BOTTOM_POINTS)
+            (PAD_X_POINTS, PAD_RIGHT_POINTS)
         };
+        // The bottom inset belongs to the **dock**, not to the screen, and it is the
+        // dock's own `CARD_TOP_PAD_POINTS` that settles it: the band already carries 12 pt
+        // above its input row, so a further 10 pt outside the band is a second gap doing
+        // the first one's job — the feed is pushed off the card twice and one of the two
+        // is invisible to anyone reading the design.
+        //
+        // With the band gone there is nothing left holding the last row off what is under
+        // it, and what is under it is either the status bar's hairline or, on the
+        // alternate screen where `chrome_bottom` is zero too, the window's frame. A
+        // program's status line laid straight against either reads as clipped rather than
+        // as a canvas reaching the glass. Both reference engines keep this inset on every
+        // side (Ghostty's `window-padding-y`, rio's panel margin plus padding), and this
+        // window has a 33.6 pt header band at the other end to balance against.
+        //
+        // It costs at most one row — 10 pt reserved against a 20 pt cell — and never costs
+        // the dock case anything, because that case no longer reserves it.
+        let pad_bottom_pt = if chrome.dock { 0.0 } else { PAD_BOTTOM_POINTS };
         let pad_left = pad_left_pt * ui_scale * scale;
         let pad_right = pad_right_pt * ui_scale * scale;
         let chrome_top = chrome_top_pt * scale;
@@ -690,7 +712,24 @@ impl GridLayout {
         let feed_bottom = (height_px - chrome_bottom).round().max(feed_top);
         let usable_h = (feed_bottom - feed_top - pad_bottom_pt * ui_scale * scale).max(0.0);
         let rows = (usable_h / cell_h).floor().max(1.0) as u16;
-        let pad_y = (feed_bottom - f64::from(rows) * cell_h).max(feed_top);
+        // The alternate screen anchors the other way, and the dock is the reason for
+        // both. Off it, the remainder belongs above row zero: the seam that shows is the
+        // one against the input card, and the strip that opens under the titlebar reads
+        // as the window's own padding. On it, the card is stood down, so that argument is
+        // gone and the remainder is a strip of window colour between the header's
+        // hairline and a full-screen program's first row — measured at 33 device pixels
+        // (16.4 pt) under `nvim` at T=11.5, and *fixed*, because `setContentResizeIncrements`
+        // steps the window by whole cells and cannot change `(height − chrome) mod cell`.
+        // Ghostty's `blankPadding` (`renderer/size.zig`) gives its whole vertical leftover
+        // to the bottom for the same reason, and caps the top even when asked to balance;
+        // rio's `compute` does the same. What is left below the last row is ≤ one cell of
+        // the window's colour at the window's own bottom edge — Ghostty's shipped default
+        // (`window-padding-color = background`).
+        let pad_y = if chrome.alt {
+            feed_top
+        } else {
+            (feed_bottom - f64::from(rows) * cell_h).max(feed_top)
+        };
 
         Self {
             cols,
@@ -756,13 +795,17 @@ impl GridLayout {
     /// answers itself. This is `window-padding-color = extend` in Ghostty, restricted to
     /// the surface whose padding is already stood down.
     ///
-    /// The vertical axis needs no equivalent, and gets none: `pad_y` anchors the lattice
-    /// to `feed_bottom`, so the last row ends exactly on the surface's bottom edge and
-    /// the whole remainder is above row zero — against the chrome band, drawn in this
-    /// same background. Both halves of that are asserted beside this function. A top
-    /// bleed would also be wasted work: `feed_clip_band` scissors the grid to
-    /// `row_y(0)..grid_bottom`, so anything drawn above row zero is clipped away. The
-    /// band constrains no columns, which is why this one reaches the glass.
+    /// The vertical axis has the same leftover and, since the lattice was anchored to
+    /// `feed_top` on the alternate screen, it now falls *below* the last row rather than
+    /// above row zero. It gets no bleed yet, and that is a choice rather than an
+    /// oversight: this strip sits at the window's own bottom edge in the window's own
+    /// colour, which is what Ghostty ships by default (`window-padding-color =
+    /// background`), and closing it needs more than a uniform. `feed_clip_band` scissors
+    /// the grid to `row_y(0)..grid_bottom`, so a downward bleed is clipped away until
+    /// that band reaches the surface's edge — and Ghostty pays for its `EXTEND_DOWN` with
+    /// a full-screen background *fragment* shader that clamps a pixel into the grid,
+    /// where this renderer draws per-cell quads. The band constrains no columns, which is
+    /// why the horizontal one reaches the glass with none of that.
     #[must_use]
     pub fn bleed_right(&self) -> f64 {
         if !self.chrome.alt {
@@ -1250,20 +1293,103 @@ mod tests {
         }
     }
 
-    /// The seam where a program's status line meets our status bar is the conspicuous
-    /// one, so the vertical slack stays above row zero exactly as it does off the
-    /// alternate screen.
+    /// A full-screen program's first row begins at the header's hairline and at no other
+    /// distance from it — for **every** height, not for the ones whose rows happen to
+    /// divide the window.
+    ///
+    /// This is the inverse of the primary screen's anchor, and the dock is why: with the
+    /// card stood down there is no bottom seam to protect, and the remainder left above
+    /// row zero was a strip of window colour under the header that a resize could not
+    /// close (`setContentResizeIncrements` steps by whole cells, so the remainder is
+    /// invariant). Ghostty's `blankPadding` hands its whole vertical leftover to the
+    /// bottom for the same reason.
     #[test]
-    fn the_alternate_screen_keeps_the_grid_anchored_to_the_bottom() {
+    fn the_alternate_screen_starts_its_canvas_at_the_header() {
         let a = atlas();
-        let alt = GridLayout::session(&a, 1600.0, 1000.0, Chrome { dock: false, alt: true }, 1.0);
-        let feed_bottom = 1000.0;
-        let last_row_bottom = alt.pad_y + f64::from(alt.rows) * alt.cell_h;
+        for height in 990..1010 {
+            let alt = GridLayout::session(
+                &a,
+                1600.0,
+                f64::from(height),
+                Chrome { dock: false, alt: true },
+                1.0,
+            );
+            assert_eq!(
+                alt.row_y(0),
+                alt.chrome_top.round(),
+                "h={height}: row zero must begin at the header band, not below it"
+            );
+            let inset = PAD_BOTTOM_POINTS * alt.ui_scale * alt.scale;
+            let below = f64::from(height) - (alt.pad_y + f64::from(alt.rows) * alt.cell_h);
+            assert!(
+                (inset..inset + alt.cell_h).contains(&below),
+                "h={height}: {below} below the last row, outside the designed inset \
+                 {inset} plus at most a cell"
+            );
+        }
+    }
+
+    /// The primary screen keeps its own anchor, and the alternate screen's is the only
+    /// thing this change was allowed to move.
+    #[test]
+    fn the_primary_screen_still_anchors_its_lattice_to_the_dock() {
+        let a = atlas();
+        for height in 990..1010 {
+            let l = GridLayout::session(&a, 1600.0, f64::from(height), Chrome::SESSION, 1.0);
+            let feed_bottom = (f64::from(height) - l.chrome_bottom).round();
+            let last_row_bottom = l.pad_y + f64::from(l.rows) * l.cell_h;
+            assert!(
+                (last_row_bottom - feed_bottom).abs() < 1.0,
+                "h={height}: the last row must still meet the dock: {last_row_bottom} vs \
+                 {feed_bottom}"
+            );
+        }
+    }
+
+    /// The bottom inset is reserved exactly when the dock is not drawn — and **where** it
+    /// then lands is the anchor's business, not this reservation's.
+    ///
+    /// With the dock there is no reservation at all: the band already carries
+    /// `CARD_TOP_PAD_POINTS` above its own input row, so a second gap outside it pushes
+    /// the feed off the card twice. Without the band the reservation comes back, and the
+    /// two dockless shapes spend it at opposite ends because they anchor at opposite
+    /// ends: the alternate screen starts at the header, so its inset is the gap between
+    /// the last row and the window's frame — the one this is for. The primary screen
+    /// still anchors to the status bar below it, so there the same reservation surfaces
+    /// above row zero instead. That is today's behaviour for that shape, kept
+    /// deliberately: nothing about a shell without an edit-line report asks for the
+    /// feed to leave the bottom.
+    #[test]
+    fn the_bottom_inset_is_the_docks_business_and_not_the_screens() {
+        let a = atlas();
+        let inset = PAD_BOTTOM_POINTS * effective_ui_scale(1.0) * a.font().scale();
+        let layout =
+            |chrome| GridLayout::session(&a, 1600.0, 1000.0, chrome, 1.0);
+
+        // Docked: every bit of slack is the division remainder, and it is above row zero.
+        let docked = layout(Chrome::SESSION);
+        let above = docked.pad_y - docked.chrome_top.round();
         assert!(
-            (last_row_bottom - feed_bottom).abs() < 1.0,
-            "the last row must meet the bottom of the TUI surface: {last_row_bottom} vs {feed_bottom}"
+            above < docked.cell_h,
+            "the docked feed reserves a gap of its own above row zero: {above}"
         );
-        assert!(alt.pad_y >= alt.chrome_top, "row zero must stay under the titlebar band");
+
+        // Dockless primary: still anchored to the status bar, so the reservation is what
+        // widens the gap above row zero past a bare remainder.
+        let bare = layout(Chrome { dock: false, alt: false });
+        let above = bare.pad_y - bare.chrome_top.round();
+        assert!(
+            (inset..inset + bare.cell_h).contains(&above),
+            "dockless primary: {above} above row zero, outside the inset {inset} plus a cell"
+        );
+
+        // The alternate screen: the reservation is where it was asked for.
+        let alt = layout(Chrome { dock: false, alt: true });
+        let below = alt.viewport[1] - (alt.pad_y + f64::from(alt.rows) * alt.cell_h);
+        assert!(
+            (inset..inset + alt.cell_h).contains(&below),
+            "alt: {below} below the last row, outside the inset {inset} plus a cell"
+        );
     }
 
     /// The chrome bands are surfaces, not padding, and are out of scope. Compared against
@@ -1729,26 +1855,28 @@ mod tests {
             );
         }
 
-        // Why there is no vertical twin: the row lattice is anchored to the bottom, so
-        // the surface's bottom edge is a row boundary and the whole remainder is above
-        // row zero, where the chrome band is already this colour. A height whose rows
-        // divide it exactly would assert nothing, so search for one that does not.
+        // Why there is no vertical twin yet: the lattice starts at the header, so the
+        // remainder is below the last row rather than above row zero — at the window's
+        // own bottom edge, in the window's own colour, which is what Ghostty ships by
+        // default. Closing it needs the clip band as well as a uniform; see
+        // `bleed_right`. A height whose rows divide it exactly would assert nothing, so
+        // search for one that does not.
         let height = (1544..1600)
             .map(f64::from)
             .find(|&h| {
                 let l = GridLayout::session(&a, width, h, alt, 1.0);
-                l.row_y(0) - l.chrome_top.round() >= 2.0
+                h - l.row_y(l.rows) >= 2.0
             })
             .expect("no height in range leaves a sub-row strip");
         let l = GridLayout::session(&a, width, height, alt, 1.0);
         assert_eq!(
-            l.row_y(l.rows),
-            height,
-            "the last row must end on the surface's bottom edge"
+            l.row_y(0),
+            l.chrome_top.round(),
+            "row zero must begin on the header's hairline"
         );
         assert!(
-            l.row_y(0) - l.chrome_top.round() < l.cell_h,
-            "the vertical remainder is under one row by construction"
+            height - l.row_y(l.rows) < l.cell_h + PAD_BOTTOM_POINTS * l.ui_scale * l.scale,
+            "the vertical remainder is under one row on top of the designed inset"
         );
     }
 
