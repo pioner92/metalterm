@@ -1200,6 +1200,87 @@ fn band_ink_measures_the_underline_at_every_backing_scale_the_harness_supports()
     }
 }
 
+/// The **face** half of GLD-01, which the scale guard above cannot reach.
+///
+/// That test runs on whatever face this machine resolves, and on the design font the rule
+/// sits inside the sampled band at every scale — so it proves the band is not a *scale*
+/// bug and stops there. GLD-01's actual blindness came from a **substituted face**: a font
+/// whose `underline_offset / cell_height` falls outside 0.75–1.0 puts the rule off the
+/// sampled band no matter how correct the renderer is. Until `FontSet::with_family` there
+/// was no way to pin that face from a test — `new`/`new_weighted` both search the fallback
+/// chain — which is why this guard did not exist and GLD-01 was left half-witnessed.
+///
+/// What it establishes, through the real pipeline rather than a `band_ink → 0` stub
+/// (GLD-03's synthetic case): the declared skip in `underline_draws_a_rule_under_the_glyph`
+/// is a **live branch over a real face**, not dead paranoia. The rule is drawn — total ink
+/// rises — and `band_ink` still reads zero in both bands.
+#[test]
+fn band_ink_goes_blind_on_menlo_while_the_rule_is_drawn() {
+    let Some(gpu) = Gpu::new().ok() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Some(target) = Offscreen::new(&gpu, TEXT_W, TEXT_H, DRAWABLE_FORMAT) else {
+        eprintln!("no offscreen target; skipping");
+        return;
+    };
+    // The whole point of the row: an explicit family, not the chain's answer.
+    let Ok(fontset) = FontSet::with_family("Menlo", 15.0, 2.0) else {
+        eprintln!("Menlo is not installed; skipping");
+        return;
+    };
+    let face = fontset.primary();
+    let family = face.family().to_string();
+    let ratio = face.underline_offset() / face.cell_height();
+    let atlas = Atlas::new(fontset);
+    let Some(mut h) = text_harness_from(gpu, target, atlas) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+
+    let mut plain = Term::new(h.layout.cols, h.layout.rows);
+    plain.advance(b"MMMM", 0);
+    let pixels = h.draw_source(&plain, SETTLED_MS);
+    let plain_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
+    let plain_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
+
+    let mut lined = Term::new(h.layout.cols, h.layout.rows);
+    lined.advance(b"\x1b[4mMMMM\x1b[0m", 0);
+    let pixels = h.draw_source(&lined, SETTLED_MS);
+    let lined_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
+    let lined_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
+
+    eprintln!(
+        "family={family} underline_offset/cell_height={ratio:.3} \
+         plain_total={plain_total} lined_total={lined_total} \
+         plain_lower={plain_lower} lined_lower={lined_lower}"
+    );
+
+    // The constructor honoured the name. Without this the rest measures the design font
+    // and passes for the wrong reason.
+    assert!(
+        family.starts_with("Menlo"),
+        "FontSet::with_family did not pin the requested family: got {family}"
+    );
+    assert!(plain_total > 0, "Menlo never rendered");
+    assert!(
+        lined_total > plain_total,
+        "the rule was not drawn at all, so blindness is not what this measures: \
+         {lined_total} vs {plain_total}"
+    );
+    assert!(
+        !(0.75..1.0).contains(&ratio),
+        "Menlo's underline has moved inside band_ink's window ({ratio:.3}); GLD-01's face \
+         mechanism no longer reproduces and the skip branch it justifies is now unreachable"
+    );
+    assert_eq!(
+        (plain_lower, lined_lower),
+        (0, 0),
+        "band_ink saw the rule on a face whose underline sits at {ratio:.3}, outside its \
+         0.75-1.0 window — the band no longer samples what it declares"
+    );
+}
+
 /// The decoration pass is dispatched over only the rows that carry a rule, with a
 /// `baseInstance` offsetting `instance_id`. If that offset did not reach the shader, the
 /// rule would be drawn `first` rows too high — and **every other underline test would

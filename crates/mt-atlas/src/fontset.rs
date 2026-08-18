@@ -135,6 +135,18 @@ impl FontSet {
         Self::from_regular(Font::new_weighted(size, scale, weight)?, size, scale)
     }
 
+    /// A set whose regular face is a **named** family instead of whatever the fallback
+    /// chain resolves to.
+    ///
+    /// `new` and `new_weighted` both search [`FALLBACK_CHAIN`](crate::font::FALLBACK_CHAIN),
+    /// so until this existed nothing outside this crate could pin the resolved face — which
+    /// is what a test measuring a specific font's metrics needs, and what a user-chosen
+    /// `font.family` will need. Errors like [`Font::with_family`] when the family is not
+    /// installed; it never silently substitutes.
+    pub fn with_family(name: &str, size: f64, scale: f64) -> Result<Self, FontError> {
+        Self::from_regular(Font::with_family(name, size, scale)?, size, scale)
+    }
+
     fn from_regular(regular: Font, size: f64, scale: f64) -> Result<Self, FontError> {
         let faces: Vec<Font> = Style::ALL
             .iter()
