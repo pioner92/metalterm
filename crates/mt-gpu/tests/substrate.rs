@@ -5,6 +5,14 @@ use mt_gpu::substrate::{ChromeBands, Substrate, SubstrateUniforms};
 
 /// The uniform block goes through `setFragmentBytes` — an inline argument, never a
 /// buffer — so its size is the whole of what the substrate costs per frame in bandwidth.
+///
+/// **The size alone is not the guard, and `R9h-02` is why.** MSL rounds this struct up to
+/// the 16-byte alignment its `float4` members give it and Rust rounds it up to 4, so a
+/// bare `f32` appended to the Rust side reads 196 there and 208 in the shader — every
+/// field still lands where it did and nothing fails, the shader simply strides past the
+/// end of the inline argument. The exact byte count and the two offsets below are what
+/// catch that: `chrome_bands` pins the last field of the original block against a
+/// mid-struct insertion, `window_alpha` pins the one appended after it.
 #[test]
 fn the_uniform_block_is_small_and_aligned() {
     assert_eq!(
@@ -12,11 +20,57 @@ fn the_uniform_block_is_small_and_aligned() {
         0,
         "float4 alignment: the MSL struct and this one must agree byte for byte"
     );
+    assert_eq!(
+        size_of::<SubstrateUniforms>(),
+        208,
+        "the MSL struct is 208 bytes; a Rust side that is not is reading different fields"
+    );
+    assert_eq!(
+        std::mem::offset_of!(SubstrateUniforms, chrome_bands),
+        176,
+        "a field inserted before `chrome_bands` moves every band the shader draws"
+    );
+    assert_eq!(
+        std::mem::offset_of!(SubstrateUniforms, window_alpha),
+        192,
+        "`windowAlpha` follows `chromeBands` in `substrate.metal`, at byte 192"
+    );
     assert!(
         size_of::<SubstrateUniforms>() <= 256,
         "the substrate uniforms are {} bytes; §11 budgets one 256 B block",
         size_of::<SubstrateUniforms>()
     );
+}
+
+/// `R9h-02`: `window.opacity` reaches pass 0 on every material, and it is the only thing
+/// in the block that the row moves.
+///
+/// The four material palettes skip the clear entirely (`MATERIALS.md` §11), so this field
+/// is the *whole* of how the setting reaches the screen there — the flat palettes' route,
+/// `Renderer::clear_color_rgba`, never runs. `1.00` has to survive unchanged or the
+/// shipped default stops being byte-identical to the build before the row.
+#[test]
+fn the_opacity_row_reaches_pass_zero_on_every_material() {
+    let theme = mt_core::default_theme();
+    let s = Substrate::new();
+    let size = [1240.0f32, 772.0];
+    for material in Material::ALL {
+        for alpha in [1.0f32, 0.7, 0.6] {
+            let u = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), alpha);
+            assert_eq!(u.window_alpha, alpha, "{material:?} at {alpha}");
+        }
+        // Nothing else in the block moves with it: the alpha is a return multiplier, not
+        // a change of surface.
+        let opaque = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), 1.0);
+        let sheer = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), 0.6);
+        assert_eq!(opaque.base0, sheer.base0, "{material:?}");
+        assert_eq!(opaque.base1, sheer.base1, "{material:?}");
+        assert_eq!(opaque.base2, sheer.base2, "{material:?}");
+        assert_eq!(opaque.geometry, sheer.geometry, "{material:?}");
+        assert_eq!(opaque.ao, sheer.ao, "{material:?}");
+        assert_eq!(opaque.chrome_bands, sheer.chrome_bands, "{material:?}");
+        assert_eq!(opaque.glow_gain, sheer.glow_gain, "{material:?}");
+    }
 }
 
 /// §1: `gm` 0.3…1.8, `sh` 0…1.6. The clamp lives on the setter so a hand-edited config
@@ -41,7 +95,7 @@ fn the_gains_reach_the_uniform_block() {
     s.set_gains(0.55, 1.35);
     let theme = mt_core::default_theme();
     for material in Material::ALL {
-        let u = s.uniforms(material, [1240.0, 772.0], 2.0, &theme, ChromeBands::none());
+        let u = s.uniforms(material, [1240.0, 772.0], 2.0, &theme, ChromeBands::none(), 1.0);
         assert_eq!(u.gm, 0.55, "{material:?}");
         assert_eq!(u.sh, 1.35, "{material:?}");
         assert_eq!(u.material, material as u32);
@@ -69,6 +123,7 @@ fn a_surface_that_only_dithers_holds_nothing_open() {
         2.0,
         &theme,
         ChromeBands::none(),
+        1.0,
     );
     let mut phases = vec![first.dither_phase];
     for _ in 0..64 {
@@ -79,6 +134,7 @@ fn a_surface_that_only_dithers_holds_nothing_open() {
             2.0,
             &theme,
             ChromeBands::none(),
+            1.0,
         );
         phases.push(u.dither_phase);
         // §2.6 is the only thing allowed to differ between two frames of a still window.
@@ -115,7 +171,7 @@ fn the_former_reactive_channels_sit_at_their_authored_constants() {
     let s = Substrate::new();
     let size = [1240.0f32, 772.0];
     for material in Material::ALL {
-        let u = s.uniforms(material, size, 2.0, &theme, ChromeBands::none());
+        let u = s.uniforms(material, size, 2.0, &theme, ChromeBands::none(), 1.0);
         // §8.1's anchor: 14 % across, 96 % down — the same pair `material::preview` uses,
         // so the settings card and the window agree.
         assert_eq!(
@@ -149,6 +205,7 @@ fn a_high_chroma_accent_clamps_the_glow() {
         2.0,
         &theme,
         ChromeBands::none(),
+        1.0,
     );
     assert_eq!(plain.glow_gain, 1.0);
 
@@ -159,6 +216,7 @@ fn a_high_chroma_accent_clamps_the_glow() {
         2.0,
         &theme,
         ChromeBands::none(),
+        1.0,
     );
     assert!(
         (loud.glow_gain - 4.5 / 5.5).abs() < 1e-6,

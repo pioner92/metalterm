@@ -122,6 +122,33 @@ pub const DEFAULT_FONT_SIZE: f64 = 14.0;
 
 /// `MT_CLEAR=rrggbb` overrides the clear colour. Bring-up only: it exists so the
 /// on-screen colour pipeline can be probed with two known points instead of one.
+/// `R9h-01`: the `visual` bell's alpha at `elapsed` seconds, or `None` once the flash is
+/// over.
+///
+/// **A hard peak and a quadratic tail**, which is what makes it read as a flash rather than
+/// a fade: full strength on the frame the `BEL` arrives, then `(1 − t)²` to nothing over
+/// [`BELL_FLASH_SECONDS`]. A linear ramp spends half its life at more than half brightness
+/// and reads as a slow pulse; the square puts most of the decay in the first 80 ms.
+///
+/// `0.55` rather than `1.0` at the peak: the band is drawn in the palette's accent, which
+/// on a high-chroma theme at full alpha is a wall of colour across a terminal someone is
+/// reading. `SETTINGS.md` §3.2 lists the bell as *not in this build*, so there is no
+/// authored value to match here and this one is a judgement, stated rather than implied.
+#[must_use]
+fn bell_flash_alpha(elapsed: f64) -> Option<f64> {
+    if !(0.0..BELL_FLASH_SECONDS).contains(&elapsed) {
+        return None;
+    }
+    let t = elapsed / BELL_FLASH_SECONDS;
+    Some(0.55 * (1.0 - t) * (1.0 - t))
+}
+
+/// How long the `visual` bell's edge flash lasts. `R9h-01`'s row says "~200 ms".
+const BELL_FLASH_SECONDS: f64 = 0.200;
+
+/// The width of that flash's band, in points.
+const BELL_FLASH_BAND_PT: f64 = 3.0;
+
 pub fn clear_color_srgb() -> [u8; 3] {
     match std::env::var("MT_CLEAR") {
         Ok(v) if v.len() == 6 => {
@@ -1286,18 +1313,44 @@ pub struct Renderer {
     /// take-once flag on the session, so a program that rings twice in one batch rings
     /// once here (`R9e-05`).
     bell_pending: bool,
-    /// `window.opacity`: the alpha the drawable is cleared to, premultiplied into the
-    /// clear colour so the compositor can blend the window over what is behind it.
+    /// When the `visual` bell's flash began, on the frame clock, or `None` while none is
+    /// running (`R9h-01`).
     ///
-    /// **Only the clear.** Every glyph, wash and explicitly-coloured cell background is
-    /// drawn over it at its own alpha through `One / OneMinusSourceAlpha` (`gpu.rs:119`),
-    /// so text stays opaque and only the cells nothing painted let the desktop through —
-    /// `cell.metal:761`, "a transparent background with no flash and no wash emits
-    /// nothing: the grid clear already painted it". That is what opacity means in a
-    /// terminal, and it needs no shader change to get.
+    /// **A CPU ramp, and the choice is on the record because both routes were open.** The
+    /// alternative was a new one-shot decay kind in `shape.metal` — `shape_anim`'s own doc
+    /// argues for exactly that shape, "a caret that pulsed by re-uploading its alpha would
+    /// upload on every frame of an idle terminal". Three things decided against it here.
+    /// The flash's alpha is a *number in the instance*, so on this side a test can read
+    /// the curve at 0 ms, 100 ms and 200 ms and after it — put the curve in the shader and
+    /// the only testable fact is that a kind byte was emitted, which is a tier-A behaviour
+    /// shipping unwitnessed. The kind byte is a wire format shared with the `.metal` file,
+    /// and `R9h-02` already moves one shared CPU↔shader struct in this change. And the
+    /// per-frame cost is a *count*, not a guess: the ramp arms `chrome_dirty` for the
+    /// twelve 60 Hz frames it lasts (twenty-four at 120 Hz), which is the same mechanism
+    /// the scroll rail's fade already runs — `rail_tick.redraw` — on every gesture. A bell
+    /// is rarer than a scroll, so the marginal cost sits under something already shipped.
+    bell_flash_started: Option<f64>,
+    /// `window.opacity`: the alpha the window's background is painted with, premultiplied
+    /// so the compositor can blend the window over what is behind it.
     ///
-    /// `1.0` is the shipped value and leaves the clear byte-identical to what it was
-    /// before this row existed (`R9e-06`).
+    /// **Two entrances, one per background path, because the two never both run.** A flat
+    /// palette clears the drawable and the alpha rides in [`Self::clear_color_rgba`]. The
+    /// four material palettes skip the clear entirely — `MATERIALS.md` §11's pass 0 writes
+    /// every pixel first — so there the alpha rides in `SubstrateUniforms::window_alpha`
+    /// and is multiplied into `substrate_fragment`'s return (`R9h-02`). Both are
+    /// premultiplied and both cover exactly the same pixels; the setting reads the same on
+    /// all eighteen palettes.
+    ///
+    /// **The background only.** Every glyph, wash and explicitly-coloured cell background
+    /// is drawn over it at its own alpha through `One / OneMinusSourceAlpha`
+    /// (`gpu.rs:119`), so text stays opaque and only the cells nothing painted let the
+    /// desktop through — `cell.metal:761`, "a transparent background with no flash and no
+    /// wash emits nothing: the grid clear already painted it". That is what opacity means
+    /// in a terminal.
+    ///
+    /// `1.0` is the shipped value and leaves both paths byte-identical to what they were
+    /// before this row existed (`R9e-06`): the clear because the premultiply is by one,
+    /// the substrate because the fragment's return is multiplied by one.
     window_opacity: f64,
     /// `window.close_on_exit`: whether a pane goes when its child does.
     ///
@@ -1538,6 +1591,7 @@ impl Renderer {
             close_on_exit: true,
             bell: mt_core::settings::BellMode::Off,
             bell_pending: false,
+            bell_flash_started: None,
             window_opacity: 1.0,
             frame_cap: None,
             ui_zoom: 1.0,
@@ -3955,6 +4009,12 @@ impl Renderer {
             // Only while the row is on, so nothing is queued under `off` (`R9e-05`).
             if update.bell && self.bell != mt_core::settings::BellMode::Off {
                 self.bell_pending = true;
+                // `visual` is the one mode this side performs. Restarted rather than
+                // extended: a program ringing twice mid-flash should read as one bell
+                // beginning again, not as a longer one (`R9h-01`).
+                if self.bell == mt_core::settings::BellMode::Visual {
+                    self.bell_flash_started = Some(now);
+                }
             }
             if update.bell
                 || update.title_changed
@@ -5624,6 +5684,20 @@ impl Renderer {
             self.chrome_dirty = true;
         }
 
+        // The `visual` bell's ramp, deliberately in the same place and the same shape as
+        // the rail's fade above: the alpha lives in the instance, so the layer carrying it
+        // has to be rebuilt to move it (`R9h-01`). `chrome_dirty` is set on the frame the
+        // flash *ends* as well, which is the frame that drops the quad — without it the
+        // last alpha would stay on screen until something else dirtied the layer.
+        if let Some(started) = self.bell_flash_started {
+            if bell_flash_alpha(now - started).is_none() {
+                self.bell_flash_started = None;
+            } else {
+                self.pacer.note_animation(now, 0.016);
+            }
+            self.chrome_dirty = true;
+        }
+
         // Before anything reads a glyph index this frame: a repack renumbers them all.
         self.recover_full_atlas(now);
         self.adopt_atlas_generation();
@@ -5855,6 +5929,7 @@ impl Renderer {
         self.draw_input_dock(&mut atlas, now);
         self.draw_preedit(&mut atlas);
         self.draw_rail(&mut atlas);
+        self.draw_bell_flash(now);
         self.chrome_dirty = false;
 
         if self.overlay.is_visible() {
@@ -6126,6 +6201,48 @@ impl Renderer {
         .with_zoom(self.layout.ui_scale);
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         crate::elements::statusbar::draw(&mut kit, rect, &model, &mut self.status_bar_cache);
+    }
+
+    /// `R9h-01`'s `visual` bell: one quad, stroked, around the whole window.
+    ///
+    /// **One instance and no fill.** `ShapeInstance` already draws a stroke band inside its
+    /// own rectangle (`shape.metal`'s `strokeA` term), so an edge flash is a window-sized
+    /// rect with a transparent `fill` and the accent in `stroke_col` — no second shape, no
+    /// new geometry, and nothing at all in the ring while no bell is ringing.
+    ///
+    /// Pushed **last** into `self.top`, so it sits over the status bar and the dock: it is
+    /// the window that is flashing, not the feed.
+    fn draw_bell_flash(&mut self, now: f64) {
+        let Some(started) = self.bell_flash_started else {
+            return;
+        };
+        let Some(alpha) = bell_flash_alpha(now - started) else {
+            return;
+        };
+        let band = (BELL_FLASH_BAND_PT * self.layout.scale).max(1.0);
+        self.top.shapes.push(ShapeInstance {
+            // Inset by half the band so the whole width lands inside the drawable: the
+            // stroke straddles the rectangle's own boundary.
+            origin: [(band * 0.5) as f32, (band * 0.5) as f32],
+            size: [
+                (self.layout.viewport[0] - band).max(0.0) as f32,
+                (self.layout.viewport[1] - band).max(0.0) as f32,
+            ],
+            radius: 0.0,
+            stroke_w: band as f32,
+            // Transparent: `base.a` is 0, so the fill term contributes nothing and only
+            // the band is painted.
+            fill: 0,
+            stroke_col: crate::elements::kit::with_alpha(
+                Role::Accent.color(&self.theme),
+                alpha as f32,
+            ),
+            grad_to: 0,
+            birth_ms: 0,
+            // The ramp is on the CPU — see `Renderer::bell_flash_started` for why.
+            anim: 0,
+            square_corners: crate::shape::corners::ALL,
+        });
     }
 
     /// Draws uncommitted IME text at the same caret rectangle AppKit uses for its
@@ -6659,6 +6776,9 @@ impl Renderer {
                 self.layout.scale as f32,
                 &self.theme,
                 self.chrome_bands(),
+                // `R9h-02`: the same row the flat palettes read out of the clear. Pass 0
+                // owns every pixel here, so this is the only place the alpha can enter.
+                self.window_opacity as f32,
             );
             substrate_draws = crate::substrate::Substrate::encode(
                 &enc,
@@ -13183,12 +13303,126 @@ line {line}"));
         ring(&mut renderer, 1);
         assert_eq!(renderer.take_bell(), Some(BellMode::Attention));
 
-        // §7's unknown chip: a hand-written `visual` is the row's own default, `off`, and
-        // does not switch on a pass this build does not have.
+        // **Inverted by `R9h-01`.** This block asserted the opposite until the flash
+        // existed: `visual` was an unknown chip, read back as `off`, and handed over
+        // nothing. The pass is built now, so the same three lines have to say the mode is
+        // real — and a `visual` ring still reaches `take_bell`, because `bell_action` is
+        // what decides AppKit does nothing with it, not this latch.
         set(&mut renderer, "visual");
-        assert_eq!(renderer.bell_mode(), BellMode::Off);
+        assert_eq!(renderer.bell_mode(), BellMode::Visual);
         ring(&mut renderer, 1);
-        assert_eq!(renderer.take_bell(), None);
+        assert_eq!(renderer.take_bell(), Some(BellMode::Visual));
+    }
+
+    /// `R9h-01`: the flash reaches the layer it is drawn from, and leaves it again.
+    ///
+    /// The curve is tested above without a GPU; this is the other half — that a ring under
+    /// `visual` puts **one** window-sized stroked quad into `self.top`, that its alpha is
+    /// the ramp's, and that the quad is gone once the flash is over rather than frozen at
+    /// its last value.
+    #[test]
+    fn a_visual_ring_puts_one_stroked_quad_on_the_window_and_takes_it_off_again() {
+        use mt_core::settings::BellMode;
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+        renderer
+            .settings
+            .borrow_mut()
+            .set(mt_core::Field::Bell, &mt_core::Value::Text(String::from("visual")));
+        renderer.adopt_all_settings();
+        assert_eq!(renderer.bell_mode(), BellMode::Visual);
+
+        // The flash is the only shape in the layer that is a stroke with no fill.
+        let band = |renderer: &Renderer| -> Option<ShapeInstance> {
+            renderer
+                .top
+                .shapes
+                .iter()
+                .find(|shape| shape.stroke_w > 0.0 && shape.fill == 0)
+                .copied()
+        };
+
+        renderer.chrome_dirty = true;
+        renderer.rebuild_overlay_layer(1.0);
+        assert!(band(&renderer).is_none(), "a flash with no bell rung");
+
+        renderer.session.as_mut().unwrap().feed_bytes(b"\x07");
+        renderer.poll_session(2.0);
+        renderer.chrome_dirty = true;
+        renderer.rebuild_overlay_layer(2.0);
+        let flash = band(&renderer).expect("a `visual` ring drew no flash");
+        assert_eq!(
+            flash.stroke_col & 0xff,
+            (0.55 * 255.0 + 0.5) as u32,
+            "the flash did not start at the ramp's peak"
+        );
+        // Window-sized, inset by half the band: it is the window flashing, not the feed.
+        let inset = (BELL_FLASH_BAND_PT * renderer.layout.scale) as f32;
+        assert_eq!(flash.size[0], renderer.layout.viewport[0] as f32 - inset);
+        assert_eq!(flash.size[1], renderer.layout.viewport[1] as f32 - inset);
+
+        // Half way: dimmer, still there.
+        renderer.chrome_dirty = true;
+        renderer.rebuild_overlay_layer(2.0 + BELL_FLASH_SECONDS / 2.0);
+        let half = band(&renderer).expect("the flash went out early");
+        assert!(
+            half.stroke_col & 0xff < flash.stroke_col & 0xff,
+            "the flash did not dim"
+        );
+
+        // Past the end: nothing at all. A quad frozen at its last alpha is the failure
+        // this half of the test exists for.
+        renderer.chrome_dirty = true;
+        renderer.rebuild_overlay_layer(2.0 + BELL_FLASH_SECONDS);
+        assert!(band(&renderer).is_none(), "the flash stayed on the window");
+    }
+
+    /// `R9h-01`: the `visual` bell's ramp, read off the instance it is carried in.
+    ///
+    /// This is the whole reason the curve lives on the CPU. The alpha is a number in a
+    /// `ShapeInstance`, so the flash's *behaviour* — not merely the fact that something was
+    /// emitted — is readable here: full strength at the ring, most of the decay spent in
+    /// the first 80 ms, and nothing at all once it is over.
+    #[test]
+    fn the_visual_bells_flash_ramps_down_and_then_stops_existing() {
+        // The peak is 0.55 of the accent, and it is a judgement rather than an authored
+        // number — `SETTINGS.md` §3.2 lists the bell as not in this build at all.
+        assert_eq!(bell_flash_alpha(0.0), Some(0.55));
+        // A square, not a line: half way through the flash it is already at a quarter
+        // strength, which is what makes it read as a flash rather than a slow pulse.
+        let half = bell_flash_alpha(BELL_FLASH_SECONDS / 2.0).expect("live at half");
+        assert!(
+            (half - 0.55 * 0.25).abs() < 1e-9,
+            "the tail is not quadratic: {half}"
+        );
+        assert!(half < 0.55 / 2.0, "a linear ramp would sit at or above half");
+        // Monotone down over the whole life, or it is a pulse and not a decay.
+        let mut previous = f64::INFINITY;
+        for step in 0..20 {
+            let alpha = bell_flash_alpha(BELL_FLASH_SECONDS * f64::from(step) / 20.0)
+                .expect("live inside the window");
+            assert!(alpha < previous, "the ramp went back up at step {step}");
+            previous = alpha;
+        }
+        // And it ends. Both edges, because the quad is dropped on the answer being `None`
+        // and a flash that never ended would sit on the window forever.
+        assert_eq!(bell_flash_alpha(BELL_FLASH_SECONDS), None);
+        assert_eq!(bell_flash_alpha(BELL_FLASH_SECONDS + 1.0), None);
+        assert_eq!(bell_flash_alpha(-0.001), None);
     }
 
     /// `window.opacity` reaches the clear the whole window is painted with, premultiplied.

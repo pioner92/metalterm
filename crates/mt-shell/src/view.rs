@@ -4190,10 +4190,15 @@ enum BellAction {
 /// the mode exists for is the long build finishing in a tab nobody is looking at. `audible`
 /// deliberately does **not** ask — a terminal bell that goes quiet when you are looking at
 /// it is not a bell (`R9e-05`).
+///
+/// `Visual` has **no** AppKit act, and that is the mode rather than an omission: the flash
+/// is a quad the renderer pushes into its own chrome layer when it latches the ring
+/// (`R9h-01`). Returning `None` here is what keeps it silent — a `visual` bell that also
+/// beeped would be two bells.
 fn bell_action(mode: mt_core::settings::BellMode, window_is_key: bool) -> Option<BellAction> {
     use mt_core::settings::BellMode;
     match mode {
-        BellMode::Off => None,
+        BellMode::Off | BellMode::Visual => None,
         BellMode::Audible => Some(BellAction::Beep),
         BellMode::Attention => (!window_is_key).then_some(BellAction::Attention),
     }
@@ -5620,6 +5625,13 @@ mod tests {
         use mt_core::settings::BellMode;
         for key in [true, false] {
             assert_eq!(bell_action(BellMode::Off, key), None, "key = {key}");
+            // `R9h-01`: the renderer draws this one. AppKit must do nothing, or a silent
+            // bell is also an audible one.
+            assert_eq!(
+                bell_action(BellMode::Visual, key),
+                None,
+                "the visual bell reached AppKit, key = {key}"
+            );
             assert_eq!(
                 bell_action(BellMode::Audible, key),
                 Some(BellAction::Beep),

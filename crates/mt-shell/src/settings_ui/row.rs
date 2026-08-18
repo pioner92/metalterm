@@ -10,7 +10,8 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSEvent, NSGraphicsContext, NSPasteboard, NSPasteboardTypeString, NSView,
+    NSBezierPath, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSPasteboard,
+    NSPasteboardTypeString, NSView,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSTimer};
 
@@ -29,6 +30,20 @@ use super::{
     draw_text, read, sc, text_width, write,
 };
 use crate::view::guard;
+
+/// What a press carries that a text box needs and no other control does (`R9h-05`).
+///
+/// A struct rather than two `bool` arguments so a call site cannot swap them: `hit` already
+/// takes one `bool`, and a third and fourth beside it would be exactly the shape of that
+/// bug. `hit` has one caller — `mouseDown:` — which is why there is no "plain click"
+/// constant here: an unused one would be a second way to say something only one site says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextPress {
+    /// Shift was down: extend the selection from the caret rather than replacing it.
+    pub shift: bool,
+    /// The second click of a double: take the word under the pointer.
+    pub double: bool,
+}
 
 /// What a row is: a real setting, or something the design draws that this build does not
 /// implement yet.
@@ -77,6 +92,12 @@ pub struct RowIvars {
     text_scroll: Cell<f64>,
     /// The text box from the last draw, for the same reason the slider keeps its track.
     text_box: Cell<Option<NSRect>>,
+    /// Whether the press that is still down landed in the text box (`R9h-05`).
+    ///
+    /// A drag has to know which control it started on: `mouseDragged:` already belongs to
+    /// the slider, and a drag that began on the value box must not move a slider on the
+    /// same row — nor may a drag that began on the track start selecting text.
+    text_dragging: Cell<bool>,
 }
 
 define_class!(
@@ -104,7 +125,15 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             guard("row mouseDown:", || {
                 let point = self.convertPoint_fromView(event.locationInWindow(), None);
-                self.hit(point, true);
+                // `R9h-05`: the two facts a text press needs and a click on anything else
+                // has no use for — shift extends the selection, and the second click of a
+                // double takes the word. Read here because `mouseDown:` is the only place
+                // in this file that has an `NSEvent` to read them from.
+                let shift = event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Shift);
+                let double = event.clickCount() >= 2;
+                self.hit(point, true, TextPress { shift, double });
             });
         }
 
@@ -114,14 +143,29 @@ define_class!(
             guard("tickKnob", || self.advance_knob());
         }
 
-        /// A slider follows the pointer. The chips and the toggle do not — a drag across
-        /// them would set every value it passed over.
+        /// A slider follows the pointer, and so does a selection in a text box. The chips
+        /// and the toggle do not — a drag across them would set every value it passed over.
+        ///
+        /// **Which one this is was decided at `mouseDown:`**, not here (`R9h-05`): a drag
+        /// that began in the value box keeps selecting even once the pointer has left the
+        /// box — dragging off the end of a field to select to it is the ordinary gesture —
+        /// and it must never reach the slider on the same row.
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             guard("row mouseDragged:", || {
                 let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                if self.ivars().text_dragging.get() {
+                    self.drag_text(point.x);
+                    return;
+                }
                 self.drag_slider(point);
             });
+        }
+
+        /// The press is over: the next drag is somebody else's.
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            guard("row mouseUp:", || self.ivars().text_dragging.set(false));
         }
 
         /// Only a text row takes the keyboard. Every other control is a click, and a row
@@ -202,6 +246,7 @@ impl RowView {
             draft: RefCell::new(Line::new(String::new())),
             text_scroll: Cell::new(0.0),
             text_box: Cell::new(None),
+            text_dragging: Cell::new(false),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this
@@ -1174,8 +1219,14 @@ impl RowView {
         ivars.text_box.set(Some(rect));
     }
 
-    /// A click inside the box takes focus and puts the caret where it landed.
-    fn focus_text(&self, x: f64, rect: NSRect) {
+    /// A press inside the box takes focus and starts one of three gestures (`R9h-05`).
+    ///
+    /// Plain press: caret, no selection, and the drag that may follow extends from here.
+    /// Shift: extend from wherever the caret already is, which is what makes
+    /// click-then-shift-click select the span between them. Second click of a double: the
+    /// word under the pointer. All three are one line each, because the selection itself
+    /// lives in [`Line`], where it has tests.
+    fn focus_text(&self, x: f64, rect: NSRect, press: TextPress) {
         if !self.ivars().editing.get() {
             if let Some(window) = self.window() {
                 window.makeFirstResponder(Some(self));
@@ -1186,6 +1237,41 @@ impl RowView {
                 return;
             }
         }
+        let index = self.caret_index_at(x, rect);
+        // A double-click is not a drag: the word is the whole gesture, and letting the
+        // pointer keep extending from it turns a mis-click into a wiped field.
+        self.ivars().text_dragging.set(!press.double);
+        if press.double {
+            self.edit_draft(|draft| draft.select_word_at(index));
+        } else if press.shift {
+            self.edit_draft(|draft| draft.select_to(index));
+        } else {
+            self.edit_draft(|draft| draft.caret_to(index));
+        }
+    }
+
+    /// One motion of a drag that began in the text box.
+    ///
+    /// The x alone: a drag is clamped to the one line the field holds, so leaving the box
+    /// vertically keeps selecting rather than stopping — which is the behaviour of every
+    /// other single-line field on the system.
+    fn drag_text(&self, x: f64) {
+        let Some(rect) = self.ivars().text_box.get() else {
+            return;
+        };
+        if !self.ivars().editing.get() {
+            return;
+        }
+        let index = self.caret_index_at(x, rect);
+        self.edit_draft(|draft| draft.select_to(index));
+    }
+
+    /// Which byte of the draft the point `x` is nearest, measured prefix by prefix.
+    ///
+    /// **The one thing in this row that no test can reach**, and the reason the probe
+    /// exists: it reads the palette, the face and the field's own scroll offset, none of
+    /// which exist without a window.
+    fn caret_index_at(&self, x: f64, rect: NSRect) -> usize {
         let palette = self.ivars().palette.borrow();
         let font = fonts::body(fonts::VALUE_PT);
         let draft = self.ivars().draft.borrow().text().to_string();
@@ -1206,11 +1292,11 @@ impl RowView {
             }
         }
         drop(palette);
-        self.edit_draft(|draft| draft.caret_to(best));
+        best
     }
 
     /// A click. Returns whether it landed on anything.
-    fn hit(&self, point: NSPoint, commit: bool) -> bool {
+    fn hit(&self, point: NSPoint, commit: bool, press: TextPress) -> bool {
         let Some(field) = self.wired() else {
             return false;
         };
@@ -1227,10 +1313,14 @@ impl RowView {
             && inside(&rect)
         {
             if commit {
-                self.focus_text(point.x, rect);
+                self.focus_text(point.x, rect, press);
             }
             return true;
         }
+        // Not the text box: whatever this press is, it is not a text drag. Cleared before
+        // the control is decided, so a press on the slider of a row whose box was clicked
+        // a moment ago cannot inherit the box's drag.
+        self.ivars().text_dragging.set(false);
 
         // Copied out before writing: the write repaints, and a repaint re-enters `draw`,
         // which replaces this very list.

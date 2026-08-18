@@ -715,17 +715,22 @@ impl ShellExec {
         let argv0 = CString::new(login_name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell name contains NUL"))?;
 
-        let zsh_integration = (name == b"zsh").then(prepare_zsh_integration).transpose()?;
+        // `R9h-04`: `Integration::leaf`, not a literal. The list that decides what
+        // `shell.startup_command`'s row promises is the same one these three read.
+        let integration = std::str::from_utf8(name).ok().and_then(Integration::for_shell);
+        let zsh_integration = (integration == Some(Integration::Zsh))
+            .then(prepare_zsh_integration)
+            .transpose()?;
         // Recorded before the fork, like everything else here.
         let zsh_reports = zsh_integration.is_some();
         // bash and fish each get their integration by a route the shell already offers,
         // rather than by editing anything of the user's: bash through an rcfile that
         // sources theirs first, fish through the vendor `conf.d` it reads from
         // `XDG_DATA_DIRS`. Removing the terminal removes the integration with it.
-        let bash_rcfile = (name == b"bash")
+        let bash_rcfile = (integration == Some(Integration::Bash))
             .then(prepare_bash_integration)
             .transpose()?;
-        let fish_data_dir = (name == b"fish")
+        let fish_data_dir = (integration == Some(Integration::Fish))
             .then(prepare_fish_integration)
             .transpose()?;
         let overridden = |key: &[u8]| {
@@ -1003,6 +1008,50 @@ fn integration_dir(shell: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir)
+}
+
+/// The shells this build generates an rc file for — **the one list**, beside the code that
+/// acts on it (`R9h-04`).
+///
+/// It was two lists until 2026-08-18: this file picked a `prepare_*` off the shell's leaf
+/// name at the fork, and `settings::INTEGRATED_SHELLS` decided independently what
+/// `shell.startup_command`'s row *said*. The copy that would have gone quietly wrong is the
+/// row's — it would keep promising a shell runs the command after this file stopped
+/// generating that shell's rc file, and nothing would have said so.
+///
+/// [`Integration::leaf`] is an exhaustive match, so a variant added here without a name is
+/// a build error rather than a silent gap, and the fork below compares against `leaf()`
+/// rather than against a literal, so the two can no longer be renamed apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integration {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+impl Integration {
+    /// Every shell with an integration.
+    pub const ALL: [Self; 3] = [Self::Zsh, Self::Bash, Self::Fish];
+
+    /// The leaf name of the executable, which is what the fork dispatches on.
+    #[must_use]
+    pub const fn leaf(self) -> &'static str {
+        match self {
+            Self::Zsh => "zsh",
+            Self::Bash => "bash",
+            Self::Fish => "fish",
+        }
+    }
+
+    /// Which integration a `shell.command` (or `$SHELL`) would get, or `None` for a shell
+    /// this build generates nothing for.
+    ///
+    /// Takes the leaf of a path, and trims, because the value comes from a text field.
+    #[must_use]
+    pub fn for_shell(shell: &str) -> Option<Self> {
+        let leaf = shell.trim().rsplit('/').next().unwrap_or_default();
+        Self::ALL.into_iter().find(|kind| kind.leaf() == leaf)
+    }
 }
 
 struct ZshIntegration {
@@ -1420,6 +1469,75 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// `R9h-04`: **the fold's guard, and it is not a comparison of two lists.**
+    ///
+    /// Comparing `settings::INTEGRATED_SHELLS` against `Integration::ALL` would only prove
+    /// that a copy still matches its copy. What can actually rot is the *other* seam: the
+    /// row promises a shell evaluates `METALTERM_STARTUP`, and what makes that true is the
+    /// rc file this file generates for it. So the assertion runs both ways — every shell on
+    /// the list is one the row promises, **and** the file the fork would write for it
+    /// really does `eval` the variable. Delete the `eval` from any of the three wrappers
+    /// and this reddens; add a fourth variant and it will not compile until it has a leaf
+    /// name and a route.
+    #[test]
+    fn every_shell_the_row_promises_writes_an_rc_file_that_evaluates_the_command() {
+        for kind in Integration::ALL {
+            assert!(
+                crate::settings::shell_runs_startup_command(kind.leaf()),
+                "`{}` has an integration and the row promises nothing for it",
+                kind.leaf()
+            );
+            // A full path, the way `shell.command` actually holds one.
+            assert!(
+                crate::settings::shell_runs_startup_command(&format!("/bin/{}", kind.leaf())),
+                "`/bin/{}` did not resolve to its leaf",
+                kind.leaf()
+            );
+            let generated = match kind {
+                Integration::Zsh => zsh_interactive_wrapper(),
+                Integration::Bash => {
+                    let env_file = prepare_bash_integration().expect("bash integration");
+                    fs::read_to_string(env_file).expect("the bash env file")
+                }
+                Integration::Fish => {
+                    let dir = prepare_fish_integration().expect("fish integration");
+                    let snippet = dir
+                        .join("fish")
+                        .join("vendor_conf.d")
+                        .join("metalterm_startup.fish");
+                    fs::read_to_string(snippet).expect("the fish startup snippet")
+                }
+            };
+            assert!(
+                generated.contains("METALTERM_STARTUP"),
+                "the rc file this build writes for `{}` never reads the variable:\n{generated}",
+                kind.leaf()
+            );
+        }
+
+        // And the row promises nothing it cannot keep. `sh` is the one worth naming: it is
+        // what an empty `$SHELL` falls back to at the fork, and it gets no rc file.
+        for bare in ["/bin/tcsh", "/bin/ksh", "/bin/sh", "nu", "", "   "] {
+            assert!(
+                !crate::settings::shell_runs_startup_command(bare),
+                "the row promised `{bare}` would run the startup command"
+            );
+        }
+
+        // One list, still: this is the weak half of the test and it is here only to catch
+        // a re-introduced copy, not to stand on its own.
+        assert_eq!(
+            crate::settings::INTEGRATED_SHELLS.len(),
+            Integration::ALL.len()
+        );
+        for (promised, kind) in crate::settings::INTEGRATED_SHELLS
+            .iter()
+            .zip(Integration::ALL)
+        {
+            assert_eq!(*promised, kind.leaf());
+        }
+    }
 
     /// The whole point of the bare shell: the user's own startup file is not read, so no
     /// prompt theme is ever installed. A theme cannot be talked out of painting — the
