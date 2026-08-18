@@ -18,7 +18,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use mt_core::{Pty, WinSize, default_theme};
+use mt_core::{Pty, ShellSettings, WinSize, default_theme, set_shell_settings};
 
 const SIZE: WinSize = WinSize {
     rows: 24,
@@ -71,6 +71,10 @@ fn a_startup_command_runs_in_the_shell_before_its_first_prompt_mark() {
     std::fs::create_dir_all(&config).expect("could not create the temp root");
     // SAFETY: single-threaded — this binary holds exactly one test, for this reason.
     unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
+    // The settings file is this test's subject, so it asks for it: since `R9e-07` the spawn
+    // path reads no config unless a process says it wants the user's. `shell_command.rs`'s
+    // phase 4 is the guard on the other side of that switch.
+    set_shell_settings(ShellSettings::UserConfig);
 
     // The control first: the same shell, the same everything, with no startup command.
     // Without it, a marker that came from somewhere else would read as a pass.

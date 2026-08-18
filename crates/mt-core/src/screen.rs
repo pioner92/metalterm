@@ -362,6 +362,13 @@ impl Cell {
     ///
     /// `written` is deliberately absent: an erased cell remembers that it was written
     /// for morph classification, but it must not keep an otherwise empty row occupied.
+    ///
+    /// **Combining marks are absent for a different reason: this type cannot see them.**
+    /// They live in a side table beside the cells (`Screen::marks`), so a caller deciding
+    /// "is there anything here" must consult that table itself — `GridSource::cell` does,
+    /// which is `R4c-02`. The readers that do *not* are the ones that measure a line's
+    /// content extent (`trim_trailing`, `row_content`, `last_content_row`); a mark on a
+    /// trailing space is still trimmed out of history there.
     pub(crate) const fn occupies_row(self) -> bool {
         // `WIDE_TRAIL` is here because a continuation cell is a blank that belongs to the
         // glyph beside it: trimmed off the end of a line on the way into history, its
@@ -2319,24 +2326,42 @@ impl Screen {
         if row >= self.rows {
             return;
         }
-        // An erase over the column that carries the row's continuation ends the line: EL, ED and
-        // both scrolls' blanking all arrive here, so this is the only place *an erase* needs to
-        // say so. R2x-02 was the older comment's claim to be the only place at all, which the
-        // editing primitives disproved — they *move* that column rather than erasing it, which
-        // is `shift_wrap`'s job.
+        // **An erase does not end the line — `R4b-03`, direction D-10.** This used to clear the
+        // continuation whenever the erased range covered the column carrying it, which made our
+        // two write paths answer differently about the same cell: printing a space over that
+        // column left the flag standing, erasing it did not. D-10 settled the direction as
+        // *keep ours* — the flag is a property of the row, as it is in ghostty
+        // (`Row::is_wrapped` reads `RowData::WRAP`), not of the last cell as it is in rio
+        // (`WRAPLINE` on the final `Square`) and wezterm (the last cell's `wrapped`
+        // attribute) — so the two paths are made to agree by having **neither** of them end
+        // the line. `ADDENDUM.md` §2.8 has the count that decided it.
         //
-        // Read `to_col >= self.cols` while the continuation was a bool and could only ever sit
-        // at the last column. Now that a `DCH` can leave it further in, the range is what
-        // decides, which is also the answer both witnesses give: their flag is a cell, and an
-        // erase that reaches that cell replaces it.
-        if self
-            .wrap_col
-            .get(usize::from(row))
-            .is_some_and(|&at| at != NO_WRAP && at >= from_col && at < to_col)
-        {
+        // **What it costs, measured rather than inferred**: on the *erase* axis all four
+        // engines drop the flag, ghostty included (`semantics.rs`'s F12 prints
+        // `gh Some([false, …])` for `ECH` over the column), so this is now the one engine of
+        // four that keeps it there. That is the price of the symmetry, it is the owner's call
+        // and not this function's, and it is written here so the next reader does not take the
+        // silence for an oversight.
+        //
+        // **A row erased in its entirety is a different fact and still clears**, and the
+        // boundary is exactly where the row stops being the line it was rather than where a
+        // cell stops holding a character. `ED 2` and `EL 2` wipe the row; nothing about the
+        // old line survives for a continuation to be a fact *about*, and leaving the flag
+        // there is not a divergence but a bug — measured, not argued: wrap a row, `\e[2J`,
+        // write `ab\r\ncd` into the cleared rows and resize to three columns, and row 0's
+        // stale flag joins them into one logical line, reflowing `"ab"` off the screen
+        // entirely (`a_full_screen_erase_ends_the_logical_line`). The same rows recycled by a
+        // scroll clear for the same reason, said again at those two sites.
+        //
+        // What this leaves preserving is what `R4b-03` is actually about: an erase of *some*
+        // of the row — `ECH` over the continuation column, `EL` from a column part-way along
+        // — which is the same shape as printing over that column, and now gives the same
+        // answer. R2x-02's editing primitives are unaffected either way: they *move* the
+        // column rather than erasing it, which is `shift_wrap`'s job.
+        let to = to_col.min(self.cols);
+        if from_col == 0 && to >= self.cols {
             self.set_wrapped(row, false);
         }
-        let to = to_col.min(self.cols);
         // Blanking a whole row, in one pass instead of a call per column.
         //
         // This is what a line feed costs once the row ring has taken the grid move away:
@@ -2445,6 +2470,11 @@ impl Screen {
         self.shift_deletion_candidates(top, bottom, n, true);
         self.touch_rows(top, top + moved);
         for row in top + moved..=bottom {
+            // A recycled row is a new line, not an erased one. `erase_cells_inner` stopped
+            // ending lines with `R4b-03`, and it is the wrong place to say this anyway: what
+            // clears the continuation here is that the row it belonged to has left, which is a
+            // fact about the scroll and not about the cells being blanked.
+            self.set_wrapped(row, false);
             self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
         self.refresh_last_content_row();
@@ -2468,6 +2498,8 @@ impl Screen {
         self.shift_deletion_candidates(top, bottom, n, false);
         self.touch_rows(top + n, bottom + 1);
         for row in top..top + n {
+            // The mirror of `scroll_up`'s: a recycled row carries no continuation. `R4b-03`.
+            self.set_wrapped(row, false);
             self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
         self.refresh_last_content_row();
@@ -2653,14 +2685,28 @@ impl GridSource for Screen {
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
         let (cell, marks, birth) = self.view_cell_with_birth(col, row)?;
-        // "Nothing here" means no glyph, no background, no decoration, and not a
-        // continuation column:
+        // "Nothing here" means no glyph, no background, no decoration, no combining mark,
+        // and not a continuation column:
         //
         // * an underlined or struck space still has a rule to draw;
+        // * **a space carrying a combining mark still has the mark to draw** — the mark is
+        //   a side table `Cell::occupies_row` cannot see (`R4c-02`), and every other engine
+        //   that can express one keeps it. Read here rather than in `occupies_row` because
+        //   this is the accessor that has the marks in hand, and because widening the
+        //   `Cell` predicate would move the line's *content* boundary — `trim_trailing`,
+        //   `row_content` and `last_content_row` all read it, and that is the reflow and
+        //   scrollback edge, not a drawing question;
         // * a continuation cell is reported even though it draws no glyph, because
         //   selection and hit-testing have to know the column is spoken for — the
         //   instance builder skips it on the blank-glyph test it already applies.
-        if !cell.occupies_row() {
+        //
+        // The blank-glyph test is also why the mark reaches a picture rather than only an
+        // oracle reading: `grid.rs:1050-1055` sends any cell with a mark through
+        // `index_for_cluster`, which rasterises base + mark and returns `BLANK_INDEX` only
+        // when the pair has no ink (`atlas.rs:470-512`). A space with no mark still goes
+        // through `index_for`, still comes back blank, and is still skipped — so nothing
+        // below widens into "any cell is occupied".
+        if !cell.occupies_row() && marks[0] == '\0' {
             return None;
         }
         Some(SourceCell {
@@ -3459,6 +3505,41 @@ mod combining_tests {
             s.cell(0, 0).unwrap().marks[0],
             '\0',
             "a rewrite must not inherit the old cell's accents"
+        );
+    }
+
+    /// **`R4c-02`'s refusal, measured — the predicate was not widened.** Making a marked
+    /// space visible is a question about what *draws*; making it "occupy" its row is a
+    /// question about where a line's content **ends**, which is the reflow and scrollback
+    /// boundary and `R2x-02`'s subject. The fix is at `GridSource::cell` and not in
+    /// `Cell::occupies_row` precisely so this stays true, and the oracle cannot see the
+    /// difference — a row of text renders a reported blank and an unreported one identically.
+    ///
+    /// So it is pinned here: the accessor reports the marked space, and the line's extent does
+    /// not know about it. Widen `occupies_row` and this reddens while `b3_…` stays green.
+    #[test]
+    fn a_marked_trailing_space_does_not_extend_the_line() {
+        let mut s = screen();
+        s.put(0, 0, 'a', FG, 0, 0, 100);
+        s.put(1, 0, ' ', FG, 0, 0, 100);
+        s.add_combining(1, 0, '\u{0301}');
+
+        assert_eq!(
+            s.cell(1, 0).map(|c| c.marks[0]),
+            Some('\u{0301}'),
+            "the accessor must report the marked space — that is R4c-02"
+        );
+        assert_eq!(
+            s.row_content[0], 1,
+            "the marked space was counted as this line's content; the predicate was widened"
+        );
+        assert_eq!(s.content_rows(), 1, "the marked space moved the buffer's content extent");
+        let trimmed = trim_trailing(&s.cells[s.row_start(0)..s.row_start(0) + usize::from(s.cols)]);
+        assert_eq!(
+            trimmed.len(),
+            1,
+            "the marked space survived into history's trimmed tail; that is `R3e-01`'s subject \
+             and it is not what this fix changed"
         );
     }
 
@@ -4617,6 +4698,15 @@ mod wrap_flag_tests {
         assert!(!s.is_wrapped(99), "out of range answers false, not a panic");
     }
 
+    /// **Both halves are as they were, and `R4b-03` added the third.** A *whole-row* erase
+    /// still ends the logical line — the row stops being the line it was, which is the same
+    /// fact a recycle records — and stopping short of the last column still leaves it alone.
+    ///
+    /// What `R4b-03` changed is narrower than either: an erase of **part** of the row that
+    /// happens to cover the continuation column. That is the same shape as printing over that
+    /// column, and since D-10 settled the direction as keep-ours it now gives the same answer.
+    /// The two cases below it are its neighbours: the same column, printed over rather than
+    /// erased, and the whole-row erase that still clears.
     #[test]
     fn erasing_through_the_last_column_clears_the_flag() {
         let mut s = Screen::new(10, 3, FG);
@@ -4625,7 +4715,75 @@ mod wrap_flag_tests {
         s.erase_cells(0, 0, 9, Blank::NONE);
         assert!(s.is_wrapped(0));
         s.erase_cells(0, 0, 10, Blank::NONE);
-        assert!(!s.is_wrapped(0), "the final cell is blank, so nothing continues");
+        assert!(!s.is_wrapped(0), "the whole row was erased; nothing continues");
+    }
+
+    /// **`R4b-03`, direction D-10: the asymmetry, and it is one cell wide.** Erasing *just*
+    /// the continuation column used to end the line while printing over it did not, so our
+    /// own two paths answered differently about the same cell. Both preserve now.
+    ///
+    /// The third case is the boundary and it is what keeps this from being "an erase never
+    /// ends a line": the moment the erase covers the row, the flag goes.
+    #[test]
+    fn erasing_only_the_continuation_column_keeps_the_flag_as_a_print_does() {
+        let mut s = Screen::new(10, 3, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        // `ECH 1` at the last column: one cell, erased.
+        s.erase_cells(0, 9, 10, Blank::NONE);
+        assert!(s.is_wrapped(0), "an ECH over the continuation column ended the line");
+
+        // The same column, printed over. This never cleared the flag and still does not —
+        // the two paths now agree, which is the whole of R4b-03's mechanical half.
+        let mut s = Screen::new(10, 3, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        s.write_row(0, "abcdefghi ", 100);
+        assert!(s.is_wrapped(0), "a print over the continuation column ended the line");
+
+        // The boundary: cover the row and it clears.
+        s.erase_cells(0, 0, 10, Blank::NONE);
+        assert!(!s.is_wrapped(0), "a whole-row erase left the line claiming a continuation");
+    }
+
+    /// **The reflow consequence a partial-erase rule must not reach — `R4b-03`.** A stale
+    /// continuation on a *cleared* row is not a divergence, it is data loss: reflow joins the
+    /// row to the one below, and the join takes the row's own content off the screen.
+    ///
+    /// Measured while `R4b-03` was being written, on the version that preserved over every
+    /// erase: `\e[2J` then `ab\r\ncd` then a resize to three columns gave
+    /// `["  c", "d", "", …]` — `"ab"` gone. Both spellings of a full clear are here because
+    /// `erase_cells_inner`'s own comment names them together: `ED 2`, and the `EL 2` per row
+    /// that a full-screen TUI emits on `SIGWINCH`.
+    #[test]
+    fn a_full_screen_erase_ends_the_logical_line() {
+        for (name, erase) in [
+            ("ED 2", "\x1b[2J"),
+            ("EL 2 per row", "\x1b[1;1H\x1b[2K\x1b[2;1H\x1b[2K\x1b[3;1H\x1b[2K\x1b[4;1H\x1b[2K"),
+        ] {
+            let mut t = crate::Term::new(5, 4);
+            t.advance(b"abcdefg", 1000);
+            assert!(t.screen().is_wrapped(0), "{name}: the fixture must wrap");
+            t.advance(erase.as_bytes(), 1000);
+            assert!(!t.screen().is_wrapped(0), "{name}: a cleared row still claims a continuation");
+
+            t.advance(b"\x1b[1;1Hab\r\ncd", 1000);
+            t.resize(3, 6);
+            let rows: Vec<String> = (0..3)
+                .map(|r| {
+                    (0..t.cols())
+                        .map(|c| t.cell(c, r).map_or(' ', |x| x.ch))
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                vec!["ab".to_string(), "cd".to_string(), String::new()],
+                "{name}: the rewritten rows were rewrapped as one logical line"
+            );
+        }
     }
 
     #[test]

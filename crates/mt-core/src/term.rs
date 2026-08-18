@@ -1769,6 +1769,32 @@ impl TermState {
 
 struct Performer<'a>(&'a mut TermState);
 
+/// How many parameters a CSI final takes when it is one of the fixed-arity control
+/// functions [`Performer::csi_dispatch`] implements in its standard (no-intermediate) form —
+/// `None` for everything else. `R4c-01`.
+///
+/// **The list is exactly the standard-form arms of that `match`, and it is a list rather than
+/// a rule for a reason.** A final byte's arity belongs to the control function, not to the
+/// byte: `T` is `SD` with one parameter and xterm's highlight-tracking request with five,
+/// `S` is `SU` here and `XTSMGRAPHICS` behind a `?`, and `s` is either `SCOSC` or DECSLRM
+/// depending on how many parameters arrive. Naming only what this terminal implements, and
+/// only unprefixed, keeps the rejection from reaching a sequence whose arity we would be
+/// guessing at.
+///
+/// Absent on purpose: `m` (`SGR`), `h`/`l` (`SM`/`RM`) and `s`/`u`. The first three are
+/// variadic — a parameter *list* is the point — and `s` is the ambiguity above.
+const fn fixed_arity(action: char) -> Option<usize> {
+    Some(match action {
+        // `Pn`. `CUU`/`CUD`/`CUF`/`CUB`, `CHA`/`HPA`/`VPA`, `ED`/`EL`, `IL`/`DL`, `DCH`/`ICH`,
+        // `ECH`, `SU`/`SD`, `REP`, `TBC`, `CHT`/`CBT`, `DA`, `DSR`.
+        'A' | 'B' | 'C' | 'D' | 'G' | 'I' | 'J' | 'K' | 'L' | 'M' | 'P' | 'S' | 'T' | 'X'
+        | 'Z' | '@' | '`' | 'a' | 'b' | 'c' | 'd' | 'e' | 'g' | 'n' => 1,
+        // `Pn ; Pn`. `CUP`/`HVP`, and `DECSTBM`.
+        'H' | 'f' | 'r' => 2,
+        _ => return None,
+    })
+}
+
 impl Perform for Performer<'_> {
     /// Collects only. The write happens in [`TermState::flush_print_run`].
     ///
@@ -1927,6 +1953,31 @@ impl Perform for Performer<'_> {
         // unsupported protocol probes into real screen mutations, so the parser's
         // classification is authoritative.
         if ignore {
+            return;
+        }
+        // **A surplus parameter makes it a different control function — `R4c-01`.** `CUP`
+        // takes two, so `CSI 3;5;1 H` is not a `CUP`, and wezterm, qwertty and libghostty all
+        // drop the sequence. We took the first two and discarded the rest, because the only
+        // arity `vte` enforces is its own **32-parameter** overflow: the threshold measurement
+        // read *"first filler count at which a CUP stops being honoured: mt 31 · rio 31 · wez 1
+        // · qw 1 · gh 1"*, with rio on our side of it because it shares vte's ground dispatch
+        // with us and not because it made the same decision.
+        //
+        // Two of the six measured cases changed **content**, which is why this is not
+        // cosmetic: `abcde\e[1;1H\e[2;1@` left `"  abcde"` on us against `"abcde"` on both
+        // witnesses, and `abcde\e[1;3H\e[0;1K` left `"ab"` against `"abcde"`.
+        //
+        // **Narrow twice over.** [`fixed_arity`] names only the finals this function actually
+        // implements in the standard form, so nothing that used to reach a `_ => {}` changes;
+        // and the test is skipped entirely unless `intermediates` is empty, because a final's
+        // arity is not a property of the byte on its own — `CSI Pl ; Pr s` is DECSLRM where a
+        // bare `CSI s` saves the cursor, and every private form takes a list. A **variadic**
+        // final takes as many parameters as it is given, and there every lineage agrees with
+        // us; `a7_a_surplus_parameter_…` in `semantics.rs` keeps that half green.
+        if intermediates.is_empty()
+            && let Some(arity) = fixed_arity(action)
+            && params.iter().count() > arity
+        {
             return;
         }
         let arg = |n: usize, default: u16| -> u16 {
@@ -4700,6 +4751,71 @@ mod tests {
         assert_eq!(t.cursor(), before);
     }
 
+    /// **The same rule at the control function's own arity rather than at vte's — `R4c-01`.**
+    ///
+    /// The test above measures the *32-parameter* overflow, which is the only arity `vte`
+    /// enforces and was the only one we had: `CSI 3;5;1 H` has three parameters, `CUP` takes
+    /// two, and we honoured it as a `CUP` while wezterm, qwertty and libghostty all dropped
+    /// the sequence. The threshold this pins is one filler, not thirty-one.
+    ///
+    /// Both halves, because the negative one is what keeps the change narrow: a **variadic**
+    /// final takes as many parameters as it is given, and rejecting one of those would be a
+    /// new defect rather than a fix. `semantics.rs`'s `a7_a_surplus_parameter_…` measures the
+    /// same rule against the other lineages.
+    #[test]
+    fn a_surplus_parameter_on_a_fixed_arity_final_drops_the_sequence() {
+        // The caret cases, at one filler past the arity.
+        for (name, bytes) in [
+            ("CUP takes two", "\x1b[3;5;1H"),
+            ("CUP, two surplus", "\x1b[3;5;1;1H"),
+            ("CHA takes one", "\x1b[5;1G"),
+            ("CUU takes one", "\x1b[2;1A"),
+        ] {
+            let mut t = term(10, 5);
+            feed(&mut t, "\x1b[3;3H");
+            let before = t.cursor();
+            feed(&mut t, bytes);
+            assert_eq!(t.cursor(), before, "{name}: a surplus parameter still moved the caret");
+        }
+
+        // The two that change content, which is why the row carried a severity.
+        let mut t = term(10, 5);
+        feed(&mut t, "abcde\x1b[1;1H\x1b[2;1@");
+        assert_eq!(line(&t, 0), "abcde", "a surplus parameter on ICH still shifted the row");
+
+        let mut t = term(10, 5);
+        feed(&mut t, "abcde\x1b[1;3H\x1b[0;1K");
+        assert_eq!(line(&t, 0), "abcde", "a surplus parameter on EL still erased");
+
+        // **The negative half.** A variadic final is untouched — three parameters on `SGR` are
+        // a parameter *list*, and every lineage takes them.
+        let mut plain = term(10, 5);
+        feed(&mut plain, "X");
+        let mut styled = term(10, 5);
+        feed(&mut styled, "\x1b[1;4;31mX");
+        assert_eq!(line(&styled, 0), "X", "SGR with three parameters was rejected; it is variadic");
+        assert_ne!(
+            styled.cell(0, 0).map(|c| c.fg),
+            plain.cell(0, 0).map(|c| c.fg),
+            "SGR 31 never reached the pen — the variadic half was gated"
+        );
+        assert_ne!(
+            styled.cell(0, 0).map(|c| c.flags),
+            plain.cell(0, 0).map(|c| c.flags),
+            "SGR 4 never reached the pen — only the first parameter was read"
+        );
+
+        // And the arity applies to the *standard* form only: `CSI ? … h` is a mode list, so a
+        // third parameter there is ordinary. Read through the behaviour rather than the flag:
+        // autowrap off, then a three-mode `SM` that turns it back on.
+        let mut t = term(5, 4);
+        feed(&mut t, "\x1b[?7l");
+        feed(&mut t, "abcdefg");
+        assert_eq!(line(&t, 1), "", "the control failed: autowrap was still on");
+        feed(&mut t, "\x1b[?1;7;25h\x1b[2J\x1b[1;1Habcdefg");
+        assert_eq!(line(&t, 1), "fg", "a private mode list was rejected as surplus parameters");
+    }
+
     /// `⌘K` keeps the prompt row and takes everything else — screen and history both.
     #[test]
     fn clearing_keeps_the_caret_row_and_drops_the_rest() {
@@ -7083,12 +7199,18 @@ mod resize_tests {
         );
     }
 
-    /// The flag belongs to the row's content, and the two ways of finding that out.
+    /// The flag belongs to the **row**, and the two ways of finding that out.
     ///
-    /// A line feed on a row the program is not writing changes nothing about it, so the
-    /// wrap survives; an erase through the last column blanks the cell that was
-    /// continuing, so it does not. Both witnesses in the oracle read it this way, and we
-    /// read the first case the other way until A4 measured it (`oracle-divergences.md`).
+    /// A line feed on a row the program is not writing changes nothing about it, so the wrap
+    /// survives; we read that case the other way until A4 measured it
+    /// (`oracle-divergences.md`).
+    ///
+    /// **The erase half is unchanged by `R4b-03` and that is worth a sentence**, because the
+    /// row is about erases. `\e[1;1H\e[K` covers the whole row, and a row erased in its
+    /// entirety stops being the line it was — every engine ends the line there and so do we.
+    /// What D-10's direction changed is the *partial* erase, an `ECH` over the continuation
+    /// column alone, which is the same shape as printing over it:
+    /// `screen.rs`'s `erasing_only_the_continuation_column_keeps_the_flag_as_a_print_does`.
     #[test]
     fn a_line_feed_on_a_wrapped_row_does_not_unwrap_it() {
         let mut t = Term::new(5, 4);
