@@ -36,6 +36,16 @@ pub struct SourceCell {
     /// something a hundredth of a percent of cells have. The renderer resolves it through
     /// [`GridSource::cluster`] only when it is non-zero.
     pub cluster: crate::screen::ClusterId,
+    /// SGR 58's underline colour, RGBA8 sRGB, or [`NO_UL_COLOUR`](crate::screen::NO_UL_COLOUR)
+    /// when the underline is drawn in this cell's own foreground — which is every cell of
+    /// every session that never met one.
+    ///
+    /// The **resolved** colour rather than an id, for the reason `Screen::ul_colours` gives:
+    /// a colour is four bytes already, and an id would have to survive the alternate-screen
+    /// swap that replaces the table it indexes. Four bytes on a `Copy` struct the glyph pass
+    /// builds on the stack per cell — nothing is allocated and nothing is stored per cell in
+    /// the instance buffer, which reads this only on the underline path.
+    pub ul_colour: u32,
 }
 
 impl SourceCell {
@@ -49,6 +59,7 @@ impl SourceCell {
             birth_ms: 0,
             marks: crate::screen::NO_MARKS,
             cluster: crate::screen::NO_CLUSTER,
+            ul_colour: crate::screen::NO_UL_COLOUR,
         }
     }
 

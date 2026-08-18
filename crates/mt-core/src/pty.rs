@@ -1938,11 +1938,22 @@ mod tests {
             .filter(|s| !s.is_empty())
             .map(|s| s.split('=').next().unwrap_or(s))
             .collect();
-        for capability in ["E3", "Smulx", "Su", "Sync", "Tc"] {
+        // **`Setulc`/`Setulc1` moved up from the list below by `R7-02c`, and the move is the
+        // point.** They sat among the *refusals* because `apply_sgr` had no arm for SGR 58 and
+        // dropped the colour; G6 implements it end to end — parser, side table, rule shader —
+        // so the entry now tells the truth by declaring them, where before it told the truth
+        // by staying silent. This test is what makes either direction a claim somebody checks:
+        // advertising an unimplemented capability sends every program down a path we drop
+        // (R4e), and *not* advertising an implemented one means neovim never emits the
+        // sequence at all, which is the state G6 was filed against.
+        for capability in ["E3", "Setulc", "Setulc1", "Smulx", "Su", "Sync", "Tc"] {
             assert!(tokens.contains(capability), "{capability} missing from the entry");
         }
+        // `ol` stays here and it is not the underline-colour reset: no entry on this machine
+        // defines it (checked with `infocmp -x` against xterm-direct, tmux-256color and
+        // alacritty), and every consumer of `Setulc` emits `\e[59m` literally instead.
         for capability in [
-            "Cr", "Cs", "Setulc", "Setulc1", "ccc", "flash", "initc", "mc0", "mc4", "mc5",
+            "Cr", "Cs", "ccc", "flash", "initc", "mc0", "mc4", "mc5",
             "mc5i", "meml", "memu", "ol", "rmm", "smm",
         ] {
             assert!(
@@ -1967,6 +1978,29 @@ mod tests {
             assert_eq!(
                 expanded.stdout, expected,
                 "Sync {parameter} expanded to the wrong DEC mode edge"
+            );
+        }
+        // **The expansions, because declaring a capability is not implementing one.** These
+        // are the exact bytes a program reads out of the entry and sends back at us, and they
+        // are the bytes `sgr_58_reads_every_form_38_reads` parses and
+        // `g6_sgr_58_and_59_agree_with_three_lineages` measures against rio, wezterm and
+        // qwertty — so the contract and the parser are pinned to one another here rather than
+        // agreeing by inspection. Measured against a real neovim in
+        // `tests/nvim_undercurl.rs`, which reads this entry and emits exactly the first of
+        // them.
+        for (capability, parameter, expected) in [
+            ("Setulc", "16711680", &b"\x1b[58:2::255:0:0m"[..]),
+            ("Setulc1", "1", &b"\x1b[58:5:1m"[..]),
+        ] {
+            let expanded = std::process::Command::new("tput")
+                .env("TERMINFO", &dir)
+                .args(["-T", "metalterm", capability, parameter])
+                .output()
+                .expect("tput");
+            assert!(expanded.status.success(), "tput could not expand {capability}");
+            assert_eq!(
+                expanded.stdout, expected,
+                "{capability} {parameter} expanded to something the parser does not read"
             );
         }
         let _ = fs::remove_dir_all(&dir);

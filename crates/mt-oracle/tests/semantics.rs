@@ -4998,19 +4998,17 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
             "F12 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    gh  {:?}",
             three.mt, three.rio, three.wez, three.gh
         );
-        // **Three characterised cases now, not one — `R4b-03`, session R3e.** The list was
-        // just the overwrite while an erase still ended the line here; D-10 settled that our
-        // continuation is row data and R3e made the erase path agree with the print path, so
-        // the two erase cases join it. All three are the same fact seen three ways: a flag
-        // kept on the row survives a write to the last column, and a flag kept on the cell —
-        // rio's `Square`, wezterm's last cell, and ghostty's on this axis — cannot. What is
-        // *not* excused is the other direction, a case where both witnesses keep a flag we
-        // lost, which is what this sweep exists to catch and what it still catches.
-        const CHARACTERISED: [&str; 3] = [
-            "the last column overwritten after wrapping",
-            "the last column erased after wrapping",
-            "EL to end of line on the wrapped row",
-        ];
+        // **Back to one characterised case — `R3e-02`, the owner's direction.** `R4b-03` had
+        // put three here: the overwrite, and the two erases that joined it while our erase
+        // path preserved the flag. The erase path drops it again (rio, wezterm and libghostty
+        // are 3 of 3), so those two cases agree with the witnesses now and excusing them would
+        // be a filter over nothing — and a filter is never free (REMEDIATION §1.9): every one
+        // of them widens the false-consensus blind spot. What is left is the print axis, where
+        // a flag kept on the row survives a write to the last column and a flag kept on the
+        // cell — rio's `Square`, wezterm's last cell — cannot. What is *not* excused is the
+        // other direction, a case where both witnesses keep a flag we lost, which is what this
+        // sweep exists to catch and what it still catches.
+        const CHARACTERISED: [&str; 1] = ["the last column overwritten after wrapping"];
         if three.ours_alone() && !CHARACTERISED.contains(&name) {
             divergent.push(format!("F12 {name}\n      mt   {:?}\n      both {:?}", three.mt, three.rio));
         }
@@ -5050,22 +5048,25 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
 /// range rule was chosen because "their flag is a cell, and an erase that reaches that cell
 /// replaces it") but which an ordinary print does not touch.
 ///
-/// **Decided and landed by session R3e — D-10's direction, not this file's.** `R4b-03` was
-/// filed rather than graded because the two readings are not obviously ranked; the owner's
-/// rule (D-10) is the majority of the oracles that can witness the axis, and `ADDENDUM.md`
-/// §2.8's count with the fourth witness came back 2–1 with ghostty *keeping* the flag as we
-/// do — two storage choices against two, not three engines against one. So we keep ours, and
-/// the asymmetry that was ours either way is closed **on the preserving side**: since R3e an
-/// erase of *part* of the row no longer ends the logical line, any more than printing over
-/// that column does, and our two paths give one answer. A **whole-row** erase still clears —
-/// the row stops being the line it was — so this is one cell wide, not the erase axis.
+/// **Decided twice, and the second decision is the one below — `R3e-02`, 2026-08-18.** On the
+/// *print* axis D-10 stands: the owner's rule is the majority of the oracles that can witness
+/// the axis, and `ADDENDUM.md` §2.8's count with the fourth witness came back 2–1 with ghostty
+/// *keeping* the flag as we do — two storage choices against two, not three engines against
+/// one. So we keep ours there.
 ///
-/// **What that costs, asserted below rather than argued.** On this case — `ECH` over the
-/// continuation column — every engine drops the flag, ghostty included, which is the reading
-/// this test used to print and not check. So we are the one engine of four that keeps it
-/// *here*. That is the price of the symmetry under D-10's direction, it is recorded in
-/// `R4b-03`, and the erase block below pins all four readings so a change on any side
-/// reddens.
+/// Session R3e then closed our own print/erase asymmetry **on the preserving side**, which put
+/// us alone against 3 of 3 on the erase axis, and filed the cost as `R3e-02` rather than
+/// hiding it. The owner read that row and reversed it: «делаем как большинство движков» — the
+/// erase path drops the flag again. The asymmetry is therefore **reopened deliberately**, and
+/// it is the majority's own: ghostty, the engine that shares our row-borne storage, has the
+/// same split, and rio and wezterm cannot have it because any write to their last cell takes
+/// the flag with it. A **whole-row** erase clears on every engine including ours, unchanged
+/// throughout.
+///
+/// **What that costs, asserted below rather than argued.** The erase block pins all four
+/// readings — now unanimous, us included — so a change on any side reddens, and the closing
+/// `assert_ne!` pins the asymmetry itself: if our two paths ever agree again, one of D-10 and
+/// `R3e-02` has been undone without its row.
 #[test]
 fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     let wrapped: Vec<u8> = b"w".repeat(SWEEP_COLS as usize + 2);
@@ -5085,20 +5086,22 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
         "F12 erase the same column:              mt {:?} rio {:?} wez {:?} gh {:?}",
         erased.mt, erased.rio, erased.wez, erased.gh
     );
-    // **Inverted by R3e**: this read `!erased.mt[0] && !erased.rio[0] && !erased.wez[0]` with
-    // "the erase case is no longer unanimous". It no longer is, and we are the reason. Note
-    // the bytes: `\e[1;20H\e[X` is an `ECH` of **one column**, not a row erase — a row erase
-    // still ends the line on every engine including ours
+    // **Inverted again by `R3e-02`, and this is the second flip of the same three bits.** R3e
+    // read `erased.mt[0]` — we alone kept the flag over an erase — and the owner decided on
+    // 2026-08-18 to follow the majority: «делаем как большинство движков». The assertion is
+    // therefore back to unanimity, and unanimity *including us* is what it now pins. Note the
+    // bytes: `\e[1;20H\e[X` is an `ECH` of **one column**, not a row erase — a row erase ends
+    // the line on every engine including ours either way
     // (`an_erase_through_the_last_column_still_clears_our_wrap_flag` in `oracle.rs`).
     assert!(
-        erased.mt[0],
-        "an ECH over the continuation column ended the logical line again — R4b-03's change to \
+        !erased.mt[0],
+        "an ECH over the continuation column left the logical line open — R3e-02's change to \
          `erase_cells_inner` has been reverted: {erased:?}"
     );
     assert!(
         !erased.rio[0] && !erased.wez[0],
-        "a witness now keeps the flag over an erase too — re-measure, the cost recorded in \
-         R4b-03 has changed: {erased:?}"
+        "a witness now keeps the flag over an erase too — re-measure, the 3-of-3 count R3e-02 \
+         was decided on has changed: {erased:?}"
     );
     // ghostty's erase answer was printed and never checked while this row was open, and it is
     // the number that says what D-10's direction costs: our storage-mate on the *print* axis
@@ -5106,14 +5109,20 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
     if let Some(gh) = &erased.gh {
         assert!(
             !gh[0],
-            "libghostty now keeps the continuation over an erase as well, which would make us \
-             two of four rather than one — regrade R4b-03's cost"
+            "libghostty now keeps the continuation over an erase as well, which would break the \
+             3-of-3 count `R3e-02` was decided on — re-put the decision"
         );
     }
-    assert_eq!(
+    // **The cost of the decision, asserted rather than argued.** Our print path keeps the flag
+    // (D-10, 2–1 with ghostty) and our erase path drops it (R3e-02, 3–0), so the two answer
+    // differently about one column — deliberately, and it is the majority's own asymmetry:
+    // ghostty, our storage-mate on the print axis, has exactly the same split, and rio and
+    // wezterm hide theirs behind a flag that rides on the cell. Pinned as an inequality so that
+    // closing it silently — in either direction — reddens here.
+    assert_ne!(
         overwritten.mt[0], erased.mt[0],
-        "our print and erase paths answer differently about the same column again — the \
-         asymmetry `R4b-03` closed is back"
+        "our print and erase paths now agree about the continuation column, which means one of \
+         D-10 (print: keep) and R3e-02 (erase: drop) has been undone without its row"
     );
 }
 
@@ -9099,4 +9108,362 @@ fn r3h_ink_on_a_trailing_space_survives_a_resize_into_scrollback() {
     // read in `mt-core` instead, at `reflow::tests::the_rewraps_extent_counts_ink_on_a_blank_
     // and_not_the_cursor`, where the predicate is isolated from everything downstream of it.
     println!("R3h ink on a trailing space through a resize: mt/rio/wez agree on underline and strike, mt/wez on overline, and italic stays ours-alone by decision");
+}
+
+// ============================== G6 — SGR 58/59, the underline colour ===
+// Session R7-02c. `BEHAVIOR-MATRIX.md`'s G6, the row REMEDIATION §1.6 Group 2 reopened: the
+// terminfo deliberately stayed silent because `apply_sgr` had no arm for 58/59 and dropped
+// the colour on the floor. It has one now, and this is the differential reading that says
+// what it does agrees with the engines that carried the capability all along.
+//
+// **Aimed and cell-local, in R4a's shape, and `attrs/mod.rs` is not widened** (REMEDIATION
+// §1.9). That module's doc comment excludes colour by name, and eight of group G's verdicts
+// rest on the exclusion: `Attrs` is grid-wide and palette-dependent — `mt-core` resolves a
+// colour at write time against the active theme while rio and wezterm store the instruction
+// — so a colour axis inside it would measure whose default palette is whose. Everything
+// below sidesteps that by comparing **truecolour**, which every engine stores as the exact
+// bytes the program sent, and by comparing the indexed spellings only for *presence*.
+
+/// One engine's answer about one cell's underline colour, in the only vocabulary all of them
+/// share.
+///
+/// `Indexed` is deliberately not resolved: resolving it is what would make this a comparison
+/// of palettes rather than of engines.
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum UlColour {
+    /// No override — the underline is drawn in the cell's own foreground.
+    None,
+    /// `SGR 58;2;r;g;b` or `58:2::r:g:b`, byte-exact in every engine here.
+    Rgb(u8, u8, u8),
+    /// `SGR 58;5;n`, kept as the index. **`mt-core` can never answer this** — see
+    /// `ours_resolve_the_indexed_form_and_that_is_the_axis_we_are_blind_on`, which states the
+    /// blindness rather than letting it pass as agreement.
+    Indexed(u8),
+}
+
+/// Ours, off the cell the renderer would draw.
+fn our_ul_colour(term: &Term, col: u16, row: u16) -> UlColour {
+    let Some(cell) = term.cell(col, row) else {
+        return UlColour::None;
+    };
+    match cell.ul_colour {
+        mt_core::screen::NO_UL_COLOUR => UlColour::None,
+        packed => UlColour::Rgb(
+            ((packed >> 24) & 0xff) as u8,
+            ((packed >> 16) & 0xff) as u8,
+            ((packed >> 8) & 0xff) as u8,
+        ),
+    }
+}
+
+/// rio's, through the interned style set its own renderer reads — `style.underline_color`,
+/// the field `Attr::UnderlineColor` writes (`crosswords/style.rs:56`).
+fn rio_ul_colour(term: &Crosswords<VoidListener>, col: usize, row: usize) -> UlColour {
+    use rio_vt::config::colors::AnsiColor;
+    let square = term.grid[Line(row as i32)][Column(col)];
+    let styles = term.grid.style_set.styles();
+    let Some(style) = styles.get(square.style_id() as usize) else {
+        return UlColour::None;
+    };
+    match style.underline_color {
+        None => UlColour::None,
+        Some(AnsiColor::Spec(rgb)) => UlColour::Rgb(rgb.r, rgb.g, rgb.b),
+        Some(AnsiColor::Indexed(n)) => UlColour::Indexed(n),
+        Some(AnsiColor::Named(named)) => UlColour::Indexed(named as u8),
+    }
+}
+
+/// wezterm's, off the cell's own attributes. Stored in its **lazily boxed** `fat` half
+/// (`wezterm-cell/src/lib.rs:99, 412`) — a cell with no underline colour allocates nothing,
+/// which is the same trade `Screen::ul_colours` makes one level up and is worth noting where
+/// the storage question was the row's first job.
+fn wez_ul_colour(cell: &wezterm_term::Cell) -> UlColour {
+    use wezterm_term::color::ColorAttribute;
+    match cell.attrs().underline_color() {
+        ColorAttribute::Default => UlColour::None,
+        ColorAttribute::PaletteIndex(n) => UlColour::Indexed(n),
+        ColorAttribute::TrueColorWithDefaultFallback(c)
+        | ColorAttribute::TrueColorWithPaletteFallback(c, _) => {
+            let (r, g, b, _) = c.to_srgb_u8();
+            UlColour::Rgb(r, g, b)
+        }
+    }
+}
+
+/// qwertty's — the third lineage, ghostty's architecture — through the engine's own snapshot,
+/// the same walk `attrs::qw_attrs` uses.
+fn qw_ul_colour(style: &qwertty_term_vt::snapshot::CellStyle) -> UlColour {
+    use qwertty_term_vt::snapshot::SnapshotColor;
+    match style.underline_color {
+        SnapshotColor::Default => UlColour::None,
+        SnapshotColor::Palette(n) => UlColour::Indexed(n),
+        SnapshotColor::Rgb { r, g, b } => UlColour::Rgb(r, g, b),
+    }
+}
+
+/// Four engines' answer about column 0 of row 0, after `bytes`.
+///
+/// **Four, not six.** libghostty is dark without `--features ghostty` (D-08) and is not read
+/// here at all rather than being read as an agreeing `None`; `alacritty_terminal` *can*
+/// express the axis — `cell.underline_color()`, its own lazily-`Arc`ed `extra` — and is left
+/// out because it is rio's own ancestor and would widen the majority without widening the
+/// alphabet, which is the reason `oracle.rs`'s R5-03 row gives for its own use of it. The
+/// three lineages that answer here are ours, rio/alacritty's, and ghostty's through qwertty.
+fn four_ul_colours(bytes: &[u8]) -> [UlColour; 4] {
+    const COLS: u16 = 20;
+    const ROWS: u16 = 4;
+
+    let mut mt = Term::new(COLS, ROWS);
+    mt.advance(bytes, 0);
+
+    let mut rio = rio_term(COLS, ROWS);
+    let mut parser = Processor::default();
+    parser.advance(&mut rio, bytes);
+
+    let mut wez = wez_term_raw(COLS, ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    let wez_answer = {
+        let screen = wez.screen_mut();
+        screen
+            .get_cell(0, 0)
+            .map_or(UlColour::None, |cell| wez_ul_colour(&cell))
+    };
+
+    let mut qw = qw_stream(COLS, ROWS);
+    qw.feed(bytes);
+    let snap = qw.handler.terminal.snapshot();
+    let qw_answer = snap.all_rows[snap.active_start]
+        .cells
+        .first()
+        .map_or(UlColour::None, |cell| qw_ul_colour(&cell.style));
+
+    [our_ul_colour(&mt, 0, 0), rio_ul_colour(&rio, 0, 0), wez_answer, qw_answer]
+}
+
+/// **The positive control, and it is the one METHOD §6 asks for by name: the readers must be
+/// able to say both things.**
+///
+/// A reader stuck at `None` and a correct reader over a terminal that dropped the colour are
+/// the same green. So each of the four is shown answering `Rgb` on a cell that has one and
+/// `None` on a cell beside it that does not, in the same buffer and in the same run.
+#[test]
+fn control_the_underline_colour_readers_can_see_both_on_and_off() {
+    // `x` under a red underline colour, then 59, then `y` under none. Read at column 0 and,
+    // for the off half, from a second buffer aimed the same way.
+    let on = four_ul_colours(b"\x1b[4;58;2;255;0;0mx");
+    let off = four_ul_colours(b"\x1b[4;58;2;255;0;0m\x1b[59mx");
+    println!("G6 control: on {on:?} off {off:?}");
+    for (n, engine) in ["mt", "rio", "wez", "qw"].iter().enumerate() {
+        assert_eq!(
+            on[n],
+            UlColour::Rgb(255, 0, 0),
+            "{engine}'s reader cannot see an underline colour that is there"
+        );
+        assert_eq!(
+            off[n],
+            UlColour::None,
+            "{engine}'s reader answers a colour on a cell that has none — it is stuck at yes"
+        );
+    }
+    // And the plain-underline case, which is what a reader keyed off the wrong field would
+    // fail: an underline with no 58 must read `None` everywhere, not "the foreground".
+    let plain = four_ul_colours(b"\x1b[4mx");
+    println!("G6 control, plain underline: {plain:?}");
+    assert_eq!(plain, [UlColour::None; 4], "an SGR 4 with no 58 is not a colour");
+}
+
+/// **G6's verdict: `SGR 58/59` agree with three lineages over every spelling they share.**
+///
+/// The truecolour forms are compared byte for byte, which is possible precisely because none
+/// of the four resolves them — a `58;2;r;g;b` is the same three bytes in every engine here,
+/// so this is a comparison of engines and not of palettes (`attrs/mod.rs`'s exclusion, and
+/// the reason this probe is here rather than there).
+///
+/// The colon spellings matter as much as the semicolon ones and are not a formality: `58:2::
+/// r:g:b` — with the empty colour-space id — is what neovim actually emits for an LSP
+/// undercurl, and it is the form a *second* colour parser would be free to get wrong. Ours is
+/// the same `extended_colour` that reads `38`/`48`, which is why it cannot be.
+#[test]
+fn g6_sgr_58_and_59_agree_with_three_lineages() {
+    for (name, bytes, want) in [
+        ("58;2 semicolon", &b"\x1b[4;58;2;255;0;0mx"[..], UlColour::Rgb(255, 0, 0)),
+        ("58:2:: colon, empty colour space", &b"\x1b[4;58:2::0:255:0mx"[..], UlColour::Rgb(0, 255, 0)),
+        ("58:2: colon, no colour space", &b"\x1b[4;58:2:0:0:255mx"[..], UlColour::Rgb(0, 0, 255)),
+        ("59 resets", &b"\x1b[4;58;2;255;0;0m\x1b[59mx"[..], UlColour::None),
+        ("SGR 0 resets", &b"\x1b[4;58;2;255;0;0m\x1b[0m\x1b[4mx"[..], UlColour::None),
+        ("no 58 at all", &b"\x1b[4mx"[..], UlColour::None),
+    ] {
+        let four = four_ul_colours(bytes);
+        println!("G6 {name}: mt {:?} rio {:?} wez {:?} qw {:?}", four[0], four[1], four[2], four[3]);
+        assert_eq!(
+            four,
+            [want; 4],
+            "G6 {name}: the four engines do not agree, or do not agree on {want:?}"
+        );
+    }
+}
+
+/// **The one axis we are blind on, stated rather than filtered — REMEDIATION §1.9.**
+///
+/// `SGR 58;5;n` names a palette entry. rio, wezterm and qwertty keep the *index* and resolve
+/// it when they draw; `mt-core` resolves at write time, through the same `palette_colour`
+/// that `38;5;n` uses, and the cell holds the resulting colour. So on this spelling the four
+/// cannot be compared by value at all — not because anyone is wrong, but because two of the
+/// three things a reader could report (index, resolved colour, presence) are not held by
+/// everybody.
+///
+/// What *is* comparable is presence, and that is asserted: all four agree there is an
+/// override, and all four agree it is gone after `59`. The rest is recorded as blindness. It
+/// is the same shape as `attrs/mod.rs`'s excluded axes and the same shape as rio's missing
+/// overline bit — an absence with a name, never a case quietly dropped from a sweep.
+#[test]
+fn ours_resolve_the_indexed_form_and_that_is_the_axis_we_are_blind_on() {
+    let four = four_ul_colours(b"\x1b[4;58;5;1mx");
+    println!(
+        "G6 58;5;1 (indexed): mt {:?} rio {:?} wez {:?} qw {:?}",
+        four[0], four[1], four[2], four[3]
+    );
+    // Presence, which every engine can answer.
+    for (n, engine) in ["mt", "rio", "wez", "qw"].iter().enumerate() {
+        assert_ne!(four[n], UlColour::None, "{engine} lost an indexed underline colour");
+    }
+    // The three witnesses keep the index itself.
+    for (n, engine) in [(1, "rio"), (2, "wez"), (3, "qw")] {
+        assert_eq!(four[n], UlColour::Indexed(1), "{engine} stopped keeping the index");
+    }
+    // And ours is the resolved colour — the *same* one `\e[38;5;1m` resolves to, which is the
+    // property that actually matters and the one a program can see. Read off our own palette
+    // rather than asserted as a constant: `OSC 4` can retint index 1 per session.
+    let mut probe = Term::new(20, 4);
+    probe.advance(b"\x1b[38;5;1mx", 0);
+    let fg_of_index_1 = probe.cell(0, 0).expect("a written cell").fg;
+    assert_eq!(
+        four[0],
+        UlColour::Rgb(
+            ((fg_of_index_1 >> 24) & 0xff) as u8,
+            ((fg_of_index_1 >> 16) & 0xff) as u8,
+            ((fg_of_index_1 >> 8) & 0xff) as u8,
+        ),
+        "our 58;5;n and 38;5;n disagree about index 1 — they must go through one palette"
+    );
+    // After 59 the presence agreement holds in the other direction, which is what stops this
+    // test passing on a reader stuck at "there is something there".
+    let cleared = four_ul_colours(b"\x1b[4;58;5;1m\x1b[59mx");
+    assert_eq!(cleared, [UlColour::None; 4], "59 must clear the indexed form on every engine");
+}
+
+/// **The second axis we are narrower on, and it is a *read* mask rather than a storage gap.**
+///
+/// `SGR 58` with no `SGR 4` anywhere: rio, wezterm and qwertty all report the colour, and we
+/// report `None`. The colour **is** stored — `print_char` stamps it unconditionally — but
+/// `Screen`'s accessor masks it behind `flags::UNDERLINE`, because that is the only path that
+/// draws it: `cell_rule_vertex` reads the array inside `which == 0u` and past `CF_UNDERLINE`,
+/// so a colour on a cell with no rule cannot reach a pixel in any engine. The mask is what
+/// keeps the fetch off the plain-glyph path, which is the session block's own requirement.
+///
+/// **What it costs is a readback difference, not a picture difference** — and the case that
+/// says so is the second one below: set the colour first, turn the underline on afterwards,
+/// and all four agree again, because by then the cell has both. The mask can only hide a
+/// colour on a cell that would draw nothing with it.
+///
+/// Characterised rather than filtered (REMEDIATION §1.9), and it is also the **only** guard on
+/// the mask: delete the `flags & UNDERLINE` branch in `view_cell_with_birth` and nothing else
+/// in the tree reddens — `Screen::ul_colour_at` is unmasked and every other probe sends
+/// underlined payloads.
+#[test]
+fn a_colour_with_no_underline_is_stored_and_not_reported() {
+    let bare = four_ul_colours(b"\x1b[58;2;255;0;0mx");
+    println!(
+        "G6 58 with no 4: mt {:?} rio {:?} wez {:?} qw {:?}",
+        bare[0], bare[1], bare[2], bare[3]
+    );
+    assert_eq!(bare[0], UlColour::None, "our reader stopped masking the colour");
+    assert_eq!(
+        &bare[1..],
+        &[UlColour::Rgb(255, 0, 0); 3],
+        "a witness stopped reporting a colour on a cell with no underline — the divergence \
+         this case characterises has changed shape"
+    );
+
+    // The same cell, underlined afterwards: the mask lifts and the four agree.
+    let underlined = four_ul_colours(b"\x1b[58;2;255;0;0m\x1b[4mx");
+    println!(
+        "G6 58 then 4: mt {:?} rio {:?} wez {:?} qw {:?}",
+        underlined[0], underlined[1], underlined[2], underlined[3]
+    );
+    assert_eq!(
+        underlined,
+        [UlColour::Rgb(255, 0, 0); 4],
+        "the pen must carry the colour across an intervening SGR 4 — if this fails the mask \
+         is hiding something a program can see drawn"
+    );
+}
+
+/// **A scroll under an underlining pen: 2–2, and we are on a side rather than alone.**
+///
+/// `scroll_up` hands the pen through whole, so the row exposed at the bottom is an underlined
+/// blank in every engine here. What differs is whether the pen's *underline colour* rides
+/// along: rio and wezterm carry it, and **qwertty does not — nor do we**, because
+/// `clear_side_range` blanks the colour with the rest of the side arrays.
+///
+/// Our exposed cell is underlined (asserted below), so this is not the read mask of the test
+/// above showing through; it is the storage decision. Putting the colour into `Blank` would
+/// add a per-cell store to the hottest blanking path in `screen.rs` — the one a line feed
+/// takes — to change what an invisible blank reports. Left as it is, deliberately, and the
+/// count is why: at 2–2 there is no majority to be on the wrong side of, and the engine that
+/// shares our reading is the third lineage.
+#[test]
+fn a_scroll_exposed_row_keeps_the_underline_and_drops_its_colour_as_qwertty_does() {
+    const COLS: u16 = 20;
+    const ROWS: u16 = 4;
+    let bytes: &[u8] = b"a\r\nb\r\nc\r\nd\x1b[4;58;2;255;0;0m\x1b[S";
+
+    let mut mt = Term::new(COLS, ROWS);
+    mt.advance(bytes, 0);
+    let exposed = mt.cell(0, ROWS - 1).expect("the exposed row");
+    assert!(
+        exposed.flags & mt_core::screen::flags::UNDERLINE != 0,
+        "the scroll stopped carrying the pen's attributes, so this case no longer measures \
+         what it says it does"
+    );
+
+    let mut rio = rio_term(COLS, ROWS);
+    let mut parser = Processor::default();
+    parser.advance(&mut rio, bytes);
+    let mut wez = wez_term_raw(COLS, ROWS, Box::new(Vec::new()));
+    wez.advance_bytes(bytes);
+    let wez_answer = {
+        let screen = wez.screen_mut();
+        screen
+            .get_cell(0, i64::from(ROWS - 1))
+            .map_or(UlColour::None, |cell| wez_ul_colour(&cell))
+    };
+    let mut qw = qw_stream(COLS, ROWS);
+    qw.feed(bytes);
+    let snap = qw.handler.terminal.snapshot();
+    let qw_answer = snap.all_rows[snap.active_start + usize::from(ROWS - 1)]
+        .cells
+        .first()
+        .map_or(UlColour::None, |cell| qw_ul_colour(&cell.style));
+
+    let four = [
+        our_ul_colour(&mt, 0, ROWS - 1),
+        rio_ul_colour(&rio, 0, usize::from(ROWS - 1)),
+        wez_answer,
+        qw_answer,
+    ];
+    println!(
+        "G6 scroll-exposed row: mt {:?} rio {:?} wez {:?} qw {:?}",
+        four[0], four[1], four[2], four[3]
+    );
+    assert_eq!(
+        four,
+        [
+            UlColour::None,
+            UlColour::Rgb(255, 0, 0),
+            UlColour::Rgb(255, 0, 0),
+            UlColour::None,
+        ],
+        "the 2–2 split this case records has moved — re-count before changing `Blank`"
+    );
 }

@@ -34,12 +34,22 @@ metalterm|Metalterm,
 	Tc,
 	RGB#8,
 #	SGR 4:x underline styles. Without this declared, nvim and friends never emit the
-#	sequences the styles exist to draw. Underline colour (SGR 58/59) is deliberately
-#	NOT declared here — apply_sgr has no arm for it, so advertising it would just make
-#	programs emit sequences we drop.
+#	sequences the styles exist to draw.
 	Smulx=\E[4:%p1%dm,
 #	Styled-underline flag some of the ecosystem checks instead of Smulx.
 	Su,
+#	SGR 58/59 underline colour, 24-bit and indexed. **Declared because it is implemented
+#	end to end since R7-02c** — apply_sgr parses both through the same walk 38/48 use,
+#	Screen stores it in a lazy side array, and the rule shader samples it; the entry stayed
+#	silent while the parser dropped the colour, which was the honest state then and is a
+#	lie now. R4e's warning is the mirror image of this one and applies with equal force: a
+#	capability advertised and not implemented sends every program down a path we drop.
+	Setulc=\E[58\:2\:\:%p1%{65536}%/%d\:%p1%{256}%/%{255}%&%d\:%p1%{255}%&%d%;m,
+	Setulc1=\E[58\:5\:%p1%dm,
+#	No capability for the *reset*, deliberately: every consumer of `Setulc` emits `\E[59m`
+#	literally — tmux and vim both do — and no name for it exists in any entry on this
+#	machine (checked with `infocmp -x` against xterm-direct, tmux-256color and alacritty).
+#	Inventing one would add a field nothing reads and a name something else may later want.
 #	DEC synchronized output. Neovim reads this extended capability before every
 #	redraw; parser support for ?2026 alone is inert when the entry never advertises it.
 	Sync=\E[?2026%?%p1%{1}%-%tl%eh,

@@ -91,6 +91,15 @@ pub type ClusterId = u16;
 /// "nothing here", so allocating it costs no second pass.
 pub const NO_CLUSTER: ClusterId = 0;
 
+/// The sentinel of [`Screen`]'s `ul_colours`: this cell's underline is drawn in the cell's own
+/// foreground, which is every cell of every session that never met an `SGR 58`.
+///
+/// Zero rather than a named constant of its own reach: an underline colour is a resolved sRGB
+/// `0xRRGGBBAA` exactly like `Cell::fg`, and `pack` gives every real colour an opaque `0xff`
+/// alpha — so `0` is not a colour any program can ask for, and the lazy `vec![0; len]` fill
+/// already means "nothing here" without a second pass.
+pub const NO_UL_COLOUR: u32 = 0;
+
 /// A row whose logical line ends where the row does. The sentinel of [`Screen`]'s `wrap_col`,
 /// which stores *which column* carries a row's continuation rather than a bare bool — see the
 /// field for why the column is the answer and a bit is not.
@@ -478,6 +487,11 @@ pub(crate) struct LineExtras {
     /// **free for every line that has none** — that is what the box around this struct
     /// bought, and B5 is the case it was bought for.
     pub(crate) clusters: Option<Box<[ClusterId]>>,
+    /// SGR 58 underline colours, indexed exactly like the line's cells, [`NO_UL_COLOUR`]
+    /// where the underline follows the foreground. The fourth array, and free for the same
+    /// reason the third was: a line that never carried one packs `None` and pays nothing,
+    /// which is every line of every session that never ran a program emitting `SGR 58`.
+    pub(crate) ul_colours: Option<Box<[u32]>>,
 }
 
 impl LineExtras {
@@ -487,14 +501,18 @@ impl LineExtras {
         marks: Option<Box<[Marks]>>,
         links: Option<Box<[LinkId]>>,
         clusters: Option<Box<[ClusterId]>>,
+        ul_colours: Option<Box<[u32]>>,
     ) -> Option<Box<Self>> {
-        (marks.is_some() || links.is_some() || clusters.is_some()).then(|| {
-            Box::new(Self {
-                marks,
-                links,
-                clusters,
-            })
-        })
+        (marks.is_some() || links.is_some() || clusters.is_some() || ul_colours.is_some()).then(
+            || {
+                Box::new(Self {
+                    marks,
+                    links,
+                    clusters,
+                    ul_colours,
+                })
+            },
+        )
     }
 }
 
@@ -721,6 +739,17 @@ impl HistoryLine {
             .and_then(|c| c.get(usize::from(col)).copied())
             .unwrap_or(NO_CLUSTER)
     }
+
+    /// This line's underline colours, taken once, for the same reason.
+    fn ul_colours_slice(&self) -> Option<&[u32]> {
+        self.extras.as_ref().and_then(|e| e.ul_colours.as_deref())
+    }
+
+    fn ul_colour(&self, col: u16) -> u32 {
+        self.ul_colours_slice()
+            .and_then(|c| c.get(usize::from(col)).copied())
+            .unwrap_or(NO_UL_COLOUR)
+    }
 }
 
 pub struct Screen {
@@ -758,6 +787,33 @@ pub struct Screen {
     /// scrollback. It shares the same lifecycle as the other two and travels in the same
     /// calls, which is why the helpers below take all three at once.
     clusters: Vec<ClusterId>,
+    /// SGR 58 underline colours, indexed exactly like `cells`. [`NO_UL_COLOUR`] is "draw the
+    /// underline in this cell's own foreground", which is every cell of every session that
+    /// never met one.
+    ///
+    /// **Parallel and lazy, not a `Cell` field — and the plan expected the opposite.** This
+    /// slice was scheduled as "a `Cell` layout change, the expensive one" before hyperlinks
+    /// and grapheme clusters proved the side table twice. It wins here for the same reason it
+    /// won there: `Cell` is multiplied by the whole scrollback, an underline colour is one
+    /// program's undercurl run rather than a property of text, and **a screen that never meets
+    /// an `SGR 58` allocates nothing at all** ([`Self::ul_colour_storage_bytes`] is the guard).
+    /// Widening `Cell` would have spent four bytes on every cell of a 10 000-line history to
+    /// carry a fact almost none of them have.
+    ///
+    /// **The resolved colour, not an id into a pool** — the one place this parts company with
+    /// `links` and `clusters`, and the reason is that the thing stored is four bytes wide
+    /// already. A pool would buy two bytes a cell and cost either a lookup per printed cell or
+    /// an interned id living in the **pen**, which outlives the screen it was interned against:
+    /// the alternate-screen swap replaces `Screen` whole (`mem::replace`) while the pen carries
+    /// on, so a pen-held id would resolve against the wrong table the moment a program entered
+    /// `vim`. `cluster_table`'s own note — "no id crosses a table" — is what that would break.
+    /// A colour needs no table, so it crosses nothing.
+    ///
+    /// Same lifecycle as the other three, and it travels in the same calls: `clear_side`,
+    /// `clear_side_range`, `side_copy_within`, `normalize`, the resize and the rewrap. Leaving
+    /// a colour on a cell whose character was replaced would draw the old program's undercurl
+    /// under the new program's text.
+    ul_colours: Vec<u32>,
     /// The distinct cluster texts this screen's cells and history lines point at.
     ///
     /// **On the screen and not on the terminal**, unlike mode `?2027`'s bool, and the
@@ -865,6 +921,7 @@ impl Screen {
             marks: Vec::new(),
             links: Vec::new(),
             clusters: Vec::new(),
+            ul_colours: Vec::new(),
             cluster_table: crate::inline::ClusterTable::default(),
             cols,
             rows,
@@ -927,6 +984,11 @@ impl Screen {
         let mut links = if self.links.is_empty() { Vec::new() } else { vec![NO_LINK; self.links.len()] };
         let mut clusters =
             if self.clusters.is_empty() { Vec::new() } else { vec![NO_CLUSTER; self.clusters.len()] };
+        let mut ul_colours = if self.ul_colours.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_UL_COLOUR; self.ul_colours.len()]
+        };
         // Indexed exactly like `cells`, so they travel with the cell they describe.
         let mut birth = vec![0u32; self.birth.len()];
         let mut batch_mark = vec![0u32; self.batch_mark.len()];
@@ -947,6 +1009,9 @@ impl Screen {
             if !clusters.is_empty() {
                 clusters[to..to + cols].copy_from_slice(&self.clusters[from..from + cols]);
             }
+            if !ul_colours.is_empty() {
+                ul_colours[to..to + cols].copy_from_slice(&self.ul_colours[from..from + cols]);
+            }
             birth[to..to + cols].copy_from_slice(&self.birth[from..from + cols]);
             batch_mark[to..to + cols].copy_from_slice(&self.batch_mark[from..from + cols]);
             deletion_mark[to..to + cols].copy_from_slice(&self.deletion_mark[from..from + cols]);
@@ -964,6 +1029,9 @@ impl Screen {
         }
         if !clusters.is_empty() {
             self.clusters = clusters;
+        }
+        if !ul_colours.is_empty() {
+            self.ul_colours = ul_colours;
         }
         self.birth = birth;
         self.batch_mark = batch_mark;
@@ -1291,6 +1359,11 @@ impl Screen {
         } else {
             vec![NO_CLUSTER; count]
         };
+        let mut next_ul_colours = if self.ul_colours.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_UL_COLOUR; count]
+        };
         let copy_rows = rows.min(self.rows.saturating_sub(drop_top));
         for row in 0..copy_rows {
             let src_row = row + drop_top;
@@ -1314,6 +1387,10 @@ impl Screen {
                 if !next_links.is_empty() {
                     next_links[dst] = if trail_cut { NO_LINK } else { self.links[src] };
                 }
+                if !next_ul_colours.is_empty() {
+                    next_ul_colours[dst] =
+                        if trail_cut { NO_UL_COLOUR } else { self.ul_colours[src] };
+                }
                 if !next_clusters.is_empty() {
                     next_clusters[dst] = if trail_cut { NO_CLUSTER } else { self.clusters[src] };
                 }
@@ -1333,6 +1410,7 @@ impl Screen {
         self.marks = next_marks;
         self.links = next_links;
         self.clusters = next_clusters;
+        self.ul_colours = next_ul_colours;
         self.birth = next_birth;
         self.batch_mark = vec![0; self.cells.len()];
         self.deletion_mark = vec![0; self.cells.len()];
@@ -1419,6 +1497,7 @@ impl Screen {
                 marks: line.marks_slice(),
                 links: line.links_slice(),
                 clusters: line.clusters_slice(),
+                ul_colours: line.ul_colours_slice(),
                 wrapped: line.wrapped,
             });
         }
@@ -1430,6 +1509,8 @@ impl Screen {
                 marks: (!self.marks.is_empty()).then(|| &self.marks[at..at + stride]),
                 links: (!self.links.is_empty()).then(|| &self.links[at..at + stride]),
                 clusters: (!self.clusters.is_empty()).then(|| &self.clusters[at..at + stride]),
+                ul_colours: (!self.ul_colours.is_empty())
+                    .then(|| &self.ul_colours[at..at + stride]),
                 wrapped: self.is_wrapped(row),
             });
         }
@@ -1509,6 +1590,7 @@ impl Screen {
         self.marks = Vec::new();
         self.links = Vec::new();
         self.clusters = Vec::new();
+        self.ul_colours = Vec::new();
         self.row_content = vec![0; usize::from(rows)];
         self.wrap_col = vec![NO_WRAP; usize::from(rows)];
 
@@ -1559,6 +1641,7 @@ impl Screen {
                         row.marks.map(Vec::into_boxed_slice),
                         row.links.map(Vec::into_boxed_slice),
                         row.clusters.map(Vec::into_boxed_slice),
+                        row.ul_colours.map(Vec::into_boxed_slice),
                     ),
                     wrapped: row.wrapped,
                 });
@@ -1629,6 +1712,16 @@ impl Screen {
             }
             let n = clusters.len().min(stride);
             self.clusters[at..at + n].copy_from_slice(&clusters[..n]);
+        }
+        // And the underline colours, same terms again: a rewrap that dropped them would put
+        // every undercurl on the screen back to the foreground colour, which is exactly the
+        // diagnostic-vs-warning distinction the colour is carrying.
+        if let Some(ul_colours) = &source.ul_colours {
+            if self.ul_colours.is_empty() {
+                self.ul_colours = vec![NO_UL_COLOUR; self.cells.len()];
+            }
+            let n = ul_colours.len().min(stride);
+            self.ul_colours[at..at + n].copy_from_slice(&ul_colours[..n]);
         }
         self.set_wrapped(row, source.wrapped);
         self.row_content[usize::from(row)] = self.cells[at..at + stride]
@@ -1898,6 +1991,12 @@ impl Screen {
         let clusters = (!self.clusters.is_empty()
             && self.clusters[base..base + keep].iter().any(|id| *id != NO_CLUSTER))
         .then(|| self.clusters[base..base + keep].to_vec().into_boxed_slice());
+        // And a fourth time for the underline colours. Same shape, same reason, and the same
+        // guard against the array of zeroes: a session that ran one `SGR 58` on one line must
+        // not spend four bytes a cell on the ten thousand lines that follow it.
+        let ul_colours = (!self.ul_colours.is_empty()
+            && self.ul_colours[base..base + keep].iter().any(|c| *c != NO_UL_COLOUR))
+        .then(|| self.ul_colours[base..base + keep].to_vec().into_boxed_slice());
 
         // A line leaving the top for history makes the two contiguous again: the screen
         // now continues exactly what was just pushed.
@@ -1907,7 +2006,7 @@ impl Screen {
         }
         self.history.push_back(HistoryLine {
             cells: full[..keep].to_vec().into_boxed_slice(),
-            extras: LineExtras::pack(marks, links, clusters),
+            extras: LineExtras::pack(marks, links, clusters, ul_colours),
             // Read through `is_wrapped`, not off the array: the line is about to lose its blank
             // tail, so after this push nothing can ask its last column again.
             wrapped: self.is_wrapped(row),
@@ -1943,7 +2042,7 @@ impl Screen {
     ///
     /// A history line answers `0` — see [`Self::birth`]: settled by definition, and `0` is
     /// what stops a scrolled-off row re-animating.
-    fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, ClusterId, u32)> {
+    fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, ClusterId, u32, u32)> {
         // One row past the bottom is addressable: a sub-line scroll offset slides the grid
         // up by part of a cell and needs the row that comes into view underneath. With the
         // view at the bottom it resolves to nothing, as it should.
@@ -1954,20 +2053,32 @@ impl Screen {
         if usize::from(row) < offset {
             let index = self.history.len() - offset + usize::from(row);
             let line = self.history.get(index)?;
-            return Some((
-                line.cell(col, self.default_fg),
-                line.marks(col),
-                line.cluster(col),
-                0,
-            ));
+            let cell = line.cell(col, self.default_fg);
+            // **The underline colour is fetched on the underline path only**, here and on
+            // the live branch below: an `Option<Box<[u32]>>` deref and an index, behind a
+            // flag test that is false for every cell of every ordinary line. A plain glyph
+            // pays the bit test it was already paying to decide whether it has a rule.
+            let ul = if cell.flags & flags::UNDERLINE != 0 {
+                line.ul_colour(col)
+            } else {
+                NO_UL_COLOUR
+            };
+            return Some((cell, line.marks(col), line.cluster(col), 0, ul));
         }
         let live_row = row.checked_sub(offset as u16)?;
         let index = self.index(col, live_row)?;
+        let cell = self.cells[index];
+        let ul = if cell.flags & flags::UNDERLINE != 0 {
+            self.ul_colours.get(index).copied().unwrap_or(NO_UL_COLOUR)
+        } else {
+            NO_UL_COLOUR
+        };
         Some((
-            self.cells[index],
+            cell,
             self.marks_at(index),
             self.clusters.get(index).copied().unwrap_or(NO_CLUSTER),
             self.birth[index],
+            ul,
         ))
     }
 
@@ -1984,6 +2095,43 @@ impl Screen {
     /// Bytes held by the hyperlink-id table. Zero until the first OSC 8 arrives.
     pub fn link_storage_bytes(&self) -> usize {
         self.links.len() * size_of::<LinkId>()
+    }
+
+    /// Bytes held by the underline-colour table. **Zero until the first `SGR 58` arrives**,
+    /// which is the acceptance property this whole storage choice was made for — a screen
+    /// that never meets one pays nothing, and `a_screen_with_no_underline_colour_pays_nothing`
+    /// is the guard.
+    pub fn ul_colour_storage_bytes(&self) -> usize {
+        self.ul_colours.len() * size_of::<u32>()
+    }
+
+    /// Gives one cell an underline colour, allocating the table on first use.
+    ///
+    /// The counterpart of [`Self::set_link`] and priced the same way: called for every
+    /// printed cell while an `SGR 58` is in force, so the common case — no colour set,
+    /// `colour == NO_UL_COLOUR`, table empty — costs **one comparison** and no allocation.
+    #[inline]
+    pub fn set_ul_colour(&mut self, col: u16, row: u16, colour: u32) {
+        if colour == NO_UL_COLOUR && self.ul_colours.is_empty() {
+            return;
+        }
+        let Some(index) = self.index(col, row) else {
+            return;
+        };
+        if self.ul_colours.is_empty() {
+            self.ul_colours = vec![NO_UL_COLOUR; self.cells.len()];
+        }
+        self.ul_colours[index] = colour;
+    }
+
+    /// One cell's underline colour, or [`NO_UL_COLOUR`] where the underline follows the
+    /// foreground. Live rows only; the render path reads history through
+    /// [`Self::view_cell_with_birth`].
+    #[must_use]
+    pub fn ul_colour_at(&self, col: u16, row: u16) -> u32 {
+        self.index(col, row)
+            .and_then(|index| self.ul_colours.get(index).copied())
+            .unwrap_or(NO_UL_COLOUR)
     }
 
     /// Marks one cell as part of hyperlink `id`, allocating the table on first use.
@@ -2111,6 +2259,12 @@ impl Screen {
         if let Some(slot) = self.clusters.get_mut(index) {
             *slot = NO_CLUSTER;
         }
+        // And the underline colour, one axis further over, for the third time the same
+        // sentence: a cell whose character was replaced must not keep the previous
+        // program's undercurl colour under the new program's text.
+        if let Some(slot) = self.ul_colours.get_mut(index) {
+            *slot = NO_UL_COLOUR;
+        }
     }
 
     #[inline]
@@ -2123,6 +2277,9 @@ impl Screen {
         }
         if !self.clusters.is_empty() {
             self.clusters[range.clone()].fill(NO_CLUSTER);
+        }
+        if !self.ul_colours.is_empty() {
+            self.ul_colours[range.clone()].fill(NO_UL_COLOUR);
         }
         // The batch marks say "the cell **currently** at this address has already been
         // counted this batch", so anything that puts different content at the address has to
@@ -2141,6 +2298,9 @@ impl Screen {
         }
         if !self.links.is_empty() {
             self.links.copy_within(src.clone(), dst);
+        }
+        if !self.ul_colours.is_empty() {
+            self.ul_colours.copy_within(src.clone(), dst);
         }
         if !self.clusters.is_empty() {
             self.clusters.copy_within(src.clone(), dst);
@@ -2571,41 +2731,39 @@ impl Screen {
         if row >= self.rows {
             return;
         }
-        // **An erase does not end the line — `R4b-03`, direction D-10.** This used to clear the
-        // continuation whenever the erased range covered the column carrying it, which made our
-        // two write paths answer differently about the same cell: printing a space over that
-        // column left the flag standing, erasing it did not. D-10 settled the direction as
-        // *keep ours* — the flag is a property of the row, as it is in ghostty
-        // (`Row::is_wrapped` reads `RowData::WRAP`), not of the last cell as it is in rio
-        // (`WRAPLINE` on the final `Square`) and wezterm (the last cell's `wrapped`
-        // attribute) — so the two paths are made to agree by having **neither** of them end
-        // the line. `ADDENDUM.md` §2.8 has the count that decided it.
+        // **An erase that reaches the continuation column ends the line — `R3e-02`, decided by
+        // the owner on 2026-08-18: «делаем как большинство движков».** This block said the
+        // opposite for one round, and the reversal is a decision rather than a discovery: D-10
+        // settled the *print* axis as keep-ours on a 2–1 count (ghostty stores the flag on the
+        // row as we do, rio and wezterm on the last cell), and `R4b-03` made the erase path
+        // preserve too so our two write paths would agree. On the **erase** axis there is no
+        // such split to be on the right side of — rio, wezterm and libghostty are **3 of 3**
+        // dropping it (`semantics.rs`'s F12 prints `gh Some([false, …])` for an `ECH` over the
+        // column) — so preserving here made us the one engine of four. The majority is now
+        // followed and the flag goes with the erase.
         //
-        // **What it costs, measured rather than inferred**: on the *erase* axis all four
-        // engines drop the flag, ghostty included (`semantics.rs`'s F12 prints
-        // `gh Some([false, …])` for `ECH` over the column), so this is now the one engine of
-        // four that keeps it there. That is the price of the symmetry, it is the owner's call
-        // and not this function's, and it is written here so the next reader does not take the
-        // silence for an oversight.
+        // **The cost is the asymmetry, and it is the majority's own.** Printing a space over the
+        // continuation column still leaves the flag standing (D-10, unchanged) while erasing that
+        // same column now clears it, so our two write paths answer differently about one cell.
+        // Every engine that drops it here has exactly that asymmetry — for rio and wezterm it is
+        // invisible because *any* write to their last cell takes the flag, for ghostty it is the
+        // same split we now have. Documented rather than hidden: `R3e-02`, `ADDENDUM.md` §2.8 for
+        // D-10's count, and §1.5's subsection for this one.
         //
-        // **A row erased in its entirety is a different fact and still clears**, and the
-        // boundary is exactly where the row stops being the line it was rather than where a
-        // cell stops holding a character. `ED 2` and `EL 2` wipe the row; nothing about the
-        // old line survives for a continuation to be a fact *about*, and leaving the flag
-        // there is not a divergence but a bug — measured, not argued: wrap a row, `\e[2J`,
-        // write `ab\r\ncd` into the cleared rows and resize to three columns, and row 0's
-        // stale flag joins them into one logical line, reflowing `"ab"` off the screen
-        // entirely (`a_full_screen_erase_ends_the_logical_line`). The same rows recycled by a
-        // scroll clear for the same reason, said again at those two sites.
-        //
-        // What this leaves preserving is what `R4b-03` is actually about: an erase of *some*
-        // of the row — `ECH` over the continuation column, `EL` from a column part-way along
-        // — which is the same shape as printing over that column, and now gives the same
-        // answer. R2x-02's editing primitives are unaffected either way: they *move* the
-        // column rather than erasing it, which is `shift_wrap`'s job.
+        // **The rule is the range, not the row.** The flag lives in `wrap_col` as the *column*
+        // that carries it, so an erase drops it exactly when it blanks that column — which is
+        // what a cell-borne flag does mechanically in the two engines that store it there. A
+        // whole-row erase is then not a special case but the widest instance of the same rule,
+        // and it keeps the fact `a_full_screen_erase_ends_the_logical_line` pins: wrap a row,
+        // `\e[2J`, write `ab\r\ncd` into the cleared rows and resize to three columns, and a
+        // stale flag on row 0 would join them into one logical line and reflow `"ab"` off the
+        // screen. R2x-02's editing primitives are unaffected: they *move* the column rather than
+        // erasing it, which is `shift_wrap`'s job.
         let to = to_col.min(self.cols);
-        if from_col == 0 && to >= self.cols {
-            self.set_wrapped(row, false);
+        if let Some(&at) = self.wrap_col.get(usize::from(row)) {
+            if at != NO_WRAP && at >= from_col && at < to {
+                self.wrap_col[usize::from(row)] = NO_WRAP;
+            }
         }
         // Blanking a whole row, in one pass instead of a call per column.
         //
@@ -2715,10 +2873,10 @@ impl Screen {
         self.shift_deletion_candidates(top, bottom, n, true);
         self.touch_rows(top, top + moved);
         for row in top + moved..=bottom {
-            // A recycled row is a new line, not an erased one. `erase_cells_inner` stopped
-            // ending lines with `R4b-03`, and it is the wrong place to say this anyway: what
-            // clears the continuation here is that the row it belonged to has left, which is a
-            // fact about the scroll and not about the cells being blanked.
+            // A recycled row is a new line, not an erased one. Kept explicit even though
+            // `erase_cells_inner` clears the flag by range again since `R3e-02` and would reach
+            // it: what clears the continuation here is that the row it belonged to has left,
+            // which is a fact about the scroll and not about the cells being blanked.
             self.set_wrapped(row, false);
             self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
@@ -2743,7 +2901,8 @@ impl Screen {
         self.shift_deletion_candidates(top, bottom, n, false);
         self.touch_rows(top + n, bottom + 1);
         for row in top..top + n {
-            // The mirror of `scroll_up`'s: a recycled row carries no continuation. `R4b-03`.
+            // The mirror of `scroll_up`'s: a recycled row carries no continuation, for the
+            // scroll's own reason rather than the erase's (`R4b-03`, `R3e-02`).
             self.set_wrapped(row, false);
             self.erase_cells_inner(row, 0, self.cols, blank, false);
         }
@@ -2934,7 +3093,7 @@ impl GridSource for Screen {
     }
 
     fn cell(&self, col: u16, row: u16) -> Option<SourceCell> {
-        let (cell, marks, cluster, birth) = self.view_cell_with_birth(col, row)?;
+        let (cell, marks, cluster, birth, ul_colour) = self.view_cell_with_birth(col, row)?;
         // "Nothing here" means no glyph, no background, no decoration, no combining mark,
         // and not a continuation column:
         //
@@ -2968,6 +3127,7 @@ impl GridSource for Screen {
             birth_ms: birth,
             marks,
             cluster,
+            ul_colour,
         })
     }
 
@@ -4087,14 +4247,20 @@ mod combining_tests {
         // The per-frame side of the same cost: `SourceCell` is built for every visible
         // cell each frame, and it carries `Marks` inline. Measured, not derived — `[char; 3]`
         // is 12 bytes but where the struct lands depends on field order and padding.
-        // 36 since B5 (`R7-02g`), 32 before it, 28 at `MAX_MARKS = 2`. The four bytes are
-        // the `ClusterId` and its alignment padding, and this is the one place in the change
-        // where a number went **up** — stated rather than absorbed, which is what this
-        // assertion exists for. It is not a per-cell storage cost: `SourceCell` is a
-        // by-value temporary the glyph pass builds and drops per cell, never an array, so
-        // this is stack traffic and not scrollback. The stored cost is unchanged — `Cell`
-        // is still 20 bytes, and `the_cell_stays_twenty_bytes` was not touched.
-        assert_eq!(size_of::<crate::SourceCell>(), 36, "was 32 before B5, 28 at MAX_MARKS = 2");
+        // 40 since G6's underline colour (`R7-02c`), 36 since B5 (`R7-02g`), 32 before it,
+        // 28 at `MAX_MARKS = 2`. Each rise is four bytes and each is the same kind of thing:
+        // B5's `ClusterId` plus its padding, then G6's `u32` colour filling that padding's
+        // successor. **This is the one place in either change where a number went up** —
+        // stated rather than absorbed, which is what this assertion exists for. It is not a
+        // per-cell storage cost: `SourceCell` is a by-value temporary the glyph pass builds
+        // and drops per cell, never an array, so this is stack traffic and not scrollback.
+        // The stored cost is unchanged — `Cell` is still 20 bytes and
+        // `the_cell_stays_twenty_bytes` was not touched by either.
+        assert_eq!(
+            size_of::<crate::SourceCell>(),
+            40,
+            "was 36 before G6's underline colour, 32 before B5, 28 at MAX_MARKS = 2"
+        );
 
         let mut s = screen();
         assert_eq!(s.mark_storage_bytes(), 0, "no marks, no array");
@@ -4518,6 +4684,114 @@ mod tests {
 
 }
 
+/// **G6's storage, and the owner's RAM constraint as the acceptance test it was set as.**
+///
+/// The block that scheduled `SGR 58` called it "a `Cell` layout change, the expensive one".
+/// It is not one: the colour lives in a lazy side array beside `marks`, `links` and
+/// `clusters`, and these are the assertions that say the choice was actually taken rather
+/// than merely described. Each reads a different accessor, because any one of them passing
+/// alone would hide the cost in another — the live array can stay unallocated while every
+/// history line packs an array of zeroes, and both can hold while `Cell` grows underneath.
+#[cfg(test)]
+mod underline_colour_storage_tests {
+    use super::*;
+
+    const FG: u32 = 0xefec_e7ff;
+    const RED: u32 = 0xff00_00ff;
+
+    fn screen() -> Screen {
+        Screen::new(20, 4, FG)
+    }
+
+    /// Fact one, and the row's headline number: **a screen that never met an `SGR 58`
+    /// allocates nothing at all.**
+    #[test]
+    fn a_screen_with_no_underline_colour_pays_nothing() {
+        let mut s = screen();
+        for (col, ch) in "hello world".chars().enumerate() {
+            s.put(col as u16, 0, ch, FG, 0, flags::UNDERLINE, 100);
+        }
+        // Underlined text and no colour is the case that matters: the array must not be
+        // allocated by the *underline*, only by a colour.
+        assert_eq!(s.ul_colour_storage_bytes(), 0, "no SGR 58, no per-cell array");
+        // And the setter's own early return, which is what keeps the print path free.
+        s.set_ul_colour(0, 0, NO_UL_COLOUR);
+        assert_eq!(s.ul_colour_storage_bytes(), 0, "clearing a colour must not allocate");
+    }
+
+    /// Fact two: the first colour allocates the grid, and that is what it costs — four
+    /// bytes a cell, once, for the whole screen.
+    #[test]
+    fn the_first_underline_colour_costs_the_grid_and_no_more() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, flags::UNDERLINE, 100);
+        s.set_ul_colour(0, 0, RED);
+        assert_eq!(s.ul_colour_storage_bytes(), 20 * 4 * size_of::<u32>());
+        s.put(1, 0, 'f', FG, 0, flags::UNDERLINE, 100);
+        s.set_ul_colour(1, 0, 0x00ff_00ff);
+        assert_eq!(
+            s.ul_colour_storage_bytes(),
+            20 * 4 * size_of::<u32>(),
+            "a second colour is a second store, not a second array"
+        );
+    }
+
+    /// Fact three: a history line **without** a colour packs `None`, so a session that
+    /// coloured one line does not spend four bytes a cell on the ten thousand after it.
+    #[test]
+    fn a_history_line_without_an_underline_colour_packs_none() {
+        let mut s = Screen::new(4, 2, FG);
+        s.put(0, 0, 'x', FG, 0, flags::UNDERLINE, 100);
+        s.set_ul_colour(0, 0, RED);
+        s.put(0, 1, 'y', FG, 0, flags::UNDERLINE, 100);
+        // Two feeds: row 0 with the colour goes to history first, then row 1 without it.
+        s.scroll_up(0, 1, 1, Blank::NONE);
+        s.scroll_up(0, 1, 1, Blank::NONE);
+        let coloured = s.history.front().expect("the coloured line");
+        assert!(
+            coloured.ul_colours_slice().is_some(),
+            "the line that had a colour must carry it into history"
+        );
+        assert_eq!(coloured.ul_colour(0), RED);
+        let plain = s.history.get(1).expect("the plain line");
+        assert!(
+            plain.ul_colours_slice().is_none(),
+            "a line with no colour must pack None, not an array of zeroes"
+        );
+        assert_eq!(plain.ul_colour(0), NO_UL_COLOUR);
+    }
+
+    /// Fact four: the colour travels in the calls the other three side arrays travel in,
+    /// and is dropped by the same one that drops them. A cell whose character is replaced
+    /// keeping its colour is the hyperlink bug one axis over.
+    #[test]
+    fn a_rewritten_cell_loses_its_underline_colour() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, flags::UNDERLINE, 100);
+        s.set_ul_colour(0, 0, RED);
+        assert_eq!(s.ul_colour_at(0, 0), RED);
+        s.put(0, 0, 'f', FG, 0, flags::UNDERLINE, 100);
+        assert_eq!(s.ul_colour_at(0, 0), NO_UL_COLOUR, "the write must clear the colour");
+
+        // And an erase, through the same `clear_side` call.
+        s.set_ul_colour(0, 0, RED);
+        s.erase_cells(0, 0, 1, Blank::NONE);
+        assert_eq!(s.ul_colour_at(0, 0), NO_UL_COLOUR, "the erase must clear the colour");
+    }
+
+    /// Fact five: a sideways shift carries it, which is `side_copy_within`'s contract and
+    /// the reason the colour is not moved by a helper of its own.
+    #[test]
+    fn inserting_cells_carries_the_colour_with_them() {
+        let mut s = screen();
+        s.put(0, 0, 'e', FG, 0, flags::UNDERLINE, 100);
+        s.set_ul_colour(0, 0, RED);
+        s.insert_cells(0, 0, 2, Blank::NONE);
+        assert_eq!(s.ul_colour_at(2, 0), RED, "the colour moved with its cell");
+        assert_eq!(s.ul_colour_at(0, 0), NO_UL_COLOUR, "the opened columns are blank");
+    }
+}
+
 /// **The owner's RAM constraint, as three assertions rather than one.**
 ///
 /// "A screen with no cluster costs nothing" is three independent facts, and any one of them
@@ -4567,10 +4841,14 @@ mod cluster_storage_tests {
     /// scrollback.
     #[test]
     fn a_history_line_without_a_cluster_packs_none() {
-        assert!(LineExtras::pack(None, None, None).is_none());
-        let with = LineExtras::pack(None, None, Some(Box::new([1 as ClusterId])));
+        assert!(LineExtras::pack(None, None, None, None).is_none());
+        let with = LineExtras::pack(None, None, Some(Box::new([1 as ClusterId])), None);
         assert!(with.as_ref().is_some_and(|e| e.clusters.is_some()));
         assert!(with.is_some_and(|e| e.marks.is_none() && e.links.is_none()));
+        // And the fourth array on the same terms — `R7-02c`.
+        let ul = LineExtras::pack(None, None, None, Some(Box::new([0x00ff_00ffu32])));
+        assert!(ul.as_ref().is_some_and(|e| e.ul_colours.is_some()));
+        assert!(ul.is_some_and(|e| e.marks.is_none() && e.links.is_none() && e.clusters.is_none()));
     }
 
     /// Past the cap a cluster is not stored as one and the cell keeps a coherent
@@ -5200,15 +5478,15 @@ mod wrap_flag_tests {
         assert!(!s.is_wrapped(99), "out of range answers false, not a panic");
     }
 
-    /// **Both halves are as they were, and `R4b-03` added the third.** A *whole-row* erase
-    /// still ends the logical line — the row stops being the line it was, which is the same
-    /// fact a recycle records — and stopping short of the last column still leaves it alone.
+    /// **Both halves are as they were.** A *whole-row* erase ends the logical line — the row
+    /// stops being the line it was, which is the same fact a recycle records — and stopping
+    /// short of the carrying column leaves it alone.
     ///
-    /// What `R4b-03` changed is narrower than either: an erase of **part** of the row that
-    /// happens to cover the continuation column. That is the same shape as printing over that
-    /// column, and since D-10 settled the direction as keep-ours it now gives the same answer.
-    /// The two cases below it are its neighbours: the same column, printed over rather than
-    /// erased, and the whole-row erase that still clears.
+    /// The narrow case between them moved twice: `R4b-03` made a partial erase over the
+    /// continuation column preserve the flag, and `R3e-02` put it back to dropping on the
+    /// owner's 3-of-3 count. Neither reading changes this test — both of its erases are
+    /// decided by the range — which is why it is the stable half and the neighbour below is
+    /// the one that carries the direction.
     #[test]
     fn erasing_through_the_last_column_clears_the_flag() {
         let mut s = Screen::new(10, 3, FG);
@@ -5220,23 +5498,43 @@ mod wrap_flag_tests {
         assert!(!s.is_wrapped(0), "the whole row was erased; nothing continues");
     }
 
-    /// **`R4b-03`, direction D-10: the asymmetry, and it is one cell wide.** Erasing *just*
-    /// the continuation column used to end the line while printing over it did not, so our
-    /// own two paths answered differently about the same cell. Both preserve now.
+    /// **`R3e-02`, the owner's direction: the asymmetry, and it is one cell wide.** Inverted
+    /// from `erasing_only_the_continuation_column_keeps_the_flag_as_a_print_does`, which
+    /// asserted that both paths preserve. They do not: an erase that covers the continuation
+    /// column now ends the line — rio, wezterm and libghostty are 3 of 3 there — while a
+    /// *print* over that same column still leaves it standing, which is D-10 and unchanged.
     ///
-    /// The third case is the boundary and it is what keeps this from being "an erase never
-    /// ends a line": the moment the erase covers the row, the flag goes.
+    /// So our two write paths answer differently about one cell, deliberately. That is the
+    /// majority's own asymmetry: in rio and wezterm the flag rides on the last cell, so
+    /// **any** write to it takes the flag and the two paths cannot diverge; ghostty stores the
+    /// flag on the row as we do and has exactly the split we now have.
+    ///
+    /// The third case is the boundary the range rule subsumes rather than special-cases: the
+    /// moment the erase reaches the carrying column — at the last column or over the whole row
+    /// — the flag goes.
     #[test]
-    fn erasing_only_the_continuation_column_keeps_the_flag_as_a_print_does() {
+    fn erasing_only_the_continuation_column_drops_the_flag_and_a_print_keeps_it() {
         let mut s = Screen::new(10, 3, FG);
         s.write_row(0, "abcdefghij", 100);
         s.set_wrapped(0, true);
         // `ECH 1` at the last column: one cell, erased.
         s.erase_cells(0, 9, 10, Blank::NONE);
-        assert!(s.is_wrapped(0), "an ECH over the continuation column ended the line");
+        assert!(
+            !s.is_wrapped(0),
+            "an ECH over the continuation column left the line claiming a continuation — \
+             R3e-02's change to `erase_cells_inner` has been reverted"
+        );
+
+        // Stopping one column short leaves it alone: the rule is the range over the column
+        // that carries the fact, not "an erase happened on this row".
+        let mut s = Screen::new(10, 3, FG);
+        s.write_row(0, "abcdefghij", 100);
+        s.set_wrapped(0, true);
+        s.erase_cells(0, 0, 9, Blank::NONE);
+        assert!(s.is_wrapped(0), "an erase short of the continuation column ended the line");
 
         // The same column, printed over. This never cleared the flag and still does not —
-        // the two paths now agree, which is the whole of R4b-03's mechanical half.
+        // D-10's direction, and the half of `R4b-03` that stands.
         let mut s = Screen::new(10, 3, FG);
         s.write_row(0, "abcdefghij", 100);
         s.set_wrapped(0, true);
