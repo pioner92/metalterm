@@ -92,7 +92,11 @@ pub enum Field {
     UiZoom,
     CursorShape,
     CursorBlink,
+    ShellCommand,
+    ShellWorkingDirectory,
+    ShellStartupCommand,
     Scrollback,
+    ClipboardOsc52,
     FrameCap,
     SubstituteProgress,
     SubstituteSpinner,
@@ -162,7 +166,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 27] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -184,7 +188,13 @@ impl Field {
         Self::FontSize,
         Self::CursorShape,
         Self::CursorBlink,
+        // §3.1: within a section, most likely to be changed first. Which shell a session
+        // starts is asked before how much of it is kept.
+        Self::ShellCommand,
+        Self::ShellWorkingDirectory,
+        Self::ShellStartupCommand,
         Self::Scrollback,
+        Self::ClipboardOsc52,
         Self::FrameCap,
         Self::SubstituteProgress,
         Self::SubstituteSpinner,
@@ -217,7 +227,11 @@ impl Field {
             Self::UiZoom => ("appearance", "ui_scale"),
             Self::CursorShape => ("typography", "cursor"),
             Self::CursorBlink => ("typography", "cursor_blink"),
+            Self::ShellCommand => ("shell", "command"),
+            Self::ShellWorkingDirectory => ("shell", "working_directory"),
+            Self::ShellStartupCommand => ("shell", "startup_command"),
             Self::Scrollback => ("shell", "scrollback"),
+            Self::ClipboardOsc52 => ("clipboard", "osc52"),
             Self::FrameCap => ("renderer", "frame_cap"),
             Self::SubstituteProgress => ("renderer", "substitute_progress"),
             Self::SubstituteSpinner => ("renderer", "substitute_spinner"),
@@ -254,7 +268,14 @@ impl Field {
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
             Self::FontSize | Self::CursorShape | Self::CursorBlink => Section::Typography,
-            Self::Scrollback => Section::Shell,
+            // Named rather than left to the fallthrough: the `_` arm below sends anything
+            // unlisted to `Renderer`, and a Shell field that lands there is one
+            // `reset_section(Section::Shell)` silently does not reach.
+            Self::ShellCommand
+            | Self::ShellWorkingDirectory
+            | Self::ShellStartupCommand
+            | Self::Scrollback
+            | Self::ClipboardOsc52 => Section::Shell,
             _ => Section::Renderer,
         }
     }
@@ -264,6 +285,11 @@ impl Field {
         match self {
             // The grid is re-laid-out and the child is told about it.
             Self::FontSize => Apply::Regrid,
+            // Read once, by `Pty::spawn_in`, at the moment a session forks. A live pty
+            // cannot change the program it is already running.
+            Self::ShellCommand | Self::ShellWorkingDirectory | Self::ShellStartupCommand => {
+                Apply::Respawn
+            }
             _ => Apply::Live,
         }
     }
@@ -305,6 +331,26 @@ impl Field {
             // and `Cursor::rect` is written against it.
             Self::CursorShape => Value::Text(String::from("bar")),
             Self::CursorBlink => Value::Bool(true),
+            // Empty is "whatever this machine's `$SHELL` says", which is what the build
+            // did before there was a row for it — so a config that never names a shell
+            // and a config reset with `⌘⇧R` behave identically. Named explicitly because
+            // the `_` arm below is `Value::Bool(false)`, and a text field given a Bool
+            // shape makes `parse_value` reject every string in the file as
+            // `invalid in file`.
+            Self::ShellCommand => Value::Text(String::new()),
+            // `same` is today's behaviour — `cwd.or(home)` at the spawn — and a row must not
+            // change what the build does merely by existing.
+            Self::ShellWorkingDirectory => Value::Text(String::from("same")),
+            // Empty, and empty means the shell integration adds nothing at all — not an
+            // `eval ""`. §8.1's rule for anything that can run code: the shipped config
+            // runs none of it.
+            Self::ShellStartupCommand => Value::Text(String::new()),
+            // `write` is what shipped before there was a row, and a row must not change
+            // behaviour by existing. `off` is the addition. There is deliberately no
+            // `read` chip: OSC 52 read is unimplemented on purpose (`REMEDIATION.md` §1.6
+            // Group 1, an exfiltration path ghostty also declines), and a menu offering a
+            // mode this build refuses would be a defect, not a feature.
+            Self::ClipboardOsc52 => Value::Text(String::from("write")),
             Self::Scrollback => Value::Int(10_000),
             Self::FrameCap => Value::Text(String::from("display")),
             // §8.1, and SUBSTITUTION §10: no `parse` primitive may be triggered by
@@ -336,7 +382,13 @@ impl Field {
             Self::UiZoom => "UI scale",
             Self::CursorShape => "Shape",
             Self::CursorBlink => "Blink",
+            Self::ShellCommand => "Shell",
+            // The design writes "New tab opens in", which is four words; §5's cap is three
+            // and `the_copy_rules_hold` enforces it. The sub-label carries the rest.
+            Self::ShellWorkingDirectory => "New tab in",
+            Self::ShellStartupCommand => "Run at start",
             Self::Scrollback => "Scrollback",
+            Self::ClipboardOsc52 => "Clipboard writes",
             Self::FrameCap => "Frame cap",
             Self::SubstituteProgress => "Progress bars",
             Self::SubstituteSpinner => "Spinners",
@@ -372,7 +424,13 @@ impl Field {
             Self::UiZoom => "tabs, panels, chrome \u{b7} 0.9\u{2013}1.3\u{d7}",
             Self::CursorShape => "DECSCUSR shape \u{b7} apps may override",
             Self::CursorBlink => "stops while typing",
+            // The design's own note under this row. It is also the honest one: `Respawn`,
+            // so the tab you are looking at keeps the shell it started with.
+            Self::ShellCommand => "used by every new session",
+            Self::ShellWorkingDirectory => "working directory for \u{2318}T",
+            Self::ShellStartupCommand => "runs before the first prompt",
             Self::Scrollback => "lines kept above the screen",
+            Self::ClipboardOsc52 => "programs setting your clipboard",
             Self::FrameCap => "display follows ProMotion",
             Self::SubstituteProgress => "a bar becomes a track",
             Self::SubstituteSpinner => "braille turns in the shader",
@@ -577,6 +635,11 @@ pub enum Control {
     Chips,
     Slider,
     Stepper,
+    /// A line of free text, typed into. `bac006c` removed the previous one along with its
+    /// only caller because it was a placeholder that could not be typed into; this one is
+    /// the editor, drawn by the Kit like every other control here (§4, and the standing
+    /// decision that the settings window uses no `NSControl`).
+    Text,
 }
 
 #[must_use]
@@ -600,6 +663,8 @@ pub fn control_of(field: Field) -> Control {
         | Field::CursorShape
         | Field::FrameCap => Control::Chips,
         Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
+        Field::ShellCommand | Field::ShellStartupCommand => Control::Text,
+        Field::ClipboardOsc52 | Field::ShellWorkingDirectory => Control::Chips,
         // Both of §2's size rows are steppers. `UiZoom` was four chips, which is a
         // different control for the same kind of quantity sitting directly under one.
         Field::FontSize | Field::UiZoom => Control::Stepper,
@@ -688,6 +753,14 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
         Field::ReduceMotion => vec![text("off"), text("on"), text("system")],
         Field::CursorShape => vec![text("bar"), text("block"), text("underline")],
         Field::FrameCap => vec![text("display"), text("60"), text("120")],
+        // §4: a mode row's first chip is a real, tested `off`. Two chips and no more —
+        // `read` is refused, not unbuilt, and is not offered.
+        Field::ClipboardOsc52 => vec![text("off"), text("write")],
+        // The design's own three chips, in its order (`screen.rs`, the `SESSION` group).
+        // This row has no `off`: a session always starts somewhere, and §5's rule is that
+        // the first chip is a real tested `off` **where one exists**, not that one is
+        // invented. `same` is the honest name for "wherever the pane you split came from".
+        Field::ShellWorkingDirectory => vec![text("home"), text("same"), text("repo")],
         _ => Vec::new(),
     }
 }
@@ -761,6 +834,29 @@ pub fn format_value(field: Field, value: &Value) -> String {
                 format!("{value:.0} pt")
             } else {
                 format!("{value:.1} pt")
+            }
+        }
+        // The stored value is empty until the user names a shell, and an empty row is a
+        // row that says nothing. Reading back as the program a session *would* start says
+        // the same thing and is checkable — the screen draws it dimmed to keep the
+        // difference between "this is what it will do" and "this is what you typed".
+        Field::ShellCommand => {
+            let named = value.as_text().unwrap_or_default().trim();
+            if named.is_empty() {
+                crate::pty::default_shell().to_string_lossy().into_owned()
+            } else {
+                named.to_string()
+            }
+        }
+        // Empty means nothing runs, and the row says so — the same shape `Duration` reads
+        // as `off` at 0 and `Scrollback` as `none`. An empty box would be a row that draws
+        // nothing at all, which `every_field_declares_a_control_and_reads_back` refuses.
+        Field::ShellStartupCommand => {
+            let command = value.as_text().unwrap_or_default().trim();
+            if command.is_empty() {
+                String::from("nothing")
+            } else {
+                command.to_string()
             }
         }
         // One decimal always, so stepping through the eight stops does not shuffle the
@@ -1204,6 +1300,118 @@ favourite = \"a value this build has never heard of\"
         );
     }
 
+    /// `Control::Text`'s model half, which is what the widget stands on.
+    ///
+    /// Written as one test on purpose: the four things a text row has to do — hold a
+    /// value, report a bad one, reset alone and reset with its section — are the four the
+    /// `_` arms in this file quietly break. A text field that fell through
+    /// [`Field::default_value`]'s `_ => Value::Bool(false)` would report every string in
+    /// the file as `invalid in file`; one that fell through [`Field::section`]'s
+    /// `_ => Section::Renderer` would be missed by `reset_section(Section::Shell)`. Both
+    /// are silent, and both are here.
+    #[test]
+    fn a_text_field_holds_resets_and_reports_like_every_other_control() {
+        let empty = || Settings {
+            document: Document::parse(""),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+
+        // It is text, and it ships empty — "whatever `$SHELL` says".
+        assert_eq!(control_of(Field::ShellCommand), Control::Text);
+        assert_eq!(
+            Field::ShellCommand.default_value(),
+            Value::Text(String::new())
+        );
+        assert_eq!(Field::ShellCommand.section(), Section::Shell);
+        assert_eq!(Field::ShellCommand.apply(), Apply::Respawn);
+
+        // Round trip, through the line model rather than around it.
+        let mut settings = empty();
+        settings.set(Field::ShellCommand, &Value::Text(String::from("/bin/bash")));
+        assert_eq!(
+            settings.get(Field::ShellCommand),
+            Value::Text(String::from("/bin/bash"))
+        );
+        assert!(
+            settings.document.to_string().contains("command = \"/bin/bash\""),
+            "the value did not reach the file: {}",
+            settings.document
+        );
+
+        // A value the file cannot mean: reported, and the user's text left alone.
+        let mut settings = Settings {
+            document: Document::parse("[shell]\ncommand = 3\n"),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.revalidate();
+        assert!(
+            settings.is_invalid(Field::ShellCommand),
+            "an unquoted value was accepted as text"
+        );
+        assert_eq!(
+            settings.get(Field::ShellCommand),
+            Field::ShellCommand.default_value()
+        );
+        assert!(
+            settings.document.to_string().contains("command = 3"),
+            "the user's value was overwritten"
+        );
+
+        // `⌘⇧R` on one row, and on the whole section. Both remove the key rather than
+        // writing the default into it (§7), so the next default we ship is inherited.
+        let mut settings = empty();
+        settings.set(Field::ShellCommand, &Value::Text(String::from("/bin/bash")));
+        settings.reset_one(Field::ShellCommand);
+        assert_eq!(
+            settings.get(Field::ShellCommand),
+            Field::ShellCommand.default_value()
+        );
+        assert!(
+            !settings.document.to_string().contains("command"),
+            "reset_one wrote a default instead of removing the key: {}",
+            settings.document
+        );
+
+        let mut settings = empty();
+        settings.set(Field::ShellCommand, &Value::Text(String::from("/bin/bash")));
+        settings.set(Field::Scrollback, &Value::Int(1_000));
+        settings.reset_section(Section::Shell);
+        assert_eq!(
+            settings.get(Field::ShellCommand),
+            Field::ShellCommand.default_value(),
+            "reset_section(Shell) did not reach the shell's text row"
+        );
+        assert_eq!(
+            settings.get(Field::Scrollback),
+            Field::Scrollback.default_value()
+        );
+    }
+
+    /// An empty text row reads as the program a session would actually start, so the
+    /// screen has something to draw. The value in the file stays empty — the placeholder
+    /// is a reading, not a write.
+    #[test]
+    fn an_unset_shell_reads_as_the_shell_that_would_run() {
+        let shown = format_value(Field::ShellCommand, &Value::Text(String::new()));
+        assert!(
+            !shown.is_empty() && shown.starts_with('/'),
+            "an unset shell row reads as {shown:?}"
+        );
+        assert_eq!(
+            shown,
+            crate::pty::default_shell().to_string_lossy(),
+            "the placeholder is not the program that would run"
+        );
+        assert_eq!(
+            format_value(Field::ShellCommand, &Value::Text(String::from("/bin/bash"))),
+            "/bin/bash"
+        );
+    }
+
     /// §7's atomic write: the temp file lands in the target's own directory — a rename
     /// across filesystems is not atomic — and nothing is left behind.
     #[test]
@@ -1315,6 +1523,12 @@ favourite = \"a value this build has never heard of\"
                     assert!(value.as_bool().is_some(), "{field:?} is not a bool");
                 }
                 Control::Cards => assert_eq!(field, Field::Theme),
+                // A text row stores text and nothing else: `parse_value` types the file's
+                // value by the shape of the default, so a text control over a `Bool`
+                // default would report every string in the file as `invalid in file`.
+                Control::Text => {
+                    assert!(value.as_text().is_some(), "{field:?} is not text");
+                }
             }
         }
     }

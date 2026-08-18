@@ -1,0 +1,147 @@
+//! `shell.command` reaches the program a session actually execs.
+//!
+//! Its own test binary, and **one** `#[test]`, because both halves of what it measures are
+//! process-wide: `XDG_CONFIG_HOME` decides which settings file `Pty::spawn_in` reads, and
+//! `$SHELL` is the fallback it is being compared against. A second test running beside this
+//! one in the same process would be reading the other's environment.
+//!
+//! The measurement is deliberately **not** a settings round trip — that is proved in
+//! `settings.rs`'s own tests, and a field that round-trips through a file while changing
+//! nothing is exactly the failure W8 is named after. The needle here is a marker only the
+//! spawned program can print, read back off the pty master.
+//!
+//! Three phases, in order, and the middle one is the control: a *different* value in the
+//! file has to produce a *different* program, or the first phase cannot be distinguished
+//! from a test that measured `$SHELL` all along.
+
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use mt_core::{Pty, WinSize, default_theme};
+
+const SIZE: WinSize = WinSize {
+    rows: 24,
+    cols: 80,
+    width_px: 800,
+    height_px: 480,
+};
+
+/// A shell that says one word and then stays alive.
+///
+/// It has to stay alive: reading a pty master after its last slave closes is an `EIO` on
+/// macOS, so a program that printed and exited would be a race against the drain rather
+/// than a measurement.
+fn write_probe_shell(dir: &Path, name: &str, marker: &str) -> PathBuf {
+    let path = dir.join(name);
+    let mut file = std::fs::File::create(&path).expect("could not write the probe shell");
+    write!(file, "#!/bin/sh\necho {marker}\nsleep 30\n").expect("could not write the probe shell");
+    drop(file);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("could not make the probe shell executable");
+    path
+}
+
+fn write_settings(config: &Path, body: &str) {
+    let dir = config.join("metalterm");
+    std::fs::create_dir_all(&dir).expect("could not create the config directory");
+    std::fs::write(dir.join("settings.toml"), body).expect("could not write settings.toml");
+}
+
+/// Everything the child printed within `timeout`, or as much of it as arrived.
+fn drain(pty: &Pty, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        // `spawn_shell` sets the master non-blocking, so the wait is what paces this.
+        if Pty::wait_readable(pty.raw_fd(), 100).unwrap_or(false) {
+            match pty.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+        if String::from_utf8_lossy(&out).contains("mt-probe-") {
+            // One more short read, so a marker split across two reads is whole.
+            if Pty::wait_readable(pty.raw_fd(), 50).unwrap_or(false)
+                && let Ok(n) = pty.read(&mut buf)
+            {
+                out.extend_from_slice(&buf[..n]);
+            }
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn the_configured_shell_is_the_program_a_session_execs() {
+    let root = std::env::temp_dir().join(format!(
+        "mt-shell-command-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config = root.join("config");
+    std::fs::create_dir_all(&config).expect("could not create the temp root");
+    let alpha = write_probe_shell(&root, "alpha-shell", "mt-probe-alpha");
+    let bravo = write_probe_shell(&root, "bravo-shell", "mt-probe-bravo");
+
+    // SAFETY: single-threaded — this binary holds exactly one test, for this reason.
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
+
+    // 1. The file names alpha, so alpha is what runs.
+    write_settings(
+        &config,
+        &format!("[shell]\ncommand = \"{}\"\n", alpha.display()),
+    );
+    let pty = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the alpha shell");
+    let said = drain(&pty, Duration::from_secs(10));
+    drop(pty);
+    assert!(
+        said.contains("mt-probe-alpha"),
+        "the configured shell never ran; the pty said {said:?}"
+    );
+    assert!(
+        !said.contains("mt-probe-bravo"),
+        "the wrong probe answered; the pty said {said:?}"
+    );
+
+    // 2. The control. A different value must produce a different program — without this,
+    //    phase 1 cannot be told apart from a spawn that read `$SHELL` and ignored the file.
+    write_settings(
+        &config,
+        &format!("[shell]\ncommand = \"{}\"\n", bravo.display()),
+    );
+    let pty = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the bravo shell");
+    let said = drain(&pty, Duration::from_secs(10));
+    drop(pty);
+    assert!(
+        said.contains("mt-probe-bravo"),
+        "changing the setting did not change the program; the pty said {said:?}"
+    );
+    assert!(
+        !said.contains("mt-probe-alpha"),
+        "the previous shell answered the second spawn; the pty said {said:?}"
+    );
+
+    // 3. No value in the file falls back to `$SHELL`, which is what the build did before
+    //    there was a row for this — so a config that never names one, and a config just
+    //    reset with `⌘⇧R`, behave the same.
+    write_settings(&config, "[shell]\nscrollback = 10000\n");
+    // SAFETY: still single-threaded.
+    unsafe { std::env::set_var("SHELL", &alpha) };
+    let pty = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the fallback");
+    let said = drain(&pty, Duration::from_secs(10));
+    drop(pty);
+    assert!(
+        said.contains("mt-probe-alpha"),
+        "an unset `shell.command` did not fall back to $SHELL; the pty said {said:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

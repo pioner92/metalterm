@@ -9,21 +9,24 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSEvent, NSView};
+use objc2_app_kit::{
+    NSBezierPath, NSEvent, NSGraphicsContext, NSPasteboard, NSPasteboardTypeString, NSView,
+};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSTimer};
 
 use mt_core::settings::{
     Control, Field, Value, choices, control_of, format_value, max_value, range,
 };
 
+use super::edit::Line;
 use super::screen::Stub;
 
 use super::palette::{Palette, fonts};
 use super::{
-    CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, SLIDER_KNOB,
-    SLIDER_TRACK, SLIDER_VALUE_GAP, SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W,
-    TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W, draw_text, read, sc, text_width,
-    write,
+    CARET_W, CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, SLIDER_KNOB,
+    SLIDER_TRACK, SLIDER_VALUE_GAP, SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W, TEXT_H,
+    TEXT_PAD_X, TEXT_RADIUS, TEXT_W, TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W,
+    draw_text, read, sc, text_width, write,
 };
 use crate::view::guard;
 
@@ -58,6 +61,22 @@ pub struct RowIvars {
     knob: Cell<f64>,
     knob_target: Cell<f64>,
     knob_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// `Control::Text` only: the draft being typed, with its caret.
+    ///
+    /// The draft is separate from the stored value on purpose. §1.1 says there is no Save
+    /// button and every other control writes on the gesture — but a text field has no
+    /// gesture until the user stops, and writing on each keystroke would put a half-typed
+    /// `/bin/z` in the file. Enter and losing focus commit; Escape throws the draft away.
+    ///
+    /// The editing itself lives in [`edit::Line`], which has no AppKit in it and therefore
+    /// has tests.
+    editing: Cell<bool>,
+    draft: RefCell<Line>,
+    /// How far the draft is scrolled left inside its box, so a path longer than the
+    /// control stays editable at its end.
+    text_scroll: Cell<f64>,
+    /// The text box from the last draw, for the same reason the slider keeps its track.
+    text_box: Cell<Option<NSRect>>,
 }
 
 define_class!(
@@ -104,6 +123,66 @@ define_class!(
                 self.drag_slider(point);
             });
         }
+
+        /// Only a text row takes the keyboard. Every other control is a click, and a row
+        /// that could be tabbed to but does nothing with a key is a focus ring that lies.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            guard("row acceptsFirstResponder", || self.is_text())
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            guard("row becomeFirstResponder", || {
+                if !self.is_text() {
+                    return false;
+                }
+                self.begin_editing();
+                true
+            })
+        }
+
+        /// Losing focus commits, the way clicking away from any other control here leaves
+        /// its value where the gesture put it. Escape is the only way to discard a draft,
+        /// and it is handled in `keyDown:` before this runs.
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            guard("row resignFirstResponder", || {
+                self.commit_draft();
+                self.ivars().editing.set(false);
+                self.setNeedsDisplay(true);
+                true
+            })
+        }
+
+        /// ⌘V, and it has to be an action rather than a key.
+        ///
+        /// `menu.rs:273-275` puts a **Paste** item on the main menu with key `v` and
+        /// selector `paste:`. AppKit offers a key equivalent to the menu through
+        /// `performKeyEquivalent:` **before** anything reaches `keyDown:`, so the menu wins
+        /// and sends `paste:` down the responder chain. Without this method the chain would
+        /// walk past a focused field — the `'v'` arm in `edit_key` below can never see ⌘V
+        /// while that menu item exists, and is kept only for a build that drops it.
+        #[unsafe(method(paste:))]
+        fn menu_paste(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            guard("row paste:", || {
+                if self.is_text() && self.ivars().editing.get() {
+                    self.paste_into_draft();
+                }
+            });
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            // Not swallowed when this row does not want it: `⌘⇧R` resets the visible tab
+            // and Escape closes the window, and both live on `RootView` up the responder
+            // chain. A text row that ate every key would take them away from the window
+            // for as long as a field had focus.
+            let handled = guard("row keyDown:", || self.edit_key(event));
+            if !handled {
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            }
+        }
     }
 );
 
@@ -119,6 +198,10 @@ impl RowView {
             knob: Cell::new(-1.0),
             knob_target: Cell::new(0.0),
             knob_timer: RefCell::new(None),
+            editing: Cell::new(false),
+            draft: RefCell::new(Line::new(String::new())),
+            text_scroll: Cell::new(0.0),
+            text_box: Cell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this
@@ -191,6 +274,7 @@ impl RowView {
                     .sum();
                 (total - sc(CHIP_GAP)).max(0.0).min(width)
             }
+            Control::Text => sc(TEXT_W),
             Control::Cards => 0.0,
         }
     }
@@ -297,6 +381,7 @@ impl RowView {
             Control::Chips => self.draw_chips(x, avail),
             Control::Slider => self.draw_slider(x, centre, avail),
             Control::Stepper => self.draw_stepper(x, centre, avail),
+            Control::Text => self.draw_text_field(x, centre, avail),
             Control::Cards => {}
         }
     }
@@ -472,21 +557,6 @@ impl RowView {
                 draw_text(
                     value,
                     NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
-                    &font,
-                    &off,
-                );
-            }
-            Stub::Dropdown(value) => {
-                let text = format!("{value}  \u{25be}");
-                let w = text_width(&text, &font, &palette.fg) + 2.0 * sc(CHIP_PAD_X);
-                let rect = NSRect::new(
-                    NSPoint::new(x, centre - sc(CHIP_H) / 2.0),
-                    NSSize::new(w, sc(CHIP_H)),
-                );
-                pill(rect, 6.0);
-                draw_text(
-                    &text,
-                    NSPoint::new(x + sc(CHIP_PAD_X), centre - fonts::VALUE_PT / 2.0 - 2.0),
                     &font,
                     &off,
                 );
@@ -749,6 +819,340 @@ impl RowView {
         self.ivars().steps.replace(steps);
     }
 
+    // ---- `Control::Text`: the typed row ------------------------------------------
+    //
+    // `bac006c` removed the previous one because it was a placeholder that could not be
+    // typed into, and §1.3's rule — a dead row is worse than an absent one — is as true of
+    // a control as of a row. This is the editor: focus, a caret, insert, delete both ways,
+    // left/right, line start and end, paste, Enter to commit and Escape to revert.
+    //
+    // What it is **not** is an `NSTextField`: the standing decision is that this window
+    // draws its own controls. What it deliberately does not have is **selection, undo and
+    // word motion** — written down here so the next session widens it knowingly rather
+    // than finding the gap by using it.
+
+    fn is_text(&self) -> bool {
+        self.wired().is_some_and(|f| control_of(f) == Control::Text)
+    }
+
+    /// The value as the file holds it, which is empty until the user names one.
+    fn stored_text(&self) -> String {
+        self.wired()
+            .map(|field| read(field).as_text().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    }
+
+    fn begin_editing(&self) {
+        let ivars = self.ivars();
+        let text = self.stored_text();
+        *ivars.draft.borrow_mut() = Line::new(text);
+        ivars.editing.set(true);
+        self.setNeedsDisplay(true);
+    }
+
+    /// Writes the draft through. Called by Enter and by losing focus — the two moments a
+    /// typed field has that correspond to the single gesture every other control here
+    /// commits on.
+    fn commit_draft(&self) {
+        let Some(field) = self.wired() else { return };
+        if !self.ivars().editing.get() {
+            return;
+        }
+        let draft = self.ivars().draft.borrow().text().to_string();
+        if draft == self.stored_text() {
+            return;
+        }
+        write(field, &Value::Text(draft));
+        self.changed();
+    }
+
+    /// Ends the edit without writing. This is what makes `Escape` mean "throw away what I
+    /// typed" on a focused field and "close the window" everywhere else on this screen —
+    /// the row consumes it, so `RootView`'s own Escape never sees it.
+    fn cancel_editing(&self) {
+        let ivars = self.ivars();
+        ivars.editing.set(false);
+        *ivars.draft.borrow_mut() = Line::new(String::new());
+        self.setNeedsDisplay(true);
+        self.hand_focus_back();
+    }
+
+    /// Gives the keyboard back to the window's root view, which is where `⌘⇧R` and Escape
+    /// are handled.
+    fn hand_focus_back(&self) {
+        if let Some(window) = self.window()
+            && let Some(root) = window.contentView()
+        {
+            window.makeFirstResponder(Some(&root));
+        }
+    }
+
+    /// `⌘⇧R` removes the key from the file under a row that may be mid-edit. Without this
+    /// the stale draft would be written straight back out on the next blur, and the reset
+    /// would appear to have been ignored.
+    pub(crate) fn reload_draft(&self) {
+        let ivars = self.ivars();
+        if !ivars.editing.get() {
+            return;
+        }
+        *ivars.draft.borrow_mut() = Line::new(self.stored_text());
+        ivars.text_scroll.set(0.0);
+    }
+
+    /// One key while a text row holds focus. Returns whether this row consumed it; a
+    /// `false` sends it up the responder chain to the window.
+    fn edit_key(&self, event: &NSEvent) -> bool {
+        if !self.is_text() || !self.ivars().editing.get() {
+            return false;
+        }
+        let command = event
+            .modifierFlags()
+            .contains(objc2_app_kit::NSEventModifierFlags::Command);
+        let chars = unsafe { event.charactersIgnoringModifiers() }
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let Some(first) = chars.chars().next() else {
+            return false;
+        };
+        if command {
+            return match first {
+                'v' | 'V' => {
+                    self.paste_into_draft();
+                    true
+                }
+                // macOS' own line-start and line-end on a one-line field.
+                '\u{f702}' => {
+                    self.edit_draft(|draft| draft.caret_to(0));
+                    true
+                }
+                '\u{f703}' => {
+                    self.edit_draft(|draft| {
+                        let end = draft.end();
+                        draft.caret_to(end);
+                    });
+                    true
+                }
+                // `⌘⇧R`, `⌘,`, `⌘W` — the window's, and it only gets them because this
+                // returns false rather than swallowing everything with a modifier.
+                _ => false,
+            };
+        }
+        match first {
+            // `\u{3}` is the numeric keypad's Enter.
+            '\r' | '\n' | '\u{3}' => {
+                self.commit_draft();
+                self.ivars().editing.set(false);
+                self.setNeedsDisplay(true);
+                self.hand_focus_back();
+                true
+            }
+            '\u{1b}' => {
+                self.cancel_editing();
+                true
+            }
+            '\u{7f}' | '\u{8}' => {
+                self.edit_draft(Line::delete_back);
+                true
+            }
+            '\u{f728}' => {
+                self.edit_draft(Line::delete_forward);
+                true
+            }
+            '\u{f702}' => {
+                self.edit_draft(|draft| draft.move_caret(false));
+                true
+            }
+            '\u{f703}' => {
+                self.edit_draft(|draft| draft.move_caret(true));
+                true
+            }
+            '\u{f729}' => {
+                self.edit_draft(|draft| draft.caret_to(0));
+                true
+            }
+            '\u{f72b}' => {
+                self.edit_draft(|draft| {
+                    let end = draft.end();
+                    draft.caret_to(end);
+                });
+                true
+            }
+            // Tab moves focus and the vertical arrows have nowhere to go on one line.
+            // Left for the window rather than eaten.
+            '\t' | '\u{f700}' | '\u{f701}' => false,
+            _ => {
+                let mut inserted = false;
+                self.edit_draft(|draft| inserted = draft.insert(&chars));
+                inserted
+            }
+        }
+    }
+
+    /// One edit against the draft, then a repaint. The editing itself is
+    /// [`edit::Line`](super::edit::Line)'s — this is only the part that has a view in it.
+    fn edit_draft(&self, f: impl FnOnce(&mut Line)) {
+        f(&mut self.ivars().draft.borrow_mut());
+        self.setNeedsDisplay(true);
+    }
+
+    fn paste_into_draft(&self) {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // SAFETY: AppKit initialises this process-wide constant.
+        let string_type = unsafe { NSPasteboardTypeString };
+        if let Some(text) = pasteboard.stringForType(string_type) {
+            let text = text.to_string();
+            self.edit_draft(|draft| {
+                draft.insert(&text);
+            });
+        }
+    }
+
+    /// A pill, the value or the placeholder it stands in for, and a caret when the row has
+    /// focus.
+    fn draw_text_field(&self, x: f64, centre: f64, width: f64) {
+        let Some(field) = self.wired() else { return };
+        let ivars = self.ivars();
+        let editing = ivars.editing.get();
+        let palette = ivars.palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+
+        let stored = read(field);
+        let shown = if editing {
+            ivars.draft.borrow().text().to_string()
+        } else {
+            stored.as_text().unwrap_or_default().to_string()
+        };
+        // An empty value reads as the program a session would actually start, dimmed. §5
+        // wants a row to say what it affects, and an empty box says nothing at all — this
+        // is also what the design drew here, as `/bin/zsh` inside a pop-up.
+        let placeholder = shown.is_empty() && !editing;
+        let text = if placeholder {
+            format_value(field, &stored)
+        } else {
+            shown
+        };
+
+        let rect = NSRect::new(
+            NSPoint::new(x, centre - sc(TEXT_H) / 2.0),
+            NSSize::new(width.max(sc(TEXT_H)), sc(TEXT_H)),
+        );
+        let path = unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                rect,
+                sc(TEXT_RADIUS),
+                sc(TEXT_RADIUS),
+            )
+        };
+        if editing {
+            Palette::wash(&palette.accent, 0.10).setFill();
+        } else {
+            palette.tier(0.06).setFill();
+        }
+        path.fill();
+        // The focus ring is the accent at a selected chip's strength, so a focused field
+        // reads the way a chosen chip does rather than inventing a second idiom.
+        if editing {
+            palette.accent.setStroke();
+            path.setLineWidth(1.0);
+            path.stroke();
+        }
+
+        let inner = NSRect::new(
+            NSPoint::new(rect.origin.x + sc(TEXT_PAD_X), rect.origin.y),
+            NSSize::new(
+                (rect.size.width - 2.0 * sc(TEXT_PAD_X)).max(1.0),
+                rect.size.height,
+            ),
+        );
+        let caret_x = if editing {
+            let caret = ivars.draft.borrow().caret().min(text.len());
+            text_width(&text[..caret], &font, &palette.fg)
+        } else {
+            0.0
+        };
+        // Keeps the caret inside the box for a path longer than the control. Without it
+        // the end of a long value is unreachable, which is the failure a fixed-width field
+        // has and a scrolling one does not.
+        let scroll = if editing {
+            let full = text_width(&text, &font, &palette.fg);
+            let mut scroll = ivars.text_scroll.get();
+            if caret_x - scroll > inner.size.width {
+                scroll = caret_x - inner.size.width;
+            }
+            if caret_x < scroll {
+                scroll = caret_x;
+            }
+            scroll = scroll.clamp(0.0, (full - inner.size.width).max(0.0));
+            ivars.text_scroll.set(scroll);
+            scroll
+        } else {
+            ivars.text_scroll.set(0.0);
+            0.0
+        };
+
+        let ink = if placeholder {
+            palette.tier(0.38)
+        } else {
+            palette.tier(0.92)
+        };
+        NSGraphicsContext::currentContext().inspect(|ctx| ctx.saveGraphicsState());
+        NSBezierPath::bezierPathWithRect(inner).addClip();
+        draw_text(
+            &text,
+            NSPoint::new(
+                inner.origin.x - scroll,
+                centre - fonts::VALUE_PT / 2.0 - 2.0,
+            ),
+            &font,
+            &ink,
+        );
+        if editing {
+            palette.accent.setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(inner.origin.x + caret_x - scroll, rect.origin.y + 3.0),
+                NSSize::new(sc(CARET_W), (rect.size.height - 6.0).max(1.0)),
+            ));
+        }
+        NSGraphicsContext::currentContext().inspect(|ctx| ctx.restoreGraphicsState());
+        drop(palette);
+        ivars.text_box.set(Some(rect));
+    }
+
+    /// A click inside the box takes focus and puts the caret where it landed.
+    fn focus_text(&self, x: f64, rect: NSRect) {
+        if !self.ivars().editing.get() {
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(self));
+            }
+            // `becomeFirstResponder` fills the draft; without focus there is nothing to
+            // place a caret in.
+            if !self.ivars().editing.get() {
+                return;
+            }
+        }
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+        let draft = self.ivars().draft.borrow().text().to_string();
+        let origin = rect.origin.x + sc(TEXT_PAD_X) - self.ivars().text_scroll.get();
+        // Measured prefix by prefix. With a proportional face there is no arithmetic that
+        // gets this right, and the field is one short line.
+        let mut best = 0usize;
+        let mut best_distance = f64::MAX;
+        for index in draft
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(draft.len()))
+        {
+            let distance = (origin + text_width(&draft[..index], &font, &palette.fg) - x).abs();
+            if distance < best_distance {
+                best_distance = distance;
+                best = index;
+            }
+        }
+        drop(palette);
+        self.edit_draft(|draft| draft.caret_to(best));
+    }
+
     /// A click. Returns whether it landed on anything.
     fn hit(&self, point: NSPoint, commit: bool) -> bool {
         let Some(field) = self.wired() else {
@@ -762,6 +1166,15 @@ impl RowView {
                 && point.y <= rect.origin.y + rect.size.height
                     + (24.0 - rect.size.height).max(0.0) / 2.0
         };
+
+        if let Some(rect) = self.ivars().text_box.get()
+            && inside(&rect)
+        {
+            if commit {
+                self.focus_text(point.x, rect);
+            }
+            return true;
+        }
 
         // Copied out before writing: the write repaints, and a repaint re-enters `draw`,
         // which replaces this very list.

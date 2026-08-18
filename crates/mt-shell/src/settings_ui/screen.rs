@@ -23,8 +23,11 @@ pub enum Stub {
     Toggle(bool),
     /// A slider, and the value the design prints beside it.
     Slider(&'static str),
-    /// A pop-up button — `/bin/zsh ▾`.
-    Dropdown(&'static str),
+    // `Dropdown(&'static str)` — the design's `/bin/zsh ▾` — was here until 2026-08-18.
+    // Its one user was the `Shell` row, now `Field::ShellCommand` on a `Control::Text`,
+    // and the design has no second pop-up. Removed rather than kept for a hypothetical
+    // caller: an unconstructed variant is dead code, and `draw_stub` had an arm drawing a
+    // control nothing could ever ask for.
     /// A recorded shortcut, drawn as a keycap.
     Keycap(&'static str),
     /// Read-only: `THIS MACHINE`'s four lines.
@@ -207,21 +210,26 @@ pub static TABS: &[Tab] = &[
                 "SESSION",
                 "",
                 &[
-                    Row::stub(
-                        "Shell",
-                        "used by every new session",
-                        Stub::Dropdown("/bin/zsh"),
-                    ),
+                    // Was `Stub::Dropdown("/bin/zsh")`. Wired 2026-08-18 (`R9b-07`): a
+                    // typed path rather than a pop-up, because the list a pop-up would
+                    // offer is `/etc/shells` and the field has to accept a shell that is
+                    // not in it. The empty value still reads `/bin/zsh` — dimmed, as the
+                    // placeholder it is.
+                    Row::Wired(Field::ShellCommand),
                     Row::stub(
                         "Login shell",
                         "sources your profile on start",
                         Stub::Toggle(true),
                     ),
-                    Row::stub(
-                        "New tab opens in",
-                        "working directory for \u{2318}T",
-                        Stub::Chips(&["Home", "Same as active", "Repo root"], 1),
-                    ),
+                    // Was `Stub::Chips(&["Home", "Same as active", "Repo root"], 1)`.
+                    // Wired 2026-08-18 (`R9b-03`) as `home|same|repo`, the same three in
+                    // the same order — `same` is the design's "Same as active" and stays
+                    // the default, because it is what the build already did.
+                    Row::Wired(Field::ShellWorkingDirectory),
+                    // Not in the design at all, and it belongs here rather than on
+                    // `Other`: it is a property of starting a session, which is what this
+                    // group is. Wired 2026-08-18 (`R9b-03`).
+                    Row::Wired(Field::ShellStartupCommand),
                     Row::Wired(Field::Scrollback),
                 ],
             ),
@@ -327,6 +335,10 @@ pub static TABS: &[Tab] = &[
             &[
                 Row::Wired(Field::Intensity),
                 Row::Wired(Field::DecayFx),
+                // The design has no clipboard row anywhere, and this is the tab for
+                // exactly that. `Section::Shell` for `⌘⇧R`'s purposes; the two partitions
+                // are not the same one and have not been since the tabs landed.
+                Row::Wired(Field::ClipboardOsc52),
                 Row::Wired(Field::SubstituteProgress),
                 Row::Wired(Field::SubstituteSpinner),
             ],

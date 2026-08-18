@@ -1266,6 +1266,15 @@ pub struct Renderer {
     /// `Cursor::set_blinks`, which answers a different question — whether the caret is
     /// on screen at all.
     cursor_blink: bool,
+    /// `clipboard.osc52`: whether a program's OSC 52 **write** reaches the pasteboard.
+    ///
+    /// Only the write. OSC 52 *read* stays unimplemented and is not a setting — it is an
+    /// exfiltration path (`term.rs`'s own comment says so), `REMEDIATION.md` §1.6 Group 1
+    /// keeps that refusal under the parity goal, and ghostty ignores reads too. A row
+    /// offering `read` would be a defect wearing the shape of a feature.
+    ///
+    /// `true` by default, which is the behaviour that shipped before there was a row.
+    clipboard_write: bool,
     /// Whether this pane holds the window's keyboard focus. `true` until something says
     /// otherwise, so a renderer nobody tells anything — every unsplit window — draws
     /// exactly what it drew before this existed.
@@ -1493,6 +1502,7 @@ impl Renderer {
             last_content_origin: None,
             rewrapped: false,
             input_typed: InputDecayGate::default(),
+            clipboard_write: true,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1919,10 +1929,25 @@ impl Renderer {
                 // phase, and enabling installs the first scheduled transition.
                 self.pacer.note_activity(self.clock.now());
             }
+            // `Apply::Respawn`, and the only two arms here that are deliberately empty:
+            // neither the program a pty is already running nor the directory it was
+            // started in can be changed under it. `Pty::spawn_in` reads the first at the
+            // next fork and `Self::session_start_dir` reads the second. Written out rather
+            // than folded into a `_` arm — the match is exhaustive on purpose (D-11), so
+            // that adding a setting forces this decision instead of skipping it.
+            Field::ShellCommand | Field::ShellWorkingDirectory | Field::ShellStartupCommand => {}
             Field::Scrollback => {
                 if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
                     session.set_history_limit(lines.max(0) as usize);
                 }
+            }
+            // Anything that is not `off` is `write`, including a chip this build has never
+            // heard of — `SETTINGS.md` §7's rule for an unknown chip is the row's own
+            // default, and this row's default is `write`. A future `read` chip written by
+            // hand into the file therefore does **not** silently enable a read path that
+            // does not exist; it reads as `write`.
+            Field::ClipboardOsc52 => {
+                self.clipboard_write = chip(value) != "off";
             }
             Field::FrameCap => {
                 self.frame_cap = value.as_text().and_then(|text| text.parse::<f32>().ok());
@@ -2369,6 +2394,57 @@ impl Renderer {
         self.start_session_in(None);
     }
 
+    /// Where a new session actually starts: `shell.working_directory` applied to the
+    /// directory the caller inherited.
+    ///
+    /// - `home` — always `$HOME`, whatever the pane that spawned this one was showing.
+    /// - `same` — the inherited directory, falling back to `$HOME`. **The default, and
+    ///   what the build did before there was a row**: a split opens where the pane it came
+    ///   from was.
+    /// - `repo` — the nearest ancestor of the inherited directory that contains `.git`,
+    ///   falling back to `same` when there is none. A `.git` **file** counts as well as a
+    ///   directory: that is what a worktree and a submodule have, and this repository is
+    ///   itself checked out through worktrees.
+    ///
+    /// An unknown chip reads as the row's own default, `same` (`SETTINGS.md` §7).
+    ///
+    /// Read at the spawn rather than applied by `apply_setting`, for the same reason
+    /// `shell.command` is: the field is `Apply::Respawn`, so the answer is only ever needed
+    /// at a fork, and reading it there means a change made in `$EDITOR` reaches the next
+    /// `⌘T` with no reload machinery.
+    pub(crate) fn session_start_dir(
+        &self,
+        inherited: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        let policy = self
+            .settings
+            .borrow()
+            .get(mt_core::Field::ShellWorkingDirectory)
+            .as_text()
+            .unwrap_or_default()
+            .to_string();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if policy == "home" {
+            return home;
+        }
+        let same = inherited.map(std::path::Path::to_path_buf).or(home);
+        if policy != "repo" {
+            return same;
+        }
+        let from = same.clone()?;
+        let mut dir = Some(from.as_path());
+        while let Some(candidate) = dir {
+            if candidate.join(".git").exists() {
+                return Some(candidate.to_path_buf());
+            }
+            dir = candidate.parent();
+        }
+        // No repository above it. `same` rather than `None`: a pane that opens in the
+        // wrong directory is a papercut, and one that opens in `/` because the walk
+        // reached the root is worse than one that opens where you were.
+        same
+    }
+
     /// As [`Self::start_session`], starting the shell in `cwd`.
     ///
     /// This is what makes a split, a tab or a window open where the pane it came from
@@ -2383,13 +2459,16 @@ impl Renderer {
     /// already treats a failed `chdir` as non-fatal — the child keeps the app's directory
     /// and the shell still starts — and a `Path::exists` ahead of the fork would only add
     /// a race between the two.
+    ///
+    /// Which of the three `shell.working_directory` policies applies is
+    /// [`Self::session_start_dir`]'s answer; this method only hands the result to the
+    /// spawn.
     pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
         if self.session.is_some() {
             return;
         }
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let cwd = cwd.or(home.as_deref());
-        match Session::spawn_in(self.win_size(), self.theme, cwd) {
+        let cwd = self.session_start_dir(cwd);
+        match Session::spawn_in(self.win_size(), self.theme, cwd.as_deref()) {
             Ok(session) => {
                 self.cursor_source_ready = false;
                 // `MT_INPUT` types a command at startup. Bring-up only: it is how the
@@ -2720,8 +2799,19 @@ impl Renderer {
     }
 
     /// Takes a pending OSC 52 clipboard write for the shell to put on the pasteboard.
+    ///
+    /// `clipboard.osc52 = off` drops it here rather than earlier. The request is still
+    /// **taken**, so the pending slot cannot fill up with writes nobody will collect; what
+    /// `off` removes is the answer, and with it every route to `NSPasteboard`.
     pub fn take_clipboard_request(&mut self) -> Option<String> {
-        self.session.as_mut()?.take_clipboard_request()
+        let taken = self.session.as_mut()?.take_clipboard_request();
+        if self.clipboard_write { taken } else { None }
+    }
+
+    /// Whether OSC 52 writes reach the pasteboard, for the test that measures it.
+    #[must_use]
+    pub fn clipboard_write_allowed(&self) -> bool {
+        self.clipboard_write
     }
 
     /// Scrolls the way a finger does: the gesture has already done the animating, so
@@ -12737,6 +12827,177 @@ line {line}"));
     /// Recorded because it decides what this effect is worth. The settle animates the
     /// distance between two layouts, and by the time the drag ends there is none left —
     /// the live rewrap already spent it, one step at a time.
+    /// `shell.working_directory` reaches the directory a session is actually started in.
+    ///
+    /// `session_start_dir` **is** that directory: `start_session_in` computes it and hands
+    /// the result straight to `Session::spawn_in`, whose own `chdir` is already witnessed
+    /// by `session.rs`'s `a_session_starts_its_shell_where_it_was_told_to`. So this
+    /// measures the half that is new, driven through the settings store rather than by
+    /// calling the policy with a string — a test that passed the chip in by hand would not
+    /// notice a field wired to the wrong key.
+    ///
+    /// The store is a `thread_local`, and libtest gives each test its own thread, so
+    /// `replace_for_tests` here cannot reach a neighbouring test. It is also what keeps
+    /// this off the developer's real config: a `Settings::default()` has no path, so its
+    /// writes go nowhere.
+    #[test]
+    fn the_working_directory_policy_decides_where_a_session_is_started() {
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("mt-cwd-policy-{}", std::process::id()));
+        let repo = root.join("repo");
+        let deep = repo.join("crates").join("mt-gpu");
+        std::fs::create_dir_all(&deep).expect("could not build the probe tree");
+        // A `.git` **file**, not a directory: that is what a worktree and a submodule have,
+        // and this repository is itself checked out through worktrees.
+        std::fs::write(repo.join(".git"), "gitdir: /elsewhere\n").expect("could not mark the repo");
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let set = |chip: &str| {
+            renderer.settings.borrow_mut().set(
+                mt_core::Field::ShellWorkingDirectory,
+                &mt_core::Value::Text(String::from(chip)),
+            );
+        };
+
+        // The default is what the build did before this row existed.
+        assert_eq!(
+            mt_core::Field::ShellWorkingDirectory.default_value(),
+            mt_core::Value::Text(String::from("same"))
+        );
+        set("same");
+        assert_eq!(
+            renderer.session_start_dir(Some(&deep)),
+            Some(deep.clone()),
+            "`same` did not keep the directory it inherited"
+        );
+
+        set("home");
+        assert_eq!(
+            renderer.session_start_dir(Some(&deep)),
+            home,
+            "`home` did not ignore the inherited directory"
+        );
+
+        set("repo");
+        assert_eq!(
+            renderer.session_start_dir(Some(&deep)),
+            Some(repo.clone()),
+            "`repo` did not walk up to the directory holding `.git`"
+        );
+        // Nothing above it is a repository, so it falls back to `same` rather than
+        // climbing to `/`.
+        assert_eq!(
+            renderer.session_start_dir(Some(&root)),
+            Some(root.clone()),
+            "`repo` with no repository above it did not fall back to the inherited directory"
+        );
+
+        // §7's unknown-chip rule, and the control that the three answers above are the
+        // setting's doing rather than three readings of the same code path.
+        set("somewhere-else");
+        assert_eq!(
+            renderer.session_start_dir(Some(&deep)),
+            Some(deep.clone()),
+            "an unknown chip did not fall back to the row's default"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `clipboard.osc52` reaches the thing it controls, which is the pasteboard route and
+    /// not the settings file.
+    ///
+    /// The measurement is `take_clipboard_request` — the only way an OSC 52 write ever
+    /// leaves this crate — with a request the parser really produced, under each policy.
+    /// A round trip through `Settings` would prove nothing: the failure mode this row
+    /// exists to avoid is a setting that persists and changes nothing.
+    ///
+    /// The `write` half is its own control: without it, a gate stuck at `None` would pass
+    /// the `off` half and look exactly like a working setting.
+    #[test]
+    fn the_osc_52_policy_decides_whether_a_clipboard_write_leaves_the_renderer() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+        // "hello" in base64, the same bytes `term.rs`'s own OSC 52 test uses.
+        let osc52 = b"\x1b]52;c;aGVsbG8=\x07";
+        // `feed_bytes` queues on the reader thread's own path; `poll_session` is what
+        // runs the parser over it.
+        let mut clock = 1.0;
+        let mut feed = |renderer: &mut Renderer| {
+            renderer.session.as_mut().unwrap().feed_bytes(osc52);
+            clock += 1.0;
+            renderer.poll_session(clock);
+        };
+
+        renderer.apply_setting(
+            mt_core::Field::ClipboardOsc52,
+            &mt_core::Value::Text(String::from("write")),
+        );
+        assert!(renderer.clipboard_write_allowed());
+        feed(&mut renderer);
+        assert_eq!(
+            renderer.take_clipboard_request().as_deref(),
+            Some("hello"),
+            "`write` did not let an OSC 52 write out"
+        );
+
+        renderer.apply_setting(
+            mt_core::Field::ClipboardOsc52,
+            &mt_core::Value::Text(String::from("off")),
+        );
+        assert!(!renderer.clipboard_write_allowed());
+        feed(&mut renderer);
+        assert_eq!(
+            renderer.take_clipboard_request(),
+            None,
+            "`off` let an OSC 52 write reach the pasteboard"
+        );
+        // Taken and dropped, not left pending: switching back must not hand over the
+        // request the previous policy refused.
+        renderer.apply_setting(
+            mt_core::Field::ClipboardOsc52,
+            &mt_core::Value::Text(String::from("write")),
+        );
+        assert_eq!(
+            renderer.take_clipboard_request(),
+            None,
+            "a write refused under `off` was queued rather than dropped"
+        );
+
+        // §7's unknown-chip rule: a value this build does not know reads as the row's own
+        // default, which is `write`. It must not be treated as a third, unbuilt policy —
+        // and in particular a hand-written `read` does not enable a read path that does
+        // not exist.
+        renderer.apply_setting(
+            mt_core::Field::ClipboardOsc52,
+            &mt_core::Value::Text(String::from("read")),
+        );
+        assert!(
+            renderer.clipboard_write_allowed(),
+            "an unknown chip did not fall back to the row's default"
+        );
+    }
+
     #[test]
     fn drawable_paths_do_not_prepare_a_half_drawn_synchronized_frame() {
         let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
