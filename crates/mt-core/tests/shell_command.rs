@@ -13,13 +13,20 @@
 //! Three phases, in order, and the middle one is the control: a *different* value in the
 //! file has to produce a *different* program, or the first phase cannot be distinguished
 //! from a test that measured `$SHELL` all along.
+//!
+//! **A fourth phase since `R9e-07`, and it is this file's own inverse.** Reading the config
+//! at all is now something a process asks for ([`ShellSettings`]); the default reads no file.
+//! Phase 4 puts the default back with the same file still on disk and the same probe still
+//! named in it, and requires the spawn to ignore it. Phases 1–3 measure that the file
+//! *reaches* the shell; phase 4 measures that nothing reads it unasked — which is what makes
+//! every other suite in this workspace independent of the machine's config.
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mt_core::{Pty, WinSize, default_theme};
+use mt_core::{Pty, ShellSettings, WinSize, default_theme, set_shell_settings};
 
 const SIZE: WinSize = WinSize {
     rows: 24,
@@ -93,6 +100,8 @@ fn the_configured_shell_is_the_program_a_session_execs() {
 
     // SAFETY: single-threaded — this binary holds exactly one test, for this reason.
     unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
+    // The file is this test's subject, so this is one of the two binaries that asks for it.
+    set_shell_settings(ShellSettings::UserConfig);
 
     // 1. The file names alpha, so alpha is what runs.
     write_settings(
@@ -141,6 +150,32 @@ fn the_configured_shell_is_the_program_a_session_execs() {
     assert!(
         said.contains("mt-probe-alpha"),
         "an unset `shell.command` did not fall back to $SHELL; the pty said {said:?}"
+    );
+
+    // 4. `R9e-07`. The same file, naming bravo again, and the default source back in place:
+    //    the spawn must read nothing and exec `$SHELL` — alpha, from phase 3. Without this
+    //    the fix is a switch nobody proves is off, and every test in this workspace that
+    //    spawns a shell goes on depending on the config of the machine it runs on.
+    //
+    //    `$SHELL` is alpha and the file names bravo, so the two answers are distinguishable
+    //    in *both* directions: a spawn that read the file says bravo, one that did not says
+    //    alpha. That is why phase 3 sets `$SHELL` to a probe rather than leaving it alone.
+    write_settings(
+        &config,
+        &format!("[shell]\ncommand = \"{}\"\n", bravo.display()),
+    );
+    let was = set_shell_settings(ShellSettings::Defaults);
+    assert_eq!(was, ShellSettings::UserConfig, "phase 1 never installed the file source");
+    let pty = Pty::spawn_in(SIZE, default_theme(), None).expect("could not spawn the unasked shell");
+    let said = drain(&pty, Duration::from_secs(10));
+    drop(pty);
+    assert!(
+        !said.contains("mt-probe-bravo"),
+        "the spawn read `settings.toml` without being asked to — `R9e-07` is back; the pty said {said:?}"
+    );
+    assert!(
+        said.contains("mt-probe-alpha"),
+        "the unasked spawn did not fall through to $SHELL; the pty said {said:?}"
     );
 
     let _ = std::fs::remove_dir_all(&root);
