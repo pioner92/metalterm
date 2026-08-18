@@ -156,7 +156,16 @@ pub static TABS: &[Tab] = &[
                 "WINDOW",
                 "",
                 &[
-                    Row::stub("Opacity", "60\u{2013}100%", Stub::Slider("94%")),
+                    // Was `Stub::Slider("94%")`. Wired 2026-08-18 (`R9e-06`) over the
+                    // design's own 60–100 % range: the clear the grid is painted with
+                    // carries the alpha, so the desktop shows through the cells nothing
+                    // drew and the glyphs stay opaque. The four material palettes
+                    // composite their own substrate over every pixel and the row says so
+                    // rather than moving nothing.
+                    Row::Wired(Field::WindowOpacity),
+                    // Still a stub, and a second item rather than this one: blur is
+                    // `NSVisualEffectView` behind a window this build draws every pixel
+                    // of, which is a different mechanism from an alpha in the clear.
                     Row::stub(
                         "Background blur",
                         "only applies below 100% opacity",
@@ -335,6 +344,14 @@ pub static TABS: &[Tab] = &[
             &[
                 Row::Wired(Field::Intensity),
                 Row::Wired(Field::DecayFx),
+                // The design draws no close-on-exit row anywhere, and this is the tab for
+                // exactly that. Wired 2026-08-18 (`R9e-03`); `Section::Shell` for
+                // `reset_section`'s purposes, because it is a property of a session
+                // ending.
+                Row::Wired(Field::WindowCloseOnExit),
+                // Two chips, because this build has two bells (`R9e-05`). A `visual` chip
+                // would be a third that does nothing until `shape_anim` grows a one-shot.
+                Row::Wired(Field::Bell),
                 // The design has no clipboard row anywhere, and this is the tab for
                 // exactly that. `Section::Shell` for `⌘⇧R`'s purposes; the two partitions
                 // are not the same one and have not been since the tabs landed.

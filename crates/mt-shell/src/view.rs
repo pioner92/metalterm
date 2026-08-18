@@ -257,6 +257,9 @@ pub struct Ivars {
     /// itself for exactly the grace period and then close anyway. Measured — the app ran
     /// 3.0 s and quit.
     kept_for_failed_start: Cell<bool>,
+    /// `window.opacity`, mirrored out of the renderer because `isOpaque` is asked on
+    /// AppKit's schedule and must not borrow a `RefCell` the frame may already hold.
+    window_opacity: Cell<f64>,
     /// The pointer-down location and cell, retained until the gesture becomes a drag.
     selection_origin: Cell<Option<SelectionOrigin>>,
     /// Presses reported to the child that have not been matched by a release yet.
@@ -377,12 +380,16 @@ define_class!(
             true
         }
 
+        /// `window.opacity` (`R9e-06`). The comment this replaced said "window
+        /// transparency is a setting, default off (DESIGN_TOKENS §1): translucency makes
+        /// the compositor blend the whole window every frame and gives back a meaningful
+        /// slice of the latency win" — and that reason still holds, so it is the
+        /// **default** rather than the rule: at 100 % this answers `true` exactly as it
+        /// always did and the compositor blends nothing. Below it, the user has asked for
+        /// the blend.
         #[unsafe(method(isOpaque))]
         fn is_opaque(&self) -> bool {
-            // Window transparency is a setting, default off (DESIGN_TOKENS §1):
-            // translucency makes the compositor blend the whole window every frame and
-            // gives back a meaningful slice of the latency win.
-            true
+            window_is_opaque(self.ivars().window_opacity.get())
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -1123,6 +1130,14 @@ define_class!(
             guard("viewDidMoveToWindow", || {
                 let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
                 self.resize_drawable();
+                // The window is new to this pane and knows nothing about the setting the
+                // renderer already read out of the file.
+                let opacity = self
+                    .ivars()
+                    .renderer
+                    .try_borrow()
+                    .map_or(1.0, |renderer| renderer.window_opacity());
+                self.sync_window_opacity(opacity);
                 self.sync_resize_increments();
                 self.observe_window();
                 // On the broadcast list for as long as it is on screen, so a settings
@@ -1333,6 +1348,7 @@ impl TerminalView {
             model_pump_started: Cell::new(false),
             exit_close_scheduled: Cell::new(false),
             kept_for_failed_start: Cell::new(false),
+            window_opacity: Cell::new(1.0),
             selection_origin: Cell::new(None),
             release_owed: RefCell::new(ReleaseOwed::default()),
             selection_dragging: Cell::new(false),
@@ -1490,8 +1506,104 @@ impl TerminalView {
         }
         iv.layer_bg.set(Some(bg));
         let [r, g, b, a] = bg.to_be_bytes().map(|c| f64::from(c) / 255.0);
+        // Nothing at all under a translucent window, and the arithmetic is the reason
+        // (`R9e-06`). This colour is composited *under* the drawable, so a pixel the grid
+        // clear left at alpha `p` ends up at `p + layer_a * (1 - p)`: at 70 % over a layer
+        // this used to leave at 70 %, the window reached the screen at **0.91**, which a
+        // window-alone capture reported as alpha 232 of 255. Only `0` makes the window as
+        // transparent as the row says it is. What it costs is the case this function was
+        // written for — the strip a growing pane reveals before its first frame, and a
+        // pane that has never drawn — which under a translucent window shows the desktop
+        // rather than the terminal's colour. That is the same picture the window is about
+        // to draw anyway, so it reads as the window being there early rather than as a
+        // flash.
+        let a = if window_is_opaque(iv.window_opacity.get()) {
+            a
+        } else {
+            0.0
+        };
         let color = CGColor::new_srgb(r, g, b, a);
         iv.layer.setBackgroundColor(Some(&color));
+    }
+
+    /// Applies `window.opacity` to the three things that have to agree about it.
+    ///
+    /// `isOpaque` is a promise to AppKit that every pixel of this view is drawn, and the
+    /// window's own is the same promise one level up; a translucent drawable under either
+    /// of them composites over whatever the window server last had there. The layer's
+    /// background is the third, and it is why `layer_bg` is cleared here — that cache is
+    /// keyed on the packed colour, which does not move when only the alpha does.
+    ///
+    /// **Applies unconditionally; the gate lives in each caller, because there are two
+    /// different reasons to call and only one of them is about the value.** A pane can be
+    /// taken out of one window and put into another — `close_pane` does that with a split's
+    /// survivor — and the new window inherits none of this, so `viewDidMoveToWindow`
+    /// re-applies at an unchanged value. An early return keyed on the value alone would
+    /// leave that window opaque around a translucent drawable.
+    ///
+    /// The three routes to the value: `adopt_settings` (the settings window and `⌘⇧R`,
+    /// through the broadcast), `viewDidMoveToWindow` (a pane arriving in a window), and the
+    /// model pump, which is the only one that sees an edit made in `$EDITOR` —
+    /// `Renderer::poll_settings_file` re-applies every row **inside** the renderer and
+    /// tells nothing, so without the pump's check a live edit would move the clear alpha
+    /// and leave `isOpaque` saying the window is solid (`R9e-06`).
+    fn sync_window_opacity(&self, opacity: f64) {
+        let iv = self.ivars();
+        let opaque = window_is_opaque(opacity);
+        iv.window_opacity.set(opacity);
+        iv.layer.setOpaque(opaque);
+        iv.layer_bg.set(None);
+        if let Some(theme_bg) = self.theme_background() {
+            self.sync_layer_background(theme_bg);
+        }
+        if let Some(window) = self.window() {
+            window.setOpaque(opaque);
+            // Clear, not the theme colour: an opaque window background is painted by the
+            // window server *behind* the layer, so leaving it in place would show through
+            // every translucent pixel instead of the desktop. Restored to AppKit's own
+            // when the setting goes back to 100 %.
+            let colour = if opaque {
+                unsafe { objc2_app_kit::NSColor::windowBackgroundColor() }
+            } else {
+                unsafe { objc2_app_kit::NSColor::clearColor() }
+            };
+            window.setBackgroundColor(Some(&colour));
+            // The shadow is cast from the opaque region, so it has to be re-derived or the
+            // window keeps a rectangular shadow around a window you can see through.
+            window.invalidateShadow();
+        }
+        self.setNeedsDisplay(true);
+    }
+
+    /// Performs a ring the session made, if the row asked for one.
+    ///
+    /// Which of the two acts it is comes from [`bell_action`], which is where the "only
+    /// when the window is not key" rule lives and where it is tested — this function is
+    /// the AppKit half and no test in this crate builds a window (`R9e-05`).
+    fn ring_bell(&self, mode: Option<mt_core::settings::BellMode>) {
+        let Some(mode) = mode else { return };
+        let key = self.window().is_some_and(|window| window.isKeyWindow());
+        match bell_action(mode, key) {
+            Some(BellAction::Beep) => objc2_app_kit::NSBeep(),
+            Some(BellAction::Attention) => {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                objc2_app_kit::NSApplication::sharedApplication(mtm).requestUserAttention(
+                    objc2_app_kit::NSRequestUserAttentionType::InformationalRequest,
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// This pane's palette background, for the layer under the drawable.
+    fn theme_background(&self) -> Option<u32> {
+        self.ivars()
+            .renderer
+            .try_borrow()
+            .ok()
+            .map(|renderer| renderer.theme.bg)
     }
 
     fn resize_drawable(&self) {
@@ -1953,8 +2065,11 @@ impl TerminalView {
             renderer.child_exit(),
             renderer.shell_reached_prompt(),
             renderer.session_age(),
+            renderer.close_on_exit(),
         ) {
-            ExitDisposition::Wait => return,
+            // The pane stays because the user asked it to, and the exit footer already
+            // says whose shell ended and how. Nothing is latched and nothing is printed.
+            ExitDisposition::Stay | ExitDisposition::Wait => return,
             ExitDisposition::Keep => {
                 self.ivars().kept_for_failed_start.set(true);
                 // Once per pane, and the only line this path prints: the footer and
@@ -1997,6 +2112,7 @@ impl TerminalView {
             renderer.child_exit(),
             renderer.shell_reached_prompt(),
             renderer.session_age(),
+            renderer.close_on_exit(),
         );
         drop(renderer);
         if disposition != ExitDisposition::Close {
@@ -2288,11 +2404,15 @@ impl TerminalView {
     pub(crate) fn adopt_settings(&self) {
         let mut renderer = self.ivars().renderer.borrow_mut();
         renderer.adopt_all_settings();
+        let opacity = renderer.window_opacity();
         // `wake_once`, not `note_activity`: the settings window is key while this one is
         // being changed, so every terminal here is unfocused and `Suspended` — it would
         // note the change, render nothing, and hold the old theme until clicked.
         renderer.pacer.wake_once(current_time());
         drop(renderer);
+        // After the borrow is dropped: this reaches `sync_layer_background`, which reads
+        // the renderer's theme.
+        self.sync_window_opacity(opacity);
         // Font size and interface scale both move the cell, and the window's resize
         // lattice is measured in cells.
         self.sync_resize_increments();
@@ -2975,6 +3095,8 @@ impl TerminalView {
         // before.
         let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
         let terminal_focused = owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
+        let rang;
+        let opacity;
         {
             let now = current_time();
             let mut renderer = self.ivars().renderer.borrow_mut();
@@ -2986,6 +3108,21 @@ impl TerminalView {
             }
             renderer.report_focus(terminal_focused, now);
             self.close_if_child_exited(&renderer);
+            // Taken inside the borrow and performed outside it: `NSBeep` and
+            // `requestUserAttention:` are AppKit calls that can turn the run loop, and
+            // this file has re-entered itself through a live `RefMut` before. Every pane
+            // pumps here — `start_model_pump` runs for the life of the session — so this
+            // is the one site the bell needs (`R9e-05`).
+            rang = renderer.take_bell();
+            // The `$EDITOR` route: `poll_settings_file` re-applies every row inside the
+            // renderer and tells nobody, so this compare is the only thing that carries a
+            // live `window.opacity` edit out to `isOpaque` and the window. A plain `f64`
+            // test against the value already applied — no AppKit call on the pump.
+            opacity = renderer.window_opacity();
+        }
+        self.ring_bell(rang);
+        if (self.ivars().window_opacity.get() - opacity).abs() >= f64::EPSILON {
+            self.sync_window_opacity(opacity);
         }
         // PTY output may have toggled DECSET 1003 in this pump.
         self.sync_mouse_moved_events();
@@ -3957,6 +4094,18 @@ enum ExitDisposition {
     ///
     /// Unlike `Wait` this is final: asking again on the next pump gives the same answer.
     Keep,
+    /// The child ended the way it was meant to, and `window.close_on_exit` is off.
+    ///
+    /// A separate answer from `Keep` rather than the same one, because `Keep` carries a
+    /// diagnosis — "the shell exited before its first prompt" — and printing that about a
+    /// shell the user dismissed at a prompt would be a lie the setting caused (`R9e-03`).
+    /// Nothing is printed here: `TERMINAL_CORE.md` §1's footer is already on screen with
+    /// the shell's name and its exit code, which is the explanation this case needs.
+    ///
+    /// Not latched, unlike `Keep`: the answer depends on a setting rather than on an age,
+    /// so a user who turns the row back on while a spent pane is up gets it closed on the
+    /// next pump, which is what they just asked for.
+    Stay,
 }
 
 /// How long after the spawn a child that never reported a prompt is still judged to have
@@ -3999,19 +4148,66 @@ const STARTUP_GRACE_SECONDS: f64 = 3.0;
 /// OSC 133's prompt marker is there for the default shell, and a session that reported one
 /// was a working terminal. The age is the fallback for a shell that reports nothing at
 /// all.
+/// # The setting (`R9e-03`)
+///
+/// `close_on_exit` is applied **after** the four-way reading above, not woven into it, and
+/// the order is the point: a shell that never started is kept whatever the setting says,
+/// because that case is a diagnosis rather than a policy. The setting only ever turns a
+/// `Close` into a `Stay`.
 fn exit_disposition(
     status: Option<mt_core::ChildExit>,
     reached_prompt: bool,
     age_since_spawn: Option<f64>,
+    close_on_exit: bool,
 ) -> ExitDisposition {
-    match (status, reached_prompt, age_since_spawn) {
+    let ended = match (status, reached_prompt, age_since_spawn) {
         (None, _, _) => ExitDisposition::Wait,
         // It reached a prompt, so it was a terminal. However it ended, it ended on purpose.
         (Some(_), true, _) => ExitDisposition::Close,
         (Some(_), false, Some(age)) if age < STARTUP_GRACE_SECONDS => ExitDisposition::Keep,
         // No session to have an age, so nothing says it died starting: W2-24's answer.
         (Some(_), false, _) => ExitDisposition::Close,
+    };
+    match ended {
+        ExitDisposition::Close if !close_on_exit => ExitDisposition::Stay,
+        other => other,
     }
+}
+
+/// What a ring does, once the row's mode and the window's state are both known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BellAction {
+    /// `NSBeep()`.
+    Beep,
+    /// The Dock asks for attention.
+    Attention,
+}
+
+/// The bell's policy, with no AppKit in it.
+///
+/// `Attention` is the only mode that reads the window, and the read is the whole mode: a
+/// Dock icon bouncing for a window the user is already typing into is noise, and the case
+/// the mode exists for is the long build finishing in a tab nobody is looking at. `audible`
+/// deliberately does **not** ask — a terminal bell that goes quiet when you are looking at
+/// it is not a bell (`R9e-05`).
+fn bell_action(mode: mt_core::settings::BellMode, window_is_key: bool) -> Option<BellAction> {
+    use mt_core::settings::BellMode;
+    match mode {
+        BellMode::Off => None,
+        BellMode::Audible => Some(BellAction::Beep),
+        BellMode::Attention => (!window_is_key).then_some(BellAction::Attention),
+    }
+}
+
+/// Whether `window.opacity` leaves the window opaque.
+///
+/// A free function with the comparison written out once: `isOpaque` is asked by AppKit,
+/// the window's own flag is set from the same answer, and the layer's from that — three
+/// callers that must never disagree, which a `>=` repeated three times eventually would.
+/// Anything at or above 1.0 is opaque, which is the shipped value and the path this build
+/// took before the row existed (`R9e-06`).
+fn window_is_opaque(opacity: f64) -> bool {
+    opacity >= 1.0
 }
 
 /// Which pane takes the keyboard when the one at `closing` goes, as an index into the
@@ -4649,8 +4845,9 @@ mod tests {
         pane_in_direction, pane_owns_caret, pane_removal, pane_to_focus_after_close, panic_message,
         release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
         selection_origin_at, settle_dividers, split_placement, tab_step, titlebar_contains_y,
-        wants_mouse_moved,
+        wants_mouse_moved, window_is_opaque,
     };
+    use super::{BellAction, bell_action};
     use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title};
     use crate::keys::{Modifiers, vk};
     use mt_core::ChildExit;
@@ -5412,9 +5609,107 @@ mod tests {
         assert_eq!(pane_to_focus_after_close(0, 0), None);
     }
 
+    /// The bell's two acts, and the one condition that separates them.
+    ///
+    /// `attention` exists for the build finishing in a tab nobody is looking at, so it is
+    /// the mode that reads the window; `audible` deliberately does not, because a terminal
+    /// bell that goes quiet while you are looking at it is not a bell. `off` is what this
+    /// build did before the row and must stay silent under both states (`R9e-05`).
+    #[test]
+    fn the_bell_asks_about_the_window_only_where_that_is_the_whole_mode() {
+        use mt_core::settings::BellMode;
+        for key in [true, false] {
+            assert_eq!(bell_action(BellMode::Off, key), None, "key = {key}");
+            assert_eq!(
+                bell_action(BellMode::Audible, key),
+                Some(BellAction::Beep),
+                "key = {key}"
+            );
+        }
+        assert_eq!(
+            bell_action(BellMode::Attention, false),
+            Some(BellAction::Attention),
+            "a window nobody is looking at is the whole case for this mode"
+        );
+        assert_eq!(
+            bell_action(BellMode::Attention, true),
+            None,
+            "the Dock was asked to bounce for the window the user is typing into"
+        );
+    }
+
+    /// The window stays opaque at 100 % and only there.
+    ///
+    /// One comparison, three callers — `isOpaque`, the `NSWindow`'s own flag and the
+    /// layer's — and the boundary is the whole of it: at 1.0 this build takes exactly the
+    /// path it took before `window.opacity` existed, which is what lets the row ship
+    /// without the frame-cost measurement its comment was written from (`R9e-06`).
+    #[test]
+    fn only_a_full_hundred_per_cent_leaves_the_window_opaque() {
+        assert!(window_is_opaque(1.0));
+        assert!(window_is_opaque(1.5), "a value past the top is still opaque");
+        let (min, max, step) = mt_core::settings::range(mt_core::Field::WindowOpacity);
+        assert!(window_is_opaque(max), "the row's own top stop is opaque");
+        let mut stop = min;
+        while stop < max - step / 2.0 {
+            assert!(
+                !window_is_opaque(stop),
+                "{stop} is a translucent stop the window claims every pixel of"
+            );
+            stop += step;
+        }
+        assert!(!window_is_opaque(max - step));
+    }
+
+    /// `window.close_on_exit`, over the four answers it can change and the two it cannot.
+    ///
+    /// The row's own reason for existing (`R9e-03`): the setting must not reach the
+    /// failed-start case. `Keep` prints "the shell exited before its first prompt", and a
+    /// user who merely asked for panes to stay would otherwise be told that about a shell
+    /// they dismissed at a prompt.
+    #[test]
+    fn close_on_exit_turns_a_close_into_a_stay_and_leaves_the_diagnosis_alone() {
+        let ended = |close_on_exit| {
+            exit_disposition(
+                Some(ChildExit::Exited(0)),
+                true,
+                Some(600.0),
+                close_on_exit,
+            )
+        };
+        assert_eq!(ended(true), ExitDisposition::Close, "the shipped behaviour");
+        assert_eq!(ended(false), ExitDisposition::Stay);
+
+        // A signalled child is the same question with a different answer to `how`.
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Signalled(9)), true, Some(600.0), false),
+            ExitDisposition::Stay
+        );
+        // W2-24's case — no session to have an age — is a `Close` too, so the setting
+        // reaches it.
+        assert_eq!(
+            exit_disposition(Some(ChildExit::Exited(0)), false, None, false),
+            ExitDisposition::Stay
+        );
+
+        // The two it must not touch. A shell that died starting is kept whatever the row
+        // says, and a child whose status has not landed is still `Wait`.
+        for close_on_exit in [true, false] {
+            assert_eq!(
+                exit_disposition(Some(ChildExit::Exited(1)), false, Some(0.08), close_on_exit),
+                ExitDisposition::Keep,
+                "the failed-start diagnosis followed the setting"
+            );
+            assert_eq!(
+                exit_disposition(None, true, Some(600.0), close_on_exit),
+                ExitDisposition::Wait
+            );
+        }
+    }
+
     /// A session that reached a prompt and ran for a while: the shell it grew old with.
     fn working(status: ChildExit) -> ExitDisposition {
-        exit_disposition(Some(status), true, Some(600.0))
+        exit_disposition(Some(status), true, Some(600.0), true)
     }
 
     /// The owner's call: typing `exit` closes the terminal. Every code, not just zero — a
@@ -5446,11 +5741,11 @@ mod tests {
     #[test]
     fn a_child_whose_status_has_not_landed_yet_closes_nothing() {
         assert_eq!(
-            exit_disposition(None, true, Some(600.0)),
+            exit_disposition(None, true, Some(600.0), true),
             ExitDisposition::Wait
         );
         assert_eq!(
-            exit_disposition(None, false, Some(0.05)),
+            exit_disposition(None, false, Some(0.05), true),
             ExitDisposition::Wait,
             "and a shell that has not reported a prompt yet is still only waiting"
         );
@@ -5488,17 +5783,17 @@ mod tests {
     #[test]
     fn a_shell_that_dies_before_its_first_prompt_keeps_its_window() {
         assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(1)), false, Some(0.08)),
+            exit_disposition(Some(ChildExit::Exited(1)), false, Some(0.08), true),
             ExitDisposition::Keep
         );
         assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(127)), false, Some(0.0)),
+            exit_disposition(Some(ChildExit::Exited(127)), false, Some(0.0), true),
             ExitDisposition::Keep,
             "127 is also what a shell returns for a command it could not find, which is \
              why the age and the missing prompt decide this and the status does not"
         );
         assert_eq!(
-            exit_disposition(Some(ChildExit::Signalled(11)), false, Some(0.2)),
+            exit_disposition(Some(ChildExit::Signalled(11)), false, Some(0.2), true),
             ExitDisposition::Keep,
             "a shell that crashed on its own config never started either"
         );
@@ -5509,12 +5804,12 @@ mod tests {
     #[test]
     fn a_prompt_seen_closes_the_pane_however_young_the_session_is() {
         assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(0)), true, Some(0.2)),
+            exit_disposition(Some(ChildExit::Exited(0)), true, Some(0.2), true),
             ExitDisposition::Close,
             "a prompt was reported, so this shell was up and was dismissed"
         );
         assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(0)), true, Some(0.0)),
+            exit_disposition(Some(ChildExit::Exited(0)), true, Some(0.0), true),
             ExitDisposition::Close
         );
     }
@@ -5528,12 +5823,12 @@ mod tests {
             exit_disposition(
                 Some(ChildExit::Exited(0)),
                 false,
-                Some(STARTUP_GRACE_SECONDS + 0.01)
+                Some(STARTUP_GRACE_SECONDS + 0.01), true
             ),
             ExitDisposition::Close
         );
         assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(0)), false, Some(3_600.0)),
+            exit_disposition(Some(ChildExit::Exited(0)), false, Some(3_600.0), true),
             ExitDisposition::Close
         );
     }
@@ -5551,7 +5846,7 @@ mod tests {
             exit_disposition(
                 Some(ChildExit::Exited(1)),
                 false,
-                Some(STARTUP_GRACE_SECONDS - 0.01)
+                Some(STARTUP_GRACE_SECONDS - 0.01), true
             ),
             ExitDisposition::Keep
         );
@@ -5559,7 +5854,7 @@ mod tests {
             exit_disposition(
                 Some(ChildExit::Exited(1)),
                 false,
-                Some(STARTUP_GRACE_SECONDS)
+                Some(STARTUP_GRACE_SECONDS), true
             ),
             ExitDisposition::Close,
             "the boundary itself is past the guard"
@@ -5571,7 +5866,7 @@ mod tests {
     #[test]
     fn a_status_with_no_session_behind_it_closes_as_it_always_did() {
         assert_eq!(
-            exit_disposition(Some(ChildExit::Exited(0)), false, None),
+            exit_disposition(Some(ChildExit::Exited(0)), false, None, true),
             ExitDisposition::Close
         );
     }

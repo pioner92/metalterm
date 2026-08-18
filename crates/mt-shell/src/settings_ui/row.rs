@@ -364,7 +364,7 @@ impl RowView {
             &strong,
         );
         super::draw_text_clipped(
-            field.sublabel(),
+            super::note(field),
             NSRect::new(
                 NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
                 NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
@@ -372,6 +372,29 @@ impl RowView {
             &sub_font,
             &faint,
         );
+
+        // §6's dim tag, at the label gutter's right edge so it lines up down the column:
+        // `new tabs` on a row the tab in front of you will not show, `resizes the grid` on
+        // the two that move the cell. `Apply` promised this tag and nothing drew it —
+        // three `Respawn` rows shipped on 2026-08-18 and each silently did nothing to the
+        // open tab (`R9e-01`). Every hint fits beside its label, which
+        // `an_apply_hint_fits_beside_its_label` measures rather than assumes.
+        if let Some(hint) = field.apply_hint() {
+            let hint_x = column - text_width(hint, &sub_font, &faint);
+            if hint_x > text_width(field.label(), &label_font, &strong) + sc(LABEL_GAP) {
+                super::draw_text_clipped(
+                    hint,
+                    NSRect::new(
+                        // Half the difference in point size, so the smaller tag sits on
+                        // the label's optical line rather than riding above it.
+                        NSPoint::new(hint_x, top + sc(fonts::LABEL_PT - fonts::SUBLABEL_PT) / 2.0),
+                        NSSize::new(column - hint_x, sc(fonts::SUBLABEL_PT) + 4.0),
+                    ),
+                    &sub_font,
+                    &faint,
+                );
+            }
+        }
 
         let (x, avail) = (control_x, self.control_box(bounds.size.width).1);
         let centre = bounds.size.height / 2.0;
@@ -905,9 +928,12 @@ impl RowView {
         if !self.is_text() || !self.ivars().editing.get() {
             return false;
         }
-        let command = event
-            .modifierFlags()
-            .contains(objc2_app_kit::NSEventModifierFlags::Command);
+        let flags = event.modifierFlags();
+        let command = flags.contains(objc2_app_kit::NSEventModifierFlags::Command);
+        // `R9e-02`: shift extends every motion, option makes it a word. Both are read once
+        // here and handed to `edit::Line`, which is where the arithmetic and the tests are.
+        let shift = flags.contains(objc2_app_kit::NSEventModifierFlags::Shift);
+        let word = flags.contains(objc2_app_kit::NSEventModifierFlags::Option);
         let chars = unsafe { event.charactersIgnoringModifiers() }
             .map(|s| s.to_string())
             .unwrap_or_default();
@@ -920,16 +946,26 @@ impl RowView {
                     self.paste_into_draft();
                     true
                 }
+                'a' | 'A' => {
+                    self.edit_draft(Line::select_all);
+                    true
+                }
+                // One `⌘Z` per change, and no `⌘⇧Z`: a redo needs a second stack and the
+                // draft already has a whole-draft way back — Escape. Written down rather
+                // than left to be discovered (`R9e-02`).
+                'z' | 'Z' if !shift => {
+                    self.edit_draft(|draft| {
+                        draft.undo();
+                    });
+                    true
+                }
                 // macOS' own line-start and line-end on a one-line field.
                 '\u{f702}' => {
-                    self.edit_draft(|draft| draft.caret_to(0));
+                    self.edit_draft(|draft| draft.caret_to_edge(false, shift));
                     true
                 }
                 '\u{f703}' => {
-                    self.edit_draft(|draft| {
-                        let end = draft.end();
-                        draft.caret_to(end);
-                    });
+                    self.edit_draft(|draft| draft.caret_to_edge(true, shift));
                     true
                 }
                 // `⌘⇧R`, `⌘,`, `⌘W` — the window's, and it only gets them because this
@@ -951,30 +987,36 @@ impl RowView {
                 true
             }
             '\u{7f}' | '\u{8}' => {
-                self.edit_draft(Line::delete_back);
+                self.edit_draft(|draft| {
+                    if word {
+                        draft.delete_word_back();
+                    } else {
+                        draft.delete_back();
+                    }
+                });
                 true
             }
             '\u{f728}' => {
                 self.edit_draft(Line::delete_forward);
                 true
             }
-            '\u{f702}' => {
-                self.edit_draft(|draft| draft.move_caret(false));
-                true
-            }
-            '\u{f703}' => {
-                self.edit_draft(|draft| draft.move_caret(true));
+            '\u{f702}' | '\u{f703}' => {
+                let forward = first == '\u{f703}';
+                self.edit_draft(|draft| {
+                    if word {
+                        draft.move_word(forward, shift);
+                    } else {
+                        draft.move_caret(forward, shift);
+                    }
+                });
                 true
             }
             '\u{f729}' => {
-                self.edit_draft(|draft| draft.caret_to(0));
+                self.edit_draft(|draft| draft.caret_to_edge(false, shift));
                 true
             }
             '\u{f72b}' => {
-                self.edit_draft(|draft| {
-                    let end = draft.end();
-                    draft.caret_to(end);
-                });
+                self.edit_draft(|draft| draft.caret_to_edge(true, shift));
                 true
             }
             // Tab moves focus and the vertical arrows have nowhere to go on one line.
@@ -1097,6 +1139,20 @@ impl RowView {
         };
         NSGraphicsContext::currentContext().inspect(|ctx| ctx.saveGraphicsState());
         NSBezierPath::bezierPathWithRect(inner).addClip();
+        // Under the text, not over it: a selection is a background, and drawing it after
+        // would hide the characters it is selecting (`R9e-02`).
+        if editing
+            && let Some((from, to)) = ivars.draft.borrow().selection()
+            && to <= text.len()
+        {
+            let x0 = text_width(&text[..from], &font, &palette.fg);
+            let x1 = text_width(&text[..to], &font, &palette.fg);
+            Palette::wash(&palette.accent, 0.28).setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(inner.origin.x + x0 - scroll, rect.origin.y + 3.0),
+                NSSize::new((x1 - x0).max(1.0), (rect.size.height - 6.0).max(1.0)),
+            ));
+        }
         draw_text(
             &text,
             NSPoint::new(

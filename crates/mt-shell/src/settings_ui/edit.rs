@@ -19,14 +19,37 @@
 pub(crate) struct Line {
     text: String,
     caret: usize,
+    /// The end of the selection that does not move, or `None` when nothing is selected.
+    ///
+    /// A selection is a caret plus an anchor rather than a pair of bounds, because that is
+    /// what shift-arrow means: the anchor stays where the extending began and the caret
+    /// goes on being the caret (`R9e-02`).
+    anchor: Option<usize>,
+    /// Snapshots for `⌘Z`, most recent last.
+    ///
+    /// Escape already reverts the whole draft, so what this buys is the step *between*
+    /// nothing and everything — the case a long path makes real: select-all, type one
+    /// character, and without this the only way back is Escape, which also throws away the
+    /// twenty characters typed before it. Capped, because a draft is one line and an
+    /// unbounded history of it is a leak with a keyboard in front of it.
+    undo: Vec<(String, usize)>,
 }
+
+/// How many `⌘Z` steps a draft keeps. One line of text, so the whole history is bounded by
+/// this times the line's length.
+const UNDO_DEPTH: usize = 64;
 
 impl Line {
     /// A draft opened on an existing value, caret at the end — where a click that does not
     /// land on a character puts it, and where typing continues from.
     pub(crate) fn new(text: String) -> Self {
         let caret = text.len();
-        Self { text, caret }
+        Self {
+            text,
+            caret,
+            anchor: None,
+            undo: Vec::new(),
+        }
     }
 
     pub(crate) fn text(&self) -> &str {
@@ -41,6 +64,83 @@ impl Line {
         self.text.len()
     }
 
+    /// The selected range, ordered, or `None` when the caret is alone.
+    ///
+    /// An anchor sitting exactly on the caret is not a selection: shift-left then
+    /// shift-right leaves one, and a zero-width highlight drawn under the caret is a
+    /// smudge.
+    pub(crate) fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        let caret = self.caret();
+        let (from, to) = if anchor <= caret {
+            (anchor, caret)
+        } else {
+            (caret, anchor)
+        };
+        (from < to).then_some((from, to))
+    }
+
+    /// Remembers the current state for `⌘Z`, before a change that has not happened yet.
+    fn remember(&mut self) {
+        let caret = self.caret();
+        self.remember_at(caret);
+    }
+
+    /// As [`Self::remember`], with the caret the change should come back to.
+    ///
+    /// `delete_word_back` needs it: finding the boundary moves the caret, and a snapshot
+    /// taken afterwards would put the text back with the caret at the front of the word
+    /// instead of where the user was standing when they pressed the key.
+    fn remember_at(&mut self, caret: usize) {
+        if self.undo.len() == UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.text.clone(), caret));
+    }
+
+    /// `⌘Z`. Returns whether anything was put back.
+    pub(crate) fn undo(&mut self) -> bool {
+        let Some((text, caret)) = self.undo.pop() else {
+            return false;
+        };
+        self.text = text;
+        self.caret = caret.min(self.text.len());
+        self.anchor = None;
+        true
+    }
+
+    /// Starts, extends or drops the selection, whichever `extend` asks for.
+    fn track(&mut self, extend: bool) {
+        if extend {
+            let caret = self.caret();
+            self.anchor.get_or_insert(caret);
+        } else {
+            self.anchor = None;
+        }
+    }
+
+    /// `⌘A`.
+    pub(crate) fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.text.len();
+    }
+
+    /// Removes the selection, if there is one. Returns whether it removed anything.
+    ///
+    /// The caller has already taken its undo snapshot: typing over a selection is one
+    /// change, not a delete and an insert, and `⌘Z` has to put back what was there before
+    /// the whole gesture.
+    fn take_selection(&mut self) -> bool {
+        let Some((from, to)) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.text.replace_range(from..to, "");
+        self.caret = from;
+        self.anchor = None;
+        true
+    }
+
     /// Inserts what a keystroke or a paste produced, minus anything the settings file
     /// cannot hold on one line. Returns whether anything went in.
     ///
@@ -52,6 +152,10 @@ impl Line {
         if clean.is_empty() {
             return false;
         }
+        self.remember();
+        // Typing over a selection replaces it, which is the half of `⌘A` that makes it
+        // worth having (`R9e-02`).
+        self.take_selection();
         let caret = self.caret();
         self.text.insert_str(caret, &clean);
         self.caret = caret + clean.len();
@@ -61,24 +165,54 @@ impl Line {
     /// Backspace: one **character**, not one byte. A path holds whatever the filesystem
     /// does, and `String::replace_range` panics on an index inside a character.
     pub(crate) fn delete_back(&mut self) {
+        if self.selection().is_some() {
+            self.remember();
+            self.take_selection();
+            return;
+        }
         let caret = self.caret();
         let start = self.text[..caret]
             .char_indices()
             .next_back()
             .map_or(0, |(index, _)| index);
+        // Nothing to delete, so nothing to remember: a Backspace at the start that stacked
+        // a snapshot would spend a `⌘Z` press putting back a change that never happened,
+        // and to the user that is an undo key that does nothing.
+        if start == caret {
+            return;
+        }
+        self.remember();
         self.text.replace_range(start..caret, "");
         self.caret = start;
     }
 
     pub(crate) fn delete_forward(&mut self) {
+        if self.selection().is_some() {
+            self.remember();
+            self.take_selection();
+            return;
+        }
         let caret = self.caret();
+        // As `delete_back`: at the end there is nothing to remember either.
         if let Some(c) = self.text[caret..].chars().next() {
+            self.remember();
             self.text.replace_range(caret..caret + c.len_utf8(), "");
         }
         self.caret = caret;
     }
 
-    pub(crate) fn move_caret(&mut self, forward: bool) {
+    /// One character, extending the selection when `extend`.
+    ///
+    /// An unextended arrow with a selection up **collapses** it to the far edge rather than
+    /// moving one character from the caret — that is what every text field on this platform
+    /// does, and getting it wrong is how a right-arrow after `⌘A` eats a character.
+    pub(crate) fn move_caret(&mut self, forward: bool, extend: bool) {
+        if !extend && let Some((from, to)) = self.selection() {
+            self.anchor = None;
+            self.caret = if forward { to } else { from };
+            return;
+        }
+        self.track(extend);
         let caret = self.caret();
         self.caret = if forward {
             self.text[caret..]
@@ -93,9 +227,76 @@ impl Line {
         };
     }
 
+    /// Option-left / Option-right: to the far side of the next word.
+    ///
+    /// A word is a run of alphanumerics and `_`; everything else — `/`, `.`, `-`, a space —
+    /// is a separator. That is what makes the motion worth having in this field: the values
+    /// typed into it are paths, and stepping `/usr/local/bin/fish` by its segments is the
+    /// gesture a user reaches for. Forward stops **after** the run and backward **before**
+    /// it, so a round trip lands where it started.
+    pub(crate) fn move_word(&mut self, forward: bool, extend: bool) {
+        self.track(extend);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let caret = self.caret();
+        if forward {
+            let rest = &self.text[caret..];
+            let skipped: usize = rest
+                .chars()
+                .take_while(|c| !is_word(*c))
+                .map(char::len_utf8)
+                .sum();
+            let run: usize = rest[skipped..]
+                .chars()
+                .take_while(|c| is_word(*c))
+                .map(char::len_utf8)
+                .sum();
+            self.caret = caret + skipped + run;
+        } else {
+            let head = &self.text[..caret];
+            let skipped: usize = head
+                .chars()
+                .rev()
+                .take_while(|c| !is_word(*c))
+                .map(char::len_utf8)
+                .sum();
+            let run: usize = head[..head.len() - skipped]
+                .chars()
+                .rev()
+                .take_while(|c| is_word(*c))
+                .map(char::len_utf8)
+                .sum();
+            self.caret = caret - skipped - run;
+        }
+    }
+
+    /// Option-Backspace: removes the word before the caret, or the selection if there is one.
+    pub(crate) fn delete_word_back(&mut self) {
+        if self.selection().is_some() {
+            self.remember();
+            self.take_selection();
+            return;
+        }
+        let to = self.caret();
+        self.move_word(false, false);
+        let from = self.caret();
+        if from == to {
+            return;
+        }
+        self.remember_at(to);
+        self.text.replace_range(from..to, "");
+    }
+
+    /// Home / End, and Command-left / Command-right with them.
+    pub(crate) fn caret_to_edge(&mut self, end: bool, extend: bool) {
+        self.track(extend);
+        self.caret = if end { self.text.len() } else { 0 };
+    }
+
     /// Puts the caret at `index`, walked back to the nearest character boundary — a click
     /// is measured in points and lands wherever it lands.
     pub(crate) fn caret_to(&mut self, index: usize) {
+        // A click puts the caret somewhere and takes the selection with it.
+        self.anchor = None;
         let mut index = index.min(self.text.len());
         while index > 0 && !self.text.is_char_boundary(index) {
             index -= 1;
@@ -154,7 +355,7 @@ mod tests {
 
         let mut line = Line::new(String::from("héllo"));
         line.caret_to(0);
-        line.move_caret(true);
+        line.move_caret(true, false);
         line.delete_forward();
         assert_eq!(line.text(), "hllo");
         assert_eq!(line.caret(), 1);
@@ -164,16 +365,126 @@ mod tests {
     fn the_caret_stops_at_both_ends_rather_than_running_off_them() {
         let mut line = Line::new(String::from("ab"));
         line.caret_to(0);
-        line.move_caret(false);
+        line.move_caret(false, false);
         assert_eq!(line.caret(), 0);
         line.delete_back();
         assert_eq!(line.text(), "ab", "backspace at the start deleted something");
         line.caret_to(usize::MAX);
         assert_eq!(line.caret(), 2);
-        line.move_caret(true);
+        line.move_caret(true, false);
         assert_eq!(line.caret(), 2);
         line.delete_forward();
         assert_eq!(line.text(), "ab", "forward delete at the end deleted something");
+        // And neither of them remembered a change that never happened: an undo stack full
+        // of identical snapshots is a `⌘Z` key that does nothing several times over
+        // (`R9e-02`).
+        assert!(
+            !line.undo(),
+            "a delete at the boundary stacked an undo step for a change it did not make"
+        );
+    }
+
+    /// Option-arrow walks a path by its segments, and a round trip lands where it started.
+    ///
+    /// The values typed into this field are paths, which is why `/` is a separator: on
+    /// macOS' own alphanumeric rule `/usr/local/bin/fish` is four words, and that is
+    /// exactly the granularity that makes the motion worth having (`R9e-02`).
+    #[test]
+    fn option_arrow_steps_a_path_by_its_segments() {
+        let mut line = Line::new(String::from("/usr/local/bin/fish"));
+        line.move_word(false, false);
+        assert_eq!(&line.text()[line.caret()..], "fish");
+        line.move_word(false, false);
+        assert_eq!(&line.text()[line.caret()..], "bin/fish");
+        line.move_word(false, false);
+        line.move_word(false, false);
+        assert_eq!(line.caret(), 1, "the leading separator is not a word");
+        line.move_word(false, false);
+        assert_eq!(line.caret(), 0, "the motion ran off the front");
+
+        line.move_word(true, false);
+        assert_eq!(&line.text()[..line.caret()], "/usr");
+        for _ in 0..3 {
+            line.move_word(true, false);
+        }
+        assert_eq!(line.caret(), line.end());
+        line.move_word(true, false);
+        assert_eq!(line.caret(), line.end(), "the motion ran off the end");
+
+        // Multi-byte, because every caret in this file is a byte offset.
+        let mut line = Line::new(String::from("/opt/ünïcode/bin"));
+        line.move_word(false, false);
+        line.move_word(false, false);
+        assert_eq!(&line.text()[line.caret()..], "ünïcode/bin");
+    }
+
+    /// Shift extends, an unextended arrow collapses, and typing replaces.
+    ///
+    /// The collapse is the one that bites: a right-arrow after `⌘A` must put the caret at
+    /// the end, not one character past wherever the caret happened to be.
+    #[test]
+    fn a_selection_extends_collapses_and_is_typed_over() {
+        let mut line = Line::new(String::from("/bin/zsh"));
+        assert_eq!(line.selection(), None);
+        line.move_caret(false, true);
+        line.move_caret(false, true);
+        line.move_caret(false, true);
+        assert_eq!(line.selection(), Some((5, 8)));
+        // Back the other way, onto the caret's own position: not a selection.
+        line.move_caret(true, true);
+        line.move_caret(true, true);
+        line.move_caret(true, true);
+        assert_eq!(line.selection(), None, "a zero-width selection was reported");
+
+        line.select_all();
+        assert_eq!(line.selection(), Some((0, 8)));
+        line.move_caret(false, false);
+        assert_eq!(line.caret(), 0, "left did not collapse to the near edge");
+        line.select_all();
+        line.move_caret(true, false);
+        assert_eq!(line.caret(), 8, "right did not collapse to the far edge");
+
+        line.select_all();
+        assert!(line.insert("/bin/fish"));
+        assert_eq!(line.text(), "/bin/fish");
+        assert_eq!(line.selection(), None);
+
+        // And Backspace over a selection removes the selection, not one character.
+        line.select_all();
+        line.delete_back();
+        assert_eq!(line.text(), "");
+        assert_eq!(line.caret(), 0);
+    }
+
+    /// `⌘Z` puts back one change at a time, and Option-Backspace is one change.
+    #[test]
+    fn undo_walks_back_one_change_at_a_time() {
+        let mut line = Line::new(String::from("/usr/local/bin"));
+        line.delete_word_back();
+        assert_eq!(line.text(), "/usr/local/");
+        line.insert("sbin");
+        assert_eq!(line.text(), "/usr/local/sbin");
+
+        assert!(line.undo());
+        assert_eq!(line.text(), "/usr/local/", "the insert was not one step");
+        assert!(line.undo());
+        assert_eq!(line.text(), "/usr/local/bin", "the word delete was not one step");
+        assert_eq!(
+            line.caret(),
+            14,
+            "undo put the word back and left the caret in front of it"
+        );
+        assert!(!line.undo(), "undo invented a step that never happened");
+        assert_eq!(line.text(), "/usr/local/bin");
+
+        // Typing over a selection is **one** change: `⌘Z` puts back what was selected.
+        let mut line = Line::new(String::from("/bin/zsh"));
+        line.select_all();
+        line.insert("x");
+        assert_eq!(line.text(), "x");
+        assert!(line.undo());
+        assert_eq!(line.text(), "/bin/zsh");
+        assert_eq!(line.selection(), None);
     }
 
     /// A click is measured in points, so the index it produces is not on a boundary in

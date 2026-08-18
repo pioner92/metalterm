@@ -1275,6 +1275,38 @@ pub struct Renderer {
     ///
     /// `true` by default, which is the behaviour that shipped before there was a row.
     clipboard_write: bool,
+    /// `window.bell`: what a `BEL` byte does. `Off` is what this build did before the row.
+    bell: mt_core::settings::BellMode,
+    /// A ring the shell has not performed yet.
+    ///
+    /// Latched **only while the mode is not `Off`**, and cleared when the row is switched
+    /// to `Off`, so a bell rung under `off` can never be handed over by a later switch to
+    /// `audible` — the failure `take_clipboard_request`'s own test names ("taken and
+    /// dropped, not left pending"). Edge-triggered: `Update::bell` is already a
+    /// take-once flag on the session, so a program that rings twice in one batch rings
+    /// once here (`R9e-05`).
+    bell_pending: bool,
+    /// `window.opacity`: the alpha the drawable is cleared to, premultiplied into the
+    /// clear colour so the compositor can blend the window over what is behind it.
+    ///
+    /// **Only the clear.** Every glyph, wash and explicitly-coloured cell background is
+    /// drawn over it at its own alpha through `One / OneMinusSourceAlpha` (`gpu.rs:119`),
+    /// so text stays opaque and only the cells nothing painted let the desktop through —
+    /// `cell.metal:761`, "a transparent background with no flash and no wash emits
+    /// nothing: the grid clear already painted it". That is what opacity means in a
+    /// terminal, and it needs no shader change to get.
+    ///
+    /// `1.0` is the shipped value and leaves the clear byte-identical to what it was
+    /// before this row existed (`R9e-06`).
+    window_opacity: f64,
+    /// `window.close_on_exit`: whether a pane goes when its child does.
+    ///
+    /// Held here rather than read from the file at the moment the child exits, for the
+    /// same reason every other row is: the file is polled once a second and a broadcast
+    /// re-applies every row, so this is the one copy `view.rs` reads through
+    /// [`Self::close_on_exit`]. `true` is the behaviour that shipped before there was a
+    /// row (`R9e-03`).
+    close_on_exit: bool,
     /// Whether this pane holds the window's keyboard focus. `true` until something says
     /// otherwise, so a renderer nobody tells anything — every unsplit window — draws
     /// exactly what it drew before this existed.
@@ -1503,6 +1535,10 @@ impl Renderer {
             rewrapped: false,
             input_typed: InputDecayGate::default(),
             clipboard_write: true,
+            close_on_exit: true,
+            bell: mt_core::settings::BellMode::Off,
+            bell_pending: false,
+            window_opacity: 1.0,
             frame_cap: None,
             ui_zoom: 1.0,
             last_settings_poll: f64::NEG_INFINITY,
@@ -1939,6 +1975,31 @@ impl Renderer {
             Field::Scrollback => {
                 if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
                     session.set_history_limit(lines.max(0) as usize);
+                }
+            }
+            // Read by `view.rs`'s `exit_disposition` on the pump that sees the child go,
+            // so there is nothing to do here beyond holding it: the pane it governs may
+            // not have a dead child yet, and one that already has re-asks every pump.
+            Field::WindowCloseOnExit => {
+                self.close_on_exit = value.as_bool().unwrap_or(true);
+            }
+            // The window itself is AppKit's, so this arm holds the number and marks the
+            // frame: `view.rs` reads it back through `Self::window_opacity` and sets
+            // `isOpaque` and the layer with it. Clamped to the row's own range — a
+            // hand-edited `opacity = 0.0` would otherwise hand the compositor an invisible
+            // window with no way back to the settings screen.
+            Field::WindowOpacity => {
+                let (min, max, _) = mt_core::settings::range(Field::WindowOpacity);
+                self.window_opacity = value.as_float().unwrap_or(max).clamp(min, max);
+                self.mark_dirty();
+            }
+            Field::Bell => {
+                self.bell = mt_core::settings::BellMode::parse(chip(value));
+                if self.bell == mt_core::settings::BellMode::Off {
+                    // Switching the row off drops what it has not performed. Keeping it
+                    // would make the next switch back on ring for something that happened
+                    // while the user had asked for silence.
+                    self.bell_pending = false;
                 }
             }
             // Anything that is not `off` is `write`, including a chip this build has never
@@ -2812,6 +2873,55 @@ impl Renderer {
     #[must_use]
     pub fn clipboard_write_allowed(&self) -> bool {
         self.clipboard_write
+    }
+
+    /// `window.close_on_exit`, for the pane deciding what to do about a dead child.
+    #[must_use]
+    pub fn close_on_exit(&self) -> bool {
+        self.close_on_exit
+    }
+
+    /// Takes a ring the shell has not performed yet, and what to do about it.
+    ///
+    /// `None` almost always: this is asked on every pump and a `BEL` is rare. The mode
+    /// comes back with it so `mt-shell` needs no second read, and it is **this** mode —
+    /// the one in force now, not the one in force when the byte arrived.
+    pub fn take_bell(&mut self) -> Option<mt_core::settings::BellMode> {
+        if !std::mem::take(&mut self.bell_pending) {
+            return None;
+        }
+        match self.bell {
+            mt_core::settings::BellMode::Off => None,
+            mode => Some(mode),
+        }
+    }
+
+    /// `window.bell`, for the test that measures the row reaching it.
+    #[must_use]
+    pub fn bell_mode(&self) -> mt_core::settings::BellMode {
+        self.bell
+    }
+
+    /// `window.opacity`, for the view that owns the `NSWindow` and its layer.
+    #[must_use]
+    pub fn window_opacity(&self) -> f64 {
+        self.window_opacity
+    }
+
+    /// The clear colour as the drawable actually takes it: sRGB linearised, and
+    /// **premultiplied** by [`Self::window_opacity`], which is what a `CAMetalLayer`
+    /// composites with. Split out of `encode_frame` so a test can read the number without
+    /// a drawable.
+    #[must_use]
+    pub fn clear_color_rgba(&self) -> [f64; 4] {
+        let bg = self.clear_srgb;
+        let a = self.window_opacity;
+        [
+            srgb_to_linear(bg[0]) * a,
+            srgb_to_linear(bg[1]) * a,
+            srgb_to_linear(bg[2]) * a,
+            a,
+        ]
     }
 
     /// Scrolls the way a finger does: the gesture has already done the animating, so
@@ -3841,6 +3951,10 @@ impl Renderer {
             );
             if animation > 0.0 {
                 self.pacer.note_animation(now, animation);
+            }
+            // Only while the row is on, so nothing is queued under `off` (`R9e-05`).
+            if update.bell && self.bell != mt_core::settings::BellMode::Off {
+                self.bell_pending = true;
             }
             if update.bell
                 || update.title_changed
@@ -6514,12 +6628,12 @@ impl Renderer {
                 att.setLoadAction(MTLLoadAction::DontCare);
             } else {
                 att.setLoadAction(MTLLoadAction::Clear);
-                let bg = self.clear_srgb;
+                let [red, green, blue, alpha] = self.clear_color_rgba();
                 att.setClearColor(MTLClearColor {
-                    red: srgb_to_linear(bg[0]),
-                    green: srgb_to_linear(bg[1]),
-                    blue: srgb_to_linear(bg[2]),
-                    alpha: 1.0,
+                    red,
+                    green,
+                    blue,
+                    alpha,
                 });
             }
             att.setStoreAction(MTLStoreAction::Store);
@@ -12996,6 +13110,247 @@ line {line}"));
             renderer.clipboard_write_allowed(),
             "an unknown chip did not fall back to the row's default"
         );
+    }
+
+    /// A `BEL` byte reaches the shell as one ring, and only while the row asks for it.
+    ///
+    /// Fed through the parser rather than by setting the flag, because the row is about the
+    /// whole path — `term.rs` sets `state.bell`, `Session` takes it into `Update::bell`,
+    /// and this is what turns that into something `mt-shell` performs. The `off` half is
+    /// the one that matters most: a bell latched under `off` and handed over by a later
+    /// switch to `audible` is the failure `take_clipboard_request`'s test already names
+    /// ("taken and dropped, not left pending"), one setting over (`R9e-05`).
+    #[test]
+    fn a_bel_rings_once_and_only_while_the_row_is_on() {
+        use mt_core::settings::BellMode;
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+        let mut clock = 1.0;
+        let mut ring = |renderer: &mut Renderer, times: usize| {
+            for _ in 0..times {
+                renderer.session.as_mut().unwrap().feed_bytes(b"\x07");
+            }
+            clock += 1.0;
+            renderer.poll_session(clock);
+        };
+        let mut set = |renderer: &mut Renderer, chip: &str| {
+            renderer
+                .settings
+                .borrow_mut()
+                .set(mt_core::Field::Bell, &mt_core::Value::Text(String::from(chip)));
+            renderer.adopt_all_settings();
+        };
+
+        // The shipped row. A `BEL` still wakes the pacer — that is what this build did
+        // before the row — and hands the shell nothing.
+        assert_eq!(renderer.bell_mode(), BellMode::Off);
+        ring(&mut renderer, 1);
+        assert_eq!(renderer.take_bell(), None, "`off` handed over a ring");
+
+        set(&mut renderer, "audible");
+        assert_eq!(renderer.bell_mode(), BellMode::Audible);
+        ring(&mut renderer, 3);
+        assert_eq!(
+            renderer.take_bell(),
+            Some(BellMode::Audible),
+            "three rings in one batch did not reach the shell"
+        );
+        assert_eq!(renderer.take_bell(), None, "one ring was performed twice");
+
+        // Rung under `off`, switched on afterwards: the ring is gone, not queued.
+        set(&mut renderer, "off");
+        ring(&mut renderer, 1);
+        set(&mut renderer, "attention");
+        assert_eq!(
+            renderer.take_bell(),
+            None,
+            "a ring the user asked not to hear was handed over by switching the row on"
+        );
+        ring(&mut renderer, 1);
+        assert_eq!(renderer.take_bell(), Some(BellMode::Attention));
+
+        // §7's unknown chip: a hand-written `visual` is the row's own default, `off`, and
+        // does not switch on a pass this build does not have.
+        set(&mut renderer, "visual");
+        assert_eq!(renderer.bell_mode(), BellMode::Off);
+        ring(&mut renderer, 1);
+        assert_eq!(renderer.take_bell(), None);
+    }
+
+    /// `window.opacity` reaches the clear the whole window is painted with, premultiplied.
+    ///
+    /// The two halves the row asked for (`R9e-06`): the value arrives from the file, and
+    /// what it arrives *at* is the alpha the compositor blends by. `1.0` has to leave the
+    /// clear byte-identical to the formula that was there before the row existed — that is
+    /// what makes the refusal in `view.rs`'s `isOpaque` comment a default rather than a
+    /// rule, and it is why the first assertion is against the raw `srgb_to_linear`.
+    #[test]
+    fn the_opacity_row_reaches_the_clear_the_window_is_painted_with() {
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let bg = renderer.clear_srgb;
+        let untouched = [
+            srgb_to_linear(bg[0]),
+            srgb_to_linear(bg[1]),
+            srgb_to_linear(bg[2]),
+            1.0,
+        ];
+        assert_eq!(
+            renderer.clear_color_rgba(),
+            untouched,
+            "the shipped default moved the clear"
+        );
+
+        let set = |renderer: &mut Renderer, value: f64| {
+            renderer
+                .settings
+                .borrow_mut()
+                .set(mt_core::Field::WindowOpacity, &mt_core::Value::Float(value));
+            renderer.adopt_all_settings();
+        };
+
+        set(&mut renderer, 0.7);
+        assert_eq!(renderer.window_opacity(), 0.7);
+        let clear = renderer.clear_color_rgba();
+        assert!((clear[3] - 0.7).abs() < 1e-12, "the alpha did not reach the clear");
+        for (channel, raw) in clear[..3].iter().zip(untouched[..3].iter()) {
+            assert!(
+                (channel - raw * 0.7).abs() < 1e-12,
+                "the clear is not premultiplied, so the window composites washed out: \
+                 {channel} against {raw}"
+            );
+        }
+
+        // A hand-edited value the row itself cannot produce. An invisible window with the
+        // settings screen behind it is not a state a config file may put a user in.
+        set(&mut renderer, 0.0);
+        let (min, _, _) = mt_core::settings::range(mt_core::Field::WindowOpacity);
+        assert_eq!(renderer.window_opacity(), min);
+
+        set(&mut renderer, 1.0);
+        assert_eq!(
+            renderer.clear_color_rgba(),
+            untouched,
+            "back at 100 % the clear is not what it was"
+        );
+    }
+
+    /// `window.close_on_exit` reaches the value the pane reads when its child goes.
+    ///
+    /// Driven through the settings store rather than by calling `apply_setting` with a
+    /// value, for the reason `the_working_directory_policy_decides_where_a_session_is_started`
+    /// gives: a test that passes the value in by hand would not notice a field wired to
+    /// the wrong key. `view.rs`'s
+    /// `close_on_exit_turns_a_close_into_a_stay_and_leaves_the_diagnosis_alone` is the
+    /// other half — what the pane does with the answer (`R9e-03`).
+    #[test]
+    fn the_close_on_exit_row_reaches_the_value_a_dead_child_is_judged_by() {
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        assert!(
+            renderer.close_on_exit(),
+            "the shipped default is what the build did before the row existed"
+        );
+        for wanted in [false, true, false] {
+            renderer
+                .settings
+                .borrow_mut()
+                .set(mt_core::Field::WindowCloseOnExit, &mt_core::Value::Bool(wanted));
+            // The path a broadcast from the settings window and a `$EDITOR` reload both
+            // take. Nothing else is allowed to be what carries the value.
+            renderer.adopt_all_settings();
+            assert_eq!(
+                renderer.close_on_exit(),
+                wanted,
+                "`[window] close_on_exit = {wanted}` did not reach the pane"
+            );
+        }
+    }
+
+    /// `Apply::Regrid` is measured here rather than asserted in `mt-core`: both rows
+    /// re-lay the grid and hand the child a new window, and no `Live` row does.
+    ///
+    /// This is `R9e-01`'s witness. The row was filed because `Field::apply()` had no
+    /// caller anywhere in the workspace, so the enum could say anything; reading the call
+    /// sites moved `UiZoom` from `Live` to `Regrid`, and this is what makes that reading
+    /// checkable. `session_grid` is the half that proves the child was told — it moves
+    /// only through `resize_session`, on the same call whose `notify_child` reaches
+    /// `Pty::resize` and `TIOCSWINSZ`.
+    #[test]
+    fn both_regrid_rows_move_the_grid_and_no_live_row_does() {
+        crate::settings_store::replace_for_tests(mt_core::settings::Settings::default());
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+        let grid = |r: &Renderer| (r.layout.cols, r.layout.rows, r.resize_state().session_grid);
+
+        // A `Live` row first, so the observation has a control: the theme repaints every
+        // cell and must not move one of them.
+        let before = grid(&renderer);
+        renderer.apply_setting(
+            mt_core::Field::Theme,
+            &mt_core::Value::Text(String::from("smoked-glass")),
+        );
+        assert_eq!(grid(&renderer), before, "a Live row regridded");
+
+        for (field, value) in [
+            (mt_core::Field::FontSize, mt_core::Value::Float(20.0)),
+            (mt_core::Field::UiZoom, mt_core::Value::Float(1.3)),
+        ] {
+            let before = grid(&renderer);
+            renderer.apply_setting(field, &value);
+            let after = grid(&renderer);
+            assert_ne!(
+                after, before,
+                "{field:?} is Apply::Regrid and moved nothing: {before:?}"
+            );
+            assert_eq!(
+                after.2,
+                Some((after.0, after.1)),
+                "{field:?} re-laid the grid and left the child on the old window"
+            );
+            assert_eq!(field.apply(), mt_core::settings::Apply::Regrid);
+        }
     }
 
     #[test]

@@ -13,13 +13,31 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// How a change reaches the screen (§6).
+///
+/// **Read off the call sites, not asserted** (`R9e-01`). Until 2026-08-18 this enum had no
+/// caller at all: [`Field::apply`] was called by one test and by nothing else, so both
+/// non-`Live` variants were documentation. What makes them behaviour is
+/// [`Field::apply_hint`], which the settings row draws — a row whose change does not land
+/// where the user is looking now says so on the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Apply {
     /// Applied on the next frame.
     Live,
-    /// Applied on the next frame, but resizes the grid and sends `SIGWINCH`.
+    /// Applied on the next frame, but re-lays out the grid and tells the child about its
+    /// new window.
+    ///
+    /// Both members are read off their call sites: `Renderer::set_font_size` and
+    /// `Renderer::set_ui_scale` each rebuild `GridLayout::session` and then call
+    /// `resize_session(win, false, true)`, whose `notify_child` reaches `Pty::resize` and
+    /// `TIOCSWINSZ`.
     Regrid,
     /// Needs a new pty; affects new tabs only. Shown as a dim `new tabs`.
+    ///
+    /// **Nothing respawns in-process, and nothing is meant to**: a live pty cannot change
+    /// the program it is already running. The three `shell.*` rows are read at the fork by
+    /// `pty.rs`'s `configured_shell` / `configured_startup_command` and by
+    /// `Renderer::session_start_dir`, so what this variant promises is about the next new
+    /// tab — which is exactly why the hint is the behaviour.
     Respawn,
 }
 
@@ -96,6 +114,9 @@ pub enum Field {
     ShellWorkingDirectory,
     ShellStartupCommand,
     Scrollback,
+    WindowCloseOnExit,
+    WindowOpacity,
+    Bell,
     ClipboardOsc52,
     FrameCap,
     SubstituteProgress,
@@ -166,11 +187,12 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 30] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
         Self::UiZoom,
+        Self::WindowOpacity,
         Self::CommandGutter,
         Self::BlockDepth,
         // §3.1: within a section, most likely to be changed first. The six variant rows
@@ -194,6 +216,8 @@ impl Field {
         Self::ShellWorkingDirectory,
         Self::ShellStartupCommand,
         Self::Scrollback,
+        Self::WindowCloseOnExit,
+        Self::Bell,
         Self::ClipboardOsc52,
         Self::FrameCap,
         Self::SubstituteProgress,
@@ -231,6 +255,16 @@ impl Field {
             Self::ShellWorkingDirectory => ("shell", "working_directory"),
             Self::ShellStartupCommand => ("shell", "startup_command"),
             Self::Scrollback => ("shell", "scrollback"),
+            // `[window]`, because it is the window's answer to its child going away, and
+            // `Section::Shell` below, because that is the group a user looks in for what
+            // happens to a session. The two partitions have not been the same one since
+            // `[clipboard] osc52` landed in the shell section (§3.1).
+            Self::WindowCloseOnExit => ("window", "close_on_exit"),
+            Self::WindowOpacity => ("window", "opacity"),
+            // `[window]`, because both modes this build implements are things the window
+            // does — it beeps, or it asks the Dock for attention. A visual bell would be
+            // the renderer's and would still be this key.
+            Self::Bell => ("window", "bell"),
             Self::ClipboardOsc52 => ("clipboard", "osc52"),
             Self::FrameCap => ("renderer", "frame_cap"),
             Self::SubstituteProgress => ("renderer", "substitute_progress"),
@@ -253,6 +287,7 @@ impl Field {
             | Self::Grain
             | Self::Sheen
             | Self::UiZoom
+            | Self::WindowOpacity
             | Self::CommandGutter
             | Self::BlockDepth => Section::Appearance,
             Self::BlockFold
@@ -275,22 +310,48 @@ impl Field {
             | Self::ShellWorkingDirectory
             | Self::ShellStartupCommand
             | Self::Scrollback
+            | Self::WindowCloseOnExit
+            | Self::Bell
             | Self::ClipboardOsc52 => Section::Shell,
             _ => Section::Renderer,
         }
     }
 
+    /// **Derived from the call sites, and it moved when they were read** (`R9e-01`).
+    /// `UiZoom` answered `Live` through the `_` arm below while `Renderer::set_ui_scale`
+    /// was doing exactly what `set_font_size` does — a second `GridLayout::session` and a
+    /// second `resize_session(win, false, true)`, so the child gets a `SIGWINCH` from both
+    /// rows. Nothing else in `Renderer::apply_setting` rebuilds the layout or notifies the
+    /// child: `Theme` marks the grid dirty, `Scrollback` moves a history bound,
+    /// `CommandGutter` and `BlockDepth` set a shader flag, and `chrome_wanted` — the one
+    /// other thing that can regrid — reads the session's dock, not a setting.
     #[must_use]
     pub const fn apply(self) -> Apply {
         match self {
             // The grid is re-laid-out and the child is told about it.
-            Self::FontSize => Apply::Regrid,
+            Self::FontSize | Self::UiZoom => Apply::Regrid,
             // Read once, by `Pty::spawn_in`, at the moment a session forks. A live pty
             // cannot change the program it is already running.
             Self::ShellCommand | Self::ShellWorkingDirectory | Self::ShellStartupCommand => {
                 Apply::Respawn
             }
             _ => Apply::Live,
+        }
+    }
+
+    /// The dim tag a row draws beside its label when its change does not land where the
+    /// user is looking.
+    ///
+    /// This is what `Apply` is *for*, and until 2026-08-18 nothing drew it: three
+    /// `Respawn` rows shipped that day and each of them silently did nothing to the open
+    /// tab (`R9e-01`). `None` for `Live`, which is every row that needs no explanation —
+    /// a tag on all twenty-seven would say nothing about any of them.
+    #[must_use]
+    pub const fn apply_hint(self) -> Option<&'static str> {
+        match self.apply() {
+            Apply::Live => None,
+            Apply::Regrid => Some("resizes the grid"),
+            Apply::Respawn => Some("new tabs"),
         }
     }
 
@@ -351,6 +412,28 @@ impl Field {
             // Group 1, an exfiltration path ghostty also declines), and a menu offering a
             // mode this build refuses would be a defect, not a feature.
             Self::ClipboardOsc52 => Value::Text(String::from("write")),
+            // **Today's behaviour, deliberately, and it is not what
+            // `prod-readiness.md:1290` specifies.** That document wants the row to default
+            // *off*; `view.rs`'s `exit_disposition` carries the owner's own later call —
+            // "the terminal closes when its child does and focus lands on a neighbour,
+            // instead of a window sitting there with a footer in it", after using Ghostty
+            // and Warp. A row must not change what the build does merely by existing
+            // (`ShellWorkingDirectory`, `ClipboardOsc52`), so the deviation is recorded
+            // rather than shipped: `R9e-03` files the inversion as a decision for Alex.
+            Self::WindowCloseOnExit => Value::Bool(true),
+            // Fully opaque, which is byte for byte what this build did before the row:
+            // `isOpaque` returned a hard-coded `true` under a comment giving the reason —
+            // "translucency makes the compositor blend the whole window every frame and
+            // gives back a meaningful slice of the latency win" (`view.rs`). At 1.0 the
+            // clear is the same colour at the same alpha and the window stays opaque, so
+            // that cost is paid only by a user who asks for it (`R9e-06`).
+            Self::WindowOpacity => Value::Float(1.0),
+            // `off`, because that is what a `BEL` byte does in this build today: it wakes
+            // the pacer and nothing else. A row must not change what the build does merely
+            // by existing, and this one is the loudest possible version of that rule —
+            // shipping `audible` would have made every existing install start beeping on
+            // an upgrade (`R9e-05`).
+            Self::Bell => Value::Text(String::from("off")),
             Self::Scrollback => Value::Int(10_000),
             Self::FrameCap => Value::Text(String::from("display")),
             // §8.1, and SUBSTITUTION §10: no `parse` primitive may be triggered by
@@ -388,6 +471,9 @@ impl Field {
             Self::ShellWorkingDirectory => "New tab in",
             Self::ShellStartupCommand => "Run at start",
             Self::Scrollback => "Scrollback",
+            Self::Bell => "Bell",
+            Self::WindowOpacity => "Opacity",
+            Self::WindowCloseOnExit => "Close on exit",
             Self::ClipboardOsc52 => "Clipboard writes",
             Self::FrameCap => "Frame cap",
             Self::SubstituteProgress => "Progress bars",
@@ -430,12 +516,136 @@ impl Field {
             Self::ShellWorkingDirectory => "working directory for \u{2318}T",
             Self::ShellStartupCommand => "runs before the first prompt",
             Self::Scrollback => "lines kept above the screen",
+            // What it affects, not what the switch does (§5). Off leaves the pane up with
+            // the exit footer `TERMINAL_CORE.md` §1 already draws — "zsh exited 127" — so
+            // the window that stays is never a window with nothing in it.
+            Self::Bell => "when a program rings it",
+            Self::WindowOpacity => "the desktop behind the window",
+            Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::ClipboardOsc52 => "programs setting your clipboard",
             Self::FrameCap => "display follows ProMotion",
             Self::SubstituteProgress => "a bar becomes a track",
             Self::SubstituteSpinner => "braille turns in the shader",
         }
     }
+}
+
+/// The shells this build generates an rc file for, and therefore the only ones that
+/// evaluate `METALTERM_STARTUP`.
+///
+/// **A second copy of `pty.rs`'s knowledge, deliberately and temporarily.** The three
+/// routes are `zsh_interactive_wrapper`, `prepare_bash_integration` and
+/// `prepare_fish_integration`; each is chosen by the shell's leaf name at the fork. That
+/// file was not this session's to edit (`R9h`), so the list lives here where the row's
+/// copy needs it and `R9e-04`'s follow-up folds the two together.
+pub const INTEGRATED_SHELLS: [&str; 3] = ["zsh", "bash", "fish"];
+
+/// What `shell.startup_command`'s row says instead of its sub-label when the shell a
+/// session would start reads none of it. One constant, because [`row_note`] draws it and
+/// [`row_notes`] measures it, and two spellings would let the measured one drift.
+const STARTUP_NEEDS_INTEGRATION: &str = "needs zsh, bash or fish";
+
+/// What `window.opacity`'s row says instead of its sub-label on the four palettes that
+/// carry a material.
+///
+/// `MATERIALS.md` §11's pass 0 writes every pixel of the window before anything else reads
+/// the target — `substrate.metal`'s `substrate_fragment` returns alpha `1.0` and the clear
+/// is skipped entirely — so the clear alpha this setting moves never reaches the screen
+/// there. Saying so is the same rule §1.3 applies to a greyed-out row (`R9e-06`).
+const OPACITY_NEEDS_A_FLAT_PALETTE: &str = "flat palettes only";
+
+/// Whether `shell.startup_command` does anything for `shell`.
+///
+/// The value is handed to the shell **integration** through `METALTERM_STARTUP` and
+/// `eval`ed by the rc file this terminal generates. A shell it generates none for never
+/// reads the variable, so the setting is silently inert for it — which is `R9e-04`, and
+/// why the row says so rather than pretending otherwise. The variable is still exported,
+/// so such a shell can opt in from its own config.
+#[must_use]
+pub fn shell_runs_startup_command(shell: &str) -> bool {
+    let leaf = shell.trim().rsplit('/').next().unwrap_or_default();
+    INTEGRATED_SHELLS.contains(&leaf)
+}
+
+/// The sub-label a row draws **given this configuration**.
+///
+/// Almost always [`Field::sublabel`]. The exception is a row whose setting cannot do what
+/// it says on the machine it is being read on: `SETTINGS.md` §1.3's rule is that a row
+/// which does nothing is worse than no row, and where the row has to exist anyway the
+/// next best thing is a row that says so. Every variant is measured against the 216 pt
+/// label column by `no_sub_label_overflows_the_label_column`, through [`row_notes`].
+#[must_use]
+pub fn row_note(field: Field, settings: &Settings) -> &'static str {
+    match field {
+        // `R9e-04`: the effective shell, not the configured string — an empty
+        // `shell.command` falls through to `$SHELL`, and a machine whose `$SHELL` is
+        // `/bin/tcsh` is exactly the case this exists for. `format_value` resolves it the
+        // same way the row above draws it, so the note and that row cannot disagree.
+        Field::ShellStartupCommand
+            if !shell_runs_startup_command(&format_value(
+                Field::ShellCommand,
+                &settings.get(Field::ShellCommand),
+            )) =>
+        {
+            STARTUP_NEEDS_INTEGRATION
+        }
+        // `R9e-06`: the four material palettes composite their own substrate over every
+        // pixel, so the window's alpha is the one thing they do not read.
+        Field::WindowOpacity if theme_has_a_material(settings) => OPACITY_NEEDS_A_FLAT_PALETTE,
+        _ => field.sublabel(),
+    }
+}
+
+/// What a `BEL` byte does, as the row's chips name it.
+///
+/// Here rather than in `mt-gpu`'s `variants` because both consumers are outside that
+/// crate's motion vocabulary: the renderer latches the ring and `mt-shell` performs it, and
+/// a chip's meaning belongs beside [`choices`] either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BellMode {
+    /// Nothing beyond waking the pacer, which is what this build did before the row.
+    #[default]
+    Off,
+    /// `NSBeep()`, whatever the window is doing.
+    Audible,
+    /// The Dock asks for attention, and **only when the window is not key** — the point of
+    /// the mode is a long build finishing in a tab nobody is looking at.
+    Attention,
+}
+
+impl BellMode {
+    /// §7's unknown-chip rule: anything this build has never heard of reads as the row's
+    /// own default, which is `off`. A hand-written `visual` therefore does not switch on a
+    /// pass that does not exist.
+    #[must_use]
+    pub fn parse(chip: &str) -> Self {
+        match chip {
+            "audible" => Self::Audible,
+            "attention" => Self::Attention,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Whether the palette in the file draws `MATERIALS.md`'s pass 0.
+fn theme_has_a_material(settings: &Settings) -> bool {
+    let key = settings.get(Field::Theme);
+    crate::theme::by_key(key.as_text().unwrap_or_default())
+        .unwrap_or_else(crate::theme::default_theme)
+        .material
+        .is_some()
+}
+
+/// Every sub-label `field` can draw, for a caller that has to make them all fit.
+#[must_use]
+pub fn row_notes(field: Field) -> Vec<&'static str> {
+    let mut notes = vec![field.sublabel()];
+    match field {
+        Field::ShellStartupCommand => notes.push(STARTUP_NEEDS_INTEGRATION),
+        Field::WindowOpacity => notes.push(OPACITY_NEEDS_A_FLAT_PALETTE),
+        _ => {}
+    }
+    notes
 }
 
 /// A typed view of the file, plus the file itself.
@@ -651,6 +861,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::BlockDepth
         | Field::DecayFx
         | Field::CursorBlink
+        | Field::WindowCloseOnExit
         | Field::SubstituteProgress
         | Field::SubstituteSpinner => Control::Toggle,
         Field::BlockFold
@@ -662,9 +873,11 @@ pub fn control_of(field: Field) -> Control {
         | Field::ReduceMotion
         | Field::CursorShape
         | Field::FrameCap => Control::Chips,
-        Field::Intensity | Field::Duration | Field::Scrollback => Control::Slider,
+        Field::Intensity | Field::Duration | Field::Scrollback | Field::WindowOpacity => {
+            Control::Slider
+        }
         Field::ShellCommand | Field::ShellStartupCommand => Control::Text,
-        Field::ClipboardOsc52 | Field::ShellWorkingDirectory => Control::Chips,
+        Field::ClipboardOsc52 | Field::ShellWorkingDirectory | Field::Bell => Control::Chips,
         // Both of §2's size rows are steppers. `UiZoom` was four chips, which is a
         // different control for the same kind of quantity sitting directly under one.
         Field::FontSize | Field::UiZoom => Control::Stepper,
@@ -756,6 +969,13 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
         // §4: a mode row's first chip is a real, tested `off`. Two chips and no more —
         // `read` is refused, not unbuilt, and is not offered.
         Field::ClipboardOsc52 => vec![text("off"), text("write")],
+        // §4's rule that a mode row's first chip is a real, tested `off` — and the rest of
+        // §4's rule, that a chip which does nothing is worse than an absent one. This
+        // build has two bells and offers two: `NSBeep`, and the Dock asking for attention
+        // when the window is not key. **A `visual` chip is deliberately absent**: the
+        // one-quad edge flash needs a one-shot decay `shape_anim` does not have, which is
+        // a shader change rather than a chip, and `R9e-05`'s follow-up carries it.
+        Field::Bell => vec![text("off"), text("audible"), text("attention")],
         // The design's own three chips, in its order (`screen.rs`, the `SESSION` group).
         // This row has no `off`: a session always starts somewhere, and §5's rule is that
         // the first chip is a real tested `off` **where one exists**, not that one is
@@ -779,6 +999,10 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
+        // The design's own row: `Opacity · 60–100%`. Not lower — below 60 % the glyphs are
+        // still opaque but the desktop reads through the cell backgrounds behind them, and
+        // the terminal stops being the thing in front.
+        Field::WindowOpacity => (0.6, 1.0, 0.05),
         Field::FontSize => (10.0, 20.0, 0.5),
         // Tenths, with 1.0 among them. Narrower than the design's `0.8–1.5×`: below 0.9
         // the chrome's hairlines stop resolving and above 1.3 the sidebar crowds the
@@ -862,6 +1086,9 @@ pub fn format_value(field: Field, value: &Value) -> String {
         // One decimal always, so stepping through the eight stops does not shuffle the
         // number's width — and so `1.0×` reads as a multiplier rather than as `1`.
         Field::UiZoom => format!("{:.1}\u{d7}", value.as_float().unwrap_or(1.0)),
+        // The design prints this row as a percentage, and the two stops that matter read
+        // as whole ones: 1.0 is `100%`, the row's floor is `60%`.
+        Field::WindowOpacity => format!("{:.0}%", value.as_float().unwrap_or(1.0) * 100.0),
         // A chip row reads as its chosen chip's label: `UiZoom` stores `1.0` and shows
         // `1.0×`. The Metal screen never asked — it draws chips from `choices` and calls
         // this only for sliders and steppers — so the old fallback assumed `Value::Text`
@@ -1559,6 +1786,94 @@ favourite = \"a value this build has never heard of\"
                 "`{sub}` is longer than six words"
             );
             assert!(!sub.contains('!'), "`{sub}` has an exclamation mark");
+        }
+    }
+
+    /// `shell.startup_command` says so when the shell a session would start reads none of
+    /// it — the row's answer to `R9e-04`.
+    ///
+    /// The **effective** shell decides it, not the configured string: an empty
+    /// `shell.command` falls through to `$SHELL`, so a machine whose `$SHELL` is
+    /// `/bin/tcsh` and whose config names nothing is exactly the silently-inert case.
+    /// Driven through `Settings` rather than by calling the predicate with a string, so a
+    /// note wired to the wrong key would show.
+    #[test]
+    fn the_startup_command_row_says_when_the_shell_will_not_run_it() {
+        let with = |shell: &str| {
+            let mut settings = Settings {
+                document: Document::parse(""),
+                path: None,
+                stamp: None,
+                invalid: Vec::new(),
+            };
+            settings.set(Field::ShellCommand, &Value::Text(String::from(shell)));
+            row_note(Field::ShellStartupCommand, &settings)
+        };
+        for integrated in ["/bin/zsh", "/bin/bash", "/usr/local/bin/fish", "/opt/homebrew/bin/bash"] {
+            assert_eq!(
+                with(integrated),
+                Field::ShellStartupCommand.sublabel(),
+                "{integrated} has an integration and the row hedged anyway"
+            );
+        }
+        for bare in ["/bin/tcsh", "/bin/ksh", "/usr/bin/login", "/bin/sh"] {
+            assert_eq!(
+                with(bare),
+                "needs zsh, bash or fish",
+                "{bare} evaluates no METALTERM_STARTUP and the row said nothing"
+            );
+        }
+
+        // The predicate itself, on the two shapes a path takes.
+        assert!(shell_runs_startup_command("zsh"));
+        assert!(!shell_runs_startup_command(""));
+        // Every note the row can draw is one this build actually offers to draw.
+        assert_eq!(
+            row_notes(Field::ShellStartupCommand),
+            vec![Field::ShellStartupCommand.sublabel(), "needs zsh, bash or fish"]
+        );
+        // And only the rows that have something to hedge about do: `row_note` is the
+        // sub-label everywhere else. `WindowOpacity` is the other one (`R9e-06`).
+        for field in Field::ALL {
+            if matches!(field, Field::ShellStartupCommand | Field::WindowOpacity) {
+                continue;
+            }
+            assert_eq!(row_notes(field), vec![field.sublabel()], "{field:?}");
+        }
+    }
+
+    /// `Apply` is drawn, and it says what the call sites say.
+    ///
+    /// The classification itself is measured in `mt-gpu` —
+    /// `both_regrid_rows_move_the_grid_and_no_live_row_does` drives `apply_setting` and
+    /// watches `GridLayout` — because a table asserting its own contents here would be the
+    /// documentation `R9e-01` found: `apply()` had one caller, a test, and both non-`Live`
+    /// variants were prose.
+    #[test]
+    fn every_row_that_defers_its_change_carries_a_tag_saying_so() {
+        let tagged: Vec<(Field, &str)> = Field::ALL
+            .into_iter()
+            .filter_map(|field| field.apply_hint().map(|hint| (field, hint)))
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![
+                (Field::UiZoom, "resizes the grid"),
+                (Field::FontSize, "resizes the grid"),
+                (Field::ShellCommand, "new tabs"),
+                (Field::ShellWorkingDirectory, "new tabs"),
+                (Field::ShellStartupCommand, "new tabs"),
+            ],
+            "the rows whose change does not land where the user is looking"
+        );
+        // The other side of it: a `Live` row draws no tag at all. Twenty-seven tags would
+        // say nothing about any of them.
+        for field in Field::ALL {
+            assert_eq!(
+                field.apply_hint().is_none(),
+                field.apply() == Apply::Live,
+                "{field:?} disagrees with its own `Apply`"
+            );
         }
     }
 

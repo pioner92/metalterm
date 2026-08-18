@@ -244,6 +244,15 @@ pub(crate) fn write(field: Field, value: &Value) {
     crate::app::broadcast_settings();
 }
 
+/// The dim line under a row's label, resolved against the file this build is reading.
+///
+/// A row whose setting cannot do what it says on *this* machine says so instead —
+/// `shell.startup_command` under a shell with no integration (`R9e-04`). Read through the
+/// store rather than passed in, like every other value on the screen.
+pub(crate) fn note(field: Field) -> &'static str {
+    mt_core::settings::row_note(field, &mt_gpu::settings_store::shared().borrow())
+}
+
 /// The theme the screen is drawn in — the file's, not any terminal's.
 #[must_use]
 pub(crate) fn current_theme() -> mt_core::Theme {
@@ -484,19 +493,50 @@ mod tests {
     fn no_sub_label_overflows_the_label_column() {
         let font = palette::fonts::body(palette::fonts::SUBLABEL_PT);
         let colour = palette::swatch_colour(0xffff_ffff);
+        // Every note the row can draw, not only its static one: a conditional sub-label
+        // is drawn in the same column and cropped by the same `drawInRect:` (`R9e-04`).
         for field in Field::ALL {
-            let text = field.sublabel();
-            if text.is_empty() {
-                continue;
+            for text in mt_core::settings::row_notes(field) {
+                if text.is_empty() {
+                    continue;
+                }
+                let width = text_width(text, &font, &colour);
+                assert!(
+                    width <= sc(LABEL_COL_W),
+                    "{field:?}'s sub-label is {width:.0} pt wide in a {:.0} pt column, so it \
+                     draws as {text:?} with the end cropped off",
+                    sc(LABEL_COL_W)
+                );
             }
-            let width = text_width(text, &font, &colour);
+        }
+    }
+
+    /// §6's dim tag shares the 216 pt label column with the label itself, so both have to
+    /// fit on that line — `RowView::draw` drops the tag rather than drawing it under the
+    /// label, and a tag that never draws is `R9e-01` all over again.
+    #[test]
+    fn an_apply_hint_fits_beside_its_label() {
+        let label_font = palette::fonts::body(palette::fonts::LABEL_PT);
+        let hint_font = palette::fonts::body(palette::fonts::SUBLABEL_PT);
+        let colour = palette::swatch_colour(0xffff_ffff);
+        let mut tagged = 0;
+        for field in Field::ALL {
+            let Some(hint) = field.apply_hint() else {
+                continue;
+            };
+            tagged += 1;
+            let label = text_width(field.label(), &label_font, &colour);
+            let tag = text_width(hint, &hint_font, &colour);
             assert!(
-                width <= sc(LABEL_COL_W),
-                "{field:?}'s sub-label is {width:.0} pt wide in a {:.0} pt column, so it \
-                 draws as {text:?} with the end cropped off",
+                label + sc(LABEL_GAP) + tag <= sc(LABEL_COL_W),
+                "{field:?}: `{}` and `{hint}` want {:.0} pt of a {:.0} pt column, so the \
+                 tag is dropped and the row says nothing about deferring its change",
+                field.label(),
+                label + sc(LABEL_GAP) + tag,
                 sc(LABEL_COL_W)
             );
         }
+        assert!(tagged > 0, "no row carries a tag, so this measured nothing");
     }
 
     #[test]
