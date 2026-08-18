@@ -572,6 +572,16 @@ pub struct TermState {
     /// status. See [`Self::focus_report`] for the bytes and for who is expected to send
     /// them — this model never observes a window.
     focus_events: bool,
+    /// `?2031`: the child wants an unsolicited colour-scheme report when the theme
+    /// flips. See [`Self::color_scheme_report`] for the bytes and for who sends them —
+    /// this model never observes a theme, exactly as it never observes a window.
+    report_color_scheme: bool,
+    /// Light or dark, as the shell last told us through [`Self::set_color_scheme`].
+    /// Deliberately not a theme model: one bit, set from outside, read back by the
+    /// `?996n` query and by `?2031` reports. Dark until the shell says otherwise —
+    /// the app's own default theme. Survives DECSTR and RIS: it is the OS's truth,
+    /// not a mode a program can hold.
+    color_scheme_dark: bool,
     /// `?1007`: the wheel over the alternate screen becomes arrow keys. **On by
     /// default** — a program turns it off, it does not turn it on. See
     /// [`Self::alternate_scroll_keys`], which owns the whole predicate and the reasoning.
@@ -677,6 +687,8 @@ impl TermState {
             insert_mode: false,
             newline_mode: false,
             focus_events: false,
+            report_color_scheme: false,
+            color_scheme_dark: true,
             alternate_scroll: true,
             synchronized_output: false,
             application_keypad: false,
@@ -1088,6 +1100,37 @@ impl TermState {
             return None;
         }
         Some(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] })
+    }
+
+    /// The `?997` colour-scheme bytes for the value the shell last set — the one reply
+    /// the `?996n` query arm and [`Self::color_scheme_report`] both use, so the two
+    /// spellings cannot drift. `1` is dark, `2` is light, per the xterm/contour scheme
+    /// that neovim ≥ 0.10, bat and delta probe.
+    fn color_scheme_bytes(&self) -> &'static [u8] {
+        if self.color_scheme_dark {
+            &b"\x1b[?997;1n"[..]
+        } else {
+            &b"\x1b[?997;2n"[..]
+        }
+    }
+
+    /// The shell's half of the colour-scheme seam: records light or dark as the OS
+    /// resolves it. `TermState` never observes a theme — the same seam
+    /// [`Self::focus_report`] draws for windows. The value is not a mode: it survives
+    /// DECSTR and RIS, and nothing a program sends can change it.
+    pub fn set_color_scheme(&mut self, dark: bool) {
+        self.color_scheme_dark = dark;
+    }
+
+    /// Bytes owed to the child when the theme flips, or `None` while no program has
+    /// asked for scheme reports (`?2031`). The shell calls this from its theme-change
+    /// handler and writes the answer to the pty; nothing may go out unasked — a shell
+    /// sitting at a prompt would print the report at the user.
+    pub fn color_scheme_report(&self) -> Option<&'static [u8]> {
+        if !self.report_color_scheme {
+            return None;
+        }
+        Some(self.color_scheme_bytes())
     }
 
     /// Whether a synchronized-output block (`?2026`) is open, i.e. whether the child is
@@ -1975,8 +2018,8 @@ const fn fixed_arity(action: char) -> Option<usize> {
     Some(match action {
         // `Pn`. `CUU`/`CUD`/`CUF`/`CUB`, `CHA`/`HPA`/`VPA`, `ED`/`EL`, `IL`/`DL`, `DCH`/`ICH`,
         // `ECH`, `SU`/`SD`, `REP`, `TBC`, `CHT`/`CBT`, `DA`, `DSR`.
-        'A' | 'B' | 'C' | 'D' | 'G' | 'I' | 'J' | 'K' | 'L' | 'M' | 'P' | 'S' | 'T' | 'X'
-        | 'Z' | '@' | '`' | 'a' | 'b' | 'c' | 'd' | 'e' | 'g' | 'n' => 1,
+        'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'I' | 'J' | 'K' | 'L' | 'M' | 'P' | 'S'
+        | 'T' | 'X' | 'Z' | '@' | '`' | 'a' | 'b' | 'c' | 'd' | 'e' | 'g' | 'n' => 1,
         // `Pn ; Pn`. `CUP`/`HVP`, and `DECSTBM`.
         'H' | 'f' | 'r' => 2,
         _ => return None,
@@ -2207,10 +2250,20 @@ impl Perform for Performer<'_> {
                     .extend_from_slice(format!("\x1b[{};{}R", t.row + 1, t.col + 1).as_bytes()),
                 _ => {}
             },
-            // DECXCPR — the private form, which also reports the page.
-            'n' if intermediates == b"?" && arg(0, 0) == 6 => t
-                .reply
-                .extend_from_slice(format!("\x1b[?{};{};1R", t.row + 1, t.col + 1).as_bytes()),
+            // The private DSR forms this terminal answers: DECXCPR (`?6n`, which also
+            // reports the page) and the colour-scheme query (`?996n`), answered from
+            // the value the shell last set — dark until it says otherwise. Everything
+            // else stays silent, as it did when this arm knew only `?6n`.
+            'n' if intermediates == b"?" => match arg(0, 0) {
+                6 => t
+                    .reply
+                    .extend_from_slice(format!("\x1b[?{};{};1R", t.row + 1, t.col + 1).as_bytes()),
+                996 => {
+                    let bytes = t.color_scheme_bytes();
+                    t.reply.extend_from_slice(bytes);
+                }
+                _ => {}
+            },
             // DECSCUSR. `0` means "back to the terminal's own default", which is the
             // user's setting — hence `None` rather than a hard-coded block.
             'q' if intermediates == b" " => {
@@ -2256,6 +2309,21 @@ impl Perform for Performer<'_> {
             'D' if standard => {
                 t.col = t.col.saturating_sub(arg(0, 1));
                 t.wrap_pending = false;
+            }
+            // CNL/CPL: CUD/CUU with the carriage returned. Ink-family programs (Claude
+            // Code among them) repaint their frame with these. They share `set_row` with
+            // `CUU`/`CUD` above, so the margin rule is theirs by construction — with
+            // DECOM off a scroll margin does not stop the move (the divergence the
+            // `'A'` comment documents), and under DECOM the region cages it.
+            'E' if standard => {
+                let row = t.row.saturating_add(arg(0, 1));
+                t.set_row(row);
+                t.col = 0;
+            }
+            'F' if standard => {
+                let row = t.row.saturating_sub(arg(0, 1));
+                t.set_row(row);
+                t.col = 0;
             }
             'G' | '`' if standard => {
                 t.col = (arg(0, 1) - 1).min(t.cols().saturating_sub(1));
@@ -2540,6 +2608,10 @@ impl Perform for Performer<'_> {
                         // a predicate and the exact bytes — `focus_report` and
                         // `alternate_scroll_keys`.
                         1004 => t.focus_events = set,
+                        // Colour-scheme reporting, the same shape as `?1004`: a mode
+                        // bit here, the bytes and the trigger with the shell — see
+                        // `color_scheme_report` and `set_color_scheme`.
+                        2031 => t.report_color_scheme = set,
                         1007 => t.alternate_scroll = set,
                         // Synchronized output. `h` opens a redraw, `l` closes it; the
                         // renderer withholds frames in between. Deliberately not
@@ -2638,6 +2710,7 @@ impl Perform for Performer<'_> {
                     1003 => Some(t.mouse.any_motion),
                     1004 => Some(t.focus_events),
                     1006 => Some(t.mouse.sgr),
+                    2031 => Some(t.report_color_scheme),
                     1007 => Some(t.alternate_scroll),
                     // tmux and neovim both probe for `?2026` before they use it, and read
                     // `0` as "not supported" — so this arm is what actually turns the
@@ -2649,6 +2722,14 @@ impl Perform for Performer<'_> {
                 let status = match owned {
                     Some(true) => 1,
                     Some(false) => 2,
+                    // `?2027`, grapheme clustering: **recognized and permanently
+                    // reset** — DEC's status for "the terminal knows this mode and
+                    // will not set it". The cluster machinery is not landed (R7-02g);
+                    // a stored bit that answered "set" here would lie to every
+                    // program that probes before relying on cluster-aware width.
+                    // When R7-02g lands the machinery, it adds the field and the
+                    // `'h'|'l'` arm and flips this answer to 1/2 in the same change.
+                    None if mode == 2027 => 4,
                     None => 0,
                 };
                 t.reply
@@ -2680,6 +2761,20 @@ impl Perform for Performer<'_> {
             // user losing their place.
             'p' if intermediates == b"!" => {
                 t.bracketed_paste = false;
+                // Deliberately wider than DEC's list, which does not name the mouse
+                // (R6-03, `ADDENDUM.md` §R6.3(c)): wezterm keeps mouse tracking
+                // through DECSTR — one witness, convicts nobody — and the literal
+                // reading is wezterm's. Ours clears it anyway, for the reason this
+                // arm exists at all: a program that died holding a mode must not
+                // leave it on, and stray mouse reports at a shell prompt are the
+                // canonical such wedge. The line drawn against Q2-a is deliberate —
+                // LNM stays because it is a user-facing mode a program rarely holds;
+                // the mouse is cleared for the same reason `?1004` and `?2004` are,
+                // and dropping only the mouse from this list while keeping those two
+                // would leave the arm clearing the rare leaks and keeping the common
+                // one. INTENTIONALLY_DIFFERENT, closed by R7-02b; the measured state
+                // stays asserted in `compound.rs`'s
+                // `the_alt_screen_does_not_save_and_restore_mouse_tracking`.
                 t.mouse = Tracking::default();
                 t.application_cursor = false;
                 // IRM back to replace is named explicitly in DECSTR's own list; the rest
@@ -2692,6 +2787,10 @@ impl Perform for Performer<'_> {
                 // Defect Q2-a, one witness, so the confidence is capped.
                 t.insert_mode = false;
                 t.focus_events = false;
+                // Same class as `?1004`: a dead program must not leave the shell
+                // sending scheme reports at its successor. The light/dark *value*
+                // stays — it is the OS's truth, not the program's mode.
+                t.report_color_scheme = false;
                 // Back to the *default*, not to zero — a reset that cleared this would
                 // leave the wheel dead for every pager started afterwards.
                 t.alternate_scroll = true;
@@ -2803,6 +2902,8 @@ impl Perform for Performer<'_> {
                 t.insert_mode = false;
                 t.newline_mode = false;
                 t.focus_events = false;
+                // As in DECSTR: the reporting mode clears, the light/dark value stays.
+                t.report_color_scheme = false;
                 // Back to the *default*, not to zero — a reset that cleared this would
                 // leave the wheel dead for every pager started afterwards.
                 t.alternate_scroll = true;
@@ -3754,7 +3855,7 @@ mod osc_and_mouse_tests {
             answered,
             vec![
                 1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049,
-                2004, 2026
+                2004, 2026, 2027, 2031
             ],
             "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
              add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \
@@ -6402,6 +6503,118 @@ mod tests {
         );
     }
 
+    // --- colour-scheme reporting (?2031 / ?996n) ---
+
+    /// neovim ≥ 0.10, bat and delta probe `?996n` before choosing a palette. The
+    /// answer is the value the shell last set — dark until it says otherwise — and
+    /// the model never derives it from anything: the seam is `set_color_scheme`.
+    #[test]
+    fn the_colour_scheme_query_answers_what_the_shell_last_set() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?996n");
+        assert_eq!(
+            t.state.reply, b"\x1b[?997;1n",
+            "dark is the default until the shell says otherwise"
+        );
+        t.state.reply.clear();
+        t.state.set_color_scheme(false);
+        feed(&mut t, "\x1b[?996n");
+        assert_eq!(t.state.reply, b"\x1b[?997;2n", "light once the shell set light");
+    }
+
+    /// The unsolicited half has `focus_report`'s shape: bytes owed on a theme flip,
+    /// `None` while no program asked with `?2031`. The shell's theme-change handler
+    /// is the caller; nothing goes out unasked.
+    #[test]
+    fn colour_scheme_reports_are_silent_until_a_program_asks_for_them() {
+        let mut t = term(20, 5);
+        assert_eq!(t.state.color_scheme_report(), None);
+
+        feed(&mut t, "\x1b[?2031h");
+        assert_eq!(t.state.color_scheme_report(), Some(&b"\x1b[?997;1n"[..]));
+        t.state.set_color_scheme(false);
+        assert_eq!(t.state.color_scheme_report(), Some(&b"\x1b[?997;2n"[..]));
+
+        feed(&mut t, "\x1b[?2031l");
+        assert_eq!(t.state.color_scheme_report(), None);
+    }
+
+    #[test]
+    fn decrqm_reports_colour_scheme_reporting() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2031$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2031;2$y",
+            "recognized and reset before a program asks"
+        );
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2031h\x1b[?2031$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2031;1$y"
+        );
+    }
+
+    /// Both resets take the reporting mode down — a dead program must not leave the
+    /// shell sending scheme reports at its successor — and neither touches the
+    /// light/dark value, which is the OS's truth rather than the program's mode.
+    #[test]
+    fn resets_clear_scheme_reporting_but_keep_the_shells_value() {
+        let mut t = term(20, 5);
+        t.state.set_color_scheme(false);
+        feed(&mut t, "\x1b[?2031h\x1b[!p");
+        assert_eq!(t.state.color_scheme_report(), None, "DECSTR clears ?2031");
+        feed(&mut t, "\x1b[?996n");
+        assert_eq!(t.state.reply, b"\x1b[?997;2n", "the value survives DECSTR");
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2031h\x1bc");
+        assert_eq!(t.state.color_scheme_report(), None, "RIS clears ?2031");
+        feed(&mut t, "\x1b[?996n");
+        assert_eq!(t.state.reply, b"\x1b[?997;2n", "the value survives RIS");
+    }
+
+    // --- grapheme clustering (?2027) ---
+
+    /// `?2027` is known and **permanently reset** — DECRQM status 4, "recognized, will
+    /// not be set". The cluster machinery is R7-02g's; until it lands, a mode that
+    /// answered "set" while width behaviour stayed legacy would lie to every program
+    /// that probes before relying on cluster-aware width. `h` must not move the answer.
+    #[test]
+    fn decrqm_reports_grapheme_clustering_as_permanently_reset() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?2027$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2027;4$y"
+        );
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[?2027h\x1b[?2027$p");
+        assert_eq!(
+            String::from_utf8(t.state.reply.clone()).unwrap(),
+            "\x1b[?2027;4$y",
+            "not settable until the machinery lands — an `h` does not move it"
+        );
+    }
+
+    /// The fallback, R7-02a's shape: this session's mode sequences are invisible to
+    /// the screen and silent unless queried. A program that sends none of them sees
+    /// byte-identical output; one that sends the mode halves by accident draws the
+    /// same screen with the same pen and hears nothing back.
+    #[test]
+    fn the_scheme_and_grapheme_modes_never_reach_the_screen() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[31mab\x1b[?2031h\x1b[?2027h\x1b[?2031lcd");
+        assert_eq!(line(&t, 0), "abcd");
+        assert_eq!(t.cursor(), (4, 0));
+        assert_eq!(t.state.reply, b"", "the mode sets answer nothing at all");
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            t.cell(3, 0).unwrap().fg,
+            "the pen the program was drawing with survives all three"
+        );
+    }
+
     // --- alternate scroll (?1007) ---
 
     /// The wheel over `less`, `man` or `git log` pages the program, because the
@@ -6660,6 +6873,59 @@ mod tests {
         assert_eq!(t.cursor(), (0, 4), "CUD cannot fall out of the region");
         feed(&mut t, "\x1b[99A");
         assert_eq!(t.cursor(), (0, 2), "CUU cannot climb out of the region");
+    }
+
+    /// CNL/CPL (`CSI E` / `CSI F`): the Ink family repaints its frame by rewinding
+    /// with `CSI F`, so the pair is CUD/CUU with the carriage returned.
+    #[test]
+    fn cnl_and_cpl_move_the_cursor_and_return_the_carriage() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;5Habc");
+        assert_eq!(t.cursor(), (7, 2));
+        feed(&mut t, "\x1b[2E");
+        assert_eq!(t.cursor(), (0, 4), "CNL is CUD plus a carriage return");
+        feed(&mut t, "abc\x1b[F");
+        assert_eq!(t.cursor(), (0, 3), "CPL without a count moves one line");
+        feed(&mut t, "\x1b[99F");
+        assert_eq!(t.cursor(), (0, 0), "CPL stops at the top of the page");
+        feed(&mut t, "\x1b[99E");
+        assert_eq!(t.cursor(), (0, 5), "CNL stops at the bottom of the page");
+    }
+
+    /// CNL/CPL take the margin rule from `set_row`, the body CUU/CUD share: with DECOM
+    /// off a scroll margin does not stop the move — the divergence the `'A'` arm
+    /// documents — and under DECOM the region cages it. The pair must not drift from
+    /// CUU/CUD, whichever way that divergence is later decided.
+    #[test]
+    fn cnl_and_cpl_move_like_cuu_and_cud_at_the_margins() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;5r\x1b[4;5H\x1b[99E");
+        assert_eq!(
+            t.cursor(),
+            (0, 5),
+            "with DECOM off CNL sails past the bottom margin, as CUD does"
+        );
+        feed(&mut t, "\x1b[4;5H\x1b[99F");
+        assert_eq!(
+            t.cursor(),
+            (0, 0),
+            "with DECOM off CPL sails past the top margin, as CUU does"
+        );
+        feed(&mut t, "\x1b[?6h\x1b[99E");
+        assert_eq!(t.cursor(), (0, 4), "under DECOM CNL stops at the region's bottom");
+        feed(&mut t, "\x1b[99F");
+        assert_eq!(t.cursor(), (0, 2), "under DECOM CPL stops at the region's top");
+    }
+
+    /// R4c-01's arity rule covers the new pair: a surplus parameter makes it a
+    /// different control function, and the sequence is dropped whole.
+    #[test]
+    fn a_surplus_parameter_drops_cnl_and_cpl() {
+        let mut t = term(10, 6);
+        feed(&mut t, "\x1b[3;3H\x1b[1;1E");
+        assert_eq!(t.cursor(), (2, 2), "a two-parameter CNL is not a CNL");
+        feed(&mut t, "\x1b[1;1F");
+        assert_eq!(t.cursor(), (2, 2), "a two-parameter CPL is not a CPL");
     }
 
     /// With DECOM off a scroll region is only a scrolling boundary: addressing is the
