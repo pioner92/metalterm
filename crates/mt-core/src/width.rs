@@ -98,6 +98,59 @@ const fn is_extended_pictographic(c: char) -> bool {
     )
 }
 
+/// Whether `c` joins `prev` **as emoji** — the subset of a grapheme continuation that the
+/// per-codepoint path actually gets wrong.
+///
+/// [`cluster_continues`] answers UAX #29, which is a wider question than B5 asks. GB9 joins
+/// *any* base to *any* `Extend`, so an `e` and its acute are one cluster by that rule — and
+/// this engine has drawn that pair correctly since long before B5, through the `marks` side
+/// table and the atlas's stacking rasterizer, which is the right mechanism for it: a
+/// combining mark has zero advance and its outline is designed against the base's origin.
+///
+/// What the per-codepoint path gets wrong is the emoji families, where the parts are
+/// **separate spacing characters** that a font's own ligature substitution turns into one
+/// glyph. So the cluster cell claims exactly those and nothing else: a ZWJ after a
+/// pictograph, the pictograph after that ZWJ, a skin-tone modifier, a tag, and the second
+/// regional indicator of a flag.
+///
+/// **Everything this returns `false` for keeps the behaviour it had**: `e` + acute, `中` +
+/// acute and `🔥` + VS16 all still land in `marks`, still stack at one pen, and no golden
+/// moves. Narrowing here rather than in [`cluster_continues`] keeps that predicate a
+/// statement about UAX #29 and this one a statement about what the atlas needs shaped.
+#[inline]
+pub fn joins_as_emoji(prev: char, c: char) -> bool {
+    if is_emoji_modifier(c) || is_tag(c) || is_regional_indicator(c) {
+        return true;
+    }
+    // A ZWJ is a shaping control after a letter and emoji glue after a pictograph; only
+    // the second reading opens a cluster.
+    if c == ZWJ {
+        return is_extended_pictographic(prev);
+    }
+    prev == ZWJ && is_extended_pictographic(c)
+}
+
+/// Whether the parser's bulk print run may swallow `c` without asking anything else.
+///
+/// The run exists to write a span of ordinary one-column characters in a single
+/// `put_run`, and it may only do that for characters that cannot join what precedes or
+/// follows them. **The ASCII arm is exactly [`char_width`]'s** — `is_ascii_graphic() || ' '`
+/// — so a printable ASCII byte pays the same two comparisons it paid before the cluster
+/// machinery existed and never reaches the second question.
+///
+/// The second question has one family in it. A regional indicator is the only character
+/// that is **one column wide and able to continue a cluster**; everything else that joins
+/// is zero-width (an Extend, a ZWJ, a tag) or two columns (a skin-tone modifier), and the
+/// width test already ends the run on both. Without this arm an unbroken run of
+/// indicators would be written cell-by-cell here and 🇺🇸 could never become one flag.
+#[inline]
+pub fn bulk_run_takes(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_graphic() || c == ' ';
+    }
+    char_width(c) == 1 && !is_regional_indicator(c)
+}
+
 /// Whether `run[i]` belongs to the grapheme cluster that ends at `run[i - 1]`, rather than
 /// starting one of its own.
 ///
@@ -342,17 +395,26 @@ mod cluster_tests {
     }
 }
 
-/// **What the tree does today, pinned on purpose.**
+/// **The gap B5 closed, now pinned from the other side — `R7-02g`.**
 ///
-/// These assert the measured, *wrong* state deliberately — `REMEDIATION` §1.4's shape, and
-/// the same one Pass 2's defect tests use — because B5 is a parity gap that cannot be closed
-/// from this file: the routing lives in `term.rs` and the drawing in `mt-atlas`
-/// (`audit/INBOX-R7-02d.md`). What this session can leave behind is an instrument that says
-/// how wide the gap is in columns and reddens on the day it closes.
+/// Written by `R7-02d` asserting the measured *wrong* state on purpose (`REMEDIATION` §1.4,
+/// Pass 2's idiom), because the routing lives in `term.rs` and the drawing in `mt-atlas` and
+/// neither was that session's file. `R7-02g` landed both halves, so **these are inverted
+/// rather than deleted**, which is what §1.4 asks for and what keeps the instrument: each
+/// one now asserts the parity number its own predecessor named as the target, and each
+/// reddens again the day the routing regresses.
 ///
-/// **Inverting these is part of landing the fix, not a later cleanup.** The corpus is
-/// written rather than generated: the oracle's `random_ops` emits ASCII and Cyrillic and no
-/// wide characters at any seed count, so no number of seeds witnesses a cluster (METHOD §6).
+/// The four kept their subjects and changed their names, because a test called
+/// `still_takes_eight_columns` asserting two is a worse artefact than either state. Their
+/// former names, for the rows that cite them:
+/// `a_family_emoji_still_takes_eight_columns_and_should_take_two`,
+/// `a_skin_tone_emoji_still_takes_four_columns_and_should_take_two`,
+/// `a_flag_is_two_columns_already_but_two_cells_not_one`,
+/// `a_commit_line_is_six_columns_wider_than_the_program_counted`.
+///
+/// The corpus is written rather than generated: the oracle's `random_ops` emits ASCII and
+/// Cyrillic and no wide characters at any seed count, so no number of seeds witnesses a
+/// cluster (METHOD §6). Every assertion below names a literal sequence.
 #[cfg(test)]
 mod b5_gap_tests {
     use crate::source::GridSource;
@@ -385,44 +447,67 @@ mod b5_gap_tests {
     }
 
     #[test]
-    fn a_family_emoji_still_takes_eight_columns_and_should_take_two() {
+    fn a_family_emoji_takes_two_columns_in_one_cell() {
         let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
-        assert_eq!(columns_consumed(family), 8, "today: four wide cells, one per person");
-        assert_eq!(columns_clustered(family), 2, "parity: one cluster, one cell pair");
+        // Was 8 — four wide cells, one per person, the joiners in `marks`.
+        assert_eq!(columns_consumed(family), 2, "one cluster, one cell pair");
+        // The predicate's own reading of the same string, so the terminal and the model
+        // that named the target sit in one assertion instead of agreeing by coincidence.
+        assert_eq!(columns_clustered(family), columns_consumed(family));
     }
 
     #[test]
-    fn a_skin_tone_emoji_still_takes_four_columns_and_should_take_two() {
-        assert_eq!(columns_consumed("👍\u{1F3FD}"), 4);
+    fn a_skin_tone_emoji_takes_two_columns_in_one_cell() {
+        // Was 4: no ZWJ is involved, so the modifier claimed a wide cell of its own.
+        assert_eq!(columns_consumed("👍\u{1F3FD}"), 2);
         assert_eq!(columns_clustered("👍\u{1F3FD}"), 2);
-        // Profession + tone, the shape a `gh` review comment prints.
-        assert_eq!(columns_consumed("\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}"), 6);
+        // Profession + tone, the shape a `gh` review comment prints. Was 6.
+        assert_eq!(columns_consumed("\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}"), 2);
         assert_eq!(columns_clustered("\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}"), 2);
     }
 
-    /// A flag is the family where the **arithmetic already agrees** and the cell does not:
-    /// two indicators of one column each land in two cells, so the row is the right width
-    /// and shows two boxed letters where a flag belongs.
+    /// A flag was the family where the **arithmetic already agreed** and the cell did not:
+    /// two indicators of one column each landed in two cells, so the row was the right
+    /// width and showed two boxed letters where a flag belongs.
+    ///
+    /// It is also the only family whose cell has to be *promoted*: both parts are one
+    /// column, so the pair reaches two by accumulation and `extend_cluster` rewrites the
+    /// lead as a wide cell. Every other family starts on a wide base and is already there.
     #[test]
-    fn a_flag_is_two_columns_already_but_two_cells_not_one() {
+    fn a_flag_is_one_cell_of_two_columns() {
         let mut t = Term::new(80, 4);
         t.advance("🇺🇸".as_bytes(), 1000);
-        assert_eq!(t.cursor().0, 2, "the column count is not the flag's problem");
+        assert_eq!(t.cursor().0, 2, "the column count was never the flag's problem");
         assert_eq!(
             (
                 t.state.screen.cell(0, 0).map(|c| c.ch),
                 t.state.screen.cell(1, 0).map(|c| c.ch),
             ),
-            (Some('\u{1F1FA}'), Some('\u{1F1F8}')),
-            "today: one indicator per cell; parity puts both in the first and blanks the second"
+            (Some('\u{1F1FA}'), Some(' ')),
+            "both indicators in the first cell; the second is the pair's blank trail"
+        );
+        assert!(
+            t.state
+                .screen
+                .cell(1, 0)
+                .is_some_and(|c| c.is_wide_trail()),
+            "the promoted cell must claim its second column as a trail, not leave it loose"
+        );
+        // The whole sequence is in the cluster, not just the lead scalar — this is what a
+        // ⌘C copies and what the atlas is handed to shape.
+        let id = t.state.screen.cluster_at(0, 0);
+        assert_eq!(
+            t.state.screen.cluster_text(id),
+            Some(['\u{1F1FA}', '\u{1F1F8}'].as_slice())
         );
     }
 
-    /// The line a program's own column arithmetic is off by, end to end.
+    /// The line a program's own column arithmetic **was** off by, end to end: 21 columns
+    /// consumed against the 15 `git log` counted.
     #[test]
-    fn a_commit_line_is_six_columns_wider_than_the_program_counted() {
+    fn a_commit_line_costs_what_the_program_counted() {
         let line = "feat: 👨\u{200D}👩\u{200D}👧\u{200D}👦 and 🇺🇸";
-        assert_eq!(columns_consumed(line), 21);
+        assert_eq!(columns_consumed(line), 15, "was 21 — six columns of drift");
         assert_eq!(columns_clustered(line), 15);
     }
 }

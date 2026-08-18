@@ -79,6 +79,27 @@ struct ClusterKey {
     bucket: u8,
 }
 
+/// A **shaped** grapheme cluster's cache key: the text itself, not resolved parts.
+///
+/// Deliberately not a widened [`ClusterKey`], and the reason is the same one that keeps
+/// `index_for_shaped` a different entry point from `index_for_cluster`. That key holds
+/// `(font, glyph)` pairs because the stacking path resolves each part *before* it draws;
+/// shaping resolves nothing in advance — `CTLine` chooses the glyphs, and a family emoji's
+/// seven scalars become one glyph that no per-part resolution could have named. The text is
+/// therefore the only thing that identifies the picture.
+///
+/// It also keeps [`MAX_CLUSTER_PARTS`] where it was. That constant is paired with
+/// `mt_core::screen::MAX_MARKS` by `mt-gpu`'s `the_two_mark_caps_stay_paired`, and the
+/// pairing still describes the marks path exactly: base plus up to three combining marks,
+/// each resolved separately and stacked at one pen. A cluster is unbounded and takes no
+/// slot in that array, so neither cap moves and the paired test is untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapedKey {
+    text: Box<[char]>,
+    set: u8,
+    bucket: u8,
+}
+
 /// One row of the glyph table, indexed by `CellInstance.glyph`.
 ///
 /// All geometry is in **device pixels**, relative to the pen origin: x at the cell's
@@ -199,6 +220,10 @@ pub struct Atlas {
     /// Composed base-plus-marks pictures. Consulted only for cells that carry marks,
     /// so an ASCII session never touches it.
     clusters: HashMap<ClusterKey, u32>,
+    /// Shaped clusters, keyed by their text. One entry per distinct cluster per subpixel
+    /// bucket, and a colour cluster collapses to bucket 0 — so a screen of family emoji
+    /// holds **one** shaped picture however many cells show it.
+    shaped: HashMap<ShapedKey, u32>,
     entries: Vec<GlyphEntry>,
     pending: Vec<Upload>,
     rasterized: u32,
@@ -230,6 +255,7 @@ impl Atlas {
             packer: ShelfPacker::new(size, size),
             map: HashMap::new(),
             clusters: HashMap::new(),
+            shaped: HashMap::new(),
             // Index 0 is the blank entry, and it is never packed.
             entries: vec![GlyphEntry::default()],
             pending: Vec::new(),
@@ -279,6 +305,9 @@ impl Atlas {
         self.packer = ShelfPacker::new(self.size, self.size);
         self.map.clear();
         self.clusters.clear();
+        // The shaped cache holds indices into the same table, so it goes with the others —
+        // a stale entry here would name a slot that now holds a different picture.
+        self.shaped.clear();
         self.entries.clear();
         self.entries.push(GlyphEntry::default());
         self.pending.clear();
@@ -612,6 +641,70 @@ impl Atlas {
         }
         let index = self.pack_cluster(&key.parts[..count], bucket);
         self.clusters.insert(key, index);
+        index
+    }
+
+    /// The index for a grapheme cluster drawn as **one shaped glyph**.
+    ///
+    /// A different entry point from [`Self::index_for_cluster`] rather than a widening of
+    /// it, because the two answer different questions. That one composes a base and its
+    /// combining marks by resolving each separately and drawing them at one pen — correct
+    /// for an acute over an `e`, and the reason it exists. This one hands the whole
+    /// sequence to CoreText, which runs the font's own ligature substitution: 👨‍👩‍👧‍👦 is
+    /// **one glyph** in Apple Color Emoji, not seven overlaid.
+    ///
+    /// Storing a cluster correctly while drawing it through the stacking path is what
+    /// `R7-02d` measured as a *regression* — 🇺🇸 as two boxed letters on one square, 👍🏽 as a
+    /// thumb with the swatch painted over it — which is why the model half and this land
+    /// together.
+    ///
+    /// Rasterised **once per distinct cluster**, cached here, never per frame.
+    pub fn index_for_shaped(&mut self, text: &[char], style: Style, bucket: u8) -> u32 {
+        // A one-scalar "cluster" is a single character and takes the path that already
+        // draws one — the caller cannot always know, and the check is one comparison.
+        if text.len() < 2 {
+            let Some(&c) = text.first() else {
+                return BLANK_INDEX;
+            };
+            return self.index_for(c, style, bucket);
+        }
+        // The base picks the face, and an emoji base picks the colour one. This is the
+        // same promotion `index_for_cluster` does for a VS16 mark, reached here by the
+        // base's own presentation rather than by a selector.
+        let base = text[0];
+        let resolved = self.face_sets[0]
+            .resolve_in_emoji_face(base)
+            .or_else(|| self.face_sets[0].resolve(base, style));
+        let Some(resolved) = resolved else {
+            return BLANK_INDEX;
+        };
+        // A colour cluster collapses to one bucket, exactly as a colour single does — three
+        // identical emoji pictures for three pen positions nobody can tell apart is pure
+        // waste of the colour page.
+        let colour = self.face_sets[0].font(resolved.font).is_colour();
+        let bucket = if colour { 0 } else { bucket % SUBPIXEL_BUCKETS };
+
+        let key = ShapedKey {
+            text: text.into(),
+            set: 0,
+            bucket,
+        };
+        if let Some(&index) = self.shaped.get(&key) {
+            return index;
+        }
+        let font = self.face_sets[0].font(resolved.font);
+        let index = if colour {
+            match self.rasterizer.rasterize_colour_shaped(font, text) {
+                Some(glyph) if !glyph.is_blank() => self.pack_colour(glyph),
+                _ => BLANK_INDEX,
+            }
+        } else {
+            match self.rasterizer.rasterize_shaped(font, text, bucket) {
+                Some(raster) if !raster.is_blank() => self.pack_raster(raster),
+                _ => BLANK_INDEX,
+            }
+        };
+        self.shaped.insert(key, index);
         index
     }
 
@@ -2413,3 +2506,4 @@ mod colour_capacity_question {
         );
     }
 }
+

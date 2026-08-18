@@ -667,6 +667,50 @@ impl TextHarness {
 
     /// Strongest RGB sample in one cell. Peak channels make semantic-colour assertions
     /// independent of glyph coverage and anti-aliasing at small test font sizes.
+    /// The **largest per-pixel** chroma spread in one cell: `max(r,g,b) - min(r,g,b)`
+    /// evaluated pixel by pixel, then maximised.
+    ///
+    /// Not the spread of [`Self::cell_peak`]'s answer, and the difference is what
+    /// `R7-02g` measured the hard way. `cell_peak` maximises each channel
+    /// **independently**, so any cell containing a near-white highlight — eyes, a
+    /// specular dot, the white of a flag — reports `[255, 255, 255]` and a spread of
+    /// zero however colourful it is. That is fine for `🔥`, which is orange throughout,
+    /// and wrong for a family emoji: the measure reads "monochrome" on a picture that is
+    /// plainly not. A per-pixel spread cannot saturate that way.
+    fn cell_chroma(&self, pixels: &[u8], col: u16, row: u16) -> i32 {
+        let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
+        let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
+        let y0 = self.layout.row_y(row).max(0.0) as usize;
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h) as usize).min(TEXT_H);
+        let mut worst = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let at = (y * self.target.width + x) * 4;
+                let (r, g, b) = (
+                    i32::from(pixels[at]),
+                    i32::from(pixels[at + 1]),
+                    i32::from(pixels[at + 2]),
+                );
+                worst = worst.max(r.max(g).max(b) - r.min(g).min(b));
+            }
+        }
+        worst
+    }
+
+    /// One cell's raw RGBA block, for comparing two frames' pictures of the same cell.
+    fn cell_bytes(&self, pixels: &[u8], col: u16, row: u16) -> Vec<u8> {
+        let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
+        let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
+        let y0 = self.layout.row_y(row).max(0.0) as usize;
+        let y1 = ((self.layout.row_y(row) + self.layout.cell_h) as usize).min(TEXT_H);
+        let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            let at = (y * self.target.width + x0) * 4;
+            out.extend_from_slice(&pixels[at..at + (x1 - x0) * 4]);
+        }
+        out
+    }
+
     fn cell_peak(&self, pixels: &[u8], col: u16, row: u16) -> [u8; 3] {
         let x0 = self.layout.column_x(col).floor().max(0.0) as usize;
         let x1 = ((self.layout.column_x(col) + self.layout.cell_w).ceil() as usize).min(TEXT_W);
@@ -736,6 +780,101 @@ fn an_emoji_reaches_the_framebuffer_in_colour() {
         "the emoji came back at {emoji:?}, spread {} — a white silhouette is exactly \
          what R9k-01 was filed for",
         spread(emoji)
+    );
+}
+
+/// **`R7-02d-02`: a family emoji reaches the framebuffer as ONE cell, in colour.**
+///
+/// The picture half of B5, and it is a picture on purpose — `R9k`'s rule, that a green unit
+/// test is not the acceptance. `mt-atlas`'s own tests prove the ligature ran (seven scalars,
+/// one glyph); this proves the whole chain agrees about it: model storage, the `GridSource`
+/// seam, `fill_row`'s routing and the shaped atlas entry, drawn through the real pipeline.
+///
+/// Three readings, and the middle one is the one that could not be had before. **Columns
+/// 0-1** carry the family: ink, and chromatic. **Column 2** is the letter that follows it,
+/// which under the per-codepoint path could not be there at all — the family used to consume
+/// eight columns, so column 2 held the second person. That the `M` is at column 2 *is* the
+/// closed gap, measured in pixels rather than in a cursor position.
+#[test]
+fn a_family_emoji_draws_as_one_colour_cell_with_the_next_character_beside_it() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    // White pen for `R9k`'s reason: the old failure produced the emoji's own luminance in
+    // the pen colour, so only a real colour sample can make this cell chromatic.
+    // `M` at column 2 is the fold; the monochrome **control** is the second `M`, four
+    // columns further on. Two reasons it is not on the next row and not at column 2: this
+    // harness's grid is **one row tall**, so a `\r\n` scrolls the emoji into history and
+    // leaves the frame showing nothing but the control — which is how the first version of
+    // this test skipped silently on `has_colour_page()` while reporting `ok`. And a
+    // per-pixel chroma reader is sensitive enough to catch an emoji's antialiased edge
+    // bleeding into the cell beside it, which the per-channel peak was too coarse to see.
+    term.advance("\x1b[38;2;255;255;255m👨\u{200D}👩\u{200D}👧\u{200D}👦M   M".as_bytes(), 0);
+    let pixels = h.draw_source(&term, SETTLED_MS);
+
+    if !h.atlas.has_colour_page() {
+        eprintln!("no colour emoji face on this machine; skipping");
+        return;
+    }
+
+    // Per-pixel chroma, not the spread of the per-channel peak — see `cell_chroma`. A
+    // family emoji contains near-white highlights, which saturate a per-channel maximum to
+    // [255, 255, 255] and make the colour picture read as monochrome.
+    let family = h.cell_chroma(&pixels, 0, 0);
+    let letter = h.cell_chroma(&pixels, 6, 0);
+
+    assert!(h.cell_ink(&pixels, 0, 0) > 0, "the family drew nothing at all");
+    assert!(
+        family > 40,
+        "the family came back with chroma {family} — a silhouette in the pen colour is \
+         exactly what a coverage-atlas cluster looks like"
+    );
+    assert!(
+        h.cell_ink(&pixels, 2, 0) > 0,
+        "nothing at column 2: the family did not fold into one cell pair"
+    );
+    // **The closed gap, stated as an absence.** Under the per-codepoint walk the family was
+    // four wide cells and the `M` sat at column 8. Nothing may be drawn there now.
+    assert_eq!(
+        h.cell_ink(&pixels, 8, 0),
+        0,
+        "ink at column 8 — the family is still being spelled out one person per cell"
+    );
+    assert!(
+        letter <= 8,
+        "the white 'M' came back chromatic (chroma {letter}); the measure is wrong"
+    );
+
+    // **The discriminator, and without it this test is a false green.** Every assertion
+    // above holds just as well when the cluster cell is drawn through `index_for(cell.ch)`
+    // — one colour cell, chromatic, `M` at column 2, nothing at column 8 — because the
+    // cell's *base scalar* is itself a colour emoji that occupies one pair. Measured, not
+    // reasoned: with `fill_row`'s shaped branch disabled, the test passed unchanged.
+    //
+    // So the picture is compared against the one the base scalar alone produces. Shaping
+    // makes them different pictures — the family ligature is a different glyph from `👨` —
+    // and the stacking path cannot make them different, because it *is* that glyph with the
+    // rest painted over it at the same origin.
+    let family_block = h.cell_bytes(&pixels, 0, 0);
+    let mut lone = Term::new(h.layout.cols, h.layout.rows);
+    lone.advance("\x1b[38;2;255;255;255m\u{1F468}M   M".as_bytes(), 0);
+    let lone_pixels = h.draw_source(&lone, SETTLED_MS);
+    let lone_block = h.cell_bytes(&lone_pixels, 0, 0);
+
+    assert_eq!(family_block.len(), lone_block.len(), "the two cells must be the same rect");
+    let differing = family_block
+        .chunks_exact(4)
+        .zip(lone_block.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    let pixels_in_cell = family_block.len() / 4;
+    assert!(
+        differing * 10 > pixels_in_cell,
+        "the family cell and a lone `👨` cell drew the same picture ({differing} of \
+         {pixels_in_cell} pixels differ): the sequence is not being shaped, only its first \
+         scalar is reaching the atlas"
     );
 }
 

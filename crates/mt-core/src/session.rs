@@ -1026,6 +1026,10 @@ impl GridSource for Session {
         self.term.cell(col, row)
     }
 
+    fn cluster(&self, id: crate::screen::ClusterId) -> &[char] {
+        self.term.cluster(id)
+    }
+
     fn row_semantic(&self, row: u16) -> RowSemantic {
         self.term.row_semantic(row)
     }

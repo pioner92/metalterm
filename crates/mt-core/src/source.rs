@@ -28,6 +28,14 @@ pub struct SourceCell {
     /// Combining marks stacked on `ch`. `'\0'` in the first slot means none, which is
     /// the overwhelmingly common case and the one the atlas fast path checks for.
     pub marks: crate::screen::Marks,
+    /// This cell's grapheme cluster, as an id into the source's cluster table, or
+    /// [`NO_CLUSTER`](crate::screen::NO_CLUSTER) when `ch` is the whole of it.
+    ///
+    /// An id rather than the scalars because `SourceCell` is `Copy` and built per cell in
+    /// the glyph pass: a slice here would put a lifetime on the whole seam to carry
+    /// something a hundredth of a percent of cells have. The renderer resolves it through
+    /// [`GridSource::cluster`] only when it is non-zero.
+    pub cluster: crate::screen::ClusterId,
 }
 
 impl SourceCell {
@@ -40,6 +48,7 @@ impl SourceCell {
             ext: 0,
             birth_ms: 0,
             marks: crate::screen::NO_MARKS,
+            cluster: crate::screen::NO_CLUSTER,
         }
     }
 
@@ -142,6 +151,16 @@ pub trait GridSource {
     /// keep the default, which means no gutter decoration.
     fn row_semantic(&self, _row: u16) -> RowSemantic {
         RowSemantic::default()
+    }
+
+    /// The scalars behind a [`SourceCell::cluster`] id.
+    ///
+    /// Called **only for a cell that carries one**, so an ordinary session never reaches
+    /// it — the id is compared against zero first. The default answers "no cluster table",
+    /// which is right for every source that cannot produce one and leaves such a cell
+    /// drawing its base character exactly as it does today.
+    fn cluster(&self, _id: crate::screen::ClusterId) -> &[char] {
+        &[]
     }
 }
 
