@@ -3619,6 +3619,79 @@ mod combining_tests {
         );
     }
 
+    /// **The rewrap keeps ink on a trailing space, and keeps the cursor out of it — `R3g-01`.**
+    ///
+    /// The asymmetry `R3g` filed and `R3h` measured: `Cell::occupies_row` counts
+    /// `OVERLINE | UNDERLINE | STRIKE | CURSOR_CELL | WIDE_TRAIL`, `rewrap`'s own extent
+    /// counted `WIDE_TRAIL` alone, so an underlined trailing space was content on the way
+    /// into history through `trim_trailing` — measured, `len 2`, `['a', ' ']` — and was
+    /// dropped on the way through a resize, which stored `['a']`. One question, two paths,
+    /// two answers, exactly `R3f-04`'s shape one axis over.
+    ///
+    /// **Four flags, four decisions, and this test is where three of them are pinned.**
+    /// `OVERLINE`, `UNDERLINE` and `STRIKE` are ink drawn on a blank and are added; the
+    /// witnesses keep all three through a shrink-and-grow (`semantics.rs`'s
+    /// `r3h_…` reads them, wezterm alone for overline). `CURSOR_CELL` is **not** — `:255`
+    /// records that it belongs to the cursor's position rather than the pen, a row on its
+    /// way into history carries no cursor, and `rewrap`'s `cursor` parameter already holds
+    /// the trailing blanks a live caret stands past. Its negative half is asserted below so
+    /// that a later blanket copy of `occupies_row`'s constant reddens rather than passing.
+    /// This test reads the **stored** history line, which is the rewrap's extent composed
+    /// with `trim_trailing`'s at `:1441`; the predicate on its own is read by
+    /// `reflow::tests::the_rewraps_extent_counts_ink_on_a_blank_and_not_the_cursor`, and the
+    /// two are separate tests because the composition hides any widening past `occupies_row`.
+    #[test]
+    fn a_rewrap_keeps_ink_on_a_trailing_space_r3g_01() {
+        // The stored length of the row that reaches history through the *reflow push*, and
+        // the flags the trailing column arrived with.
+        let stored = |attrs: u16| -> (usize, u16) {
+            let mut s = Screen::new(10, 3, FG);
+            s.put(0, 0, 'a', FG, 0, 0, 100);
+            s.put(1, 0, ' ', FG, 0, attrs, 100);
+            s.write_row(1, "second", 100);
+            s.write_row(2, "third", 100);
+            // Three rows of content laid back down on one live row: the first two go to
+            // history through the reflow push, not through `push_history`.
+            s.reflow(10, 1, (0, 2), None, 0);
+            let line = s.history.front().expect("the row never reached history");
+            (line.cells.len(), line.cells.get(1).map_or(0, |c| c.flags))
+        };
+
+        for (name, flag) in [
+            ("UNDERLINE", flags::UNDERLINE),
+            ("STRIKE", flags::STRIKE),
+            ("OVERLINE", flags::OVERLINE),
+        ] {
+            let (len, kept) = stored(flag);
+            assert_eq!(
+                len, 2,
+                "{name} on a trailing space was trimmed out of the rewrap's extent — that is \
+                 `R3g-01` back. The extent is computed in `rewrap`, not in `trim_trailing`, and \
+                 the scroll path keeps this column"
+            );
+            assert!(
+                kept & flag != 0,
+                "{name}: the column survived without its ink — a third state, neither the \
+                 defect nor the fix"
+            );
+        }
+
+        assert_eq!(
+            stored(flags::CURSOR_CELL).0,
+            1,
+            "`CURSOR_CELL` widened the rewrap's stored extent. It is the one flag of \
+             `occupies_row`'s four this predicate deliberately does not take (`:255`): a row \
+             on its way into history has no cursor on it, and this reddening means the \
+             constant was copied wholesale rather than decided"
+        );
+        // No `ITALIC` case here, and its absence is the measured one. This test reads the
+        // *stored* line, which is this rewrap's extent composed with `trim_trailing`'s at
+        // `:1441` — so a predicate widened past `occupies_row` cannot be seen from here at
+        // all: injecting `flags::ITALIC` into `INK_ON_A_BLANK` leaves every assertion above
+        // green. The flag-by-flag reading belongs where the composition does not reach it,
+        // `reflow::tests::the_rewraps_extent_counts_ink_on_a_blank_and_not_the_cursor`.
+    }
+
     /// **The shape the `R3f-04` fix newly reaches, and it is the routine one.** A history line
     /// is stored trimmed of its blank tail while its marks array keeps the full width it was
     /// written at, so every history row fed back into a second rewrap hands `rewrap` a marks

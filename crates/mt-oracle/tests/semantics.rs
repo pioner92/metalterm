@@ -8788,3 +8788,315 @@ fn r3e01_a_marked_trailing_space_survives_into_scrollback() {
          witnesses' — `R3e-01`"
     );
 }
+
+// ------------------ R3h: ink on a trailing space through a rewrap ---
+//
+// Appended past the end, as R4c's, R4d's, R4e's and R3g's sections were: **no anchor above
+// this line moved by this section.**
+//
+// `R3g` closed the *marks* axis of the rewrap's narrow content predicate and filed the axis
+// beside it as `R3g-01`: `Cell::occupies_row` (`screen.rs:376-381`) counts
+// `OVERLINE | UNDERLINE | STRIKE | CURSOR_CELL | WIDE_TRAIL`, `reflow::rewrap`'s own extent
+// (`reflow.rs:202-206`) counts `WIDE_TRAIL` alone. This is the reading that decides whether
+// that difference is a defect or a deliberate divergence.
+//
+// **The reader is the round trip, not a history reader, and that is a choice with a reason.**
+// `LineRef` exposes `len`, `wrapped`, `write_text` and `write_chars` and no per-cell
+// attribute at all, so our history cannot be asked "is column 1 underlined" from outside the
+// crate; rio's and wezterm's can. Rather than widen production API for a test, the window is
+// shrunk so the payload row is pushed into history *through the rewrap*, then grown back so
+// the row returns to the live grid — where all three engines' existing `Attrs` readers
+// already stand. It also states the defect in the form a user meets it: shrink the window and
+// grow it back, and the ink is gone for good.
+
+/// One engine's grid after the round trip: per row, its text and the `Attrs` of each column.
+type RoundTrip = Vec<(String, Vec<Ink>)>;
+
+/// The row carrying the payload, located by its `X` rather than by index — the number of
+/// lines an engine restores on the way back up is exactly what this harness must not assume.
+fn r3h_payload_row(grid: &RoundTrip) -> Option<(usize, &(String, Vec<Ink>))> {
+    grid.iter().enumerate().find(|(_, (text, _))| text.starts_with('X'))
+}
+
+/// Overline and the six shared axes together. Overline is read here rather than through the
+/// shared `Attrs` because `attrs/mod.rs:44-47` excludes it by name — rio's `StyleFlags` has no
+/// overline bit at all — so it is a **one-witness** axis and folding it into the shared struct
+/// would manufacture the permanent one-sided divergence that comment refuses. `rio: None` below
+/// is that absence stated, not a reading.
+#[derive(Debug, Clone, Copy)]
+struct Ink {
+    attrs: Attrs,
+    overline: Option<bool>,
+}
+
+fn r3h_ours(bytes: &[u8], round_trip: bool) -> RoundTrip {
+    use mt_core::screen::flags;
+    let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
+    t.advance(bytes, 0);
+    if round_trip {
+        t.resize(SWEEP_COLS, 2);
+        t.resize(SWEEP_COLS, SWEEP_ROWS);
+    }
+    (0..SWEEP_ROWS)
+        .map(|row| {
+            (
+                (0..SWEEP_COLS).map(|col| ours(&t, col, row)).collect::<String>(),
+                (0..SWEEP_COLS)
+                    .map(|col| Ink {
+                        attrs: our_attrs(&t, col, row),
+                        overline: Some(
+                            t.cell(col, row).is_some_and(|c| c.flags & flags::OVERLINE != 0),
+                        ),
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn r3h_rio(bytes: &[u8], round_trip: bool) -> RoundTrip {
+    let mut t = rio_term(SWEEP_COLS, SWEEP_ROWS);
+    Processor::default().advance(&mut t, bytes);
+    if round_trip {
+        t.resize(Size { cols: SWEEP_COLS as usize, rows: 2 });
+        t.resize(Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize });
+    }
+    (0..SWEEP_ROWS)
+        .map(|row| {
+            (
+                (0..SWEEP_COLS)
+                    .map(|col| rio_cell(&t, col as usize, i32::from(row)))
+                    .collect::<String>(),
+                (0..SWEEP_COLS)
+                    .map(|col| Ink {
+                        attrs: rio_attrs(&t, col as usize, row as usize),
+                        overline: None,
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn r3h_wez(bytes: &[u8], round_trip: bool) -> RoundTrip {
+    let mut t = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
+    t.advance_bytes(bytes);
+    let size = |rows: usize| TerminalSize {
+        rows,
+        cols: SWEEP_COLS as usize,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    };
+    if round_trip {
+        t.resize(size(2));
+        t.resize(size(SWEEP_ROWS as usize));
+    }
+    let screen = t.screen_mut();
+    (0..SWEEP_ROWS)
+        .map(|row| {
+            let cells: Vec<Option<wezterm_term::Cell>> = (0..SWEEP_COLS)
+                .map(|col| screen.get_cell(col as usize, i64::from(row)).cloned())
+                .collect();
+            (
+                cells
+                    .iter()
+                    .map(|c| match c {
+                        Some(cell) if !cell.str().is_empty() => cell.str().to_string(),
+                        _ => " ".to_string(),
+                    })
+                    .collect::<String>(),
+                cells
+                    .iter()
+                    .map(|c| Ink {
+                        attrs: c.as_ref().map_or_else(Attrs::default, wez_attrs),
+                        overline: Some(c.as_ref().is_some_and(|cell| cell.attrs().overline())),
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// Six rows that fit the screen exactly, so nothing scrolls: the only thing that puts a line
+/// into history is the shrink, which is the rewrap path `R3g-01` is about.
+fn r3h_ladder(payload: &str) -> Vec<u8> {
+    format!("L01\r\n{payload}\r\nL03\r\nL04\r\nL05\r\nL06").into_bytes()
+}
+
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_r3h_ink_on_a_trailing_space_through_a_rewrap() {
+    let axis = |ink: &Ink| {
+        format!(
+            "u{} s{} i{} h{} o{}",
+            u8::from(ink.attrs.underline),
+            u8::from(ink.attrs.strike),
+            u8::from(ink.attrs.italic),
+            u8::from(ink.attrs.hidden),
+            ink.overline.map_or("?".to_string(), |v| u8::from(v).to_string()),
+        )
+    };
+    for (name, payload) in [
+        ("control: underline mid-line", "\x1b[4mXY\x1b[m"),
+        ("control: no ink at all", "XY"),
+        ("underline on the trailing space", "\x1b[4mX \x1b[m"),
+        ("strike on the trailing space", "\x1b[9mX \x1b[m"),
+        ("overline on the trailing space", "\x1b[53mX \x1b[m"),
+        ("italic on the trailing space", "\x1b[3mX \x1b[m"),
+        ("hidden on the trailing space", "\x1b[8mX \x1b[m"),
+    ] {
+        let bytes = r3h_ladder(payload);
+        for engine in ["mt", "rio", "wez"] {
+            let read = |round_trip: bool| match engine {
+                "mt" => r3h_ours(&bytes, round_trip),
+                "rio" => r3h_rio(&bytes, round_trip),
+                _ => r3h_wez(&bytes, round_trip),
+            };
+            let before = read(false);
+            let after = read(true);
+            let col1 = |g: &RoundTrip| {
+                r3h_payload_row(g).map(|(_, (_, ink))| axis(&ink[1])).unwrap_or("GONE".into())
+            };
+            println!(
+                "{name} · {engine}: col1 before {} → after {}   (row {:?})",
+                col1(&before),
+                col1(&after),
+                r3h_payload_row(&after).map(|(_, (t, _))| t.trim_end().to_string())
+            );
+        }
+    }
+}
+
+/// The payload column's ink on all three engines, before and after the round trip.
+fn r3h_col1(payload: &str, round_trip: bool) -> (Ink, Ink, Ink) {
+    let bytes = r3h_ladder(payload);
+    let pick = |g: RoundTrip| {
+        r3h_payload_row(&g)
+            .map(|(_, (_, ink))| ink[1])
+            .expect("the payload row did not come back from the round trip at all")
+    };
+    (
+        pick(r3h_ours(&bytes, round_trip)),
+        pick(r3h_rio(&bytes, round_trip)),
+        pick(r3h_wez(&bytes, round_trip)),
+    )
+}
+
+/// **Positive control for the round-trip reader** — METHOD §6, and on this axis the `0 vs 0`
+/// failure is a reader that reports no ink anywhere because the payload row never came back
+/// from the shrink, which is indistinguishable from three engines agreeing that the ink was
+/// dropped.
+///
+/// Two directions, because a reader stuck at "no" passes as quietly as one stuck at "yes": an
+/// underline **mid-line** must survive the identical shrink-and-grow on every engine, and a
+/// line written with no ink at all must come back without any. The mid-line half also proves
+/// each engine restores the row from scrollback on the way back up — without it every reading
+/// below would be about the harness.
+#[test]
+fn control_the_round_trip_readers_see_ink_and_its_absence() {
+    let (mt, rio, wez) = r3h_col1("\x1b[4mXY\x1b[m", true);
+    for (name, ink) in [("mt", mt), ("rio", rio), ("wez", wez)] {
+        assert!(
+            ink.attrs.underline,
+            "{name}: an underline mid-line did not survive the round trip — every reading on \
+             this axis is the instrument, not the engine: {ink:?}"
+        );
+    }
+    let (mt, rio, wez) = r3h_col1("XY", true);
+    for (name, ink) in [("mt", mt), ("rio", rio), ("wez", wez)] {
+        assert!(
+            !ink.attrs.underline && !ink.attrs.strike,
+            "{name}: the reader reports ink on a column written without any — it is stuck at \
+             yes: {ink:?}"
+        );
+    }
+    println!("control R3h round trip: mid-line underline kept by all three, bare line clean on all three");
+}
+
+/// **`R3g-01` — ink on a trailing space survives a resize, as it already survived a scroll.**
+///
+/// The measurement, taken before the fix, per axis and each with its own before→after so the
+/// control is inside the reading: on the trailing column of `"X "`, ours read `u1 → u0` and
+/// `s1 → s0` and `o1 → o0`, while rio read `u1 → u1` / `s1 → s1` and wezterm `u1 → u1` /
+/// `s1 → s1` / `o1 → o1`. **Two lineages against one and we held no part of the reading** —
+/// R3e-01's and R4c-01's position — so REMEDIATION §1.9 does not gate it.
+///
+/// **Why the two witnesses agree, stated because §1.9 asks even when it does not gate.** They
+/// agree by *one* mechanism, not two, and it is not the mechanism one might assume: neither
+/// trims a trailing blank on the way into scrollback at all. Measured rather than reasoned —
+/// both also keep **italic** and **hidden** on that same column, attributes that draw nothing
+/// on a blank and that no content rule would count. So their agreement witnesses the
+/// user-visible outcome (the ink survives) and not the rule; the rule ours takes is its own
+/// scroll path's, which has counted `OVERLINE | UNDERLINE | STRIKE` since before this row.
+/// Copying the witnesses instead would mean trimming nothing, which is the 40 MB of stored
+/// spaces `trim_trailing` exists to refuse.
+///
+/// Overline is asserted against **wezterm alone** and is labelled so: rio's `StyleFlags` has
+/// no overline bit (`attrs/mod.rs:44-47`), so `Ink::overline` is `None` there — an absence,
+/// not a reading.
+///
+/// **What this test can and cannot distinguish, because the reach is narrower than it looks.**
+/// It reads our live grid *after* the regrow, and a line coming back out of history was stored
+/// through `screen.rs:1441`, where `trim_trailing` composes over the rewrap's extent. So what
+/// reddens here is the **composition** of `reflow::rewrap`'s predicate with `occupies_row`, not
+/// the rewrap's predicate on its own: it catches the rewrap narrowing *below* `occupies_row`,
+/// which is exactly `R3g-01`, and it is blind to the rewrap widening *past* it. The predicate
+/// itself is read where nothing composes over it —
+/// `mt_core`'s `reflow::tests::the_rewraps_extent_counts_ink_on_a_blank_and_not_the_cursor`.
+#[test]
+fn r3h_ink_on_a_trailing_space_survives_a_resize_into_scrollback() {
+    let (mt, rio, wez) = r3h_col1("\x1b[4mX \x1b[m", true);
+    assert_eq!(
+        (rio.attrs.underline, wez.attrs.underline),
+        (true, true),
+        "the two witnesses no longer agree that an underlined trailing space survives a \
+         rewrap — this row's consensus is gone and the verdict must be re-taken: rio {rio:?} \
+         wez {wez:?}"
+    );
+    assert!(
+        mt.attrs.underline,
+        "the rewrap dropped the underlined trailing space again — `R3g-01`. The extent this \
+         reads is `reflow::rewrap`'s composed with `trim_trailing`'s, and the narrowing is \
+         `rewrap`'s: only the three ink flags belong in it: {mt:?}"
+    );
+
+    let (mt, rio, wez) = r3h_col1("\x1b[9mX \x1b[m", true);
+    assert_eq!(
+        (rio.attrs.strike, wez.attrs.strike),
+        (true, true),
+        "the two witnesses no longer agree about a struck trailing space: rio {rio:?} wez {wez:?}"
+    );
+    assert!(mt.attrs.strike, "the rewrap dropped the struck trailing space — `R3g-01`: {mt:?}");
+
+    let (mt, _, wez) = r3h_col1("\x1b[53mX \x1b[m", true);
+    assert_eq!(
+        wez.overline,
+        Some(true),
+        "the one witness that can express an overline has stopped keeping it through a \
+         rewrap — this axis had one and now has none: {wez:?}"
+    );
+    assert_eq!(
+        mt.overline,
+        Some(true),
+        "the rewrap dropped the overlined trailing space — `R3g-01`, and this axis rests on \
+         wezterm alone plus our own scroll path, which counts `OVERLINE`: {mt:?}"
+    );
+
+    // The other side of the decision: the witnesses keep italic on that column too, and we
+    // deliberately do not. Asserted so that "copy what they do" reddens rather than passing.
+    let (mt, rio, wez) = r3h_col1("\x1b[3mX \x1b[m", true);
+    assert!(
+        rio.attrs.italic && wez.attrs.italic,
+        "the witnesses stopped keeping italic on the trailing column — the mechanism claim in \
+         this test's comment was that they trim nothing, and it no longer holds: rio {rio:?} \
+         wez {wez:?}"
+    );
+    // Deliberately nothing is asserted about `mt` here. `GridSource::cell` answers `None`
+    // for an italic space whatever the rewrap did with the column — `occupies_row` does not
+    // count `ITALIC` either — so an assertion on our side of this payload is green in both
+    // directions and would witness nothing (METHOD §5). Our half of the italic decision is
+    // read in `mt-core` instead, at `reflow::tests::the_rewraps_extent_counts_ink_on_a_blank_
+    // and_not_the_cursor`, where the predicate is isolated from everything downstream of it.
+    println!("R3h ink on a trailing space through a resize: mt/rio/wez agree on underline and strike, mt/wez on overline, and italic stays ours-alone by decision");
+}

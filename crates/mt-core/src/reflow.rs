@@ -190,19 +190,35 @@ pub(crate) fn rewrap(
         // this reader trimmed the column before `trim_trailing` was ever reached, so the
         // marks the reflow push hands over described a column that no longer existed.
         //
-        // **Only the mark dimension is added here, and `content_len` is deliberately not
-        // called.** The two predicates are not the same rule: `occupies_row` also counts
-        // `OVERLINE | UNDERLINE | STRIKE | CURSOR_CELL`, this one counts `WIDE_TRAIL`
-        // alone. Sharing the function would widen the *rewrap's* extent along four more
-        // axes at once — the live grid's content boundary, which is `R2x-02`'s subject
-        // and what `R3e-01` kept `occupies_row` narrow to avoid. The divergence itself is
-        // real and is filed as `R3g-01`, measured rather than reasoned: an underlined
-        // trailing space is content on the scroll path and is dropped on this one.
+        // **Ink on a blank counts, and the cursor does not — `R3g-01`, and the four flags
+        // were decided separately.** `R3g` added the mark dimension here and filed the
+        // attribute one, because `occupies_row` counts
+        // `OVERLINE | UNDERLINE | STRIKE | CURSOR_CELL | WIDE_TRAIL` where this reader
+        // counted `WIDE_TRAIL` alone, so an underlined trailing space was content on the
+        // scroll into history and dropped on the resize. `R3h` measured it: through a
+        // shrink-and-grow both witnesses keep the underline and the strike on that column
+        // and we alone lose them, and wezterm keeps the overline (rio has no overline bit
+        // — `attrs/mod.rs:44-47`). The three ink flags are added; **`CURSOR_CELL` is not.**
+        // It is not a pen attribute — `screen.rs:255`, it "belongs to the cursor's position
+        // rather than the pen" — a row on its way into history has no cursor on it, and the
+        // cursor's real claim on a trailing blank is already held below, by `cursor`, which
+        // is the mechanism shaped for it.
+        //
+        // **`content_len` is still deliberately not called**, and the set below is not
+        // `occupies_row`'s: sharing that function would put `CURSOR_CELL` in and would make
+        // the *live grid's* content boundary this reader's business, which is `R2x-02`'s
+        // subject and what `R3e-01` kept `occupies_row` narrow to avoid. Nor do the
+        // witnesses' own rule get copied: they keep *italic* and *hidden* on that column
+        // too, which is not a content judgement but the absence of a trimming rule, and a
+        // history that trims nothing is the 40 MB of spaces `trim_trailing` exists to
+        // refuse.
+        const INK_ON_A_BLANK: u16 =
+            flags::OVERLINE | flags::UNDERLINE | flags::STRIKE | flags::WIDE_TRAIL;
         let last = &rows[end];
         let by_cell = last
             .cells
             .iter()
-            .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & flags::WIDE_TRAIL != 0)
+            .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & INK_ON_A_BLANK != 0)
             .map_or(0, |i| i + 1);
         // Bounded by `cells` for the same reason `content_len` is, and the shape is routine
         // rather than hypothetical: a history line comes back in trimmed of its blank tail
@@ -357,6 +373,62 @@ mod tests {
             marks: None,
             links: None,
             wrapped,
+        }
+    }
+
+    /// **The rewrap's own extent, isolated from everything that composes over it — `R3g-01`.**
+    ///
+    /// `screen.rs:1441` passes each rewrapped row through `trim_trailing` on the way into
+    /// history, so the *stored* length of a history line is the composition of this predicate
+    /// with `occupies_row`, and a reader downstream of that composition **cannot see this
+    /// predicate widen past `occupies_row` at all**. Measured, not reasoned: adding
+    /// `flags::ITALIC` to `INK_ON_A_BLANK` changes no stored history line and no
+    /// `GridSource::cell`, so an assertion about italic taken downstream is green either way —
+    /// a guard witnessing nothing, which METHOD §5 is about. This reads `from`, which the walk
+    /// writes per output cell as it lays the row down, so it reports the extent this function
+    /// chose and nothing else.
+    #[test]
+    fn the_rewraps_extent_counts_ink_on_a_blank_and_not_the_cursor() {
+        // Columns of the source row the rewrap actually laid down.
+        let emitted = |attrs: u16| -> usize {
+            let mut cells = row("a", 10);
+            cells[1].ch = ' ';
+            cells[1].flags = attrs;
+            cells[1].written = true;
+            let (out, _) = rewrap(&[src(&cells, false)], 10, 0, 0, None);
+            out[0].from.iter().rposition(|&f| f != NO_SOURCE).map_or(0, |i| i + 1)
+        };
+
+        // The instrument's own control: with nothing on the blank the extent is one column,
+        // so a `2` below is this predicate answering and not the reader stuck at yes.
+        assert_eq!(emitted(0), 1, "a bare trailing blank was counted as content");
+
+        for (name, flag) in [
+            ("UNDERLINE", flags::UNDERLINE),
+            ("STRIKE", flags::STRIKE),
+            ("OVERLINE", flags::OVERLINE),
+            ("WIDE_TRAIL", flags::WIDE_TRAIL),
+        ] {
+            assert_eq!(
+                emitted(flag),
+                2,
+                "{name} on a trailing blank was trimmed out of the rewrap's extent — `R3g-01`. \
+                 The scroll into history keeps this column (`occupies_row`) and the resize must \
+                 not be the path that drops it"
+            );
+        }
+
+        for (name, flag) in [("CURSOR_CELL", flags::CURSOR_CELL), ("ITALIC", flags::ITALIC)] {
+            assert_eq!(
+                emitted(flag),
+                1,
+                "{name} widened the rewrap's extent. `CURSOR_CELL` is the one flag of \
+                 `occupies_row`'s that this predicate deliberately refuses — it belongs to the \
+                 cursor's position rather than the pen (`screen.rs:255`), and `rewrap`'s own \
+                 `cursor` parameter already holds the blanks a live caret stands past. `ITALIC` \
+                 is the other side: both witnesses keep it on that column, and they keep it \
+                 because they trim nothing, which is not a rule to copy"
+            );
         }
     }
 
