@@ -9,7 +9,32 @@ use core_text::font_descriptor::kCTFontDefaultOrientation;
 
 /// Fallback chain from the handoff (README, "Assets"). JetBrains Mono is the design
 /// font; the others keep the app usable if it is missing.
+///
+/// Still a `const`, and deliberately: the only thing a user's `font.family` does to it is
+/// go in front of it — see [`preferred_chain`] — and the settings window's own chrome
+/// reads this array directly rather than the user's preference (`settings_ui/palette.rs`).
 pub const FALLBACK_CHAIN: [&str; 4] = ["JetBrains Mono", "JetBrainsMonoNL", "SF Mono", "Menlo"];
+
+/// The chain a user-named family produces: their name first, then [`FALLBACK_CHAIN`].
+///
+/// **The chain does not go away, and that is the whole of the fallback.** A name that is
+/// not installed, or one that is installed and unusable, costs a failed `with_family` and
+/// the next candidate opens — so `font.family` can never produce the blank grid
+/// `prod-readiness.md:1640` names as the failure to avoid.
+///
+/// An absent, empty or whitespace-only name is no preference at all and yields the design
+/// chain unchanged: that is what `font.family = ""` means in the settings file, and it is
+/// the shipped default, so an install that never names a family takes byte for byte the
+/// path it took before this existed.
+#[must_use]
+pub fn preferred_chain(preferred: Option<&str>) -> Vec<&str> {
+    let mut chain: Vec<&str> = Vec::with_capacity(FALLBACK_CHAIN.len() + 1);
+    if let Some(name) = preferred.map(str::trim).filter(|name| !name.is_empty()) {
+        chain.push(name);
+    }
+    chain.extend_from_slice(&FALLBACK_CHAIN);
+    chain
+}
 
 /// `LAYOUT_SCALE.md` §1.1: the one vertical unit in the feed.
 pub const LINE_HEIGHT_RATIO: f64 = 1.74;
@@ -58,7 +83,20 @@ impl Font {
     ///
     /// `size` is in points, `scale` is the backing scale factor.
     pub fn new(size: f64, scale: f64) -> Result<Self, FontError> {
-        for name in FALLBACK_CHAIN {
+        Self::preferred(None, size, scale)
+    }
+
+    /// The first face that opens out of [`preferred_chain`] — a user's `font.family` ahead
+    /// of the design chain, and the design chain behind it.
+    ///
+    /// One walk, not two: [`Self::new`] is this with no preference, so the fallback a
+    /// named family falls through to is the same code the default path already ran.
+    pub fn preferred(
+        preferred: Option<&str>,
+        size: f64,
+        scale: f64,
+    ) -> Result<Self, FontError> {
+        for name in preferred_chain(preferred) {
             if let Ok(font) = Self::with_family(name, size, scale) {
                 return Ok(font);
             }
@@ -468,5 +506,125 @@ mod tests {
     fn a_missing_family_is_rejected_rather_than_silently_substituted() {
         let r = Font::with_family("NoSuchFontFamilyXYZ", 15.0, 2.0);
         assert!(r.is_err(), "CoreText substitution was not caught");
+    }
+
+    /// The user's name goes in front and the chain stays behind it.
+    #[test]
+    fn a_named_family_leads_the_chain_and_an_empty_one_does_not() {
+        assert_eq!(preferred_chain(Some("Iosevka"))[0], "Iosevka");
+        assert_eq!(preferred_chain(Some("Iosevka")).len(), FALLBACK_CHAIN.len() + 1);
+        assert_eq!(preferred_chain(Some("Iosevka"))[1..], FALLBACK_CHAIN[..]);
+        // The three spellings of "no preference" a settings file can hold.
+        for none in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                preferred_chain(none)[..],
+                FALLBACK_CHAIN[..],
+                "{none:?} was treated as a family name"
+            );
+        }
+    }
+
+    /// **`font.family`'s first failure mode, measured rather than assumed** (`R9b-05`):
+    /// a name this machine does not have.
+    ///
+    /// `prod-readiness.md:1640` — "do not fail to a blank grid" — and a blank grid is
+    /// exactly what an unchecked fallback produces, because `with_family` rejects the
+    /// substitution and hands back an `Err` nobody downstream can draw.
+    #[test]
+    fn an_uninstalled_family_falls_through_to_the_design_chain() {
+        let named = Font::preferred(Some("NoSuchFontFamilyXYZ"), 15.0, 2.0)
+            .expect("an uninstalled family produced no font at all — this is the blank grid");
+        let design = Font::new(15.0, 2.0).expect("no usable monospace font on this system");
+        assert_eq!(
+            named.family(),
+            design.family(),
+            "an uninstalled name resolved somewhere other than the design chain"
+        );
+        assert!(named.glyph('M').is_some(), "the fallback face draws no 'M'");
+        println!(
+            "uninstalled 'NoSuchFontFamilyXYZ' -> {} · cell {:.2}x{:.2} pt",
+            named.family(),
+            named.cell_width(),
+            named.cell_height()
+        );
+    }
+
+    /// **The second failure mode, and it fails differently** (`R9b-05`): a family that is
+    /// really installed and is not monospaced.
+    ///
+    /// `with_family` cannot see it — the family *does* match, so nothing errors and the
+    /// fallback above never runs. What saves the grid is that the cell is not measured
+    /// from the face at all: `from_ct` computes `size × CELL_WIDTH_RATIO`, so a
+    /// proportional family gives a **misaligned** grid rather than a blank or a
+    /// re-flowed one. That is the measured answer to "does this need a monospace check",
+    /// and the answer is no — a check would refuse a face the user asked for in order to
+    /// prevent an effect they can see and undo.
+    #[test]
+    fn a_proportional_family_is_accepted_and_does_not_move_the_cell() {
+        let Ok(proportional) = Font::preferred(Some("Helvetica"), 15.0, 2.0) else {
+            eprintln!("Helvetica unavailable; skipping");
+            return;
+        };
+        assert_eq!(
+            proportional.family(),
+            "Helvetica",
+            "a real, installed family was not honoured"
+        );
+        let design = Font::new(15.0, 2.0).unwrap();
+        assert_eq!(
+            (proportional.cell_width(), proportional.cell_height()),
+            (design.cell_width(), design.cell_height()),
+            "the cell moved with the face — the grid's column width is supposed to be \
+              `size * CELL_WIDTH_RATIO` and nothing else"
+        );
+        assert!(proportional.glyph('M').is_some(), "no ink from Helvetica");
+        println!(
+            "proportional 'Helvetica' -> {} · cell {:.2}x{:.2} pt (design {} · {:.2}x{:.2})",
+            proportional.family(),
+            proportional.cell_width(),
+            proportional.cell_height(),
+            design.family(),
+            design.cell_width(),
+            design.cell_height()
+        );
+    }
+
+    /// What a user actually sees when they name a proportional family, as a number.
+    ///
+    /// The grid draws at `pad_x + col * cell_w` and the cell is a constant ratio of the
+    /// size, so the face's own advances are ignored: Helvetica's `M` is wider than the
+    /// cell and its `i` far narrower, and neither moves the column. That is a
+    /// **misalignment the user can see and undo** — not the blank grid
+    /// `prod-readiness.md:1640` names — and it is why `font.family` ships with a fallback
+    /// and no monospace check: a check would refuse a face they asked for, to prevent an
+    /// effect they can already judge for themselves.
+    ///
+    /// It does falsify one premise [`Font::advance`] rests on. That ASCII short-circuit
+    /// reads "every face in `FALLBACK_CHAIN` is monospaced", which stays true of the
+    /// chain and stops being true of the **resolved grid face** the moment a user names a
+    /// proportional one. Nothing is wrong today, and the reason is a constructor rather
+    /// than a convention: `advance` is what the output-element kit measures pill labels
+    /// and keycaps with, and those faces come from `Atlas::face_set_for`, which opens
+    /// every size class through [`FontSet::new_weighted`](crate::FontSet::new_weighted) —
+    /// the chain, never the preference. The grid's own set is `face_sets[0]` and the kit
+    /// reaches it only through `face_set`'s 257th-class fallback, already documented
+    /// there as a cosmetic wrong. Point the kit at the grid face and this becomes a real
+    /// defect: Helvetica advances `M` 11.66 pt where a layout reserves 8.40.
+    #[test]
+    fn a_proportional_family_misaligns_the_cell_rather_than_blanking_it() {
+        let Ok(face) = Font::preferred(Some("Helvetica"), 14.0, 2.0) else {
+            eprintln!("Helvetica unavailable; skipping");
+            return;
+        };
+        let cell = face.cell_width();
+        let advances: Vec<(char, f64)> = "MWil."
+            .chars()
+            .map(|c| (c, advance_of(face.ct(), c).expect("Helvetica cannot measure ASCII")))
+            .collect();
+        println!("Helvetica @14pt · cell {cell:.2} pt · advances {advances:.2?}");
+        assert!(
+            advances.iter().any(|&(_, a)| (a - cell).abs() > 0.5),
+            "Helvetica's advances all match the monospace cell — not a proportional face"
+        );
     }
 }

@@ -147,6 +147,22 @@ impl FontSet {
         Self::from_regular(Font::with_family(name, size, scale)?, size, scale)
     }
 
+    /// A set built from a user's `font.family` if that family opens, and from the design
+    /// chain if it does not.
+    ///
+    /// The difference from [`Self::with_family`] is the whole point: that one errors on a
+    /// family this machine does not have, which is what a metrics test wants; this one
+    /// falls through [`preferred_chain`](crate::font::preferred_chain) and always comes
+    /// back with a usable set, which is what a settings row wants. A grid built from an
+    /// uninstalled name is the design face, not a blank screen.
+    pub fn preferred(
+        preferred: Option<&str>,
+        size: f64,
+        scale: f64,
+    ) -> Result<Self, FontError> {
+        Self::from_regular(Font::preferred(preferred, size, scale)?, size, scale)
+    }
+
     fn from_regular(regular: Font, size: f64, scale: f64) -> Result<Self, FontError> {
         let faces: Vec<Font> = Style::ALL
             .iter()

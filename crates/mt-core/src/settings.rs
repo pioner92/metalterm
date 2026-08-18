@@ -107,6 +107,7 @@ pub enum Field {
     Intensity,
     DecayFx,
     FontSize,
+    FontFamily,
     UiZoom,
     CursorShape,
     CursorBlink,
@@ -187,7 +188,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -208,6 +209,10 @@ impl Field {
         Self::Intensity,
         Self::DecayFx,
         Self::FontSize,
+        // After the size, by §3.1's own rule: the size is nudged, the family is chosen
+        // once. Reading the rule the other way — the family is the more *important* of
+        // the two — is not what §3.1 says, and the two orders disagree only here.
+        Self::FontFamily,
         Self::CursorShape,
         Self::CursorBlink,
         // §3.1: within a section, most likely to be changed first. Which shell a session
@@ -248,6 +253,7 @@ impl Field {
             Self::Intensity => ("motion", "intensity"),
             Self::DecayFx => ("motion", "decay"),
             Self::FontSize => ("typography", "font_size"),
+            Self::FontFamily => ("typography", "family"),
             Self::UiZoom => ("appearance", "ui_scale"),
             Self::CursorShape => ("typography", "cursor"),
             Self::CursorBlink => ("typography", "cursor_blink"),
@@ -302,7 +308,9 @@ impl Field {
             | Self::DecayFx => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
-            Self::FontSize | Self::CursorShape | Self::CursorBlink => Section::Typography,
+            Self::FontSize | Self::FontFamily | Self::CursorShape | Self::CursorBlink => {
+                Section::Typography
+            }
             // Named rather than left to the fallthrough: the `_` arm below sends anything
             // unlisted to `Renderer`, and a Shell field that lands there is one
             // `reset_section(Section::Shell)` silently does not reach.
@@ -330,6 +338,17 @@ impl Field {
         match self {
             // The grid is re-laid-out and the child is told about it.
             Self::FontSize | Self::UiZoom => Apply::Regrid,
+            // **`Live`, and it is measured rather than inferred from the code path.**
+            // `FontFamily` reaches the very same `Renderer::regrid_font` that `FontSize`
+            // does — atlas rebuilt, layout recomputed, child notified — which is an
+            // argument for `Regrid` until you ask what the tag *claims*. The cell is
+            // `size × CELL_WIDTH_RATIO` wide and `round(size × LINE_HEIGHT_RATIO)` tall,
+            // both functions of the size alone, so **no family can move a column or a
+            // row**: `mt-gpu`'s `both_regrid_rows_move_the_grid_and_no_live_row_does`
+            // drives this field and watches `GridLayout` hold still. A row tagged
+            // "resizes the grid" that demonstrably does not is the failure `R9e-01`
+            // found from the other side — a tag that is prose rather than behaviour.
+            Self::FontFamily => Apply::Live,
             // Read once, by `Pty::spawn_in`, at the moment a session forks. A live pty
             // cannot change the program it is already running.
             Self::ShellCommand | Self::ShellWorkingDirectory | Self::ShellStartupCommand => {
@@ -385,7 +404,27 @@ impl Field {
             Self::Duration => Value::Int(240),
             Self::Intensity => Value::Float(1.0),
             Self::DecayFx => Value::Bool(true),
+            // **The size decides the atlas cost of the same text by 3×, and 14.0 is on the
+            // expensive side of that cliff.** The cell is `pt × 1.2` device pixels on a 2×
+            // backing, so only the sizes where that lands on a whole pixel ask
+            // `Atlas::reachable_buckets` for one subpixel bucket instead of three: over this
+            // row's own range that is **5 of 21 stops — 10.0, 12.5, 15.0, 17.5, 20.0** — and
+            // 14.0 is not among them. On top of an identical Latin day the atlas holds 15 420
+            // distinct ideographs at 15 pt and 4 995 at 14 pt (`mt-atlas`, `atlas.rs`'s `mod
+            // capacity_question`), which is why "it went blank after I nudged the text size"
+            // is a report a half-point step can genuinely produce. Left at 14.0 deliberately:
+            // moving the shipped default is a change every existing install sees on next
+            // launch, so it is Alex's call and not a session's (`R9c-02`).
             Self::FontSize => Value::Float(14.0),
+            // Empty is "no preference": `mt_atlas::font::preferred_chain` then hands back
+            // `FALLBACK_CHAIN` unchanged, which is the face this build drew in before there
+            // was a row — so a config that never names a family, and a config reset with
+            // `⌘⇧R`, behave identically. Named explicitly rather than left to the `_` arm
+            // below, which is `Value::Bool(false)`: a text field given a Bool shape makes
+            // `parse_value` reject every string in the file as `invalid in file`, and that
+            // is a silent one — the row would read back the default and the user's own
+            // `family = "…"` would still be sitting in the file.
+            Self::FontFamily => Value::Text(String::new()),
             Self::UiZoom => Value::Float(1.0),
             // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
             // EFFECTS wins: it is the document the caret is actually implemented from,
@@ -462,6 +501,7 @@ impl Field {
             Self::Intensity => "Intensity",
             Self::DecayFx => "Decay",
             Self::FontSize => "Text size",
+            Self::FontFamily => "Font",
             Self::UiZoom => "UI scale",
             Self::CursorShape => "Shape",
             Self::CursorBlink => "Blink",
@@ -507,6 +547,11 @@ impl Field {
             Self::Intensity => "global effect multiplier",
             Self::DecayFx => "glyph breakup on delete",
             Self::FontSize => "terminal glyphs \u{b7} 10\u{2013}20 pt",
+            // What it affects, not what the control does (§5). The fallback is deliberately
+            // not advertised here: a name this machine does not have resolves to the design
+            // font and the row would be claiming a behaviour on every machine that *does*
+            // have the face.
+            Self::FontFamily => "every glyph in the grid",
             Self::UiZoom => "tabs, panels, chrome \u{b7} 0.9\u{2013}1.3\u{d7}",
             Self::CursorShape => "DECSCUSR shape \u{b7} apps may override",
             Self::CursorBlink => "stops while typing",
@@ -867,7 +912,7 @@ pub fn control_of(field: Field) -> Control {
         Field::Intensity | Field::Duration | Field::Scrollback | Field::WindowOpacity => {
             Control::Slider
         }
-        Field::ShellCommand | Field::ShellStartupCommand => Control::Text,
+        Field::ShellCommand | Field::ShellStartupCommand | Field::FontFamily => Control::Text,
         Field::ClipboardOsc52 | Field::ShellWorkingDirectory | Field::Bell => Control::Chips,
         // Both of §2's size rows are steppers. `UiZoom` was four chips, which is a
         // different control for the same kind of quantity sitting directly under one.
@@ -999,6 +1044,9 @@ pub fn range(field: Field) -> (f64, f64, f64) {
         // still opaque but the desktop reads through the cell backgrounds behind them, and
         // the terminal stops being the thing in front.
         Field::WindowOpacity => (0.6, 1.0, 0.05),
+        // Half-point steps — and five of these twenty-one stops cost a third of the atlas
+        // the other sixteen do. See this field's note in `default_value`, and
+        // `Atlas::reachable_buckets`, which is where the 3× is decided.
         Field::FontSize => (10.0, 20.0, 0.5),
         // Tenths, with 1.0 among them. Narrower than the design's `0.8–1.5×`: below 0.9
         // the chrome's hairlines stop resolving and above 1.3 the sidebar crowds the
@@ -1077,6 +1125,21 @@ pub fn format_value(field: Field, value: &Value) -> String {
                 String::from("nothing")
             } else {
                 command.to_string()
+            }
+        }
+        // `ShellCommand` reads an empty box back as the program a session *would* start;
+        // this row cannot do the same, and the reason is a dependency rather than an
+        // oversight. Resolving a family means CoreText, CoreText means `mt-atlas`, and
+        // `mt-core` has no dependency on it on purpose (`Cargo.toml`: libc, unicode-width,
+        // vte, and the comment saying why). Naming "JetBrains Mono" here instead would be a
+        // second spelling of `FALLBACK_CHAIN[0]`, which is the drift this file keeps paying
+        // for. So the row says which *state* it is in and lets the chain say the rest.
+        Field::FontFamily => {
+            let named = value.as_text().unwrap_or_default().trim();
+            if named.is_empty() {
+                String::from("design default")
+            } else {
+                named.to_string()
             }
         }
         // One decimal always, so stepping through the eight stops does not shuffle the

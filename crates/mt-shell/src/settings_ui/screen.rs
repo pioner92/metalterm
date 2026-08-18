@@ -150,7 +150,16 @@ pub static TABS: &[Tab] = &[
             group(
                 "SIZE",
                 "text is measured in points, chrome in multiples of it",
-                &[Row::Wired(Field::FontSize), Row::Wired(Field::UiZoom)],
+                &[
+                    Row::Wired(Field::FontSize),
+                    // After the size, by `SETTINGS.md` §3.1's own rule — the size is
+                    // nudged, the family is chosen once. It is a `Control::Text` in a
+                    // group of steppers because that is what a family name is: there is
+                    // deliberately no picker, and a name this machine does not have falls
+                    // back to the design chain rather than being refused (`R9b-05`).
+                    Row::Wired(Field::FontFamily),
+                    Row::Wired(Field::UiZoom),
+                ],
             ),
             group(
                 "WINDOW",
