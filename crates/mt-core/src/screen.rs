@@ -3570,27 +3570,27 @@ mod combining_tests {
         );
     }
 
-    /// **The rewrap path loses the mark one layer earlier than `trim_trailing`, and this
-    /// test asserts that wrong state deliberately** — the shape Pass 2's defect tests use, so
-    /// the suite stays green while the defect stands and this reddens when it is fixed.
+    /// **The rewrap keeps a marked trailing space — `R3f-04`, fixed by `R3g`.** This test
+    /// asserted the wrong state deliberately until then, in the shape Pass 2's defect tests
+    /// use: the suite stayed green while the defect stood and this reddened when it was fixed.
+    /// It did (`left: 2, right: 1`), and the assertions below are its inversion.
     ///
     /// `trim_trailing` has two production callers reached by different routes: `push_history`
     /// when a line scrolls off the top, and the reflow push at `:1441` when a resize rewraps
-    /// the buffer. `R3e-01` fixed the rule for both, and the scroll path is guarded by
-    /// `a_marked_trailing_space_does_not_extend_the_line` above and by the oracle's
-    /// `r3e01_a_marked_trailing_space_survives_into_scrollback`. **The reflow push is inert**:
-    /// `reflow.rs:184-190` computes each logical line's last column with its own inline copy of
-    /// the content rule — `cell.ch != ' ' || cell.bg != 0 || cell.flags & WIDE_TRAIL != 0` —
-    /// which cannot see a mark either, so the column is gone before `trim_trailing` is called
-    /// and the marks array arriving there is all `NO_MARKS`. Measured, not reasoned: the row
-    /// reaching history reads `cells ['a']` with ten empty mark slots.
+    /// the buffer. `R3e-01` fixed the rule for both, and **the reflow push was inert**: the
+    /// rewrap computed each logical line's last column with its own inline copy of the content
+    /// rule, which could not see a mark either, so the column was gone before `trim_trailing`
+    /// was called and the marks array arriving there was all `NO_MARKS`. Measured, not
+    /// reasoned: the row reaching history read `cells ['a']` with ten empty mark slots, while
+    /// the same rewrap with the mark on a *non-trailing* cell kept it — so reflow's marks copy
+    /// worked and it was specifically the last-column extent that failed.
     ///
-    /// Fixing it means changing `reflow.rs`, which is outside session `R3f`'s file list, so it
-    /// is filed as `R3f-04` rather than done on the way past. Passing `row.marks` at `:1441` is
-    /// kept regardless: it makes both callers obey one rule and it costs nothing to be right
-    /// before the third reader is.
+    /// The fix is in `rewrap`'s own extent computation, at the site that has the marks in
+    /// hand, and it adds **only** the mark dimension: `content_len` is not called there,
+    /// because `occupies_row` counts four attribute flags this predicate does not and sharing
+    /// it would widen the rewrap's extent along all of them. `R3g-01` carries that divergence.
     #[test]
-    fn a_rewrap_still_drops_a_marked_trailing_space_r3f_04() {
+    fn a_rewrap_keeps_a_marked_trailing_space_r3f_04() {
         let mut s = Screen::new(10, 3, FG);
         s.put(0, 0, 'a', FG, 0, 0, 100);
         s.put(1, 0, ' ', FG, 0, 0, 100);
@@ -3605,15 +3605,63 @@ mod combining_tests {
         let line = s.history.front().expect("the marked row never reached history");
         assert_eq!(
             line.cells.len(),
-            1,
-            "the rewrap now keeps the marked trailing space — `R3f-04` is fixed and this test \
-             must be inverted to assert `2` and the mark at column 1"
+            2,
+            "the rewrap dropped the marked trailing space again — that is `R3f-04` back, and \
+             the extent is computed in `rewrap`, not in `trim_trailing`"
         );
-        assert!(
-            line.marks_slice().is_none_or(|m| m.iter().all(|mark| *mark == NO_MARKS)),
-            "the rewrap carried a mark into history while dropping its column — that is a \
-             third state, neither the defect nor the fix"
+        // Read as a prefix rather than a whole-array literal, for the reason
+        // `a_second_mark_stacks_on_the_first` gives: the array is `MAX_MARKS` wide and
+        // pinning that width here would make the constant unmovable for no reason of ours.
+        assert_eq!(
+            line.marks_slice().map(|m| m[1][0]),
+            Some('\u{0301}'),
+            "the column survived without its mark — a third state, neither the defect nor the fix"
         );
+    }
+
+    /// **The shape the `R3f-04` fix newly reaches, and it is the routine one.** A history line
+    /// is stored trimmed of its blank tail while its marks array keeps the full width it was
+    /// written at, so every history row fed back into a second rewrap hands `rewrap` a marks
+    /// slice **longer than its cells**, and `last_len` — which that reader now feeds — is what
+    /// indexes `cells`. The bound there is a statement about which slice governs and not a
+    /// live fix: removing it reddens nothing, since `content_len` keeps every non-empty mark
+    /// inside the cells it kept. What this pins is the reachable half — a resize after a
+    /// resize still carries the mark.
+    #[test]
+    fn a_second_rewrap_reads_a_history_line_whose_marks_outlast_its_cells() {
+        let mut s = Screen::new(10, 3, FG);
+        s.put(0, 0, 'a', FG, 0, 0, 100);
+        s.put(1, 0, ' ', FG, 0, 0, 100);
+        s.add_combining(1, 0, '\u{0301}');
+        s.write_row(1, "second", 100);
+        s.write_row(2, "third", 100);
+        s.reflow(10, 1, (0, 2), None, 0);
+
+        let line = s
+            .history
+            .front()
+            .expect("the marked row never reached history");
+        assert_eq!(line.cells.len(), 2, "the fixture is a trimmed line…");
+        assert_eq!(
+            line.marks_slice().map(<[Marks]>::len),
+            Some(10),
+            "…with a full-width marks array"
+        );
+
+        // The same buffer rewrapped again: that history line goes back in as a `SourceRow`
+        // with 2 cells and 10 marks.
+        s.reflow(6, 2, (0, 1), None, 0);
+
+        let line = s
+            .history
+            .front()
+            .expect("history survived the second rewrap");
+        assert_eq!(
+            line.cells.len(),
+            2,
+            "the marked trailing space did not survive a second rewrap"
+        );
+        assert_eq!(line.marks_slice().map(|m| m[1][0]), Some('\u{0301}'));
     }
 
     #[test]

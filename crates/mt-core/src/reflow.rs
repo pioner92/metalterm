@@ -183,11 +183,42 @@ pub(crate) fn rewrap(
         // by definition, and trimming it would drop spaces a program meant to keep.
         // `WIDE_TRAIL` counts as content for the same reason it does in `occupies_row`:
         // trimming a pair's second column hands the walk below a lead with no trail.
-        let mut last_len = rows[end]
+        //
+        // **A blank that carries a combining mark is not a blank tail — `R3f-04`.** The
+        // rule is `R3e-01`'s, measured against rio and wezterm: both read `"X \u{301}"`
+        // out of scrollback where we read `"X"`. It was fixed there at `content_len`, and
+        // this reader trimmed the column before `trim_trailing` was ever reached, so the
+        // marks the reflow push hands over described a column that no longer existed.
+        //
+        // **Only the mark dimension is added here, and `content_len` is deliberately not
+        // called.** The two predicates are not the same rule: `occupies_row` also counts
+        // `OVERLINE | UNDERLINE | STRIKE | CURSOR_CELL`, this one counts `WIDE_TRAIL`
+        // alone. Sharing the function would widen the *rewrap's* extent along four more
+        // axes at once — the live grid's content boundary, which is `R2x-02`'s subject
+        // and what `R3e-01` kept `occupies_row` narrow to avoid. The divergence itself is
+        // real and is filed as `R3g-01`, measured rather than reasoned: an underlined
+        // trailing space is content on the scroll path and is dropped on this one.
+        let last = &rows[end];
+        let by_cell = last
             .cells
             .iter()
             .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & flags::WIDE_TRAIL != 0)
             .map_or(0, |i| i + 1);
+        // Bounded by `cells` for the same reason `content_len` is, and the shape is routine
+        // rather than hypothetical: a history line comes back in trimmed of its blank tail
+        // with its marks array still the full width it was written at, so the two slices
+        // differ in length on every rewrap that follows a rewrap. **No test can tell the
+        // bound from its absence today** — removing it reddens nothing, because both history
+        // writers go through `content_len`, which keeps every non-empty mark inside the cells
+        // it kept. It states which slice governs when that invariant is the thing that
+        // breaks: a mark with no column is not content, and `last_len` indexes `cells`.
+        let by_mark = last.marks.map_or(0, |marks| {
+            marks[..marks.len().min(last.cells.len())]
+                .iter()
+                .rposition(|m| *m != NO_MARKS)
+                .map_or(0, |i| i + 1)
+        });
+        let mut last_len = by_cell.max(by_mark);
         // Nothing behind the cursor is trailing — see the note on `cursor` above. Only the
         // last row is trimmed at all, so only a cursor standing on *it* can hold blanks.
         if let Some((row, col)) = cursor
