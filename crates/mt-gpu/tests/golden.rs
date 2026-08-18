@@ -1179,6 +1179,57 @@ fn the_alternate_screen_covers_the_strip_past_its_last_column() {
     );
 }
 
+/// The alternate screen's canvas begins on the header band's hairline, with no strip of
+/// window colour between the two.
+///
+/// The regression: `pad_y` anchored the row lattice to the bottom of the surface, so the
+/// division remainder — up to a whole cell, 33 device pixels under `nvim` at T=11.5 —
+/// sat above row zero, right under the header. `setContentResizeIncrements` steps the
+/// window by whole cells, so no resize could close it. Pixels rather than arithmetic
+/// because the arithmetic is what was wrong: the layout was self-consistent throughout.
+#[test]
+fn the_alternate_screen_leaves_no_strip_under_the_header() {
+    use mt_gpu::grid::Chrome;
+
+    let Ok(gpu) = Gpu::new() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    const HEIGHT: usize = 500;
+    let atlas = Atlas::new(FontSet::new(11.5, 2.0).unwrap());
+    let alt = Chrome { dock: false, alt: true };
+    let Some(target) = Offscreen::new(&gpu, TEXT_W, HEIGHT, DRAWABLE_FORMAT) else {
+        eprintln!("no offscreen target; skipping");
+        return;
+    };
+    let Some(mut h) = text_harness_from(gpu, target, atlas) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    h.layout = GridLayout::session(&h.atlas, TEXT_W as f64, HEIGHT as f64, alt, 1.0);
+
+    // A colourscheme's `Normal`: every cell carries its own background, so any row still
+    // showing the window's colour is a row the program was not given.
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    let line = format!("\x1b[48;2;122;0;0m{}", "X".repeat(usize::from(h.layout.cols)));
+    for _ in 0..h.layout.rows {
+        term.advance(line.as_bytes(), 0);
+        term.advance(b"\r\n", 0);
+    }
+    let pixels = h.draw_source(&term, SETTLED_MS);
+
+    let x = TEXT_W / 2;
+    let first = (0..HEIGHT)
+        .find(|&y| h.target.pixel(&pixels, x, y).0 > 40)
+        .expect("the program never painted");
+    let band = h.layout.chrome_top.round() as usize;
+    assert_eq!(
+        first, band,
+        "the program starts {} device pixels below the header band",
+        first as i64 - band as i64
+    );
+}
+
 /// A combining mark claims no column: the character after it must not shift right.
 #[test]
 fn a_combining_mark_does_not_displace_the_text_after_it() {
