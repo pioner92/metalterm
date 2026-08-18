@@ -15,6 +15,7 @@ use mt_gpu::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms};
 use mt_gpu::elements::fuzzy::{Fuzzy, FuzzyRow, draw as fuzzy_draw};
 use mt_gpu::elements::kit::{DrawList, Kit, Metrics, Rect, UiFaces};
 use mt_gpu::shape::{ShapeInstance, corners, shape_anim};
+use mt_gpu::substrate::MaterialTiles;
 
 const W: usize = 64;
 const H: usize = 64;
@@ -339,6 +340,9 @@ struct TextHarness {
     height: usize,
     atlas: Atlas,
     text: TextResources,
+    /// `ANIM_SOFT_SHADOW`'s one texture dependency — built once per harness, same as
+    /// the renderer builds it once per process.
+    materials: MaterialTiles,
     layout: GridLayout,
     /// The atlas is cleared once, like the renderer does. Clearing on every draw would
     /// wipe glyphs uploaded by an earlier one, because `take_uploads` drains.
@@ -422,6 +426,7 @@ fn text_harness_from(gpu: Gpu, target: Offscreen, atlas: Atlas) -> Option<TextHa
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).ok()?;
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).ok()?;
     let text = TextResources::new(&gpu, &pipelines, texture).ok()?;
+    let materials = MaterialTiles::new(&gpu).ok()?;
     // No chrome: an offscreen target is the terminal surface itself.
     let layout = GridLayout::bare(&atlas, width as f64, height as f64);
     Some(TextHarness {
@@ -430,6 +435,7 @@ fn text_harness_from(gpu: Gpu, target: Offscreen, atlas: Atlas) -> Option<TextHa
         height,
         atlas,
         text,
+        materials,
         layout,
         cleared: false,
         shape_generation: 0,
@@ -3159,7 +3165,7 @@ impl TextHarness {
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_below_text(enc, 0, count, &uniforms);
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, uniforms.time_ms);
-            self.text.encode_shapes(enc, 0, &su);
+            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
             self.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
         });
         self.target.read_bgra8()
@@ -3239,7 +3245,7 @@ impl TextHarness {
             self.text.encode_below_text(enc, 0, count, &uniforms);
             self.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, uniforms.time_ms);
-            self.text.encode_top_shapes(enc, 0, &su);
+            self.text.encode_top_shapes(enc, 0, &su, self.materials.blue_noise());
         });
         self.target.read_bgra8()
     }
@@ -3296,7 +3302,7 @@ impl TextHarness {
         let viewport = self.layout.uniforms().viewport;
         self.target.render(&self.gpu, black(), |enc| {
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, time_ms);
-            self.text.encode_top_shapes(enc, 0, &su);
+            self.text.encode_top_shapes(enc, 0, &su, self.materials.blue_noise());
         });
         self.target.read_bgra8()
     }
@@ -3383,7 +3389,7 @@ fn a_closed_overlay_adds_no_draw_calls() {
     let mut calls = 0;
     h.target.render(&h.gpu, black(), |enc| {
         let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
-        calls = h.text.encode_top_shapes(enc, 0, &su);
+        calls = h.text.encode_top_shapes(enc, 0, &su, h.materials.blue_noise());
     });
     assert_eq!(calls, 0);
     assert_eq!(
@@ -3418,7 +3424,7 @@ impl TextHarness {
         let glyphs = list.glyphs.len();
         self.target.render(&self.gpu, black(), |enc| {
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
-            self.text.encode_shapes(enc, 0, &su);
+            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
             self.text.encode_ui_text(enc, 0, glyphs, &ui);
         });
         self.target.read_bgra8()
@@ -4430,6 +4436,9 @@ fn dump_list(
     w: usize,
     h: usize,
 ) {
+    // Built fresh per dump rather than threaded through every one of this helper's
+    // fourteen callers: these are `#[ignore]`d eyeball dumps, never the hot path.
+    let materials = MaterialTiles::new(gpu).unwrap();
     {
         let cb = gpu.queue.commandBuffer().unwrap();
         let blit = cb.blitCommandEncoder().unwrap();
@@ -4460,7 +4469,7 @@ fn dump_list(
             // 974 ms: the caret is at its peak, the specular sweep is a tenth of the
             // way across, and the indeterminate segment is mid-traverse.
             let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, 974);
-            text.encode_shapes(enc, 0, &su);
+            text.encode_shapes(enc, 0, &su, materials.blue_noise());
             text.encode_ui_text(enc, 0, glyphs, &ui);
         },
     );
@@ -4494,6 +4503,7 @@ fn dump_fuzzy_element() {
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
     let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let materials = MaterialTiles::new(&gpu).unwrap();
     let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
 
     let theme = mt_core::default_theme();
@@ -4550,7 +4560,7 @@ fn dump_fuzzy_element() {
         },
         |enc| {
             let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, 0);
-            text.encode_shapes(enc, 0, &su);
+            text.encode_shapes(enc, 0, &su, materials.blue_noise());
             text.encode_ui_text(enc, 0, glyphs, &ui);
         },
     );
@@ -4630,7 +4640,7 @@ impl TextHarness {
         uniforms.time_ms = time_ms;
         let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, time_ms);
         self.target.render(&self.gpu, black(), |enc| {
-            self.text.encode_shapes(enc, 0, &su);
+            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
         });
         self.target.read_bgra8()
     }
@@ -5166,6 +5176,7 @@ fn dump_frames() {
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
     let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let materials = MaterialTiles::new(&gpu).unwrap();
     let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
     let theme = mt_core::default_theme();
 
@@ -5251,7 +5262,7 @@ fn dump_frames() {
     target.render(&gpu, black(), |enc| {
         let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, SETTLED_MS);
         text.encode_below_text(enc, 0, count, &uniforms);
-        text.encode_shapes(enc, 0, &su);
+        text.encode_shapes(enc, 0, &su, materials.blue_noise());
         text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
     });
 
@@ -5285,6 +5296,7 @@ fn dump_rules() {
     let pipelines = mt_gpu::Pipelines::new(&gpu, DRAWABLE_FORMAT).unwrap();
     let texture = mt_gpu::text::make_atlas_texture_for_test(&gpu, atlas.size()).unwrap();
     let mut text = TextResources::new(&gpu, &pipelines, texture).unwrap();
+    let materials = MaterialTiles::new(&gpu).unwrap();
     let layout = GridLayout::bare(&atlas, DW as f64, DH as f64);
 
     let mut term = Term::new(layout.cols, layout.rows);
@@ -5346,7 +5358,7 @@ fn dump_rules() {
     target.render(&gpu, black(), |enc| {
         let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, SETTLED_MS);
         text.encode_below_text(enc, 0, count, &uniforms);
-        text.encode_shapes(enc, 0, &su);
+        text.encode_shapes(enc, 0, &su, materials.blue_noise());
         text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
     });
 

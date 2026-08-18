@@ -172,6 +172,13 @@ impl MaterialTiles {
             unsafe { enc.setFragmentTexture_atIndex(Some(texture), index) };
         }
     }
+
+    /// The dither tile alone, for callers outside the materials pass — the shape
+    /// pipeline's `ANIM_SOFT_SHADOW` path is the one other consumer §2.6's trick has.
+    /// The other six tiles stay behind [`Self::bind`], private to this pass.
+    pub fn blue_noise(&self) -> &Texture {
+        &self.textures[tiles::BLUE_NOISE]
+    }
 }
 
 /// Per-material static state.

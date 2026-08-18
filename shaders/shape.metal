@@ -26,7 +26,15 @@ struct ShapeInstance {
 struct ShapeUniforms {
     float2 viewport;
     uint   timeMs;
+    /// Blue-noise sample offset, device px into the 64x64 dither tile — see
+    /// `ANIM_SOFT_SHADOW` in `shape_fragment`. Matches `mt-gpu::shape::ShapeUniforms`.
+    float  ditherPhase;
 };
+
+/// Same sampler `substrate.metal`'s materials pass reads the dither tile with —
+/// nearest, so no filtering blurs the noise itself, and repeat, so it tiles across
+/// whatever a shadow's blur radius happens to be.
+constexpr sampler ditherSmp(coord::normalized, address::repeat, filter::nearest);
 
 // Animation kinds, matching `mt-gpu::shape::shape_anim`.
 constant uint ANIM_NONE          = 0u;
@@ -49,6 +57,10 @@ constant uint ANIM_SLIDE         = 10u;
 /// that could only do one of the two would be either a caret that does not blink or a
 /// caret that jumps between characters.
 constant uint ANIM_CARET         = 12u;
+/// A synthetic soft shadow: no hard AA edge, a continuous smoothstep falloff over the
+/// SDF distance instead. Param bits carry the blur radius, device px, 1/16 fixed-point
+/// (matching `mt-gpu::shape::shape_anim::soft_shadow`) — see `shape_fragment`.
+constant uint ANIM_SOFT_SHADOW   = 13u;
 
 /// A flag, not a kind: the gradient runs top-to-bottom instead of left-to-right. It
 /// takes the top bit of the kind byte, leaving 0…127 for kinds.
@@ -226,6 +238,10 @@ struct ShapeOut {
     float4 position [[position]];
     uint   anim;
     uint   timeMs;
+    // `[[flat]]`, unlike everything below it: this one is a per-draw constant, identical
+    // at all four corners, so interpolating it would cost every shape's fragments an
+    // interpolant they cannot use. The `uint`s above are implicitly flat already.
+    float  ditherPhase [[flat]];
     float4 fill;
     float4 grad;
     float4 stroke;
@@ -275,6 +291,7 @@ static inline ShapeOut offscreen() {
     out.position = float4(0.0, 0.0, 2.0, 1.0);
     out.anim = ANIM_NONE;
     out.timeMs = 0u;
+    out.ditherPhase = 0.0;
     out.fill = float4(0.0);
     out.grad = float4(0.0);
     out.stroke = float4(0.0);
@@ -300,12 +317,19 @@ vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
     const float2 corner = float2(float(vid & 1u), float((vid >> 1) & 1u));
     const float2 halfSize = s.size * 0.5;
 
+    // A soft shadow's quad is rasterized `blurPx` larger than its box on every side, so
+    // there is room for the fragment stage's falloff to reach zero. `halfSize` above
+    // stays the true (un-padded) box — it is what the fragment's SDF measures distance
+    // against, so the shadow surrounds exactly the caller's rect, not the padded quad.
+    const bool isSoftShadow = (s.anim & 0x7fu) == ANIM_SOFT_SHADOW;
+    const float blurPx = isSoftShadow ? float((s.anim >> 8) & 0x00ffffffu) / 16.0 : 0.0;
+
     // Everything moves about the shape's own centre: an orbit displaces it, a spin
     // turns the quad around it. Both are vertex-stage, so motion rewrites no buffer.
     // `local` stays *unrotated*, so the distance field still describes an axis-aligned
     // rounded box in the shape's own frame — and `fwidth` still measures screen space,
     // so the anti-aliasing follows the rotation for free.
-    const float2 local = (corner - 0.5) * s.size;
+    const float2 local = (corner - 0.5) * (s.size + blurPx * 2.0);
     const float angle = animAngle(s.anim, U.timeMs);
     const float c = cos(angle);
     const float sn = sin(angle);
@@ -339,13 +363,16 @@ vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
     out.squareCorners = s.squareCorners;
     out.anim = s.anim;
     out.timeMs = U.timeMs;
+    out.ditherPhase = U.ditherPhase;
     return out;
 }
 
-fragment float4 shape_fragment(ShapeOut in [[stage_in]])
+fragment float4 shape_fragment(ShapeOut in [[stage_in]],
+                               texture2d<half> blueNoise [[texture(0)]])
 {
+    const uint kind = in.anim & 0x7fu;
     float d;
-    if ((in.anim & 0x7fu) == ANIM_ARC) {
+    if (kind == ANIM_ARC) {
         // The ring radius is whatever the box allows once the stroke is taken out, so
         // an arc is described entirely by fields the struct already carries.
         const float rb = in.strokeW * 0.5;
@@ -373,10 +400,37 @@ fragment float4 shape_fragment(ShapeOut in [[stage_in]])
     const float sweep = animSweep(in.anim, in.timeMs, x, in.halfSize.x * 2.0);
     const float3 lit = base.rgb + sweep * 0.55;
 
-    const float fillA = base.a * coverage(d);
+    // A soft shadow has no edge of its own: instead of the usual 1px AA ramp, its alpha
+    // fades continuously over its own blur radius (packed into `anim`'s param bits) —
+    // which is what turns the rounded-box SDF already used for corners into a real
+    // falloff instead of a stack of hard-edged rings.
+    float fillA;
+    if (kind == ANIM_SOFT_SHADOW) {
+        const float blur = max(float((in.anim >> 8) & 0x00ffffffu) / 16.0, 1e-4);
+        fillA = base.a * (1.0 - smoothstep(0.0, blur, d));
+        // §2.6's trick, borrowed from `substrate.metal`: the falloff above is smooth but
+        // very low-contrast, and 8 bits is not enough levels to hold it once it is
+        // blended over a dark background — the rounding shows up as rings, no different
+        // in kind from the ones this shape replaced.
+        //
+        // The perturbation rides the **alpha**, not the premultiplied RGB. Two reasons,
+        // and both were visible on screen before this was moved: the shadow's RGB is
+        // black in *linear* space, where ±0.5/255 is worth about 13/255 of sRGB — an
+        // outright brightening rather than a dither (`substrate.metal` applies its own
+        // in sRGB before the linearise, and says so); and RGB reaches the framebuffer at
+        // full weight whatever the alpha, so it also lit the transparent margin outside
+        // the falloff, painting the padded quad as a lighter rectangle. On the alpha it
+        // scales the destination by ~0.2% instead, which is the intended invisible
+        // scatter, and it vanishes where there is no shadow to dither.
+        const float2 bn = (in.position.xy + in.ditherPhase) / 64.0;
+        const float  n  = float(blueNoise.sample(ditherSmp, bn).r) - 0.5;
+        fillA = clamp(fillA + n / 255.0, 0.0, 1.0);
+    } else {
+        fillA = base.a * coverage(d);
+    }
     float4 c = float4(lit * fillA, fillA);
 
-    if (in.strokeW > 0.0 && (in.anim & 0x7fu) != ANIM_ARC) {
+    if (in.strokeW > 0.0 && kind != ANIM_ARC) {
         // Band over d ∈ [−strokeW, 0]: the outer edge on the boundary, the whole width
         // inside the quad.
         // Not `half` — that is a type in MSL.

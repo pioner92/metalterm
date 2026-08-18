@@ -812,8 +812,9 @@ impl TextResources {
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         slot: usize,
         uniforms: &ShapeUniforms,
+        blue_noise: &Texture,
     ) -> u32 {
-        self.encode_shape_ring(&self.shapes, encoder, slot, uniforms)
+        self.encode_shape_ring(&self.shapes, encoder, slot, uniforms, blue_noise)
     }
 
     /// The overlay's geometry — dim, panel, band, every control on the settings screen.
@@ -825,8 +826,9 @@ impl TextResources {
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         slot: usize,
         uniforms: &ShapeUniforms,
+        blue_noise: &Texture,
     ) -> u32 {
-        self.encode_shape_ring(&self.top_shapes, encoder, slot, uniforms)
+        self.encode_shape_ring(&self.top_shapes, encoder, slot, uniforms, blue_noise)
     }
 
     fn encode_shape_ring(
@@ -835,6 +837,7 @@ impl TextResources {
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         slot: usize,
         uniforms: &ShapeUniforms,
+        blue_noise: &Texture,
     ) -> u32 {
         let count = ring.count(slot);
         if count == 0 {
@@ -848,6 +851,9 @@ impl TextResources {
                 size_of::<ShapeUniforms>(),
                 1,
             );
+            // `ANIM_SOFT_SHADOW`'s only texture read — every other shape kind ignores
+            // it, but the pipeline is shared, so the binding has to be there regardless.
+            encoder.setFragmentTexture_atIndex(Some(blue_noise), 0);
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                 MTLPrimitiveType::TriangleStrip,
                 0,
