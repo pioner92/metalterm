@@ -367,10 +367,11 @@ const FIND: &[Item] = &[
 /// every browser and terminal binds and which nothing else in this app can reach — and the
 /// command palette. Ghostty's own View menu carries exactly these.
 ///
-/// `Increase Font Size` shows `⌘=` rather than Ghostty's `⌘+`. That is what the code
-/// actually reads: `font_size_chord` matches `charactersIgnoringModifiers`, which is `"="`
-/// whether or not shift is held, and a badge promising `⌘+` would name a modifier the
-/// match does not require.
+/// The two size chords are badged `⌘+` and `⌘−`, which is what Ghostty's own View menu
+/// shows and what a hand reaches for. Both work either way: `font_size_chord` matches
+/// `charactersIgnoringModifiers`, so the physical `=` key reports `"="` whether or not
+/// shift is held, and `⌘=` grows the font exactly as `⌘+` does. The badge names the one
+/// people type.
 pub const VIEW: &[Item] = &[
     Item {
         title: "Reset Font Size",
@@ -384,7 +385,9 @@ pub const VIEW: &[Item] = &[
     Item {
         title: "Increase Font Size",
         selector: "increaseFontSize:",
-        key: "=",
+        // `+`, not `=`. The claim in `claims_pane_chord` covers both — shifted and not —
+        // so the item is a badge either way and this is the one worth showing.
+        key: "+",
         shift: false,
         option: false,
         control: false,
@@ -920,7 +923,9 @@ mod tests {
     fn the_view_menu_gives_the_font_and_palette_chords_a_home() {
         for (selector, key, shift) in [
             ("resetFontSize:", "0", false),
-            ("increaseFontSize:", "=", false),
+            // `+`, the badge a hand reaches for. `⌘=` grows the font too — the pane
+            // claims both — but the menu shows the one Ghostty shows.
+            ("increaseFontSize:", "+", false),
             ("decreaseFontSize:", "-", false),
             ("toggleCommandPalette:", "p", true),
         ] {

@@ -256,6 +256,16 @@ impl Report {
 /// `performKeyEquivalent:` reads the key code as well as the characters — the arrows carry
 /// no useful character at all — so leaving the code at zero would sweep a chord the app
 /// never sees and call it covered. Anything not listed is reported, never guessed at.
+/// The virtual key code for a key equivalent's character, **by hand**.
+///
+/// **Hand-maintained, and a character it does not know is a `FAIL` rather than a skip** —
+/// the sweeps below have no other way to build an `NSEvent`, so the failure names this
+/// function instead of the chord. That has now happened twice in one session: `R9f-01`
+/// added seven menu chords whose characters were all absent, and changing one badge from
+/// `⌘=` to `⌘+` broke it again a few commits later (`R9f-09`). **Add the character here in
+/// the same change as the chord.** Deriving these from the active layout —
+/// `UCKeyTranslate` over `TISCopyCurrentKeyboardLayoutInputSource` — is what would remove
+/// the table, and the trap with it.
 fn key_code_for(chars: &str) -> Option<u16> {
     Some(match chars {
         "n" => 45,
@@ -281,6 +291,10 @@ fn key_code_for(chars: &str) -> Option<u16> {
         // is the sweep's only way to build an event, so a chord it cannot spell is a
         // chord nothing in `appkit` delivers.
         "g" => 5,
+        // `+` is Shift-`=`, so it is the same physical key. The View menu badges the
+        // chord as `⌘+` because that is what a hand types (`R9f-01`); this is what lets
+        // the sweep build an event for it.
+        "+" => 24,
         "p" => 35,
         "0" => 29,
         "=" => 24,

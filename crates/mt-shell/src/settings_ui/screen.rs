@@ -261,34 +261,133 @@ pub static TABS: &[Tab] = &[
                 "",
                 &[Row::stub(
                     "Keymap",
-                    "base set \u{00b7} everything below stays editable",
-                    Stub::Chips(&["Default", "Vim", "Emacs"], 0),
+                    // Was "everything below stays editable", which nothing below is:
+                    // `R9b-08` parked rebinding past the beta and `R9f-01` bound the
+                    // defaults instead. A tab that promises a control it does not have is
+                    // the thing `settings.rs:29-30` refuses one section up.
+                    "the fixed default set \u{00b7} rebinding is not built yet",
+                    Stub::Chips(&["Default"], 0),
                 )],
             ),
             Group {
-                title: "BINDINGS",
-                note: "click a shortcut to record a new one",
+                title: "SESSION",
+                note: "every one of these fires today \u{b7} recording a new one is not built yet",
                 cards: false,
                 gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
-                    Row::stub("Command palette", "", Stub::Keycap("\u{2318}K")),
+                    Row::stub("Clear screen and scrollback", "", Stub::Keycap("\u{2318}K")),
+                    Row::stub("Command palette", "", Stub::Keycap("\u{21e7}\u{2318}P")),
                     Row::stub("Find in session", "", Stub::Keycap("\u{2318}F")),
-                    Row::stub("Fold / unfold block", "", Stub::Keycap("\u{2318}.")),
-                    Row::stub(
-                        "Approve agent request",
-                        "",
-                        Stub::Keycap("\u{2325}\u{23ce}"),
-                    ),
-                    Row::stub(
-                        "Rewind one checkpoint",
-                        "",
-                        Stub::Keycap("\u{2325}\u{2190}"),
-                    ),
-                    Row::stub("Next / previous tab", "", Stub::Keycap("\u{2303}\u{21e5}")),
-                    Row::stub("Split pane right", "", Stub::Keycap("\u{2318}D")),
-                    Row::stub("Clear scrollback", "", Stub::Keycap("\u{2318}\u{21e7}K")),
+                    Row::stub("Find next", "", Stub::Keycap("\u{2318}G")),
+                    Row::stub("Find previous", "", Stub::Keycap("\u{21e7}\u{2318}G")),
+                    Row::stub("Fold / unfold block", "", Stub::Keycap("\u{2318}\u{23ce}")),
+                    Row::stub("Copy", "", Stub::Keycap("\u{2318}C")),
+                    Row::stub("Paste", "", Stub::Keycap("\u{2318}V")),
+                ],
+            },
+            Group {
+                title: "FONT SIZE",
+                note: "",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                needs_material: false,
+                rows: &[
+                    Row::stub("Increase font size", "", Stub::Keycap("\u{2318}+")),
+                    Row::stub("Decrease font size", "", Stub::Keycap("\u{2318}\u{2212}")),
+                    Row::stub("Reset font size", "", Stub::Keycap("\u{2318}0")),
+                ],
+            },
+            Group {
+                title: "SCROLLING",
+                note: "",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                needs_material: false,
+                rows: &[
+                    Row::stub("Page up", "", Stub::Keycap("\u{21e7}\u{21de}")),
+                    Row::stub("Page down", "", Stub::Keycap("\u{21e7}\u{21df}")),
+                    Row::stub("Page up (Ghostty's)", "", Stub::Keycap("\u{2318}\u{21de}")),
+                    Row::stub("Page down (Ghostty's)", "", Stub::Keycap("\u{2318}\u{21df}")),
+                    Row::stub("Jump to the top", "", Stub::Keycap("\u{2318}\u{21f1}")),
+                    Row::stub("Jump to the bottom", "", Stub::Keycap("\u{2318}\u{21f2}")),
+                    Row::stub("Previous prompt", "", Stub::Keycap("\u{2318}\u{2191}")),
+                    Row::stub("Next prompt", "", Stub::Keycap("\u{2318}\u{2193}")),
+                ],
+            },
+            Group {
+                title: "TABS",
+                note: "",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                needs_material: false,
+                rows: &[
+                    Row::stub("New tab", "", Stub::Keycap("\u{2318}T")),
+                    Row::stub("Next tab", "", Stub::Keycap("\u{21e7}\u{2318}]")),
+                    Row::stub("Previous tab", "", Stub::Keycap("\u{21e7}\u{2318}[")),
+                    Row::stub("Next tab (Warp's)", "", Stub::Keycap("\u{2303}\u{21e5}")),
+                    Row::stub("Previous tab (Warp's)", "", Stub::Keycap("\u{2303}\u{21e7}\u{21e5}")),
+                    Row::stub("Go to tab 1\u{2026}8", "", Stub::Keycap("\u{2318}1\u{2026}8")),
+                    Row::stub("Last tab", "", Stub::Keycap("\u{2318}9")),
+                    Row::stub("Close tab", "", Stub::Keycap("\u{2325}\u{2318}W")),
+                ],
+            },
+            Group {
+                title: "SPLITS",
+                note: "",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                needs_material: false,
+                rows: &[
+                    Row::stub("Split right", "", Stub::Keycap("\u{2318}D")),
+                    Row::stub("Select previous split", "", Stub::Keycap("\u{2318}[")),
+                    Row::stub("Select next split", "", Stub::Keycap("\u{2318}]")),
+                    Row::stub("Select the split to the left", "", Stub::Keycap("\u{2325}\u{2318}\u{2190}")),
+                    Row::stub("Select the split to the right", "", Stub::Keycap("\u{2325}\u{2318}\u{2192}")),
+                    Row::stub("Move the divider left", "", Stub::Keycap("\u{2303}\u{2318}\u{2190}")),
+                    Row::stub("Move the divider right", "", Stub::Keycap("\u{2303}\u{2318}\u{2192}")),
+                    Row::stub("Equalize splits", "", Stub::Keycap("\u{2303}\u{2318}=")),
+                    Row::stub("Zoom the active pane", "", Stub::Keycap("\u{21e7}\u{2318}\u{23ce}")),
+                ],
+            },
+            Group {
+                title: "WINDOW",
+                note: "",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                needs_material: false,
+                rows: &[
+                    Row::stub("New window", "", Stub::Keycap("\u{2318}N")),
+                    Row::stub("Close pane", "", Stub::Keycap("\u{2318}W")),
+                    Row::stub("Close window", "", Stub::Keycap("\u{21e7}\u{2318}W")),
+                    Row::stub("Close all windows", "", Stub::Keycap("\u{2325}\u{21e7}\u{2318}W")),
+                    Row::stub("Minimize", "", Stub::Keycap("\u{2318}M")),
+                    Row::stub("Settings", "", Stub::Keycap("\u{2318},")),
+                    Row::stub("Hide Metalterm", "", Stub::Keycap("\u{2318}H")),
+                    Row::stub("Hide others", "", Stub::Keycap("\u{21e7}\u{2318}H")),
+                    Row::stub("Quit", "", Stub::Keycap("\u{2318}Q")),
+                ],
+            },
+            Group {
+                title: "SENT TO THE SHELL",
+                note: "the line editor's own chords, passed through rather than claimed",
+                cards: false,
+                gutter: false,
+                ruled: true,
+                needs_material: false,
+                rows: &[
+                    Row::stub("Beginning of line", "", Stub::Keycap("\u{2318}\u{2190}")),
+                    Row::stub("End of line", "", Stub::Keycap("\u{2318}\u{2192}")),
+                    Row::stub("Delete to the beginning of line", "", Stub::Keycap("\u{2318}\u{232b}")),
+                    Row::stub("Delete to the end of line", "", Stub::Keycap("\u{2318}\u{2326}")),
+                    Row::stub("One word left", "", Stub::Keycap("\u{2325}\u{2190}")),
+                    Row::stub("One word right", "", Stub::Keycap("\u{2325}\u{2192}")),
                 ],
             },
         ],
@@ -375,6 +474,109 @@ pub static TABS: &[Tab] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a menu item's chord is written on a keycap: macOS's own modifier order,
+    /// `⌃⌥⇧⌘`, then the key.
+    fn keycap_for(item: &crate::menu::Item) -> String {
+        let mut out = String::new();
+        if item.control {
+            out.push('\u{2303}');
+        }
+        if item.option {
+            out.push('\u{2325}');
+        }
+        if item.shift {
+            out.push('\u{21e7}');
+        }
+        out.push('\u{2318}');
+        out.push_str(&match item.key {
+            "\r" => "\u{23ce}".to_owned(),
+            // The two arrow key equivalents are AppKit's private-use codepoints.
+            "\u{f702}" => "\u{2190}".to_owned(),
+            "\u{f703}" => "\u{2192}".to_owned(),
+            // A real minus sign on the keycap, a hyphen in the key equivalent: the first
+            // is typography and the second is the character AppKit matches.
+            "-" => "\u{2212}".to_owned(),
+            other => other.to_uppercase(),
+        });
+        out
+    }
+
+    fn every_menu_item(out: &mut Vec<&'static crate::menu::Item>) {
+        fn walk(items: &'static [crate::menu::Item], out: &mut Vec<&'static crate::menu::Item>) {
+            for item in items {
+                if item.children.is_empty() {
+                    out.push(item);
+                } else {
+                    walk(item.children, out);
+                }
+            }
+        }
+        for menu in [
+            crate::menu::APP,
+            crate::menu::FILE,
+            crate::menu::EDIT,
+            crate::menu::VIEW,
+            crate::menu::WINDOW,
+        ] {
+            walk(menu, out);
+        }
+    }
+
+    fn keycaps_on_the_keys_tab() -> Vec<&'static str> {
+        TABS.iter()
+            .filter(|tab| tab.title == "Keys")
+            .flat_map(|tab| tab.groups.iter())
+            .flat_map(|group| group.rows.iter())
+            .filter_map(|row| match row {
+                Row::Stubbed {
+                    stub: Stub::Keycap(keys),
+                    ..
+                } => Some(*keys),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **The tab may not lie about the keymap, and before `R9f-01` it did** — five of its
+    /// eight rows named a chord the build does not answer, `⌘K` and `⌘⇧K` had the palette
+    /// and the clear swapped, and two named features this terminal does not have.
+    ///
+    /// Every chord the menu bar carries has to appear here, spelled the same way. That is
+    /// the half of the keymap a test can check: the menu is a table, so a chord added
+    /// there without a row here reddens this rather than shipping a tab that is quietly
+    /// one chord short.
+    #[test]
+    fn every_menu_chord_is_listed_on_the_keys_tab() {
+        let mut items = Vec::new();
+        every_menu_item(&mut items);
+        let listed = keycaps_on_the_keys_tab();
+        for item in items.iter().filter(|item| !item.key.is_empty()) {
+            let cap = keycap_for(item);
+            assert!(
+                listed.contains(&cap.as_str()),
+                "`{}` is on the menu as `{cap}` and nowhere on the Keys tab",
+                item.title
+            );
+        }
+    }
+
+    /// The other direction is not a sweep — most of the set lives in `view.rs`'s
+    /// `on_key`, which is arms rather than a table — so what is checked instead is that
+    /// no row is *blank* and no two rows print the same chord. A duplicate here means two
+    /// labels claiming one key, which is how the swapped `⌘K` pair read.
+    #[test]
+    fn no_two_rows_on_the_keys_tab_print_the_same_chord() {
+        let listed = keycaps_on_the_keys_tab();
+        assert!(listed.len() > 40, "the tab lists {} chords", listed.len());
+        for (index, cap) in listed.iter().enumerate() {
+            assert!(!cap.is_empty(), "a row with no chord on it");
+            assert!(
+                !listed[index + 1..].contains(cap),
+                "`{cap}` is printed by two rows"
+            );
+        }
+    }
 
     /// Every setting this build has is on the screen exactly once. `Other` exists so that
     /// stays true without the design having to name them.
