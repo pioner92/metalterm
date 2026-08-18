@@ -204,6 +204,11 @@ impl SettingsDocument {
     /// Marks every row for redisplay — after a `⌘⇧R`, or a reload from `$EDITOR`.
     pub(crate) fn refresh_values(&self) {
         for row in self.ivars().rows.borrow().iter() {
+            // A `Control::Text` row that is mid-edit holds a draft the reset knows nothing
+            // about, and that draft is written back on the next blur. Re-reading it here
+            // is what stops `⌘⇧R` looking as though it had been ignored on the one row the
+            // user happens to have focus in.
+            row.reload_draft();
             row.setNeedsDisplay(true);
         }
         if let Some(cards) = self.ivars().cards.borrow().as_ref() {
