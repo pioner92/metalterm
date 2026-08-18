@@ -6030,13 +6030,11 @@ fn b2_a_wide_character_takes_two_columns_on_every_engine_that_can_say_so() {
 /// witnessed here* rather than agreeing. rio, wezterm and qwertty can all answer.
 #[test]
 fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
-    let marks = |bytes: &[u8]| Lineages {
-        mt: trimmed(&our_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
-        rio: trimmed(&rio_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
-        wez: trimmed(&wez_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
-        qw: trimmed(&qw_rows(bytes, SWEEP_COLS, SWEEP_ROWS)),
-        gh: None,
-    };
+    // **R4e:** was a `Lineages` with `gh: None` set by hand at this call site. It is now the
+    // registry's `panel_rows(_, blind_to_marks = true)`, which says *why* the reader is not
+    // counted — `Seen::Blind`, a present reader that cannot express the axis — and is checked
+    // against the measured pin by `the_registrys_blind_declaration_agrees_with_the_measured_pin`.
+    let marks = |bytes: &[u8]| panel_rows(bytes, true);
     for (name, bytes) in [
         ("acute on a letter", "e\u{301}X"),
         ("diaeresis on a letter", "u\u{308}X"),
@@ -6048,11 +6046,13 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
         ("a mark behind a deferred wrap", &("a".repeat(SWEEP_COLS as usize) + "\u{301}")),
     ] {
         let seen = marks(bytes.as_bytes());
-        println!("B3 {name}: mt {:?} · rio {:?} · wez {:?} · qw {:?}", seen.mt[0], seen.rio[0], seen.wez[0], seen.qw[0]);
-        assert!(
-            !seen.ours_alone(Surface::Text),
-            "B3 {name}: every witness agrees against us — {:?}",
-            seen.mt[0]
+        seen.report(&format!("B3 {name}"));
+        seen.assert_a_verdict_is_possible(Surface::Text, &format!("B3 {name}"));
+        assert_ne!(
+            seen.ours_alone(Surface::Text),
+            Some(true),
+            "B3 {name}: every witnessing lineage agrees against us — {:?}",
+            seen.mt
         );
     }
 
@@ -6070,15 +6070,12 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     // before it calls a cell empty (`screen.rs`, the `!cell.occupies_row() && marks[0] ==
     // '\0'` test), so we answer what all three witnesses answer.
     let on_a_space = marks(" \u{301}X".as_bytes());
-    println!(
-        "B3/R4c-02 a mark on a plain space: mt {:?} · rio {:?} · wez {:?} · qw {:?}",
-        on_a_space.mt[0], on_a_space.rio[0], on_a_space.wez[0], on_a_space.qw[0]
-    );
-    assert_eq!(on_a_space.mt[0], " \u{301}X", "the mark on a plain space is being dropped again — R4c-02 has regressed");
+    on_a_space.report("B3/R4c-02 a mark on a plain space");
+    assert_eq!(on_a_space.mt.answer("mt")[0], " \u{301}X", "the mark on a plain space is being dropped again — R4c-02 has regressed");
     for (name, rows) in [("rio", &on_a_space.rio), ("wez", &on_a_space.wez), ("qw", &on_a_space.qw)] {
-        assert_eq!(rows[0], " \u{301}X", "{name} no longer keeps a mark on a space");
+        assert_eq!(rows.answer(name)[0], " \u{301}X", "{name} no longer keeps a mark on a space");
     }
-    assert!(!on_a_space.ours_alone(Surface::Text), "we are alone on the mark-on-a-space case again — R4c-02 has regressed");
+    assert_ne!(on_a_space.ours_alone(Surface::Text), Some(true), "we are alone on the mark-on-a-space case again — R4c-02 has regressed");
 
     // **The row-shape control.** A space with no mark is still a space on every lineage — this
     // pins the reading, not the predicate. The claim that the *predicate* was not widened into
@@ -6087,9 +6084,9 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     // be, in `mt-core`'s own `a_marked_trailing_space_does_not_extend_the_line` and by this
     // fix's injection leaving `mt-core --lib` unmoved.
     let plain = marks("  X".as_bytes());
-    println!("B3/R4c-02 negative control — two plain spaces: mt {:?}", plain.mt[0]);
-    assert_eq!(plain.mt[0], "  X", "an unmarked space became content — the fix was widened");
-    assert!(plain.unanimous(Surface::Text), "the lineages disagree about a plain space");
+    println!("B3/R4c-02 negative control — two plain spaces: mt {:?}", plain.mt.answer("mt")[0]);
+    assert_eq!(plain.mt.answer("mt")[0], "  X", "an unmarked space became content — the fix was widened");
+    assert_eq!(plain.unanimous(Surface::Text), Some(true), "the lineages disagree about a plain space");
 
     // **And what the file's existing rule would have said about `R4c-02`.** `Four` carries the
     // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answered
@@ -6106,7 +6103,7 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
              hand-set `gh: None` above should be revisited"
         );
         println!(
-            "B3/R4c-02 the same bytes, two rules: Four::ours_alone = {} · Lineages::ours_alone(Text) = {}",
+            "B3/R4c-02 the same bytes, two rules: Four::ours_alone = {} · Panel::ours_alone(Text) = {:?}",
             as_four.ours_alone(),
             on_a_space.ours_alone(Surface::Text)
         );
@@ -6238,6 +6235,30 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
             full.ours_alone()
         );
     }
+
+    // **R4e — what the registry answers on the same bytes, and why this test was extended
+    // rather than inverted.** `Four` is unchanged and everything above still holds: it is the
+    // measurement of the hole, and it stays true at `Four`'s other call sites. What changed is
+    // that this axis's *verdict* no longer comes from `Four`. `Panel` is told libghostty's row
+    // reader is `Blind` here — a declaration checked against a measured pin — excludes it
+    // instead of letting its answer break the equality, and convicts on three lineages.
+    //
+    // The whole of `R4c-03` is the last assertion: the same number with the feature and
+    // without it. The flag no longer decides.
+    let registry = panel_rows(bytes, true);
+    registry.report("B4/R4c-03 the same bytes through the reader registry");
+    assert_eq!(
+        registry.live_lineages(Surface::Text),
+        3,
+        "the mark axis should witness on three lineages — {:?}",
+        registry.witnessing_lineages(Surface::Text)
+    );
+    assert_eq!(
+        registry.ours_alone(Surface::Text),
+        Some(true),
+        "the registry must reach the conviction `Four` withholds, and reach it identically \
+         with `--features ghostty` and without it"
+    );
 }
 
 /// **B6 — variation selectors.** Pass 1: `PARTIAL`, *"VS is width 0 so it is stored as a mark,
@@ -8025,6 +8046,502 @@ fn probe_the_paste_encoders() {
                 show(&wez_paste(modes, text)),
                 gh_paste(text, bracketed).as_deref().map(show)
             );
+        }
+    }
+}
+
+// ============================== the reader registry — R4b-05, R4c-03, R4d-03 ===
+//
+// Session **R4e**. Three rows, one design, as all three of their "what done means" fields
+// require: `R4b-05` wants a comparison with too few live witnesses to be **loud**, `R4c-03`
+// wants a reader that cannot see an axis to be **absent from it**, and `R4d-03` wants **our
+// own** reader answering a constant to be an error in its own right. Two half-answers would
+// be the drift `REMEDIATION.md` opens with.
+//
+// Appended past the end for the reason R4c's and R4d's sections state: Rust items are
+// order-independent, so the apparatus can live here and be used 2 000 lines above it without
+// shifting a single anchor on the way.
+
+/// One reader's reading of one axis, and the **three distinct reasons** a reader that is in
+/// the room can still witness nothing.
+///
+/// This is [`Bit`] generalised over `T`, with its `Unmodelled` split in two — and that split
+/// is the whole of `R4c-03`. `Three`, `Four` and `Lineages` all spell "no reading" as
+/// `gh: None`, and that one spelling covers two different facts: a reader that **does not
+/// exist** (the crate was built without `--features ghostty`) and a reader that exists, runs,
+/// and **cannot express the axis**. They need different repairs — one is a build flag, the
+/// other is a binding — and only the first is a capability fact about the *engine*.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Seen<T> {
+    /// The reader answered.
+    Is(T),
+    /// **No reader here at all.** Built without the feature, or this axis has no binding for
+    /// this engine. What `Option::None` means in the three older containers.
+    Absent,
+    /// **A reader is present and running, and cannot express this axis** — `R4c-03`.
+    /// `gh_rows` builds a row from `cell.codepoint()`, so no combining mark can survive it
+    /// however well libghostty stores one. Not the engine's limit: the binding's. Declared
+    /// per axis, and checked against a measured [`Seen::Pinned`] by
+    /// `the_registrys_blind_declaration_agrees_with_the_measured_pin`.
+    Blind,
+    /// **The reader answered, and answered the same thing on two probe inputs that must
+    /// differ** — `R4b-05`'s harder case, `R4d-03`'s detector, and `Bit::Pinned` for any `T`.
+    /// A constant is not a reading, and this is the only one of the four states that can be
+    /// *measured* rather than declared.
+    Pinned,
+}
+
+/// The five readers of one axis, each carrying **why** it is or is not witnessing.
+///
+/// `Lineages` counts witnesses by lineage; `ModeBits` filters non-witnesses out and refuses to
+/// speak below two of them. This is the two put together and made generic, so one guard serves
+/// a grid axis, a cursor axis, a mode bit — and an axis with no oracle at all, which is nine of
+/// R4e's eighteen rows.
+///
+/// **Which guard each call site needs.** `R4b-05`'s field asks for this to be said rather than
+/// left to be inferred:
+///
+/// | call site | needs | why |
+/// | --- | --- | --- |
+/// | `report_sweep`, `report_lineage_sweep`, `report_cursor_sweep`, `oracle.rs`'s random-op sweeps | the **lineage count** and the **blind list** | one input per case, so no pin can be computed there — a sweep can only ever ask "were there two live lineages?" and "is this reader able to see the axis?" |
+/// | every aimed probe with an `h`/`l`, set/reset or before/after pair (`mode_axis`, `c10`–`c12`, `h1`–`h8`, `f4`) | **all three** | the pair is exactly what a pin needs, and it costs one extra read |
+/// | the mark axes (B3, B4) and any axis with a declared blind reader | the **blind list**, first | without it the lineage count is wrong before it is consulted |
+/// | the nine MT-only rows (M10, M12, O6, O7, P5–P7, R3, R4) | the **pin, alone** | there is no witness set to count; `R4d-03`'s detector is the only one of the three that still applies, and it is why that row is separable from the other two |
+///
+/// **What this does not do.** `Three` and `Four` are unchanged and still conflate `Absent` with
+/// `Blind` at their remaining call sites. Converting ~100 assertions was outside this session's
+/// budget and would have put existing evidence at risk for no new measurement; the axes where
+/// the conflation was *measured* to change a verdict — the mark axes, `R4c-03` — are converted,
+/// and the rest is named here rather than left to be discovered.
+struct Panel<T> {
+    mt: Seen<T>,
+    /// Counted only on [`Surface::Text`], the rule `Lineages` already states: on a parser axis
+    /// rio's agreement is our own vte agreeing with itself.
+    rio: Seen<T>,
+    wez: Seen<T>,
+    qw: Seen<T>,
+    gh: Seen<T>,
+}
+
+impl<T: PartialEq + std::fmt::Debug> Panel<T> {
+    fn report(&self, label: &str) {
+        println!(
+            "{label}\n  mt   {:?}\n  rio  {:?}  (a witness only on the text layer)\n  wez  {:?}\n  qw   {:?}\n  gh   {:?}",
+            self.mt, self.rio, self.wez, self.qw, self.gh
+        );
+    }
+
+    /// The ghostty lineage's vote: one entry when its two readers agree or only one answers,
+    /// **both** when they answer and disagree. `Lineages::ghostty_family`'s rule, for the same
+    /// reason — a split lineage cannot support a consensus.
+    fn ghostty_family(&self) -> Vec<&T> {
+        match (&self.qw, &self.gh) {
+            (Seen::Is(a), Seen::Is(b)) if a != b => vec![a, b],
+            (Seen::Is(a), _) => vec![a],
+            (_, Seen::Is(b)) => vec![b],
+            _ => vec![],
+        }
+    }
+
+    /// Every witness **reading** on this surface — the readers that answered, in lineage order.
+    /// A `Blind`, `Absent` or `Pinned` reader contributes nothing, which is the difference
+    /// between this and `Three::witnesses`.
+    fn witnesses(&self, surface: Surface) -> Vec<&T> {
+        let mut w = Vec::new();
+        if surface == Surface::Text {
+            if let Seen::Is(v) = &self.rio {
+                w.push(v);
+            }
+        }
+        if let Seen::Is(v) = &self.wez {
+            w.push(v);
+        }
+        w.extend(self.ghostty_family());
+        w
+    }
+
+    /// How many **independent lineages** are actually witnessing. `qwertty` and `libghostty`
+    /// are one architecture and vote once (`MATRIX:28-37`); a family that answers two
+    /// different things votes **zero**, because it cannot support a consensus.
+    ///
+    /// Distinct from `Three::live_witnesses`, which counts readers *present* and is right for
+    /// what `d10_the_fourth_witness_…` uses it for. This counts readers *answering*, by
+    /// lineage. The two numbers differ exactly where `R4b-05` and `R4c-03` live.
+    fn live_lineages(&self, surface: Surface) -> usize {
+        let answering = |s: &Seen<T>| matches!(s, Seen::Is(_));
+        usize::from(surface == Surface::Text && answering(&self.rio))
+            + usize::from(answering(&self.wez))
+            + usize::from(self.ghostty_family().len() == 1)
+    }
+
+    /// The lineages that are witnessing, named — so a row's own assertion message can say
+    /// which, rather than leaving it in a comment.
+    fn witnessing_lineages(&self, surface: Surface) -> Vec<&'static str> {
+        let answering = |s: &Seen<T>| matches!(s, Seen::Is(_));
+        let mut out = Vec::new();
+        if surface == Surface::Text && answering(&self.rio) {
+            out.push("rio");
+        }
+        if answering(&self.wez) {
+            out.push("wez");
+        }
+        if self.ghostty_family().len() == 1 {
+            out.push("ghostty");
+        }
+        out
+    }
+}
+
+impl<T: PartialEq + std::fmt::Debug> Panel<T> {
+    /// The consensus rule, restricted to the lineages that are actually witnessing, and
+    /// **refusing to speak below two of them** — `R4b-05`. `None` is "no verdict can form
+    /// here", and a caller that reads it as acquittal has made the mistake the row records.
+    ///
+    /// It also returns `None` when **our own** slot is not answering: a verdict about a
+    /// subject whose reader is pinned is a verdict about the instrument. That is R4d's
+    /// measurement reproduced generically — `ours_alone` went `None` on `?66` and `?2026`
+    /// while the `mt` slot read `Pinned`, and what reddens is
+    /// [`Panel::assert_our_reader_is_not_stuck`], not this.
+    fn ours_alone(&self, surface: Surface) -> Option<bool> {
+        let ours = match &self.mt {
+            Seen::Is(v) => v,
+            _ => return None,
+        };
+        if self.live_lineages(surface) < 2 {
+            return None;
+        }
+        let w = self.witnesses(surface);
+        let first = *w.first()?;
+        Some(w.iter().all(|x| *x == first) && ours != first)
+    }
+
+    /// Everything that is witnessing agrees, us included. Same refusal below two lineages.
+    fn unanimous(&self, surface: Surface) -> Option<bool> {
+        let ours = match &self.mt {
+            Seen::Is(v) => v,
+            _ => return None,
+        };
+        if self.live_lineages(surface) < 2 {
+            return None;
+        }
+        let w = self.witnesses(surface);
+        let first = *w.first()?;
+        Some(w.iter().all(|x| *x == first) && ours == first)
+    }
+
+    /// **`R4d-03` — the detector that needs no witness at all.** Our own reader answering the
+    /// same thing on two probe inputs that must differ means the code under test is not
+    /// reading the input; that is visible in the subject's own answer, at three witnesses, at
+    /// one, and at none.
+    ///
+    /// Asserted first and separately wherever it is used, so the `failures:` block names the
+    /// cause rather than whichever downstream equality happened to be checked first.
+    fn assert_our_reader_is_not_stuck(&self, row: &str) {
+        assert_ne!(
+            self.mt,
+            Seen::Pinned,
+            "{row}: OUR OWN reader answered the same thing on both probe inputs — the code \
+             under test is not reading them. No witness is involved in noticing this"
+        );
+    }
+
+    /// **`R4b-05` — the guard that makes a degraded comparison loud.** A comparison over an
+    /// axis with fewer than two witnessing lineages must say so rather than pass quietly.
+    ///
+    /// The message names every reader and why it is not counted, because the three causes have
+    /// three different repairs: `Absent` wants a build flag or a binding, `Blind` wants a
+    /// richer reader, `Pinned` wants an engine that models the axis.
+    fn assert_a_verdict_is_possible(&self, surface: Surface, row: &str) {
+        let n = self.live_lineages(surface);
+        assert!(
+            n >= 2,
+            "{row}: only {n} witnessing lineage(s) on the {surface:?} surface — {:?}. A \
+             comparison here cannot convict however wrong we are, and a quiet pass is \
+             indistinguishable from agreement (`R4b-05`). readers: mt {:?} · rio {:?} · \
+             wez {:?} · qw {:?} · gh {:?}",
+            self.witnessing_lineages(surface),
+            self.mt,
+            self.rio,
+            self.wez,
+            self.qw,
+            self.gh
+        );
+    }
+}
+
+/// Read one axis on **two probe inputs whose answers must differ**, and mark every reader
+/// whose answer did not move as [`Seen::Pinned`] — ours included.
+///
+/// `mode_axis_spelled`'s pin pass, lifted off `Bit` and off modes. That pass is what turned
+/// `?2026` from "two modelling lineages" into one, and its useful half turned out to be the
+/// `mt` slot: a dead setter is visible in **our own** answer not moving, with no oracle in the
+/// room at all.
+fn pinned_pair<T: PartialEq + Clone>(a: Panel<T>, b: Panel<T>) -> (Panel<T>, Panel<T>) {
+    let pin = |x: &Seen<T>, y: &Seen<T>| -> Seen<T> {
+        match (x, y) {
+            (Seen::Is(p), Seen::Is(q)) if p == q => Seen::Pinned,
+            _ => x.clone(),
+        }
+    };
+    let one = Panel {
+        mt: pin(&a.mt, &b.mt),
+        rio: pin(&a.rio, &b.rio),
+        wez: pin(&a.wez, &b.wez),
+        qw: pin(&a.qw, &b.qw),
+        gh: pin(&a.gh, &b.gh),
+    };
+    let two = Panel {
+        mt: pin(&b.mt, &a.mt),
+        rio: pin(&b.rio, &a.rio),
+        wez: pin(&b.wez, &a.wez),
+        qw: pin(&b.qw, &a.qw),
+        gh: pin(&b.gh, &a.gh),
+    };
+    (one, two)
+}
+
+/// The grid axis as a `Panel`, with the blind readers **declared** rather than hand-set to
+/// `None` at each call site. `blind_to_marks` is `R4c-03`'s registry entry: the one axis in
+/// this file where a present, running reader cannot express the question.
+fn panel_rows(bytes: &[u8], blind_to_marks: bool) -> Panel<Vec<String>> {
+    let gh = match gh_rows(bytes, SWEEP_COLS, SWEEP_ROWS) {
+        None => Seen::Absent,
+        Some(_) if blind_to_marks => Seen::Blind,
+        Some(r) => Seen::Is(trimmed(&r)),
+    };
+    Panel {
+        mt: Seen::Is(trimmed(&our_rows(bytes, SWEEP_COLS, SWEEP_ROWS))),
+        rio: Seen::Is(trimmed(&rio_rows(bytes, SWEEP_COLS, SWEEP_ROWS))),
+        wez: Seen::Is(trimmed(&wez_rows(bytes, SWEEP_COLS, SWEEP_ROWS))),
+        qw: Seen::Is(trimmed(&qw_rows(bytes, SWEEP_COLS, SWEEP_ROWS))),
+        gh,
+    }
+}
+
+/// One mode read as a `Panel<bool>`, from the same five readings `mode_bits` takes.
+///
+/// **This is the bridge that keeps the two rules from being two counters.** `ModeBits` is the
+/// narrow, `Bit`-shaped instance R4d built and ten H rows already rest on; `Panel` is the
+/// general one. `the_general_registry_agrees_with_the_narrow_one_on_the_axis_it_was_built_for`
+/// asserts they answer the same thing on `?2026`, which is the case `ModeBits` exists for.
+fn panel_of_mode(m: &ModeRef, setup: &[u8]) -> Panel<bool> {
+    let seen = |b: Bit| match b {
+        Bit::Is(v) => Seen::Is(v),
+        // `Unmodelled` is the engine having no such mode: no reader for this axis on this
+        // engine, which is `Absent`. `Pinned` carries across unchanged.
+        Bit::Unmodelled => Seen::Absent,
+        Bit::Pinned => Seen::Pinned,
+    };
+    let bits = mode_bits(m, setup);
+    Panel {
+        mt: seen(bits.mt),
+        rio: seen(bits.rio),
+        wez: seen(bits.wez),
+        qw: seen(bits.qw),
+        gh: bits.gh.map_or(Seen::Absent, seen),
+    }
+}
+
+// ------------------------------------ positive controls, the reader registry ---
+// METHOD §6. The registry is a new *rule*, not only a new reader, so a control has to show it
+// can reach every one of its four states and **both** of its verdicts on live bytes. A guard
+// stuck at "loud" is exactly as useless as one stuck at "quiet", and each state below is taken
+// on a case whose cause is established elsewhere in this repository, so the control cannot
+// drift with the code under test.
+
+/// All four [`Seen`] states, each from a different, independently established cause.
+#[test]
+fn control_the_reader_registry_reaches_all_four_of_its_states() {
+    // `Is` — three engines answer the mark axis. Established by `b3_…` and `b4_…`.
+    let marks = panel_rows("e\u{300}\u{301}\u{302}\u{303}X".as_bytes(), true);
+    marks.report("control: the mark axis, ghostty declared blind");
+    assert!(matches!(marks.rio, Seen::Is(_)), "rio stopped answering the mark axis");
+    assert!(matches!(marks.wez, Seen::Is(_)), "wezterm stopped answering the mark axis");
+    assert!(matches!(marks.qw, Seen::Is(_)), "qwertty stopped answering the mark axis");
+
+    // `Blind` with the feature, `Absent` without — and the container must not confuse them.
+    // Cause: `control_the_ghostty_row_reader_cannot_see_a_combining_mark`.
+    #[cfg(feature = "ghostty")]
+    assert_eq!(marks.gh, Seen::Blind, "the mark axis must declare libghostty's row reader blind");
+    #[cfg(not(feature = "ghostty"))]
+    assert_eq!(marks.gh, Seen::Absent, "without the feature there is no ghostty reader at all");
+
+    // `Absent` — rio has no `?2026` bit in its mode word at all. Cause:
+    // `control_the_mode_bit_reader_says_unmodelled_only_where_the_engine_says_so`.
+    let (sync_h, sync_l) =
+        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    sync_h.report("control: ?2026 after h, after the pin pass");
+    assert_eq!(sync_h.rio, Seen::Absent, "rio has grown a ?2026 bit — this control's premise moved");
+
+    // `Pinned` — wezterm answers `?2026` from a hard-coded `false`, so its reply does not move
+    // between `h` and `l`. **Measured here by this container's own pin pass**, not inherited
+    // from `mode_axis_spelled`: `panel_of_mode` reads `mode_bits`, which does no pinning.
+    assert_eq!(
+        sync_h.wez,
+        Seen::Pinned,
+        "wezterm's ?2026 answer moved between h and l — it used to be a constant, and if it is \
+         one no longer this control and `R4d`'s `Bit::Pinned` both need re-grading"
+    );
+    assert_eq!(sync_l.wez, Seen::Pinned, "the pin must mark both readings, not only the first");
+
+    // And our own slot is *not* pinned on the same axis, or "pinned" would just mean "this
+    // probe does not move anything" and the detector would convict every row it touched.
+    assert_eq!(sync_h.mt, Seen::Is(true), "our ?2026 bit does not follow `h`");
+    assert_eq!(sync_l.mt, Seen::Is(false), "our ?2026 bit does not follow `l`");
+    sync_h.assert_our_reader_is_not_stuck("control ?2026");
+}
+
+/// The guard says **both** things: it refuses a verdict where too few lineages are witnessing,
+/// and it produces one where enough are. A rule that only ever declines is `0 vs 0` one layer
+/// out — METHOD §6.
+#[test]
+fn control_the_registry_guard_is_loud_below_two_lineages_and_quiet_above() {
+    // Quiet: the mark axis past our cap. rio, wezterm and the ghostty family all carry a
+    // fourth mark; ghostty's *row reader* is blind and is excluded rather than counted, so
+    // three lineages are witnessing and the conviction forms. This is `R4c-03` closed: the
+    // answer no longer depends on a build flag.
+    let past_cap = panel_rows("e\u{300}\u{301}\u{302}\u{303}X".as_bytes(), true);
+    assert_eq!(
+        past_cap.live_lineages(Surface::Text),
+        3,
+        "the mark axis should have three witnessing lineages — {:?}",
+        past_cap.witnessing_lineages(Surface::Text)
+    );
+    past_cap.assert_a_verdict_is_possible(Surface::Text, "control mark cap");
+    assert_eq!(
+        past_cap.ours_alone(Surface::Text),
+        Some(true),
+        "past the three-mark cap every witnessing lineage carries a fourth mark and we do not \
+         — the rule must convict, and it must do so with or without `--features ghostty`"
+    );
+
+    // Loud: `?2026` after the pin pass. rio has no such bit, wezterm's answer is a constant,
+    // and the ghostty family is all that is left — one lineage, no verdict.
+    let (sync_h, _) =
+        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    assert_eq!(
+        sync_h.live_lineages(Surface::Text),
+        1,
+        "?2026 is witnessed by exactly one lineage — {:?}",
+        sync_h.witnessing_lineages(Surface::Text)
+    );
+    assert_eq!(
+        sync_h.ours_alone(Surface::Text),
+        None,
+        "with one witnessing lineage the rule must decline, not return a quiet `false` — a \
+         quiet `false` reads as an acquittal and is `R4b-05`'s failure exactly"
+    );
+    assert_eq!(sync_h.unanimous(Surface::Text), None, "unanimity must decline for the same reason");
+}
+
+/// The other half of the same control: the guard **panics** rather than passing. Asserting
+/// that `ours_alone` returns `None` proves the rule declines; only this proves a caller who
+/// forgets to check is stopped.
+#[test]
+#[should_panic(expected = "only 1 witnessing lineage(s)")]
+fn control_the_registry_guard_actually_stops_a_caller_that_does_not_check() {
+    let (sync_h, _) =
+        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    sync_h.assert_a_verdict_is_possible(Surface::Text, "control ?2026");
+}
+
+/// The subject-side detector reddens on a subject that is not moving — `R4d-03`, generically.
+///
+/// The stuck subject is **constructed rather than injected**, and that is deliberate: R4d
+/// measured the real thing with `66 => {}` over `term.rs:2257` and `2026 => {}` over `:2270`,
+/// and a control that needed a production edit to run could not live in the suite. What this
+/// asserts is that the detector fires on the shape that injection produces, and that it does
+/// **not** fire on the same axis when the setter works.
+#[test]
+fn control_the_subject_side_pin_fires_on_a_stuck_reader_and_not_on_a_live_one() {
+    let live = panel_of_mode(&M_PASTE, b"\x1b[?2004h");
+    let (live_h, _) =
+        pinned_pair(panel_of_mode(&M_PASTE, b"\x1b[?2004h"), panel_of_mode(&M_PASTE, b"\x1b[?2004l"));
+    assert_eq!(live.mt, Seen::Is(true), "our ?2004 bit does not follow `h`");
+    assert_eq!(live_h.mt, Seen::Is(true), "a working setter must survive the pin pass unmarked");
+    live_h.assert_our_reader_is_not_stuck("control ?2004 live");
+
+    // The same axis with our own answer frozen — what a dead setter looks like from here.
+    let frozen = pinned_pair(
+        Panel { mt: Seen::Is(false), ..panel_of_mode(&M_PASTE, b"\x1b[?2004h") },
+        Panel { mt: Seen::Is(false), ..panel_of_mode(&M_PASTE, b"\x1b[?2004l") },
+    )
+    .0;
+    assert_eq!(frozen.mt, Seen::Pinned, "the pin pass did not mark a frozen subject reader");
+    assert_eq!(
+        frozen.ours_alone(Surface::Text),
+        None,
+        "a verdict about a subject whose own reader is pinned is a verdict about the instrument"
+    );
+}
+
+/// **One rule, not two counters.** `ModeBits` is the narrow, `Bit`-shaped instance R4d built,
+/// and ten H rows already rest on it; `Panel` is the general one this session added. If the
+/// two disagreed anywhere, the file would carry two answers to `R4b-05` and the next session
+/// would have to find out which. So they are asserted equal on the axis `ModeBits` was built
+/// for — `?2026`, the case that produced `Bit::Pinned` in the first place.
+#[test]
+fn the_general_registry_agrees_with_the_narrow_one_on_the_axis_it_was_built_for() {
+    let narrow = mode_axis(&M_SYNC);
+    let (general, _) =
+        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    assert_eq!(
+        narrow.after_h.modelling_lineages(),
+        general.live_lineages(Surface::Text),
+        "the two lineage counters disagree — narrow {:?} · general {:?}",
+        narrow.after_h.witnessing_lineages(),
+        general.witnessing_lineages(Surface::Text)
+    );
+    assert_eq!(
+        narrow.after_h.ours_alone(),
+        general.ours_alone(Surface::Text),
+        "the two consensus rules disagree on the axis the narrow one was built for"
+    );
+    // And the pin agrees about *who* is pinned, which is the half a lineage count would hide.
+    assert_eq!(narrow.after_h.wez, Bit::Pinned, "the narrow rule stopped pinning wezterm's ?2026");
+    assert_eq!(general.wez, Seen::Pinned, "the general rule stopped pinning wezterm's ?2026");
+}
+
+/// **`Blind` is a declaration; `Pinned` is a measurement — and on the one axis where both are
+/// available they must agree.** Without this, `blind_to_marks` is an assertion this file makes
+/// about a reader rather than a fact about it, and the day `gh_rows` learns to read a mark the
+/// declaration would keep the reader excluded for no reason.
+#[cfg(feature = "ghostty")]
+#[test]
+fn the_registrys_blind_declaration_agrees_with_the_measured_pin() {
+    // Two inputs that differ **only** in which combining mark is applied. Any reader that can
+    // express a mark answers differently; `gh_rows` answers "eX" both times.
+    let (one, _) = pinned_pair(
+        panel_rows("e\u{301}X".as_bytes(), false),
+        panel_rows("e\u{302}X".as_bytes(), false),
+    );
+    one.report("the blind declaration, measured: two inputs differing only in the mark");
+    assert_eq!(
+        one.gh,
+        Seen::Pinned,
+        "libghostty's row reader now answers differently for two different marks — it is no \
+         longer blind to this axis, `R4c-03` is closed, and `panel_rows(_, true)` must go"
+    );
+    // The readers that are not blind all moved, or "pinned" would mean "this probe does not
+    // distinguish anything" rather than "this reader cannot see the axis".
+    for (who, slot) in [("mt", &one.mt), ("rio", &one.rio), ("wez", &one.wez), ("qw", &one.qw)] {
+        assert!(
+            matches!(slot, Seen::Is(_)),
+            "{who} did not distinguish two different combining marks — the probe, not the reader"
+        );
+    }
+}
+
+impl<T: std::fmt::Debug> Seen<T> {
+    /// The reading, for the slots a test has already established do answer.
+    ///
+    /// Panics with the slot's actual state rather than returning a default: a probe reaching
+    /// for an answer a reader did not give has had its premise move, and a silent default is
+    /// METHOD §6's `0 vs 0` — a reader that sees nothing, reported as agreement.
+    fn answer(&self, who: &str) -> &T {
+        match self {
+            Seen::Is(v) => v,
+            other => panic!("{who} is not answering this axis: {other:?}"),
         }
     }
 }
