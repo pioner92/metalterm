@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadOnly, Message, define_class, msg_send};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
@@ -15,7 +15,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use mt_gpu::{DRAWABLE_FORMAT, GpuContext, Renderer};
 
-use crate::view::{TerminalView, guard_with};
+use crate::view::{TerminalView, guard, guard_with};
 
 /// Default window size. The handoff's prototype frame is 1240×772 (README, "The two
 /// surfaces"); in the real app this is just the initial size of a normal resizable
@@ -50,7 +50,48 @@ define_class!(
             guard_with("applicationShouldTerminateAfterLastWindowClosed:", true, || true)
         }
     }
+
+    impl AppDelegate {
+        /// Starts Sparkle's background schedule, off the launch path. See
+        /// [`schedule_updater_start`] for why it is not called inline.
+        #[unsafe(method(startUpdater))]
+        fn start_updater(&self) {
+            guard("startUpdater", || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                crate::updater::start(mtm);
+            });
+        }
+    }
 );
+
+/// Arms the updater's background schedule to start once the terminal is on screen.
+///
+/// `updater::start` reaches `NSBundle::load` for `Sparkle.framework`, and a `dlopen` of a
+/// whole framework is not something the first frame should wait behind: measured at ~5 ms,
+/// entirely before the window existed. The schedule itself does not care when it begins —
+/// only that it begins without the user opening a menu — so it begins after the first
+/// frames instead of before the first window.
+///
+/// The delayed selector is the same mechanism `TerminalView`'s model pump uses. It is
+/// registered before `app.run()` and fires once the run loop is turning.
+fn schedule_updater_start(mtm: MainThreadMarker) {
+    let Some(delegate) = DELEGATE.with_borrow(|slot| slot.clone()) else {
+        // No delegate means `install_delegate` has not run; start inline rather than
+        // silently dropping the schedule.
+        crate::updater::start(mtm);
+        return;
+    };
+    unsafe {
+        let _: () = msg_send![
+            &*delegate,
+            performSelector: sel!(startUpdater),
+            withObject: std::ptr::null::<AnyObject>(),
+            afterDelay: 1.0f64,
+        ];
+    }
+}
 
 thread_local! {
     /// The app delegate. AppKit does not retain a delegate, so this is what keeps it alive
@@ -167,10 +208,9 @@ pub fn run() {
     // Before the first window: a chord that is not in the menu when a window which is not
     // a terminal becomes key is a chord that does nothing at all.
     crate::menu::install(mtm, &app);
-    // After the menu and before the first window: the background check schedule should be
-    // running by the time the user can look at anything, and it costs nothing on a build
-    // with no feed configured — it does not even reach for the framework.
-    crate::updater::start(mtm);
+    // Armed here, run later: the schedule has to exist without the user opening a menu,
+    // but `dlopen`-ing Sparkle is not something the first window should wait behind.
+    schedule_updater_start(mtm);
 
     // Startup failures are reported and exit non-zero; they never panic (spec §6).
     // The window is not on screen yet, so take the main screen's scale; the view
