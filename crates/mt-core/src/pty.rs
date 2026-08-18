@@ -75,7 +75,7 @@ impl Pty {
     /// `chdir` fails, the child keeps the app's directory and the shell still starts. A
     /// pane in the wrong directory is a papercut; a pane that refuses to open is a bug.
     pub fn spawn_in(size: WinSize, theme: Theme, cwd: Option<&Path>) -> io::Result<Self> {
-        Self::spawn_shell(size, theme, cwd, &shell_from_environment())
+        Self::spawn_shell(size, theme, cwd, &configured_shell())
     }
 
     /// The one spawn implementation, with the program named rather than read from the
@@ -509,13 +509,75 @@ struct ShellExec {
     expects_edit_line: bool,
 }
 
-/// The program a new session starts: `$SHELL` when it names an absolute path, else the
-/// system default. A relative `$SHELL` is not resolved against `$PATH` — `execve` does no
-/// searching, so anything but an absolute path would fail the spawn outright.
-fn shell_from_environment() -> OsString {
+/// The program a new session starts when the config names none: `$SHELL` when it names an
+/// absolute path, else the system default. A relative `$SHELL` is not resolved against
+/// `$PATH` — `execve` does no searching, so anything but an absolute path would fail the
+/// spawn outright.
+///
+/// `pub` so the settings screen can print it as the `Shell` row's placeholder. The row's
+/// stored value is empty until the user names one, and a row that draws nothing is worse
+/// than a row that draws what it is actually going to do.
+#[must_use]
+pub fn default_shell() -> OsString {
     std::env::var_os("SHELL")
         .filter(|s| s.as_bytes().starts_with(b"/"))
         .unwrap_or_else(|| "/bin/zsh".into())
+}
+
+/// The program [`Pty::spawn_in`] execs: `shell.command` from the settings file when it
+/// names one, otherwise [`default_shell`].
+///
+/// **Read here rather than passed in by the caller**, and the choice was forced: the only
+/// caller is `Session::spawn_in`, which lives in a file this session does not own, so the
+/// "caller passes it" branch of `R9b-03`'s routing question was not available. It has one
+/// property worth keeping either way — the value is read at the instant of the fork, so a
+/// change made in `$EDITOR` reaches the next `⌘T` with no reload machinery at all.
+///
+/// The cost is one small file read per spawn, on the same call that is about to `forkpty`.
+/// Read **here**, before [`Pty::spawn_shell`]: everything after the fork must be
+/// async-signal-safe and `read_to_string` allocates.
+///
+/// The value is passed to `execve` as written. `execve` performs no `$PATH` search, so a
+/// bare name (`fish`) fails the spawn and the pane says so, exactly as a relative `$SHELL`
+/// would — the setting is an absolute path, like the variable it overrides.
+/// `shell.startup_command`, or `None` when the config names none.
+///
+/// **Mechanism, and the choice `R9b-03` asked to have stated rather than made in code.**
+/// The value is handed to the *shell integration* through `METALTERM_STARTUP` and
+/// `eval`ed by the rc file this terminal generates for the shell — zsh's wrapper
+/// ([`zsh_interactive_wrapper`]), bash's `ENV` file ([`prepare_bash_integration`]) and
+/// fish's second vendor snippet ([`prepare_fish_integration`]). It is **not** typed into
+/// the pty: that route exists as `MT_INPUT` under a comment reading *"Bring-up only"*, and
+/// it races shell init, echoes what it types, and lands in the user's history.
+///
+/// **When it runs**, which is the other half of the question: inside the rc file, after
+/// the user's own files and after the integration is installed, and therefore **before the
+/// first prompt mark**. The first `OSC 133;A` comes from the integration's `precmd`, which
+/// cannot fire until the rc file has returned. So the command's output appears above the
+/// first prompt and belongs to no command block — which is the honest place for it, and
+/// means a startup command can never split a block or leave a half-open one.
+///
+/// **What it costs a shell with no integration: everything.** A `shell.command` naming
+/// something other than zsh, bash or fish gets no generated rc file, so nothing evaluates
+/// `METALTERM_STARTUP` and the setting does nothing for that shell. The variable is still
+/// exported, so such a shell *can* opt in from its own config. That limit is real and is
+/// the price of not typing into the pty; it is recorded in `R9b-03`'s row.
+///
+/// One small file read per spawn, like [`configured_shell`], and for the same reason.
+fn configured_startup_command() -> Option<String> {
+    let value = crate::settings::Settings::load().get(crate::settings::Field::ShellStartupCommand);
+    let command = value.as_text().unwrap_or_default().trim();
+    (!command.is_empty()).then(|| command.to_string())
+}
+
+fn configured_shell() -> OsString {
+    let value = crate::settings::Settings::load().get(crate::settings::Field::ShellCommand);
+    let named = value.as_text().unwrap_or_default().trim();
+    if named.is_empty() {
+        default_shell()
+    } else {
+        OsString::from(named)
+    }
 }
 
 impl ShellExec {
@@ -569,6 +631,7 @@ impl ShellExec {
                     | b"MT_B"
                     | b"MT_OK"
                     | b"METALTERM_THEME_FILE"
+                    | b"METALTERM_STARTUP"
             ) || key.starts_with(b"MT_SHELL_")
                 || cfg!(test)
                     && matches!(
@@ -658,6 +721,13 @@ impl ShellExec {
                 value.extend_from_slice(b":/usr/local/share:/usr/share");
             }
             push_env(&mut env, "XDG_DATA_DIRS", &value)?;
+        }
+
+        // `shell.startup_command`, handed to the shell integration rather than typed into
+        // the pty. See `configured_startup_command` for why, and for what it costs a shell
+        // that has no integration at all.
+        if let Some(startup) = configured_startup_command() {
+            push_env(&mut env, "METALTERM_STARTUP", startup.as_bytes())?;
         }
 
         ensure_lang(&mut env);
@@ -771,7 +841,8 @@ for f in \"$HOME/.bash_profile\" \"$HOME/.bash_login\" \"$HOME/.profile\"; do\n\
   [ -r \"$f\" ] && . \"$f\" && break\n\
 done\n\
 [ -r \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n\
-. \"{}/metalterm-integration.bash\"\n",
+. \"{}/metalterm-integration.bash\"\n\
+[ -n \"$METALTERM_STARTUP\" ] && eval \"$METALTERM_STARTUP\"\n",
         dir.display()
     );
     write_integration_file(&env_file, wrapper.as_bytes())?;
@@ -786,6 +857,20 @@ fn prepare_fish_integration() -> io::Result<PathBuf> {
     write_integration_file(
         &conf.join("metalterm.fish"),
         include_bytes!("shell_integration.fish"),
+    )?;
+    // `shell.startup_command`, as a **second** vendor snippet rather than a line inside
+    // `shell_integration.fish`. Two reasons, and the first is the load-bearing one: fish
+    // sources `conf.d` in name order, and `metalterm_startup.fish` sorts after
+    // `metalterm.fish` (`_` is 0x5F, `.` is 0x2E), so the command runs with the
+    // integration already in place. The second is that it keeps the shipped `.fish` file a
+    // constant, the way zsh's and bash's wrappers are strings built here.
+    write_integration_file(
+        &conf.join("metalterm_startup.fish"),
+        b"# Runs `shell.startup_command`, after the integration above and before the\n\
+          # first prompt. Empty or unset means nothing runs at all.\n\
+          if set -q METALTERM_STARTUP; and test -n \"$METALTERM_STARTUP\"\n\
+          \x20   eval $METALTERM_STARTUP\n\
+          end\n",
     )?;
     Ok(dir)
 }
@@ -1018,6 +1103,12 @@ fn zsh_interactive_wrapper() -> String {
         "_metalterm_apply_shell_colors\n",
         "PROMPT='\u{276f} '\n",
         "RPROMPT=''\n",
+        // Last, so `shell.startup_command` can override anything above it — including
+        // `PROMPT`. A user who asks for a command to run at start has asked for it to win.
+        // The value travels in the per-spawn environment, so this wrapper being cached per
+        // `(uid, version)` does not make the command shared between sessions: the file is
+        // the same, what it evaluates is not.
+        "[[ -n \"$METALTERM_STARTUP\" ]] && eval \"$METALTERM_STARTUP\"\n",
     )
     .to_owned()
 }
@@ -2104,7 +2195,7 @@ mod tests {
 
     #[test]
     fn the_child_environment_carries_exactly_one_lang_entry() {
-        let exec = ShellExec::for_shell(&shell_from_environment(), default_theme())
+        let exec = ShellExec::for_shell(&default_shell(), default_theme())
             .expect("shell exec");
         let count = exec
             .env

@@ -9,6 +9,7 @@
 pub(crate) mod cards;
 pub(crate) mod chrome;
 pub(crate) mod document;
+mod edit;
 pub(crate) mod palette;
 pub(crate) mod row;
 pub(crate) mod screen;
@@ -93,6 +94,16 @@ pub(crate) const STEPPER_GAP: f64 = 8.0;
 /// How much room a stub's control reserves. They are drawn at a fixed size because none of
 /// them has a value that can change.
 pub(crate) const STUB_W: f64 = 190.0;
+/// A text field: the slider's width, so the Shell tab's two rows line up down the column,
+/// and the chip's own height and corner so a typed row reads as a control rather than as a
+/// paragraph. `TEXT_PAD_X` is `CHIP_PAD_X`; it is named separately because the caret is
+/// placed against it and a chip's padding changing must not move a caret.
+pub(crate) const TEXT_W: f64 = 190.0;
+pub(crate) const TEXT_H: f64 = 22.0;
+pub(crate) const TEXT_RADIUS: f64 = 6.0;
+pub(crate) const TEXT_PAD_X: f64 = 10.0;
+/// `1px` of caret, at the design's own hairline.
+pub(crate) const CARET_W: f64 = 1.5;
 /// §2's theme grid. Height lives in `cards.rs`, next to the drawing it has to match.
 pub(crate) const CARD_W: f64 = 168.0;
 pub(crate) const CARD_GAP: f64 = 10.0;
