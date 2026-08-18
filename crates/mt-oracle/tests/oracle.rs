@@ -393,27 +393,32 @@ fn random_ops(seed: u64, len: usize) -> Vec<Vec<u8>> {
 
 /// Widen with `MT_ORACLE_SEEDS`, the same convention `fuzz.rs` uses for `MT_FUZZ_SEEDS`.
 ///
-/// **`MT_ORACLE_SEEDS=2000` is red on purpose as of R1c, and that is the knob's positive
-/// control, not a broken tree.** The default 64 is green.
+/// **`MT_ORACLE_SEEDS=2000` was red on purpose from R1c until `R5-04`, and is green as of it.**
+/// The default 64 is green too, and has been throughout.
 ///
-/// **What is red at 2000 has shrunk to one test, and this paragraph said four until `R4f`
-/// re-ran it.** It read: *"at 2000 the widened alphabet reaches four further divergences —
+/// The paragraph below is kept because it is the record of what the red was and how it shrank;
+/// what closed it is `R5-04`'s content axis (`row_aligned`), which gave the sweep a way to say
+/// that a witness displaced *inside* a row is unreadable there. Measured after that landed:
+/// `test result: ok. 50 passed; 0 failed; 15 ignored` at `MT_ORACLE_SEEDS=2000`, with
+/// `random_streams_agree` reporting `rio один … 59, wezterm слеп по глубине 3, wezterm слеп по
+/// содержимому строки 3, необъяснённых 0`.
+///
+/// **What was red at 2000 shrank to one test, then to none.** This paragraph said four until
+/// `R4f` re-ran it. It read: *"at 2000 the widened alphabet reaches four further divergences —
 /// R2x-04 (a pen left on a blank cell the witnesses cleared), R2x-05 (a wide character at the
 /// last column, wezterm against the other two), R2x-06 (a wrap flag `DCH` drops and `ICH`
 /// does not restore) and six R2x-01 cells whose wezterm cross-check R2x-05 defeats."* Three of
 /// those four have since been characterised and bucketed — `attributes_agree_…`,
 /// `the_wrap_flag_agrees_…` and `scrollback_agrees_…` all report *наших багов 0* at 2000
 /// seeds — and `R4f` moved the fourth from six cells to **three** by declaring a witness at a
-/// different buffer depth `Blind` (`R2x-05`). So the corpus is red on **`random_streams_agree`
-/// alone**, and its remainder is the three seeds whose depths agree and whose wezterm
-/// cross-check fails on a column shift inside the row instead (`R4f-06`).
+/// different buffer depth `Blind` (`R2x-05`). The remainder was the three seeds whose depths
+/// agree and whose wezterm cross-check fails on a column shift inside the row instead
+/// (`R4f-06`); `R5-04` reads that shift and those three now sit in their own printed bucket.
 ///
-/// Enumerating and fixing them is **R2-01**'s charter, not this file's. Before deciding the
-/// suite is broken, run it at the default and compare: the knob changing the result is the
-/// whole point of ORA-01. **The knob's control does not rest on the red alone** — every sweep
-/// below prints a count that moves with it (5 945 attribute ties at 64 against 170 897 at
-/// 2000, 1 078 wrap-flag rows against 33 785), so it stays a positive control on the day the
-/// last 2000-seed failure closes.
+/// **The knob's control never rested on the red, which is why closing it costs nothing** —
+/// every sweep below prints a count that moves with it (5 945 attribute ties at 64 against
+/// 170 897 at 2000, 1 078 wrap-flag rows against 33 785), and `random_streams_agree`'s own
+/// `rio_alone` reads 5 at 64 against 59 at 2000. That is the day this sentence was written for.
 fn seed_count() -> u64 {
     std::env::var("MT_ORACLE_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(64)
 }
@@ -754,6 +759,39 @@ fn aligned(mine: usize, witness: usize) -> Aligned {
     if mine == witness { Aligned::Is } else { Aligned::Blind }
 }
 
+/// **`R5-04`: alignment has two axes and `aligned` measures one of them.**
+///
+/// `aligned` compares history *depth*, so it answers "is row `n` row `n`". It cannot answer
+/// "is column `c` column `c`", and `R4f-06` is three cells where the second question is the
+/// one that matters: the depths agree on all three engines, and wezterm's row is our row
+/// displaced along itself — two columns on seeds 878 and 1386, and on seed 292 not a
+/// displacement at all but a different line, because wezterm wraps differently at the bottom
+/// row with the cursor below a `DECSTBM` region. Measured, `probe_the_r4f06_rows_as_ink`:
+///
+/// ```text
+/// seed 1386 row 4  mt  "語 本 日 абвгдабвгд日   "   wez "本 日 абвгдабвгд日     "
+/// seed  292 row 4  mt  "本         日 абвгда  "     wez "       日 абвгдабвг  "
+/// ```
+///
+/// So the reading below is about **content**: a witness's row is in our coordinate frame at
+/// column `c` only if it spells every column *left of* `c` exactly as we do. One disagreement
+/// to the left and the two rows have already stopped naming the same cells, and a reading
+/// taken at `c` is not a reading of our cell — in either direction.
+///
+/// **The prefix, not the whole row, and that is deliberate.** Comparing whole rows would
+/// return `Blind` for a divergence at the cell itself, which is the reading we are trying to
+/// take; the prefix is what establishes the frame the cell is named in.
+fn row_aligned(ours: &[String], witness: &[String], col: u16) -> Aligned {
+    if (0..usize::from(col)).all(|x| ours[x] == witness[x]) { Aligned::Is } else { Aligned::Blind }
+}
+
+/// The coordinates and cell values of `R2x-01` — rio's `delete_chars` over-erase — with the
+/// wezterm clause dropped. Named because three branches of the sweep's classifier now ask for
+/// it and a fourth copy would be a fourth chance to drift.
+fn is_rio_over_erase_shape(m: &Mismatch) -> bool {
+    m.col >= SWEEP_COLS - MAX_EDIT_COUNT && m.theirs == " " && m.ours != " "
+}
+
 /// The three engines' history depths for one stream — the reading every row-aligned axis
 /// below consults before it compares.
 fn history_depths(bytes: &[u8], cols: u16, rows: u16) -> (usize, usize, usize) {
@@ -775,6 +813,7 @@ fn random_streams_agree() {
     let mut known = 0usize;
     let mut rio_alone = 0usize;
     let mut wez_blind = 0usize;
+    let mut wez_displaced = 0usize;
     for seed in 0..seed_count() {
         let bytes = random_stream(seed, 400);
         let mismatches = all_mismatches(&bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -796,6 +835,9 @@ fn random_streams_agree() {
         // evidence, in either direction. Asked once per diverging seed, and only for seeds
         // that already carry a mismatch the EL signature does not explain, so the sweep pays
         // for three history parses on 45 seeds of 2000 rather than on all of them.
+        // Built at most once per diverging seed, and only if the content branch below is
+        // reached — the depth reading and the `rio_alone` corroboration answer first.
+        let mut our_grid: Option<Vec<Vec<String>>> = None;
         let wez_alignment = wez.as_ref().map(|_| {
             let (mine, _rio, w) = history_depths(&bytes, SWEEP_COLS, SWEEP_ROWS);
             aligned(mine, w)
@@ -803,11 +845,7 @@ fn random_streams_agree() {
         for m in &mismatches {
             if is_known_pending_wrap_el_divergence(m) {
                 known += 1;
-            } else if wez_alignment == Some(Aligned::Blind)
-                && m.col >= SWEEP_COLS - MAX_EDIT_COUNT
-                && m.theirs == " "
-                && m.ours != " "
-            {
+            } else if wez_alignment == Some(Aligned::Blind) && is_rio_over_erase_shape(m) {
                 // **The shape is required before the blindness excuses anything, and that is
                 // §1.9's warning turned on this filter.** This sweep compares us against
                 // *rio*; wezterm is only the cross-check that tells "rio is the outlier" from
@@ -820,6 +858,38 @@ fn random_streams_agree() {
                 wez_blind += 1;
             } else if wez.as_ref().is_some_and(|w| is_rio_dch_right_edge_overerase(m, w)) {
                 rio_alone += 1;
+            } else if wez.as_ref().is_some_and(|w| {
+                // **`R5-04`, the content axis of the branch three lines up.** Same bucket,
+                // same reason — the witness's evidence at this coordinate went missing — and
+                // a different way of going missing: not a buffer at another depth but a row
+                // whose columns have stopped naming our columns (`row_aligned`).
+                //
+                // Three conditions, and the second is what keeps this from being
+                // `is_known_blank_pen_divergence`'s mistake one axis over (`R4f-02`,
+                // `REMEDIATION` §1.9). (1) the cell carries rio's over-erase shape; (2)
+                // **every** mismatch rio has on this row carries it too, so rio agrees with
+                // us about the rest of the line and the disagreement is localised to its own
+                // known defect — a bug of ours anywhere else on the row puts an unshaped
+                // mismatch in this list and the branch does not fire; (3) wezterm's row is
+                // out of frame left of the column, so it can corroborate neither engine.
+                //
+                // What this bucket asserts is therefore **unreadable**, not *rio's fault*:
+                // `rio_alone` above is the conviction, this is the abstention. It is counted
+                // and printed separately for exactly that reason.
+                is_rio_over_erase_shape(m)
+                    && mismatches
+                        .iter()
+                        .filter(|x| x.row == m.row)
+                        .all(is_rio_over_erase_shape)
+                    && row_aligned(
+                        &our_grid.get_or_insert_with(|| {
+                            our_cells(&bytes, SWEEP_COLS, SWEEP_ROWS)
+                        })[m.row as usize],
+                        &w[m.row as usize],
+                        m.col,
+                    ) == Aligned::Blind
+            }) {
+                wez_displaced += 1;
             } else {
                 unexplained.push(format!("seed {seed}: {}", m.describe()));
             }
@@ -828,7 +898,8 @@ fn random_streams_agree() {
     eprintln!(
         "rio grid over {} сидов: расхождений известной сигнатуры EL {known}, rio один против \
          нас и wezterm (DCH у правого края, R2x-01) {rio_alone}, wezterm слеп по глубине \
-         буфера (R2x-05) {wez_blind}, необъяснённых {}",
+         буфера (R2x-05) {wez_blind}, wezterm слеп по содержимому строки (R5-04) \
+         {wez_displaced}, необъяснённых {}",
         seed_count(),
         unexplained.len()
     );
@@ -6156,11 +6227,22 @@ fn probe_reduce_the_three_unexplained_2000_seed_cells() {
 /// 4. **libghostty, which the classifier never consults, reads exactly what we read.**
 ///
 /// So the answer to the row's question — *"is the 2000-seed corpus now green, and if not what
-/// else is left"* — is: **it is still red, three cells, and nothing else is left.** Every one is
-/// rio's defect with our reading corroborated by a third lineage. What stands between the
-/// corpus and green is not a bug of ours but `Aligned`'s depth-only definition of alignment;
-/// filed as `R5-04`, not fixed here, because a gate filter widened without the reading behind
-/// it is exactly what `REMEDIATION` §1.9 and `R4f-02` are about.
+/// else is left"* — was: **three cells, and nothing else is left.** Every one is rio's defect
+/// with our reading corroborated by a third lineage. What stood between the corpus and green
+/// was not a bug of ours but `Aligned`'s depth-only definition of alignment.
+///
+/// **`R5-04` closed it, and this test is now the characterisation rather than the remainder.**
+/// `row_aligned` gives the sweep the content axis `Aligned` was missing, and these three land
+/// in a bucket of their own — *wezterm слеп по содержимому строки (R5-04) 3* — which is an
+/// abstention, not a conviction of rio. Seed 292 is the one that shows why the bucket is worded
+/// that way: wezterm's row 4 is not our row 4 displaced, it is a different line, because
+/// wezterm wraps differently at the bottom row with the cursor below a `DECSTBM` region. Its
+/// evidence at that coordinate is missing in a second way, and the reading says so rather than
+/// convicting anyone. What keeps that from being `is_known_blank_pen_divergence`'s mistake
+/// (`R4f-02`, `REMEDIATION` §1.9) is the localisation clause beside it: **every** mismatch rio
+/// has on the row must carry rio's own over-erase signature. Measured cost, under a planted
+/// `mt-core` defect in `delete_cells`: 97 defect cells, **80 unexplained and red**, 6 absorbed
+/// by this bucket and 5 by the depth bucket that shipped before it.
 #[test]
 fn the_three_unexplained_2000_seed_cells_are_rios_over_erase_with_wezterm_shifted_inside_the_row() {
     for (name, bytes, row, col) in r4f06_cells() {
@@ -6262,6 +6344,112 @@ fn r4f06_cells() -> &'static [(&'static str, &'static [u8], u16, u16)] {
             16,
         ),
     ]
+}
+
+/// **`R5-04`'s positive control: the content reading can say *both*, and the axis it reads is
+/// the prefix.**
+///
+/// METHOD §6 — a reader stuck at "yes" passes as quietly as one stuck at "no". Three
+/// constructed rows fix the three answers that matter, and then the three real `R4f-06` rows
+/// are asserted onto the blind side, so the reading is pinned against data as well as against
+/// literals.
+#[test]
+fn row_aligned_reads_the_prefix_and_says_both() {
+    let row = |s: &str| s.chars().map(|c| c.to_string()).collect::<Vec<_>>();
+    let ours_row = row("abcdefghij");
+
+    // Same prefix, so column 9 is column 9 and the witness is readable there — even though
+    // the two rows disagree *at* the column, which is the reading we are trying to take.
+    assert_eq!(row_aligned(&ours_row, &row("abcdefghiZ"), 9), Aligned::Is);
+    // Identical rows are readable too, trivially.
+    assert_eq!(row_aligned(&ours_row, &row("abcdefghij"), 9), Aligned::Is);
+    // One column out of frame to the left and the coordinate no longer names our cell.
+    assert_eq!(row_aligned(&ours_row, &row("Xbcdefghij"), 9), Aligned::Blind);
+    assert_eq!(row_aligned(&ours_row, &row("abcdefgHij"), 9), Aligned::Blind);
+    // And the same displaced row is readable at a column left of the displacement.
+    assert_eq!(row_aligned(&ours_row, &row("abcdefgHij"), 7), Aligned::Is);
+
+    // The three cells the reading was built for. `wez` is out of frame on every one, and the
+    // column where it first goes out of frame is strictly left of the cell (measured:
+    // seed 292 col 0 of 17, seed 878 col 3 of 18, seed 1386 col 0 of 16).
+    for (name, bytes, r, col) in r4f06_cells() {
+        let mine = our_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let (mine_row, wez_row) = (&mine[usize::from(*r)], &wez[usize::from(*r)]);
+        assert_eq!(
+            row_aligned(mine_row, wez_row, *col),
+            Aligned::Blind,
+            "{name}: wezterm is in frame at column {col}, so its silence there is evidence \
+             and this cell is not what `R5-04` excuses"
+        );
+        // The localisation clause, the half that keeps the excuse from being blanket: every
+        // disagreement rio has on this row is rio's own over-erase signature, so rio agrees
+        // with us about the rest of the line.
+        let mismatches = all_mismatches(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let on_row: Vec<_> = mismatches.iter().filter(|m| m.row == *r).collect();
+        assert!(!on_row.is_empty(), "{name}: no mismatch on the row at all");
+        assert!(
+            on_row.iter().all(|m| is_rio_over_erase_shape(m)),
+            "{name}: rio disagrees with us off-signature on this row, and then the row is not \
+             excusable however displaced wezterm is"
+        );
+    }
+}
+
+/// **`R5-04`'s measurement, taken before its predicate was written.** Prints the three
+/// `R4f-06` rows as all three engines hold them, plus each row's *ink* — the row with its
+/// blanks removed. The question the predicate turns on is whether wezterm's ink equals ours
+/// on all three cells, i.e. whether the displacement is placement-only or has eaten content
+/// as well; seed 292's own comment says it "has lost characters to its own `DCH` besides",
+/// which is exactly why this is measured rather than assumed.
+#[test]
+#[ignore = "diagnostic; run explicitly with --ignored --nocapture"]
+fn probe_the_r4f06_rows_as_ink() {
+    for (name, bytes, row, col) in r4f06_cells() {
+        let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
+        mine.advance(bytes, 0);
+        let rio = rio_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let wez = wez_cells(bytes, SWEEP_COLS, SWEEP_ROWS);
+        let r = usize::from(*row);
+        let our_row: String = (0..SWEEP_COLS).map(|x| ours(&mine, x, *row)).collect();
+        let rio_row = rio[r].concat();
+        let wez_row = wez[r].concat();
+        let ink = |s: &str| s.chars().filter(|c| *c != ' ').collect::<String>();
+        println!("{name}  row {row} col {col}");
+        println!("  mt  {our_row:?}\n  rio {rio_row:?}\n  wez {wez_row:?}");
+        println!("  ink mt  {:?}", ink(&our_row));
+        println!("  ink rio {:?}", ink(&rio_row));
+        println!("  ink wez {:?}", ink(&wez_row));
+        println!(
+            "  mt==wez ink {} | mt==rio ink {} | depths {:?}",
+            ink(&our_row) == ink(&wez_row),
+            ink(&our_row) == ink(&rio_row),
+            history_depths(bytes, SWEEP_COLS, SWEEP_ROWS)
+        );
+        let first_diff = (0..SWEEP_COLS).find(|x| ours(&mine, *x, *row) != wez[r][usize::from(*x)]);
+        println!("  first column where wez differs from us on this row: {first_diff:?} (cell is {col})");
+        let last = usize::from(SWEEP_COLS - 1);
+        for rr in 0..usize::from(SWEEP_ROWS) {
+            let o = ours(&mine, SWEEP_COLS - 1, rr as u16);
+            let w = &wez[rr][last];
+            if o != *w {
+                println!("    last column row {rr}: mt {o:?} rio {:?} wez {w:?}", rio[rr][last]);
+            }
+        }
+        let our_tail: String = (*col..SWEEP_COLS).map(|x| ours(&mine, x, *row)).collect();
+        println!("  our tail from the cell: {:?}", our_tail.trim_end());
+        for rr in 0..usize::from(SWEEP_ROWS) {
+            println!(
+                "    grid row {rr}: mt {:?} | wez {:?}",
+                (0..SWEEP_COLS).map(|x| ours(&mine, x, rr as u16)).collect::<String>(),
+                wez[rr].concat()
+            );
+        }
+        let wez_hist = wez_history(bytes, SWEEP_COLS, SWEEP_ROWS);
+        for (i, h) in wez_hist.iter().enumerate() {
+            println!("    wez history {i}: {:?}", h.concat());
+        }
+    }
 }
 
 /// **R5 / `R4f-05` — A12's uncharacterised remainder, grouped by shape and then minimised.**
