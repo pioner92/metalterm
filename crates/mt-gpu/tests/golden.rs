@@ -589,9 +589,14 @@ impl TextHarness {
     }
 
     /// Clears the atlas once, then blits whatever the atlas has queued.
+    ///
+    /// The colour page (`R9k-01`) is opened here on exactly the condition the renderer
+    /// opens it on: the atlas produced colour pixels. A test that draws no emoji creates
+    /// no colour texture, which is the same guarantee the app makes.
     fn flush_atlas(&mut self) {
         let uploads = self.atlas.take_uploads();
-        if self.cleared && uploads.is_empty() {
+        let colour_uploads = self.atlas.take_colour_uploads();
+        if self.cleared && uploads.is_empty() && colour_uploads.is_empty() {
             return;
         }
         let cb = self.gpu.queue.commandBuffer().expect("command buffer");
@@ -601,6 +606,15 @@ impl TextHarness {
             self.cleared = true;
         }
         self.text.upload_atlas(&self.gpu, &blit, &uploads);
+        if !colour_uploads.is_empty() {
+            if self.text.colour_texture.is_none() {
+                let page = mt_gpu::text::make_colour_texture(&self.gpu, self.atlas.colour_page_size())
+                    .expect("colour page");
+                mt_gpu::text::clear_colour_page(&blit, &self.gpu, &page);
+                self.text.set_colour_texture(Some(page));
+            }
+            self.text.upload_colour(&self.gpu, &blit, &colour_uploads);
+        }
         blit.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
@@ -669,6 +683,110 @@ impl TextHarness {
         }
         peak
     }
+}
+
+/// `R9k-01`: an emoji reaches the framebuffer **in colour**.
+///
+/// The proof the row asks for, and it is a picture rather than a unit test: `R7-02a`
+/// shipped a flag that passed its own test and could never fire. This draws a real
+/// `Term`'s output through the real instance builder, the real atlas and the real
+/// pipeline, and measures the pixels that came back.
+///
+/// Chroma spread rather than exact pixels — `max(r,g,b) - min(r,g,b)`. A monochrome
+/// silhouette, which is what the bug produced, has `r == g == b` at every pixel however
+/// bright it is, so this reddens on the regression and survives an Apple Color Emoji
+/// version bump.
+#[test]
+fn an_emoji_reaches_the_framebuffer_in_colour() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    // An explicit pure white, not the theme's default foreground — that one is a warm
+    // off-white (226, 216, 201) and would give the control a chroma spread of its own.
+    // Under the old path the emoji came back as its own luminance *in the pen colour*, so
+    // with a white pen nothing but a real colour sample can make this cell chromatic.
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    term.advance("\x1b[38;2;255;255;255m🔥M".as_bytes(), 0);
+    let pixels = h.draw_source(&term, SETTLED_MS);
+
+    if !h.atlas.has_colour_page() {
+        eprintln!("no colour emoji face on this machine; skipping");
+        return;
+    }
+
+    let spread = |peak: [u8; 3]| i32::from(peak.iter().max().copied().unwrap())
+        - i32::from(peak.iter().min().copied().unwrap());
+    let emoji = h.cell_peak(&pixels, 0, 0);
+    // The control, in the same frame and the same pass: a monochrome glyph in the white
+    // foreground it was given. If this ever goes chromatic the measure is broken, not the
+    // emoji.
+    let letter = h.cell_peak(&pixels, 2, 0);
+
+    assert!(
+        h.cell_ink(&pixels, 0, 0) > 0,
+        "the emoji drew nothing at all"
+    );
+    assert!(
+        spread(letter) <= 8,
+        "the white 'M' came back chromatic ({letter:?}); the measure is wrong"
+    );
+    assert!(
+        spread(emoji) > 40,
+        "the emoji came back at {emoji:?}, spread {} — a white silhouette is exactly \
+         what R9k-01 was filed for",
+        spread(emoji)
+    );
+}
+
+/// The other half of `R9k-01`'s acceptance, at the pixel layer: a frame with no emoji in
+/// it creates no colour texture. The property is asserted in `mt-atlas` against the CPU
+/// store; this asserts it against the GPU one, which is where the megabyte is.
+#[test]
+fn a_frame_without_an_emoji_creates_no_colour_texture() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let mut term = Term::new(h.layout.cols, h.layout.rows);
+    term.advance("plain ASCII ─│┌┐ 中文".as_bytes(), 0);
+    let pixels = h.draw_source(&term, SETTLED_MS);
+
+    assert!(h.total_ink(&pixels) > 0, "the frame drew nothing");
+    assert!(
+        !h.atlas.has_colour_page(),
+        "a frame with no emoji opened the colour page"
+    );
+    assert_eq!(h.atlas.colour_page_bytes(), 0);
+    assert!(
+        h.text.colour_texture.is_none(),
+        "a frame with no emoji allocated a colour texture"
+    );
+}
+
+/// The control for "nothing else changes colour": the same monochrome frame drawn with
+/// the colour path present must be the frame it was before it. Byte-for-byte, because
+/// that is what the row promised — a colour glyph must not change a monochrome one.
+#[test]
+fn a_monochrome_frame_is_unchanged_by_an_emoji_drawn_beside_it() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let mut plain = Term::new(h.layout.cols, h.layout.rows);
+    plain.advance(b"Mij ---", 0);
+    let before = h.draw_source(&plain, SETTLED_MS);
+
+    // Open the colour page, then draw the identical monochrome frame again.
+    let mut with_emoji = Term::new(h.layout.cols, h.layout.rows);
+    with_emoji.advance("🔥".as_bytes(), 0);
+    let _ = h.draw_source(&with_emoji, SETTLED_MS);
+    let after = h.draw_source(&plain, SETTLED_MS);
+
+    assert_eq!(
+        before, after,
+        "a monochrome frame moved once a colour page existed beside it"
+    );
 }
 
 /// The semantic prompt colour is applied only to the marker column. A completed

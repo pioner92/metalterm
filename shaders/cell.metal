@@ -286,6 +286,12 @@ struct CellOut {
     /// requires this to stay a mip-style bias on the existing sample rather than a
     /// second render target, so it rides the same pass as the bloom halo.
     float  soften;
+    /// R9k: 1.0 when `uv` addresses the colour page rather than the coverage atlas.
+    ///
+    /// A varying rather than a re-read of the instance, because the fragment does not
+    /// have the instance to re-read. It is constant across the quad, so the interpolator
+    /// hands the fragment exactly 0.0 or 1.0 and the compare is uniform per cell.
+    float  colour;
     float4 color;      // linear, straight alpha
 };
 
@@ -986,6 +992,10 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     CellInstance ci = cells[cellIndex];
     GlyphEntry g = glyphs[ci.glyph & 0x00FFFFFFu];
+    // The first of the reserved atlas-slice bits: `mt_atlas::COLOUR_BIT`. The index mask
+    // above already excluded it, so reading it costs one `and` per vertex and nothing per
+    // row of the glyph table.
+    const float isColour = (ci.glyph & 0x01000000u) ? 1.0 : 0.0;
     CellOut out;
 
     // Blank cell: the glyph table's entry 0 has zero size, so this one branch covers
@@ -999,6 +1009,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         out.scrambleMix = 0.0;
         out.glow = 0.0;
         out.soften = 0.0;
+        out.colour = 0.0;
         out.color = 0.0;
         return out;
     }
@@ -1168,6 +1179,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         out.scrambleMix = 0.0;
         out.glow = 0.0;
         out.soften = 0.0;
+        out.colour = 0.0;
         out.color = 0.0;
         return out;
     }
@@ -1224,15 +1236,38 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         alpha *= 0.34;
     }
     alpha *= foldAlpha;
+    out.colour = isColour;
     out.color = float4(fg.rgb, fg.a * alpha);
     return out;
 }
 
 fragment float4 cell_fragment(CellOut in                 [[stage_in]],
                               texture2d<float> atlas     [[texture(0)]],
+                              texture2d<float> colour    [[texture(1)]],
                               constant Uniforms& U       [[buffer(3)]])
 {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
+
+    // R9k: a colour glyph carries its own pixels, so there is nothing to multiply the
+    // foreground into. One branch, taken before anything else runs, which is what keeps
+    // every monochrome glyph below byte-identical to what it was.
+    //
+    // The chosen cost is **one compare per fragment and one extra texture bind per
+    // pass**, not a second sample: sampling both pages unconditionally would charge every
+    // Latin letter a fetch from a page it never reads.
+    //
+    // No `soften`, `glow` or `scramble` tap on this path, and that is deliberate rather
+    // than unfinished. All three widen or blend a *coverage* sample — `atlas.get_width()`
+    // is the coverage sheet's, and the scramble strip is packed into the coverage sheet
+    // too, so a morphing emoji would blend against another page's texels. The alpha the
+    // vertex stage computed still applies, so entrance, fold, dim and blink move an emoji
+    // exactly as they move a letter.
+    if (in.colour > 0.5) {
+        // Already premultiplied, and `_srgb` decoded it to linear on the way in, so the
+        // one multiply keeps it premultiplied and in the drawable's space.
+        return colour.sample(s, in.uv) * in.color.a;
+    }
+
     float raw = atlas.sample(s, in.uv).r;
 
     if (in.soften > 0.001) {

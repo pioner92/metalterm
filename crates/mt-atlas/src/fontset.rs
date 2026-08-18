@@ -119,7 +119,26 @@ pub struct FontSet {
     other: HashMap<(char, Style), Resolved>,
     size: f64,
     scale: f64,
+    /// The named colour emoji face, resolved once. `None` = not looked for yet,
+    /// `Some(None)` = this machine has none, so we do not ask CoreText again.
+    emoji: Option<Option<FontId>>,
 }
+
+/// The colour face named rather than left to the system cascade.
+///
+/// The cascade already finds it — the silhouette `R9k-01` was filed against is Apple's
+/// own shape — so this buys **determinism, not pixels**: a machine whose cascade order a
+/// font-management tool has rearranged still draws emoji from the face we chose.
+const EMOJI_FAMILY: &str = "Apple Color Emoji";
+
+/// Below this codepoint the cascade keeps its answer, whatever it is.
+///
+/// `▶ ™ ℹ ⚠` and friends live in Apple Color Emoji *and* in ordinary text faces, and
+/// Unicode's default for them is **text** presentation. Preferring the colour face for
+/// the whole BMP would turn arrows and trademark signs into emoji, which is not this
+/// row's subject and would move goldens that have nothing to do with it. Everything at
+/// `U+1F000` and above is emoji by default and has no text spelling to lose.
+const EMOJI_PRESENTATION_FLOOR: u32 = 0x1_F000;
 
 impl FontSet {
     pub fn new(size: f64, scale: f64) -> Result<Self, FontError> {
@@ -181,6 +200,7 @@ impl FontSet {
             other: HashMap::new(),
             size,
             scale,
+            emoji: None,
         };
         set.fill_ascii();
         Ok(set)
@@ -272,6 +292,16 @@ impl FontSet {
     /// and testing coverage per candidate is what distinguishes them, and it leaves
     /// `.LastResort` where it belongs — after every real candidate has declined.
     fn open_fallback(&mut self, c: char) -> Resolved {
+        // The named colour face ahead of the cascade, for the codepoints that are emoji
+        // by default. Reached only after the family has already declined `c`, so it costs
+        // one `CTFont` open per set and only in a session that shows a supplementary
+        // character at all.
+        if u32::from(c) >= EMOJI_PRESENTATION_FLOOR
+            && let Some(found) = self.resolve_in_emoji_face(c)
+        {
+            return found;
+        }
+
         let mut last_resort = None;
         for index in 0..self.cascade.len() as usize {
             let Some(font) = self.cascade_font(index) else {
@@ -289,6 +319,44 @@ impl FontSet {
         }
         // A box beats a blank: the user can see that something is there.
         last_resort.unwrap_or(Resolved::MISSING)
+    }
+
+    /// `c` drawn from the named colour emoji face, if this machine has one and it covers
+    /// the character.
+    ///
+    /// Public because a variation selector is an explicit request for emoji presentation
+    /// and the caller that sees the marks is the atlas, not this set: `⚠\u{FE0F}` has a
+    /// perfectly good monochrome glyph in the text family, and [`Self::resolve`] will
+    /// return it — correctly, for a bare `⚠`. Promoting it is the mark's business.
+    pub fn resolve_in_emoji_face(&mut self, c: char) -> Option<Resolved> {
+        let font = self.emoji_face()?;
+        let glyph = self.font(font).glyph(c)?;
+        Some(Resolved { font, glyph })
+    }
+
+    /// The named colour face, opened at most once per set and remembered either way.
+    fn emoji_face(&mut self) -> Option<FontId> {
+        if let Some(found) = self.emoji {
+            return found;
+        }
+        // A cascade walk may already have opened it; two `CTFont`s for one family would
+        // be pure waste.
+        let existing = self
+            .fallback
+            .iter()
+            .position(|font| font.family() == EMOJI_FAMILY);
+        let found = match existing {
+            Some(slot) => Some((STYLES + slot) as FontId),
+            None => Font::with_family(EMOJI_FAMILY, self.size, self.scale)
+                .ok()
+                .filter(Font::is_colour)
+                .map(|font| {
+                    self.fallback.push(font);
+                    (STYLES + self.fallback.len() - 1) as FontId
+                }),
+        };
+        self.emoji = Some(found);
+        found
     }
 
     /// The cascade entry at `index`, instantiated on first use.

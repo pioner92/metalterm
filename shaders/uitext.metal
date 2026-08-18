@@ -52,6 +52,11 @@ constant uint UI_ANIM_KEYPRESS = 2u;
 struct UiTextOut {
     float4 position [[position]];
     float2 uv;
+    /// R9k: 1.0 when `uv` addresses the colour page. This pass shares the glyph table
+    /// with the cell pass, so an emoji in a tab title or a pill label arrives here with
+    /// the same flagged index — and without this it would sample the coverage sheet at
+    /// the colour page's coordinates, which is not a silhouette but noise.
+    float  colour;
     float4 color;
 };
 
@@ -75,6 +80,7 @@ static inline UiTextOut offscreen() {
     UiTextOut out;
     out.position = float4(0.0, 0.0, 2.0, 1.0);
     out.uv = float2(0.0);
+    out.colour = 0.0;
     out.color = float4(0.0);
     return out;
 }
@@ -141,14 +147,21 @@ vertex UiTextOut ui_text_vertex(uint vid                              [[vertex_i
         out.color.rgb = mix(out.color.rgb, srgbToLinear(KP_HEAT_COLOR), warm);
     }
     out.color.a *= alpha;
+    out.colour = (g.glyph & 0x01000000u) ? 1.0 : 0.0;
     return out;
 }
 
 fragment float4 ui_text_fragment(UiTextOut in                [[stage_in]],
                                  constant UiTextUniforms& U  [[buffer(2)]],
-                                 texture2d<float> atlas      [[texture(0)]])
+                                 texture2d<float> atlas      [[texture(0)]],
+                                 texture2d<float> colour     [[texture(1)]])
 {
     constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    // R9k, and the same branch the cell pass takes: no gamma boost, because a colour
+    // glyph carries finished pixels rather than coverage to correct.
+    if (in.colour > 0.5) {
+        return colour.sample(s, in.uv) * in.color.a;
+    }
     const float raw = atlas.sample(s, in.uv).r;
     // Same correction as the cell pass: without it UI text reads lighter than grid text
     // at the same colour, and a caption would look like a different grey.

@@ -15,6 +15,27 @@ use crate::raster::{RasterGlyph, Rasterizer, SUBPIXEL_BUCKETS};
 /// 4096², R8. At 16 MB it holds tens of thousands of subpixel variants comfortably.
 pub const ATLAS_SIZE: u32 = 4096;
 
+/// Edge of the **colour** page, texels. 512², RGBA8 — 1 MB.
+///
+/// Sized to emoji demand rather than mirrored off [`ATLAS_SIZE`], because the two hold
+/// different things. A real session shows tens of distinct emoji, not thousands: at the
+/// shipped 14 pt on a 2× backing an emoji rasterizes to roughly 40×40 device pixels, so
+/// this page holds on the order of 130–150 of them once shelf waste is paid — measured
+/// by `colour_capacity_question`, not estimated. The same page at 4096² would be **64
+/// MB** of RGBA to hold pictures a 512² page never fills.
+pub const COLOUR_PAGE_SIZE: u32 = 512;
+
+/// Marks a glyph-table index as living in the **colour** store rather than the coverage
+/// atlas.
+///
+/// The first of `CellInstance.glyph`'s reserved slice bits, which cost nothing because
+/// every reader already masks them off — `cell.metal`'s `glyphs[ci.glyph & 0x00FFFFFFu]`,
+/// `uitext.metal`'s the same, and `renderer.rs`'s overlay coverage check. Carrying the
+/// flag here rather than in [`GlyphEntry`] is what keeps that struct at 32 bytes: a field
+/// there would cost every Latin letter in the table to describe a property only emoji
+/// have.
+pub const COLOUR_BIT: u32 = 1 << 24;
+
 /// Glyph table index reserved for a blank cell.
 ///
 /// Its entry has zero size, so the vertex shader's existing degenerate-collapse path
@@ -77,7 +98,7 @@ pub struct GlyphEntry {
     pub uv_size: [f32; 2],
 }
 
-/// The morph alphabet (EFFECTS §1), in exactly this order.
+/// The morph alphabet, in exactly this order.
 ///
 /// The handoff calls this "36 glyphs" in three places and then gives a string of **39**.
 /// Hardcoding 36 as `scrambleCount` would make `hash % count` silently unable to ever
@@ -118,6 +139,48 @@ pub struct Upload {
     pub coverage: Vec<u8>,
 }
 
+/// A region of the **colour** page waiting to be blitted. Four bytes per pixel,
+/// premultiplied RGBA.
+///
+/// Its own type rather than a fourth field on [`Upload`]: the two go to different
+/// textures with different pixel formats, and a single type would put the choice of
+/// which behind a runtime check on every blit.
+pub struct ColourUpload {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// The colour store: one page beside the coverage atlas, **created on the first colour
+/// glyph and never before**.
+///
+/// Lazy allocation is not an optimization here, it is the property the row was accepted
+/// on: a session that draws no emoji — a build log, a `git log`, every TUI that is not a
+/// chat client — allocates none of this and its glyph memory is what it was before this
+/// path existed. `an_atlas_that_draws_no_colour_glyph_allocates_no_colour_store` is the
+/// guard.
+struct ColourPage {
+    packer: ShelfPacker,
+    pending: Vec<ColourUpload>,
+    /// Pictures packed since the last reset.
+    packed: u32,
+    /// Pictures the page had no room for since the last reset.
+    pack_failures: u32,
+}
+
+impl ColourPage {
+    fn new(size: u32) -> Self {
+        Self {
+            packer: ShelfPacker::new(size, size),
+            pending: Vec::new(),
+            packed: 0,
+            pack_failures: 0,
+        }
+    }
+}
+
 pub struct Atlas {
     /// Set 0 is the grid and is the only metrics authority. Further sets are the UI
     /// sizes the output-element kit draws pill labels, keycaps and captions at — in the
@@ -146,6 +209,11 @@ pub struct Atlas {
     /// describe an atlas that no longer exists.
     generation: u32,
     scramble: ScrambleStrip,
+    /// `None` until the first colour glyph is asked for. See [`ColourPage`].
+    colour: Option<ColourPage>,
+    /// Edge of the colour page when one is opened. Injectable for the same reason
+    /// `size` is: exhaustion has to be testable without rasterizing a page full of emoji.
+    colour_size: u32,
 }
 
 impl Atlas {
@@ -169,7 +237,17 @@ impl Atlas {
             pack_failures: 0,
             generation: 0,
             scramble: ScrambleStrip::default(),
+            colour: None,
+            colour_size: COLOUR_PAGE_SIZE,
         }
+    }
+
+    /// Shrinks the colour page this atlas would open. Tests only — production takes
+    /// [`COLOUR_PAGE_SIZE`].
+    #[cfg(test)]
+    fn with_colour_size(mut self, size: u32) -> Self {
+        self.colour_size = size;
+        self
     }
 
     /// Texture edge in texels.
@@ -207,6 +285,12 @@ impl Atlas {
         self.pack_failures = 0;
         self.rasterized = 0;
         self.scramble = ScrambleStrip::default();
+        // The page is emptied, not dropped: a session that has shown one emoji will show
+        // another, and the texture behind it is already allocated. A session that has
+        // shown none still holds `None` here and a reset does not change that.
+        if let Some(page) = &mut self.colour {
+            *page = ColourPage::new(self.colour_size);
+        }
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -479,10 +563,28 @@ impl Atlas {
         if boxdraw::is_synthesised(base) {
             return self.index_for_synthesised(0, base);
         }
-        let Some(resolved) = self.face_sets[0].resolve(base, style) else {
+        // U+FE0F is the emoji presentation selector: the stream is asking for the colour
+        // spelling of a character whose default is text. `⚠️`, `❤️`, `⭐️` and `⏱️` all
+        // arrive this way, and without this they resolve to the text family's perfectly
+        // good monochrome glyph — which is the right answer for a bare `⚠` and the wrong
+        // one here. A base with no colour face falls straight through to the text glyph.
+        let promoted = marks
+            .iter()
+            .take_while(|c| **c != '\0')
+            .any(|c| *c == '\u{FE0F}')
+            .then(|| self.face_sets[0].resolve_in_emoji_face(base))
+            .flatten();
+        let Some(resolved) = promoted.or_else(|| self.face_sets[0].resolve(base, style)) else {
             return BLANK_INDEX;
         };
-        let bucket = bucket % SUBPIXEL_BUCKETS;
+        // A colour cluster collapses to one bucket, exactly as a colour single does — or
+        // the cache would hold three identical emoji pictures for three pen positions
+        // nobody can tell apart.
+        let bucket = if self.face_sets[0].font(resolved.font).is_colour() {
+            0
+        } else {
+            bucket % SUBPIXEL_BUCKETS
+        };
 
         let mut key = ClusterKey {
             parts: [(0, 0); MAX_CLUSTER_PARTS],
@@ -518,6 +620,19 @@ impl Atlas {
             .iter()
             .map(|&(font, glyph)| (self.face_sets[0].font(font), glyph))
             .collect();
+        // The base decides the store. This is the live path for an emoji, not a corner:
+        // `🔥\u{FE0F}` reaches the atlas as a base carrying VS16 as a mark, and so does
+        // every ZWJ sequence — routing only the single-glyph path would fix the rarer
+        // spelling and leave the common one monochrome.
+        if fonts[0].0.is_colour() {
+            let Some(colour) = self.rasterizer.rasterize_colour_cluster(&fonts) else {
+                return BLANK_INDEX;
+            };
+            if colour.is_blank() {
+                return BLANK_INDEX;
+            }
+            return self.pack_colour(colour);
+        }
         let Some(raster) = self.rasterizer.rasterize_cluster(&fonts, bucket) else {
             return BLANK_INDEX;
         };
@@ -532,6 +647,9 @@ impl Atlas {
     }
 
     pub fn index_for_glyph_in(&mut self, set: u8, font: FontId, glyph: u16, bucket: u8) -> u32 {
+        if self.face_sets[usize::from(set)].font(font).is_colour() {
+            return self.index_for_colour(set, font, glyph);
+        }
         let key = GlyphKey {
             set,
             font,
@@ -557,6 +675,123 @@ impl Atlas {
         let index = self.pack_raster(raster);
         self.map.insert(key, index);
         index
+    }
+
+    /// The index for a glyph from a colour face, rasterized into the colour store.
+    ///
+    /// Keyed at **bucket 0 always**. The three subpixel variants the coverage atlas keeps
+    /// are a 3× cost that buys stem alignment in a column of letters; an emoji has no
+    /// stems, so one bucket is the whole saving and it is perceptual rather than
+    /// accidental. A colour face's glyphs never take the coverage path, so bucket 0
+    /// cannot collide with a monochrome entry.
+    fn index_for_colour(&mut self, set: u8, font: FontId, glyph: u16) -> u32 {
+        let key = GlyphKey {
+            set,
+            font,
+            glyph,
+            bucket: 0,
+        };
+        if let Some(&index) = self.map.get(&key) {
+            return index;
+        }
+
+        let index = match self
+            .rasterizer
+            .rasterize_colour(self.face_sets[usize::from(set)].font(font), glyph)
+        {
+            Some(colour) if !colour.is_blank() => self.pack_colour(colour),
+            _ => BLANK_INDEX,
+        };
+        self.map.insert(key, index);
+        index
+    }
+
+    /// Finds a home in the **colour** page for a premultiplied-RGBA picture, opening the
+    /// page if this is the first colour glyph this atlas has ever been asked for.
+    ///
+    /// The returned index carries [`COLOUR_BIT`], which is what tells the fragment shader
+    /// to sample colour instead of multiplying coverage by the foreground.
+    fn pack_colour(&mut self, glyph: crate::raster::ColourGlyph) -> u32 {
+        let colour_size = self.colour_size;
+        let page = self
+            .colour
+            .get_or_insert_with(|| ColourPage::new(colour_size));
+
+        let Some(slot) = page.packer.insert(glyph.width, glyph.height) else {
+            // Same posture as a full coverage atlas: the emoji draws blank, the counter
+            // makes it visible rather than mysterious.
+            page.pack_failures += 1;
+            return BLANK_INDEX;
+        };
+
+        let size = colour_size as f32;
+        let entry = GlyphEntry {
+            offset: [glyph.left as f32, glyph.top as f32],
+            size: [glyph.width as f32, glyph.height as f32],
+            // Normalized against the **colour** page's edge, not the coverage sheet's:
+            // the two are different textures and different sizes.
+            uv: [slot.x as f32 / size, slot.y as f32 / size],
+            uv_size: [glyph.width as f32 / size, glyph.height as f32 / size],
+        };
+
+        page.pending.push(ColourUpload {
+            x: slot.x,
+            y: slot.y,
+            width: glyph.width,
+            height: glyph.height,
+            pixels: glyph.pixels,
+        });
+        page.packed += 1;
+
+        // One shared table, so a colour entry costs no second buffer and no second bind
+        // of the glyph table — only the flag distinguishes it.
+        let index = self.entries.len() as u32;
+        self.entries.push(entry);
+        self.rasterized += 1;
+        index | COLOUR_BIT
+    }
+
+    /// Whether a colour page has ever been opened. False for every session that draws no
+    /// emoji, which is the acceptance property of `R9k-01`.
+    pub fn has_colour_page(&self) -> bool {
+        self.colour.is_some()
+    }
+
+    /// Bytes the colour store costs on the GPU. **Zero until the first colour glyph.**
+    pub fn colour_page_bytes(&self) -> usize {
+        match self.colour {
+            Some(_) => (self.colour_size as usize) * (self.colour_size as usize) * 4,
+            None => 0,
+        }
+    }
+
+    /// Edge of the colour page in texels, whether or not one is open.
+    pub fn colour_page_size(&self) -> u32 {
+        self.colour_size
+    }
+
+    /// Colour pictures packed since the last reset.
+    pub fn colour_pictures(&self) -> u32 {
+        self.colour.as_ref().map_or(0, |page| page.packed)
+    }
+
+    /// Colour pictures the page had no room for. Non-zero means emoji are drawing blank.
+    pub fn colour_pack_failures(&self) -> u32 {
+        self.colour.as_ref().map_or(0, |page| page.pack_failures)
+    }
+
+    /// Hands over the colour regions blitted since the last call.
+    pub fn take_colour_uploads(&mut self) -> Vec<ColourUpload> {
+        self.colour
+            .as_mut()
+            .map(|page| std::mem::take(&mut page.pending))
+            .unwrap_or_default()
+    }
+
+    pub fn has_colour_uploads(&self) -> bool {
+        self.colour
+            .as_ref()
+            .is_some_and(|page| !page.pending.is_empty())
     }
 
     /// Finds a home in the texture for a rasterized picture and records its table entry.
@@ -1424,7 +1659,7 @@ mod scramble_tests {
     }
 }
 
-/// Settles W6: is the failure mode this file names at `:142` — *"the atlas is full and
+/// Settles W6: is the failure mode this file names at `:206` — *"the atlas is full and
 /// characters are drawing blank"* — reachable by a session, or only by a flood?
 ///
 /// The instrument is [`Atlas::pack_failures`] read off a **full-size** atlas fed through the
@@ -1504,7 +1739,7 @@ mod capacity_question {
     }
 
     /// Box drawing, blocks and geometric shapes — the TUI frame alphabet. Synthesised rather
-    /// than rasterised (`atlas.rs:410`), so one picture per character and no bucket variants.
+    /// than rasterised (`atlas.rs:494`), so one picture per character and no bucket variants.
     fn tui_frames() -> impl Iterator<Item = char> {
         '\u{2500}'..='\u{259f}'
     }
@@ -1711,5 +1946,470 @@ mod capacity_question {
                 }
             }
         }
+    }
+}
+
+/// `R9k-01`: the colour glyph path — detection, the separate store, and the guarantee
+/// the row was accepted on.
+///
+/// The acceptance property is a **guard, not a promise**: a session that draws no emoji
+/// must allocate no colour store at all and its glyph memory must be what it was before
+/// this path existed. That is measurable with counts, which is why it is a test rather
+/// than a paragraph.
+#[cfg(test)]
+mod colour_glyphs {
+    use super::*;
+
+    const PT: f64 = 14.0;
+    const SCALE: f64 = 2.0;
+
+    fn atlas() -> Atlas {
+        Atlas::new(FontSet::new(PT, SCALE).expect("no usable monospace font"))
+    }
+
+    /// The emoji CoreText's cascade finds for `c`, or `None` on a machine without one.
+    fn colour_face(a: &mut Atlas, c: char) -> Option<FontId> {
+        let resolved = a.fonts_mut().resolve(c, Style::Regular)?;
+        a.fonts()
+            .font(resolved.font)
+            .is_colour()
+            .then_some(resolved.font)
+    }
+
+    /// Part 1. The face is asked, not guessed from its family name — `is_colour` has to
+    /// answer `true` for the emoji face and `false` for the grid's own.
+    #[test]
+    fn coretext_names_the_emoji_face_as_a_colour_face() {
+        let mut a = atlas();
+        assert!(
+            !a.fonts().primary().is_colour(),
+            "the grid's metrics face must not be a colour face"
+        );
+        let Some(font) = colour_face(&mut a, '🔥') else {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        };
+        assert!(a.fonts().font(font).is_colour());
+    }
+
+    /// **The acceptance property.** A session that draws no emoji allocates no colour
+    /// store, and its glyph memory is byte-identical to what it was before this path
+    /// existed: the same pictures, the same table, the same sheet.
+    #[test]
+    fn an_atlas_that_draws_no_colour_glyph_allocates_no_colour_store() {
+        let mut a = atlas();
+        // A Latin day plus box drawing and CJK — everything but emoji.
+        a.warm_buckets(
+            (' '..='~').chain("─│┌┐└┘├┤┬┴┼█▀▄".chars()).chain("中文字".chars()),
+            &[0, 1, 2],
+        );
+        assert!(!a.has_colour_page(), "a page was opened without a colour glyph");
+        assert_eq!(a.colour_page_bytes(), 0, "the colour store cost bytes");
+        assert_eq!(a.colour_pictures(), 0);
+        assert!(a.take_colour_uploads().is_empty());
+        assert!(
+            a.entries().iter().all(|e| size_of_val(e) == 32),
+            "GlyphEntry grew; every glyph in the table pays for it"
+        );
+    }
+
+    /// A reset does not conjure one either — the page stays `None` for a session that
+    /// never had one.
+    #[test]
+    fn a_reset_leaves_a_colourless_atlas_colourless() {
+        let mut a = atlas();
+        a.warm_buckets(" abc".chars(), &[0]);
+        a.reset();
+        assert!(!a.has_colour_page());
+        assert_eq!(a.colour_page_bytes(), 0);
+    }
+
+    /// Parts 2 and 3. The first emoji opens the page, the picture lands in the colour
+    /// store rather than the coverage sheet, and the index carries [`COLOUR_BIT`].
+    #[test]
+    fn the_first_emoji_opens_the_colour_page_and_nothing_before_it_does() {
+        let mut a = atlas();
+        a.warm_buckets(" abc".chars(), &[0]);
+        let coverage_before = a.rasterized();
+        assert!(!a.has_colour_page());
+
+        if colour_face(&mut a, '🔥').is_none() {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+        let index = a.index_for('🔥', Style::Regular, 0);
+        assert_ne!(index, BLANK_INDEX, "the emoji resolved to nothing");
+        assert_ne!(index & COLOUR_BIT, 0, "the index is not flagged as colour");
+        assert!(a.has_colour_page(), "the emoji did not open the colour page");
+        assert_eq!(a.colour_pictures(), 1);
+        assert_eq!(
+            a.colour_page_bytes(),
+            (COLOUR_PAGE_SIZE as usize).pow(2) * 4
+        );
+
+        // The coverage sheet got the table row and none of the pixels.
+        let uploads = a.take_colour_uploads();
+        assert_eq!(uploads.len(), 1, "the picture did not reach the colour store");
+        assert_eq!(uploads[0].pixels.len() as u32, uploads[0].width * uploads[0].height * 4);
+        assert!(
+            a.entries()[(index & !COLOUR_BIT) as usize].size[0] > 0.0,
+            "the colour entry has no quad"
+        );
+        assert_eq!(
+            a.rasterized() - coverage_before,
+            1,
+            "one picture, and it is the emoji's"
+        );
+    }
+
+    /// The picture is **colour**, which is the bug: today's silhouette is the same
+    /// emoji's luminance. Chroma spread, not exact pixels, so an Apple Color Emoji
+    /// version bump does not redden it.
+    #[test]
+    fn the_emoji_picture_carries_chroma_rather_than_luminance() {
+        let mut a = atlas();
+        if colour_face(&mut a, '🔥').is_none() {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+        a.index_for('🔥', Style::Regular, 0);
+        let uploads = a.take_colour_uploads();
+        let picture = &uploads[0].pixels;
+
+        let mut opaque = 0u32;
+        let mut chromatic = 0u32;
+        for px in picture.chunks_exact(4) {
+            if px[3] < 200 {
+                continue;
+            }
+            opaque += 1;
+            let (hi, lo) = (px[0].max(px[1]).max(px[2]), px[0].min(px[1]).min(px[2]));
+            if hi - lo > 32 {
+                chromatic += 1;
+            }
+        }
+        assert!(opaque > 0, "the emoji rasterized to nothing opaque");
+        assert!(
+            chromatic * 4 > opaque,
+            "only {chromatic} of {opaque} opaque pixels carry chroma — this is the \
+             DeviceGray silhouette the row was filed for"
+        );
+        assert!(
+            picture.chunks_exact(4).all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]),
+            "not premultiplied: a channel exceeds its own alpha"
+        );
+    }
+
+    /// Lever 2, as a count. Three buckets asked for, one picture stored — the coverage
+    /// atlas would have stored three.
+    #[test]
+    fn three_subpixel_buckets_of_one_emoji_cost_one_colour_picture() {
+        let mut a = atlas();
+        if colour_face(&mut a, '🔥').is_none() {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+        let indices: Vec<u32> = (0..SUBPIXEL_BUCKETS)
+            .map(|b| a.index_for('🔥', Style::Regular, b))
+            .collect();
+        assert_eq!(a.colour_pictures(), 1, "one bucket, not {SUBPIXEL_BUCKETS}");
+        assert!(
+            indices.windows(2).all(|w| w[0] == w[1]),
+            "the three buckets took three table rows: {indices:?}"
+        );
+
+        // The control: the same three buckets of a letter still cost three pictures, so
+        // the collapse is the colour path's and not a change to the coverage atlas.
+        let letter: Vec<u32> = (0..SUBPIXEL_BUCKETS)
+            .map(|b| a.index_for('m', Style::Regular, b))
+            .collect();
+        assert_eq!(
+            letter.iter().collect::<std::collections::HashSet<_>>().len(),
+            SUBPIXEL_BUCKETS as usize,
+            "the coverage atlas lost its subpixel buckets: {letter:?}"
+        );
+    }
+
+    /// The live path for a real stream. `mt-core` hands the atlas `🔥` carrying VS16 as
+    /// a mark, so the cluster path has to reach the colour store too — a fix that only
+    /// routed `index_for` would pass its own unit test and never fire in the app.
+    #[test]
+    fn an_emoji_carrying_a_variation_selector_reaches_the_colour_store() {
+        let mut a = atlas();
+        if colour_face(&mut a, '🔥').is_none() {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+        let marks = ['\u{FE0F}', '\0', '\0'];
+        let index = a.index_for_cluster('🔥', &marks, Style::Regular, 0);
+        assert_ne!(index, BLANK_INDEX);
+        assert_ne!(
+            index & COLOUR_BIT,
+            0,
+            "VS16 sent the emoji down the coverage path — this is what the app draws"
+        );
+        assert!(a.has_colour_page());
+
+        // And a ZWJ sequence's base, which arrives the same shape.
+        let zwj = ['\u{200D}', '\0', '\0'];
+        let joined = a.index_for_cluster('👨', &zwj, Style::Regular, 0);
+        assert_ne!(joined & COLOUR_BIT, 0, "a ZWJ base lost its colour");
+    }
+
+    /// A monochrome cluster is untouched by any of it: an accented letter still packs
+    /// into the coverage sheet and opens no colour page.
+    #[test]
+    fn a_monochrome_cluster_still_takes_the_coverage_path() {
+        let mut a = atlas();
+        let marks = ['\u{0301}', '\0', '\0'];
+        let index = a.index_for_cluster('e', &marks, Style::Regular, 1);
+        assert_ne!(index, BLANK_INDEX);
+        assert_eq!(index & COLOUR_BIT, 0, "a Latin cluster was flagged colour");
+        assert!(!a.has_colour_page());
+    }
+
+    /// Part 5. The named face and the cascade agree, which is what makes naming it a
+    /// determinism guarantee rather than a change of pixels — the cascade already found
+    /// Apple Color Emoji, which is why `R9k-01`'s screenshot has Apple's silhouette.
+    #[test]
+    fn the_named_emoji_face_is_the_one_the_cascade_was_already_finding() {
+        let mut a = atlas();
+        let Some(cascaded) = colour_face(&mut a, '🔥') else {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        };
+        let named = a
+            .fonts_mut()
+            .resolve_in_emoji_face('🔥')
+            .expect("the named face has no fire emoji");
+        assert_eq!(
+            a.fonts().font(cascaded).family(),
+            a.fonts().font(named.font).family(),
+            "the named face and the cascade disagree; naming it changes pixels, not just \
+             determinism"
+        );
+    }
+
+    /// Below the emoji-presentation floor nothing moves. `→ ™ ⚠` keep whatever face the
+    /// cascade gave them today, so no existing golden can move because of part 5.
+    #[test]
+    fn a_text_presentation_character_is_left_to_the_cascade() {
+        let mut a = atlas();
+        for c in ['→', '™', '⚠', '✓', '▶'] {
+            let index = a.index_for(c, Style::Regular, 0);
+            assert_eq!(
+                index & COLOUR_BIT,
+                0,
+                "{c:?} was promoted to colour; it is text by default"
+            );
+        }
+        assert!(!a.has_colour_page(), "text-presentation characters opened a colour page");
+    }
+
+    /// A variation selector is an explicit request for the colour spelling, and `⚠️` is
+    /// how a real stream spells it. Without the promotion this stays the text family's
+    /// monochrome glyph — correct for a bare `⚠`, wrong here.
+    #[test]
+    fn an_emoji_presentation_selector_promotes_a_text_character_to_colour() {
+        let mut a = atlas();
+        if colour_face(&mut a, '🔥').is_none() {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+        let marks = ['\u{FE0F}', '\0', '\0'];
+        for c in ['⚠', '❤', '⭐'] {
+            let plain = a.index_for(c, Style::Regular, 0);
+            assert_eq!(plain & COLOUR_BIT, 0, "bare {c:?} must stay text");
+            let promoted = a.index_for_cluster(c, &marks, Style::Regular, 0);
+            assert_ne!(
+                promoted & COLOUR_BIT,
+                0,
+                "{c:?} + VS16 did not reach the colour store"
+            );
+        }
+    }
+
+    /// A full colour page is not fatal, exactly as a full coverage sheet is not: the
+    /// emoji draws blank and the counter says so.
+    #[test]
+    fn a_full_colour_page_reports_itself_instead_of_panicking() {
+        let mut a = atlas().with_colour_size(16);
+        if colour_face(&mut a, '🔥').is_none() {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+        // 16² cannot hold a single ~40 px emoji.
+        let index = a.index_for('🔥', Style::Regular, 0);
+        assert_eq!(index, BLANK_INDEX);
+        assert_eq!(a.colour_pack_failures(), 1);
+        assert_eq!(a.colour_pictures(), 0);
+    }
+}
+
+/// The bytes `R9k-01` owes, counted rather than estimated — `capacity_question`'s method
+/// applied to the colour store.
+///
+/// Counts, not timings: this session ran in a fan-out round and a frame time taken under
+/// three concurrent builds reports their cost as its own (`REMEDIATION.md` §1.11).
+#[cfg(test)]
+mod colour_capacity_question {
+    use super::*;
+
+    const PT: f64 = 14.0;
+    const SCALE: f64 = 2.0;
+
+    /// A spread of what a real session actually shows: status ticks, reactions, the
+    /// handful a prompt theme paints. Tens of distinct emoji, which is the demand the
+    /// page is sized to.
+    /// **Single codepoints only, all emoji-presentation by default.** A text-presentation
+    /// character promoted by VS16 — `⚠️` is `U+26A0 U+FE0F` — is two `char`s and takes the
+    /// cluster path, so putting one here would count its base as a coverage picture and
+    /// make this sweep measure two things at once. `an_emoji_presentation_selector_…`
+    /// covers that spelling.
+    const EMOJI: &str = "🔥✅❌🎉🚀💡🐛📦🔒🌟👍👎🧠🎯🔧📝🟢🔴🟡🔵🟩🥇🍎🌈🦀\
+                         😀😅😂🤔😎😴🙏👀💻📈📉🔍🧪🧵🪝🧩🎨📁";
+
+    fn grid_atlas() -> Atlas {
+        Atlas::new(FontSet::new(PT, SCALE).expect("no usable monospace font"))
+    }
+
+    /// What one colour page holds, what it costs, and what each of the row's three levers
+    /// is worth in bytes.
+    #[test]
+    fn what_the_colour_store_costs_and_what_each_lever_saves() {
+        let mut a = grid_atlas();
+        if a.fonts_mut()
+            .resolve('🔥', Style::Regular)
+            .map(|r| r.font)
+            .is_none_or(|f| !a.fonts().font(f).is_colour())
+        {
+            eprintln!("no colour emoji face on this machine; skipping");
+            return;
+        }
+
+        // Every bucket asked for, exactly as the grid asks: the collapse is the store's.
+        for c in EMOJI.chars() {
+            for bucket in 0..SUBPIXEL_BUCKETS {
+                a.index_for(c, Style::Regular, bucket);
+            }
+        }
+        let uploads = a.take_colour_uploads();
+        let distinct = uploads.len();
+        assert!(distinct > 0, "no emoji rasterized");
+
+        let px: usize = uploads
+            .iter()
+            .map(|u| (u.width as usize) * (u.height as usize))
+            .sum();
+        let (w_min, w_max) = (
+            uploads.iter().map(|u| u.width).min().unwrap(),
+            uploads.iter().map(|u| u.width).max().unwrap(),
+        );
+        let (h_min, h_max) = (
+            uploads.iter().map(|u| u.height).min().unwrap(),
+            uploads.iter().map(|u| u.height).max().unwrap(),
+        );
+        let mean_px = px / distinct;
+
+        let page = a.colour_page_bytes();
+        let page_px = (COLOUR_PAGE_SIZE as usize).pow(2);
+        println!(
+            "{PT} pt @ {SCALE}x · {distinct} distinct emoji · picture {w_min}..{w_max} × \
+             {h_min}..{h_max} px · mean {mean_px} px = {} B each",
+            mean_px * 4
+        );
+        println!(
+            "  colour page {COLOUR_PAGE_SIZE}² RGBA = {} B ({:.2} MB) · {:.1}% packed · \
+             {distinct} of ~{} pictures held",
+            page,
+            page as f64 / (1024.0 * 1024.0),
+            (px as f64 / page_px as f64) * 100.0,
+            page_px / mean_px,
+        );
+
+        // Lever 1 — lazy allocation. The whole page against a session that shows none.
+        let quiet = grid_atlas();
+        println!(
+            "  lever 1 lazy allocation: a session with no emoji pays {} B; this one pays {page} B",
+            quiet.colour_page_bytes()
+        );
+        assert_eq!(quiet.colour_page_bytes(), 0);
+
+        // Lever 2 — one bucket, not three. Measured as the pictures avoided.
+        println!(
+            "  lever 2 one bucket: {} pictures stored for {} bucket-requests · \
+             3 buckets would cost {} B of picture data against {} B",
+            a.colour_pictures(),
+            distinct * SUBPIXEL_BUCKETS as usize,
+            px * 4 * SUBPIXEL_BUCKETS as usize,
+            px * 4,
+        );
+        assert_eq!(a.colour_pictures() as usize, distinct);
+
+        // Lever 3 — a page sized to emoji demand. The text sheet's dimensions in RGBA.
+        let mirrored = (ATLAS_SIZE as usize).pow(2) * 4;
+        println!(
+            "  lever 3 page sized to demand: {COLOUR_PAGE_SIZE}² = {} B against \
+             {ATLAS_SIZE}² RGBA = {} B ({:.0} MB), a {}× saving",
+            page,
+            mirrored,
+            mirrored as f64 / (1024.0 * 1024.0),
+            mirrored / page,
+        );
+
+        // The page has to hold a real session's demand with room over, or lever 3 has
+        // been taken too far and emoji start drawing blank.
+        assert_eq!(
+            a.colour_pack_failures(),
+            0,
+            "{distinct} distinct emoji already fill a {COLOUR_PAGE_SIZE}² page"
+        );
+        assert!(
+            px * 3 < page_px,
+            "a real session's emoji already use a third of the page — size it up"
+        );
+    }
+
+    /// The control the acceptance property rests on: the coverage atlas's numbers with a
+    /// colour page open beside it are the numbers it has without one.
+    #[test]
+    fn the_coverage_atlas_does_not_move_when_a_colour_page_opens() {
+        let latin: Vec<char> = (' '..='~').collect();
+
+        let mut without = grid_atlas();
+        without.warm_buckets(latin.iter().copied(), &[0, 1, 2]);
+
+        let mut with = grid_atlas();
+        with.warm_buckets(latin.iter().copied(), &[0, 1, 2]);
+        for c in EMOJI.chars() {
+            with.index_for(c, Style::Regular, 0);
+        }
+
+        let coverage_pictures = |a: &Atlas| a.entries().len() - 1 - a.colour_pictures() as usize;
+        println!(
+            "coverage atlas · no emoji: {} pictures, {:.1}% packed · with {} emoji: {} \
+             pictures, {:.1}% packed",
+            coverage_pictures(&without),
+            without.occupancy() * 100.0,
+            with.colour_pictures(),
+            coverage_pictures(&with),
+            with.occupancy() * 100.0,
+        );
+        assert_eq!(
+            coverage_pictures(&without),
+            coverage_pictures(&with),
+            "an emoji added a picture to the coverage sheet"
+        );
+        assert!(
+            (without.occupancy() - with.occupancy()).abs() < f32::EPSILON,
+            "the coverage sheet's packed area moved: {} vs {}",
+            without.occupancy(),
+            with.occupancy()
+        );
+        assert_eq!(without.colour_page_bytes(), 0);
+        assert_eq!(
+            with.colour_page_bytes(),
+            (COLOUR_PAGE_SIZE as usize).pow(2) * 4
+        );
     }
 }
