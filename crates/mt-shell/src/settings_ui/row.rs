@@ -58,9 +58,6 @@ pub enum Kind {
 
 pub struct RowIvars {
     kind: Kind,
-    /// Whether the label column is the fixed gutter §2 gives Motion, or the label and its
-    /// control at opposite ends of the cell.
-    gutter: Cell<bool>,
     palette: RefCell<Palette>,
     /// Chip rects from the last draw, in this view's coordinates — a click reads them
     /// rather than re-deriving a layout that depended on measured text.
@@ -231,10 +228,9 @@ define_class!(
 );
 
 impl RowView {
-    pub(crate) fn new(mtm: MainThreadMarker, kind: Kind, gutter: bool) -> Retained<Self> {
+    pub(crate) fn new(mtm: MainThreadMarker, kind: Kind) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(RowIvars {
             kind,
-            gutter: Cell::new(gutter),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
             hits: RefCell::new(Vec::new()),
             track: Cell::new(None),
@@ -304,9 +300,6 @@ impl RowView {
             Control::Toggle => sc(TOGGLE_W),
             Control::Slider => sc(SLIDER_W),
             Control::Stepper => {
-                let value = format_value(field, &read(field));
-                let font = fonts::body(fonts::VALUE_PT);
-                let _ = value;
                 2.0 * sc(STEPPER_BUTTON) + 2.0 * sc(STEPPER_GAP) + sc(STEPPER_VALUE_W)
             }
             Control::Chips => {
@@ -611,23 +604,6 @@ impl RowView {
                     ))
                 }
                 .fill();
-            }
-            Stub::Slider(value) => {
-                let w = text_width(value, &font, &palette.fg);
-                let track_w = (width - w - sc(SLIDER_VALUE_GAP)).max(sc(SLIDER_TRACK));
-                pill(
-                    NSRect::new(
-                        NSPoint::new(x, centre - sc(SLIDER_TRACK) / 2.0),
-                        NSSize::new(track_w, sc(SLIDER_TRACK)),
-                    ),
-                    sc(SLIDER_TRACK) / 2.0,
-                );
-                draw_text(
-                    value,
-                    NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
-                    &font,
-                    &off,
-                );
             }
             Stub::Keycap(keys) => {
                 let cap_font = fonts::medium(fonts::VALUE_PT);

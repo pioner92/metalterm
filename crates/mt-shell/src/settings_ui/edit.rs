@@ -60,10 +60,6 @@ impl Line {
         self.caret.min(self.text.len())
     }
 
-    pub(crate) fn end(&self) -> usize {
-        self.text.len()
-    }
-
     /// The selected range, ordered, or `None` when the caret is alone.
     ///
     /// An anchor sitting exactly on the caret is not a selection: shift-left then
@@ -439,7 +435,7 @@ mod tests {
     fn a_click_inside_a_multibyte_character_lands_on_its_boundary() {
         // `Ю` is two bytes, `世` is three: offsets 1, 3 and 4 are all mid-character.
         let mut line = Line::new(String::from("Ю世x"));
-        assert_eq!(line.end(), 6);
+        assert_eq!(line.text().len(), 6);
         for index in [1usize, 3, 4] {
             line.caret_to(index);
             assert!(line.text().is_char_boundary(line.caret()), "caret_to({index})");
@@ -575,9 +571,9 @@ mod tests {
         for _ in 0..3 {
             line.move_word(true, false);
         }
-        assert_eq!(line.caret(), line.end());
+        assert_eq!(line.caret(), line.text().len());
         line.move_word(true, false);
-        assert_eq!(line.caret(), line.end(), "the motion ran off the end");
+        assert_eq!(line.caret(), line.text().len(), "the motion ran off the end");
 
         // Multi-byte, because every caret in this file is a byte offset.
         let mut line = Line::new(String::from("/opt/ünïcode/bin"));

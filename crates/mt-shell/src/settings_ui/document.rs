@@ -146,7 +146,7 @@ impl SettingsDocument {
                         stub: *stub,
                     },
                 };
-                let view = RowView::new(mtm, kind, group.gutter);
+                let view = RowView::new(mtm, kind);
                 self.addSubview(&view);
                 rows.push(view);
             }

@@ -21,8 +21,9 @@ pub enum Stub {
     /// Chip run, and which chip the design shows selected.
     Chips(&'static [&'static str], usize),
     Toggle(bool),
-    /// A slider, and the value the design prints beside it.
-    Slider(&'static str),
+    // `Slider(&'static str)` — the design's `94%` track — was here until 2026-08-18.
+    // Its one user was Motion's opacity row, wired that day (`R9e-06`); the live control is
+    // `Control::Slider`, which measures its own widest value. Same rule as `Dropdown`.
     // `Dropdown(&'static str)` — the design's `/bin/zsh ▾` — was here until 2026-08-18.
     // Its one user was the `Shell` row, now `Field::ShellCommand` on a `Control::Text`,
     // and the design has no second pop-up. Removed rather than kept for a hypothetical
@@ -62,8 +63,9 @@ pub struct Group {
     pub rows: &'static [Row],
     /// True for `PALETTE`, which is the theme grid rather than a list of rows.
     pub cards: bool,
-    /// True for Motion's, which §2 lays out in one column with a fixed label gutter.
-    pub gutter: bool,
+    // `gutter: bool` — true for Motion's two groups — was here until 2026-08-18. Nothing
+    // read it: `RowView::control_box` always places the label column at §2's fixed 216 pt,
+    // for every group, and says there why the flush-right variant is not coming back.
     /// True for `BINDINGS`, whose rows the design separates with a hairline — a list of
     /// shortcuts rather than a list of settings, and it reads as one.
     pub ruled: bool,
@@ -85,7 +87,6 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
         note,
         rows,
         cards: false,
-        gutter: false,
         ruled: false,
         needs_material: false,
     }
@@ -132,7 +133,6 @@ pub static TABS: &[Tab] = &[
                 note: "18 built in \u{00b7} 4 with a shader surface",
                 rows: &[],
                 cards: true,
-                gutter: false,
                 ruled: false,
                 needs_material: false,
             },
@@ -143,7 +143,6 @@ pub static TABS: &[Tab] = &[
                 note: "sheen 0 is a flat matte body",
                 rows: &[Row::Wired(Field::Grain), Row::Wired(Field::Sheen)],
                 cards: false,
-                gutter: false,
                 ruled: false,
                 needs_material: true,
             },
@@ -206,7 +205,6 @@ pub static TABS: &[Tab] = &[
                     Row::Wired(Field::CursorMotion),
                 ],
                 cards: false,
-                gutter: true,
                 ruled: false,
                 needs_material: false,
             },
@@ -215,7 +213,6 @@ pub static TABS: &[Tab] = &[
                 note: "",
                 rows: &[Row::Wired(Field::Duration), Row::Wired(Field::ReduceMotion)],
                 cards: false,
-                gutter: true,
                 ruled: false,
                 needs_material: false,
             },
@@ -273,7 +270,6 @@ pub static TABS: &[Tab] = &[
                 title: "SESSION",
                 note: "every one of these fires today \u{b7} recording a new one is not built yet",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
@@ -291,7 +287,6 @@ pub static TABS: &[Tab] = &[
                 title: "FONT SIZE",
                 note: "",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
@@ -304,7 +299,6 @@ pub static TABS: &[Tab] = &[
                 title: "SCROLLING",
                 note: "",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
@@ -322,7 +316,6 @@ pub static TABS: &[Tab] = &[
                 title: "TABS",
                 note: "",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
@@ -340,7 +333,6 @@ pub static TABS: &[Tab] = &[
                 title: "SPLITS",
                 note: "",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
@@ -359,7 +351,6 @@ pub static TABS: &[Tab] = &[
                 title: "WINDOW",
                 note: "",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[
@@ -378,7 +369,6 @@ pub static TABS: &[Tab] = &[
                 title: "SENT TO THE SHELL",
                 note: "the line editor's own chords, passed through rather than claimed",
                 cards: false,
-                gutter: false,
                 ruled: true,
                 needs_material: false,
                 rows: &[

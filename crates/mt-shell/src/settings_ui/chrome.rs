@@ -294,11 +294,6 @@ impl SidebarView {
         self.setNeedsDisplay(true);
     }
 
-    #[must_use]
-    pub(crate) fn tab(&self) -> usize {
-        self.ivars().document.tab()
-    }
-
     fn row_frame(index: usize, width: f64) -> NSRect {
         NSRect::new(
             NSPoint::new(

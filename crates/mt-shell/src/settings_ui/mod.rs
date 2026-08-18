@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFont, NSStringDrawing, NSView, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSFont, NSStringDrawing, NSWindow, NSWindowStyleMask,
     NSWindowTabbingMode,
 };
 use objc2_foundation::{
@@ -378,15 +378,6 @@ fn with_root(f: impl FnOnce(&chrome::RootView)) {
         && let Some(root) = view.downcast_ref::<chrome::RootView>()
     {
         f(root);
-    }
-}
-
-/// Marks a view and everything under it for display. Used after a theme change, which
-/// moves every colour in the tree at once.
-pub(crate) fn mark_tree_dirty(view: &NSView) {
-    view.setNeedsDisplay(true);
-    for child in view.subviews() {
-        mark_tree_dirty(&child);
     }
 }
 
