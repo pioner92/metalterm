@@ -784,6 +784,12 @@ impl Session {
         self.term.state.newline_mode()
     }
 
+    /// The kitty keyboard protocol's flags and xterm's `modifyOtherKeys` level — the
+    /// third input mode the model holds for the key encoder, beside the two above.
+    pub fn keyboard_protocol(&self) -> crate::term::KeyboardProtocol {
+        self.term.state.keyboard_protocol()
+    }
+
     /// DECSCUSR. `None` until an application asks, so the user's setting stands.
     pub fn cursor_shape(&self) -> Option<crate::CursorShape> {
         self.term.state.cursor_shape

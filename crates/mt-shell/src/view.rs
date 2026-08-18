@@ -3003,21 +3003,31 @@ impl TerminalView {
             return;
         }
 
-        let (application_cursor, application_keypad, newline_mode) = {
+        let (application_cursor, application_keypad, newline_mode, keyboard) = {
             let renderer = self.ivars().renderer.borrow();
+            let keyboard = renderer.keyboard_protocol();
             (
                 renderer.application_cursor(),
                 renderer.application_keypad(),
                 renderer.newline_mode(),
+                keys::KeyboardProtocol {
+                    kitty_flags: keyboard.kitty_flags(),
+                    modify_other_keys: keyboard.modify_other_keys(),
+                },
             )
         };
-        let Some(bytes) = keys::encode_with_modes(
+        // The fourth mode, and the only one that can change what a *text* key sends: a
+        // program that pushed kitty flags or set `modifyOtherKeys` asked for its keys
+        // unambiguously encoded. Both are zero until one does, and `encode_with_keyboard`
+        // is then the legacy encoder byte for byte.
+        let Some(bytes) = keys::encode_with_keyboard(
             key_code,
             &chars,
             mods,
             application_cursor,
             application_keypad,
             newline_mode,
+            keyboard,
         ) else {
             return;
         };

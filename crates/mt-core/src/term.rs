@@ -238,6 +238,154 @@ pub enum CursorShape {
     Bar,
 }
 
+/// The kitty keyboard protocol's five flag bits, as all three lineages spell them:
+/// `rio-vt-0.5.24/src/ansi/mod.rs:86-101`, `wezterm-input-types/src/lib.rs:2035-2042`
+/// and `libghostty-vt-sys-0.2.1/src/bindings.rs:74-80` agree bit for bit, including
+/// ghostty's `KITTY_KEY_ALL = 31`.
+pub mod kitty {
+    /// `Esc`, and every `ctrl`/`alt` combination, come back as `CSI … u` instead of the
+    /// legacy byte a program cannot tell apart from a real escape.
+    pub const DISAMBIGUATE: u8 = 1;
+    /// Key release and repeat are reported as well as press.
+    pub const REPORT_EVENT_TYPES: u8 = 2;
+    /// The shifted key and the base-layout key ride along as sub-parameters.
+    pub const REPORT_ALTERNATE_KEYS: u8 = 4;
+    /// Every key becomes an escape sequence, including plain text keys.
+    pub const REPORT_ALL_AS_ESCAPE: u8 = 8;
+    /// The text a key would have produced rides along after the modifiers.
+    pub const REPORT_ASSOCIATED_TEXT: u8 = 16;
+    /// Every bit the protocol defines.
+    pub const ALL: u8 = 31;
+
+    /// The bits this terminal will actually let a program set.
+    ///
+    /// Not `ALL`, and every omission is a capability the shell cannot reach today.
+    /// Accepting a bit and dropping what it asks for would answer the query with a
+    /// capability we do not have — the same reason DA1 declines sixel (`\e[?62;22c`) and
+    /// the terminfo declines `Setulc`. A program that sets 31 reads back 17 and knows
+    /// exactly where it stands.
+    ///
+    /// - `REPORT_EVENT_TYPES` needs key-*up* events, and `mt_shell::view` implements
+    ///   `keyDown:` only.
+    /// - `REPORT_ALTERNATE_KEYS` needs the base-layout key behind the one macOS reports.
+    /// - `REPORT_ALL_AS_ESCAPE` is **encoded** by `keys::kitty_sequence` and still not
+    ///   offered, because an unmodified text key never reaches that encoder: AppKit routes
+    ///   it to the input method, and `view.rs`'s `insertText:` writes it to the pty
+    ///   itself. Advertising the bit would promise `CSI 97;1u` for `a` and deliver `a`.
+    ///   The encoder is ready; the route is the row (`INBOX-R7-02a.md`, `R7-02a-02`).
+    pub const SUPPORTED: u8 = DISAMBIGUATE | REPORT_ASSOCIATED_TEXT;
+}
+
+/// How deep the flag stack goes before the oldest entry is dropped.
+///
+/// The two lineages differ and both are bounded: rio takes 8
+/// (`rio-vt-0.5.24/src/crosswords/mod.rs:424`), wezterm 128
+/// (`wezterm/term/src/terminalstate/performer.rs:553-555`). An unbounded stack is a
+/// memory bug wearing a feature's clothes — a program in a loop pushing without popping
+/// would grow it forever — so this is 8, rio's number, at one byte a level.
+const KITTY_STACK_DEPTH: usize = 8;
+
+/// The keyboard-protocol state: the kitty flag stack, and xterm's `modifyOtherKeys`
+/// level beside it.
+///
+/// Both are *input* modes. Nothing in here changes a cell; what they change is the bytes
+/// the key encoder produces, and that encoder is `mt_shell::keys`, one crate up. This is
+/// the same split `application_keypad` and `newline_mode` already have — the model owns
+/// the bit because the sequence that sets it arrives in the byte stream, and the shell
+/// reads it back through [`TermState::keyboard_protocol`].
+///
+/// The stack is per screen, as it is in both lineages — wezterm hangs it off `Screen`
+/// (`term/src/screen.rs:38`), rio keeps an `inactive_keyboard_mode_stack` it swaps
+/// (`crosswords/mod.rs:480`). A full-screen program that pushes flags and dies without
+/// popping them must not leave the shell underneath it in a protocol the shell never
+/// asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardProtocol {
+    /// Level 0 is the base and is never popped; `depth` counts the pushes above it.
+    stack: [u8; KITTY_STACK_DEPTH],
+    depth: usize,
+    /// The screen that is not showing keeps its own stack, swapped on `?1049` and its
+    /// two siblings.
+    inactive: [u8; KITTY_STACK_DEPTH],
+    inactive_depth: usize,
+    /// xterm's `modifyOtherKeys` level: 0 off, 1 all but the well-known keys, 2 every
+    /// modified key. `CSI > 4 ; Pv m`.
+    modify_other_keys: u8,
+}
+
+impl Default for KeyboardProtocol {
+    fn default() -> Self {
+        Self {
+            stack: [0; KITTY_STACK_DEPTH],
+            depth: 0,
+            inactive: [0; KITTY_STACK_DEPTH],
+            inactive_depth: 0,
+            modify_other_keys: 0,
+        }
+    }
+}
+
+impl KeyboardProtocol {
+    /// The flags in effect — the top of the stack, or none at all when it is empty.
+    pub fn kitty_flags(&self) -> u8 {
+        if self.depth == 0 {
+            0
+        } else {
+            self.stack[self.depth - 1]
+        }
+    }
+
+    /// xterm's `modifyOtherKeys` level, 0 when the mode is off.
+    pub fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys
+    }
+
+    /// `CSI > flags u`. A push past the limit drops the *oldest* level rather than
+    /// refusing the push, which is wezterm's choice
+    /// (`terminalstate/performer.rs:553-555`) and the only one of the two that keeps the
+    /// flags currently in effect correct: rio's ring wraps its index instead
+    /// (`crosswords/mod.rs:3943-3947`), so its ninth push overwrites the base level and
+    /// its pop-past-empty lands on a stale entry.
+    fn push(&mut self, flags: u8) {
+        if self.depth == KITTY_STACK_DEPTH {
+            self.stack.copy_within(1.., 0);
+            self.depth -= 1;
+        }
+        self.stack[self.depth] = flags & kitty::SUPPORTED;
+        self.depth += 1;
+    }
+
+    /// `CSI < number u`. Popping more levels than exist empties the stack and leaves the
+    /// flags at zero, which is the state a program that never spoke the protocol sees.
+    fn pop(&mut self, count: u16) {
+        self.depth = self.depth.saturating_sub(usize::from(count));
+    }
+
+    /// `CSI = flags ; mode u`, where mode is 1 replace, 2 set the named bits, 3 clear
+    /// them. Both lineages read anything else as replace
+    /// (`rio .../handler.rs:1501-1506`, `wezterm .../performer.rs:529-533`), and a set
+    /// with an empty stack writes the base level rather than pushing one.
+    fn set(&mut self, flags: u8, mode: u16) {
+        let flags = flags & kitty::SUPPORTED;
+        let current = self.kitty_flags();
+        let next = match mode {
+            2 => current | flags,
+            3 => current & !flags,
+            _ => flags,
+        };
+        if self.depth == 0 {
+            self.depth = 1;
+        }
+        self.stack[self.depth - 1] = next;
+    }
+
+    /// The screens change places; so do their stacks.
+    fn swap_screens(&mut self) {
+        std::mem::swap(&mut self.stack, &mut self.inactive);
+        std::mem::swap(&mut self.depth, &mut self.inactive_depth);
+    }
+}
+
 pub struct TermState {
     pub screen: Screen,
     /// Inline objects placed in this session's output (OUTPUT_ELEMENTS §5).
@@ -438,6 +586,9 @@ pub struct TermState {
     /// DECKPAM (`ESC =`) / DECKPNM (`ESC >`), also spelled DECNKM (`?66`). See
     /// [`Self::application_keypad`] for the model's whole side of it.
     application_keypad: bool,
+    /// The kitty keyboard protocol's flag stack and xterm's `modifyOtherKeys` level.
+    /// Set here, read by the key encoder one crate up — see [`KeyboardProtocol`].
+    keyboard: KeyboardProtocol,
     pub title: String,
     title_revision: u64,
     semantic: SemanticTracker,
@@ -529,6 +680,7 @@ impl TermState {
             alternate_scroll: true,
             synchronized_output: false,
             application_keypad: false,
+            keyboard: KeyboardProtocol::default(),
             title: String::new(),
             title_revision: 0,
             semantic: SemanticTracker::default(),
@@ -901,6 +1053,23 @@ impl TermState {
     /// set either alone, so the keypad branch cannot hang off `application_cursor`.
     pub fn application_keypad(&self) -> bool {
         self.application_keypad
+    }
+
+    /// The `CSI ? flags u` report — the flags the stack holds right now. Same shape in
+    /// both lineages (`rio .../crosswords/mod.rs:3936`,
+    /// `wezterm .../terminalstate/performer.rs:570`).
+    fn kitty_flags_report(&self) -> String {
+        format!("\x1b[?{}u", self.keyboard.kitty_flags())
+    }
+
+    /// The keyboard-protocol state a key encoder needs: the kitty flag stack's top and
+    /// the `modifyOtherKeys` level.
+    ///
+    /// The third of the three input modes this model holds but does not act on, beside
+    /// [`Self::application_keypad`] and [`Self::newline_mode`] — the bytes a keystroke
+    /// produces are `mt_shell::keys`'s to build, and this is what it reads them from.
+    pub fn keyboard_protocol(&self) -> KeyboardProtocol {
+        self.keyboard
     }
 
     /// Bytes owed to the child when the window takes or loses key status, or `None`
@@ -1783,6 +1952,23 @@ struct Performer<'a>(&'a mut TermState);
 ///
 /// Absent on purpose: `m` (`SGR`), `h`/`l` (`SM`/`RM`) and `s`/`u`. The first three are
 /// variadic — a parameter *list* is the point — and `s` is the ambiguity above.
+/// Whether `CSI ? u` is answered at all.
+///
+/// The query is how a program discovers the protocol, so it is the *advertisement*, and
+/// it stayed `false` while the encoder still produced legacy bytes — a program that gets
+/// an answer and pushes flags is worse off than one that was never offered the protocol.
+/// It is `true` since `mt_shell::view`'s `keyDown:` passes
+/// [`TermState::keyboard_protocol`] to `keys::encode_with_keyboard`, which is what makes
+/// the answer true. **Do not flip this without following that call.**
+const KITTY_KEYBOARD_ADVERTISED: bool = true;
+
+/// One kitty flag parameter, truncated as both lineages truncate it — the defined bits
+/// of the low byte, `KeyboardModes::from_bits_truncate(param as u8)` at
+/// `rio-vt-0.5.24/src/performer/handler.rs:1500`.
+const fn kitty_flag_arg(value: u16) -> u8 {
+    (value as u8) & kitty::ALL
+}
+
 const fn fixed_arity(action: char) -> Option<usize> {
     Some(match action {
         // `Pn`. `CUU`/`CUD`/`CUF`/`CUB`, `CHA`/`HPA`/`VPA`, `ED`/`EL`, `IL`/`DL`, `DCH`/`ICH`,
@@ -2235,7 +2421,46 @@ impl Perform for Performer<'_> {
             // fork on the mode. If margins are ever added, this arm forks with them.
             's' if intermediates.is_empty() => t.save_cursor(),
             'u' if intermediates.is_empty() => t.restore_cursor(),
+            // The kitty keyboard protocol's four operations, which are four features and
+            // not one. `?` asks what is in effect, `>` pushes a level, `<` pops levels,
+            // `=` writes the level in place. Same four finals in both lineages —
+            // `rio .../performer/handler.rs:1498-1527`,
+            // `wezterm .../terminalstate/performer.rs:523-577`.
+            //
+            // **The query is the advertisement.** A program that gets an answer starts
+            // pushing flags and expects its keys back kitty-encoded, and that encoding
+            // lives in `mt_shell::keys` — one crate up, outside anything the oracle can
+            // witness. `KITTY_KEYBOARD_ADVERTISED` is the one switch that ties the two
+            // halves together: it says the encoder on the other side of the seam is
+            // reading `keyboard_protocol()`.
+            'u' if intermediates == b"?" => {
+                if KITTY_KEYBOARD_ADVERTISED {
+                    t.reply
+                        .extend_from_slice(t.kitty_flags_report().as_bytes());
+                }
+            }
+            'u' if intermediates == b">" => t.keyboard.push(kitty_flag_arg(arg(0, 0))),
+            'u' if intermediates == b"<" => t.keyboard.pop(arg(0, 1)),
+            'u' if intermediates == b"=" => {
+                t.keyboard.set(kitty_flag_arg(arg(0, 0)), arg(1, 1));
+            }
             'm' if standard => t.apply_sgr(params),
+            // XTMODKEYS, `CSI > Pp ; Pv m`. Only resource 4 — `modifyOtherKeys` — is a
+            // mode this terminal has anything to do with; xterm's other three
+            // (`modifyKeyboard`, `modifyCursorKeys`, `modifyFunctionKeys`) select between
+            // encodings we do not vary and are dropped, which is wezterm's answer too
+            // (`terminalstate/mod.rs:1960-1965`, a log line and nothing else).
+            //
+            // An omitted or zero `Pv` turns the mode off — `Some(0) => None` at
+            // `wezterm .../terminalstate/mod.rs:1954-1957`. Note the arm above this one:
+            // `standard` is what keeps `CSI > 4 ; 0 m` out of `apply_sgr`, and
+            // `modify_other_keys_is_not_reinterpreted_as_sgr` is its guard. That test is
+            // about the *parse*; this arm is the mode it was parsing.
+            'm' if intermediates == b">" => {
+                if arg(0, 0) == 4 {
+                    t.keyboard.modify_other_keys = arg(1, 0).min(2) as u8;
+                }
+            }
             // REP: repeats the last character `print()` placed. `last_printed` is only
             // ever set by a print, never cleared by anything else — a cursor move or
             // control byte in between does not reset it, matching real xterm, where
@@ -2344,10 +2569,23 @@ impl Perform for Performer<'_> {
                         // saved cursor. See
                         // `alternate_screen_cursor_does_not_clobber_dec_saved_cursor`.
                         code @ (1047 | 1049 | 47) => {
+                            let was_alternate = t.alternate_active();
                             if set {
                                 t.enter_alternate(code);
                             } else {
                                 t.leave_alternate(code);
+                            }
+                            // The kitty flag stack belongs to the screen, as it does in
+                            // both lineages, so it changes places when the screens do —
+                            // a full-screen program that pushes flags and dies without
+                            // popping them must not leave the shell underneath it in a
+                            // protocol the shell never asked for. Guarded on the
+                            // transition rather than on `set`: `enter_alternate` and
+                            // `leave_alternate` both return early when they are already
+                            // where they are being sent, and a second `?1049h` would
+                            // otherwise swap a stack that never moved.
+                            if t.alternate_active() != was_alternate {
+                                t.keyboard.swap_screens();
                             }
                         }
                         _ => {}
@@ -2468,6 +2706,13 @@ impl Perform for Performer<'_> {
                 // later `CUP` in the session is silently offset.
                 t.origin_mode = false;
                 t.application_keypad = false;
+                // `modifyOtherKeys` goes off and the kitty flag stack stays, which is
+                // the only reading a lineage gives us: wezterm's soft reset clears
+                // `modify_other_keys` (`terminalstate/mod.rs:1268`) and leaves
+                // `keyboard_stack` alone — that stack is cleared by `full_reset` only
+                // (`term/src/screen.rs:92-94`). A program uses DECSTR to unstick a mode
+                // it did not set; the kitty stack it pushed itself is not that.
+                t.keyboard.modify_other_keys = 0;
                 t.cursor_shape = None;
                 t.cursor_blink = None;
                 t.shifted_out = false;
@@ -2569,6 +2814,13 @@ impl Perform for Performer<'_> {
                 t.scroll_bottom = t.rows().saturating_sub(1);
                 t.origin_mode = false;
                 t.application_keypad = false;
+                // RIS clears the whole keyboard protocol — both stacks and the
+                // `modifyOtherKeys` level. Both lineages do
+                // (`rio .../crosswords/mod.rs:3331-3334`,
+                // `wezterm .../performer.rs:700-701` with `screen.rs:92-94`), and it is
+                // what `reset` is for: a program that died holding the protocol has left
+                // every keystroke encoded in a form the shell does not speak.
+                t.keyboard = KeyboardProtocol::default();
                 t.reset_tab_stops();
                 t.cursor_shape = None;
                 t.cursor_blink = None;
@@ -6672,6 +6924,224 @@ mod tests {
                 "the bulk path skipped column {col}: a rewrite that changed only the background"
             );
         }
+    }
+
+    // --- The kitty keyboard protocol's flag stack (M7) and modifyOtherKeys (M8) ---
+    //
+    // Four operations, and they are four features: a program that queries and gets no
+    // answer falls back correctly, and a program that pushes onto a stack that never pops
+    // is worse off than one that was never offered the protocol. Each gets its own guard.
+    // The bytes a keystroke then produces are `mt_shell::keys`'s half of the seam and are
+    // guarded there — nothing in this file encodes a key.
+
+    #[test]
+    fn a_pushed_kitty_flag_level_becomes_the_flags_in_effect() {
+        let mut t = term(20, 5);
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 0);
+        feed(&mut t, "\x1b[>1u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 1);
+        feed(&mut t, "\x1b[>17u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 17, "the new top");
+    }
+
+    #[test]
+    fn popping_a_kitty_level_restores_the_one_beneath_it() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>1u\x1b[>16u");
+        feed(&mut t, "\x1b[<u");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            1,
+            "a bare `CSI < u` pops one level"
+        );
+        feed(&mut t, "\x1b[>16u\x1b[>1u");
+        feed(&mut t, "\x1b[<2u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 1, "two at once");
+    }
+
+    #[test]
+    fn a_kitty_set_replaces_unions_and_clears_by_mode() {
+        let mut t = term(20, 5);
+        // 1 = replace, and it is the default a bare `CSI = flags u` takes.
+        feed(&mut t, "\x1b[=17;1u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 17);
+        feed(&mut t, "\x1b[=1u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 1, "bare = replaces");
+        // 2 = set the named bits, 3 = clear them.
+        feed(&mut t, "\x1b[=16;2u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 17);
+        feed(&mut t, "\x1b[=1;3u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 16);
+        // A set writes the level in place: it is not a push, so one pop still empties it.
+        feed(&mut t, "\x1b[<u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 0);
+    }
+
+    /// A stack a program can grow without bound is a memory bug wearing a feature's
+    /// clothes. The bound is witnessed from outside: a thousand pushes and eight pops
+    /// must land back at no flags, which an unbounded stack cannot do.
+    #[test]
+    fn the_kitty_flag_stack_is_bounded_and_keeps_the_top_correct() {
+        let mut t = term(20, 5);
+        for _ in 0..1000 {
+            feed(&mut t, "\x1b[>1u");
+        }
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            1,
+            "the level in effect is always the last one pushed"
+        );
+        feed(&mut t, "\x1b[>16u");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            16,
+            "the newest level survives the overflow, not the oldest"
+        );
+        feed(&mut t, "\x1b[<8u");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            0,
+            "eight pops empty the whole stack: nothing older than that was kept"
+        );
+    }
+
+    #[test]
+    fn popping_past_the_bottom_of_the_kitty_stack_leaves_no_flags() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>1u");
+        feed(&mut t, "\x1b[<99u");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 0);
+        feed(&mut t, "\x1b[<u");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            0,
+            "a pop on an empty stack is a no-op, not an underflow"
+        );
+    }
+
+    /// Three bits of the five need something this terminal cannot reach — key *release*
+    /// events, the base-layout key behind the one macOS reports, and a plain text key that
+    /// arrives at the key encoder rather than at the input method — so they are refused
+    /// rather than accepted and dropped. Same honesty as DA1 declining sixel.
+    #[test]
+    fn kitty_flags_this_terminal_cannot_honour_are_refused() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>31u");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            kitty::SUPPORTED,
+            "a program asking for all five is told which two it got"
+        );
+        assert_eq!(kitty::SUPPORTED, 17, "1 | 16 — see the constant for each omission");
+        feed(&mut t, "\x1b[=6;2u");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            kitty::SUPPORTED,
+            "the unsupported bits do not sneak in through a union either"
+        );
+    }
+
+    /// The query is the protocol's advertisement, and this is the assertion that says the
+    /// advertisement is true: it answers only because `mt_shell::view` passes
+    /// `keyboard_protocol()` to `keys::encode_with_keyboard`. Byte for byte the reply both
+    /// lineages give — measured, `INBOX-R7-02a.md` §2.
+    #[test]
+    fn the_kitty_query_answers_with_the_flags_in_effect() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[?u");
+        assert_eq!(t.state.reply, b"\x1b[?0u", "nothing set, and it says so");
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[>1u\x1b[?u");
+        assert_eq!(t.state.reply, b"\x1b[?1u");
+        t.state.reply.clear();
+        feed(&mut t, "\x1b[<u\x1b[?u");
+        assert_eq!(t.state.reply, b"\x1b[?0u", "and it tracks the pop");
+        assert!(
+            KITTY_KEYBOARD_ADVERTISED,
+            "the const is what makes the answer true; it names the encoder that honours it"
+        );
+    }
+
+    #[test]
+    fn a_reset_clears_the_keyboard_protocol_and_a_soft_reset_keeps_the_stack() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>1u\x1b[>16u\x1b[>4;2m");
+        feed(&mut t, "\x1b[!p");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            16,
+            "DECSTR does not take away the stack a program pushed itself"
+        );
+        assert_eq!(
+            t.state.keyboard_protocol().modify_other_keys(),
+            0,
+            "DECSTR does clear modifyOtherKeys, as wezterm's soft reset does"
+        );
+        feed(&mut t, "\x1b[>4;2m\x1bc");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 0, "RIS clears all");
+        assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 0);
+    }
+
+    /// The stack belongs to the screen in both lineages. A full-screen program that
+    /// pushes flags and dies without popping them must not leave the shell underneath it
+    /// speaking a protocol the shell never asked for.
+    #[test]
+    fn the_kitty_flag_stack_belongs_to_the_screen() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>1u");
+        feed(&mut t, "\x1b[?1049h");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            0,
+            "the alternate screen starts with a stack of its own"
+        );
+        feed(&mut t, "\x1b[>16u\x1b[>17u");
+        feed(&mut t, "\x1b[?1049l");
+        assert_eq!(
+            t.state.keyboard_protocol().kitty_flags(),
+            1,
+            "leaving the alternate screen leaves its unpopped levels with it"
+        );
+        // A repeated set must not swap a stack that did not move.
+        feed(&mut t, "\x1b[?1049h\x1b[?1049h\x1b[?1049l");
+        assert_eq!(t.state.keyboard_protocol().kitty_flags(), 1);
+    }
+
+    #[test]
+    fn modify_other_keys_records_the_level_the_program_asked_for() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[>4;2m");
+        assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 2);
+        feed(&mut t, "\x1b[>4;1m");
+        assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 1);
+        // Level 0 and an omitted level both turn it off — `Some(0) => None` in wezterm.
+        feed(&mut t, "\x1b[>4;0m");
+        assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 0);
+        feed(&mut t, "\x1b[>4;2m\x1b[>4m");
+        assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 0);
+        // xterm's other three resources select between encodings we do not vary.
+        feed(&mut t, "\x1b[>1;2m");
+        assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 0);
+    }
+
+    /// The fallback, on this side of the seam: every one of these sequences is invisible
+    /// to the screen and answers nothing, so a program that sends them by accident — or a
+    /// terminal recording replayed into ours — draws exactly what it drew before.
+    #[test]
+    fn the_keyboard_protocol_sequences_never_reach_the_screen() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[31mab\x1b[?u\x1b[>1u\x1b[<u\x1b[=9;2u\x1b[>4;2mcd");
+        assert_eq!(line(&t, 0), "abcd");
+        assert_eq!(t.cursor(), (4, 0));
+        assert_eq!(
+            t.state.reply, b"\x1b[?0u",
+            "the query answers and the other five say nothing at all"
+        );
+        assert_eq!(
+            t.cell(0, 0).unwrap().fg,
+            t.cell(3, 0).unwrap().fg,
+            "the pen the program was drawing with survives all six"
+        );
     }
 }
 

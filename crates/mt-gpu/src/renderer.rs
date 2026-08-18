@@ -3419,6 +3419,15 @@ impl Renderer {
             .is_some_and(|session| session.newline_mode())
     }
 
+    /// The kitty keyboard protocol's flags and the `modifyOtherKeys` level, for the key
+    /// encoder. No session means no program has asked for either.
+    pub fn keyboard_protocol(&self) -> mt_core::term::KeyboardProtocol {
+        self.session
+            .as_ref()
+            .map(|session| session.keyboard_protocol())
+            .unwrap_or_default()
+    }
+
     pub fn bracketed_paste(&self) -> bool {
         self.session.as_ref().is_some_and(Session::bracketed_paste)
     }
