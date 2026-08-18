@@ -55,10 +55,14 @@ fn main() -> ExitCode {
     let result = match task.as_str() {
         "bundle" => bundle(release).map(|_| ()),
         "run" => bundle(release).and_then(|app| launch(&app)),
+        "stress" => stress(),
         "release" => cut_release(),
         "appcast" => appcast(),
         _ => {
-            eprintln!("usage: cargo xtask <bundle|run|release|appcast|gate> [--release]");
+            eprintln!(
+                "usage: cargo xtask <bundle|run|release|appcast|gate|stress> [--release]"
+            );
+            eprintln!("       cargo xtask stress --combined [--mb N] [--seconds N]");
             eprintln!("       cargo xtask gate --list");
             return ExitCode::FAILURE;
         }
@@ -922,5 +926,68 @@ mod tests {
         let page = Path::new("index.html");
         assert!(replace_between("<p>no markers here</p>", "<span id=\"dlFacts\">", "</span>", "x", page).is_err());
         assert!(replace_between("<span id=\"dlFacts\">unclosed", "<span id=\"dlFacts\">", "</span>", "x", page).is_err());
+    }
+}
+
+/// `cargo xtask stress --combined` — W9.1's long pass over the harness the gate already
+/// runs short.
+///
+/// It does not carry its own copy of the stress logic. That logic is
+/// `crates/mt-core/tests/{stress,latency}.rs`, which the `stress` gate step runs on every
+/// `cargo xtask gate`; this subcommand is the same tests with the volume knobs turned up
+/// and `--release` forced. A measurement that lives beside the gate is one nobody runs —
+/// the whole point of W9 — so there is one harness and two volumes, not two harnesses.
+///
+/// The knobs are also METHOD §6's positive controls: raise `--mb` or `--seconds` and every
+/// figure the run prints moves. They are echoed into the command line below so a reading
+/// can be reproduced from what was printed.
+///
+/// **It is a timing, so it wants a quiet machine** (METHOD §7, §9). The loaded-machine
+/// figure looks exactly like the idle one and is the other build's cost.
+fn stress() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(2).collect();
+    let value = |flag: &str, default: usize| -> usize {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    for a in &args {
+        if a.starts_with("--") && !["--combined", "--mb", "--seconds", "--release"].contains(&a.as_str())
+        {
+            return Err(format!("unknown flag `{a}`; try --combined [--mb N] [--seconds N]"));
+        }
+    }
+    // `--combined` is the documented spelling and the default behaviour: the corpora are
+    // interleaved through one terminal by construction (see the test's own doc comment),
+    // so there is no per-corpus mode to select. It is accepted rather than required so the
+    // roadmap's `xtask stress --combined` is a command that works as written.
+    let mb = value("--mb", 64);
+    let seconds = value("--seconds", 60);
+
+    println!(
+        "xtask stress: MT_STRESS_MB={mb} MT_SOAK_SECONDS={seconds}, release, \
+         --test-threads=1 (METHOD §7). An hour is `--seconds 3600`."
+    );
+    println!("       Take this on a quiet machine: a concurrent build's contention reads as cost.");
+
+    let cmd = "cargo test --release -p mt-core --test stress --test latency --no-fail-fast \
+               -- --include-ignored --nocapture --test-threads=1";
+    println!("$ MT_STRESS_MB={mb} MT_SOAK_SECONDS={seconds} {cmd}");
+
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(workspace_root())
+        .env("MT_STRESS_MB", mb.to_string())
+        .env("MT_SOAK_SECONDS", seconds.to_string())
+        .status()
+        .map_err(|e| format!("could not start the stress run: {e}"))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("the stress run failed (exit {:?})", status.code()))
     }
 }

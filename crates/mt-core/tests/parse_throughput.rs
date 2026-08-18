@@ -80,6 +80,31 @@
 //! 8.1 ns. What is left per character is reading the old cell, comparing it, and writing the
 //! new one. Going below it means changing what a cell costs, not how it is reached.
 //!
+//! # best-of-5 against best-of-6, and which figures are which (`R1d-01`)
+//!
+//! `RUNS` was **5** until 2026-08-18, one short of the N ≥ 6 METHOD §7 requires for an A/B.
+//! Every figure above and in `REPAIR.md`/`BACKLOG.md` taken before that date is therefore a
+//! best-of-5 — except R1d's own `343 ns` / `2255 ns` pair, which met §7 by running the whole
+//! stand six times and taking the best across runs.
+//!
+//! **The change does not re-baseline them.** `best_of` is a minimum, so a min over six
+//! samples can only be less than or equal to a min over five of the same distribution: the
+//! constant can lower a time and can never raise one. Measured back to back, `git stash` on
+//! this file alone, three pairs, release, worktree `r9d-measurement-gates`, load average
+//! 5.6 with no compiler running (whole stream, MB/s):
+//!
+//! | pair | RUNS = 6 | RUNS = 5 | difference |
+//! | ---: | ---: | ---: | ---: |
+//! | 1 | 48.1 | 44.7 | +7.6% |
+//! | 2 | 57.5 | 54.9 | +4.7% |
+//! | 3 | 56.4 | 56.9 | **−0.9%** |
+//!
+//! The sign flips in pair 3, and the spread between pairs of the *same* configuration is
+//! 48.1 → 57.5, **+20%** — several times any A-vs-B difference. So the answer to "do the
+//! numbers move" is: not by more than this machine drifts between two runs of identical
+//! code, which is the drift METHOD §7 was written about (63.3 and 57.6 MB/s in one session).
+//! Nothing above needs re-measuring; what needed fixing was the protocol, not the readings.
+//!
 //! Keep both tests honest about each other: they are serialised through `STAND`, because two
 //! timing tests running on the same cores measure the other one as well as themselves.
 
@@ -94,7 +119,14 @@ const COLS: u16 = 200;
 const ROWS: u16 = 50;
 const LINES: usize = 20_000;
 const CHUNK: usize = 64 * 1024;
-const RUNS: u32 = 5;
+/// **6, not 5** (`R1d-01`). METHOD §7 requires N ≥ 6 for any A/B, and `best_of` takes the
+/// min of `RUNS`, so every figure this file printed before 2026-08-18 was a best-of-5 —
+/// one sample short of the protocol its own header cites. R1d met §7 the other way, by
+/// running the whole stand six times and taking the best across runs (30 samples), and
+/// recorded that raising the constant "alters every future reading and is not this row's
+/// call". It is this row's call: raised here, and the effect measured back to back rather
+/// than assumed. See the header's "best-of-5 against best-of-6" paragraph.
+const RUNS: u32 = 6;
 /// `size_of::<screen::Cell>()`. Named because it is read in two places — the control's own
 /// shape assert and the bandwidth line — and it was the second of those that let the
 /// control drift a whole field away from the cell without anything going red (R2y-02).
@@ -203,7 +235,7 @@ fn require_release() {
 fn the_stand_keeps_the_conditions_the_recorded_numbers_were_taken_under() {
     assert_eq!(
         (COLS, ROWS, LINES, CHUNK, RUNS),
-        (200, 50, 20_000, 64 * 1024, 5),
+        (200, 50, 20_000, 64 * 1024, 6),
         "the parse stand's conditions moved — every MB/s figure taken under the old ones is \
          no longer comparable to a fresh run; re-measure (R2) before trusting either"
     );

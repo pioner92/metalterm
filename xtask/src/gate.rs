@@ -179,6 +179,20 @@ const STEPS: &[Step] = &[
         cmd: "cargo test -p mt-shell --test e2e --test pane_lifecycle --no-fail-fast -- --nocapture",
     },
     Step {
+        // **Its own step, and `--test-threads=1` is why.** These tests read process-wide
+        // resident memory; run beside their siblings in `model` they measure the other
+        // tests' allocations, which is METHOD §7's +4 MB → +651 MB. `model` cannot carry
+        // the flag without serialising 690 tests that do not need it.
+        //
+        // Defaults are deliberately small (`MT_STRESS_MB=2`, `MT_SOAK_SECONDS=3`) so the
+        // gate keeps running it. The long pass is `cargo xtask stress --combined`.
+        name: "stress",
+        what: "W9.1/W9.2: the combined stress matrix, and RSS slope over a sustained run",
+        needs: &[Cap::Shell],
+        cmd: "cargo test -p mt-core --test stress --test latency --no-fail-fast \
+              -- --test-threads=1 --nocapture",
+    },
+    Step {
         name: "app",
         what: "mt-app and xtask",
         needs: &[],
@@ -437,6 +451,14 @@ pub fn gate(args: &[String]) -> Result<bool, String> {
         .iter()
         .filter(|s| wanted.is_empty() || wanted.contains(&s.name))
         .collect();
+    // `R9d-01`: a step nobody asked for and a step with nothing to run print the same
+    // absence, which is METHOD §6's `0 vs 0` one level up — at step selection rather than
+    // inside a step. `cargo xtask gate seam model app oracle` was the standing command in
+    // sixteen session blocks and it never touched `mt-gpu`; the verdict said
+    // `PARTIAL — everything that ran, passed` and named nothing, because the four missing
+    // steps were never selected rather than skipped. So the unselected steps are carried
+    // into the report by name.
+    let unselected = unselected_steps(&wanted);
 
     if !waived.is_empty() {
         let list: Vec<String> = waived
@@ -454,7 +476,18 @@ pub fn gate(args: &[String]) -> Result<bool, String> {
     for step in &selected {
         outcomes.push(run(step)?);
     }
-    report(&outcomes, &waived)
+    report(&outcomes, &waived, &unselected)
+}
+
+/// The steps `wanted` leaves out. An empty `wanted` selects everything, so it leaves out
+/// nothing — the two are not the same list and reading one off the other is the mistake
+/// `R9d-01` records.
+fn unselected_steps(wanted: &[&str]) -> Vec<&'static str> {
+    STEPS
+        .iter()
+        .filter(|s| !(wanted.is_empty() || wanted.contains(&s.name)))
+        .map(|s| s.name)
+        .collect()
 }
 
 fn caps(caps: &[Cap]) -> String {
@@ -464,7 +497,56 @@ fn caps(caps: &[Cap]) -> String {
     caps.iter().map(|c| c.name()).collect::<Vec<_>>().join(",")
 }
 
-fn report(outcomes: &[Outcome], waived: &[Waiver]) -> Result<bool, String> {
+/// `unselected` is the steps the caller did not name — empty for a bare `cargo xtask gate`.
+/// It is reported separately from skips on purpose: a skip is a capability the machine did
+/// not have, an unselected step is coverage the *caller* declined, and folding the two
+/// together is how `PARTIAL — everything that ran, passed` came to describe four steps out
+/// of eight (`R9d-01`).
+fn report(
+    outcomes: &[Outcome],
+    waived: &[Waiver],
+    unselected: &[&'static str],
+) -> Result<bool, String> {
+    let (summary, any_failed, any_unwaived, any_waived) = compose(outcomes, waived, unselected);
+
+    print!("{summary}");
+    let _ = std::io::stdout().flush();
+
+    // GitHub renders this under the job. A run whose console nobody opens still shows what
+    // did not execute.
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let plain: String = strip_ansi(&summary);
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+            let _ = writeln!(f, "```\n{plain}\n```");
+        }
+    }
+
+    if any_failed {
+        Err("one or more steps failed".into())
+    } else if any_unwaived {
+        Err("tests were skipped that nothing waived — see the list above".into())
+    } else {
+        // `any_waived` is set exactly when some step's own verdict was PARTIAL — the two
+        // branches above already claimed FAILED and INCOMPLETE, so what remains is
+        // either PARTIAL (a waived skip is present) or a clean pass.
+        Ok(any_waived)
+    }
+}
+
+/// The report as text, with no IO — so a test can read what a run would have printed.
+/// Returns `(summary, any_failed, any_unwaived, any_waived)` — the three flags the caller
+/// turns into exit 1 / exit 2 / exit 0.
+///
+/// **A subset run deliberately does not move the exit code.** `unselected` changes what the
+/// report *says*, not what it returns: CI's `headless` job names four steps and treats 0 and
+/// 2 as green, and re-defining 2 to mean "you named a subset" would make that job's exit
+/// code stop meaning "a capability was waived". Naming the gap is R9d-01's ask; re-coding it
+/// is the editorial question the row explicitly leaves to the operator.
+fn compose(
+    outcomes: &[Outcome],
+    waived: &[Waiver],
+    unselected: &[&'static str],
+) -> (String, bool, bool, bool) {
     let mut summary = String::new();
     let _ = writeln!(summary, "\n\x1b[1m════ gate ════\x1b[0m\n");
     let _ = writeln!(
@@ -528,39 +610,40 @@ fn report(outcomes: &[Outcome], waived: &[Waiver]) -> Result<bool, String> {
         let _ = writeln!(summary, "    raw output: {}", o.log.display());
     }
 
+    // Printed before the verdict, and unconditionally when a subset ran — including over a
+    // clean `passed`, which is the case that reads most like full coverage and is not.
+    if !unselected.is_empty() {
+        let _ = writeln!(
+            summary,
+            "\n  \x1b[33mNOT SELECTED\x1b[0m — {} of {} steps were not asked for, so nothing above \
+             describes them:\n    {}\n    Run `cargo xtask gate` with no step names to run all {}.",
+            unselected.len(),
+            STEPS.len(),
+            unselected.join(", "),
+            STEPS.len()
+        );
+    }
+
+    let scope = format!("{} of {} steps", outcomes.len(), STEPS.len());
     let verdict = if any_failed {
-        "\x1b[31mgate: FAILED\x1b[0m"
+        format!("\x1b[31mgate: FAILED\x1b[0m ({scope})")
     } else if any_unwaived {
-        "\x1b[31mgate: INCOMPLETE — tests did not run, and nothing declared that they would not\x1b[0m"
+        format!(
+            "\x1b[31mgate: INCOMPLETE — tests did not run, and nothing declared that they would not\x1b[0m ({scope})"
+        )
     } else if any_waived {
-        "\x1b[33mgate: PARTIAL — everything that ran, passed; the lines above did not run\x1b[0m"
+        format!("\x1b[33mgate: PARTIAL — everything that ran, passed; the lines above did not run\x1b[0m ({scope})")
+    } else if unselected.is_empty() {
+        "\x1b[32mgate: passed — nothing skipped, every step selected\x1b[0m".to_string()
     } else {
-        "\x1b[32mgate: passed — nothing skipped\x1b[0m"
+        // Not `passed`: a subset that skipped nothing still covered less than the gate.
+        format!(
+            "\x1b[33mgate: passed for what was selected — nothing skipped, but only {scope} ran\x1b[0m"
+        )
     };
     let _ = writeln!(summary, "\n{verdict}");
 
-    print!("{summary}");
-    let _ = std::io::stdout().flush();
-
-    // GitHub renders this under the job. A run whose console nobody opens still shows what
-    // did not execute.
-    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-        let plain: String = strip_ansi(&summary);
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
-            let _ = writeln!(f, "```\n{plain}\n```");
-        }
-    }
-
-    if any_failed {
-        Err("one or more steps failed".into())
-    } else if any_unwaived {
-        Err("tests were skipped that nothing waived — see the list above".into())
-    } else {
-        // `any_waived` is set exactly when some step's own verdict was PARTIAL — the two
-        // branches above already claimed FAILED and INCOMPLETE, so what remains is
-        // either PARTIAL (a waived skip is present) or a clean pass.
-        Ok(any_waived)
-    }
+    (summary, any_failed, any_unwaived, any_waived)
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -705,14 +788,70 @@ mod tests {
     #[test]
     fn a_waived_skip_reports_true_a_clean_run_reports_false() {
         let clean = outcome("seam", 0, 0, vec![]);
-        assert_eq!(report(&[clean], &[]), Ok(false), "nothing skipped must report false (exit 0)");
+        assert_eq!(report(&[clean], &[], &[]), Ok(false), "nothing skipped must report false (exit 0)");
 
         let skipped = outcome("model", 0, 0, vec![(Cap::OtherShell, "no fish", 1)]);
         let waiver = [Waiver { step: None, cap: Cap::OtherShell }];
         assert_eq!(
-            report(&[skipped], &waiver),
+            report(&[skipped], &waiver, &[]),
             Ok(true),
             "a waived skip must report true (exit 2) — distinct from both false and Err"
+        );
+    }
+
+    /// `R9d-01`. The standing command in sixteen session blocks was
+    /// `cargo xtask gate seam model app oracle` — four of eight steps, `mt-gpu`'s among the
+    /// four it never named — and the verdict printed
+    /// `PARTIAL — everything that ran, passed` over it without naming one missing step.
+    /// A step that was not asked for and a step with nothing to run printed the same
+    /// absence, which is METHOD §6's `0 vs 0` at the level of step selection.
+    ///
+    /// Two halves, because a reader stuck at "yes" passes as quietly as one stuck at "no":
+    /// the names must appear when a subset ran, and must **not** appear when every step did.
+    #[test]
+    fn a_subset_run_names_the_steps_it_did_not_select() {
+        // The historical command, verbatim. These are what it left out, and `render`
+        // — `cargo test -p mt-gpu`, gate.rs's own step for golden pixels and the FeedProbe
+        // family — is the one that mattered.
+        assert_eq!(
+            unselected_steps(&["seam", "model", "app", "oracle"]),
+            vec!["render", "shell-unit", "crash-report", "appkit", "stress"],
+            "the selection arithmetic no longer reports what a named subset leaves out"
+        );
+        assert!(
+            unselected_steps(&[]).is_empty(),
+            "a bare `cargo xtask gate` selects every step, so it leaves none out"
+        );
+
+        let clean = outcome("seam", 0, 0, vec![]);
+
+        let (text, _, _, _) = compose(&[clean], &[], &["render", "appkit"]);
+        let plain = strip_ansi(&text);
+        assert!(plain.contains("NOT SELECTED"), "the report did not say a subset ran:\n{plain}");
+        assert!(
+            plain.contains("render, appkit"),
+            "the unselected steps were not named — a `PARTIAL` over one step reads as \
+             coverage of eight:\n{plain}"
+        );
+        assert!(
+            plain.contains(&format!("of {} steps", STEPS.len())),
+            "the verdict did not say how much of the gate ran:\n{plain}"
+        );
+        assert!(
+            !plain.contains("gate: passed — nothing skipped, every step selected"),
+            "a subset with no skips claimed the full gate's verdict:\n{plain}"
+        );
+
+        // The other direction. Without this the assertions above are satisfied by a report
+        // that prints the block unconditionally, which would say `0 of 8 not selected` on a
+        // full run and teach the reader to ignore the line.
+        let full: Vec<Outcome> = STEPS.iter().map(|s| outcome(s.name, 0, 0, vec![])).collect();
+        let (text, _, _, _) = compose(&full, &[], &[]);
+        let plain = strip_ansi(&text);
+        assert!(!plain.contains("NOT SELECTED"), "a full run claimed steps were missing:\n{plain}");
+        assert!(
+            plain.contains("gate: passed — nothing skipped, every step selected"),
+            "a full clean run must still be able to say so:\n{plain}"
         );
     }
 
@@ -721,9 +860,9 @@ mod tests {
     #[test]
     fn an_unwaived_skip_or_a_failed_step_still_errs() {
         let unwaived = outcome("model", 0, 0, vec![(Cap::Gpu, "no Metal device", 1)]);
-        assert!(report(&[unwaived], &[]).is_err(), "an undeclared skip must fail the gate");
+        assert!(report(&[unwaived], &[], &[]).is_err(), "an undeclared skip must fail the gate");
 
         let failed = outcome("model", 0, 1, vec![]);
-        assert!(report(&[failed], &[]).is_err(), "a failing step must fail the gate");
+        assert!(report(&[failed], &[], &[]).is_err(), "a failing step must fail the gate");
     }
 }
