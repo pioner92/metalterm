@@ -49,6 +49,15 @@ pub struct Pacer {
     /// [`SyncGate`], which is where the deadline and the mode bit are reconciled; the
     /// pacer only reads the verdict.
     sync_block: bool,
+    /// Last time the pointer itself acted on this view — click, drag, or wheel.
+    /// Kept apart from `last_activity` because that field is also written by PTY
+    /// output (`poll_session`'s `session.pump`), and the `!key` branch of
+    /// `cadence()` must tell the two apart: a program painting behind an
+    /// unfocused window must not wake it (that is what `Suspended` exists to
+    /// prevent), but the pointer actually touching that window must, or it loses
+    /// the hover-scroll every other terminal gets for free from AppKit's own
+    /// event delivery.
+    input_last_activity: f64,
 }
 
 impl Default for Pacer {
@@ -69,6 +78,7 @@ impl Pacer {
             key: true,
             owed: false,
             sync_block: false,
+            input_last_activity: 0.0,
         }
     }
 
@@ -76,6 +86,14 @@ impl Pacer {
     pub fn note_activity(&mut self, now: f64) {
         self.dirty = true;
         self.last_activity = now;
+    }
+
+    /// The pointer itself acting on this view: a click, a drag, or a wheel/trackpad
+    /// scroll. Everything `note_activity` does, plus the one signal that is allowed
+    /// to wake a window that is not key — see `input_last_activity`.
+    pub fn note_input_activity(&mut self, now: f64) {
+        self.note_activity(now);
+        self.input_last_activity = now;
     }
 
     /// Called when an effect is enqueued. `duration` is the effect's known length.
@@ -147,7 +165,7 @@ impl Pacer {
             return Cadence::Held;
         }
         if !self.key {
-            return if self.owed {
+            return if self.owed || now - self.input_last_activity < IDLE_AFTER {
                 Cadence::Active
             } else {
                 Cadence::Suspended
@@ -364,6 +382,53 @@ mod tests {
         p.set_key(false);
         p.note_activity(2.0);
         assert_eq!(p.cadence(2.0), Cadence::Suspended);
+    }
+
+    /// The pointer itself is exempt from the sleep the previous test locks in — a
+    /// scroll or click on the window the mouse is actually over must render even
+    /// though the window is not key, for exactly as long as the pointer keeps
+    /// touching it. This is the hover-scroll AppKit already delivers events for.
+    #[test]
+    fn direct_input_wakes_an_unfocused_window_for_as_long_as_it_is_touched() {
+        let mut p = Pacer::new();
+        p.note_activity(1.0);
+        p.should_render(1.0);
+        p.set_key(false);
+        p.should_render(1.0);
+        assert_eq!(p.cadence(2.0), Cadence::Suspended, "asleep behind another app");
+
+        p.note_input_activity(2.0);
+        assert_eq!(p.cadence(2.0), Cadence::Active, "the pointer just touched it");
+        assert!(p.should_render(2.0));
+        assert_eq!(p.cadence(2.1), Cadence::Active, "inside the input idle window");
+        assert_eq!(p.cadence(2.5), Cadence::Suspended, "past it, asleep again");
+    }
+
+    /// The wake is bounded by the gesture, not extended by the frames it buys.
+    /// `prepare_frame_unpaced` runs `apply_scroll` on every frame it draws, and
+    /// `apply_scroll` ends in a plain `note_activity` — so a `!key` branch that
+    /// honoured `dirty` instead of `input_last_activity` would render forever after
+    /// one scroll, not for one `IDLE_AFTER` window. Reproduces that per-frame
+    /// `note_activity` call here to prove the bound holds against it.
+    #[test]
+    fn one_scroll_on_an_unfocused_window_buys_a_bounded_number_of_frames() {
+        let mut p = Pacer::new();
+        p.should_render(0.0);
+        p.set_key(false);
+        p.should_render(0.0);
+        let (mut now, mut submitted, mut last) = (1.0, 0, 0.0);
+        p.note_input_activity(now);
+        for _ in 0..600 {
+            now += 1.0 / 120.0;
+            if p.should_render(now) {
+                submitted += 1;
+                last = now;
+                p.note_activity(now); // what drawing the frame itself does
+            }
+        }
+        assert!((47..=49).contains(&submitted), "unbounded wake: {submitted} frames");
+        assert!(last - 1.0 <= IDLE_AFTER + 1.0 / 120.0);
+        assert_eq!(p.cadence(now), Cadence::Suspended);
     }
 
     /// A change made in another window reaches this one even while it is unfocused.
