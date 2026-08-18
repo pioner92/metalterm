@@ -389,21 +389,25 @@ fn control_byte(ch: char) -> Option<u8> {
 ///
 /// Without this, pasting multi-line text into a shell runs every line.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    // Normalize line endings: a pty expects CR, and a paste from a browser often
-    // carries CRLF or bare LF.
-    let normalized: String = text.replace("\r\n", "\r").replace('\n', "\r");
     if bracketed {
+        // The payload goes in as written: a program that turned `?2004` on has asked to
+        // receive it raw, and both input lineages deliver it literally (`R4d-05`). The CR
+        // normalisation below is about the other branch and does not reach this one.
+        //
         // A payload containing the literal end marker could otherwise terminate the
         // bracketed-paste block early and have its tail land as live keystrokes in the
         // receiving program — classic paste injection. Drop every embedded occurrence;
         // it is not something a legitimate paste needs to contain.
-        let sanitized = normalized.replace("\x1b[201~", "");
+        let sanitized = text.replace("\x1b[201~", "");
         let mut out = Vec::from(&b"\x1b[200~"[..]);
         out.extend_from_slice(sanitized.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
-        normalized.into_bytes()
+        // Normalize line endings: a pty expects CR, and a paste from a browser often
+        // carries CRLF or bare LF. Here the bytes arrive as if typed, which is what makes
+        // the argument hold.
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
 }
 
@@ -775,6 +779,15 @@ mod tests {
         // Both CRLF and bare LF; otherwise a paste runs some lines twice or not at all.
         assert_eq!(encode_paste("a\nb", false), b"a\rb");
         assert_eq!(encode_paste("a\r\nb", false), b"a\rb");
+    }
+
+    #[test]
+    fn a_bracketed_paste_delivers_the_payload_s_own_line_endings() {
+        // A program that turned `?2004` on has asked for the payload raw: both input
+        // lineages deliver it literally and this is the branch the CR normalisation above
+        // does not argue for (`R4d-05`).
+        assert_eq!(encode_paste("one\ntwo", true), b"\x1b[200~one\ntwo\x1b[201~");
+        assert_eq!(encode_paste("one\r\ntwo", true), b"\x1b[200~one\r\ntwo\x1b[201~");
     }
 
     fn f16_to_f20_keycodes() -> &'static [u16] {
