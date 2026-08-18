@@ -156,6 +156,15 @@ pub struct Item {
     /// Modifiers besides ⌘, which every key equivalent in this menu carries.
     pub shift: bool,
     pub option: bool,
+    /// ⌃. Only the two split-resize arrows and Equalize Splits carry it — Ghostty's
+    /// pairing, kept because ⌃⌘ is the one modifier combination this app had spent on
+    /// nothing at all.
+    pub control: bool,
+    /// A submenu's items. Empty for an ordinary item, and an item with children carries
+    /// no selector of its own: `Select Split ▸` and `Resize Split ▸` are how Ghostty
+    /// keeps the arrow families findable, and eight arrow chords flat in one menu is the
+    /// version nobody finds.
+    pub children: &'static [Item],
 }
 
 const SEPARATOR: Item = Item {
@@ -164,6 +173,8 @@ const SEPARATOR: Item = Item {
     key: "",
     shift: false,
     option: false,
+    control: false,
+    children: &[],
 };
 
 pub const APP: &[Item] = &[
@@ -173,6 +184,8 @@ pub const APP: &[Item] = &[
         key: "",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Check for Updates…",
@@ -180,6 +193,8 @@ pub const APP: &[Item] = &[
         key: "",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     SEPARATOR,
     Item {
@@ -188,6 +203,8 @@ pub const APP: &[Item] = &[
         key: ",",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     SEPARATOR,
     Item {
@@ -196,6 +213,8 @@ pub const APP: &[Item] = &[
         key: "h",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Hide Others",
@@ -203,6 +222,8 @@ pub const APP: &[Item] = &[
         key: "h",
         shift: true,
         option: false,
+        control: false,
+        children: &[],
     },
     SEPARATOR,
     Item {
@@ -211,6 +232,8 @@ pub const APP: &[Item] = &[
         key: "q",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
 ];
 
@@ -235,6 +258,8 @@ pub const FILE: &[Item] = &[
         key: "n",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "New Tab",
@@ -242,6 +267,8 @@ pub const FILE: &[Item] = &[
         key: "t",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     SEPARATOR,
     Item {
@@ -250,6 +277,8 @@ pub const FILE: &[Item] = &[
         key: "d",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     // No chord, in Ghostty or Warp either: the menu is where Split Left lives.
     Item {
@@ -258,6 +287,8 @@ pub const FILE: &[Item] = &[
         key: "",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
 ];
 
@@ -268,6 +299,8 @@ pub const EDIT: &[Item] = &[
         key: "c",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Paste",
@@ -275,6 +308,179 @@ pub const EDIT: &[Item] = &[
         key: "v",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
+    },
+    SEPARATOR,
+    Item {
+        title: "Find",
+        selector: "",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: FIND,
+    },
+];
+
+/// `Edit ▸ Find ▸` — where Ghostty puts the three search chords, and where macOS puts
+/// them in every application that has a find bar.
+///
+/// All three were live before `R9f-01` (`on_key` answers `⌘F`, `⌘G` and `⌘⇧G`) and none of
+/// them appeared anywhere a user could read. The chords stay claimed in
+/// `claims_pane_chord`, so these items are badges: AppKit offers a key equivalent to the
+/// view tree before the menu, the focused pane takes it, and the item never fires from the
+/// keyboard at all. It fires from a click, which is why the selectors have to exist.
+const FIND: &[Item] = &[
+    Item {
+        title: "Find…",
+        selector: "showFind:",
+        key: "f",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Find Next",
+        selector: "findNext:",
+        key: "g",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Find Previous",
+        selector: "findPrevious:",
+        key: "g",
+        shift: true,
+        option: false,
+        control: false,
+        children: &[],
+    },
+];
+
+/// The View menu, which this app did not have.
+///
+/// Four chords lived in `view.rs` and were findable nowhere: the three font sizes — which
+/// every browser and terminal binds and which nothing else in this app can reach — and the
+/// command palette. Ghostty's own View menu carries exactly these.
+///
+/// `Increase Font Size` shows `⌘=` rather than Ghostty's `⌘+`. That is what the code
+/// actually reads: `font_size_chord` matches `charactersIgnoringModifiers`, which is `"="`
+/// whether or not shift is held, and a badge promising `⌘+` would name a modifier the
+/// match does not require.
+pub const VIEW: &[Item] = &[
+    Item {
+        title: "Reset Font Size",
+        selector: "resetFontSize:",
+        key: "0",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Increase Font Size",
+        selector: "increaseFontSize:",
+        key: "=",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Decrease Font Size",
+        selector: "decreaseFontSize:",
+        key: "-",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    SEPARATOR,
+    Item {
+        title: "Command Palette",
+        selector: "toggleCommandPalette:",
+        key: "p",
+        shift: true,
+        option: false,
+        control: false,
+        children: &[],
+    },
+];
+
+/// `Select Split ▸` — the pane the keyboard moves to, by direction.
+///
+/// **Two items, not Ghostty's four.** Above and Below are the axis this app does not
+/// have: `collect_panes` documents splits as vertical-only and `PaneSplitView` is built
+/// that way, so `⌥⌘↑`/`⌥⌘↓` could never reach a pane. That is the same rule Split Down
+/// and Split Up are kept out by (`there_is_no_split_down_or_up_while_there_is_no_horizontal_axis`)
+/// and the same rule the row followed everywhere else: a chord that fires nothing is
+/// worse than an absent one. `⌘[`/`⌘]` above already cycle every pane, whatever the axis.
+///
+/// The chords are live in `TerminalView::performKeyEquivalent:` already — `focus_direction`
+/// has claimed them since the split work. What was missing is any way to find out they
+/// exist, which is what a menu is for.
+const SELECT_SPLIT: &[Item] = &[
+    Item {
+        title: "Left",
+        selector: "selectSplitLeft:",
+        // NSLeftArrowFunctionKey. AppKit takes the character, and for an arrow that
+        // character is a private-use codepoint, not a key code.
+        key: "\u{f702}",
+        shift: false,
+        option: true,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Right",
+        selector: "selectSplitRight:",
+        // NSRightArrowFunctionKey.
+        key: "\u{f703}",
+        shift: false,
+        option: true,
+        control: false,
+        children: &[],
+    },
+];
+
+/// `Resize Split ▸` — where the divider goes, and the one chord that puts every divider
+/// back on an even share.
+///
+/// Two arrows rather than four, for the reason `SELECT_SPLIT` gives: a divider this app
+/// can move is always a vertical one. Ghostty's own titles are *Move Divider Left* and
+/// *Move Divider Right*, which is the honest description — the divider moves, and which
+/// pane grows depends on which side of it you are.
+const RESIZE_SPLIT: &[Item] = &[
+    Item {
+        title: "Equalize Splits",
+        selector: "equalizeSplits:",
+        key: "=",
+        shift: false,
+        option: false,
+        control: true,
+        children: &[],
+    },
+    Item {
+        title: "Move Divider Left",
+        selector: "resizeSplitLeft:",
+        key: "\u{f702}",
+        shift: false,
+        option: false,
+        control: true,
+        children: &[],
+    },
+    Item {
+        title: "Move Divider Right",
+        selector: "resizeSplitRight:",
+        key: "\u{f703}",
+        shift: false,
+        option: false,
+        control: true,
+        children: &[],
     },
 ];
 
@@ -295,6 +501,8 @@ pub const WINDOW: &[Item] = &[
         key: "m",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Toggle Maximize Active Pane",
@@ -303,6 +511,47 @@ pub const WINDOW: &[Item] = &[
         key: "\r",
         shift: true,
         option: false,
+        control: false,
+        children: &[],
+    },
+    // `⌘[` and `⌘]` have moved the keyboard between panes since the split work and were
+    // findable nowhere. Ghostty lists them here by these names; the chords stay claimed
+    // in `claims_pane_chord`, so the item is the badge and the view is still what runs.
+    Item {
+        title: "Select Previous Split",
+        selector: "selectPreviousSplit:",
+        key: "[",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Select Next Split",
+        selector: "selectNextSplit:",
+        key: "]",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Select Split",
+        selector: "",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: SELECT_SPLIT,
+    },
+    Item {
+        title: "Resize Split",
+        selector: "",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: RESIZE_SPLIT,
     },
     SEPARATOR,
     Item {
@@ -311,6 +560,8 @@ pub const WINDOW: &[Item] = &[
         key: "w",
         shift: false,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Close Tab",
@@ -318,6 +569,8 @@ pub const WINDOW: &[Item] = &[
         key: "w",
         shift: false,
         option: true,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Close Window",
@@ -325,6 +578,8 @@ pub const WINDOW: &[Item] = &[
         key: "w",
         shift: true,
         option: false,
+        control: false,
+        children: &[],
     },
     Item {
         title: "Close All Windows",
@@ -332,6 +587,8 @@ pub const WINDOW: &[Item] = &[
         key: "w",
         shift: true,
         option: true,
+        control: false,
+        children: &[],
     },
 ];
 
@@ -358,6 +615,20 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "closeTab:" => sel!(closeTab:),
         "closeWindow:" => sel!(closeWindow:),
         "closeAllWindows:" => sel!(closeAllWindows:),
+        "selectPreviousSplit:" => sel!(selectPreviousSplit:),
+        "selectNextSplit:" => sel!(selectNextSplit:),
+        "selectSplitLeft:" => sel!(selectSplitLeft:),
+        "selectSplitRight:" => sel!(selectSplitRight:),
+        "resizeSplitLeft:" => sel!(resizeSplitLeft:),
+        "resizeSplitRight:" => sel!(resizeSplitRight:),
+        "equalizeSplits:" => sel!(equalizeSplits:),
+        "showFind:" => sel!(showFind:),
+        "findNext:" => sel!(findNext:),
+        "findPrevious:" => sel!(findPrevious:),
+        "resetFontSize:" => sel!(resetFontSize:),
+        "increaseFontSize:" => sel!(increaseFontSize:),
+        "decreaseFontSize:" => sel!(decreaseFontSize:),
+        "toggleCommandPalette:" => sel!(toggleCommandPalette:),
         _ => return None,
     })
 }
@@ -383,6 +654,17 @@ fn has_explicit_target(selector: &str) -> bool {
 fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMenuItem> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
     for item in items {
+        // Children first: a submenu holder carries no selector either, so the separator
+        // test below would eat it.
+        if !item.children.is_empty() {
+            let holder = submenu(mtm, item.title, item.children);
+            // `submenu` leaves the holder untitled — right in the menu bar, where AppKit
+            // reads the submenu's own title, and wrong inside a menu, where this item is
+            // the row the user reads.
+            holder.setTitle(&NSString::from_str(item.title));
+            menu.addItem(&holder);
+            continue;
+        }
         if item.selector.is_empty() {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             continue;
@@ -398,7 +680,7 @@ fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMen
                 &NSString::from_str(item.key),
             )
         };
-        if item.shift || item.option {
+        if item.shift || item.option || item.control {
             // ⌘ alone is AppKit's default, so the mask is only ever set to add to it.
             let mut mask = NSEventModifierFlags::Command;
             if item.shift {
@@ -406,6 +688,9 @@ fn submenu(mtm: MainThreadMarker, title: &str, items: &[Item]) -> Retained<NSMen
             }
             if item.option {
                 mask |= NSEventModifierFlags::Option;
+            }
+            if item.control {
+                mask |= NSEventModifierFlags::Control;
             }
             entry.setKeyEquivalentModifierMask(mask);
         }
@@ -426,6 +711,7 @@ pub fn install(mtm: MainThreadMarker, app: &NSApplication) {
     bar.addItem(&submenu(mtm, "Metalterm", APP));
     bar.addItem(&submenu(mtm, "File", FILE));
     bar.addItem(&submenu(mtm, "Edit", EDIT));
+    bar.addItem(&submenu(mtm, "View", VIEW));
     let window_item = submenu(mtm, "Window", WINDOW);
     bar.addItem(&window_item);
     app.setMainMenu(Some(&bar));
@@ -438,6 +724,30 @@ pub fn install(mtm: MainThreadMarker, app: &NSApplication) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every item in the bar, submenus included.
+    ///
+    /// The three sweeps below chained the four top-level tables and stopped there. That
+    /// was complete while the bar was flat; `Select Split ▸` and `Resize Split ▸` made it
+    /// silently partial — five items with chords, none of them checked for a duplicate,
+    /// a two-character key equivalent or an unresolvable selector. Recursing is the fix
+    /// that does not have to be remembered again the next time a submenu lands.
+    fn every_item() -> Vec<&'static Item> {
+        fn walk(items: &'static [Item], out: &mut Vec<&'static Item>) {
+            for item in items {
+                if item.children.is_empty() {
+                    out.push(item);
+                } else {
+                    walk(item.children, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for menu in [APP, FILE, EDIT, VIEW, WINDOW] {
+            walk(menu, &mut out);
+        }
+        out
+    }
 
     /// The two chords the settings window depends on. Without them it is a window the user
     /// can open and then neither reopen nor close from the keyboard.
@@ -467,7 +777,7 @@ mod tests {
     /// make the chord quietly dead rather than loudly wrong.
     #[test]
     fn every_key_equivalent_is_one_character() {
-        for item in APP.iter().chain(FILE).chain(EDIT).chain(WINDOW) {
+        for item in every_item() {
             assert!(
                 item.key.is_empty() || item.key.chars().count() == 1,
                 "`{}` has a {}-character key equivalent",
@@ -480,7 +790,7 @@ mod tests {
     /// Every name in the table resolves. A typo would silently drop the item from the menu.
     #[test]
     fn every_selector_name_resolves() {
-        for item in APP.iter().chain(FILE).chain(EDIT).chain(WINDOW) {
+        for item in every_item() {
             if item.selector.is_empty() {
                 continue;
             }
@@ -539,7 +849,7 @@ mod tests {
     /// behind them.
     #[test]
     fn there_is_no_split_down_or_up_while_there_is_no_horizontal_axis() {
-        for menu in [APP, FILE, EDIT, WINDOW] {
+        for menu in [APP, FILE, EDIT, VIEW, WINDOW] {
             for entry in menu {
                 assert!(
                     !matches!(entry.title, "Split Down" | "Split Up"),
@@ -582,22 +892,154 @@ mod tests {
     /// equivalent — Close ⌘W and Close Tab ⌥⌘W differ by a modifier and nothing else.
     #[test]
     fn no_chord_is_claimed_twice_in_the_whole_bar() {
-        let bar: Vec<&Item> = [APP, FILE, EDIT, WINDOW]
-            .iter()
-            .flat_map(|menu| menu.iter())
+        let bar: Vec<&Item> = every_item()
+            .into_iter()
             .filter(|item| !item.key.is_empty())
             .collect();
         for (index, entry) in bar.iter().enumerate() {
             for other in &bar[index + 1..] {
                 assert!(
+                    // `control` is compared as well, and it is not decoration: without it
+                    // ⌃⌘← and a plain ⌘← read as one chord, so this test would either
+                    // refuse a pair that is fine or wave through a pair that is not.
                     !(other.key == entry.key
                         && other.shift == entry.shift
-                        && other.option == entry.option),
+                        && other.option == entry.option
+                        && other.control == entry.control),
                     "`{}` and `{}` claim the same chord",
                     entry.title,
                     other.title
                 );
             }
+        }
+    }
+
+    /// The View menu, which did not exist. Four chords lived in `view.rs` and appeared
+    /// nowhere a user could read them — the three font sizes and the palette.
+    #[test]
+    fn the_view_menu_gives_the_font_and_palette_chords_a_home() {
+        for (selector, key, shift) in [
+            ("resetFontSize:", "0", false),
+            ("increaseFontSize:", "=", false),
+            ("decreaseFontSize:", "-", false),
+            ("toggleCommandPalette:", "p", true),
+        ] {
+            let entry = item(VIEW, selector);
+            assert_eq!(entry.key, key, "{selector}");
+            assert_eq!(entry.shift, shift, "{selector}: shift");
+            assert!(!entry.option && !entry.control, "{selector}: ⌘ and shift only");
+        }
+    }
+
+    /// `Edit ▸ Find ▸`, where Ghostty and every macOS application with a find bar put it.
+    /// All three chords were live and homeless.
+    #[test]
+    fn the_edit_menu_carries_the_three_search_chords() {
+        let holder = WINDOW
+            .iter()
+            .chain(EDIT)
+            .find(|entry| entry.title == "Find")
+            .expect("no Find submenu");
+        assert!(holder.children.len() == 3, "Find…, Find Next, Find Previous");
+        for (selector, key, shift) in [
+            ("showFind:", "f", false),
+            ("findNext:", "g", false),
+            ("findPrevious:", "g", true),
+        ] {
+            let entry = item(FIND, selector);
+            assert_eq!(entry.key, key, "{selector}");
+            assert_eq!(entry.shift, shift, "{selector}: shift");
+        }
+    }
+
+    /// The chords that were live before `R9f-01` and had no menu home. Ghostty lists
+    /// every one of them; this app answered them from `view.rs` and told nobody.
+    ///
+    /// Nothing here is a new binding — `⌘[`/`⌘]` and `⌥⌘←`/`⌥⌘→` all ran before this
+    /// row — so what this test guards is the *badge*, and the badge is half of what the
+    /// row was for: a chord a user cannot discover is a chord they do not have.
+    #[test]
+    fn the_window_menu_now_shows_the_split_chords_that_were_already_live() {
+        let previous = item(WINDOW, "selectPreviousSplit:");
+        assert_eq!(previous.key, "[");
+        assert!(!previous.shift && !previous.option && !previous.control);
+
+        let next = item(WINDOW, "selectNextSplit:");
+        assert_eq!(next.key, "]");
+        assert!(!next.shift && !next.option && !next.control);
+
+        // `⌥⌘←`/`⌥⌘→`, which `focus_direction` has claimed all along.
+        for (selector, key) in [
+            ("selectSplitLeft:", "\u{f702}"),
+            ("selectSplitRight:", "\u{f703}"),
+        ] {
+            let entry = item(SELECT_SPLIT, selector);
+            assert_eq!(entry.key, key);
+            assert!(entry.option, "{selector} is an ⌥⌘ chord");
+            assert!(!entry.control && !entry.shift);
+        }
+    }
+
+    /// `⌃⌘` was spent on nothing in this app before the row, so the three new chords take
+    /// nothing away — and Equalize Splits is the only one of the seven Ghostty binds that
+    /// this app had no action for at all until `equalize_moves`.
+    #[test]
+    fn the_resize_split_submenu_is_the_three_control_command_chords() {
+        for (selector, key) in [
+            ("equalizeSplits:", "="),
+            ("resizeSplitLeft:", "\u{f702}"),
+            ("resizeSplitRight:", "\u{f703}"),
+        ] {
+            let entry = item(RESIZE_SPLIT, selector);
+            assert_eq!(entry.key, key);
+            assert!(entry.control, "{selector} is a ⌃⌘ chord");
+            assert!(!entry.shift && !entry.option);
+        }
+    }
+
+    /// Ghostty puts four items in each of these submenus. Two of each are the horizontal
+    /// axis this app does not have, and an item that can never fire is exactly what
+    /// `there_is_no_split_down_or_up_while_there_is_no_horizontal_axis` already refuses
+    /// one menu up. This is that rule, applied where the row would otherwise have copied
+    /// the reference literally.
+    ///
+    /// It is also the test that fails when the axis lands — which is when Above/Below and
+    /// Move Divider Up/Down should go in, and the only moment anyone will remember them.
+    #[test]
+    fn no_split_item_points_at_the_axis_this_app_does_not_have() {
+        for item in every_item() {
+            assert!(
+                !matches!(
+                    item.title,
+                    "Above" | "Below" | "Move Divider Up" | "Move Divider Down"
+                ),
+                "`{}` needs a horizontal `PaneSplitView` behind it first",
+                item.title
+            );
+        }
+    }
+
+    /// A submenu holder carries children and no selector; a separator carries neither.
+    /// The builder tells them apart by looking at the children first, and it has to:
+    /// reversing the two tests turns `Select Split ▸` into a separator and drops five
+    /// items out of the bar with no error anywhere.
+    #[test]
+    fn a_submenu_holder_is_not_a_separator() {
+        let holders: Vec<&Item> = WINDOW
+            .iter()
+            .filter(|entry| !entry.children.is_empty())
+            .collect();
+        assert_eq!(holders.len(), 2, "Select Split ▸ and Resize Split ▸");
+        for holder in holders {
+            assert!(
+                holder.selector.is_empty(),
+                "a holder has no action of its own"
+            );
+            assert!(holder.key.is_empty(), "a holder has no chord of its own");
+            assert!(
+                !holder.title.is_empty(),
+                "a separator is the one with no title"
+            );
         }
     }
 
@@ -614,6 +1056,16 @@ mod tests {
             "closeWindow:",
             "performClose:",
             "copy:",
+            // The split items act on the pane the keyboard is in, exactly like the two
+            // above them. A captured target would move the divider of whichever pane the
+            // menu happened to be built around.
+            "selectPreviousSplit:",
+            "selectNextSplit:",
+            "selectSplitLeft:",
+            "selectSplitRight:",
+            "resizeSplitLeft:",
+            "resizeSplitRight:",
+            "equalizeSplits:",
         ] {
             assert!(
                 !has_explicit_target(selector),

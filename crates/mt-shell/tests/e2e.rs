@@ -275,6 +275,23 @@ fn key_code_for(chars: &str) -> Option<u16> {
         "," => 43,
         "\r" => 36,
         "\t" => 48,
+        // `R9f-01`'s set: the View menu's three font sizes, the palette, the two search
+        // chords, `⌃⌘=` and the tab digits. Every one of these reached the sweep as
+        // `no key code known for …`, which is a *failure* rather than a skip — the table
+        // is the sweep's only way to build an event, so a chord it cannot spell is a
+        // chord nothing in `appkit` delivers.
+        "g" => 5,
+        "p" => 35,
+        "0" => 29,
+        "=" => 24,
+        "-" => 27,
+        "1" => 18,
+        "9" => 25,
+        // NSPageUpFunctionKey / NSPageDownFunctionKey / NSHomeFunctionKey / NSEndFunctionKey.
+        "\u{f72c}" => 116,
+        "\u{f72d}" => 121,
+        "\u{f729}" => 115,
+        "\u{f72b}" => 119,
         // The private-use codepoints AppKit puts in `characters` for the arrow keys.
         "\u{f700}" => 126,
         "\u{f701}" => 125,
@@ -313,6 +330,20 @@ const PANE_CHORDS: &[Chord] = &[
     Chord { name: "⌘⇧[ previous tab", chars: "[", shift: true, option: false, control: false, command: true },
     Chord { name: "⌘F find", chars: "f", shift: false, option: false, control: false, command: true },
     Chord { name: "⌘⇧↩ maximize pane", chars: "\r", shift: true, option: false, control: false, command: true },
+    // `R9f-01`. These four have no menu row — Ghostty gives them none either — so the
+    // menu-derived sweep above cannot reach them and this table is the only thing that
+    // delivers them to a real view in a real split.
+    Chord { name: "⌘1 first tab", chars: "1", shift: false, option: false, control: false, command: true },
+    Chord { name: "⌘9 last tab", chars: "9", shift: false, option: false, control: false, command: true },
+    Chord { name: "⌘⇞ page history up", chars: "\u{f72c}", shift: false, option: false, control: false, command: true },
+    Chord { name: "⌘⇟ page history down", chars: "\u{f72d}", shift: false, option: false, control: false, command: true },
+    // `⌘⇱`/`⌘⇲` are **older than `R9f-01`** and are here as its control. All four are
+    // Command-plus-a-function-key, none is claimed in `performKeyEquivalent:`, and all four
+    // therefore report *claimed by nobody — falls through to AppKit*: the sweep stops at the
+    // key-equivalent phase, and `keyDown:` is where `scroll_history_key` answers. Without the
+    // two controls the new pair's line reads like a chord that does nothing.
+    Chord { name: "⌘⇱ scroll to top", chars: "\u{f729}", shift: false, option: false, control: false, command: true },
+    Chord { name: "⌘⇲ scroll to bottom", chars: "\u{f72b}", shift: false, option: false, control: false, command: true },
 ];
 
 fn flags(shift: bool, option: bool, control: bool, command: bool) -> NSEventModifierFlags {

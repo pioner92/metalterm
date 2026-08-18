@@ -1068,7 +1068,12 @@ define_class!(
                 // set by `setWindowsMenu:` with this very chord — cannot take it first.
                 // Not pane-gated: every pane in a window answers this identically, so the
                 // leftmost one claiming it is the right answer as well.
-                || tab_step(key_code, mods).is_some();
+                || tab_step(key_code, mods).is_some()
+                // `⌘1`…`⌘9`. Not pane-gated for `tab_step`'s reason — a tab is a window,
+                // and which pane in it asked is not part of the question. Claimed rather
+                // than left to fall through to `keyDown:` so that nothing AppKit adds to
+                // the Window menu can take a digit first.
+                || goto_tab(&chars, mods).is_some();
             if handled {
                 guard("performKeyEquivalent:on_key", || self.on_key(event));
             }
@@ -1276,6 +1281,119 @@ define_class!(
         #[unsafe(method(closeWindow:))]
         fn menu_close_window(&self, _sender: Option<&AnyObject>) {
             guard("closeWindow:", || self.close_window_group());
+        }
+
+        /// The Window menu's Select Previous/Next Split — `⌘[` and `⌘]`, which
+        /// `claims_pane_chord` has answered from `keyDown:` since the split work. The
+        /// methods exist so the two menu items are live rather than greyed out, the same
+        /// reason `copy:` and `paste:` are here (`R9f-01`).
+        #[unsafe(method(selectPreviousSplit:))]
+        fn menu_select_previous_split(&self, _sender: Option<&AnyObject>) {
+            guard("selectPreviousSplit:", || self.focus_pane(-1));
+        }
+
+        #[unsafe(method(selectNextSplit:))]
+        fn menu_select_next_split(&self, _sender: Option<&AnyObject>) {
+            guard("selectNextSplit:", || self.focus_pane(1));
+        }
+
+        /// `Select Split ▸ Left` / `▸ Right` — `⌥⌘←` and `⌥⌘→`, already claimed by
+        /// `focus_direction`. Same call, so the menu and the chord cannot drift.
+        #[unsafe(method(selectSplitLeft:))]
+        fn menu_select_split_left(&self, _sender: Option<&AnyObject>) {
+            guard("selectSplitLeft:", || {
+                self.focus_pane_toward(FocusDirection::Left)
+            });
+        }
+
+        #[unsafe(method(selectSplitRight:))]
+        fn menu_select_split_right(&self, _sender: Option<&AnyObject>) {
+            guard("selectSplitRight:", || {
+                self.focus_pane_toward(FocusDirection::Right)
+            });
+        }
+
+        /// `Resize Split ▸ Move Divider Left` / `Right` — `⌃⌘←` and `⌃⌘→`.
+        ///
+        /// New in `R9f-01`, and the menu is the only path: `⌃⌘` was spent on nothing in
+        /// this app, so there is no `keyDown:` arm to keep in step with. AppKit offers a
+        /// key equivalent to the view tree before the menu, and no view claims these, so
+        /// the item is what runs — which is also what makes it discoverable.
+        #[unsafe(method(resizeSplitLeft:))]
+        fn menu_resize_split_left(&self, _sender: Option<&AnyObject>) {
+            guard("resizeSplitLeft:", || self.resize_split(-1.0));
+        }
+
+        #[unsafe(method(resizeSplitRight:))]
+        fn menu_resize_split_right(&self, _sender: Option<&AnyObject>) {
+            guard("resizeSplitRight:", || self.resize_split(1.0));
+        }
+
+        /// `Resize Split ▸ Equalize Splits` — `⌃⌘=`. Ghostty's `equalize_splits`, and the
+        /// one action in that menu this app had nothing for before the row.
+        #[unsafe(method(equalizeSplits:))]
+        fn menu_equalize_splits(&self, _sender: Option<&AnyObject>) {
+            guard("equalizeSplits:", || self.equalize_splits());
+        }
+
+        /// `Edit ▸ Find ▸` and the View menu. Seven items for four chords that were
+        /// already live and findable nowhere (`R9f-01`).
+        ///
+        /// Each one calls what `on_key` calls, so the menu and the chord cannot answer
+        /// differently — the failure `copy:` and `paste:` are written to avoid one menu up.
+        #[unsafe(method(showFind:))]
+        fn menu_show_find(&self, _sender: Option<&AnyObject>) {
+            guard("showFind:", || {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_overlay(mt_gpu::OverlayKind::Find, current_time());
+                self.sync_mouse_moved_events();
+            });
+        }
+
+        #[unsafe(method(toggleCommandPalette:))]
+        fn menu_toggle_command_palette(&self, _sender: Option<&AnyObject>) {
+            guard("toggleCommandPalette:", || {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .toggle_overlay(mt_gpu::OverlayKind::Palette, current_time());
+                self.sync_mouse_moved_events();
+            });
+        }
+
+        /// The beep is `on_key`'s: a search that could have found a match elsewhere and
+        /// did not is worth reporting, and silence would read as a dead menu item.
+        #[unsafe(method(findNext:))]
+        fn menu_find_next(&self, _sender: Option<&AnyObject>) {
+            guard("findNext:", || self.step_match(1));
+        }
+
+        #[unsafe(method(findPrevious:))]
+        fn menu_find_previous(&self, _sender: Option<&AnyObject>) {
+            guard("findPrevious:", || self.step_match(-1));
+        }
+
+        #[unsafe(method(increaseFontSize:))]
+        fn menu_increase_font_size(&self, _sender: Option<&AnyObject>) {
+            guard("increaseFontSize:", || {
+                self.apply_font_size_chord(FontSizeChord::Grow)
+            });
+        }
+
+        #[unsafe(method(decreaseFontSize:))]
+        fn menu_decrease_font_size(&self, _sender: Option<&AnyObject>) {
+            guard("decreaseFontSize:", || {
+                self.apply_font_size_chord(FontSizeChord::Shrink)
+            });
+        }
+
+        #[unsafe(method(resetFontSize:))]
+        fn menu_reset_font_size(&self, _sender: Option<&AnyObject>) {
+            guard("resetFontSize:", || {
+                self.apply_font_size_chord(FontSizeChord::Reset)
+            });
         }
 
         /// The close `close_if_child_exited` handed to the run loop.
@@ -2148,6 +2266,66 @@ impl TerminalView {
         }
     }
 
+    /// One font-size step. `on_key`'s chord and the View menu's three items are the same
+    /// call — the palette is a second way to reach an action, never a second one.
+    fn apply_font_size_chord(&self, chord: FontSizeChord) {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        match chord {
+            FontSizeChord::Grow => renderer.grow_font_size(),
+            FontSizeChord::Shrink => renderer.shrink_font_size(),
+            FontSizeChord::Reset => renderer.reset_font_size(),
+        }
+        drop(renderer);
+        // Tells the other windows, and — `broadcast_settings` re-enters every live view
+        // including this one — re-syncs this window's own resize increments, which a new
+        // cell size just invalidated.
+        self.flush_setting_change();
+    }
+
+    /// `⌘G` / `⌘⇧G`, and `Edit ▸ Find ▸ Find Next` / `Find Previous`.
+    fn step_match(&self, direction: i8) {
+        let now = current_time();
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        let stepped = if direction < 0 {
+            renderer.prev_match(now)
+        } else {
+            renderer.next_match(now)
+        };
+        drop(renderer);
+        if stepped.is_none() {
+            // Nothing to walk to. The system beep is what tells the hand that, rather than
+            // the key silently doing nothing.
+            objc2_app_kit::NSBeep();
+        }
+    }
+
+    /// `⌘1`…`⌘8` and `⌘9`: the tab by its position in the group.
+    ///
+    /// A window with no tab group is a window with one tab, and `⌘1` on it is already
+    /// where it asks to be — so the whole family is silent there rather than beeping at a
+    /// user who typed the chord they use everywhere else. Out of range is the same
+    /// silence: `⌘7` in a group of three is a request that cannot be honoured, not an
+    /// error, and Ghostty does nothing with it either.
+    fn select_tab(&self, target: TabTarget) {
+        let Some(window) = self.window() else { return };
+        let Some(group) = window.tabGroup() else { return };
+        let tabs = group.windows();
+        let index = match target {
+            TabTarget::Index(index) => index,
+            TabTarget::Last => match tabs.len().checked_sub(1) {
+                Some(last) => last,
+                None => return,
+            },
+        };
+        let Some(tab) = tabs.iter().nth(index) else {
+            return;
+        };
+        // `makeKeyAndOrderFront:` rather than `setSelectedWindow:`: selecting the tab
+        // without giving it the keyboard leaves the typing in the tab that just went
+        // behind, which is the one thing this chord is for.
+        tab.makeKeyAndOrderFront(None);
+    }
+
     /// Every terminal in this pane's window, left to right.
     fn panes_in_window(&self) -> Vec<Retained<TerminalView>> {
         let mut panes = Vec::new();
@@ -2254,6 +2432,74 @@ impl TerminalView {
         // `restore_maximized_in_window` leans on is enforced here or nowhere.
         self.restore_maximized_in_window();
         self.maximize_pane();
+    }
+
+    /// `⌃⌘←` / `⌃⌘→`: moves one divider by [`RESIZE_SPLIT_STEP_POINTS`].
+    ///
+    /// **The divider, not the pane.** Ghostty's own menu calls these *Move Divider Left*
+    /// and *Move Divider Right*, which is the honest description: which pane grows
+    /// depends on which side of the divider it is, and a title promising "grow this pane"
+    /// would be wrong for half the panes in the window.
+    ///
+    /// The divider is the one on the focused pane's trailing edge — its right, since
+    /// splits are vertical — and the one on its leading edge when it is the last pane and
+    /// has no trailing divider of its own. In the innermost split it sits in: an outer
+    /// divider moves whole subtrees, which is not what the hand asking for a nudge meant.
+    ///
+    /// The clamp is AppKit's. `setPosition:ofDividerAtIndex:` runs the split delegate's
+    /// `constrainMinCoordinate:`, which is where `MIN_PANE_COLUMNS` lives, so a target
+    /// past a neighbour's minimum lands on the minimum rather than through it.
+    fn resize_split(&self, direction: f64) {
+        // A maximized pane's saved positions describe the splits as they were, and moving
+        // a divider makes them describe a layout that no longer exists — the very state
+        // `restore_maximized_in_window`'s own doc says not to leave a pane in. Un-maximize
+        // first, so `⌃⌘→` after `⌘⇧↩` nudges the layout the user can see rather than
+        // editing one they cannot, and the next `⌘⇧↩` maximizes instead of undoing them.
+        self.restore_maximized_in_window();
+        let chain = self.split_chain();
+        // An unsplit window has no divider. Silently, like `focus_pane` with nowhere to
+        // go: the chord does not apply here rather than having failed.
+        let Some((split, index)) = chain.first() else {
+            return;
+        };
+        let positions = divider_positions(split);
+        let Some((divider, target)) = divider_move(
+            &positions,
+            *index,
+            direction * RESIZE_SPLIT_STEP_POINTS,
+            split_length(split),
+        ) else {
+            return;
+        };
+        split.setPosition_ofDividerAtIndex(target, divider as isize);
+    }
+
+    /// `⌃⌘=`: every divider in the window back onto an even share.
+    ///
+    /// Every split, not just the focused pane's: Ghostty's `equalize_splits` is about the
+    /// window, and a nested layout half-equalised is a state nobody asked for.
+    ///
+    /// **Outermost first**, which is `restore_maximized`'s order and for its reason: an
+    /// inner split lives inside a pane of the one above it, so until that pane is its own
+    /// size the inner split's length — and every position computed from it — is wrong.
+    /// `settle_dividers` then does the sweeping, because one pass of `setPosition:` moves
+    /// width only between the two panes touching each divider.
+    fn equalize_splits(&self) {
+        // Same reason as `resize_split`: equalizing over a maximized pane leaves a saved
+        // layout the next `⌘⇧↩` would restore, silently throwing the equalize away.
+        self.restore_maximized_in_window();
+        for split in self.splits_in_window() {
+            let panes = split.subviews().len();
+            let targets = equalize_moves(split_length(&split), panes, split.dividerThickness());
+            if targets.is_empty() {
+                continue;
+            }
+            settle_dividers(
+                &targets,
+                || divider_positions(&split),
+                |index, position| split.setPosition_ofDividerAtIndex(position, index as isize),
+            );
+        }
     }
 
     /// Every split in this pane's window, outermost first.
@@ -2759,17 +3005,7 @@ impl TerminalView {
         // and terminal's binding. Not a palette action: nothing else in this app reaches
         // font size, so there is no toggle here to guard.
         if let Some(chord) = font_size_chord(&chars, mods) {
-            let mut renderer = self.ivars().renderer.borrow_mut();
-            match chord {
-                FontSizeChord::Grow => renderer.grow_font_size(),
-                FontSizeChord::Shrink => renderer.shrink_font_size(),
-                FontSizeChord::Reset => renderer.reset_font_size(),
-            }
-            drop(renderer);
-            // Tells the other windows, and — `broadcast_settings` re-enters every live
-            // view including this one — re-syncs this window's own resize increments,
-            // which a new cell size just invalidated.
-            self.flush_setting_change();
+            self.apply_font_size_chord(chord);
             return;
         }
 
@@ -2826,19 +3062,7 @@ impl TerminalView {
         // ⌘G / ⇧⌘G walk the matches. Handled before the palette check below so the
         // shifted form is not read as a plain ⌘G with a stray modifier.
         if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("g") {
-            let now = current_time();
-            let mut renderer = self.ivars().renderer.borrow_mut();
-            let stepped = if mods.shift {
-                renderer.prev_match(now)
-            } else {
-                renderer.next_match(now)
-            };
-            drop(renderer);
-            if stepped.is_none() {
-                // Nothing to walk to. The system beep is what tells the hand that,
-                // rather than the key silently doing nothing.
-                objc2_app_kit::NSBeep();
-            }
+            self.step_match(if mods.shift { -1 } else { 1 });
             return;
         }
 
@@ -2869,6 +3093,13 @@ impl TerminalView {
             if let Some(window) = self.window() {
                 window.selectPreviousTab(None);
             }
+            return;
+        }
+
+        // `⌘1`…`⌘9`, the tab by position. Above `tab_step` rather than below it only
+        // because they are the same family; the two cannot both match.
+        if let Some(target) = goto_tab(&chars, mods) {
+            self.select_tab(target);
             return;
         }
 
@@ -4304,6 +4535,16 @@ fn claims_pane_chord(
         // on every layout where the physical comma key's unshifted character is actually
         // `","`, which was most of them.
         || chars.eq_ignore_ascii_case("k")
+        // The three font-size chords. Claimed as of `R9f-01`, and the claim is what keeps
+        // the View menu's new items *badges*: AppKit offers a key equivalent to the view
+        // tree before the menu, so the focused pane still runs `font_size_chord` and the
+        // item only ever fires from a click. Without this the menu would quietly become
+        // the live path for a chord that has worked from `keyDown:` all along.
+        || !mods.shift && matches!(chars, "=" | "-" | "0")
+        // `⌘+` is `"="` with shift held — `charactersIgnoringModifiers` reports the base
+        // character — so the shifted form has to be claimed too or `⌘+` alone falls
+        // through to the menu.
+        || mods.shift && chars == "="
         // `⌘⇧R` resets the visible settings section, and only means anything while that
         // screen is up.
         || mods.shift && chars.eq_ignore_ascii_case("r") && overlay_has_focus
@@ -4377,6 +4618,43 @@ fn tab_step(key_code: u16, mods: Modifiers) -> Option<isize> {
         return None;
     }
     Some(if mods.shift { -1 } else { 1 })
+}
+
+/// Which tab `⌘1`…`⌘9` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabTarget {
+    /// Zero-based, so `⌘1` is `Index(0)`.
+    Index(usize),
+    /// `⌘9`, whatever the count — Ghostty's `last_tab`, and Safari's, and Finder's.
+    Last,
+}
+
+/// `⌘1`…`⌘8` go to that tab and `⌘9` goes to the last one, however many there are.
+///
+/// Ghostty binds all nine and so does every macOS application that has tabs; this one
+/// bound none of them, which was the largest single family missing from the set
+/// (`R9f-01`). Nothing is taken from the child by claiming them: `encode_with_modes`
+/// returns `None` for any Command combination outside the four editing keys, so `⌘4`
+/// reached the shell as nothing at all before this.
+///
+/// Read from `charactersIgnoringModifiers` rather than the key code, so the number row and
+/// the numeric keypad both work and no layout has to be enumerated. Any other modifier
+/// makes it a different chord — `⇧⌘1` is not this, and `⌥⌘1` is not either.
+fn goto_tab(chars: &str, mods: Modifiers) -> Option<TabTarget> {
+    if !mods.command || mods.control || mods.option || mods.shift {
+        return None;
+    }
+    let mut digits = chars.chars();
+    let (Some(digit), None) = (digits.next(), digits.next()) else {
+        return None;
+    };
+    match digit {
+        '9' => Some(TabTarget::Last),
+        // `⌘0` is the font-size reset and is checked well before this; it is excluded
+        // here too so the two can never depend on the order they are tested in.
+        '1'..='8' => Some(TabTarget::Index(digit as usize - '1' as usize)),
+        _ => None,
+    }
 }
 
 /// A pane's rectangle as `[x, y, width, height]` in the window's own coordinate space,
@@ -4498,9 +4776,14 @@ fn scroll_history_key(key_code: u16, mods: Modifiers) -> Option<ScrollHistoryKey
     if mods.control || mods.option {
         return None;
     }
+    // Exactly one of the two, never both: `⇧⇞` is the convention xterm, GNOME Terminal
+    // and Konsole use, `⌘⇞` is the one Ghostty binds (`scroll_page_up`), and a user
+    // arriving from either should not have to find out which this app chose. `⇧⌘⇞` stays
+    // unclaimed — it is neither chord cleanly, and guessing is how a chord ends up doing
+    // something nobody asked for.
     match key_code {
-        keys::vk::PAGE_UP if mods.shift && !mods.command => Some(ScrollHistoryKey::PageUp),
-        keys::vk::PAGE_DOWN if mods.shift && !mods.command => Some(ScrollHistoryKey::PageDown),
+        keys::vk::PAGE_UP if mods.shift != mods.command => Some(ScrollHistoryKey::PageUp),
+        keys::vk::PAGE_DOWN if mods.shift != mods.command => Some(ScrollHistoryKey::PageDown),
         keys::vk::HOME if mods.command && !mods.shift => Some(ScrollHistoryKey::Top),
         keys::vk::END if mods.command && !mods.shift => Some(ScrollHistoryKey::Bottom),
         _ => None,
@@ -4713,6 +4996,53 @@ fn maximize_moves(total: f64, panes: usize, thickness: f64, target: usize) -> Ve
     moves
 }
 
+/// How far `⌃⌘←`/`⌃⌘→` moves a divider.
+///
+/// Ghostty's default is `resize_split:<dir>,10`, in pixels; this is the same number in
+/// points, which on a Retina display is twice the travel and on any display is roughly one
+/// column of the grid at the sizes this app ships with. Small enough that holding the
+/// chord is a smooth drag rather than a jump.
+const RESIZE_SPLIT_STEP_POINTS: f64 = 10.0;
+
+/// Which divider a `⌃⌘` arrow moves, and where it goes — `(index, position)`.
+///
+/// `None` when the split has no divider at all, which is the one-pane case.
+///
+/// The divider is the one after pane `pane` — its trailing edge — falling back to the one
+/// before it for the last pane, which has no trailing divider. Both ends of the split are
+/// hard limits, so the position is clamped into its neighbours' positions; the *pane*
+/// minimum is not applied here on purpose, because AppKit's own
+/// `constrainMinCoordinate:ofSubviewAt:` is what enforces it and duplicating it in two
+/// places is how the two get to disagree.
+fn divider_move(positions: &[f64], pane: usize, step: f64, total: f64) -> Option<(usize, f64)> {
+    let last = positions.len().checked_sub(1)?;
+    let divider = pane.min(last);
+    let low = if divider == 0 {
+        0.0
+    } else {
+        positions[divider - 1]
+    };
+    let high = positions.get(divider + 1).copied().unwrap_or(total);
+    Some((divider, (positions[divider] + step).clamp(low, high)))
+}
+
+/// Where every divider of one split goes for an even share — `⌃⌘=`.
+///
+/// A position is the trailing edge of the pane before it, which is what
+/// [`divider_positions`] reads and what `maximized_divider_position` writes, so pane `i`
+/// ends at `(i + 1) * width + i * thickness`: `i + 1` panes and the `i` dividers already
+/// passed. Empty for a split with one pane, which has nothing to even out.
+fn equalize_moves(total: f64, panes: usize, thickness: f64) -> Vec<f64> {
+    let dividers = panes.saturating_sub(1);
+    if dividers == 0 {
+        return Vec::new();
+    }
+    let width = (total - dividers as f64 * thickness) / panes as f64;
+    (0..dividers)
+        .map(|index| (index + 1) as f64 * width + index as f64 * thickness)
+        .collect()
+}
+
 /// Puts one split's dividers on `targets`, and reports how many passes it took.
 ///
 /// One pass is not always enough and no fixed order is either. `setPosition:` moves width
@@ -4844,8 +5174,9 @@ mod tests {
         AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
         ExitDisposition, FocusDirection, FontSizeChord, MouseEvent, NSEventModifierFlags,
         PaneRect, PaneRemoval, ReleaseOwed, ScrollHistoryKey, SplitPlacement, SplitSide,
-        autoscroll_lines_per_second, display_frame_delta, exit_disposition, focus_direction,
-        font_size_chord, guard, is_maximize_chord,
+        RESIZE_SPLIT_STEP_POINTS, TabTarget, autoscroll_lines_per_second,
+        display_frame_delta, divider_move, equalize_moves, exit_disposition, focus_direction,
+        font_size_chord, goto_tab, guard, is_maximize_chord,
         link_hover_armed, maximize_moves, neighbour_pane, new_pane_slot, option_should_reach_ime,
         pane_in_direction, pane_owns_caret, pane_removal, pane_to_focus_after_close, panic_message,
         release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
@@ -5385,6 +5716,277 @@ mod tests {
             "⌥ makes it a different chord"
         );
         assert_eq!(font_size_chord("a", cmd), None);
+    }
+
+    /// **The row's own failure mode, as a test.** `R9f-01` added four chord families to a
+    /// view that already answered two dozen, and a new `⌘`-anything can shadow a live one
+    /// with no error anywhere — the chord simply starts doing the other thing.
+    ///
+    /// Every chord this app answered before the row is listed here by hand rather than
+    /// derived, because deriving it from the same functions under test is how a sweep
+    /// agrees with a bug. `claims_pane_chord` is the gate all of them pass through:
+    /// `performKeyEquivalent:` returns its answer, and a chord it stops claiming falls to
+    /// the menu bar or to the child instead of running.
+    #[test]
+    fn every_chord_that_worked_before_this_row_is_still_claimed() {
+        let cmd = Modifiers { command: true, ..Modifiers::default() };
+        let cmd_shift = Modifiers { command: true, shift: true, ..Modifiers::default() };
+        // `(key_code, chars, mods, overlay)` — the shape `performKeyEquivalent:` builds.
+        let live: &[(u16, &str, Modifiers, bool)] = &[
+            (0, "k", cmd, false),        // ⌘K   clear screen and scrollback
+            (0, "f", cmd, false),        // ⌘F   find panel
+            (0, "c", cmd, false),        // ⌘C   copy
+            (0, "v", cmd, false),        // ⌘V   paste
+            (0, "d", cmd, false),        // ⌘D   split right
+            (0, "[", cmd, false),        // ⌘[   previous pane
+            (0, "]", cmd, false),        // ⌘]   next pane
+            (0, "[", cmd_shift, false),  // ⌘⇧[  previous tab
+            (0, "]", cmd_shift, false),  // ⌘⇧]  next tab
+            (0, "p", cmd_shift, false),  // ⌘⇧P  command palette
+            (0, "d", cmd_shift, false),  // ⌘⇧D  split (the axis it has)
+            (0, "r", cmd_shift, true),   // ⌘⇧R  reset the settings section on screen
+            (vk::UP, "", cmd, false),    // ⌘↑   previous command block
+            (vk::DOWN, "", cmd, false),  // ⌘↓   next command block
+            (vk::RETURN, "", cmd, false),      // ⌘⏎  fold
+            (vk::RETURN, "", cmd_shift, false), // ⌘⇧⏎ maximize pane
+            (vk::LEFT, "", cmd, false),  // ⌘←   Ctrl-A to the shell
+            (vk::RIGHT, "", cmd, false), // ⌘→   Ctrl-E to the shell
+            (vk::DELETE, "", cmd, false), // ⌘⌫  Ctrl-U to the shell
+        ];
+        for &(key_code, chars, mods, overlay) in live {
+            let plain_command = mods.command && !mods.control && !mods.option;
+            assert!(
+                claims_pane_chord(key_code, mods, chars, plain_command, overlay),
+                "the pane stopped claiming key {key_code} / {chars:?} / {mods:?}"
+            );
+        }
+
+        // The three families claimed outside `claims_pane_chord`, each because a modifier
+        // other than ⌘ is what makes the chord.
+        for key in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN] {
+            let opt_cmd = Modifiers { command: true, option: true, ..Modifiers::default() };
+            assert!(focus_direction(key, opt_cmd).is_some(), "⌥⌘ arrow {key}");
+        }
+        let ctrl = Modifiers { control: true, ..Modifiers::default() };
+        assert_eq!(tab_step(vk::TAB, ctrl), Some(1), "⌃⇥");
+        assert_eq!(
+            tab_step(vk::TAB, Modifiers { shift: true, ..ctrl }),
+            Some(-1),
+            "⌃⇧⇥"
+        );
+        for chord in ["=", "-", "0"] {
+            assert!(font_size_chord(chord, cmd).is_some(), "⌘{chord}");
+        }
+        assert!(is_maximize_chord(vk::RETURN, cmd_shift));
+    }
+
+    /// The View menu is a **badge**, not the live path — and this is what says so.
+    ///
+    /// `R9f-01` gave `⌘0`, `⌘=` and `⌘−` menu items. AppKit offers a key equivalent to the
+    /// view tree before the menu, so as long as the pane claims them the chord still runs
+    /// through `on_key` exactly as it did; stop claiming them and the menu silently
+    /// becomes the live path for a chord that has worked from `keyDown:` all along.
+    #[test]
+    fn the_pane_still_takes_the_font_chords_ahead_of_the_new_menu_items() {
+        let cmd = Modifiers { command: true, ..Modifiers::default() };
+        for chord in ["=", "-", "0"] {
+            assert!(
+                claims_pane_chord(0, cmd, chord, true, false),
+                "⌘{chord} must reach the pane before the View menu"
+            );
+        }
+        // `⌘+` is `"="` with shift held: `charactersIgnoringModifiers` reports the base
+        // character, which is why `font_size_chord` does not look at shift either.
+        let cmd_shift = Modifiers { command: true, shift: true, ..Modifiers::default() };
+        assert!(claims_pane_chord(0, cmd_shift, "=", true, false), "⌘+");
+        // …and shift does not turn the other two into anything.
+        assert!(!claims_pane_chord(0, cmd_shift, "-", true, false));
+        assert!(!claims_pane_chord(0, cmd_shift, "0", true, false));
+    }
+
+    /// The new chords against the old ones, from the other side: no chord this row added
+    /// is answered by a helper that already meant something else. `goto_tab` is the one
+    /// with a real neighbour — `⌘0` is the font-size reset, one key along from `⌘9`.
+    #[test]
+    fn the_new_chords_shadow_none_of_the_old_ones() {
+        let cmd = Modifiers { command: true, ..Modifiers::default() };
+        for digit in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            assert!(goto_tab(digit, cmd).is_some(), "⌘{digit} is a tab");
+            assert_eq!(font_size_chord(digit, cmd), None, "⌘{digit} is not the font size");
+            assert!(
+                !claims_pane_chord(0, cmd, digit, true, false),
+                "⌘{digit} was not a pane chord before this row and must not become one"
+            );
+        }
+        // And the reverse: the font-size keys are not tabs.
+        for chord in ["=", "-", "0"] {
+            assert_eq!(goto_tab(chord, cmd), None, "⌘{chord} stays the font size");
+        }
+    }
+
+    /// `⌃⌘=`: even shares, and the arithmetic stated as what a user would measure —
+    /// every pane the same width, every divider its own thickness.
+    #[test]
+    fn equalize_gives_every_pane_the_same_width() {
+        let (total, thickness) = (900.0, 10.0);
+        for panes in 2..=5usize {
+            let targets = equalize_moves(total, panes, thickness);
+            assert_eq!(targets.len(), panes - 1, "{panes} panes have {} dividers", panes - 1);
+            let width = (total - (panes - 1) as f64 * thickness) / panes as f64;
+            // The leading edge of pane i is the previous divider plus its thickness.
+            let mut edge = 0.0;
+            for (index, position) in targets.iter().enumerate() {
+                assert!(
+                    (position - (edge + width)).abs() < 1e-9,
+                    "{panes} panes: divider {index} at {position}, want {}",
+                    edge + width
+                );
+                edge = position + thickness;
+            }
+            assert!(
+                (total - edge - width).abs() < 1e-9,
+                "{panes} panes: the last pane is {} wide, want {width}",
+                total - edge
+            );
+        }
+    }
+
+    /// One pane is already even. Empty rather than a divider at the far edge, which is
+    /// what a naive `panes - 1` loop over an empty range would have produced anyway — but
+    /// the `equalize_splits` caller reads the emptiness and skips the split entirely.
+    #[test]
+    fn a_split_with_one_pane_is_already_equal() {
+        assert!(equalize_moves(900.0, 1, 10.0).is_empty());
+        assert!(equalize_moves(900.0, 0, 10.0).is_empty());
+    }
+
+    /// Equalize and maximize share one convention — a position is the trailing edge of
+    /// the pane before it — and the two were written a year apart. This is the test that
+    /// says so: an even two-pane split puts its divider exactly where the width of one
+    /// pane ends, which is the number `maximized_divider_position` counts from.
+    #[test]
+    fn equalize_and_maximize_measure_a_divider_the_same_way() {
+        let (total, thickness) = (900.0, 10.0);
+        let even = equalize_moves(total, 2, thickness);
+        assert_eq!(even, vec![(total - thickness) / 2.0]);
+        // Maximizing pane 0 puts the only divider at the far end, less the thickness of
+        // the divider itself: pane 0 ends at 890 and pane 1 has nothing left. Same
+        // coordinate space — a trailing edge — read from the other end.
+        assert_eq!(
+            maximize_moves(total, 2, thickness, 0),
+            vec![(0, total - thickness)]
+        );
+    }
+
+    /// The divider a `⌃⌘` arrow moves: the one on the focused pane's trailing edge.
+    #[test]
+    fn a_resize_arrow_moves_the_divider_after_the_focused_pane() {
+        // Three panes, so two dividers, in a 900-point split.
+        let positions = [300.0, 600.0];
+        assert_eq!(
+            divider_move(&positions, 0, RESIZE_SPLIT_STEP_POINTS, 900.0),
+            Some((0, 310.0))
+        );
+        assert_eq!(
+            divider_move(&positions, 1, -RESIZE_SPLIT_STEP_POINTS, 900.0),
+            Some((1, 590.0))
+        );
+    }
+
+    /// The last pane has no trailing divider, so it moves the one on its leading edge —
+    /// without this the chord silently did nothing in the rightmost pane, which is where
+    /// a right-hand split puts the keyboard the moment it is made.
+    #[test]
+    fn the_last_pane_moves_the_divider_before_it_instead() {
+        let positions = [300.0, 600.0];
+        assert_eq!(
+            divider_move(&positions, 2, RESIZE_SPLIT_STEP_POINTS, 900.0),
+            Some((1, 610.0))
+        );
+        // An index past the end cannot happen from `split_chain`, and still resolves
+        // rather than panicking on the slice.
+        assert_eq!(divider_move(&positions, 9, 0.0, 900.0), Some((1, 600.0)));
+    }
+
+    /// A one-pane split has no divider at all, and the chord is silent there — the same
+    /// silence `focus_pane` uses when there is no other pane to move to.
+    #[test]
+    fn a_split_with_no_divider_has_nothing_to_move() {
+        assert_eq!(divider_move(&[], 0, RESIZE_SPLIT_STEP_POINTS, 900.0), None);
+    }
+
+    /// Neither end of the split, and never past a neighbour. AppKit's own
+    /// `constrainMinCoordinate:` holds the pane minimum; this holds the split's own edges,
+    /// which AppKit would clamp too but which the arithmetic must not produce.
+    #[test]
+    fn a_divider_never_travels_past_its_neighbours() {
+        let positions = [300.0, 600.0];
+        assert_eq!(divider_move(&positions, 0, -1_000.0, 900.0), Some((0, 0.0)));
+        assert_eq!(divider_move(&positions, 0, 1_000.0, 900.0), Some((0, 600.0)));
+        assert_eq!(divider_move(&positions, 1, 1_000.0, 900.0), Some((1, 900.0)));
+        assert_eq!(divider_move(&positions, 1, -1_000.0, 900.0), Some((1, 300.0)));
+    }
+
+    /// `⌘⇞`/`⌘⇟` are new; `⇧⇞`/`⇧⇟` and `⌘⇱`/`⌘⇲` are not, and the row's rule is that
+    /// nothing may be taken away. This is the test that reddens if the new pair had been
+    /// added by replacing the old one rather than beside it.
+    #[test]
+    fn both_paging_conventions_scroll_this_terminals_history() {
+        let shift = Modifiers { shift: true, ..Modifiers::default() };
+        let cmd = Modifiers { command: true, ..Modifiers::default() };
+        assert_eq!(scroll_history_key(vk::PAGE_UP, shift), Some(ScrollHistoryKey::PageUp));
+        assert_eq!(scroll_history_key(vk::PAGE_DOWN, shift), Some(ScrollHistoryKey::PageDown));
+        assert_eq!(scroll_history_key(vk::PAGE_UP, cmd), Some(ScrollHistoryKey::PageUp));
+        assert_eq!(scroll_history_key(vk::PAGE_DOWN, cmd), Some(ScrollHistoryKey::PageDown));
+        assert_eq!(scroll_history_key(vk::HOME, cmd), Some(ScrollHistoryKey::Top));
+        assert_eq!(scroll_history_key(vk::END, cmd), Some(ScrollHistoryKey::Bottom));
+    }
+
+    /// The combinations neither convention claims. `⇧⌘⇞` is the one the `!=` introduced
+    /// and the one worth naming: it is not "both, so surely yes" — it is neither chord,
+    /// and it stays the child's.
+    #[test]
+    fn neither_paging_chord_is_the_two_modifiers_together() {
+        let both = Modifiers { shift: true, command: true, ..Modifiers::default() };
+        assert_eq!(scroll_history_key(vk::PAGE_UP, both), None);
+        assert_eq!(scroll_history_key(vk::PAGE_DOWN, both), None);
+        assert_eq!(scroll_history_key(vk::PAGE_UP, Modifiers::default()), None, "bare ⇞ is the child's");
+        for extra in [
+            Modifiers { command: true, control: true, ..Modifiers::default() },
+            Modifiers { command: true, option: true, ..Modifiers::default() },
+        ] {
+            assert_eq!(scroll_history_key(vk::PAGE_UP, extra), None);
+            assert_eq!(scroll_history_key(vk::HOME, extra), None);
+        }
+    }
+
+    /// `⌘1`…`⌘8` by position, `⌘9` last, and nothing else in the family.
+    #[test]
+    fn command_and_a_digit_picks_the_tab_by_position() {
+        let cmd = Modifiers { command: true, ..Modifiers::default() };
+        for (digit, index) in [("1", 0), ("2", 1), ("5", 4), ("8", 7)] {
+            assert_eq!(goto_tab(digit, cmd), Some(TabTarget::Index(index)));
+        }
+        assert_eq!(goto_tab("9", cmd), Some(TabTarget::Last), "⌘9 is the last tab");
+    }
+
+    /// The two chords `⌘`-and-a-key already meant. `⌘0` is the font-size reset and must
+    /// stay it — this is the shadowing the row exists to prevent, one key over.
+    #[test]
+    fn the_tab_digits_do_not_reach_for_the_font_reset_or_another_modifier() {
+        let cmd = Modifiers { command: true, ..Modifiers::default() };
+        assert_eq!(goto_tab("0", cmd), None, "⌘0 resets the font size");
+        assert_eq!(goto_tab("=", cmd), None);
+        assert_eq!(goto_tab("", cmd), None);
+        assert_eq!(goto_tab("12", cmd), None, "one digit, not a string of them");
+        assert_eq!(goto_tab("1", Modifiers::default()), None, "a bare 1 is the child's");
+        for extra in [
+            Modifiers { command: true, shift: true, ..Modifiers::default() },
+            Modifiers { command: true, option: true, ..Modifiers::default() },
+            Modifiers { command: true, control: true, ..Modifiers::default() },
+        ] {
+            assert_eq!(goto_tab("1", extra), None, "an extra modifier is another chord");
+        }
     }
 
     /// `⌃⇥` forward, `⌃⇧⇥` back, and no other modifier combination is either of them —
