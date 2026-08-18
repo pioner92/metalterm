@@ -111,6 +111,13 @@ impl Pipelines {
 pub struct AtlasHandle {
     pub atlas: SharedAtlas,
     pub texture: Texture,
+    /// The colour page behind this atlas, opened by whichever terminal first draws an
+    /// emoji (`R9k-01`).
+    ///
+    /// Shared for exactly the reason `texture` is: one `Atlas` means one set of packed
+    /// coordinates, so two tabs at the same size must read the same page or the second
+    /// one's emoji would sample slots the first one packed.
+    colour: Rc<RefCell<Option<Texture>>>,
     /// Set until some renderer has cleared the texture once.
     ///
     /// Shared, not per-renderer: with one texture behind several terminals, a second
@@ -128,6 +135,24 @@ impl AtlasHandle {
     pub fn mark_needs_clear(&self) {
         self.needs_clear.set(true);
     }
+
+    /// The colour page, if one has been opened. `None` costs nothing and is the state
+    /// every session that draws no emoji stays in.
+    pub fn colour(&self) -> Option<Texture> {
+        self.colour.borrow().clone()
+    }
+
+    /// Opens the colour page if it is not open yet, and hands it back.
+    ///
+    /// Called from the frame path only when the atlas actually has colour pixels to
+    /// upload, which is what keeps the allocation lazy at the GPU layer too.
+    pub fn colour_or_open(&self, gpu: &Gpu, size: u32) -> Option<Texture> {
+        let mut slot = self.colour.borrow_mut();
+        if slot.is_none() {
+            *slot = crate::text::make_colour_texture(gpu, size).ok();
+        }
+        slot.clone()
+    }
 }
 
 impl Clone for AtlasHandle {
@@ -136,6 +161,7 @@ impl Clone for AtlasHandle {
             atlas: Rc::clone(&self.atlas),
             texture: self.texture.clone(),
             needs_clear: Rc::clone(&self.needs_clear),
+            colour: Rc::clone(&self.colour),
         }
     }
 }
@@ -239,6 +265,8 @@ impl GpuContext {
             atlas: Rc::new(RefCell::new(atlas)),
             texture,
             needs_clear: Rc::new(Cell::new(true)),
+            // No texture, and none until an emoji asks for one.
+            colour: Rc::new(RefCell::new(None)),
         };
         self.atlases.borrow_mut().push((key, handle.clone()));
         Ok(handle)

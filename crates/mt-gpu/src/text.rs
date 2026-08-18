@@ -10,7 +10,7 @@ use objc2_metal::{
     MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 
-use mt_atlas::{ATLAS_SIZE, Atlas, GlyphEntry, Upload};
+use mt_atlas::{ATLAS_SIZE, Atlas, ColourUpload, GlyphEntry, Upload};
 
 use crate::context::Pipelines;
 
@@ -113,6 +113,15 @@ impl InstanceRing {
 
 pub struct TextResources {
     pub atlas_texture: Texture,
+    /// The colour page, `None` until some terminal draws its first emoji (`R9k-01`).
+    ///
+    /// Every bind falls back to `atlas_texture` while this is `None`, so the fragment
+    /// stages always have a texture at slot 1 even though nothing samples it — a nil
+    /// binding is a validation error, and a second real texture would be the allocation
+    /// the row exists to avoid.
+    pub colour_texture: Option<Texture>,
+    colour_staging: Vec<Buffer>,
+    colour_staging_capacities: [usize; FRAMES_IN_FLIGHT],
     glyph_buffers: Vec<Buffer>,
     glyph_capacities: [usize; FRAMES_IN_FLIGHT],
     glyph_uploaded: [usize; FRAMES_IN_FLIGHT],
@@ -193,6 +202,13 @@ impl TextResources {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Not `atlas_staging_capacity`: a terminal that never draws an emoji must not
+        // pay 64 KB × FRAMES_IN_FLIGHT for the possibility. `make_buffer` floors at 16 B,
+        // and `upload_colour_for_slot` grows it on the first real upload.
+        let colour_staging = (0..FRAMES_IN_FLIGHT)
+            .map(|i| make_buffer(gpu, 0, &format!("mt.colour.staging.{i}")))
+            .collect::<Result<Vec<_>, _>>()?;
+
         let glyph_capacity = 1024;
         let row_capacity = 256;
         let instance_capacity = 8192;
@@ -227,6 +243,9 @@ impl TextResources {
 
         Ok(Self {
             atlas_texture,
+            colour_texture: None,
+            colour_staging,
+            colour_staging_capacities: [0; FRAMES_IN_FLIGHT],
             glyph_buffers,
             glyph_capacities: [glyph_capacity; FRAMES_IN_FLIGHT],
             glyph_uploaded: [0; FRAMES_IN_FLIGHT],
@@ -390,6 +409,89 @@ impl TextResources {
     /// backing scale draws from that scale's atlas.
     pub fn set_atlas_texture(&mut self, texture: Texture) {
         self.atlas_texture = texture;
+    }
+
+    /// What every fragment stage gets at texture slot 1.
+    ///
+    /// The coverage sheet stands in while no colour page exists. Nothing samples it —
+    /// the flag that would is never set without a page — and it costs no allocation,
+    /// which a placeholder texture would.
+    fn colour_page(&self) -> &Texture {
+        self.colour_texture.as_ref().unwrap_or(&self.atlas_texture)
+    }
+
+    /// Points at the shared colour page, once some terminal has opened one.
+    pub fn set_colour_texture(&mut self, texture: Option<Texture>) {
+        self.colour_texture = texture;
+    }
+
+    pub fn upload_colour(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+        uploads: &[ColourUpload],
+    ) -> bool {
+        self.upload_colour_for_slot(gpu, encoder, 0, uploads)
+    }
+
+    /// Blits colour regions into the colour page. Four bytes per pixel, and otherwise
+    /// exactly [`Self::upload_atlas_for_slot`]'s staging dance.
+    pub fn upload_colour_for_slot(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+        slot: usize,
+        uploads: &[ColourUpload],
+    ) -> bool {
+        if uploads.is_empty() {
+            return false;
+        }
+        let Some(texture) = self.colour_texture.clone() else {
+            return false;
+        };
+        let slot = slot % FRAMES_IN_FLIGHT;
+        const ALIGNMENT: usize = 256;
+        let aligned = |n: usize| (n + ALIGNMENT - 1) & !(ALIGNMENT - 1);
+        let needed: usize = uploads
+            .iter()
+            .map(|upload| aligned(upload.pixels.len()))
+            .sum();
+        if needed > self.colour_staging_capacities[slot] {
+            let capacity = needed.next_power_of_two();
+            let Ok(staging) = make_buffer(gpu, capacity, &format!("mt.colour.staging.{slot}"))
+            else {
+                return false;
+            };
+            self.colour_staging[slot] = staging;
+            self.colour_staging_capacities[slot] = capacity;
+        }
+
+        let staging = &self.colour_staging[slot];
+        let mut offset = 0;
+        for upload in uploads {
+            let len = upload.pixels.len();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    upload.pixels.as_ptr(),
+                    staging.contents().as_ptr().cast::<u8>().add(offset),
+                    len,
+                );
+                encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    staging,
+                    offset,
+                    upload.width as usize * 4,
+                    len,
+                    MTLSize { width: upload.width as usize, height: upload.height as usize, depth: 1 },
+                    &texture,
+                    0,
+                    0,
+                    MTLOrigin { x: upload.x as usize, y: upload.y as usize, z: 0 },
+                );
+            }
+            self.bytes_uploaded = self.bytes_uploaded.saturating_add(len as u32);
+            offset += aligned(len);
+        }
+        true
     }
 
     pub fn reset_glyph_tables(&mut self) {
@@ -811,6 +913,7 @@ impl TextResources {
                 2,
             );
             encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
+            encoder.setFragmentTexture_atIndex(Some(self.colour_page()), 1);
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -843,6 +946,7 @@ impl TextResources {
                 3,
             );
             encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
+            encoder.setFragmentTexture_atIndex(Some(self.colour_page()), 1);
         }
     }
 }
@@ -946,6 +1050,7 @@ impl TextResources {
                 2,
             );
             encoder.setFragmentTexture_atIndex(Some(&self.atlas_texture), 0);
+            encoder.setFragmentTexture_atIndex(Some(self.colour_page()), 1);
             encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -960,6 +1065,34 @@ impl TextResources {
 /// Exposed for the golden tests, which build a `TextResources` directly.
 pub fn make_atlas_texture_for_test(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
     make_atlas_texture(gpu, size)
+}
+
+/// The colour page, created only when some terminal has actually rasterized an emoji.
+///
+/// `RGBA8Unorm_sRGB`, not plain `RGBA8Unorm`: the bytes CoreGraphics hands back are sRGB
+/// encoded, and letting the sampler undo that transfer function puts the emoji in the same
+/// linear space the text colours are converted to per vertex. Doing it in the shader would
+/// be three `pow`s per fragment for what the texture unit does free.
+pub fn make_colour_texture(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm_sRGB,
+            size as usize,
+            size as usize,
+            false,
+        )
+    };
+    desc.setStorageMode(MTLStorageMode::Private);
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    let texture = gpu
+        .device
+        .newTextureWithDescriptor(&desc)
+        .ok_or(GpuError::PipelineCreate(
+            "colour glyph page",
+            "texture allocation failed".into(),
+        ))?;
+    texture.setLabel(Some(&NSString::from_str("mt.atlas.colour")));
+    Ok(texture)
 }
 
 pub(crate) fn make_atlas_texture(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
@@ -1005,6 +1138,38 @@ fn make_buffer(gpu: &Gpu, bytes: usize, label: &str) -> Result<Buffer, GpuError>
 ///
 /// A fresh `MTLTexture` has undefined contents, so without this the first frames can
 /// sample garbage in the padding around packed glyphs.
+/// Zeroes the colour page, on the same occasions [`clear_atlas`] zeroes the coverage
+/// sheet: a repack hands out slots the old pictures were in, and linear sampling at a
+/// quad edge reaches a texel outside it.
+pub fn clear_colour_page(
+    encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+    gpu: &Gpu,
+    texture: &ProtocolObject<dyn MTLTexture>,
+) {
+    let edge = texture.width();
+    let row = edge * 4;
+    let Some(zeros) = gpu
+        .device
+        .newBufferWithLength_options(row * edge, MTLResourceOptions::StorageModeShared)
+    else {
+        return;
+    };
+    unsafe {
+        std::ptr::write_bytes(zeros.contents().as_ptr().cast::<u8>(), 0, row * edge);
+        encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            &zeros,
+            0,
+            row,
+            row * edge,
+            MTLSize { width: edge, height: edge, depth: 1 },
+            texture,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+    }
+}
+
 pub fn clear_atlas(
     encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
     gpu: &Gpu,

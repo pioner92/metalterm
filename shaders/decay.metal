@@ -46,6 +46,8 @@ struct DecayOut {
     float2 local;
     float  alpha;
     uint   textured;
+    /// R9k: the debris came from a colour glyph, so its pixels are on the colour page.
+    float  isColour;
     float4 colour;
     float  soften;
     float  mode;
@@ -86,6 +88,7 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
     if (U.enabled == 0u || p.life <= 0.0) {
         out.position = decayOffscreen();
         out.uv = 0.0; out.local = 0.0; out.alpha = 0.0; out.textured = 0u;
+        out.isColour = 0.0;
         out.colour = 0.0; out.soften = 0.0; out.mode = 0.0; out.progress = 0.0;
         return out;
     }
@@ -95,6 +98,7 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
     if (t < 0.0 || life <= 0.0) {
         out.position = decayOffscreen();
         out.uv = 0.0; out.local = 0.0; out.alpha = 0.0; out.textured = 0u;
+        out.isColour = 0.0;
         out.colour = 0.0; out.soften = 0.0; out.mode = 0.0; out.progress = 0.0;
         return out;
     }
@@ -115,7 +119,11 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
     // from. One select and one add, before any mode's own motion, so every variant
     // inherits it; the high bit of the glyph index marks a burst that belongs to the
     // bottom-pinned input dock, which the feed does not move.
-    const uint glyphIndex = p.glyph & 0x7fffffffu;
+    // Masked to the index's own 24 bits, not merely below the pin flag: R9k put
+    // `mt_atlas::COLOUR_BIT` at bit 24, and a debris particle from an emoji would
+    // otherwise index the glyph table 16 M rows past its end.
+    const uint glyphIndex = p.glyph & 0x00ffffffu;
+    const float isColour = (p.glyph & 0x01000000u) ? 1.0 : 0.0;
     const float feedShift = (p.glyph & 0x80000000u) != 0u ? 0.0 : U.feedShift;
     float2 pos = p.origin + float2(0.0, feedShift);
     float2 quad = 0.0;
@@ -263,6 +271,7 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
     out.uv = uvOrigin + corner * uvSize;
     out.local = corner;
     out.textured = textured ? 1u : 0u;
+    out.isColour = isColour;
     out.alpha = alpha * min(1.4, U.intensity);
     out.colour = colour;
     out.soften = soften;
@@ -272,9 +281,23 @@ vertex DecayOut decay_vertex(uint vid                          [[vertex_id]],
 }
 
 fragment float4 decay_fragment(DecayOut in                 [[stage_in]],
-                               texture2d<float> atlas      [[texture(0)]])
+                               texture2d<float> atlas      [[texture(0)]],
+                               texture2d<float> colourTex  [[texture(1)]])
 {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
+    // R9k: an emoji's debris keeps the emoji's own pixels rather than a tint of the
+    // cell's foreground. `DM_DISSOLVE`'s mask still applies — it multiplies alpha, not a
+    // coverage tap — so every decay variant still moves it.
+    if (in.textured != 0u && in.isColour > 0.5) {
+        float4 c = colourTex.sample(s, in.uv);
+        float m = 1.0;
+        if (in.mode == float(DM_DISSOLVE)) {
+            float2 cell = floor(in.local * 13.0);
+            float noise = fract(sin(dot(cell, float2(12.9898, 78.233))) * 43758.5453);
+            m = smoothstep(in.progress - 0.12, in.progress + 0.08, noise);
+        }
+        return c * saturate(in.alpha * m);
+    }
     float coverage = 1.0;
     if (in.textured != 0u) {
         coverage = atlas.sample(s, in.uv).r;

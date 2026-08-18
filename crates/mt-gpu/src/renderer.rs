@@ -2191,6 +2191,8 @@ impl Renderer {
                 // would be a setting the renderer believes it applied and did not.
                 self.font_family = family.trim().to_string();
                 self.text.set_atlas_texture(handle.texture.clone());
+                // A different atlas has a different colour page — or none yet.
+                self.text.set_colour_texture(handle.colour());
                 self.atlas_handle = handle;
                 self.text.reset_glyph_tables();
                 self.needs_warm = true;
@@ -2397,6 +2399,7 @@ impl Renderer {
             match self.ctx.atlas(&self.font_family.clone(), font_size, scale) {
                 Ok(handle) => {
                     self.text.set_atlas_texture(handle.texture.clone());
+                    self.text.set_colour_texture(handle.colour());
                     self.atlas_handle = handle;
                     self.text.reset_glyph_tables();
                     self.needs_warm = true;
@@ -6783,18 +6786,38 @@ impl Renderer {
 
         // --- blit: atlas regions, only when new glyphs were rasterized this frame ---
         let uploads = self.atlas_mut().take_uploads();
+        // R9k: the colour page's regions, and there are none at all in a session that
+        // draws no emoji — `take_colour_uploads` on an atlas with no page returns an
+        // empty `Vec` without touching anything.
+        let colour_uploads = self.atlas_mut().take_colour_uploads();
         // The clear is claimed from the shared handle, so exactly one terminal zeroes a
         // given texture. Per-renderer, a second tab would wipe the glyphs the first had
         // already uploaded into the atlas they share.
         let needs_clear = self.atlas_handle.take_clear();
-        if (needs_clear || !uploads.is_empty())
+        if (needs_clear || !uploads.is_empty() || !colour_uploads.is_empty())
             && let Some(blit) = cb.blitCommandEncoder()
         {
             if needs_clear {
                 clear_atlas(&blit, &self.ctx.gpu, &self.text.atlas_texture);
+                // Only if one exists — the clear must not be what opens the page.
+                if let Some(page) = self.atlas_handle.colour() {
+                    crate::text::clear_colour_page(&blit, &self.ctx.gpu, &page);
+                }
             }
             self.text
                 .upload_atlas_for_slot(&self.ctx.gpu, &blit, slot, &uploads);
+            if !colour_uploads.is_empty() {
+                // The page is opened here rather than at atlas construction: this is the
+                // first moment a colour glyph is known to exist, and the row's acceptance
+                // property is that a session which never reaches it allocates nothing.
+                let size = self.atlas().colour_page_size();
+                let page = self.atlas_handle.colour_or_open(&self.ctx.gpu, size);
+                if page.is_some() && self.text.colour_texture.is_none() {
+                    self.text.set_colour_texture(page);
+                }
+                self.text
+                    .upload_colour_for_slot(&self.ctx.gpu, &blit, slot, &colour_uploads);
+            }
             blit.endEncoding();
         }
 

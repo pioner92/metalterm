@@ -76,6 +76,7 @@ pub struct Font {
     underline_offset: f64,
     underline_thickness: f64,
     strike_offset: f64,
+    colour: bool,
 }
 
 impl Font {
@@ -215,6 +216,15 @@ impl Font {
         };
         let strike_offset = snap(baseline - x_height / 2.0, scale);
 
+        // Asked of CoreText rather than inferred from the family name: "Apple Color
+        // Emoji" is one colour face of many, and a user's `font.family` can itself be
+        // one. The trait covers sbix, COLR and CBDT alike, which is why it is the query
+        // and a table probe is not.
+        let colour = {
+            use core_text::font_descriptor::kCTFontColorGlyphsTrait;
+            ct.symbolic_traits() & kCTFontColorGlyphsTrait != 0
+        };
+
         Self {
             ct,
             family,
@@ -228,7 +238,16 @@ impl Font {
             underline_offset,
             underline_thickness,
             strike_offset,
+            colour,
         }
+    }
+
+    /// Whether this face draws in colour — a bitmap or vector colour font.
+    ///
+    /// Read once at open, not per glyph: the answer cannot change under a `CTFont`, and
+    /// this is consulted on the atlas's per-character path.
+    pub fn is_colour(&self) -> bool {
+        self.colour
     }
 
     pub fn ct(&self) -> &CTFont {
