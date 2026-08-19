@@ -626,6 +626,36 @@ impl TextHarness {
     }
 
     /// Total luminance over the whole target.
+    /// Uploads a `DrawList` and encodes both element passes into the offscreen target.
+    ///
+    /// The composition, not either half: shapes under, UI glyphs over, one atlas, one
+    /// frame. Restored on 2026-08-19 with the test below — the catalogue's own pixel test
+    /// went with the catalogue, and this path is what the input dock, the status bar, the
+    /// exit footer and the two stdout substitutions all draw through.
+    fn draw_element(&mut self, list: &DrawList) -> Vec<u8> {
+        self.flush_atlas();
+        self.text.begin_frame();
+        self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
+        self.shape_generation += 1;
+        self.text
+            .sync_shapes(&self.gpu, 0, &list.shapes, self.shape_generation)
+            .unwrap();
+        self.text
+            .sync_ui_glyphs(&self.gpu, 0, &list.glyphs, self.shape_generation)
+            .unwrap();
+
+        let uniforms = self.layout.uniforms();
+        let ui = mt_gpu::uitext::UiTextUniforms::new(self.layout.viewport, uniforms.gamma_boost, 0);
+        let viewport = uniforms.viewport;
+        let glyphs = list.glyphs.len();
+        self.target.render(&self.gpu, black(), |enc| {
+            let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
+            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
+            self.text.encode_ui_text(enc, 0, glyphs, &ui);
+        });
+        self.target.read_bgra8()
+    }
+
     fn total_ink(&self, pixels: &[u8]) -> u64 {
         (0..self.height)
             .flat_map(|y| (0..TEXT_W).map(move |x| (x, y)))
@@ -3480,6 +3510,71 @@ fn a_closed_overlay_adds_no_draw_calls() {
     );
 }
 
+
+/// The substitutions reach the framebuffer: detection → `Kit` → both element passes.
+///
+/// This is the composition the catalogue's own pixel test used to cover, re-pointed at the
+/// code that ships. `detect` is the only thing left that turns a program's output into
+/// geometry, and the input dock, the status bar and the exit footer all reach the screen
+/// down this same path — shapes uploaded through `sync_shapes`, UI glyphs through
+/// `sync_ui_glyphs`, encoded in that order into one frame.
+///
+/// The unit tests around `Kit` assert `DrawList` contents and stop there; nothing else
+/// asserted that a shape put in that list ever becomes a pixel.
+#[test]
+fn a_substitution_reaches_the_framebuffer() {
+    let Some(mut h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
+    // Row 0 is a meter run — six identical cells is the floor — and row 1 an isolated
+    // braille frame. Both are found by the real detectors, not hand-built.
+    let owned = vec!["||||||||||".to_string(), "\u{280b} one".to_string()];
+    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows.max(2), fg);
+
+    let mut meters = Vec::new();
+    mt_gpu::detect::meters(&source, &mut meters);
+    assert_eq!(meters.len(), 1, "the meter run was not detected: {meters:?}");
+    let mut spins = Vec::new();
+    mt_gpu::detect::spinners(&source, &mut spins);
+    assert_eq!(spins.len(), 1, "the spinner was not detected: {spins:?}");
+
+    let theme = mt_core::default_theme();
+    let m = Metrics::new(h.layout.scale, h.layout.cell_w, h.layout.cell_h);
+    let mut faces = UiFaces::default();
+    let mut list = DrawList::default();
+    {
+        let mut kit = Kit::new(&mut h.atlas, &mut faces, &mut list, &theme, m);
+        mt_gpu::detect::draw_meters(&mut kit, &meters, &h.layout);
+        mt_gpu::detect::draw_spinners(&mut kit, &spins, &h.layout);
+        // The glyph half of the same frame, drawn the way the live chrome draws text.
+        kit.text("substituted", [h.layout.column_x(20), h.layout.row_y(1)], 12.0, 400.0, fg);
+    }
+    assert!(!list.shapes.is_empty(), "no geometry was produced");
+    assert!(!list.glyphs.is_empty(), "no UI glyphs were produced");
+
+    let pixels = h.draw_element(&list);
+    assert!(h.total_ink(&pixels) > 0, "the frame is empty");
+
+    // The meter's own span, and a control to its right where nothing was drawn. Without
+    // the control a target that came back fully lit would pass this test.
+    let meter = &meters[0];
+    let x0 = h.layout.column_x(meter.first_col);
+    let x1 = h.layout.column_x(meter.last_col + 1);
+    let y0 = h.layout.row_y(meter.row);
+    let y1 = y0 + h.layout.cell_h;
+    assert!(
+        h.rect_ink(&pixels, x0, y0, x1, y1) > 0,
+        "the merged meter bar never reached the framebuffer"
+    );
+    let gap_x = h.layout.column_x(meter.last_col + 3);
+    assert_eq!(
+        h.rect_ink(&pixels, gap_x, y0, gap_x + h.layout.cell_w, y1),
+        0,
+        "ink past the end of the run — the control says the target is lit, not the bar"
+    );
+}
 
 /// §7.1: "No frame-stepped glyph swapping anywhere. Spinners, carets and pulses are
 /// continuous functions of the frame clock." The point of putting the curve in the
