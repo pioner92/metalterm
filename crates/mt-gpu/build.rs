@@ -60,7 +60,7 @@ fn main() {
     bake_tiles(&out);
 }
 
-/// The design's six turbulence tiles plus its blue-noise dither tile,
+/// The design's eight turbulence tiles plus its blue-noise dither tile,
 /// concatenated in that order. `crate::tiles::LAYOUT` carries the offsets — the blob has
 /// no header, because a header would be runtime parsing of something the compiler
 /// already knows.

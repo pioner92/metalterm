@@ -1,4 +1,4 @@
-//! §2's theme grid — fourteen cards, each its name, its five swatches and its note.
+//! §2's theme grid — twenty-two cards, each its name, its five swatches and its note.
 //!
 //! The row that broke the Metal screen: one row several hundred points tall, which a cull
 //! could only take or leave whole, so it vanished the moment its top scrolled out of view.
@@ -129,15 +129,36 @@ impl CardsView {
             };
             if let Some(material) = theme.material {
                 // By design the swatch is the real surface, not a screenshot of
-                // one. These four palettes share Metalterm's ink — the five colour chips
-                // below are identical on all of them — so the surface is the only thing
-                // that tells them apart, and a card that did not show it would be four
-                // cards with the same picture and different names.
+                // one. The four dark palettes share Metalterm's ink — the five colour
+                // chips below are identical on all of them — so the surface is the only
+                // thing that tells them apart, and a card that did not show it would be
+                // four cards with the same picture and different names.
                 self.draw_material(material, rect, &path);
             } else {
                 palette.bg_up.setFill();
                 path.fill();
             }
+            // **A material card is drawn in its own ink, not the active palette's.**
+            //
+            // Every other card is filled with `palette.bg_up` — the *active* theme's
+            // raised surface — so labelling it in the active theme's `fg` is correct by
+            // construction. A material card is the exception: it paints its own
+            // substrate, and until light mode existed every substrate was near-black and
+            // the active palette was always dark, so borrowing the active ink happened to
+            // work. It does not any more. Metalterm's `#e2d8c9` over Bone China's
+            // `#f5f0e8` is an invisible label, and so is the mirror image — a light
+            // palette active, with fourteen dark cards below it.
+            let ink = |fraction: f64| match theme.material {
+                Some(_) => {
+                    let alpha = (fraction.clamp(0.0, 1.0) * 255.0).round() as u32;
+                    super::palette::swatch_colour((theme.fg & 0xffff_ff00) | alpha)
+                }
+                None => palette.tier(fraction),
+            };
+            let card_accent = match theme.material {
+                Some(_) => super::palette::swatch_colour(theme.accent),
+                None => palette.accent.clone(),
+            };
             if selected {
                 palette.accent.setStroke();
             } else {
@@ -155,11 +176,11 @@ impl CardsView {
                 theme.name,
                 NSPoint::new(rect.origin.x + pad, rect.origin.y + pad),
                 &name_font,
-                &palette.tier(0.92),
+                &ink(0.92),
             );
             if selected {
                 let text = "active";
-                let w = text_width(text, &note_font, &palette.accent);
+                let w = text_width(text, &note_font, &card_accent);
                 draw_text(
                     text,
                     NSPoint::new(
@@ -167,7 +188,7 @@ impl CardsView {
                         rect.origin.y + pad + sc(1.0),
                     ),
                     &note_font,
-                    &palette.accent,
+                    &card_accent,
                 );
             }
 
@@ -196,7 +217,7 @@ impl CardsView {
                 theme.note,
                 NSPoint::new(rect.origin.x + pad, y + swatch + sc(CARD_ROW_GAP)),
                 &note_font,
-                &palette.tier(0.38),
+                &ink(0.38),
             );
         }
     }

@@ -6,7 +6,7 @@
 //!
 //! **What this costs, per frame.** One draw call, three vertices, no vertex buffer.
 //! Zero bytes uploaded — the uniform block travels through `setFragmentBytes`, an inline
-//! argument, never a `MTLBuffer`. Zero allocations in [`Substrate::uniforms`]. Seven
+//! argument, never a `MTLBuffer`. Zero allocations in [`Substrate::uniforms`]. Nine
 //! texture bindings, all `Retained` clones of one shared set owned by
 //! [`GpuContext`](crate::context), so a second tab costs no texture memory at all.
 
@@ -105,10 +105,10 @@ impl ChromeBands {
     }
 }
 
-/// The seven baked tiles as GPU textures. One set per process.
+/// The nine baked tiles as GPU textures. One set per process.
 #[derive(Clone)]
 pub struct MaterialTiles {
-    textures: [Texture; 7],
+    textures: [Texture; 9],
 }
 
 impl MaterialTiles {
@@ -161,8 +161,8 @@ impl MaterialTiles {
             }
             made.push(texture);
         }
-        let textures: [Texture; 7] = made.try_into().map_err(|_| {
-            GpuError::PipelineCreate("material tiles", "the layout is not 7 tiles".into())
+        let textures: [Texture; 9] = made.try_into().map_err(|_| {
+            GpuError::PipelineCreate("material tiles", "the layout is not 9 tiles".into())
         })?;
         Ok(Self { textures })
     }
@@ -175,7 +175,7 @@ impl MaterialTiles {
 
     /// The dither tile alone, for callers outside the materials pass — the shape
     /// pipeline's `ANIM_SOFT_SHADOW` path is the one other consumer §2.6's trick has.
-    /// The other six tiles stay behind [`Self::bind`], private to this pass.
+    /// The other eight tiles stay behind [`Self::bind`], private to this pass.
     pub fn blue_noise(&self) -> &Texture {
         &self.textures[tiles::BLUE_NOISE]
     }
@@ -413,6 +413,47 @@ mod chrome_tests {
                 }
             }
         }
+    }
+
+    /// `MATERIALS_LIGHT.md` §4's chrome, which is not §8.3's with the signs flipped.
+    ///
+    /// The alphas differ (`3.2 / 9 / 8 / 4.5 %` against `2.5 / 5.5 / 5 / 16 %`) and so
+    /// does the *tint*: every light chrome surface is black, including the two that are
+    /// white on dark. §4's reason is the floor rule — a chrome surface lifted past
+    /// `mix(#fff 12 %, bg)` "stops reading as a surface and starts reading as a hole" —
+    /// and paper leaves nowhere above it to go.
+    ///
+    /// Measured on each material's body colour, which is that palette's `bg`: this pass
+    /// composites in sRGB, so these are the bytes the window actually shows.
+    #[test]
+    fn the_light_chrome_alphas_land_where_section_4_puts_them() {
+        for material in Material::ALL.into_iter().filter(|m| m.is_light()) {
+            let body = material.base_stops()[1] >> 8;
+            let titlebar = over(body, 0, 0.032);
+            let status = over(body, 0, 0.045);
+            let rule = over(body, 0, 0.090);
+            let dock = over(body, 0, 0.080);
+
+            let lum = |c: u32| (c >> 16) + ((c >> 8) & 0xff) + (c & 0xff);
+            // Every band sits below the body, and in the order §4 stacks them: the
+            // titlebar is the shallowest, the status bar next, and the hairlines that
+            // close them are the darkest thing in the chrome.
+            assert!(lum(titlebar) < lum(body), "{material:?} titlebar is not below its body");
+            assert!(lum(status) < lum(titlebar), "{material:?} status is not below its titlebar");
+            assert!(lum(dock) < lum(status), "{material:?} dock rule is not below the status fill");
+            assert!(lum(rule) < lum(dock), "{material:?} titlebar rule is not the darkest band");
+
+            // And none of them falls off the page: at 9 % the deepest hairline is still a
+            // seam, not a border. 12 % of the body's own luminance is the budget.
+            assert!(
+                lum(rule) as f64 >= 0.86 * lum(body) as f64,
+                "{material:?}'s hairline #{rule:06x} reads as a border on #{body:06x}"
+            );
+        }
+        // Bone China, worked through, so a change to any alpha has to be deliberate.
+        assert_eq!(over(0xf5f0e8, 0, 0.032), 0xede8e1);
+        assert_eq!(over(0xf5f0e8, 0, 0.045), 0xeae5de);
+        assert_eq!(over(0xf5f0e8, 0, 0.090), 0xdfdad3);
     }
 
     /// Why `chromeOver` exists at all, stated as a number.

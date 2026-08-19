@@ -21,6 +21,11 @@ pub enum TileId {
     FiberH,
     FiberV,
     Flake,
+    /// `MATERIALS_LIGHT.md` §5. Light mode's paper tooth and its brushed sweep — the two
+    /// tiles the four light materials add. Appended after the dark six so every existing
+    /// offset in `mt_gpu::tiles::LAYOUT` stays where it was.
+    Tooth,
+    BrushH,
 }
 
 impl TileId {
@@ -33,6 +38,8 @@ impl TileId {
             Self::FiberH => "fiber-h",
             Self::FiberV => "fiber-v",
             Self::Flake => "flake",
+            Self::Tooth => "tooth",
+            Self::BrushH => "brush-h",
         }
     }
 }
@@ -58,7 +65,7 @@ pub struct TileSpec {
 }
 
 /// The design's tile specs, exactly.
-pub static SPECS: [TileSpec; 6] = [
+pub static SPECS: [TileSpec; 8] = [
     TileSpec {
         id: TileId::Blotch,
         width: 256,
@@ -124,6 +131,42 @@ pub static SPECS: [TileSpec; 6] = [
         seed: 5,
         fractal: false,
         blur_sigma: 0.52,
+    },
+    // `MATERIALS_LIGHT.md` §5's two additions. Baked at the authored size, as `micro` is:
+    // both carry frequencies near Nyquist, so there is nothing to save by sampling them
+    // coarsely.
+    //
+    // The tooth is light mode's only legal structure carrier for paper (§2): a
+    // two-axis tile whose every frequency sits above the seam-visibility threshold.
+    // 0.42 / 0.95 is a ratio of 0.44, inside §2's `[0.35, 2.8]` isotropy window.
+    TileSpec {
+        id: TileId::Tooth,
+        width: 120,
+        height: 120,
+        authored: [120.0, 120.0],
+        base_freq: [0.42, 0.95],
+        octaves: 2,
+        seed: 53,
+        fractal: true,
+        blur_sigma: 0.0,
+    },
+    // **`f_x` is 0, not the SVG's 0.004.** §2's rule for a directional layer on light is
+    // `|f_x|/|f_y| ∈ [0.35, 2.8]` *or* `f_x == 0 exactly`, and §6.4's own Metal reference
+    // writes `fbm(float2(0.0, uv.y * 260.0), 2)`. Baking 0.004 here would not approximate
+    // that: `Turbulence::sample` stitches the frequency to a whole number of lattice
+    // periods across the tile, and over a 6 px extent `0.004` rounds up to `1/6` — real,
+    // visible x content in the one tile the design says must have none. Zero passes
+    // through `adjust` untouched, and every row comes out constant in x by construction.
+    TileSpec {
+        id: TileId::BrushH,
+        width: 6,
+        height: 320,
+        authored: [6.0, 320.0],
+        base_freq: [0.0, 1.15],
+        octaves: 2,
+        seed: 47,
+        fractal: true,
+        blur_sigma: 0.0,
     },
 ];
 
@@ -259,10 +302,18 @@ mod tests {
             // `flake` is the one `type="turbulence"` tile: it sums |noise| rather than
             // folding a signed sum, so its field sits lower and its published mean is
             // 0.531, not 0.73. Its own encode-skipped value would be ≈0.26.
-            let (expected_alpha, luma_band) = if spec.id == TileId::Flake {
-                (0.256, 0.50..=0.56)
+            let (expected_alpha, luma_band, alpha_tol) = if spec.id == TileId::Flake {
+                (0.256, 0.50..=0.56, 0.005)
+            } else if spec.id == TileId::BrushH {
+                // `f_x == 0` makes this a one-dimensional field: 320 distinct values, not
+                // 320 × 6. The standard error on its alpha mean is σ/√320 ≈ 0.006, which
+                // is larger than the ±0.005 the two-dimensional tiles are held to at
+                // 65 536 samples. Widened to four times that error rather than tightened,
+                // because what this row is checking is whether §3.2's alpha channel was
+                // baked at all — a miss shows up as 1.000, not as 0.006.
+                (0.500, 0.70..=0.76, 0.020)
             } else {
-                (0.500, 0.70..=0.76)
+                (0.500, 0.70..=0.76, 0.005)
             };
             assert!(
                 luma_band.contains(&s.luma_mean),
@@ -272,7 +323,7 @@ mod tests {
                 s.luma_mean
             );
             assert!(
-                (s.alpha_mean - expected_alpha).abs() <= 0.005,
+                (s.alpha_mean - expected_alpha).abs() <= alpha_tol,
                 "{:?} alpha mean {:.4} vs {expected_alpha} — was §3.2's alpha channel baked?",
                 spec.id,
                 s.alpha_mean
@@ -361,18 +412,126 @@ mod tests {
         assert!((f.alpha_mean - 0.256).abs() <= 0.005, "flake alpha mean {:.4}", f.alpha_mean);
     }
 
-    /// The six noise tiles together, in the sizes actually shipped. The blue-noise tile
-    /// adds 4 KiB on top, for 634 880 B (620.0 KiB) of total texture residency.
+    /// The eight noise tiles together, in the sizes actually shipped. The blue-noise tile
+    /// adds 4 KiB on top, for 667 520 B (651.9 KiB) of total texture residency.
+    ///
+    /// Light mode's two tiles cost 32 640 B of that — `tooth` at 120² is nearly all of
+    /// it, and it is baked 1:1 with its authored size for the same reason `micro` is:
+    /// §2.4 wants a grain cell two device pixels wide at 2×, which is what a
+    /// 0.95 cycles/pt field sampled once per point gives.
     #[test]
     fn the_texture_budget_is_what_the_plan_claims() {
         let bytes: usize = SPECS
             .iter()
             .map(|s| s.width as usize * s.height as usize * 2)
             .sum();
-        assert_eq!(bytes, 630_784, "tile residency moved; update the plan's number");
+        assert_eq!(bytes, 663_424, "tile residency moved; update the plan's number");
         assert!(
-            bytes + 4096 < 640 * 1024,
-            "tile residency is over the stated 620 KiB"
+            bytes + 4096 < 656 * 1024,
+            "tile residency is over the stated 652 KiB"
+        );
+    }
+
+    /// `MATERIALS_LIGHT.md` §2's seam law, measured where the seam originates.
+    ///
+    /// On a light substrate any low-frequency directional content becomes a visible
+    /// stripe, and §2 makes the check a unit test rather than a review step. It belongs
+    /// here, on the baked bytes, and not on a composited frame: the frame is where the
+    /// stripe is *seen*, but the tile is where it is *made*, and a composite test would
+    /// also be measuring the base gradient, the lighting sheet and the occlusion.
+    ///
+    /// `brush-h` is checked directly for row-constancy rather than by a column-mean
+    /// tolerance — with `f_x == 0` every texel in a row is the same number, so the
+    /// stronger assertion is also the cheaper one, and it fails loudly the moment
+    /// someone restores the SVG's `0.004`.
+    #[test]
+    fn the_light_tiles_carry_no_directional_seam() {
+        let brush = SPECS.iter().find(|s| s.id == TileId::BrushH).unwrap();
+        let bytes = bake(brush);
+        let w = brush.width as usize;
+        for row in 0..brush.height as usize {
+            let first = &bytes[row * w * 2..row * w * 2 + 2];
+            for column in 1..w {
+                let px = &bytes[(row * w + column) * 2..(row * w + column) * 2 + 2];
+                assert_eq!(
+                    px, first,
+                    "brush-h row {row} column {column} differs from column 0 — the tile \
+                     has x content, which §2 forbids outright"
+                );
+            }
+        }
+
+        // The tooth is two-axis by design, so it gets §2's stated tolerance instead: no
+        // column mean may deviate from the frame mean by more than 0.4 %, and no row mean
+        // by more than 0.6 %.
+        //
+        // **Those percentages are of the composited substrate, not of the tile.** §2
+        // states them for a render at `gm = 1.8, sh = 0`, and the tile reaches the screen
+        // multiplied by its layer opacity, by `gm`, and by its own alpha field. Applied
+        // to the raw bytes they would be four times tighter than the sampling noise a
+        // seamless tile has anyway — 114 lattice cells per column at σ ≈ 0.06 scatter the
+        // column means by ≈ 0.006 with no seam present at all, and the worst of 120 such
+        // columns lands near 0.017. So the raw deviation is scaled to what it contributes
+        // on screen before it is compared.
+        //
+        // The weight is the tooth's largest use anywhere: Cold-Pressed's `0.085` at
+        // `gm = 1.8`, over an alpha field whose mean of 0.5 the fingerprint tests above
+        // already pin.
+        const TOOTH_COMPOSITE: f64 = 0.085 * 1.8 * 0.5;
+        let tooth = SPECS.iter().find(|s| s.id == TileId::Tooth).unwrap();
+        let (tooth_columns, tooth_rows) = axis_deviations(tooth);
+        assert!(
+            tooth_columns * TOOTH_COMPOSITE <= 0.004,
+            "tooth's worst column deviates {tooth_columns:.5} raw, {:.5} composited — \
+             over §2's 0.4 %",
+            tooth_columns * TOOTH_COMPOSITE
+        );
+        assert!(
+            tooth_rows * TOOTH_COMPOSITE <= 0.006,
+            "tooth's worst row deviates {tooth_rows:.5} raw, {:.5} composited — over \
+             §2's 0.6 %",
+            tooth_rows * TOOTH_COMPOSITE
+        );
+    }
+
+    /// The worst column-mean and row-mean deviation from the frame mean, in tile units.
+    fn axis_deviations(spec: &TileSpec) -> (f64, f64) {
+        let bytes = bake(spec);
+        let (w, h) = (spec.width as usize, spec.height as usize);
+        let luma = |x: usize, y: usize| f64::from(bytes[(y * w + x) * 2 + 1]) / 255.0;
+        let frame: f64 =
+            (0..h).map(|y| (0..w).map(|x| luma(x, y)).sum::<f64>()).sum::<f64>() / (w * h) as f64;
+        let columns = (0..w)
+            .map(|x| ((0..h).map(|y| luma(x, y)).sum::<f64>() / h as f64 - frame).abs())
+            .fold(0.0f64, f64::max);
+        let rows = (0..h)
+            .map(|y| ((0..w).map(|x| luma(x, y)).sum::<f64>() / w as f64 - frame).abs())
+            .fold(0.0f64, f64::max);
+        (columns, rows)
+    }
+
+    /// The control for the assertion above: the law it states is not vacuous.
+    ///
+    /// `fiber-v` is a dark-mode tile authored at exactly the anisotropy §2 outlaws
+    /// (`0.9 / 0.01`) — real low-frequency content along x, which is what a stripe *is*.
+    /// Its column means have to scatter far wider than the tooth's, or the measurement
+    /// above is reading sampling noise and would stay green for a tile that striped.
+    ///
+    /// Stated as a ratio rather than against a threshold on purpose: both tiles are
+    /// measured by the same function on the same scale, so the comparison needs no
+    /// tolerance and no composite weight, and it cannot be satisfied by a bake that
+    /// flattened everything to a constant.
+    #[test]
+    fn the_seam_law_rejects_a_tile_that_breaks_it() {
+        let tooth = SPECS.iter().find(|s| s.id == TileId::Tooth).unwrap();
+        let fibre = SPECS.iter().find(|s| s.id == TileId::FiberV).unwrap();
+        let (tooth_columns, _) = axis_deviations(tooth);
+        let (fibre_columns, _) = axis_deviations(fibre);
+        assert!(
+            fibre_columns > 3.0 * tooth_columns,
+            "fiber-v's worst column deviates {fibre_columns:.5} against the tooth's \
+             {tooth_columns:.5} — under 3x the seam measurement is not separating a \
+             directional tile from an isotropic one, and proves nothing about either"
         );
     }
 

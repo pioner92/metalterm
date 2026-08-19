@@ -194,8 +194,8 @@ impl SettingsDocument {
 
     /// Whether a group belongs on screen at all.
     ///
-    /// `SURFACE`'s two knobs reach the material substrate, which only four of the
-    /// eighteen palettes have. On the other fourteen the group is dropped rather than
+    /// `SURFACE`'s two knobs reach the material substrate, which only eight of the
+    /// twenty-two palettes have. On the other fourteen the group is dropped rather than
     /// disabled — the design: "a greyed-out row is worse than an absent one",
     /// and a Grain slider that moves nothing is precisely that.
     fn group_applies(&self, group: &screen::Group) -> bool {

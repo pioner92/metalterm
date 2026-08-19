@@ -35,9 +35,9 @@ pub struct Theme {
     /// flat background.
     ///
     /// A material is not a second axis the user has to think about: it is part of the
-    /// theme, picked with it, in the same card grid. Fourteen of the eighteen palettes
+    /// theme, picked with it, in the same card grid. Fourteen of the twenty-two palettes
     /// carry `None` and render exactly as they always have — same clear, same opaque
-    /// chrome, not one pixel of pass 0. The four that carry `Some` turn on the whole of
+    /// chrome, not one pixel of pass 0. The eight that carry `Some` turn on the whole of
     /// the material design: the procedural substrate, its chrome tints and its one
     /// reactive channel.
     pub material: Option<crate::material::Material>,
@@ -45,31 +45,79 @@ pub struct Theme {
 
 impl Theme {
     /// §5.1: the sunken surface — status bar and footer, sidebar, inspector base.
+    ///
+    /// Sunken on both sides of the divide, so it mixes toward black either way; only the
+    /// share changes. `MATERIALS_LIGHT.md` §4 puts the light status bar at `black 4.5 %`
+    /// against dark's 12 %, and the reason is not taste: on a near-black body 12 % is
+    /// three steps of 8-bit, and on a near-white one it is thirty.
     #[must_use]
     pub fn bg0(&self) -> u32 {
-        mix_oklab(BLACK, self.bg, share::BG0)
+        mix_oklab(BLACK, self.bg, self.share(share::BG0, share::BG0_LIGHT))
     }
 
-    /// §5.1: one step *above* `bg` — titlebar and tab strip, panels and cards.
+    /// §5.1: one step *away from* `bg` — titlebar and tab strip, panels and cards.
+    ///
+    /// **The direction flips on a light palette.** On dark, "one step up" means toward
+    /// `fg`, which is the light end. On light, `fg` is the ink, and a titlebar mixed
+    /// toward it is a dark band across the top of a sheet of paper. `MATERIALS_LIGHT.md`
+    /// §4 gives the light chrome directly and it *darkens*: titlebar `black 3.2 %`, and
+    /// the floor rule underneath — never above `mix(#fff 12 %, bg)` — is there because a
+    /// chrome surface lifted much past paper white "stops reading as a surface and starts
+    /// reading as a hole". There is nowhere to go up. So this mixes toward black on
+    /// light, and the one surface §4 does raise is [`modal`](Self::modal).
     #[must_use]
     pub fn bg_up(&self) -> u32 {
-        mix_oklab(self.fg, self.bg, share::BG_UP)
+        if self.is_dark() {
+            mix_oklab(self.fg, self.bg, share::BG_UP)
+        } else {
+            mix_oklab(BLACK, self.bg, share::BG_UP_LIGHT)
+        }
     }
 
     /// §5.1: active tab, hovered row, selected palette row.
+    ///
+    /// Darkens on light for the same reason [`bg_up`](Self::bg_up) does, and one step
+    /// further: a hovered row has to separate from the panel it is drawn on, and on
+    /// paper the only direction with any room in it is down.
     #[must_use]
     pub fn bg1(&self) -> u32 {
-        mix_oklab(self.fg, self.bg, share::BG1)
+        if self.is_dark() {
+            mix_oklab(self.fg, self.bg, share::BG1)
+        } else {
+            mix_oklab(BLACK, self.bg, share::BG1_LIGHT)
+        }
     }
 
     /// Floating surfaces: command palette, find panel and toasts.
+    ///
+    /// The one surface that goes **lighter** on a light palette, and the one §4 exempts
+    /// from the 12 % floor rule in as many words — "floating surfaces stay opaque, as in
+    /// dark". A palette that hovers over the substrate is not a tint on it, so it is free
+    /// to be nearer white than the body is. §4's own value is `#fbf9f5`; the share below
+    /// resolves to `#fbf9f6` on Bone China.
     #[must_use]
     pub fn modal(&self) -> u32 {
-        mix_oklab(self.fg, self.bg, share::MODAL)
+        if self.is_dark() {
+            mix_oklab(self.fg, self.bg, share::MODAL)
+        } else {
+            mix_oklab(WHITE, self.bg, share::MODAL_LIGHT)
+        }
+    }
+
+    /// The dark share or the light one. Spelled out rather than left implicit: every
+    /// caller of this is a place where a light palette does the *same* thing as a dark
+    /// one by a different amount, and the ones that do a different thing entirely branch
+    /// visibly instead.
+    fn share(&self, dark: f32, light: f32) -> f32 {
+        if self.is_dark() { dark } else { light }
     }
 
     /// Interior and exterior rules. These are opaque derived colours rather than
     /// white-alpha seams, so warm and cool palettes keep their own temperature.
+    ///
+    /// Unchanged on light, and correct there without a branch: a rule is drawn toward
+    /// `fg`, which is the ink on both sides. `line2` resolves to `#cdc8c1` on Bone China
+    /// against `MATERIALS_LIGHT.md` §3's `l = #c4bdb4`, three steps apart.
     #[must_use]
     pub fn line(&self) -> u32 {
         mix_oklab(self.fg, self.bg, share::LINE)
@@ -161,6 +209,7 @@ impl Theme {
 }
 
 const BLACK: u32 = 0x0000_00ff;
+const WHITE: u32 = 0xffff_ffff;
 
 /// `share` of `a` mixed into `b`, in **oklab** — the space §5 names for every derived
 /// colour in the app.
@@ -247,6 +296,19 @@ mod share {
     pub const BG_UP: f32 = 0.03;
     pub const BG1: f32 = 0.06;
     pub const MODAL: f32 = 0.09;
+
+    /// The light re-cut, from `MATERIALS_LIGHT.md` §4's chrome table.
+    ///
+    /// Three of the four darken and one lightens — see the methods for why. The two
+    /// §4 states outright are `BG0_LIGHT` (status bar, `black 4.5 %`) and `BG_UP_LIGHT`
+    /// (titlebar and tab strip, `black 3.2 %`). `BG1_LIGHT` continues that ladder at the
+    /// dark ladder's own 6 %, and `MODAL_LIGHT` is solved against §4's published
+    /// `#fbf9f5` panel body rather than picked.
+    pub const BG0_LIGHT: f32 = 0.045;
+    pub const BG_UP_LIGHT: f32 = 0.032;
+    pub const BG1_LIGHT: f32 = 0.06;
+    pub const MODAL_LIGHT: f32 = 0.60;
+
     pub const LINE: f32 = 0.10;
     pub const LINE2: f32 = 0.18;
     pub const ACCENT_SURFACE: f32 = 0.12;
@@ -274,8 +336,8 @@ mod share {
 
 macro_rules! theme {
     ($key:literal, $name:literal, $note:literal,
-     $bg:literal, $fg:literal, $dim:literal, $accent:literal,
-     $link:literal, $warn:literal, $err:literal, $ok:literal) => {
+     $bg:expr, $fg:expr, $dim:expr, $accent:expr,
+     $link:expr, $warn:expr, $err:expr, $ok:expr) => {
         Theme {
             key: $key,
             name: $name,
@@ -292,8 +354,8 @@ macro_rules! theme {
         }
     };
     ($key:literal, $name:literal, $note:literal,
-     $bg:literal, $fg:literal, $dim:literal, $accent:literal,
-     $link:literal, $warn:literal, $err:literal, $ok:literal,
+     $bg:expr, $fg:expr, $dim:expr, $accent:expr,
+     $link:expr, $warn:expr, $err:expr, $ok:expr,
      $material:expr) => {
         Theme {
             material: Some($material),
@@ -302,8 +364,228 @@ macro_rules! theme {
     };
 }
 
-/// The eighteen palettes: the design's fourteen, then its four material surfaces.
-pub const THEMES: [Theme; 18] = [
+/// The light re-cut of the eight roles, from `MATERIALS_LIGHT.md` §3.
+///
+/// One ink for all four light materials, exactly as the dark four share Metalterm's:
+/// `Material Frame Light.dc.html` is "the reference chrome for all four materials" and
+/// draws every one of them in these colours. Only `bg` differs between the four, and it
+/// differs because it *is* the material's body.
+///
+/// **Three of the eight are not §3's hex, and this is the whole of why.** §3 publishes
+/// its accent as "4.8 : 1 on `#f5f0e8`"; measured, `#b7601a` is 3.94 : 1 there and
+/// 3.77 : 1 on Brushed Aluminium's darker `#e9ecef`. §9's own acceptance line — "`a =
+/// #b7601a` ≥ 4.5 : 1 on every light base" — therefore fails against the value it names,
+/// so the two halves of the design disagree and something has to move. Moving the hex to
+/// satisfy the criterion keeps the readable-accent promise §9 is making; moving the
+/// criterion to satisfy the hex keeps a number that was never measured. Same story for
+/// `ok` (4.29 : 1 worst) and for `dim`, which at 3.90 : 1 misses this build's own tested
+/// 4 : 1 floor — the one rule 3 justifies by the depth pass, where a dim that starts at
+/// 3.9 is under 3 : 1 once a block scrolls back to 58 % alpha.
+///
+/// Each of the three is lowered in **oklch L only**, hue held and chroma gamut-mapped the
+/// way `lift_oklch` maps it, by the smallest step that clears the floor on all four
+/// bases. Measured after: `a` 4.51–4.94, `ok` 4.54–4.97, `d` 4.20–4.60. The five that
+/// already cleared it are §3's, to the byte.
+///
+/// **Those first numbers are the floor plus one hundredth, and that is not slack.** Three
+/// of the seven sit within 0.05 of the threshold on Brushed Aluminium, the darkest of the
+/// four papers, because a chromatic ink cannot reach 4.5 : 1 on paper without giving up
+/// most of its chroma and §3's palette is authored right at that edge. So a light `bg`
+/// cannot be darkened by even one step without re-solving the ink — the constraint is
+/// load-bearing, not a comfortable margin that happens to hold.
+mod light {
+    /// §3 `f`, as authored. 12.49–13.67 : 1.
+    pub const FG: u32 = 0x2b2724;
+    /// §3's `#7a746c`, lowered to clear the 4 : 1 dim floor. 4.20–4.60 : 1.
+    pub const DIM: u32 = 0x746f67;
+    /// §3's `#b7601a`, lowered to clear §9's 4.5 : 1. 4.51–4.94 : 1.
+    pub const ACCENT: u32 = 0xa95301;
+    /// §3 `a-`, as authored. 4.86–5.32 : 1.
+    pub const LINK: u32 = 0x8f5a17;
+    /// **Not in §3.** The light re-cut collapses `w` and `b` into one `#a8402a`, and a
+    /// `Theme` has to tell warning from error — the footer's dirty count and a failed
+    /// command are not the same event. So `err` takes §3's value and `warn` keeps
+    /// Metalterm's yellow *hue* (h 83) at the lightness paper allows. 4.50–4.93 : 1, and
+    /// 163 of red-minus-green away from `err`, which is the split
+    /// `error_and_success_are_distinguishable_in_every_palette` measures.
+    pub const WARN: u32 = 0x89650e;
+    /// §3 `w`/`b`, as authored. 5.16–5.65 : 1.
+    pub const ERR: u32 = 0xa8402a;
+    /// §3's `#3f7a55`, lowered to clear §9's 4.5 : 1. 4.54–4.97 : 1.
+    pub const OK: u32 = 0x3b7652;
+}
+
+/// The twenty-two palettes: the eight material surfaces, then the design's fourteen flat
+/// ones.
+///
+/// **This order is the settings grid's order and the command palette's**, both of which
+/// walk this array as it stands. The materials lead because a surface is the thing a
+/// person is choosing when they open Appearance at all — the fourteen flat palettes are
+/// eight roles on a fill, and any of them can be reached by name in the palette without
+/// scrolling past a wall of cards to find the one that changes what the window is *made
+/// of*. `DEFAULT_THEME_KEY` is unaffected: it is a key, not an index, and it is still
+/// Metalterm.
+pub const THEMES: [Theme; 22] = [
+    // ---- the four dark material surfaces, as palettes ---------------------------
+    //
+    // These four differ from the fourteen below in exactly one way: they name a material,
+    // so the window is drawn on a procedural substrate instead of a flat fill. Everything
+    // else is an ordinary theme — eight roles, the same derived chrome ladder, the same
+    // card, the same palette entry, the same `Live` apply.
+    //
+    // **The eight roles are Metalterm's, verbatim, on all four.** That is not a shortcut:
+    // it is what the design does. `Metalterm Materials.dc.html` renders all four material
+    // previews and `Material Frame.dc.html` is the UI inside every one of them; between
+    // them they use one ink — `#e2d8c9`, `#75726b`, `#ffb46e`, `#ffd0a2`, `#8fa896` — over
+    // one `--bg` of `#0b0b0f`, with Metalterm's derived ladder (`#101013`, `#08080b`,
+    // `#1c1b1e`, `#2a292b`, `#221c1a`) throughout. The design says the same thing in
+    // words: switching material leaves "the eight theme roles and every derived token:
+    // identical", and the only pixels allowed to differ are the background, the four
+    // chrome rows, and material 10's accent glow.
+    //
+    // So the surface is the whole of what distinguishes these four from each other and
+    // from Metalterm. Giving them invented palettes would make them four themes that
+    // merely happen to have textures, which is the thing §0 says a material is not.
+    //
+    // The base gradient's own three stops are **not** here: they live on the material
+    // (`Material::base_stops`) because they belong to the substrate rather than to the
+    // palette, and `bg` stays `#0b0b0f` so every derived surface matches the reference.
+    theme!(
+        "anodised-obsidian",
+        "Anodised Obsidian",
+        "pulp brush, warm room",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        // §8.1 pins this one twice over: `rgb(255,180,110)` is `#ffb46e`, and the accent
+        // glow is tinted by theme `a`. Change it and the room's light changes with it.
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::AnodisedObsidian
+    ),
+    theme!(
+        "dark-ceramic",
+        "Dark Ceramic",
+        "sintered, one softbox",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::DarkCeramic
+    ),
+    theme!(
+        "carbon-surface",
+        "Carbon Surface",
+        "forged fibre, matte coat",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::CarbonSurface
+    ),
+    theme!(
+        "smoked-glass",
+        "Smoked Glass",
+        "cover glass over graphite",
+        0x0b0b0f,
+        0xe2d8c9,
+        0x75726b,
+        0xffb46e,
+        0xffd0a2,
+        0xf0c674,
+        0xd4826f,
+        0x8fa896,
+        crate::material::Material::SmokedGlass
+    ),
+    // ---- the four light material surfaces ---------------------------------------
+    //
+    // `MATERIALS_LIGHT.md`'s four, added the way the dark four were: as palettes, in the
+    // same grid, with the surface doing the distinguishing. They share one ink — `light`
+    // above — exactly as the dark four share Metalterm's, and for the same reason: §3
+    // publishes **one** light re-cut of the eight roles, and `Material Frame Light.dc.html`
+    // is the chrome inside all four previews.
+    //
+    // What is different from the dark four, and it is the only thing: `bg` is not shared.
+    // Each light material has its own body — `#f5f0e8`, `#f6f6f3`, `#f8f1e3`, `#e9ecef` —
+    // and `bg` is that body, because the middle base stop and `bg` are the same colour by
+    // construction on every material. Four surfaces on one near-black body is a set of
+    // textures; four surfaces on four different whites is what light mode actually is,
+    // and §6's own epigraphs are about the whites ("warm white", "neutral cool", "warm
+    // stone", "cool neutral") before they are about the grain.
+    theme!(
+        "bone-china",
+        "Bone China",
+        "porcelain, warm white",
+        0xf5f0e8,
+        light::FG,
+        light::DIM,
+        light::ACCENT,
+        light::LINK,
+        light::WARN,
+        light::ERR,
+        light::OK,
+        crate::material::Material::BoneChina
+    ),
+    theme!(
+        "cold-pressed",
+        "Cold-Pressed",
+        "rag paper, neutral cool",
+        0xf6f6f3,
+        light::FG,
+        light::DIM,
+        light::ACCENT,
+        light::LINK,
+        light::WARN,
+        light::ERR,
+        light::OK,
+        crate::material::Material::ColdPressed
+    ),
+    theme!(
+        "sunlit-alabaster",
+        "Sunlit Alabaster",
+        "translucent stone, warm",
+        0xf8f1e3,
+        light::FG,
+        light::DIM,
+        light::ACCENT,
+        light::LINK,
+        light::WARN,
+        light::ERR,
+        light::OK,
+        crate::material::Material::SunlitAlabaster
+    ),
+    theme!(
+        "brushed-aluminium",
+        "Brushed Aluminium",
+        "silver, machined",
+        0xe9ecef,
+        light::FG,
+        light::DIM,
+        light::ACCENT,
+        light::LINK,
+        light::WARN,
+        light::ERR,
+        light::OK,
+        crate::material::Material::BrushedAluminium
+    ),
+    // ---- the fourteen flat palettes -------------------------------------------
+    //
+    // `THEMES.md`'s own list, carrying no material: same clear, same opaque chrome, not
+    // one pixel of pass 0. They render exactly as they did before materials existed and
+    // exactly as they do now that the eight sit above them — the position in this array
+    // is a place in the grid and nothing else.
+
     // The product's own palette, and the reference for anything drawn after the first
     // handoff — the settings screen, the app icon, the agent status light. Near-neutral
     // background with the hue in the ink: colder walls, warmer text.
@@ -491,88 +773,6 @@ pub const THEMES: [Theme; 18] = [
         0xef8c9b,
         0x9fdcb4
     ),
-    // ---- the four material surfaces, as palettes --------------------------------
-    //
-    // These four differ from the fourteen above in exactly one way: they name a material,
-    // so the window is drawn on a procedural substrate instead of a flat fill. Everything
-    // else is an ordinary theme — eight roles, the same derived chrome ladder, the same
-    // card, the same palette entry, the same `Live` apply.
-    //
-    // **The eight roles are Metalterm's, verbatim, on all four.** That is not a shortcut:
-    // it is what the design does. `Metalterm Materials.dc.html` renders all four material
-    // previews and `Material Frame.dc.html` is the UI inside every one of them; between
-    // them they use one ink — `#e2d8c9`, `#75726b`, `#ffb46e`, `#ffd0a2`, `#8fa896` — over
-    // one `--bg` of `#0b0b0f`, with Metalterm's derived ladder (`#101013`, `#08080b`,
-    // `#1c1b1e`, `#2a292b`, `#221c1a`) throughout. The design says the same thing in
-    // words: switching material leaves "the eight theme roles and every derived token:
-    // identical", and the only pixels allowed to differ are the background, the four
-    // chrome rows, and material 10's accent glow.
-    //
-    // So the surface is the whole of what distinguishes these four from each other and
-    // from Metalterm. Giving them invented palettes would make them four themes that
-    // merely happen to have textures, which is the thing §0 says a material is not.
-    //
-    // The base gradient's own three stops are **not** here: they live on the material
-    // (`Material::base_stops`) because they belong to the substrate rather than to the
-    // palette, and `bg` stays `#0b0b0f` so every derived surface matches the reference.
-    theme!(
-        "anodised-obsidian",
-        "Anodised Obsidian",
-        "pulp brush, warm room",
-        0x0b0b0f,
-        0xe2d8c9,
-        0x75726b,
-        // §8.1 pins this one twice over: `rgb(255,180,110)` is `#ffb46e`, and the accent
-        // glow is tinted by theme `a`. Change it and the room's light changes with it.
-        0xffb46e,
-        0xffd0a2,
-        0xf0c674,
-        0xd4826f,
-        0x8fa896,
-        crate::material::Material::AnodisedObsidian
-    ),
-    theme!(
-        "dark-ceramic",
-        "Dark Ceramic",
-        "sintered, one softbox",
-        0x0b0b0f,
-        0xe2d8c9,
-        0x75726b,
-        0xffb46e,
-        0xffd0a2,
-        0xf0c674,
-        0xd4826f,
-        0x8fa896,
-        crate::material::Material::DarkCeramic
-    ),
-    theme!(
-        "carbon-surface",
-        "Carbon Surface",
-        "forged fibre, matte coat",
-        0x0b0b0f,
-        0xe2d8c9,
-        0x75726b,
-        0xffb46e,
-        0xffd0a2,
-        0xf0c674,
-        0xd4826f,
-        0x8fa896,
-        crate::material::Material::CarbonSurface
-    ),
-    theme!(
-        "smoked-glass",
-        "Smoked Glass",
-        "cover glass over graphite",
-        0x0b0b0f,
-        0xe2d8c9,
-        0x75726b,
-        0xffb46e,
-        0xffd0a2,
-        0xf0c674,
-        0xd4826f,
-        0x8fa896,
-        crate::material::Material::SmokedGlass
-    ),
 ];
 
 /// The palette that ships selected.
@@ -702,6 +902,16 @@ impl Theme {
             "anodised-obsidian" | "dark-ceramic" | "carbon-surface" | "smoked-glass" => {
                 [0x8fb5e8, 0xcf9ad4, 0x7fc4bd]
             }
+            // The four light materials, likewise sharing one row — but not Metalterm's.
+            // Its blue, magenta and cyan are authored to sit on `#0b0b0f` and measure
+            // 1.68–1.92 : 1 on paper, so `ls`, `git status` and every TUI that colours by
+            // ANSI would be legible only in the sense that the pixels are present. These
+            // are the same three hues taken down in oklch L, hue held, to 4.51–4.54 : 1
+            // on the darkest light base — the same operation, and the same floor, as the
+            // three roles `light` re-cuts.
+            "bone-china" | "cold-pressed" | "sunlit-alabaster" | "brushed-aluminium" => {
+                [0x496c9b, 0x8b5990, 0x2f7570]
+            }
             _ => [self.link >> 8, self.accent >> 8, mix(self.link, self.fg, 0.35) >> 8],
         };
         [c(hues[0]), c(hues[1]), c(hues[2])]
@@ -720,8 +930,39 @@ impl Theme {
         // it the other way — "the formula wins" — and resolves index 0 to `#1f1f21`.
         // Its generated tables are now the truth for all fourteen palettes, so the
         // derivation below is the only path.
+        //
+        // **The light ANSI table is not specified anywhere.** `THEMES.md` opens with
+        // "fourteen dark themes, no light mode", and `MATERIALS_LIGHT.md` §3 re-cuts the
+        // eight roles and stops there. So this is the dark derivation with exactly **one**
+        // change, forced rather than designed, and recorded here so that a real light ANSI
+        // spec can replace it rather than have to discover it.
+        //
+        // **Index 0.** `mix(f 12 %, bg)` means "one step off the background toward the
+        // ink". On a dark palette that lands just above black, which is what ANSI black
+        // should be. On paper it lands one 8-bit step below white — and `\e[30m` is the
+        // escape a program picks precisely when it wants the darkest thing the palette
+        // has: `git`, `fzf` and every box-drawing TUI. So on light it is one step off the
+        // *ink* toward black instead, `#231f1d`, which is the same sentence with the dark
+        // end named correctly.
+        //
+        // Everything else is left alone deliberately, and two of them are worth naming
+        // because they look like oversights:
+        //
+        // - the bright row still **lifts**, so a bright colour on paper is *lower*
+        //   contrast than its normal. That reads wrong as a rule and is what every
+        //   shipped light palette does; deepening instead is a design decision, and no
+        //   handoff has made it.
+        // - index 7 stays `f`, so ANSI "white" is the ink. That is what makes `\e[37m`
+        //   readable here instead of invisible, and it is the reason index 0 could not
+        //   simply take the complementary share — `#403c38` would have left black
+        //   *lighter* than white.
+        let index0 = if self.is_dark() {
+            mix_oklab(self.fg, self.bg, 0.12)
+        } else {
+            mix_oklab(BLACK, self.fg, 0.12)
+        };
         [
-            mix_oklab(self.fg, self.bg, 0.12),
+            index0,
             self.err,
             self.ok,
             self.warn,
@@ -798,37 +1039,106 @@ impl Theme {
 mod tests {
     use super::*;
 
-    /// Which of the shipped palettes `?996n` calls dark. **All of them, today** — and
-    /// that is a fact about the product, not about the classifier: every palette in
-    /// `THEMES` is a dark one, so a user switching themes never flips the bit a `?2031`
-    /// program listens for. The wiring (`R7-02b-01`) is still the right wiring; what it
-    /// reports is simply constant until a light palette ships. Pinned here so the day one
-    /// does, this test says so rather than the behaviour changing silently.
+    /// Which of the shipped palettes `?996n` calls light, and which dark.
+    ///
+    /// This test used to assert that the light list was **empty** — every palette in
+    /// `THEMES` was a dark one, so a user switching themes never flipped the bit a
+    /// `?2031` program listens for, and the wiring (`R7-02b-01`) reported a constant. It
+    /// was written to say so the day a light palette shipped rather than let the
+    /// behaviour change silently. This is that day: the four light materials are exactly
+    /// the four light palettes, and `?996n` now has two answers to give.
     #[test]
-    fn every_shipped_palette_is_a_dark_one() {
+    fn the_light_palettes_are_the_four_light_materials() {
         let light: Vec<&str> = THEMES.iter().filter(|t| !t.is_dark()).map(|t| t.key).collect();
-        assert!(
-            light.is_empty(),
-            "a light palette has shipped: {light:?}. `?996n` now has two answers to give,              and `a_theme_flip_reports_the_colour_scheme_only_to_a_program_that_asked` can              finally measure the flip it was written for"
+        assert_eq!(
+            light,
+            vec!["bone-china", "cold-pressed", "sunlit-alabaster", "brushed-aluminium"]
         );
-        // The control: the classifier is not stuck at `true`. An inverted palette must
-        // read light, or the assertion above is measuring nothing (METHOD §6).
+        // The classifier is not stuck either way. An inverted palette flips.
         let inverted = Theme { bg: THEMES[0].fg, fg: THEMES[0].bg, ..THEMES[0] };
-        assert!(!inverted.is_dark(), "`is_dark` answers `true` for everything — it reads nothing");
+        assert!(!inverted.is_dark(), "`is_dark` answers `true` for everything");
+        let bone = by_key("bone-china").expect("no such palette");
+        let inverted = Theme { bg: bone.fg, fg: bone.bg, ..bone };
+        assert!(inverted.is_dark(), "`is_dark` answers `false` for everything");
+    }
+
+    /// A light palette carries a light material and a dark one a dark material — the
+    /// ink and the substrate are two halves of one theme, and a mismatch would be a
+    /// window whose body and whose text were designed against different backgrounds.
+    #[test]
+    fn no_palette_pairs_light_ink_with_a_dark_surface() {
+        for t in THEMES {
+            let Some(m) = t.material else { continue };
+            assert_eq!(
+                m.is_light(),
+                !t.is_dark(),
+                "{}: the palette and its material disagree about which side they are on",
+                t.key
+            );
+            // On the light four the body the material draws **is** this palette's
+            // background, which is what makes four whites four themes rather than one
+            // theme with four textures. The dark four are the other arrangement on
+            // purpose: they share Metalterm's `#0b0b0f` so every derived surface matches
+            // the reference chrome, and their base gradient sits a little above it.
+            if m.is_light() {
+                assert_eq!(
+                    m.base_stops()[1],
+                    t.bg,
+                    "{}'s middle base stop is not its `bg`",
+                    t.key
+                );
+            } else {
+                assert_eq!(t.bg, c(0x0b0b0f), "{} drifted off Metalterm's body", t.key);
+            }
+        }
     }
 
     #[test]
-    fn there_are_eighteen_themes_with_unique_keys() {
-        assert_eq!(THEMES.len(), 18);
+    fn there_are_twenty_two_themes_with_unique_keys() {
+        assert_eq!(THEMES.len(), 22);
         let keys: std::collections::HashSet<_> = keys().collect();
-        assert_eq!(keys.len(), 18, "duplicate theme key");
+        assert_eq!(keys.len(), 22, "duplicate theme key");
+    }
+
+    /// The eight material palettes lead the array, dark before light.
+    ///
+    /// This array's order *is* the settings grid's and the command palette's — both walk
+    /// it as it stands — so the order is a product decision and not an accident of where
+    /// a `theme!` call was pasted. Pinned here because nothing else would fail if the
+    /// materials drifted back down: the grid would still draw twenty-two cards.
+    ///
+    /// It also has one consequence worth stating: `THEMES[0]` is no longer Metalterm. A
+    /// fallback that reaches for the first entry now lands on Anodised Obsidian, which is
+    /// why `Renderer::apply_setting` was moved off it and onto `default_theme()`.
+    #[test]
+    fn the_material_palettes_lead_the_list() {
+        let with_material = THEMES.iter().take_while(|t| t.material.is_some()).count();
+        assert_eq!(with_material, 8, "the material palettes are not the first eight");
+        assert!(
+            THEMES[..4].iter().all(|t| t.is_dark()),
+            "the dark materials do not lead the material run"
+        );
+        assert!(
+            THEMES[4..8].iter().all(|t| !t.is_dark()),
+            "the light materials do not close the material run"
+        );
+        assert!(
+            THEMES[8..].iter().all(|t| t.material.is_none()),
+            "a material palette is stranded below the flat fourteen"
+        );
+        // The default is a key, not an index, and it did not move with the array.
+        // (`default_theme()` itself reads `MT_THEME` first, so it is deliberately not
+        // what is asserted here — this is about the array, not about the environment.)
+        assert_eq!(DEFAULT_THEME_KEY, "metalterm");
+        assert_eq!(by_key(DEFAULT_THEME_KEY).map(|t| t.key), Some("metalterm"));
+        assert_ne!(THEMES[0].key, DEFAULT_THEME_KEY, "the note above is stale");
     }
 
     /// The original fourteen carry no material and must keep rendering exactly as they
     /// did before materials existed. This is the test that catches a substrate
     /// leaking onto a palette that never asked for one.
     #[test]
-    fn only_the_four_material_palettes_name_a_material() {
+    fn only_the_eight_material_palettes_name_a_material() {
         let with: Vec<&str> = THEMES
             .iter()
             .filter(|t| t.material.is_some())
@@ -840,23 +1150,31 @@ mod tests {
                 "anodised-obsidian",
                 "dark-ceramic",
                 "carbon-surface",
-                "smoked-glass"
+                "smoked-glass",
+                "bone-china",
+                "cold-pressed",
+                "sunlit-alabaster",
+                "brushed-aluminium"
             ]
         );
         assert_eq!(THEMES.iter().filter(|t| t.material.is_none()).count(), 14);
     }
 
-    /// The four material palettes carry Metalterm's ink, exactly.
+    /// The four dark material palettes carry Metalterm's ink, exactly.
     ///
     /// `Metalterm Materials.dc.html` and `Material Frame.dc.html` draw all four previews
     /// in one palette, and the design requires it in words: switching material leaves
     /// "the eight theme roles and every derived token: identical". A material that also
     /// recoloured the syntax would be a theme wearing a texture, which is the thing the
     /// design says a material is not.
+    ///
+    /// The light four say the same thing about a different ink — see the test below.
+    /// They are not part of this one because a light palette drawn in Metalterm's ink
+    /// would be `#e2d8c9` text on `#f5f0e8` paper.
     #[test]
-    fn a_material_palette_is_metalterm_ink_on_a_surface() {
+    fn a_dark_material_palette_is_metalterm_ink_on_a_surface() {
         let reference = by_key("metalterm").expect("no such palette");
-        for theme in THEMES.iter().filter(|t| t.material.is_some()) {
+        for theme in THEMES.iter().filter(|t| t.material.is_some() && t.is_dark()) {
             for (role, got, want) in [
                 ("bg", theme.bg, reference.bg),
                 ("fg", theme.fg, reference.fg),
@@ -874,6 +1192,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The four light material palettes carry one ink too, and differ only in `bg`.
+    ///
+    /// The same claim as the test above, made about the other set. `Material Frame
+    /// Light.dc.html` is "the reference chrome for all four materials" and draws every
+    /// one of them in `MATERIALS_LIGHT.md` §3's single re-cut, so seven of the eight
+    /// roles are shared and the eighth — `bg` — is the material's own body.
+    #[test]
+    fn a_light_material_palette_is_one_ink_on_four_papers() {
+        let lights: Vec<&Theme> = THEMES.iter().filter(|t| !t.is_dark()).collect();
+        assert_eq!(lights.len(), 4, "the light set changed size");
+        let first = lights[0];
+        for theme in &lights {
+            for (role, got, want) in [
+                ("fg", theme.fg, first.fg),
+                ("dim", theme.dim, first.dim),
+                ("accent", theme.accent, first.accent),
+                ("link", theme.link, first.link),
+                ("warn", theme.warn, first.warn),
+                ("err", theme.err, first.err),
+                ("ok", theme.ok, first.ok),
+            ] {
+                assert_eq!(got, want, "{}'s `{role}` drifted from the light ink", theme.key);
+            }
+        }
+        // And the papers are four different ones. Four cards with the same background
+        // would be four names for one theme.
+        let papers: std::collections::HashSet<u32> = lights.iter().map(|t| t.bg).collect();
+        assert_eq!(papers.len(), 4, "two light materials share a body");
+        // §3's five untouched roles, to the byte, so a future re-tune has to be
+        // deliberate rather than a drift.
+        assert_eq!(first.fg, c(0x2b2724), "§3 `f`");
+        assert_eq!(first.link, c(0x8f5a17), "§3 `a-`");
+        assert_eq!(first.err, c(0xa8402a), "§3 `w`/`b`");
     }
 
     /// The design prints its ladders worked through for Metalterm and Palenight.
@@ -918,6 +1271,65 @@ mod tests {
             (palenight.accent_surface(), 0x2d2b42, "--accS"),
         ] {
             assert_eq!(got, c(want), "palenight {token}");
+        }
+    }
+
+    /// The light ladder, worked through on Bone China, and the two shapes that make it a
+    /// re-cut rather than a copy.
+    ///
+    /// Pinned to the byte for the same reason the dark ladders are: an inverted surface
+    /// is a plausible-looking colour that is nobody's value. The two shapes are what the
+    /// bytes are *for* —
+    ///
+    /// 1. every chrome surface except `modal` sits **below** `bg`, which is
+    ///    `MATERIALS_LIGHT.md` §4's own chrome table (`black 3.2 %` titlebar, `black
+    ///    4.5 %` status bar) and not an inversion of the dark ladder;
+    /// 2. `modal` sits **above** it, and is the only one that does, because §4 exempts
+    ///    floating surfaces from the 12 % floor rule in as many words.
+    #[test]
+    fn the_light_ladder_darkens_its_chrome_and_raises_only_the_modal() {
+        let bone = by_key("bone-china").expect("no such palette");
+        assert_eq!(bone.bg, c(0xf5f0e8));
+        for (got, want, token) in [
+            (bone.bg0(), 0xe7e2da, "--bg0"),
+            (bone.bg_up(), 0xebe6de, "--bgUp"),
+            (bone.bg1(), 0xe2ddd6, "--bg1"),
+            (bone.modal(), 0xfbf9f6, "--modal"),
+            (bone.line(), 0xdedad2, "--line"),
+            (bone.line2(), 0xcdc8c1, "--line2"),
+        ] {
+            assert_eq!(got, c(want), "bone-china {token}");
+        }
+
+        let lum = |c: u32| (c >> 24) + ((c >> 16) & 0xff) + ((c >> 8) & 0xff);
+        for t in THEMES.iter().filter(|t| !t.is_dark()) {
+            for (token, got) in [("--bg0", t.bg0()), ("--bgUp", t.bg_up()), ("--bg1", t.bg1())] {
+                assert!(
+                    lum(got) < lum(t.bg),
+                    "{}'s {token} #{:06x} is lighter than its body — on paper that reads \
+                     as a hole, not a surface (§4)",
+                    t.key,
+                    got >> 8
+                );
+            }
+            assert!(
+                lum(t.modal()) > lum(t.bg),
+                "{}'s floating panel is not raised off its body",
+                t.key
+            );
+            // §4's floor rule bites on exactly one surface — the one that goes up — and
+            // `modal` is the one §4 exempts from it in as many words. So the assertion
+            // is that the exemption is being *used*: `modal` is above the 12 % ceiling a
+            // chrome tint would be held to, which is what makes it a floating panel
+            // rather than a slightly lifted band. Asserting the ceiling over `bg_up`
+            // instead would be vacuous now that `bg_up` mixes toward black.
+            let ceiling = mix_oklab(WHITE, t.bg, 0.12);
+            assert!(
+                lum(t.modal()) > lum(ceiling),
+                "{}'s floating panel is inside the chrome tint budget, so it will read as \
+                 a lifted band rather than as a surface off the substrate",
+                t.key
+            );
         }
     }
 
@@ -979,12 +1391,24 @@ mod tests {
     }
 
     /// The design's rule 6, the contrast floors that the palettes actually meet.
+    ///
+    /// **Two floors, because there are two handoffs.** Rule 6's 5 : 1 is `THEMES.md`'s,
+    /// stated over "fourteen dark themes, no light mode", and the fourteen plus the four
+    /// dark materials all clear it. `MATERIALS_LIGHT.md` §9 writes light mode's own
+    /// acceptance line and it is 4.5 : 1 — a floor a whole half-step lower, because a
+    /// chromatic ink dark enough to reach 5 : 1 on paper has to give up most of its
+    /// chroma to get there, and §3's palette is authored right at that edge. Applying
+    /// dark's 5 : 1 to the light four would not make them more readable; it would make
+    /// them grey.
+    ///
+    /// `fg`'s 9 : 1 is not re-cut: the light four run 12.5–13.7 : 1 and clear it easily.
     #[test]
     fn every_palette_meets_the_contrast_floor() {
         for t in THEMES {
             let fg = Theme::contrast(t.fg, t.bg);
             assert!(fg >= 9.0, "{}: fg on bg is {fg:.1}:1, floor is 9:1", t.key);
 
+            let floor = if t.is_dark() { 5.0 } else { 4.5 };
             for (role, c) in [
                 ("accent", t.accent),
                 ("warn", t.warn),
@@ -993,8 +1417,8 @@ mod tests {
             ] {
                 let r = Theme::contrast(c, t.bg);
                 assert!(
-                    r >= 5.0,
-                    "{}: {role} on bg is {r:.1}:1, floor is 5:1",
+                    r >= floor,
+                    "{}: {role} on bg is {r:.1}:1, floor is {floor}:1",
                     t.key
                 );
             }
@@ -1064,8 +1488,8 @@ mod tests {
         assert_eq!(
             &a[8..],
             &bright,
-            "§5.2's bright row is exact on Metalterm — and therefore on all four material \
-             palettes, which carry its ink"
+            "§5.2's bright row is exact on Metalterm — and therefore on the four dark \
+             material palettes, which carry its ink"
         );
     }
 
@@ -1099,6 +1523,36 @@ mod tests {
                 "{key} index {index}: #{got:06x} vs #{want:06x} is {worst}/255 out"
             );
         }
+    }
+
+    /// ANSI black is the darkest entry, in every palette.
+    ///
+    /// The one place the dark derivation genuinely breaks on paper rather than merely
+    /// looking different. `mix(f 12 %, bg)` on `#f5f0e8` is `#f4efe7`: a program that
+    /// asked for the darkest colour the palette has would get one 8-bit step off the
+    /// page. `\e[30m` is what `git`, `fzf` and every box-drawing TUI reach for, so it is
+    /// not an edge case, and "darkest of the sixteen" is the only property of index 0
+    /// any of them relies on.
+    ///
+    /// Stated as an ordering rather than as a contrast ratio on purpose — on a dark
+    /// palette ANSI black is *supposed* to be a whisker off the background, and a floor
+    /// that made it readable there would be the wrong test passing.
+    #[test]
+    fn ansi_black_is_the_darkest_entry_in_every_palette() {
+        let lum = |c: u32| (c >> 24) + ((c >> 16) & 0xff) + ((c >> 8) & 0xff);
+        for t in THEMES {
+            let a = t.ansi();
+            let darkest = a.iter().map(|c| lum(*c)).min().unwrap();
+            assert_eq!(
+                lum(a[0]),
+                darkest,
+                "{}: ANSI 0 is #{:06x}, which is not the darkest of the sixteen",
+                t.key,
+                a[0] >> 8
+            );
+        }
+        assert_eq!(by_key("bone-china").unwrap().ansi()[0], c(0x231f1d));
+        assert_eq!(by_key("metalterm").unwrap().ansi()[0], c(0x1f1f21));
     }
 
     /// Index 8 is `d` verbatim, not `lift(d)` — bright-black is the dim role, which is

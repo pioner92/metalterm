@@ -21,6 +21,11 @@ const POINTS: [(&str, usize, usize); 10] = [
 ];
 
 /// The table, in `Material::ALL` order: Obsidian, Ceramic, Carbon, Glass.
+///
+/// The four dark ones only. `MATERIALS_LIGHT.md` publishes no §8.2-style sample table for
+/// its four, so they are printed below the diff rather than checked against nothing —
+/// which is also what stops this indexing past the end of a four-row table now that
+/// `Material::ALL` is eight long.
 const EXPECTED: [[u32; 10]; 4] = [
     // 10 Anodised Obsidian
     [
@@ -49,7 +54,7 @@ fn main() {
     let mut buf = vec![0u8; w * h * 4];
     let mut worst = 0i32;
 
-    for (slot, material) in Material::ALL.iter().enumerate() {
+    for (slot, material) in Material::ALL.iter().filter(|m| !m.is_light()).enumerate() {
         mt_core::material::preview(*material, 0xffb4_6eff, w, h, &mut buf);
         println!("\n{}", material.name());
         for (index, (label, x, y)) in POINTS.iter().enumerate() {
@@ -78,4 +83,23 @@ fn main() {
         }
     }
     println!("\nworst channel error: {worst}/255 (§11 check 5 allows 2)");
+
+    // The light four, printed rather than diffed: these are the numbers to paste into a
+    // `MATERIALS_LIGHT.md` sample table if one is ever published, and the numbers to diff
+    // a build screenshot against in the meantime. §10 asks for the comparison to be made
+    // with `brightness(.56) contrast(4.4…5)` applied first — on a near-white surface a
+    // brightness lift clips to white and shows nothing.
+    for material in Material::ALL.iter().filter(|m| m.is_light()) {
+        mt_core::material::preview(*material, 0xffb4_6eff, w, h, &mut buf);
+        println!("\n{} (no published table)", material.name());
+        for (label, x, y) in &POINTS {
+            let i = (y * w + x) * 4;
+            println!(
+                "  {label}  #{:02x}{:02x}{:02x}",
+                buf[i],
+                buf[i + 1],
+                buf[i + 2]
+            );
+        }
+    }
 }

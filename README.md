@@ -18,7 +18,9 @@ display-link frame loop.
 
 All fourteen palettes from `THEMES.md` are in — Metalterm's own included — with the ANSI
 table derived per theme and the 256-colour cube left untinted. Metalterm ships selected,
-as THEMES §2 asks.
+as THEMES §2 asks. Eight more sit beside them in the same grid, one per procedural
+substrate: `MATERIALS.md`'s four dark surfaces and `MATERIALS_LIGHT.md`'s four light
+ones, which are also the only light palettes the build has. Twenty-two in all.
 
 `⌘⇧P` opens the command palette and `⌘K` clears the screen and the scrollback while
 keeping the prompt row. The palette is a second grid drawn by the same renderer as the
