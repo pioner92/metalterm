@@ -415,6 +415,35 @@ mod chrome_tests {
         }
     }
 
+    /// One `light ? x : y` alpha, **read out of `substrate.metal` itself**.
+    ///
+    /// The test below used to hold its own copy of these five numbers, which made it
+    /// unable to fail: editing `aTitle` in the shader from `0.032` to `0.05` — a visible
+    /// regression on all four light materials — left the assertions comparing the test's
+    /// literals against the test's literals. The sibling test above escapes that by
+    /// checking §8.3's *published* composite bytes, an oracle outside the code; §4
+    /// publishes alphas rather than composites, so the oracle for this half has to be the
+    /// shader, and reading it is what makes the shader the one place they are written.
+    ///
+    /// Whitespace-normalised because the declarations are column-aligned, and the
+    /// alignment is not something a test should be able to break.
+    fn shader_alphas(name: &str) -> (f64, f64) {
+        const SOURCE: &str = include_str!("../../../shaders/substrate.metal");
+        let want = format!("float {name} = light ? ");
+        let line = SOURCE
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|l| l.starts_with(&want))
+            .unwrap_or_else(|| panic!("`{name}` is no longer a `light ? … : …` alpha"));
+        let tail = &line[want.len()..];
+        let (light, rest) = tail.split_once(':').expect("no `:` in the ternary");
+        let dark = rest.split(';').next().expect("no `;` closing the declaration");
+        (
+            light.trim().parse().expect("the light alpha does not parse"),
+            dark.trim().parse().expect("the dark alpha does not parse"),
+        )
+    }
+
     /// `MATERIALS_LIGHT.md` §4's chrome, which is not §8.3's with the signs flipped.
     ///
     /// The alphas differ (`3.2 / 9 / 8 / 4.5 %` against `2.5 / 5.5 / 5 / 16 %`) and so
@@ -423,16 +452,44 @@ mod chrome_tests {
     /// `mix(#fff 12 %, bg)` "stops reading as a surface and starts reading as a hole" —
     /// and paper leaves nowhere above it to go.
     ///
-    /// Measured on each material's body colour, which is that palette's `bg`: this pass
-    /// composites in sRGB, so these are the bytes the window actually shows.
+    /// Every number here comes back out of the shader through [`shader_alphas`], so this
+    /// fails when the shader moves rather than when the test does.
     #[test]
     fn the_light_chrome_alphas_land_where_section_4_puts_them() {
+        // §4's table, against what `chromeOver` will actually composite. The dark column
+        // rides along because the same five declarations carry it, and §8.3's own row is
+        // the sibling test above.
+        for (name, light, dark) in [
+            ("aTitle", 0.032, 0.025),
+            ("aRule", 0.090, 0.055),
+            ("aDock", 0.080, 0.050),
+            ("aStat", 0.045, 0.160),
+            ("aStatR", 0.090, 0.055),
+        ] {
+            assert_eq!(
+                shader_alphas(name),
+                (light, dark),
+                "`{name}` in substrate.metal is not §4's alpha"
+            );
+        }
+        // The sign. Two of these are white on dark and all five are black on light, and a
+        // build that flipped it would light the chrome from inside the paper.
+        const SOURCE: &str = include_str!("../../../shaders/substrate.metal");
+        assert!(
+            SOURCE.contains("light ? float3(0.0) : float3(1.0)"),
+            "the light chrome tint is no longer black"
+        );
+
+        let (titlebar_a, _) = shader_alphas("aTitle");
+        let (rule_a, _) = shader_alphas("aRule");
+        let (dock_a, _) = shader_alphas("aDock");
+        let (stat_a, _) = shader_alphas("aStat");
         for material in Material::ALL.into_iter().filter(|m| m.is_light()) {
             let body = material.base_stops()[1] >> 8;
-            let titlebar = over(body, 0, 0.032);
-            let status = over(body, 0, 0.045);
-            let rule = over(body, 0, 0.090);
-            let dock = over(body, 0, 0.080);
+            let titlebar = over(body, 0, titlebar_a);
+            let status = over(body, 0, stat_a);
+            let rule = over(body, 0, rule_a);
+            let dock = over(body, 0, dock_a);
 
             let lum = |c: u32| (c >> 16) + ((c >> 8) & 0xff) + (c & 0xff);
             // Every band sits below the body, and in the order §4 stacks them: the
@@ -451,9 +508,9 @@ mod chrome_tests {
             );
         }
         // Bone China, worked through, so a change to any alpha has to be deliberate.
-        assert_eq!(over(0xf5f0e8, 0, 0.032), 0xede8e1);
-        assert_eq!(over(0xf5f0e8, 0, 0.045), 0xeae5de);
-        assert_eq!(over(0xf5f0e8, 0, 0.090), 0xdfdad3);
+        assert_eq!(over(0xf5f0e8, 0, titlebar_a), 0xede8e1);
+        assert_eq!(over(0xf5f0e8, 0, stat_a), 0xeae5de);
+        assert_eq!(over(0xf5f0e8, 0, rule_a), 0xdfdad3);
     }
 
     /// Why `chromeOver` exists at all, stated as a number.

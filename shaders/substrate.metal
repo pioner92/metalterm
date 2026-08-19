@@ -155,6 +155,32 @@ inline float3 blendMultiply(float3 b, float s, float a) {
     return mix(b, b * s, saturate(a));
 }
 
+// The tiles' own statistics, both pinned by mt-noise's fingerprint tests: `luma_mean`
+// 0.731-0.733 on every fractal tile, `alpha_mean` 0.500 on all of them.
+constant float kTileLuma  = 0.73;
+constant float kTileAlpha = 0.50;
+
+// `multiply` with its **DC term frozen at the gm = 1 render** — the form every light grain
+// layer uses.
+//
+// A multiply against a tile whose mean is 0.73 does not only add texture: it darkens the
+// body by `a * 0.27`, and `a` carries `gm`. The dark four never noticed, because their
+// equivalent layer is soft-light on a body near 0.05 where that term is a fraction of a
+// percent. On paper it is the dominant effect: Sunlit Alabaster's 0.40 blotch took its body
+// from 98.4 % to 90.3 % of the authored `#f8f1e3` across the slider's 0.3-1.8 range, so
+// dragging *Grain* changed what colour the window was rather than how textured it looked.
+//
+// The ratio below re-normalises each layer to the alpha it would have had at `gm = 1`. It
+// is built from the layer's mean alpha, not its per-pixel one, so it does not fight the
+// alpha field's own texture — and at `gm = 1` it is exactly 1.0, which is what keeps this
+// byte-identical to the reference render §10 asks a build screenshot to be diffed against.
+inline float3 grainMultiply(float3 b, half2 tile, float opacity, float gm) {
+    float3 c = blendMultiply(b, float(tile.g), opacity * gm * float(tile.r));
+    const float k = kTileAlpha * (1.0 - kTileLuma);
+    float dc = (1.0 - opacity * k) / max(1.0 - opacity * gm * k, 1e-4);
+    return c * dc;
+}
+
 // ---- tiles ----------------------------------------------------------------
 
 struct Tiles {
@@ -379,7 +405,7 @@ inline float3 boneChina(float2 p, constant SubstrateUniforms& u, Tiles t) {
     c = blendSoftLight(c, float(bl.g), 0.28 * u.gm * float(bl.r));
 
     half2 mg = t.micro.sample(repeatSmp, p / (128.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(mg.g), 0.05 * u.gm * float(mg.r));
+    c = grainMultiply(c, mg, 0.05, u.gm);
 
     // One 158-degree window reflection, 72 % at the corner and dead by 48 %.
     float tl = gradT_linear(p, S, 158.0);
@@ -404,11 +430,11 @@ inline float3 coldPressed(float2 p, constant SubstrateUniforms& u, Tiles t) {
     // Three multiply octaves and no directional layer at all — on this material the
     // tooth *is* the structure (§2). Every one of the three is seamless in both axes.
     half2 th = t.tooth.sample(repeatSmp, p / (120.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(th.g), 0.085 * u.gm * float(th.r));
+    c = grainMultiply(c, th, 0.085, u.gm);
     half2 md = t.mid.sample(repeatSmp, p / (230.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(md.g), 0.07 * u.gm * float(md.r));
+    c = grainMultiply(c, md, 0.07, u.gm);
     half2 mg = t.micro.sample(repeatSmp, p / (128.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(mg.g), 0.06 * u.gm * float(mg.r));
+    c = grainMultiply(c, mg, 0.06, u.gm);
 
     float tl = gradT_linear(p, S, 150.0);
     c = over(c, float3(1.0), u.sh * ramp(tl, 0.0, 0.50, 0.40, 0.0));
@@ -427,10 +453,10 @@ inline float3 sunlitAlabaster(float2 p, constant SubstrateUniforms& u, Tiles t) 
     // clustered in the centre and left the edges empty, which is exactly the failure §2
     // forbids — the stone body has no period and no direction.
     half2 bl = t.blotch.sample(clampSmp, blotchUVAt(p, S, 1.75)).rg;
-    c = blendMultiply(c, float(bl.g), 0.40 * u.gm * float(bl.r));
+    c = grainMultiply(c, bl, 0.40, u.gm);
 
     half2 th = t.tooth.sample(repeatSmp, p / (120.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(th.g), 0.05 * u.gm * float(th.r));
+    c = grainMultiply(c, th, 0.05, u.gm);
 
     // Subsurface scatter, anchored to the **window** and to nothing else. If it followed
     // the pointer or the prompt it would become a spotlight and the illusion of
@@ -443,7 +469,7 @@ inline float3 sunlitAlabaster(float2 p, constant SubstrateUniforms& u, Tiles t) 
     c = over(c, warm, u.sh * ga);
 
     half2 mg = t.micro.sample(repeatSmp, p / (128.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(mg.g), 0.04 * u.gm * float(mg.r));
+    c = grainMultiply(c, mg, 0.04, u.gm);
 
     // The strongest occlusion of the four, and it reads as stone thickness.
     return occludeTint(c, p, S, u, srgb(0x927a4c));
@@ -459,10 +485,10 @@ inline float3 brushedAluminium(float2 p, constant SubstrateUniforms& u, Tiles t)
     // seam is never straddled. Stretched to the full width and repeated only in y, at a
     // 26 pt period.
     half2 br = t.brushH.sample(repeatSmp, float2(0.5 / 6.0, p.y / (26.0 * u.materialScale))).rg;
-    c = blendMultiply(c, float(br.g), 0.14 * u.gm * float(br.r));
+    c = grainMultiply(c, br, 0.14, u.gm);
 
     half2 mg = t.micro.sample(repeatSmp, p / (128.0 * u.materialScale)).rg;
-    c = blendMultiply(c, float(mg.g), 0.05 * u.gm * float(mg.r));
+    c = grainMultiply(c, mg, 0.05, u.gm);
 
     // Two sweeps, not one: real metal returns light twice. 80 % in at 4 %, and a weaker
     // 42 % back out at 96 %, with a dead band held open between them.

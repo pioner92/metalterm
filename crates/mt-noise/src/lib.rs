@@ -157,11 +157,21 @@ pub static SPECS: [TileSpec; 8] = [
     // periods across the tile, and over a 6 px extent `0.004` rounds up to `1/6` — real,
     // visible x content in the one tile the design says must have none. Zero passes
     // through `adjust` untouched, and every row comes out constant in x by construction.
+    // **`authored` is the 26 pt the brush is *displayed* at, not the tile's 320 rows.**
+    // `authored` is the extent the noise is evaluated over, and for every other tile the
+    // two agree because every other tile is drawn at its own size. This one is not: §6.4
+    // stretches it to `100% × 26px`, so evaluating 1.15 cycles/unit over 320 units would
+    // pack 368 periods into a 26 pt repeat — 14.2 per point, or 7.1 per device pixel at
+    // 2×, against a Nyquist limit of 0.5. With no mipmaps and a two-tap linear filter the
+    // shader would read 2 texels out of ~25 and the brush would render as per-pixel noise
+    // that crawls when the window moves, rather than as streaks. Over 26 units it is 1.15
+    // cycles per point, which is `micro`'s own rate and §2.4's "2-device-pixel cell at 2×";
+    // the 320 baked rows stay, and become 12× oversampling for the filter instead.
     TileSpec {
         id: TileId::BrushH,
         width: 6,
         height: 320,
-        authored: [6.0, 320.0],
+        authored: [6.0, 26.0],
         base_freq: [0.0, 1.15],
         octaves: 2,
         seed: 47,
@@ -281,9 +291,16 @@ mod tests {
     /// grid the tile is actually baked on.
     fn native_stats(id: TileId) -> Stats {
         let spec = SPECS.iter().find(|s| s.id == id).expect("spec for id");
+        // `max` of the two, not the authored size flat. On seven tiles the authored extent
+        // is the larger of the pair and this is exactly §3.3's "rendered at native size".
+        // `brush-h` is the one where it is not: it is authored over the 26 pt it is
+        // displayed at and ships at 320 rows, so the authored size would measure 26
+        // samples and put the standard error on its alpha mean above the tolerance the
+        // statistics are held to. The bytes that actually ship are 320 rows, and they are
+        // what these two assertions are about.
         let native = TileSpec {
-            width: spec.authored[0] as u32,
-            height: spec.authored[1] as u32,
+            width: (spec.authored[0] as u32).max(spec.width),
+            height: (spec.authored[1] as u32).max(spec.height),
             ..*spec
         };
         stats(&bake_unblurred(&native))
@@ -308,9 +325,10 @@ mod tests {
                 // `f_x == 0` makes this a one-dimensional field: 320 distinct values, not
                 // 320 × 6. The standard error on its alpha mean is σ/√320 ≈ 0.006, which
                 // is larger than the ±0.005 the two-dimensional tiles are held to at
-                // 65 536 samples. Widened to four times that error rather than tightened,
-                // because what this row is checking is whether §3.2's alpha channel was
-                // baked at all — a miss shows up as 1.000, not as 0.006.
+                // 65 536 samples — the six columns are copies and carry no information.
+                // Widened to four times that error rather than tightened, because what
+                // this row is checking is whether §3.2's alpha channel was baked at all —
+                // a miss shows up as 1.000, not as 0.006.
                 (0.500, 0.70..=0.76, 0.020)
             } else {
                 (0.500, 0.70..=0.76, 0.005)
