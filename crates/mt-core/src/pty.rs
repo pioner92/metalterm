@@ -761,7 +761,11 @@ impl ShellExec {
                 || zsh_integration.is_some()
                 && matches!(
                     key,
-                    b"ZDOTDIR" | b"METALTERM_USER_ZDOTDIR" | b"METALTERM_ZDOTDIR"
+                    b"ZDOTDIR"
+                        | b"METALTERM_USER_ZDOTDIR"
+                        | b"METALTERM_ZDOTDIR"
+                        | b"METALTERM_ZDOTDIR_WAS_UNSET"
+                        | b"POWERLEVEL9K_INSTANT_PROMPT"
                 )
                 || fish_data_dir.is_some() && key == b"XDG_DATA_DIRS"
         };
@@ -809,6 +813,19 @@ impl ShellExec {
                     user_zdotdir.as_os_str().as_bytes(),
                 )?;
             }
+            if !integration.user_set_zdotdir {
+                // No value of their own to put back, so the wrapper unsets it at the end
+                // and the shell is left as a plain zsh would leave it.
+                push_env(&mut env, "METALTERM_ZDOTDIR_WAS_UNSET", b"1")?;
+            }
+            // The one way a theme paints where assigning `PROMPT` cannot reach it.
+            // powerlevel10k's instant prompt replays a cached prompt as raw bytes from the
+            // top of the user's `.zshrc`, before anything of ours runs; nothing downstream
+            // can unwrite them, and because we then blank `PROMPT` p10k never draws the
+            // real prompt that would normally erase them either — so the segments simply
+            // stay. Measured: the row survives with instant prompt on, and the session is
+            // byte-for-byte clean with it off.
+            push_env(&mut env, "POWERLEVEL9K_INSTANT_PROMPT", b"off")?;
             let path = unique_theme_file(&integration.wrapper);
             write_theme_file(&path, theme)?;
             push_env(
@@ -1057,6 +1074,9 @@ impl Integration {
 struct ZshIntegration {
     wrapper: PathBuf,
     user_zdotdir: Option<PathBuf>,
+    /// The user had a `ZDOTDIR` of their own, so the wrapper puts that back rather than
+    /// leaving the variable unset.
+    user_set_zdotdir: bool,
 }
 
 /// Compiles our terminfo entry into the user's own `~/.terminfo`, and reports the `TERM`
@@ -1175,10 +1195,50 @@ fn install_terminfo_into(db: &Path, temp_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Where the user's own startup files are read from, and whether they had a `ZDOTDIR` of
+/// their own — the two always decided together, so they cannot disagree.
+///
+/// Gated on [`shell_settings`], for the reason that enum already exists. A process that
+/// has not asked for the user's configuration does not get it: `ShellSettings::Defaults`
+/// reads an empty directory, so the shell comes up bare. Only `UserConfig` — installed by
+/// `mt_shell::run`, and by the two test binaries whose subject *is* the user's config —
+/// reads their real `.zshenv`/`.zprofile`/`.zshrc`/`.zlogin`.
+///
+/// This must not key off `cfg!(test)`. That is false whenever `mt-core` is compiled as a
+/// *dependency*, so `mt-gpu`'s renderer tests — which spawn a real shell through
+/// `start_session` — were reading the developer's own oh-my-zsh and failing on it. Same
+/// class of bug this enum was introduced to kill for `settings.toml`, one layer down.
+///
+/// The tests that need a *controlled* config build one and point the thread-local at it.
+fn user_startup_dir() -> (Option<PathBuf>, bool) {
+    #[cfg(test)]
+    if let Some(dir) = tests::test_user_zdotdir() {
+        return (Some(dir), false);
+    }
+    if shell_settings() == ShellSettings::Defaults {
+        let empty = std::env::temp_dir().join(format!(
+            "metalterm-bare-zdotdir-{}",
+            // SAFETY: getuid has no preconditions and does not allocate.
+            unsafe { libc::getuid() }
+        ));
+        return (fs::create_dir_all(&empty).ok().map(|()| empty), false);
+    }
+    let explicit = std::env::var_os("ZDOTDIR");
+    let had_explicit = explicit.is_some();
+    (
+        explicit
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from),
+        had_explicit,
+    )
+}
+
 fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
-    let user_zdotdir = std::env::var_os("ZDOTDIR")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
+    // `user_set_zdotdir` decides what the wrapper leaves behind once the startup files
+    // have been read: the user's own value, or nothing. A plain zsh leaves it *unset*, and
+    // configs are written for that — `${ZDOTDIR:-$HOME}` is the usual idiom, and it
+    // resolves to the wrong directory if ours is left there.
+    let (user_zdotdir, user_set_zdotdir) = user_startup_dir();
     // macOS gives each user a private TMPDIR. The uid and app version keep the path
     // isolated and make integration updates atomic from the shell's point of view.
     let wrapper = std::env::temp_dir().join(format!(
@@ -1194,14 +1254,14 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
         &wrapper.join("metalterm-integration.zsh"),
         include_bytes!("shell_integration.zsh"),
     )?;
-    // No `.zshenv` / `.zprofile` / `.zlogin` here. `ZDOTDIR` points at this directory,
-    // and zsh simply skips a startup file it does not find — it does not fall back to
-    // `$HOME`. That absence is the whole mechanism: the user's own startup files are not
-    // read, so nothing installs a prompt theme.
-    //
-    // `/etc/zshenv` and `/etc/zprofile` still run, which is what keeps `PATH` sane —
-    // `path_helper` lives there. Anything the user added to `~/.zshenv` does not, and
-    // `~/.metaltermrc` is where it goes instead.
+    // One wrapper file per startup phase, each sourcing the user's own file for that
+    // phase. `ZDOTDIR` points here, and zsh reads these in its own order, so the user's
+    // files run exactly where zsh would have run them. Sourcing all four from a single
+    // wrapper would not: that runs `.zshenv` *after* `/etc/zshrc`, which is the wrong way
+    // round and breaks anything that expects the native order.
+    for phase in [".zshenv", ".zprofile", ".zlogin"] {
+        write_integration_file(&wrapper.join(phase), zsh_phase_wrapper(phase).as_bytes())?;
+    }
     write_integration_file(
         &wrapper.join(".zshrc"),
         zsh_interactive_wrapper().as_bytes(),
@@ -1210,6 +1270,7 @@ fn prepare_zsh_integration() -> io::Result<ZshIntegration> {
     Ok(ZshIntegration {
         wrapper,
         user_zdotdir,
+        user_set_zdotdir,
     })
 }
 
@@ -1228,52 +1289,120 @@ fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     fs::rename(&temp, path)
 }
 
-/// The interactive startup file the shell is given, in place of the user's.
+/// Sources the user's own file for one startup phase, from the wrapper file zsh reads
+/// instead of it.
 ///
-/// The terminal owns the input surface: the prompt, what is typed, and
-/// the caret are all drawn by the dock, from the buffer the shell reports. For that to be
-/// true the shell has to paint no prompt of its own — and a prompt theme cannot be talked
-/// out of painting one. Blanking `PROMPT` from a `precmd` that runs after every other
-/// hook leaves powerlevel10k's segments exactly where they were; it renders past `PROMPT`
-/// itself. Measured, not assumed.
+/// `ZDOTDIR` is pointed at the user's directory for the duration, so a startup file that
+/// refers to `$ZDOTDIR` — to find its own siblings, a cache, a plugin directory — sees
+/// what it would have seen. It is pointed back afterwards so the next phase still comes
+/// from the wrapper.
 ///
-/// So the user's `.zshrc` is not read, and no theme is ever installed. What the shell
-/// then paints between a new prompt and the line editor being ready is zero bytes.
+/// A file that *relocates* `ZDOTDIR` is following it: zsh reads the remaining phases from
+/// the new directory, so the remembered user directory moves with it. That is the one
+/// thing a startup file can do that changes where the later phases live.
 ///
-/// `~/.metaltermrc` is where aliases, functions, `PATH` and plugins go. `source
-/// ~/.zshrc` from it brings the old behaviour back wholesale, prompt included — that is
-/// the escape hatch, and it is one line.
+/// Deliberately not a shell function. A `source` inside a function body makes every bare
+/// `typeset` in the sourced file function-local, which silently breaks any startup file
+/// that declares its globals that way.
+fn zsh_phase_wrapper(phase: &str) -> String {
+    format!(
+        "METALTERM_PHASE_DIR=${{METALTERM_USER_ZDOTDIR:-$HOME}}\n\
+         if [[ -r \"$METALTERM_PHASE_DIR/{phase}\" ]]; then\n  \
+             ZDOTDIR=$METALTERM_PHASE_DIR\n  \
+             source \"$METALTERM_PHASE_DIR/{phase}\"\n  \
+             if [[ $ZDOTDIR != $METALTERM_PHASE_DIR ]]; then\n    \
+                 METALTERM_USER_ZDOTDIR=$ZDOTDIR\n    \
+                 unset METALTERM_ZDOTDIR_WAS_UNSET\n  \
+             fi\n\
+         fi\n\
+         ZDOTDIR=${{METALTERM_ZDOTDIR:-$ZDOTDIR}}\n\
+         unset METALTERM_PHASE_DIR\n"
+    )
+}
+
+/// The interactive startup file the shell is given, in place of the user's — which it
+/// sources, rather than replaces.
+///
+/// The terminal owns the input surface: the prompt, what is typed, and the caret are all
+/// drawn by the dock, from the buffer the shell reports. For that to be true the shell has
+/// to paint no prompt of its own. It does **not** follow that the user's `.zshrc` has to
+/// go unread, which is what this file used to assume: their aliases, functions, `PATH`,
+/// completions and plugins have nothing to do with painting a prompt, and a terminal that
+/// drops them is a terminal their tools do not work in.
+///
+/// Measured against a real oh-my-zsh + powerlevel10k config, inside a git repository so
+/// `gitstatusd` actually runs: assigning `PROMPT` *after* the user's `.zshrc` leaves the
+/// screen carrying nothing but our own two characters — at startup, across p10k's
+/// asynchronous git redraw, and after a committed command. The earlier claim that a theme
+/// "renders past `PROMPT` itself" holds for exactly one mechanism, powerlevel10k's
+/// **instant prompt**, which paints raw bytes at the top of `.zshrc` before any code of
+/// ours can run. `POWERLEVEL9K_INSTANT_PROMPT=off` in the child environment stops it; see
+/// `ShellExec::for_shell`.
+///
+/// Three layers keep the prompt ours, cheapest first: this assignment; the re-assertion in
+/// `_metalterm_precmd_prompt_end`, which costs nothing because that hook already runs last
+/// and already appends the OSC 133 `B` marker, and which covers themes that rebuild
+/// `PROMPT` on every prompt rather than once; and the environment variable above.
+///
+/// `~/.metaltermrc` stays, now as the override that runs *after* the user's own files.
 fn zsh_interactive_wrapper() -> String {
-    // The integration first, so its `precmd` ordering is in place before anything the
-    // user's file adds; `~/.metaltermrc` second, so it can override what it wants to.
+    // The user's `.zshrc` first and the integration after it, so a file that assigns
+    // `precmd_functions=(...)` wholesale cannot strip our hooks — that would take OSC 133
+    // and the OSC 7784 buffer reports with it, and the pinned input with those.
     //
-    // `PROMPT` is set last and unconditionally, to the two characters the dock
-    // draws and nothing else. Not empty: a committed command keeps its `❯` in the feed,
-    // which is exactly the committed row the handoff shows, and it comes for free from
-    // the shell echoing its own prompt. The *live* one is still hidden and redrawn by
-    // the dock — but it is now one row, two columns, and the same whatever the user
-    // runs, instead of a theme's block of segments ending somewhere only it knows.
+    // `PROMPT` is set after both, to the two characters the dock draws and nothing else.
+    // Not empty: a committed command keeps its `❯` in the feed, which is exactly the
+    // committed row the handoff shows, and it comes for free from the shell echoing its
+    // own prompt. The *live* one is still hidden and redrawn by the dock.
     //
     // `RPROMPT` is emptied because a right-hand prompt shares the input's row, and
     // `_metalterm_precmd_prompt_end` appends the zero-width OSC 133 `B` marker after
     // this, so the input boundary is still reported.
-    concat!(
-        "ZDOTDIR=\"$METALTERM_ZDOTDIR\"\n",
-        "source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n",
-        "[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]",
-        " && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n",
-        "_metalterm_setup_line_editor\n",
-        "_metalterm_apply_shell_colors\n",
-        "PROMPT='\u{276f} '\n",
-        "RPROMPT=''\n",
-        // Last, so `shell.startup_command` can override anything above it — including
-        // `PROMPT`. A user who asks for a command to run at start has asked for it to win.
-        // The value travels in the per-spawn environment, so this wrapper being cached per
-        // `(uid, version)` does not make the command shared between sessions: the file is
-        // the same, what it evaluates is not.
-        "[[ -n \"$METALTERM_STARTUP\" ]] && eval \"$METALTERM_STARTUP\"\n",
-    )
-    .to_owned()
+    let mut rc = String::new();
+    // Set before their file runs, so a `~/.metaltermrc` written when this wrapper still
+    // ignored `.zshrc` — the documented escape hatch was `source ~/.zshrc` — can see that
+    // the terminal has already loaded it and skip its own copy.
+    rc.push_str("METALTERM_ZSHRC_LOADED=1\n");
+    // `TERM` names the terminfo entry this terminal's extended capabilities are declared
+    // in, so it is a contract with the emulator rather than a preference; a startup file
+    // that overwrites it gets it back.
+    rc.push_str("METALTERM_SAVED_TERM=$TERM\n");
+    rc.push_str("METALTERM_SAVED_COLORTERM=$COLORTERM\n");
+    rc.push_str(&zsh_phase_wrapper(".zshrc"));
+    rc.push_str("TERM=$METALTERM_SAVED_TERM\n");
+    rc.push_str("COLORTERM=$METALTERM_SAVED_COLORTERM\n");
+    rc.push_str("unset METALTERM_SAVED_TERM METALTERM_SAVED_COLORTERM\n");
+    rc.push_str("source \"$METALTERM_ZDOTDIR/metalterm-integration.zsh\"\n");
+    rc.push_str("[[ -r \"${METALTERM_RC:-$HOME/.metaltermrc}\" ]]");
+    rc.push_str(" && source \"${METALTERM_RC:-$HOME/.metaltermrc}\"\n");
+    rc.push_str("_metalterm_setup_line_editor\n");
+    rc.push_str("_metalterm_apply_shell_colors\n");
+    rc.push_str("PROMPT='\u{276f} '\n");
+    rc.push_str("RPROMPT=''\n");
+    // Last, so `shell.startup_command` can override anything above it — including
+    // `PROMPT`. A user who asks for a command to run at start has asked for it to win.
+    // The value travels in the per-spawn environment, so this wrapper being cached per
+    // `(uid, version)` does not make the command shared between sessions: the file is
+    // the same, what it evaluates is not.
+    rc.push_str("[[ -n \"$METALTERM_STARTUP\" ]] && eval \"$METALTERM_STARTUP\"\n");
+    // Whatever the prompt ended up as — ours, or the startup command's — is what the
+    // per-prompt re-assertion restores. Captured rather than hardcoded so that override
+    // keeps working against a theme that rebuilds `PROMPT` every time.
+    rc.push_str("typeset -g _metalterm_prompt=$PROMPT\n");
+    rc.push_str("typeset -g _metalterm_rprompt=$RPROMPT\n");
+    // Last of all, hand `ZDOTDIR` back. Every startup file has been read by now, so
+    // nothing else needs it pointing here — and leaving ours there is a divergence from a
+    // plain zsh that outlives startup: a function defined in the user's `.zshrc` that
+    // resolves `${ZDOTDIR:-$HOME}/…` when it is *called* would find our temporary
+    // directory. It also restores their `.zlogout`, which zsh reads from `ZDOTDIR` on the
+    // way out and would otherwise look for in a directory that has never had one.
+    rc.push_str("if [[ -n ${METALTERM_ZDOTDIR_WAS_UNSET-} ]]; then\n");
+    rc.push_str("  unset ZDOTDIR\n");
+    rc.push_str("else\n");
+    rc.push_str("  ZDOTDIR=${METALTERM_USER_ZDOTDIR:-$HOME}\n");
+    rc.push_str("fi\n");
+    rc.push_str("unset METALTERM_ZDOTDIR_WAS_UNSET\n");
+    rc
 }
 
 /// Waits for `events` on `fd`, or `timeout_ms` (`-1` waits forever, `0` polls).
@@ -1539,15 +1668,15 @@ mod tests {
         }
     }
 
-    /// The whole point of the bare shell: the user's own startup file is not read, so no
-    /// prompt theme is ever installed. A theme cannot be talked out of painting — the
-    /// only thing that works is never loading one.
+    /// The shell comes up with the user's own configuration and none of its prompt: their
+    /// aliases, functions, `PATH` and plugins have nothing to do with painting a prompt,
+    /// so only the prompt is taken away from them.
     #[test]
-    fn the_zsh_wrapper_starts_a_shell_with_no_prompt_of_its_own() {
+    fn the_zsh_wrapper_loads_the_users_config_but_not_their_prompt() {
         let rc = zsh_interactive_wrapper();
         assert!(
-            !rc.contains("METALTERM_USER_ZDOTDIR"),
-            "the wrapper still sources the user's startup files:\n{rc}"
+            rc.contains("METALTERM_USER_ZDOTDIR"),
+            "the wrapper no longer sources the user's startup files:\n{rc}"
         );
         // §6's two characters and nothing else — a committed row keeps its `❯`, and a
         // right-hand prompt would share the input's row.
@@ -1555,21 +1684,213 @@ mod tests {
         assert!(rc.contains("RPROMPT=''"));
         assert!(rc.contains("metalterm-integration.zsh"));
 
-        // `~/.metaltermrc` is the escape hatch, and it has to come *after* the
-        // integration so it can override, and *before* the prompt is set so it cannot
-        // accidentally put a theme's back.
+        // The user's own file first: the integration has to install its hooks *after*
+        // anything of theirs that assigns `precmd_functions` wholesale, or OSC 133 and the
+        // buffer reports go with it. `~/.metaltermrc` then overrides their file, and the
+        // prompt is set after everything so no theme can put its own back.
+        let users_rc = rc.find("METALTERM_USER_ZDOTDIR").unwrap();
         let integration = rc.find("metalterm-integration.zsh").unwrap();
-        let user_rc = rc.find("metaltermrc").unwrap();
+        let metaltermrc = rc.find("metaltermrc").unwrap();
         let line_editor = rc.find("_metalterm_setup_line_editor").unwrap();
         let prompt = rc.find("PROMPT='").unwrap();
         assert!(
-            integration < user_rc && user_rc < line_editor && line_editor < prompt,
+            users_rc < integration
+                && integration < metaltermrc
+                && metaltermrc < line_editor
+                && line_editor < prompt,
             "wrong order:\n{rc}"
         );
         assert!(
             rc.find("_metalterm_apply_shell_colors").unwrap() < prompt,
             "shell colours must be ready before the prompt: \n{rc}"
         );
+        // `TERM` names the terminfo entry the emulator's capabilities are declared in, so
+        // a startup file that overwrites it has to be undone before anything is launched.
+        assert!(
+            rc.find("TERM=$METALTERM_SAVED_TERM").unwrap() > users_rc,
+            "TERM is not restored after the user's file:\n{rc}"
+        );
+        // What the per-prompt re-assertion restores is captured after the startup command
+        // has run, so overriding the prompt still works.
+        let captured = rc.find("_metalterm_prompt=$PROMPT").unwrap();
+        assert!(
+            captured > rc.find("METALTERM_STARTUP").unwrap(),
+            "the prompt is captured before the startup command can override it:\n{rc}"
+        );
+    }
+
+    thread_local! {
+        /// Points the spawn at a *controlled* user config for one test.
+        ///
+        /// Thread-local on purpose. Tests run in parallel threads in one process, so a
+        /// global — an environment variable especially — would let this test's fake
+        /// config leak into whichever zsh test happened to be spawning beside it. It is
+        /// read on the spawning thread, before `forkpty`.
+        static TEST_USER_ZDOTDIR: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn test_user_zdotdir() -> Option<PathBuf> {
+        TEST_USER_ZDOTDIR.with(|dir| dir.borrow().clone())
+    }
+
+    /// The whole point of loading the user's own files: what they configured is there, and
+    /// what their theme paints is not.
+    ///
+    /// The fake config does the three things a real one does that this design has to
+    /// survive — it exports a variable, defines an alias, and installs a prompt theme that
+    /// both assigns `PROMPT` and rebuilds it from a `precmd`. It also assigns
+    /// `precmd_functions` *wholesale*, which is what would strip the integration's own
+    /// hooks if the integration were loaded before it rather than after.
+    #[test]
+    fn a_zsh_session_gets_the_users_config_and_none_of_their_prompt() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let home = scratch_dir("zsh-user-config");
+        fs::write(
+            home.join(".zshrc"),
+            "export MT_PROBE_TOKEN=probe-token-value\n\
+             alias mtprobe='printf MT_ALIAS_OK\\n'\n\
+             alias ls='printf USER_LS\\n'\n\
+             my_own_widget() { :; }\n\
+             zle -N my_own_widget\n\
+             bindkey '^[[A' my_own_widget\n\
+             _fake_theme_precmd() { PROMPT='FAKE_THEME_PROMPT> '; RPROMPT='FAKE_RIGHT'; }\n\
+             PROMPT='FAKE_THEME_PROMPT> '\n\
+             precmd_functions=(_fake_theme_precmd)\n",
+        )
+        .unwrap();
+        // A variable exported from `.zshenv` has to arrive too — it is a different startup
+        // phase, read from a different wrapper file.
+        fs::write(home.join(".zshenv"), "export MT_PROBE_ENV=probe-env-value\n").unwrap();
+
+        TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+        let pty = Pty::spawn(size()).expect("could not spawn zsh");
+        TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+
+        pty.write(b"printf 'TOKEN=%s ENV=%s\\n' \"$MT_PROBE_TOKEN\" \"$MT_PROBE_ENV\"\n")
+            .unwrap();
+        let out = read_until(&pty, "TOKEN=probe-token-value", Duration::from_secs(10));
+        assert!(
+            out.contains("TOKEN=probe-token-value"),
+            "the user's exported variable never reached the shell:\n{out}"
+        );
+        assert!(
+            out.contains("ENV=probe-env-value"),
+            "the user's `.zshenv` was not read:\n{out}"
+        );
+
+        pty.write(b"mtprobe\n").unwrap();
+        let aliased = read_until(&pty, "MT_ALIAS_OK", Duration::from_secs(10));
+        assert!(
+            aliased.contains("MT_ALIAS_OK"),
+            "the user's alias never reached the shell:\n{aliased}"
+        );
+
+        // The integration survived a wholesale `precmd_functions` assignment, so the
+        // command boundaries the pinned input depends on are still reported.
+        assert!(
+            aliased.contains("\u{1b}]133;"),
+            "the user's config stripped the integration's hooks:\n{aliased}"
+        );
+
+        // The user aliased `ls`, which the integration also defines as a function. zsh
+        // expands an alias when it parses the name, so without aliases turned off while
+        // the integration is read, that definition is a syntax error that takes every
+        // function after it — and the shell comes up with no integration at all. The
+        // alias has to keep working afterwards, too: only that one file is parsed
+        // without aliases.
+        pty.write(b"ls\n").unwrap();
+        let listed = read_until(&pty, "USER_LS", Duration::from_secs(10));
+        assert!(
+            listed.contains("USER_LS"),
+            "the user's `ls` alias did not survive the integration:\n{listed}"
+        );
+
+        // A key the user bound themselves stays theirs. The terminal fills gaps in the
+        // keymap; it does not rearrange one someone else already arranged.
+        pty.write(b"bindkey '^[[A'\n").unwrap();
+        let bound = read_until(&pty, "my_own_widget", Duration::from_secs(10));
+        assert!(
+            bound.contains("my_own_widget"),
+            "the terminal overwrote a key the user had bound:\n{bound}"
+        );
+        // A key they left alone is still ours to use — otherwise "do not clobber" would
+        // just mean the terminal silently binds nothing at all, which is how the first
+        // version of this shipped past its own tests.
+        pty.write(b"bindkey '^[[C'\n").unwrap();
+        let right = read_until(&pty, "accept_suggestion", Duration::from_secs(10));
+        assert!(
+            right.contains("_metalterm_accept_suggestion"),
+            "the terminal did not take an untouched Right arrow:\n{right}"
+        );
+
+        // Startup is over, so `ZDOTDIR` belongs to the user again. Here they had none, so
+        // a plain zsh would have left it unset — and `${ZDOTDIR:-$HOME}`, which is how
+        // configs are written, has to resolve to their home rather than our scratch
+        // directory. `METALTERM_ZDOTDIR` still points here, for the integration's own use.
+        pty.write(b"printf 'ZD=[%s] RESOLVED=[%s] MZ=[%s]\\n' \"${ZDOTDIR-unset}\" \"${ZDOTDIR:-$HOME}\" \"${METALTERM_ZDOTDIR:+set}\"\n")
+            .unwrap();
+        // Waits on the *last* field's expanded value: `MZ=[%s]` is what the echoed command
+        // line carries, so only the shell's own output can contain `MZ=[set]`.
+        let zdot = read_until(&pty, "MZ=[set]", Duration::from_secs(10));
+        assert!(
+            zdot.contains("ZD=[unset]"),
+            "ZDOTDIR was left pointing at the wrapper after startup:\n{zdot}"
+        );
+        assert!(
+            zdot.contains(&format!("RESOLVED=[{}]", std::env::var("HOME").unwrap())),
+            "`${{ZDOTDIR:-$HOME}}` no longer resolves to the user's home:\n{zdot}"
+        );
+        assert!(
+            zdot.contains("MZ=[set]"),
+            "the integration lost its own directory:\n{zdot}"
+        );
+
+        let seen = format!("{out}{aliased}");
+        assert!(
+            !seen.contains("FAKE_THEME_PROMPT"),
+            "the user's theme painted its prompt:\n{seen}"
+        );
+        assert!(
+            !seen.contains("FAKE_RIGHT"),
+            "the user's theme painted a right-hand prompt:\n{seen}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// zsh reads one file per startup phase and does not fall back to `$HOME` when
+    /// `ZDOTDIR` is set, so every phase needs a wrapper of its own. Sourcing all four from
+    /// a single file would run `.zshenv` after `/etc/zshrc` — the wrong order.
+    #[test]
+    fn every_zsh_startup_phase_is_mirrored_to_the_users_own_file() {
+        for phase in [".zshenv", ".zprofile", ".zlogin"] {
+            let wrapper = zsh_phase_wrapper(phase);
+            assert!(
+                wrapper.contains(&format!("source \"$METALTERM_PHASE_DIR/{phase}\"")),
+                "{phase} wrapper does not source the user's own file:\n{wrapper}"
+            );
+            // Their file sees the `ZDOTDIR` it would have seen, and the wrapper gets it
+            // back afterwards so the next phase still comes from here.
+            assert!(
+                wrapper.contains("ZDOTDIR=$METALTERM_PHASE_DIR"),
+                "{phase} wrapper does not hand the user's ZDOTDIR to their file:\n{wrapper}"
+            );
+            assert!(
+                wrapper.trim_end().ends_with("unset METALTERM_PHASE_DIR"),
+                "{phase} wrapper leaks its scratch variable:\n{wrapper}"
+            );
+            let restored = wrapper.find("ZDOTDIR=${METALTERM_ZDOTDIR:-$ZDOTDIR}").unwrap();
+            assert!(
+                restored > wrapper.find(&format!("source \"$METALTERM_PHASE_DIR/{phase}\"")).unwrap(),
+                "{phase} wrapper restores ZDOTDIR before sourcing:\n{wrapper}"
+            );
+        }
     }
 
     #[test]

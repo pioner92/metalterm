@@ -1,4 +1,21 @@
 # MetalTerm semantic shell integration. This file is sourced after the user's .zshrc.
+#
+# Aliases are turned off for the length of this file, and put back at the end. zsh expands
+# an alias when it *parses* the name, so with `alias ls=eza` — which oh-my-zsh and most
+# hand-written configs set — the `ls()` definition below is a syntax error, and a syntax
+# error takes the rest of the file with it: no `_metalterm_setup_line_editor`, no OSC 133,
+# no pinned input. Measured against a real config, where it cost every function after
+# line 74.
+#
+# This has to sit outside the `if` block, not inside it: zsh parses a compound command
+# whole before it runs any of it, so a `setopt` in there would run long after the
+# definitions it was meant to protect had already been parsed.
+if [[ -o aliases ]]; then
+  _metalterm_restore_aliases=1
+else
+  _metalterm_restore_aliases=0
+fi
+setopt no_aliases
 if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -g METALTERM_SHELL_INTEGRATION_ACTIVE=1
   typeset -g _metalterm_command_running=0
@@ -199,7 +216,24 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
   }
 
+  # Runs after every other precmd, so it has the last word on what the prompt is.
+  #
+  # The terminal draws the prompt, so the shell must not. A theme that rebuilds `PROMPT`
+  # on every prompt — starship does; powerlevel10k does not need this layer, measured —
+  # is overwritten here rather than argued with. `_metalterm_prompt` is whatever the
+  # wrapper settled on after `shell.startup_command` had its say, so a user who overrode
+  # the prompt keeps their override; it is only unset if the integration was sourced
+  # without the wrapper, and then this touches nothing.
   _metalterm_precmd_prompt_end() {
+    # Only when something actually replaced it. Assigning `PROMPT` on every prompt even
+    # when the value is identical is not free: it made a live-resize drag leave three
+    # copies of the output on screen where one belonged, which `mt-gpu`'s
+    # `a_wide_drag_does_not_duplicate_the_output_behind_it` catches. The prefix test
+    # allows for the marker this function appends below.
+    if [[ -n ${_metalterm_prompt+x} && $PROMPT != ${_metalterm_prompt}* ]]; then
+      PROMPT=$_metalterm_prompt
+      RPROMPT=$_metalterm_rprompt
+    fi
     if [[ $PROMPT == *${_metalterm_prompt_end} ]]; then
       PROMPT=${PROMPT%${_metalterm_prompt_end}}
     fi
@@ -213,12 +247,52 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     _metalterm_command_running=1
   }
 
+  # Binds `key` to `widget`, but only while the key still sits on one of zsh's own stock
+  # widgets for it — the listed names, or nothing at all.
+  #
+  # The terminal fills gaps; it does not take keys away. Once the user's `.zshrc` is read,
+  # every `bindkey` here lands on a keymap someone else may already have arranged — their
+  # own binding, or a plugin's — and overwriting it is how a terminal that "supports your
+  # config" stops being one. Only zsh's untouched default counts as free. Note that a
+  # framework's binding is *not* stock: oh-my-zsh putting `up-line-or-beginning-search` on
+  # `Up` is the user's choice, arriving through their config, and it stays.
+  #
+  # `MT_KEYBINDINGS=0` gives every key back, including the ones nothing else claimed.
+  _metalterm_bindkey_if_stock() {
+    [[ ${MT_KEYBINDINGS:-1} == 0 ]] && return 1
+    local key=$1 widget=$2
+    shift 2
+    # Two things here are load-bearing, both measured after they silently bound nothing at
+    # all — which is the failure mode to watch for: every key looks taken, so the terminal
+    # quietly ships with none of its own keys and no error anywhere.
+    #
+    # No `--`: zsh's `bindkey` does not read it as an option terminator. And the strip
+    # goes through a plain variable, because `${$(bindkey ...)##* }` returns the whole
+    # line unchanged rather than the last word. None of these keys start with `-`.
+    local raw=$(bindkey "$key" 2>/dev/null)
+    local current=${raw##* }
+    local stock
+    for stock in undefined-key "$@"; do
+      if [[ $current == $stock ]]; then
+        bindkey "$key" "$widget"
+        return 0
+      fi
+    done
+    return 1
+  }
+
   # Initialise zsh's own semantic completion engine once. Completion functions already
   # know git subcommands, command options, aliases, PATH and filesystem context; copying
   # any of that into the terminal would be slower and less correct. The dump skips the
   # expensive fpath/security scan after the first shell startup.
   _metalterm_setup_completion() {
     [[ ${MT_COMPLETION:-1} == 0 ]] && return 0
+    if (( $+functions[compdef] )); then
+      # The user's own config already ran `compinit`, so completion is theirs: their
+      # `zstyle`s, their Tab. Ours would be an override rather than a default, and a
+      # terminal that reads someone's config does not then rearrange it.
+      return 0
+    fi
     if (( ! $+functions[compdef] )); then
       autoload -Uz compinit
       local cache_root=${METALTERM_USER_ZDOTDIR:-$HOME}
@@ -240,8 +314,8 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # Enter menu selection on the first Tab; another Tab cycles and Shift-Tab walks
     # backwards. ZLE commits the highlighted match when the user accepts it, then the
     # normal redraw hook publishes the resulting BUFFER to the custom dock.
-    bindkey '^I' menu-complete
-    bindkey '^[[Z' reverse-menu-complete
+    _metalterm_bindkey_if_stock '^I' menu-complete expand-or-complete complete-word
+    _metalterm_bindkey_if_stock '^[[Z' reverse-menu-complete
   }
 
   _metalterm_remember_history() {
@@ -450,12 +524,22 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       zle -N _metalterm_accept_suggestion
       zle -N _metalterm_accept_suggestion_end
       zle -N _metalterm_accept_suggestion_word
-      bindkey '^[[C' _metalterm_accept_suggestion
-      bindkey '^[[F' _metalterm_accept_suggestion_end
-      bindkey '^E' _metalterm_accept_suggestion_end
-      bindkey '^[[1;3C' _metalterm_accept_suggestion_word
-      bindkey '^[[A' history-beginning-search-backward
-      bindkey '^[[B' history-beginning-search-forward
+      # Both encodings of every arrow. A terminal in *application* cursor mode sends
+      # `^[OC` for Right where normal mode sends `^[[C`, and zsh's line editor switches
+      # the terminal into application mode for the length of each line — `zle-line-init`
+      # runs `echoti smkx`, which oh-my-zsh installs and which nothing installed while the
+      # user's config went unread. Binding only the `^[`-bracket form is why Right stopped
+      # accepting a suggestion the moment a real config was loaded.
+      _metalterm_bindkey_if_stock '^[[C' _metalterm_accept_suggestion forward-char
+      _metalterm_bindkey_if_stock '^[OC' _metalterm_accept_suggestion forward-char
+      _metalterm_bindkey_if_stock '^[[F' _metalterm_accept_suggestion_end end-of-line
+      _metalterm_bindkey_if_stock '^[OF' _metalterm_accept_suggestion_end end-of-line
+      _metalterm_bindkey_if_stock '^E' _metalterm_accept_suggestion_end end-of-line
+      _metalterm_bindkey_if_stock '^[[1;3C' _metalterm_accept_suggestion_word forward-word
+      _metalterm_bindkey_if_stock '^[[A' history-beginning-search-backward up-line-or-history
+      _metalterm_bindkey_if_stock '^[OA' history-beginning-search-backward up-line-or-history
+      _metalterm_bindkey_if_stock '^[[B' history-beginning-search-forward down-line-or-history
+      _metalterm_bindkey_if_stock '^[OB' history-beginning-search-forward down-line-or-history
     fi
 
     # Installed after .metaltermrc, so either our history hook updates its private suffix
@@ -495,3 +579,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     ${preexec_functions:#_metalterm_preexec}
   )
 fi
+
+# The user's own aliases work again from here on; only this file was parsed without them.
+(( _metalterm_restore_aliases )) && setopt aliases
+unset _metalterm_restore_aliases
