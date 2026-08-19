@@ -138,10 +138,15 @@ const STEPS: &[Step] = &[
         cmd: "cargo test -p mt-gpu --test seam --no-fail-fast -- --nocapture",
     },
     Step {
+        // The RSS soak is lifted out: its own doc makes `--test-threads=1` mandatory
+        // (METHOD §7 — a sibling's allocations once turned +4 MB into +651 MB), and this
+        // step runs parallel. Not skipped: `--skip` here plus the serial `stress` step
+        // below is the same coverage, minus the reading the soak's contract forbids. R8-01.
         name: "model",
         what: "mt-core and mt-atlas: VT semantics, history, reflow, glyph keys",
         needs: &[Cap::Shell],
-        cmd: "cargo test -p mt-core -p mt-atlas --no-fail-fast -- --nocapture",
+        cmd: "cargo test -p mt-core -p mt-atlas --no-fail-fast -- --nocapture \\
+              --skip sustained_output_does_not_grow_memory_after_warm_up",
     },
     Step {
         name: "render",
