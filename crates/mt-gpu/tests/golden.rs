@@ -323,7 +323,7 @@ fn full_screen_quad(
 use mt_atlas::{Atlas, FontSet};
 use mt_core::{GridSource, StaticGrid, Term};
 use mt_gpu::grid::{FlagRows, GridLayout, build_instances, rgba8};
-use mt_gpu::text::TextResources;
+use mt_gpu::text::{CursorQuad, TextResources};
 use mt_gpu::variants::{Commit, Decay, Keypress, NewLine};
 
 /// Well past every animation in EFFECTS, so a frame drawn here is the settled state.
@@ -3372,6 +3372,88 @@ fn a_sliding_shape_starts_displaced_and_settles_on_its_target() {
     assert!(
         early < displaced,
         "the band had not moved at all by 50 ms ({early} against {displaced})"
+    );
+}
+
+/// The unfocused split's wash: it mutes the pane's colour and leaves the drawable's
+/// **alpha** exactly where it found it.
+///
+/// The alpha half is the reason `Blend::KeepAlpha` exists and the only thing that
+/// separates this pipeline from the caret's. An ordinary premultiplied `over` at a wash
+/// of 0.34 would take a `window.opacity` of 0.8 to 0.868 — the pane that lost focus
+/// would come out *less* transparent than the one that has it. Asserted as a readback
+/// against a control frame rather than by reading the blend descriptor back, because the
+/// descriptor is not what the GPU does.
+///
+/// The 0.34 below is deliberately **not** `UNFOCUSED_WASH`: what is under test is the
+/// pipeline, which has to hold for any wash, and pinning the two together would turn a
+/// taste change into a failing test.
+#[test]
+fn the_unfocused_wash_mutes_the_colour_and_keeps_the_alpha() {
+    let Some(h) = text_harness() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let viewport = h.layout.uniforms().viewport;
+    // A translucent window over a mid-grey background: the case the blend is for.
+    const OPACITY: f64 = 0.8;
+    const BG: [u8; 3] = [0x1e, 0x1e, 0x24];
+    let bg_linear = |i: usize| srgb_to_linear(BG[i]) * OPACITY;
+    let clear = MTLClearColor {
+        red: bg_linear(0),
+        green: bg_linear(1),
+        blue: bg_linear(2),
+        alpha: OPACITY,
+    };
+    let wash = |colour: [f32; 4]| CursorQuad {
+        origin: [0.0, 0.0],
+        size: viewport,
+        color: colour,
+    };
+    let own_bg = [
+        bg_linear(0) as f32,
+        bg_linear(1) as f32,
+        bg_linear(2) as f32,
+        0.34,
+    ];
+
+    // Control: the same frame with nothing encoded at all.
+    h.target.render(&h.gpu, clear, |_| {});
+    let plain = h.target.read_bgra8();
+    let plain = h.target.pixel(&plain, 8, 8);
+
+    // A pane showing only its own background must survive the wash untouched — that is
+    // what mixing content toward the colour it already sits on means, and the check that
+    // catches a fill built without the `window_opacity` factor.
+    let mut draws = 0;
+    h.target.render(&h.gpu, clear, |enc| {
+        draws = h.text.encode_wash(enc, wash(own_bg), viewport);
+    });
+    assert_eq!(draws, 1, "the wash has to report the draw call it costs");
+    let washed = h.target.read_bgra8();
+    let washed = h.target.pixel(&washed, 8, 8);
+    assert_eq!(
+        washed, plain,
+        "the wash moved a pane that was already showing its own background"
+    );
+
+    // And the alpha survives content that is *not* the background: bright text washed
+    // toward a dark background goes darker, and no less transparent.
+    h.target.render(&h.gpu, clear, |enc| {
+        h.text
+            .encode_wash(enc, wash([1.0, 1.0, 1.0, 1.0]), viewport);
+        h.text.encode_wash(enc, wash(own_bg), viewport);
+    });
+    let over_ink = h.target.read_bgra8();
+    let over_ink = h.target.pixel(&over_ink, 8, 8);
+    assert_eq!(
+        over_ink.3, plain.3,
+        "the wash raised the drawable's alpha: {} against {}",
+        over_ink.3, plain.3
+    );
+    assert!(
+        over_ink.0 < 255 && over_ink.1 < 255 && over_ink.2 < 255,
+        "the wash left white ink untouched: {over_ink:?}"
     );
 }
 

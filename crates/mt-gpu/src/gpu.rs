@@ -62,6 +62,24 @@ pub fn metallib_path() -> PathBuf {
     PathBuf::from(env!("MT_METALLIB"))
 }
 
+/// How a pass reaches the drawable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Blend {
+    /// No blend unit at all: the pass owns every pixel it covers.
+    Off,
+    /// Premultiplied `over`, RENDERER §5.5. Everything that draws on top of something
+    /// else uses this.
+    Over,
+    /// Premultiplied `over` on the colour, with the destination's **alpha** left exactly
+    /// as it was found.
+    ///
+    /// One pass wants it: the unfocused split's wash. A window with `window.opacity`
+    /// below 1 carries that alpha in the drawable, and a plain `over` raises it — the
+    /// pane that lost focus would come out *less* transparent than the one that has it,
+    /// which is the opposite of muted.
+    KeepAlpha,
+}
+
 pub struct Gpu {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -99,6 +117,37 @@ impl Gpu {
         format: MTLPixelFormat,
         blending: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, GpuError> {
+        self.pipeline_with(
+            label,
+            vertex,
+            fragment,
+            format,
+            if blending { Blend::Over } else { Blend::Off },
+        )
+    }
+
+    /// The same, with the blend spelled out. Only the unfocused split's wash needs
+    /// anything other than `Blend::Over`, so the `bool` above stays the door everything
+    /// else comes through.
+    pub fn pipeline_blend(
+        &self,
+        label: &'static str,
+        vertex: &'static str,
+        fragment: &'static str,
+        format: MTLPixelFormat,
+        blend: Blend,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, GpuError> {
+        self.pipeline_with(label, vertex, fragment, format, blend)
+    }
+
+    fn pipeline_with(
+        &self,
+        label: &'static str,
+        vertex: &'static str,
+        fragment: &'static str,
+        format: MTLPixelFormat,
+        blend: Blend,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, GpuError> {
         let vfn = self
             .library
             .newFunctionWithName(&NSString::from_str(vertex))
@@ -115,15 +164,21 @@ impl Gpu {
 
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         att.setPixelFormat(format);
-        if blending {
+        if blend != Blend::Off {
             use objc2_metal::{MTLBlendFactor, MTLBlendOperation};
             att.setBlendingEnabled(true);
             att.setRgbBlendOperation(MTLBlendOperation::Add);
             att.setAlphaBlendOperation(MTLBlendOperation::Add);
             att.setSourceRGBBlendFactor(MTLBlendFactor::One);
-            att.setSourceAlphaBlendFactor(MTLBlendFactor::One);
             att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-            att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            // `KeepAlpha` drops the source out of the alpha channel and keeps the
+            // destination's whole: `0 * src + 1 * dst`.
+            let (src_a, dst_a) = match blend {
+                Blend::KeepAlpha => (MTLBlendFactor::Zero, MTLBlendFactor::One),
+                _ => (MTLBlendFactor::One, MTLBlendFactor::OneMinusSourceAlpha),
+            };
+            att.setSourceAlphaBlendFactor(src_a);
+            att.setDestinationAlphaBlendFactor(dst_a);
         }
 
         self.device

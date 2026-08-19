@@ -144,6 +144,9 @@ pub struct TextResources {
     gutter_pipeline: Pipeline,
     glyph_pipeline: Pipeline,
     cursor_pipeline: Pipeline,
+    /// The caret's pipeline again, with the alpha channel left alone. Only the unfocused
+    /// split's wash draws on it.
+    dim_pipeline: Pipeline,
     ui_text_pipeline: Pipeline,
     shape_pipeline: Pipeline,
     /// Element geometry and match washes, drawn **under** the glyphs.
@@ -182,6 +185,7 @@ impl TextResources {
         let gutter_pipeline = pipelines.gutter.clone();
         let glyph_pipeline = pipelines.glyph.clone();
         let cursor_pipeline = pipelines.cursor.clone();
+        let dim_pipeline = pipelines.dim.clone();
         let decay_pipeline = pipelines.decay.clone();
         let ui_text_pipeline = pipelines.ui_text.clone();
         let shape_pipeline = pipelines.shape.clone();
@@ -275,6 +279,7 @@ impl TextResources {
             gutter_pipeline,
             glyph_pipeline,
             cursor_pipeline,
+            dim_pipeline,
             ui_text_pipeline,
             shape_pipeline,
             shapes,
@@ -1038,7 +1043,31 @@ impl TextResources {
         quad: CursorQuad,
         viewport: [f32; 2],
     ) -> u32 {
-        encoder.setRenderPipelineState(&self.cursor_pipeline);
+        self.encode_quad(encoder, &self.cursor_pipeline, quad, viewport)
+    }
+
+    /// Washes the whole pane toward one colour: the mark an unfocused split wears.
+    ///
+    /// The caret's quad and the caret's shader, on the alpha-preserving pipeline. One
+    /// draw call, no buffer, nothing uploaded — and the pane that holds focus never
+    /// reaches it, so a window that was never split pays nothing at all.
+    pub fn encode_wash(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        quad: CursorQuad,
+        viewport: [f32; 2],
+    ) -> u32 {
+        self.encode_quad(encoder, &self.dim_pipeline, quad, viewport)
+    }
+
+    fn encode_quad(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        pipeline: &Pipeline,
+        quad: CursorQuad,
+        viewport: [f32; 2],
+    ) -> u32 {
+        encoder.setRenderPipelineState(pipeline);
         unsafe {
             // Inline rather than a buffer: at 32 bytes this is well inside the
             // `setVertexBytes` limit, and a single shared buffer would be rewritten by

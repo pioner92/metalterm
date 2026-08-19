@@ -169,6 +169,48 @@ fn linear_rgba(c: u32) -> [f32; 4] {
     ]
 }
 
+/// How far an unfocused split is washed toward its own background, 0 = untouched.
+///
+/// Most of the way, and set there by eye. The parked caret already says where typing
+/// goes, but it says it in one cell of a pane that can be half the window — this is the
+/// part you read without looking for it, and the pane you are *reading* rather than
+/// typing into is still legible at this depth.
+///
+/// Measured on `MT_SPLIT_TEST=1` captures, mean over the ink rows of the two panes in
+/// sRGB bytes: the focused pane reads 97 throughout, and the unfocused one 82 at 0.34,
+/// 77 at 0.44, 59 at 0.70 and 55 at 0.75. The encoded value moves much less than the
+/// wash behind it — the blend is linear and the drawable is `_srgb`.
+const UNFOCUSED_WASH: f32 = 0.75;
+
+/// How long the wash takes to arrive or leave when the keyboard moves between panes.
+///
+/// The wash is a *state* — which pane you are typing into — and a state that snaps on
+/// reads as a flicker at the edge of vision even when you caused it. 200 ms is long
+/// enough to be seen as one pane handing over to another and short enough that `⌘]` held
+/// down still feels like a key repeat rather than a queue of animations.
+///
+/// It costs about twelve frames per focus change and nothing between them:
+/// `set_pane_focused` declares the animation to the pacer, which holds the pane Active
+/// for the duration — see the note there on why `IDLE_AFTER` covers it today anyway —
+/// and [`Renderer::unfocused_wash`] returns `None` again the moment it lands.
+const FOCUS_FADE_SECONDS: f64 = 0.200;
+
+/// The fade's eased progress, or 1.0 — arrived — when there is nothing in flight.
+///
+/// Ease **in**-out cubic, unlike [`settle_progress`]'s ease-out, and measured rather than
+/// chosen: focus is noticed by the 50 ms model pump and the frame that shows it is timed
+/// by `targetPresentationTimestamp`, which is a frame or so further ahead again, so the
+/// first frame a fade actually draws is already ~70 ms into it. Under ease-out that first
+/// visible step covered 73% of the distance — recorded over two `⌘]` switches at 60 Hz —
+/// which is a jump with a tail, not a fade. Re-recorded on this curve the first step is
+/// 13-22% and the travel takes eight frames of a visible S, because what survives the
+/// latency is the middle of the curve rather than its steepest end.
+fn fade_progress(start: Option<f64>, now: f64) -> f32 {
+    let Some(start) = start else { return 1.0 };
+    let p = ((now - start) / FOCUS_FADE_SECONDS).clamp(0.0, 1.0);
+    crate::motion::ease_in_out_cubic(p) as f32
+}
+
 /// `EFFECTS` §9: how long a rewrapped grid takes to reach its new layout.
 const SETTLE_SECONDS: f64 = 0.420;
 
@@ -1377,6 +1419,16 @@ pub struct Renderer {
     /// otherwise, so a renderer nobody tells anything — every unsplit window — draws
     /// exactly what it drew before this existed.
     pane_focused: bool,
+    /// When the wash started moving toward its new depth, or `None` while it is settled.
+    ///
+    /// `None` on a renderer nobody has told anything, which is what makes an unsplit
+    /// window's first frame cost no wash at all rather than a 200 ms fade out of one it
+    /// never had.
+    focus_fade_start: Option<f64>,
+    /// The wash's depth at the moment focus last changed, so a second `⌘]` mid-fade turns
+    /// around from where the pane actually is instead of snapping to the end it was on
+    /// its way to.
+    focus_fade_from: f32,
     /// Last focus state successfully reported under DECSET 1004. Cleared while the mode
     /// is disabled so enabling it while already focused still emits the required edge.
     reported_focus: Option<bool>,
@@ -1603,6 +1655,8 @@ impl Renderer {
             settings_changed: false,
             cursor_blink: true,
             pane_focused: true,
+            focus_fade_start: None,
+            focus_fade_from: 0.0,
             reported_focus: None,
             reported_color_scheme: None,
             reported_in_band_size: None,
@@ -6802,12 +6856,80 @@ impl Renderer {
         if self.pane_focused == focused {
             return false;
         }
+        // Read before the flip: this is where the wash *is*, which is where the fade has
+        // to start from. Snapping to the depth it was heading for is what makes a held
+        // `⌘]` strobe.
+        self.focus_fade_from = self.wash_alpha(now);
         self.pane_focused = focused;
+        // `EFFECTS` §11: under Reduce Motion the cue arrives whole. It carries
+        // information — which pane takes the keys — so it is never dropped, only the
+        // travel is.
+        self.focus_fade_start = self.motion_enabled.then_some(now);
         // `wake_once` rather than `note_activity`: the pane that just lost focus is
         // typically the one about to sit in `Suspended`, which `note_activity` does not
         // buy a frame out of.
         self.pacer.wake_once(now);
+        // And `wake_once` buys one frame, which is one of the twelve the fade needs.
+        // `note_animation` is what holds the pane Active for the rest of them.
+        //
+        // Belt and braces today: `wake_once` also sets `last_activity`, and the pacer
+        // stays Active for `IDLE_AFTER` = 400 ms after that, which already covers a
+        // 200 ms fade. This is the declaration that keeps the fade whole if either
+        // constant moves — the length of an animation is not the idle timeout's job to
+        // know.
+        if self.motion_enabled {
+            self.pacer.note_animation(now, FOCUS_FADE_SECONDS);
+        }
         true
+    }
+
+    /// How deep the wash is right now: [`UNFOCUSED_WASH`] on a settled unfocused pane,
+    /// `0.0` on a settled focused one, and the eased point between them while the
+    /// keyboard is changing hands.
+    fn wash_alpha(&self, now: f64) -> f32 {
+        let target = if self.pane_focused {
+            0.0
+        } else {
+            UNFOCUSED_WASH
+        };
+        let p = fade_progress(self.focus_fade_start, now);
+        self.focus_fade_from + (target - self.focus_fade_from) * p
+    }
+
+    /// The wash an unfocused split wears, or `None` once a focused pane has finished
+    /// fading out of one.
+    ///
+    /// One quad the size of the pane, in the pane's **own** background: the content is
+    /// mixed toward the colour it already sits on, so nothing shifts hue and a light
+    /// theme is lightened rather than blackened. Both a flat theme and a material land
+    /// in the drawable premultiplied by `window_opacity`, so the fill is premultiplied
+    /// the same way — otherwise a translucent window would have opaque background mixed
+    /// into it and the unfocused pane would come out *brighter*.
+    ///
+    /// The alpha the fill carries never reaches the drawable: `Blend::KeepAlpha` keeps
+    /// the destination's, which is what stops a translucent window's unfocused pane from
+    /// turning solid.
+    fn unfocused_wash(&self, viewport: [f32; 2], now: f64) -> Option<CursorQuad> {
+        // Depth, not focus: the pane that just *took* the keyboard still owes 200 ms of
+        // fading out, and both panes stop paying for the pass the moment it lands. A
+        // settled focused pane reaches exactly 0.0 — `from + (0 - from) * 1.0` — so this
+        // needs no epsilon.
+        let alpha = self.wash_alpha(now);
+        if alpha <= 0.0 {
+            return None;
+        }
+        let bg = self.clear_srgb;
+        let a = self.window_opacity as f32;
+        Some(CursorQuad {
+            origin: [0.0, 0.0],
+            size: viewport,
+            color: [
+                srgb_to_linear(bg[0]) as f32 * a,
+                srgb_to_linear(bg[1]) as f32 * a,
+                srgb_to_linear(bg[2]) as f32 * a,
+                alpha,
+            ],
+        })
     }
 
     /// The chrome the current session state calls for.
@@ -7105,6 +7227,13 @@ impl Renderer {
             draw_calls += self
                 .text
                 .encode_top_ui_text(&enc, slot, self.top.glyphs.len(), &ui);
+        }
+        // Last of all, and only in a split: the pane that does not hold the keyboard
+        // wears a wash of its own background over everything above — grid, chrome and
+        // any open panel alike. After the scissor is back to the full target, or the
+        // header and status bands would stay bright over a dimmed feed.
+        if let Some(wash) = self.unfocused_wash(uniforms.viewport, now) {
+            draw_calls += self.text.encode_wash(&enc, wash, uniforms.viewport);
         }
         enc.endEncoding();
 
@@ -9204,6 +9333,153 @@ mod tests {
         assert_eq!(
             cursor_colour(&renderer.theme, renderer.caret_is_parked()),
             renderer.theme.accent
+        );
+    }
+
+    /// The other half of the same cue: the pane that is not being typed into wears a
+    /// wash of its own background, and the focused one encodes nothing at all.
+    ///
+    /// The assertion that matters is the colour, not the presence. The wash is mixed
+    /// into a drawable whose background is already premultiplied by `window_opacity`, so
+    /// the fill has to be too — a fill built from the raw theme colour would *lighten* a
+    /// translucent window's unfocused pane instead of muting it, and would still look
+    /// right in every opaque screenshot. `clear_color_rgba` is where that premultiply
+    /// lives for the flat path, so the two are compared directly.
+    #[test]
+    fn an_unfocused_pane_washes_itself_in_its_own_background() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let viewport = renderer.uniforms().viewport;
+        assert!(
+            renderer.unfocused_wash(viewport, 0.0).is_none(),
+            "the pane holding the keyboard encoded a wash over itself"
+        );
+
+        for opacity in [1.0, 0.8] {
+            renderer.window_opacity = opacity;
+            renderer.pane_focused = false;
+            // Flipped by hand, so `focus_fade_start` stays `None` and the wash is read
+            // at the depth it settles to rather than partway into a fade.
+            let wash = renderer
+                .unfocused_wash(viewport, 0.0)
+                .expect("an unfocused pane draws the wash");
+            assert_eq!(wash.origin, [0.0, 0.0]);
+            assert_eq!(wash.size, viewport, "the wash has to cover the whole pane");
+            assert_eq!(
+                wash.color[3], UNFOCUSED_WASH,
+                "the wash's own alpha is the mix, not the window's"
+            );
+            let clear = renderer.clear_color_rgba();
+            for i in 0..3 {
+                assert!(
+                    (wash.color[i] as f64 - clear[i]).abs() < 1e-6,
+                    "at opacity {opacity} channel {i} washed toward {} and the drawable \
+                     already holds {}",
+                    wash.color[i],
+                    clear[i]
+                );
+            }
+        }
+    }
+
+    /// The wash travels rather than snapping, and it stops costing anything the moment
+    /// it arrives.
+    ///
+    /// Three properties, and the third is the one that makes the fade affordable: a pane
+    /// that has finished fading *back* to focus encodes nothing at all again, so the
+    /// steady state of every window in the world is untouched by the animation existing.
+    #[test]
+    fn the_wash_fades_between_the_two_depths_and_then_costs_nothing() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let viewport = renderer.uniforms().viewport;
+
+        assert!(renderer.set_pane_focused(false, 1.0));
+        assert!(
+            renderer.wash_alpha(1.0) < 0.01,
+            "the wash was already there on the frame focus left: {}",
+            renderer.wash_alpha(1.0)
+        );
+        let middle = renderer.wash_alpha(1.0 + FOCUS_FADE_SECONDS / 2.0);
+        assert!(
+            middle > 0.0 && middle < UNFOCUSED_WASH,
+            "half way through the fade the wash was at {middle}, not between the depths"
+        );
+        assert_eq!(
+            renderer.wash_alpha(1.0 + FOCUS_FADE_SECONDS),
+            UNFOCUSED_WASH,
+            "the fade did not arrive at the full depth"
+        );
+        // The frames it needs. This asserts the outcome and not the route to it: with
+        // `IDLE_AFTER` at 400 ms the pane would stay Active through a 200 ms fade on
+        // `wake_once` alone, so removing `note_animation` does not turn this red — which
+        // is exactly why `set_pane_focused` declares the animation rather than leaning on
+        // the idle timeout being the longer of the two.
+        assert_eq!(
+            renderer.pacer.cadence(1.0 + FOCUS_FADE_SECONDS / 2.0),
+            crate::cadence::Cadence::Active,
+            "the pacer let the pane sleep in the middle of the fade"
+        );
+
+        // Turning around mid-fade starts from where the wash actually is, not from the
+        // depth it was on its way to — a held `⌘]` strobes otherwise.
+        let turn = 1.0 + FOCUS_FADE_SECONDS / 2.0;
+        assert!(renderer.set_pane_focused(true, turn));
+        assert!(
+            (renderer.wash_alpha(turn) - middle).abs() < 1e-6,
+            "the turn jumped from {middle} to {}",
+            renderer.wash_alpha(turn)
+        );
+        assert!(
+            renderer.unfocused_wash(viewport, turn).is_some(),
+            "the pane that just took the keyboard has to fade out of its wash, not drop it"
+        );
+
+        let settled = turn + FOCUS_FADE_SECONDS;
+        assert_eq!(renderer.wash_alpha(settled), 0.0);
+        assert!(
+            renderer.unfocused_wash(viewport, settled).is_none(),
+            "a focused pane went on paying for the wash pass after the fade landed"
+        );
+    }
+
+    /// `EFFECTS` §11: Reduce Motion keeps the cue and drops the travel. The wash says
+    /// which pane takes the keys, which is information, so it arrives whole on the frame
+    /// `wake_once` already bought — and arms no fade for the frames after it.
+    #[test]
+    fn reduce_motion_gives_the_wash_whole_and_arms_no_fade() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.motion_enabled = false;
+        assert!(renderer.set_pane_focused(false, 1.0));
+        assert_eq!(
+            renderer.wash_alpha(1.0),
+            UNFOCUSED_WASH,
+            "Reduce Motion still animated the wash in"
+        );
+        assert!(
+            renderer.focus_fade_start.is_none(),
+            "Reduce Motion armed a fade for frames nobody would draw differently"
         );
     }
 

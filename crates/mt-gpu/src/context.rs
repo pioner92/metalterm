@@ -51,6 +51,9 @@ pub struct Pipelines {
     pub gutter: Pipeline,
     pub glyph: Pipeline,
     pub cursor: Pipeline,
+    /// The unfocused split's wash: the same quad shader as the caret, on the one blend
+    /// that leaves the drawable's alpha alone (`Blend::KeepAlpha`).
+    pub dim: Pipeline,
     pub decay: Pipeline,
     /// Element labels, keycaps and captions. Same atlas, explicit pen.
     pub ui_text: Pipeline,
@@ -87,6 +90,13 @@ impl Pipelines {
             )?,
             glyph: gpu.pipeline("cell.glyph", "cell_vertex", "cell_fragment", format, true)?,
             cursor: gpu.pipeline("quad", "quad_vertex", "quad_fragment", format, true)?,
+            dim: gpu.pipeline_blend(
+                "quad.dim",
+                "quad_vertex",
+                "quad_fragment",
+                format,
+                crate::gpu::Blend::KeepAlpha,
+            )?,
             decay: gpu.pipeline(
                 "decay",
                 "decay_vertex",
