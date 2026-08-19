@@ -24,10 +24,11 @@ use super::screen::Stub;
 
 use super::palette::{Palette, fonts};
 use super::{
-    CARET_W, CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, SLIDER_KNOB,
-    SLIDER_TRACK, SLIDER_VALUE_GAP, SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W, TEXT_H,
-    TEXT_PAD_X, TEXT_RADIUS, TEXT_W, TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W,
-    draw_text, read, sc, text_width, write,
+    CARET_W, CHIP_GAP, CHIP_H, CHIP_PAD_X, CHIP_RADIUS, LABEL_GAP, LABEL_STACK_GAP, PICKER_GAP,
+    PICKER_NOTE_H, PICKER_ROW_H, PICKER_VISIBLE_ROWS, SLIDER_KNOB, SLIDER_TRACK, SLIDER_VALUE_GAP,
+    SLIDER_W, STEPPER_BUTTON, STEPPER_GAP, STEPPER_VALUE_W, TEXT_H, TEXT_PAD_X, TEXT_RADIUS, TEXT_W,
+    TOGGLE_H, TOGGLE_INSET, TOGGLE_KNOB, TOGGLE_RADIUS, TOGGLE_W, draw_text, read, sc, text_width,
+    write,
 };
 use crate::view::guard;
 
@@ -95,6 +96,24 @@ pub struct RowIvars {
     /// the slider, and a drag that began on the value box must not move a slider on the
     /// same row — nor may a drag that began on the track start selecting text.
     text_dragging: Cell<bool>,
+    /// `Control::Picker` only (`R9g-02`): whether the search list is showing.
+    ///
+    /// Moves with `editing`, but is not the same thing — `editing` says "this box has a
+    /// draft", `picker_open` says "and the list under it is up". Both go down together
+    /// on commit and on dismissal.
+    picker_open: Cell<bool>,
+    /// Which row of the **filtered** list is highlighted, if any. `None` until an arrow
+    /// key moves it — a click commits the row under the pointer and needs no highlight.
+    picker_selected: Cell<Option<usize>>,
+    /// First filtered row drawn. `PICKER_VISIBLE_ROWS` show at once and this is the
+    /// window's top edge over a longer list, so a machine with 200 fonts draws six rows
+    /// (§1.11) rather than 200.
+    picker_scroll: Cell<usize>,
+    /// The resolved-face note's memo: `(what was read, what it resolved to)`, empty
+    /// string standing in for "resolves to itself, nothing to show" so the cache never
+    /// nests an `Option` inside the `Option` the borrow already is. Keyed on the stored
+    /// text, so a redraw the value did not cause (a theme change) costs no `CTFont`.
+    resolved_cache: RefCell<Option<(String, String)>>,
 }
 
 define_class!(
@@ -121,6 +140,17 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             guard("row mouseDown:", || {
+                // Any click on any row resigns whatever *other* row currently holds
+                // focus, the same way `SettingsDocument::mouseDown:` does for a click on
+                // empty background — a chip clicked while a picker is open on the row
+                // above it must close that picker too, not only a click that misses
+                // every row (`R9g-02`, the owner's second finding). Harmless when this
+                // row does not itself accept first responder (every control but `Text`
+                // and `Picker`): the old responder still resigns; this one just does not
+                // become the new one, and `hit` below does not need it to.
+                if let Some(window) = self.window() {
+                    window.makeFirstResponder(Some(self));
+                }
                 let point = self.convertPoint_fromView(event.locationInWindow(), None);
                 // `R9h-05`: the two facts a text press needs and a click on anything else
                 // has no use for — shift extends the selection, and the second click of a
@@ -186,11 +216,23 @@ define_class!(
         /// Losing focus commits, the way clicking away from any other control here leaves
         /// its value where the gesture put it. Escape is the only way to discard a draft,
         /// and it is handled in `keyDown:` before this runs.
+        ///
+        /// **A picker is the exception, and it has to be**: its draft is a *search query*,
+        /// not a value, and it starts empty. Committing it on blur would write that empty
+        /// query over the family the user has set — a click anywhere outside the list
+        /// would silently reset the font. So a picker cancels instead: the list closes and
+        /// the previous choice stands, which is the owner's stated behaviour.
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
             guard("row resignFirstResponder", || {
-                self.commit_draft();
-                self.ivars().editing.set(false);
+                if self.is_picker() {
+                    self.ivars().editing.set(false);
+                    *self.ivars().draft.borrow_mut() = Line::new(String::new());
+                    self.close_picker();
+                } else {
+                    self.commit_draft();
+                    self.ivars().editing.set(false);
+                }
                 self.setNeedsDisplay(true);
                 true
             })
@@ -224,6 +266,11 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), keyDown: event] };
             }
         }
+
+        // No `scrollWheel:` here: the list this row opens is drawn by `RootView`'s
+        // overlay (`chrome::PickerOverlayView`), a sibling of the scroll view rather
+        // than content inside this row, so a wheel event over the list never reaches
+        // `RowView` at all — it lands on the overlay directly.
     }
 );
 
@@ -243,6 +290,10 @@ impl RowView {
             text_scroll: Cell::new(0.0),
             text_box: Cell::new(None),
             text_dragging: Cell::new(false),
+            picker_open: Cell::new(false),
+            picker_selected: Cell::new(None),
+            picker_scroll: Cell::new(0),
+            resolved_cache: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this
@@ -312,12 +363,13 @@ impl RowView {
                     .sum();
                 (total - sc(CHIP_GAP)).max(0.0).min(width)
             }
-            Control::Text => sc(TEXT_W),
+            Control::Text | Control::Picker => sc(TEXT_W),
             Control::Cards => 0.0,
         }
     }
 
-    /// This row's height at a given width — chips wrap, so it is not a constant.
+    /// This row's height at a given width — chips wrap and a picker can be open, so it
+    /// is not a constant.
     pub(crate) fn height_for(&self, width: f64) -> f64 {
         // `min-height:30px` plus the two stacked label lines, whichever is taller.
         let base = sc(super::ROW_H)
@@ -325,12 +377,31 @@ impl RowView {
         let Some(field) = self.wired() else {
             return base;
         };
-        if control_of(field) != Control::Chips {
-            return base;
+        match control_of(field) {
+            Control::Chips => {
+                let (_, avail) = self.control_box(width);
+                let lines = self.chip_lines(avail.max(1.0)).len() as f64;
+                base + (lines - 1.0).max(0.0) * (sc(CHIP_H) + sc(CHIP_GAP))
+            }
+            Control::Picker => base + self.picker_extra_height(),
+            _ => base,
         }
-        let (_, avail) = self.control_box(width);
-        let lines = self.chip_lines(avail.max(1.0)).len() as f64;
-        base + (lines - 1.0).max(0.0) * (sc(CHIP_H) + sc(CHIP_GAP))
+    }
+
+    /// What `Control::Picker` adds to the closed row's base height: the resolved-face
+    /// note's one line, or the open list's visible rows — never both, because the note
+    /// only draws while not editing and the list only draws while editing (`draw_picker`).
+    /// What `Control::Picker` adds to the closed row's base height. Just the
+    /// resolved-face note's one line, or nothing — the open list floats in a
+    /// `RootView`-owned overlay now (§ rework below `draw_picker`), not in this row, so
+    /// opening it or narrowing it by typing never moves anything below this row. The
+    /// first cut grew this row's own height for the list, and the owner reported the
+    /// whole document shifting under it while testing — this is the fix.
+    fn picker_extra_height(&self) -> f64 {
+        if !self.ivars().editing.get() && self.resolved_face_note(&self.stored_text()).is_some() {
+            return sc(PICKER_NOTE_H);
+        }
+        0.0
     }
 
     /// How many chips fit on each line. Never an empty line: a chip wider than the run
@@ -443,6 +514,11 @@ impl RowView {
             Control::Slider => self.draw_slider(x, centre, avail),
             Control::Stepper => self.draw_stepper(x, centre, avail),
             Control::Text => self.draw_text_field(x, centre, avail),
+            // Not `centre`: like `draw_chips`, this control can be taller than the base
+            // row (the note line, or the open list), and `centre` is the *whole* row's
+            // middle — drawing the closed box against it would slide the box down as
+            // the list grows. `draw_picker` anchors its own box from the top instead.
+            Control::Picker => self.draw_picker(x, avail),
             Control::Cards => {}
         }
     }
@@ -874,9 +950,24 @@ impl RowView {
     // draws its own controls. What it deliberately does not have is **selection, undo and
     // word motion** — written down here so the next session widens it knowingly rather
     // than finding the gap by using it.
+    //
+    // `Control::Picker` (`R9g-02`) is everything below plus a **native `NSMenu`** hung
+    // off the chevron: `is_text`, `editing`, `draft` and every method in this section are
+    // shared rather than duplicated, so the typed half is literally the same code path
+    // and `R9b-05`'s free-text entry cannot regress. The list half owns no state at all
+    // — see `open_font_menu` next to `draw_picker`.
 
+    /// True for `Control::Text` **and** `Control::Picker` — every row with a draft. The
+    /// picker is the text row plus a list, not a second input path (`R9g-02`): widening
+    /// this one predicate is what keeps focus, paste, `⌘⇧R` and Escape working for it
+    /// without duplicating any of them.
     fn is_text(&self) -> bool {
-        self.wired().is_some_and(|f| control_of(f) == Control::Text)
+        self.wired()
+            .is_some_and(|f| matches!(control_of(f), Control::Text | Control::Picker))
+    }
+
+    fn is_picker(&self) -> bool {
+        self.wired().is_some_and(|f| control_of(f) == Control::Picker)
     }
 
     /// The value as the file holds it, which is empty until the user names one.
@@ -888,9 +979,27 @@ impl RowView {
 
     fn begin_editing(&self) {
         let ivars = self.ivars();
-        let text = self.stored_text();
+        // A picker opens as a **search box**, not as the value: the draft starts empty
+        // so the list shows everything and the first keystroke filters rather than
+        // appending to a name already in the box. The stored value is not lost — it is
+        // what the box falls back to displaying if the list is dismissed without a
+        // choice (`cancel_editing`), which is the owner's stated behaviour.
+        let text = if self.is_picker() {
+            String::new()
+        } else {
+            self.stored_text()
+        };
         *ivars.draft.borrow_mut() = Line::new(text);
         ivars.editing.set(true);
+        if self.is_picker() {
+            ivars.picker_open.set(true);
+            ivars.picker_selected.set(None);
+            ivars.picker_scroll.set(0);
+            // The resolved-face note is gated on `!editing`, so taking focus can change
+            // this row's own height by one line.
+            self.relayout_document();
+            self.show_picker_list();
+        }
         self.setNeedsDisplay(true);
     }
 
@@ -913,12 +1022,67 @@ impl RowView {
     /// Ends the edit without writing. This is what makes `Escape` mean "throw away what I
     /// typed" on a focused field and "close the window" everywhere else on this screen —
     /// the row consumes it, so `RootView`'s own Escape never sees it.
+    ///
+    /// For a picker this is also what a click outside the list does: the list closes and
+    /// the family that was set stays set. The draft is emptied rather than written, so
+    /// the box goes back to drawing the stored value.
     fn cancel_editing(&self) {
         let ivars = self.ivars();
         ivars.editing.set(false);
         *ivars.draft.borrow_mut() = Line::new(String::new());
+        self.close_picker();
         self.setNeedsDisplay(true);
         self.hand_focus_back();
+    }
+
+    /// Closes the search list and forgets where it was scrolled to. A no-op on every
+    /// other control, since `picker_open` is only ever set for a picker.
+    fn close_picker(&self) {
+        let ivars = self.ivars();
+        if !ivars.picker_open.get() {
+            return;
+        }
+        ivars.picker_open.set(false);
+        ivars.picker_selected.set(None);
+        ivars.picker_scroll.set(0);
+        // The resolved-face note can come back now that editing has ended.
+        self.relayout_document();
+        super::with_root(|root| root.hide_picker());
+    }
+
+    /// Shows the list, or re-syncs it after a keystroke, an arrow or a scroll notch.
+    ///
+    /// The list is drawn by a `RootView`-owned sibling of the scroll view rather than
+    /// inside this row, so opening it moves nothing in the document (the owner's first
+    /// finding — an inline list "двигает весь layout, а не как drop down"). While it is
+    /// up the document refuses to scroll (`SettingsDocument::scrollWheel:`), which is
+    /// what keeps the list attached to its row without re-anchoring it on every frame.
+    fn show_picker_list(&self) {
+        let rows = self
+            .picker_matches()
+            .len()
+            .min(PICKER_VISIBLE_ROWS)
+            .max(1);
+        let box_y = (sc(super::ROW_H) - sc(TEXT_H)) / 2.0;
+        let (x, width) = self.control_box(self.bounds().size.width);
+        let below_box = NSRect::new(
+            NSPoint::new(x, box_y + sc(TEXT_H) + sc(PICKER_GAP)),
+            NSSize::new(width.max(sc(TEXT_H)), rows as f64 * sc(PICKER_ROW_H)),
+        );
+        super::with_root(|root| {
+            let anchor = unsafe { self.convertRect_toView(below_box, Some(root)) };
+            root.show_picker(self, anchor);
+        });
+    }
+
+    /// Marks the settings document — this row's superview — as needing a new layout
+    /// pass, which is what re-measures `height_for` and reflows every row below this
+    /// one. `SettingsDocument` already relies on exactly this call from inside itself
+    /// (`show`, `retheme`); a row that needs the same thing just reaches one view up.
+    fn relayout_document(&self) {
+        if let Some(superview) = unsafe { self.superview() } {
+            superview.setNeedsLayout(true);
+        }
     }
 
     /// Gives the keyboard back to the window's root view, which is where `⌘⇧R` and Escape
@@ -997,6 +1161,33 @@ impl RowView {
         match first {
             // `\u{3}` is the numeric keypad's Enter.
             '\r' | '\n' | '\u{3}' => {
+                if self.is_picker() {
+                    // A highlighted row wins; failing that, the single remaining match,
+                    // because narrowing to one and pressing Return is the whole gesture.
+                    // Failing *that*, the typed text goes through as free text — which is
+                    // what keeps a family this machine does not have committable at all
+                    // and stops `R9b-05`'s fallback from becoming unreachable.
+                    let matches = self.picker_matches();
+                    let chosen = self
+                        .ivars()
+                        .picker_selected
+                        .get()
+                        .and_then(|index| matches.get(index))
+                        .or(if matches.len() == 1 { matches.first() } else { None })
+                        .cloned();
+                    match chosen {
+                        Some(name) => self.commit_picker_value(&name),
+                        None => {
+                            let typed = self.ivars().draft.borrow().text().to_string();
+                            if !typed.trim().is_empty() {
+                                self.commit_picker_value(&typed);
+                            } else {
+                                self.cancel_editing();
+                            }
+                        }
+                    }
+                    return true;
+                }
                 self.commit_draft();
                 self.ivars().editing.set(false);
                 self.setNeedsDisplay(true);
@@ -1005,6 +1196,14 @@ impl RowView {
             }
             '\u{1b}' => {
                 self.cancel_editing();
+                true
+            }
+            '\u{f700}' if self.is_picker() && self.ivars().picker_open.get() => {
+                self.move_picker_selection(-1);
+                true
+            }
+            '\u{f701}' if self.is_picker() && self.ivars().picker_open.get() => {
+                self.move_picker_selection(1);
                 true
             }
             '\u{7f}' | '\u{8}' => {
@@ -1055,6 +1254,15 @@ impl RowView {
     /// [`edit::Line`](super::edit::Line)'s — this is only the part that has a view in it.
     fn edit_draft(&self, f: impl FnOnce(&mut Line)) {
         f(&mut self.ivars().draft.borrow_mut());
+        // A keystroke in the search box changes what matches, so the list's height and
+        // contents both move. The highlight is dropped rather than kept: the row it
+        // pointed at is not necessarily in the narrowed list any more, and holding an
+        // index across a filter change is how a picker commits the wrong family.
+        if self.is_picker() && self.ivars().picker_open.get() {
+            self.ivars().picker_selected.set(None);
+            self.ivars().picker_scroll.set(0);
+            self.show_picker_list();
+        }
         self.setNeedsDisplay(true);
     }
 
@@ -1068,6 +1276,107 @@ impl RowView {
                 draft.insert(&text);
             });
         }
+    }
+
+    /// The families the search box currently matches — everything while it is empty,
+    /// which is the state the list opens in.
+    ///
+    /// Recomputed rather than cached, the same choice `chip_lines` makes for Chips: one
+    /// substring pass over a few dozen names, run on a keystroke or a draw this row had
+    /// already scheduled, never per frame.
+    pub(crate) fn picker_matches(&self) -> Vec<String> {
+        let families = super::monospace_families();
+        let query = self.ivars().draft.borrow().text().to_string();
+        mt_atlas::font::filter_families(&families, &query)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Which filtered row the arrows have highlighted, for the list to draw.
+    pub(crate) fn picker_selected(&self) -> Option<usize> {
+        self.ivars().picker_selected.get()
+    }
+
+    /// The first filtered row the list should draw, clamped here against the **current**
+    /// match count and written back. One place does the clamp, so a filter that just
+    /// narrowed past the old scroll position corrects itself the next time anything
+    /// asks rather than every caller having to remember.
+    pub(crate) fn picker_scroll(&self) -> usize {
+        let max_scroll = self
+            .picker_matches()
+            .len()
+            .saturating_sub(PICKER_VISIBLE_ROWS);
+        let scroll = self.ivars().picker_scroll.get().min(max_scroll);
+        self.ivars().picker_scroll.set(scroll);
+        scroll
+    }
+
+    /// A family chosen from the list — by click, or by Return on a highlighted row.
+    ///
+    /// Writes through the **same** `Field::FontFamily` path typed text does (`Apply::Live`
+    /// → `regrid_font`), never a second commit route. The box then shows the chosen name,
+    /// because the draft is dropped and the stored value is what it draws when idle.
+    pub(crate) fn commit_picker_value(&self, name: &str) {
+        let Some(field) = self.wired() else { return };
+        write(field, &Value::Text(name.to_string()));
+        self.ivars().editing.set(false);
+        *self.ivars().draft.borrow_mut() = Line::new(String::new());
+        self.close_picker();
+        self.changed();
+        self.hand_focus_back();
+    }
+
+    /// One arrow key: moves the highlight through the filtered list, wrapping at both
+    /// ends, and scrolls only as far as it must to keep the highlight visible.
+    fn move_picker_selection(&self, delta: isize) {
+        let ivars = self.ivars();
+        let matches = self.picker_matches();
+        if matches.is_empty() {
+            ivars.picker_selected.set(None);
+            self.show_picker_list();
+            return;
+        }
+        let len = matches.len() as isize;
+        let next = match ivars.picker_selected.get() {
+            Some(current) => (current as isize + delta).rem_euclid(len),
+            None if delta >= 0 => 0,
+            None => len - 1,
+        } as usize;
+        ivars.picker_selected.set(Some(next));
+        let scroll = ivars.picker_scroll.get();
+        if next < scroll {
+            ivars.picker_scroll.set(next);
+        } else if next >= scroll + PICKER_VISIBLE_ROWS {
+            ivars.picker_scroll.set(next + 1 - PICKER_VISIBLE_ROWS);
+        }
+        self.show_picker_list();
+    }
+
+    /// One scroll notch over the list: moves the visible window without moving the
+    /// highlight. A wheel gesture is "let me look further down"; only an arrow key means
+    /// "and this is the one". `picker_scroll` clamps the upper end, so an over-scroll
+    /// settles at the last row instead of needing a bound here.
+    pub(crate) fn nudge_picker_scroll(&self, delta: isize) {
+        let ivars = self.ivars();
+        let scroll = ivars.picker_scroll.get() as isize;
+        ivars.picker_scroll.set((scroll + delta).max(0) as usize);
+        self.show_picker_list();
+    }
+
+    /// The resolved-face note for `text` (the stored value, never the draft): `None`
+    /// when there is nothing to say, cached so a redraw the value did not cause — a
+    /// theme change repaints every row — does not reopen a `CTFont`.
+    fn resolved_face_note(&self, text: &str) -> Option<String> {
+        let mut cache = self.ivars().resolved_cache.borrow_mut();
+        if let Some((cached_input, cached_result)) = cache.as_ref()
+            && cached_input == text
+        {
+            return (!cached_result.is_empty()).then(|| cached_result.clone());
+        }
+        let result = mt_atlas::font::resolved_family_if_different(text);
+        *cache = Some((text.to_string(), result.clone().unwrap_or_default()));
+        result
     }
 
     /// A pill, the value or the placeholder it stands in for, and a caret when the row has
@@ -1195,6 +1504,122 @@ impl RowView {
         ivars.text_box.set(Some(rect));
     }
 
+    /// `Control::Picker` (`R9g-02`): the same box `draw_text_field` draws — current
+    /// value, or the draft while editing — plus a chevron, a resolved-face note when the
+    /// stored name does not resolve to itself, and (while open) the filtered list under
+    /// it. Anchored from the row's own fixed base height rather than `centre`, the same
+    /// reason `draw_chips` does not take one: this control can be taller than the row.
+    fn draw_picker(&self, x: f64, width: f64) {
+        let Some(field) = self.wired() else { return };
+        let ivars = self.ivars();
+        let editing = ivars.editing.get();
+        let palette = ivars.palette.borrow();
+        let font = fonts::body(fonts::VALUE_PT);
+
+        let box_y = (sc(super::ROW_H) - sc(TEXT_H)) / 2.0;
+        let stored = read(field);
+        let shown = if editing {
+            ivars.draft.borrow().text().to_string()
+        } else {
+            stored.as_text().unwrap_or_default().to_string()
+        };
+        // Three states, and the middle one is what makes this a search box rather than a
+        // text field: idle shows the family in force; **open with nothing typed shows
+        // `Search`**, dim, because the draft is cleared on open so the whole list is
+        // offered; open with something typed shows the query.
+        let placeholder = shown.is_empty();
+        let text = if !placeholder {
+            shown
+        } else if editing {
+            String::from("Search")
+        } else {
+            format_value(field, &stored)
+        };
+
+        let rect = NSRect::new(
+            NSPoint::new(x, box_y),
+            NSSize::new(width.max(sc(TEXT_H)), sc(TEXT_H)),
+        );
+        let path = unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                rect,
+                sc(TEXT_RADIUS),
+                sc(TEXT_RADIUS),
+            )
+        };
+        if editing {
+            Palette::wash(&palette.accent, 0.10).setFill();
+        } else {
+            palette.tier(0.06).setFill();
+        }
+        path.fill();
+        if editing {
+            palette.accent.setStroke();
+            path.setLineWidth(1.0);
+            path.stroke();
+        }
+
+        // The chevron: this box opens a list, which a plain text field does not, and
+        // the one glyph is the whole affordance for that difference.
+        let chevron_w = text_width("\u{25be}", &font, &palette.fg);
+        let inner = NSRect::new(
+            NSPoint::new(rect.origin.x + sc(TEXT_PAD_X), rect.origin.y),
+            NSSize::new(
+                (rect.size.width - 2.0 * sc(TEXT_PAD_X) - chevron_w - 4.0).max(1.0),
+                rect.size.height,
+            ),
+        );
+        let ink = if placeholder {
+            palette.tier(0.38)
+        } else {
+            palette.tier(0.92)
+        };
+        NSGraphicsContext::currentContext().inspect(|ctx| ctx.saveGraphicsState());
+        NSBezierPath::bezierPathWithRect(inner).addClip();
+        let text_y = box_y + (sc(TEXT_H) - fonts::VALUE_PT) / 2.0 - 2.0;
+        draw_text(&text, NSPoint::new(inner.origin.x, text_y), &font, &ink);
+        if editing {
+            // Measured against the draft, never against `text`: while the box reads
+            // `Search` the draft is empty, so the caret belongs at the left edge rather
+            // than after a word the user did not type.
+            let draft = ivars.draft.borrow().text().to_string();
+            let caret = ivars.draft.borrow().caret().min(draft.len());
+            let caret_x = text_width(&draft[..caret], &font, &palette.fg);
+            palette.accent.setFill();
+            NSBezierPath::fillRect(NSRect::new(
+                NSPoint::new(inner.origin.x + caret_x, rect.origin.y + 3.0),
+                NSSize::new(sc(CARET_W), (rect.size.height - 6.0).max(1.0)),
+            ));
+        }
+        NSGraphicsContext::currentContext().inspect(|ctx| ctx.restoreGraphicsState());
+        draw_text(
+            "\u{25be}",
+            NSPoint::new(rect.origin.x + rect.size.width - sc(TEXT_PAD_X) - chevron_w, text_y),
+            &font,
+            &palette.tier(0.38),
+        );
+        ivars.text_box.set(Some(rect));
+
+        // The resolved-face note: only in the closed state, and only when there is
+        // something to say — a name that already names the resolved family draws
+        // nothing here, which is what keeps the common case quiet.
+        if !editing && !placeholder {
+            drop(palette);
+            if let Some(resolved) = self.resolved_face_note(&text) {
+                let palette = ivars.palette.borrow();
+                let note_font = fonts::body(fonts::SUBLABEL_PT);
+                draw_text(
+                    &format!("\u{2192} {resolved}"),
+                    NSPoint::new(rect.origin.x, box_y + sc(TEXT_H) + 2.0),
+                    &note_font,
+                    &palette.tier(0.42),
+                );
+            }
+        } else {
+            drop(palette);
+        }
+    }
+
     /// A press inside the box takes focus and starts one of three gestures (`R9h-05`).
     ///
     /// Plain press: caret, no selection, and the drag that may follow extends from here.
@@ -1289,7 +1714,18 @@ impl RowView {
             && inside(&rect)
         {
             if commit {
-                self.focus_text(point.x, rect, press);
+                // A picker's box is one target, not two: clicking anywhere in it opens
+                // the search list — which is the owner's stated behaviour ("при клике
+                // открывается список и становится инпут пустым"). `focus_text` would
+                // place a caret in a draft that `begin_editing` has just emptied, so it
+                // is skipped; taking focus is what opens the list.
+                if self.is_picker() {
+                    if let Some(window) = self.window() {
+                        window.makeFirstResponder(Some(self));
+                    }
+                } else {
+                    self.focus_text(point.x, rect, press);
+                }
             }
             return true;
         }

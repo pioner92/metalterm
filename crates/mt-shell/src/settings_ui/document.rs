@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSView};
+use objc2_app_kit::{NSBezierPath, NSEvent, NSView};
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
 use super::cards::CardsView;
@@ -79,6 +79,38 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             guard("document drawRect:", || self.draw());
+        }
+
+        /// A click that reaches the document itself missed every row — AppKit's normal
+        /// hit-testing already sent it to a row's own `mouseDown:` when there was one to
+        /// hit. Taking first responder here is what makes a click on empty background
+        /// commit a focused text row and close an open picker, the same way clicking
+        /// away from any other field does (`R9g-02`: reported by the owner testing the
+        /// picker directly — a list that only Escape or Enter could close).
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            guard("document mouseDown:", || {
+                if let Some(window) = self.window() {
+                    window.makeFirstResponder(Some(self));
+                }
+            });
+        }
+
+        /// The document does not scroll while a search list is open (`R9g-02`, the
+        /// owner's rule). Swallowing the event here rather than letting it reach the
+        /// clip view is what keeps the floating list attached to its row: the list is
+        /// positioned once, from the row's frame, and a document that cannot move under
+        /// it cannot drag it off. Every other moment this forwards untouched.
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let blocked = guard("document scrollWheel:", || {
+                let mut open = false;
+                super::with_root(|root| open = root.picker_is_open());
+                open
+            });
+            if !blocked {
+                let _: () = unsafe { msg_send![super(self), scrollWheel: event] };
+            }
         }
     }
 );

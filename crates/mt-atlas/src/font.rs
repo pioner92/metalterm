@@ -36,6 +36,97 @@ pub fn preferred_chain(preferred: Option<&str>) -> Vec<&str> {
     chain
 }
 
+/// Installed monospace, non-colour font families, for the settings picker (`R9g-02`).
+///
+/// This lists what CoreText reports as **installed** — `FALLBACK_CHAIN` does not appear
+/// here unless the machine happens to have it, because the chain is the fallback a
+/// missing choice falls through to, not a menu of choices. A family is offered only if
+/// CoreText's own `kCTFontMonoSpaceTrait` says so on its resolved face — the same
+/// trait-read shape as [`Font::is_colour`], not a name heuristic — and colour/symbol
+/// faces (Apple Color Emoji) are dropped by the same trait read: a picker that offered
+/// a colour face as the grid font would be a bug report, not a choice. Sorted
+/// alphabetically; pinning the current value to the top is the caller's job — this
+/// function does not know what is currently selected.
+///
+/// Not for a hot path: one call per settings-window open, cached by the caller
+/// (`settings_ui`'s picker state) for as long as the window stays open. CoreText's family
+/// enumeration and one `CTFont` construction per family are not free, and the list cannot
+/// change while the window is up.
+#[must_use]
+pub fn installed_monospace_families() -> Vec<String> {
+    use core_text::font_descriptor::{SymbolicTraitAccessors, kCTFontColorGlyphsTrait};
+
+    let mut families: Vec<String> = core_text::font_manager::copy_available_font_family_names()
+        .iter()
+        .filter_map(|name| {
+            let name = name.to_string();
+            let ct = core_text::font::new_from_name(&name, 12.0).ok()?;
+            // CoreText substitutes silently on a match failure (`with_family`'s own
+            // comment, above) — verify the resolved face is actually the family being
+            // asked about before trusting its traits, or a substitution reads as
+            // "Helvetica is monospace" instead of "this name didn't resolve".
+            if !family_matches(&name, &ct.family_name()) {
+                return None;
+            }
+            let traits = ct.symbolic_traits();
+            let colour = traits & kCTFontColorGlyphsTrait != 0;
+            (traits.is_monospace() && !colour).then_some(name)
+        })
+        .collect();
+    families.sort();
+    families.dedup();
+    families
+}
+
+/// Narrows `families` to the ones containing `query`, with spacing and case folded out
+/// ([`family_equals`]'s normalisation, a **substring** test rather than an equality one).
+///
+/// A picker's search box is meant to find "mono" inside "JetBrains Mono", not only names
+/// that begin with it. An empty or all-whitespace `query` matches everything — that is
+/// the state the list opens in — and a query matching nothing returns an empty `Vec`,
+/// which is legal and not an error: it means "keep typing, or press Escape". Input order
+/// is preserved, so a sorted list stays sorted.
+///
+/// One allocation, for the result. Called once per keystroke while the list is open,
+/// never per frame and never per glyph.
+#[must_use]
+pub fn filter_families<'a>(families: &'a [String], query: &str) -> Vec<&'a str> {
+    let query = norm_family(query);
+    if query.is_empty() {
+        return families.iter().map(String::as_str).collect();
+    }
+    families
+        .iter()
+        .map(String::as_str)
+        .filter(|family| norm_family(family).contains(&query))
+        .collect()
+}
+
+/// The family `name` actually resolves to, read the same chain the grid does
+/// ([`Font::preferred`]), but only when it differs from what was typed.
+///
+/// `None` means "nothing to say": an empty name (no preference set) or a name that
+/// already names the resolved family. `Some` is `R9g-02`'s whole point — a typed name
+/// that silently fell back to [`FALLBACK_CHAIN`] is no longer invisible.
+///
+/// Not for a hot path: this opens a `CTFont` to read its resolved family, same cost as
+/// [`Font::preferred`] itself. Call it once per commit or once per settings-window open
+/// (the caller in `mt-shell` caches by input string), never per draw or per keystroke.
+#[must_use]
+pub fn resolved_family_if_different(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let font = Font::preferred(Some(trimmed), 12.0, 1.0).ok()?;
+    let resolved = font.family().to_string();
+    if family_matches(trimmed, &resolved) {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
 /// `LAYOUT_SCALE.md` §1.1: the one vertical unit in the feed.
 pub const LINE_HEIGHT_RATIO: f64 = 1.74;
 
@@ -374,11 +465,35 @@ fn advance_of(ct: &CTFont, c: char) -> Option<f64> {
     (advance[0].width > 0.0).then_some(advance[0].width)
 }
 
+/// Spaces and case folded out, which is the only form these two comparisons agree on:
 /// CoreText normalizes family names, so `JetBrainsMonoNL` comes back as
-/// "JetBrains Mono NL". Compare with spaces and case folded out.
+/// "JetBrains Mono NL".
+fn norm_family(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Whether `actual` is the family `requested` asked for — a **prefix** test, because a
+/// request for `JetBrainsMonoNL` is satisfied by CoreText's `JetBrains Mono NL`.
+///
+/// Loader-side only. It is deliberately loose, and that makes it the wrong test for
+/// "is this the selected one" — see [`family_equals`].
 fn family_matches(requested: &str, actual: &str) -> bool {
-    let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
-    norm(actual).starts_with(&norm(requested))
+    norm_family(actual).starts_with(&norm_family(requested))
+}
+
+/// Whether two family names denote the same family, ignoring spacing and case.
+///
+/// `R9g-02` needs this and [`family_matches`] will not do: the picker ticks the family
+/// in force, and a prefix test ticks **every** family the current value is a prefix of —
+/// selecting "JetBrains Mono" put a checkmark on `JetBrains Mono NL`,
+/// `JetBrainsMono Nerd Font Mono` and `JetBrainsMonoNL Nerd Font Mono` as well. Spotted
+/// by the owner's screenshot, not by a test, which is why one follows.
+#[must_use]
+pub fn family_equals(a: &str, b: &str) -> bool {
+    norm_family(a) == norm_family(b)
 }
 
 #[cfg(test)]
@@ -644,6 +759,140 @@ mod tests {
         assert!(
             advances.iter().any(|&(_, a)| (a - cell).abs() > 0.5),
             "Helvetica's advances all match the monospace cell — not a proportional face"
+        );
+    }
+
+    /// `R9g-02`: the picker's list must contain what it is supposed to contain, not just
+    /// be non-empty — a family a real user would look for and expect to find.
+    #[test]
+    fn installed_monospace_families_includes_known_system_faces() {
+        let families = installed_monospace_families();
+        assert!(
+            families.iter().any(|f| f == "Menlo"),
+            "Menlo missing from {families:?}"
+        );
+        assert!(
+            families.iter().any(|f| f == "Monaco"),
+            "Monaco missing from {families:?}"
+        );
+    }
+
+    /// Positive control for the exclusion test below (METHOD §6): if this machine had no
+    /// colour or proportional font installed at all, an exclusion test that finds none
+    /// would witness nothing. Apple Color Emoji and Helvetica ship with every macOS
+    /// install, so their absence from the filtered list below is a real exclusion.
+    #[test]
+    fn the_exclusion_test_has_something_to_exclude() {
+        let all: Vec<String> = core_text::font_manager::copy_available_font_family_names()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(
+            all.iter().any(|f| f == "Apple Color Emoji"),
+            "no colour face installed — the exclusion test below cannot be trusted"
+        );
+        assert!(
+            all.iter().any(|f| f == "Helvetica"),
+            "no proportional face installed — the exclusion test below cannot be trusted"
+        );
+    }
+
+    #[test]
+    fn installed_monospace_families_excludes_colour_and_proportional_faces() {
+        let families = installed_monospace_families();
+        assert!(
+            !families.iter().any(|f| f == "Apple Color Emoji"),
+            "a colour face leaked into the picker list: {families:?}"
+        );
+        assert!(
+            !families.iter().any(|f| f == "Helvetica"),
+            "a proportional face leaked into the picker list: {families:?}"
+        );
+    }
+
+    #[test]
+    fn installed_monospace_families_is_sorted_and_deduped() {
+        let families = installed_monospace_families();
+        let mut sorted = families.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(families, sorted, "picker list is not alphabetical or has duplicates");
+    }
+
+    /// METHOD §6's positive control for the filter: a narrowing function witnesses
+    /// nothing unless it is shown returning **both** a non-empty and an empty result.
+    /// Both readings are here, plus the "everything" case the list opens in.
+    #[test]
+    fn filter_families_narrows_and_can_return_both_everything_and_nothing() {
+        let families = vec![
+            String::from("JetBrains Mono"),
+            String::from("JetBrains Mono NL"),
+            String::from("Menlo"),
+        ];
+        // Opened, nothing typed: the whole list.
+        assert_eq!(filter_families(&families, "").len(), 3);
+        assert_eq!(filter_families(&families, "   ").len(), 3);
+        // Substring, not prefix — "mono" sits in the middle of the JetBrains names.
+        assert_eq!(
+            filter_families(&families, "mono"),
+            vec!["JetBrains Mono", "JetBrains Mono NL"]
+        );
+        // Spacing and case folded out, the same normalisation `family_equals` uses.
+        assert_eq!(filter_families(&families, "jet brains").len(), 2);
+        assert_eq!(filter_families(&families, "MENLO"), vec!["Menlo"]);
+        // Matching nothing is legal, and it is the control that proves the assertions
+        // above could have failed.
+        assert!(filter_families(&families, "xyz-nonexistent").is_empty());
+    }
+
+    /// `R9g-02`: the picker's checkmark. The loader's prefix test is deliberately loose
+    /// and ticked four families at once for one selected value — every name the current
+    /// value is a prefix of. This is the pair of assertions that separates the two: the
+    /// prefix half must still say yes (it is what the loader needs), and the equality
+    /// half must say no (it is what the tick needs). A test that only checked
+    /// `family_equals` would pass against a `family_equals` that was secretly the prefix
+    /// test, so both readings are here.
+    #[test]
+    fn family_equals_is_exact_where_family_matches_is_a_prefix() {
+        // The bug, verbatim: these are the four the screenshot showed ticked.
+        for other in [
+            "JetBrains Mono NL",
+            "JetBrainsMono Nerd Font Mono",
+            "JetBrainsMonoNL Nerd Font Mono",
+        ] {
+            assert!(
+                family_matches("JetBrains Mono", other),
+                "the loader's prefix test must still accept {other:?}"
+            );
+            assert!(
+                !family_equals("JetBrains Mono", other),
+                "{other:?} was ticked as though it were JetBrains Mono"
+            );
+        }
+        // Still the same family across spacing and case, which is the whole reason a
+        // bare `==` is not enough — the file may hold either spelling.
+        assert!(family_equals("JetBrains Mono", "JetBrainsMono"));
+        assert!(family_equals("jetbrains mono", "JetBrains Mono"));
+        assert!(family_equals("JetBrains Mono", "JetBrains Mono"));
+    }
+
+    /// A name this machine has, spelled exactly: nothing to report.
+    #[test]
+    fn resolved_family_if_different_is_none_for_an_installed_exact_name() {
+        assert_eq!(resolved_family_if_different("Menlo"), None);
+        assert_eq!(resolved_family_if_different(""), None);
+        assert_eq!(resolved_family_if_different("   "), None);
+    }
+
+    /// A name nothing on this machine has: falls back to the chain, and says so —
+    /// `R9b-05`'s silent fallback made visible, which is `R9g-02`'s whole point.
+    #[test]
+    fn resolved_family_if_different_names_the_fallback_for_an_unknown_family() {
+        let resolved = resolved_family_if_different("Definitely Not A Real Font Family 12345");
+        let resolved = resolved.expect("an unknown family must resolve to the fallback chain");
+        assert!(
+            FALLBACK_CHAIN.iter().any(|f| family_matches(f, &resolved)),
+            "resolved to {resolved:?}, not a member of the fallback chain"
         );
     }
 }

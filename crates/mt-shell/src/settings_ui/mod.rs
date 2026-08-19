@@ -104,6 +104,19 @@ pub(crate) const TEXT_RADIUS: f64 = 6.0;
 pub(crate) const TEXT_PAD_X: f64 = 10.0;
 /// `1px` of caret, at the design's own hairline.
 pub(crate) const CARET_W: f64 = 1.5;
+/// Height of `Control::Picker`'s resolved-face note — one dim line, drawn only when the
+/// stored name does not resolve to itself (`mt_atlas::font::resolved_family_if_different`).
+///
+/// The only height the picker adds to its **row**. The search list is a floating sibling
+/// of the scroll view (`chrome::PickerListView`) and takes none.
+pub(crate) const PICKER_NOTE_H: f64 = 16.0;
+/// One row of the search list, a size step tighter than a chip so more of the list fits.
+pub(crate) const PICKER_ROW_H: f64 = 22.0;
+/// How many list rows are drawn at once, however many families match — §1.11's "draw
+/// only what is visible". The rest are reached by scrolling, not by growing the list.
+pub(crate) const PICKER_VISIBLE_ROWS: usize = 8;
+/// Between the search box and the list under it.
+pub(crate) const PICKER_GAP: f64 = 4.0;
 /// §2's theme grid. Height lives in `cards.rs`, next to the drawing it has to match.
 pub(crate) const CARD_W: f64 = 168.0;
 pub(crate) const CARD_GAP: f64 = 10.0;
@@ -289,6 +302,22 @@ thread_local! {
     /// One settings window for the process: a screen that edits one file must not be
     /// openable twice.
     static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+    /// `Control::Picker`'s installed-family list, read once per settings-window open
+    /// rather than once per row draw. `Rc` so `monospace_families()` hands out a cheap
+    /// clone of the pointer, not a copy of the list, to every row that draws this frame.
+    static MONOSPACE_FAMILIES: RefCell<Option<std::rc::Rc<Vec<String>>>> =
+        const { RefCell::new(None) };
+}
+
+/// The picker's installed-family list, enumerated once and cached until the window
+/// closes ([`forget`] clears it). CoreText's own family enumeration plus one `CTFont`
+/// construction per family is not a per-draw cost — see
+/// [`mt_atlas::font::installed_monospace_families`].
+pub(crate) fn monospace_families() -> std::rc::Rc<Vec<String>> {
+    MONOSPACE_FAMILIES.with_borrow_mut(|slot| {
+        slot.get_or_insert_with(|| std::rc::Rc::new(mt_atlas::font::installed_monospace_families()))
+            .clone()
+    })
 }
 
 /// Opens the settings window, or brings the open one forward.
@@ -350,6 +379,10 @@ pub(crate) fn open_or_focus(mtm: MainThreadMarker) {
 /// Called from the root view's `windowWillClose:`, so `⌘,` opens a fresh one afterwards.
 pub(crate) fn forget() {
     WINDOW.with_borrow_mut(|slot| *slot = None);
+    // The installed-family list is only valid "for as long as the window stays open"
+    // (`installed_monospace_families`'s own contract) — a font installed or removed
+    // between sessions must not survive as a stale answer in the next one.
+    MONOSPACE_FAMILIES.with_borrow_mut(|slot| *slot = None);
 }
 
 /// Whether the settings window is open, so a theme change can repaint it.
@@ -372,7 +405,7 @@ pub(crate) fn rebuild_open_window() {
 }
 
 /// Runs `f` against the open window's root view, if there is one.
-fn with_root(f: impl FnOnce(&chrome::RootView)) {
+pub(crate) fn with_root(f: impl FnOnce(&chrome::RootView)) {
     if let Some(window) = WINDOW.with_borrow(|slot| slot.clone())
         && let Some(view) = window.contentView()
         && let Some(root) = view.downcast_ref::<chrome::RootView>()

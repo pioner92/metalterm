@@ -152,10 +152,14 @@ pub static TABS: &[Tab] = &[
                 &[
                     Row::Wired(Field::FontSize),
                     // After the size, by `SETTINGS.md` §3.1's own rule — the size is
-                    // nudged, the family is chosen once. It is a `Control::Text` in a
-                    // group of steppers because that is what a family name is: there is
-                    // deliberately no picker, and a name this machine does not have falls
-                    // back to the design chain rather than being refused (`R9b-05`).
+                    // nudged, the family is chosen once. `R9b-05` shipped free text on
+                    // purpose — a picker needed a list control the Kit did not have —
+                    // and a name this machine does not have fell back to the design
+                    // chain silently rather than being refused. `R9g-02` decided
+                    // 2026-08-18 that the silence was the bug: `Control::Picker` keeps
+                    // the same fallback and the same free-text commit, and shows which
+                    // family a name actually resolved to when it differs from what was
+                    // typed (`row.rs`'s `draw_picker`).
                     Row::Wired(Field::FontFamily),
                     Row::Wired(Field::UiZoom),
                 ],
