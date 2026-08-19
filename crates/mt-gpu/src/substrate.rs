@@ -6,7 +6,7 @@
 //!
 //! **What this costs, per frame.** One draw call, three vertices, no vertex buffer.
 //! Zero bytes uploaded — the uniform block travels through `setFragmentBytes`, an inline
-//! argument, never a `MTLBuffer`. Zero allocations in [`Substrate::uniforms`]. Seven
+//! argument, never a `MTLBuffer`. Zero allocations in [`Substrate::uniforms`]. Nine
 //! texture bindings, all `Retained` clones of one shared set owned by
 //! [`GpuContext`](crate::context), so a second tab costs no texture memory at all.
 
@@ -105,10 +105,10 @@ impl ChromeBands {
     }
 }
 
-/// The seven baked tiles as GPU textures. One set per process.
+/// The nine baked tiles as GPU textures. One set per process.
 #[derive(Clone)]
 pub struct MaterialTiles {
-    textures: [Texture; 7],
+    textures: [Texture; 9],
 }
 
 impl MaterialTiles {
@@ -161,8 +161,8 @@ impl MaterialTiles {
             }
             made.push(texture);
         }
-        let textures: [Texture; 7] = made.try_into().map_err(|_| {
-            GpuError::PipelineCreate("material tiles", "the layout is not 7 tiles".into())
+        let textures: [Texture; 9] = made.try_into().map_err(|_| {
+            GpuError::PipelineCreate("material tiles", "the layout is not 9 tiles".into())
         })?;
         Ok(Self { textures })
     }
@@ -175,7 +175,7 @@ impl MaterialTiles {
 
     /// The dither tile alone, for callers outside the materials pass — the shape
     /// pipeline's `ANIM_SOFT_SHADOW` path is the one other consumer §2.6's trick has.
-    /// The other six tiles stay behind [`Self::bind`], private to this pass.
+    /// The other eight tiles stay behind [`Self::bind`], private to this pass.
     pub fn blue_noise(&self) -> &Texture {
         &self.textures[tiles::BLUE_NOISE]
     }
@@ -413,6 +413,104 @@ mod chrome_tests {
                 }
             }
         }
+    }
+
+    /// One `light ? x : y` alpha, **read out of `substrate.metal` itself**.
+    ///
+    /// The test below used to hold its own copy of these five numbers, which made it
+    /// unable to fail: editing `aTitle` in the shader from `0.032` to `0.05` — a visible
+    /// regression on all four light materials — left the assertions comparing the test's
+    /// literals against the test's literals. The sibling test above escapes that by
+    /// checking §8.3's *published* composite bytes, an oracle outside the code; §4
+    /// publishes alphas rather than composites, so the oracle for this half has to be the
+    /// shader, and reading it is what makes the shader the one place they are written.
+    ///
+    /// Whitespace-normalised because the declarations are column-aligned, and the
+    /// alignment is not something a test should be able to break.
+    fn shader_alphas(name: &str) -> (f64, f64) {
+        const SOURCE: &str = include_str!("../../../shaders/substrate.metal");
+        let want = format!("float {name} = light ? ");
+        let line = SOURCE
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .find(|l| l.starts_with(&want))
+            .unwrap_or_else(|| panic!("`{name}` is no longer a `light ? … : …` alpha"));
+        let tail = &line[want.len()..];
+        let (light, rest) = tail.split_once(':').expect("no `:` in the ternary");
+        let dark = rest.split(';').next().expect("no `;` closing the declaration");
+        (
+            light.trim().parse().expect("the light alpha does not parse"),
+            dark.trim().parse().expect("the dark alpha does not parse"),
+        )
+    }
+
+    /// `MATERIALS_LIGHT.md` §4's chrome, which is not §8.3's with the signs flipped.
+    ///
+    /// The alphas differ (`3.2 / 9 / 8 / 4.5 %` against `2.5 / 5.5 / 5 / 16 %`) and so
+    /// does the *tint*: every light chrome surface is black, including the two that are
+    /// white on dark. §4's reason is the floor rule — a chrome surface lifted past
+    /// `mix(#fff 12 %, bg)` "stops reading as a surface and starts reading as a hole" —
+    /// and paper leaves nowhere above it to go.
+    ///
+    /// Every number here comes back out of the shader through [`shader_alphas`], so this
+    /// fails when the shader moves rather than when the test does.
+    #[test]
+    fn the_light_chrome_alphas_land_where_section_4_puts_them() {
+        // §4's table, against what `chromeOver` will actually composite. The dark column
+        // rides along because the same five declarations carry it, and §8.3's own row is
+        // the sibling test above.
+        for (name, light, dark) in [
+            ("aTitle", 0.032, 0.025),
+            ("aRule", 0.090, 0.055),
+            ("aDock", 0.080, 0.050),
+            ("aStat", 0.045, 0.160),
+            ("aStatR", 0.090, 0.055),
+        ] {
+            assert_eq!(
+                shader_alphas(name),
+                (light, dark),
+                "`{name}` in substrate.metal is not §4's alpha"
+            );
+        }
+        // The sign. Two of these are white on dark and all five are black on light, and a
+        // build that flipped it would light the chrome from inside the paper.
+        const SOURCE: &str = include_str!("../../../shaders/substrate.metal");
+        assert!(
+            SOURCE.contains("light ? float3(0.0) : float3(1.0)"),
+            "the light chrome tint is no longer black"
+        );
+
+        let (titlebar_a, _) = shader_alphas("aTitle");
+        let (rule_a, _) = shader_alphas("aRule");
+        let (dock_a, _) = shader_alphas("aDock");
+        let (stat_a, _) = shader_alphas("aStat");
+        for material in Material::ALL.into_iter().filter(|m| m.is_light()) {
+            let body = material.base_stops()[1] >> 8;
+            let titlebar = over(body, 0, titlebar_a);
+            let status = over(body, 0, stat_a);
+            let rule = over(body, 0, rule_a);
+            let dock = over(body, 0, dock_a);
+
+            let lum = |c: u32| (c >> 16) + ((c >> 8) & 0xff) + (c & 0xff);
+            // Every band sits below the body, and in the order §4 stacks them: the
+            // titlebar is the shallowest, the status bar next, and the hairlines that
+            // close them are the darkest thing in the chrome.
+            assert!(lum(titlebar) < lum(body), "{material:?} titlebar is not below its body");
+            assert!(lum(status) < lum(titlebar), "{material:?} status is not below its titlebar");
+            assert!(lum(dock) < lum(status), "{material:?} dock rule is not below the status fill");
+            assert!(lum(rule) < lum(dock), "{material:?} titlebar rule is not the darkest band");
+
+            // And none of them falls off the page: at 9 % the deepest hairline is still a
+            // seam, not a border. 12 % of the body's own luminance is the budget.
+            assert!(
+                lum(rule) as f64 >= 0.86 * lum(body) as f64,
+                "{material:?}'s hairline #{rule:06x} reads as a border on #{body:06x}"
+            );
+        }
+        // Bone China, worked through, so a change to any alpha has to be deliberate.
+        assert_eq!(over(0xf5f0e8, 0, titlebar_a), 0xede8e1);
+        assert_eq!(over(0xf5f0e8, 0, stat_a), 0xeae5de);
+        assert_eq!(over(0xf5f0e8, 0, rule_a), 0xdfdad3);
     }
 
     /// Why `chromeOver` exists at all, stated as a number.

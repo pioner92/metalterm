@@ -79,7 +79,7 @@ impl Section {
     #[must_use]
     pub const fn note(self) -> &'static str {
         match self {
-            Self::Appearance => "18 built in, 4 with a surface",
+            Self::Appearance => "22 built in, 8 with a surface, 4 of those light",
             Self::Motion => "every animation is a shader path",
             Self::Typography => "resizes the grid",
             Self::Shell => "10 000 lines is the memory budget",
@@ -630,7 +630,7 @@ pub fn row_note(field: Field, settings: &Settings) -> &'static str {
         }
         // `window.opacity` used to carry a second arm here — `flat palettes only`, because
         // pass 0 wrote alpha `1.0` over the clear the setting rode in. `R9h-02` gave the
-        // substrate its own alpha, so the row reads the same on all eighteen palettes and
+        // substrate its own alpha, so the row reads the same on all twenty-two palettes and
         // the note is gone rather than kept as a caveat that is no longer true.
         _ => field.sublabel(),
     }
@@ -1904,7 +1904,7 @@ favourite = \"a value this build has never heard of\"
         // And only the rows that have something to hedge about do: `row_note` is the
         // sub-label everywhere else. `WindowOpacity` **was** the other one and is not any
         // more — `R9h-02` gave the substrate its own alpha, so the setting works on all
-        // eighteen palettes and there is nothing left to hedge. It is in this sweep
+        // twenty-two palettes and there is nothing left to hedge. It is in this sweep
         // deliberately: if the caveat ever comes back without the mechanism coming back
         // with it, this is what says so.
         for field in Field::ALL {
@@ -1916,7 +1916,7 @@ favourite = \"a value this build has never heard of\"
         // The same fact from the side the UI reads: whatever palette is configured, the
         // opacity row draws its own sub-label. A material theme is the case that used to
         // differ (`R9e-06`'s `flat palettes only`).
-        for key in ["anodised-obsidian", "smoked-glass", "metalterm", "graphite"] {
+        for key in ["anodised-obsidian", "smoked-glass", "bone-china", "metalterm", "graphite"] {
             let mut settings = Settings::default();
             settings.set(Field::Theme, &Value::Text(String::from(key)));
             assert_eq!(

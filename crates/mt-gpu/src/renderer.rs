@@ -1405,11 +1405,11 @@ pub struct Renderer {
     ///
     /// **Two entrances, one per background path, because the two never both run.** A flat
     /// palette clears the drawable and the alpha rides in [`Self::clear_color_rgba`]. The
-    /// four material palettes skip the clear entirely — the substrate's pass 0 writes
+    /// eight material palettes skip the clear entirely — the substrate's pass 0 writes
     /// every pixel first — so there the alpha rides in `SubstrateUniforms::window_alpha`
     /// and is multiplied into `substrate_fragment`'s return (`R9h-02`). Both are
     /// premultiplied and both cover exactly the same pixels; the setting reads the same on
-    /// all eighteen palettes.
+    /// all twenty-two palettes.
     ///
     /// **The background only.** Every glyph, wash and explicitly-coloured cell background
     /// is drawn over it at its own alpha through `One / OneMinusSourceAlpha`
@@ -2022,7 +2022,14 @@ impl Renderer {
         match field {
             Field::Theme => {
                 let key = value.as_text().unwrap_or("graphite");
-                self.set_theme(mt_core::theme::by_key(key).unwrap_or(mt_core::THEMES[0]));
+                // `default_theme()` and not `THEMES[0]`: the array's first entry is a
+                // position in the settings grid, and the materials moved to the front of
+                // it. A settings file naming a palette this build does not have should
+                // fall back to the shipped default, not to whichever card happens to be
+                // top-left.
+                self.set_theme(
+                    mt_core::theme::by_key(key).unwrap_or_else(mt_core::default_theme),
+                );
             }
             // The material's two knobs. Both are set together: clamping one against
             // a stale copy of the other is how a slider drag silently resets its
@@ -3015,7 +3022,7 @@ impl Renderer {
     /// otherwise, and nothing may go out unasked: a shell sitting at a prompt would print
     /// the report at the user, which is `focus_report`'s rule one seam over.
     ///
-    /// The dedup is on the **bit**, not on the theme: eighteen palettes resolve to two
+    /// The dedup is on the **bit**, not on the theme: twenty-two palettes resolve to two
     /// answers, and switching between two dark ones is not news to the child. At session
     /// start the mode is off by construction, so this records the value and emits nothing.
     /// Returns whether bytes actually went to the child, which is `report_focus`'s
@@ -13855,12 +13862,11 @@ line {line}"));
         };
         renderer.session = Some(session);
 
-        // **Every shipped palette is dark** (`theme::tests::every_shipped_palette_is_a_dark_one`),
-        // so the light half is a palette inverted here rather than one picked out of
-        // `THEMES`. That is not a weaker test — the unit under test is the *bit*, and
-        // driving it from a real `Theme` through the real `set_theme` is the whole path.
-        // It is also the finding: wired correctly, this reports nothing on a theme switch
-        // today, because a user cannot reach a light palette to switch to.
+        // Both poles are shipped palettes now. This used to invert one by hand and say so:
+        // every palette in `THEMES` was dark, so wired correctly the whole mechanism
+        // reported nothing on a real theme switch, because a user could not reach a light
+        // palette to switch to. `MATERIALS_LIGHT.md`'s four are that palette, so the flip
+        // this test was written for is finally a flip a user can perform.
         let themes = mt_core::THEMES;
         let dark = themes[0];
         let other_dark = themes
@@ -13868,7 +13874,11 @@ line {line}"));
             .find(|t| t.is_dark() && t.key != dark.key)
             .copied()
             .expect("a second dark palette");
-        let light = mt_core::Theme { bg: dark.fg, fg: dark.bg, ..dark };
+        let light = themes
+            .iter()
+            .find(|t| !t.is_dark())
+            .copied()
+            .expect("a light palette");
         assert!(dark.is_dark() && !light.is_dark(), "the two poles must actually differ");
 
         // The control: `reported_color_scheme` stays `None` while no program has asked,
@@ -13911,7 +13921,7 @@ line {line}"));
         renderer.set_theme(dark);
         assert!(
             !renderer.report_color_scheme(true),
-            "a second dark palette must send nothing: eighteen palettes are two answers"
+            "a second dark palette must send nothing: twenty-two palettes are two answers"
         );
         assert!(
             renderer.report_color_scheme(false),

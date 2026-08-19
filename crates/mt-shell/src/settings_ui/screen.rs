@@ -69,7 +69,7 @@ pub struct Group {
     /// True for `BINDINGS`, whose rows the design separates with a hairline — a list of
     /// shortcuts rather than a list of settings, and it reads as one.
     pub ruled: bool,
-    /// True for `SURFACE`, whose two knobs only exist on the four palettes that carry a
+    /// True for `SURFACE`, whose two knobs only exist on the eight palettes that carry a
     /// material. On the other fourteen the group is **absent**, not greyed: the design
     /// is explicit that "a greyed-out row is worse than an absent one", and a Grain
     /// slider that moves nothing is exactly that.
@@ -130,7 +130,7 @@ pub static TABS: &[Tab] = &[
         groups: &[
             Group {
                 title: "PALETTE",
-                note: "18 built in \u{00b7} 4 with a shader surface",
+                note: "22 built in \u{00b7} 8 with a shader surface \u{00b7} 4 of those light",
                 rows: &[],
                 cards: true,
                 ruled: false,
@@ -171,7 +171,7 @@ pub static TABS: &[Tab] = &[
                     // Was `Stub::Slider("94%")`. Wired 2026-08-18 (`R9e-06`) over the
                     // design's own 60–100 % range: the clear the grid is painted with
                     // carries the alpha, so the desktop shows through the cells nothing
-                    // drew and the glyphs stay opaque. The four material palettes
+                    // drew and the glyphs stay opaque. The eight material palettes
                     // composite their own substrate over every pixel and the row says so
                     // rather than moving nothing.
                     Row::Wired(Field::WindowOpacity),
@@ -631,7 +631,7 @@ mod tests {
     }
 
     /// The two material knobs sit directly under the palette grid, and only the
-    /// four palettes that carry a material ever show them.
+    /// eight palettes that carry a material ever show them.
     ///
     /// The order matters as much as the membership: the design's groups run "most likely to be
     /// changed first", and a surface knob is meaningless until a surface is picked — so

@@ -37,7 +37,7 @@ struct Resolved {
     d5: u32,
 }
 
-/// §3, verbatim. Metalterm is the row that matters most: the four material palettes all
+/// §3, verbatim. Metalterm is the row that matters most: the four dark material palettes all
 /// carry its ink, so every one of these values is theirs too.
 const RESOLVED: &[Resolved] = &[Resolved {
     key: "metalterm",
@@ -102,14 +102,24 @@ fn every_derived_token_matches_the_resolved_handoff() {
     }
 }
 
-/// The four material palettes carry Metalterm's ink, so they must resolve to Metalterm's
-/// ladder too — the same assertion, reached through the themes a user can actually pick.
+/// The four **dark** material palettes carry Metalterm's ink, so they must resolve to
+/// Metalterm's ladder too — the same assertion, reached through the themes a user can
+/// actually pick.
+///
+/// The four light ones carry `MATERIALS_LIGHT.md` §3's ink on four different papers, so
+/// they resolve to four ladders of their own and none of them is in `palettes.resolved.json`
+/// — that file predates light mode. `mt_core::theme`'s own
+/// `the_light_ladder_darkens_its_chrome_and_raises_only_the_modal` is where those bytes
+/// are pinned.
 #[test]
-fn the_material_palettes_resolve_to_the_same_ladder() {
+fn the_dark_material_palettes_resolve_to_the_same_ladder() {
     let want = &RESOLVED[0];
-    for theme in THEMES.iter().filter(|t| t.material.is_some()) {
+    let mut seen = 0;
+    for theme in THEMES.iter().filter(|t| t.material.is_some() && t.is_dark()) {
         check(theme, want);
+        seen += 1;
     }
+    assert_eq!(seen, 4, "the dark material set changed size");
 }
 
 /// §11 check 1: `mix()` is Oklab. An sRGB implementation returns `#1e1d1d` here, and
@@ -149,24 +159,60 @@ fn the_values_section_zero_calls_out_resolve_correctly() {
 }
 
 
-/// The four material palettes resolve the same sixteen ANSI colours as Metalterm.
+/// The four dark material palettes resolve the same sixteen ANSI colours as Metalterm.
 ///
 /// They carry its ink, so the design lists one row for all of them.
 /// This is the test that would have caught the yellow `ls`: the four were missing from
 /// `shell_hues`' per-palette table and fell through to a derived fallback, so BSD `ls`'s
 /// bold-cyan directories came out `#f4d200` instead of `#7fc4bd`.
 #[test]
-fn the_material_palettes_share_metalterms_ansi_table() {
+fn the_dark_material_palettes_share_metalterms_ansi_table() {
     let reference = mt_core::theme::by_key("metalterm")
         .expect("no such palette")
         .ansi();
-    for theme in THEMES.iter().filter(|t| t.material.is_some()) {
+    for theme in THEMES.iter().filter(|t| t.material.is_some() && t.is_dark()) {
         assert_eq!(
             theme.ansi(),
             reference,
             "{}'s ANSI table drifted from the palette it shares its roles with",
             theme.key
         );
+    }
+}
+
+/// The four light material palettes share one ANSI table too, and it is **not**
+/// Metalterm's.
+///
+/// The same claim as the test above about the other set, and the same failure it guards
+/// against: the four were the second group to reach `shell_hues`' fallback arm, and the
+/// first group to reach it turned every `ls` directory yellow. What is new here is the
+/// floor — Metalterm's blue, magenta and cyan measure 1.68–1.92 : 1 on paper, so
+/// inheriting its row would have been legible only in the sense that the pixels were
+/// present.
+#[test]
+fn the_light_material_palettes_share_one_readable_ansi_table() {
+    let lights: Vec<_> = THEMES.iter().filter(|t| !t.is_dark()).collect();
+    assert_eq!(lights.len(), 4, "the light set changed size");
+    let metalterm = mt_core::theme::by_key("metalterm").expect("no such palette").ansi();
+    for theme in &lights {
+        let a = theme.ansi();
+        // Blue, magenta and cyan are the three the hue table owns, and the only three
+        // that can be inherited by accident.
+        for index in [4usize, 5, 6] {
+            assert_ne!(
+                a[index], metalterm[index],
+                "{} inherited Metalterm's ANSI {index}, which is a dark-background hue",
+                theme.key
+            );
+            let r = mt_core::Theme::contrast(a[index], theme.bg);
+            assert!(
+                r >= 4.5,
+                "{}: ANSI {index} is #{:06x} at {r:.2}:1 on its own paper",
+                theme.key,
+                a[index] >> 8
+            );
+        }
+        assert_eq!(a[4], lights[0].ansi()[4], "{}'s blue drifted", theme.key);
     }
 }
 

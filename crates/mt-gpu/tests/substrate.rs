@@ -45,7 +45,7 @@ fn the_uniform_block_is_small_and_aligned() {
 /// `R9h-02`: `window.opacity` reaches pass 0 on every material, and it is the only thing
 /// in the block that the row moves.
 ///
-/// The four material palettes skip the clear entirely, so this field
+/// The eight material palettes skip the clear entirely, so this field
 /// is the *whole* of how the setting reaches the screen there — the flat palettes' route,
 /// `Renderer::clear_color_rgba`, never runs. `1.00` has to survive unchanged or the
 /// shipped default stops being byte-identical to the build before the row.
