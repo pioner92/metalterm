@@ -886,6 +886,11 @@ pub enum Control {
     /// the editor, drawn by the Kit like every other control here (§4, and the standing
     /// decision that the settings window uses no `NSControl`).
     Text,
+    /// `Text`, plus a scrollable list of matches under it (`R9g-02`). Stores the same
+    /// `Value::Text` and commits through the same path — a typed name that matches
+    /// nothing still commits, which is what keeps `R9b-05`'s fallback chain reachable.
+    /// The list is the addition, not a second way to set the value.
+    Picker,
 }
 
 #[must_use]
@@ -912,7 +917,11 @@ pub fn control_of(field: Field) -> Control {
         Field::Intensity | Field::Duration | Field::Scrollback | Field::WindowOpacity => {
             Control::Slider
         }
-        Field::ShellCommand | Field::ShellStartupCommand | Field::FontFamily => Control::Text,
+        Field::ShellCommand | Field::ShellStartupCommand => Control::Text,
+        // `R9g-02`: decided 2026-08-18 — a list, not free text alone. `format_value`,
+        // `default_value` and the file round-trip below are unchanged; only how the
+        // settings screen draws the row moves.
+        Field::FontFamily => Control::Picker,
         Field::ClipboardOsc52 | Field::ShellWorkingDirectory | Field::Bell => Control::Chips,
         // Both of §2's size rows are steppers. `UiZoom` was four chips, which is a
         // different control for the same kind of quantity sitting directly under one.
@@ -1812,7 +1821,8 @@ favourite = \"a value this build has never heard of\"
                 // A text row stores text and nothing else: `parse_value` types the file's
                 // value by the shape of the default, so a text control over a `Bool`
                 // default would report every string in the file as `invalid in file`.
-                Control::Text => {
+                // `Picker` is `Text` plus a list under it (`R9g-02`) — same storage.
+                Control::Text | Control::Picker => {
                     assert!(value.as_text().is_some(), "{field:?} is not text");
                 }
             }

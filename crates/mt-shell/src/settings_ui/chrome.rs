@@ -14,11 +14,12 @@ use objc2_foundation::{
 
 use super::document::SettingsDocument;
 use super::palette::{Palette, fonts};
+use super::row::RowView;
 use super::{
-    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, SCROLLER_W, SIDEBAR_DOT, SIDEBAR_DOT_X,
-    SIDEBAR_LABEL_X, SIDEBAR_PAD_X, SIDEBAR_PAD_Y, SIDEBAR_ROW_GAP, SIDEBAR_ROW_H,
-    SIDEBAR_ROW_RADIUS, SIDEBAR_W, TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET, draw_text, sc,
-    text_width,
+    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, PICKER_ROW_H, PICKER_VISIBLE_ROWS, SCROLLER_W,
+    SIDEBAR_DOT, SIDEBAR_DOT_X, SIDEBAR_LABEL_X, SIDEBAR_PAD_X, SIDEBAR_PAD_Y, SIDEBAR_ROW_GAP,
+    SIDEBAR_ROW_H, SIDEBAR_ROW_RADIUS, SIDEBAR_W, TEXT_PAD_X, TEXT_RADIUS, TITLEBAR_PAD_X,
+    TITLEBAR_TRAFFIC_INSET, draw_text, sc, text_width,
 };
 use crate::view::guard;
 
@@ -28,6 +29,10 @@ pub struct RootIvars {
     document: RefCell<Option<Retained<SettingsDocument>>>,
     sidebar: RefCell<Option<Retained<SidebarView>>>,
     palette: RefCell<Palette>,
+    /// `Control::Picker`'s search list (`R9g-02`), created on first use. A sibling of the
+    /// scroll view, not a subview of the row that opened it: it floats over the document
+    /// instead of displacing it, which the first cut got wrong.
+    picker: RefCell<Option<Retained<PickerListView>>>,
 }
 
 define_class!(
@@ -85,6 +90,7 @@ impl RootView {
             document: RefCell::new(None),
             sidebar: RefCell::new(None),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+            picker: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -141,6 +147,47 @@ impl RootView {
             band.retheme();
         }
         self.setNeedsDisplay(true);
+    }
+
+    /// Shows the search list at `anchor` — already converted into this view's own space
+    /// by the row that owns it (`RowView::show_picker_list`) — creating it on first use.
+    ///
+    /// Called again after every keystroke, arrow and scroll notch rather than tracking
+    /// which of them happened: re-setting an unchanged frame costs AppKit one `NSRect`
+    /// comparison, and one call site is one place for the geometry to be wrong.
+    pub(crate) fn show_picker(&self, owner: &RowView, anchor: NSRect) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let mut slot = self.ivars().picker.borrow_mut();
+        let list = slot.get_or_insert_with(|| PickerListView::new(mtm)).clone();
+        drop(slot);
+        *list.ivars().owner.borrow_mut() = Some(owner.retain());
+        list.setFrame(anchor);
+        list.setHidden(false);
+        // `addSubview:` on a view already in the tree moves it to the front rather than
+        // adding a second copy, so this doubles as "keep it above everything".
+        self.addSubview(&list);
+        list.setNeedsDisplay(true);
+    }
+
+    /// Hides the search list and drops its reference to the row that opened it, so a row
+    /// torn down by a tab switch cannot be drawn from afterwards.
+    pub(crate) fn hide_picker(&self) {
+        if let Some(list) = self.ivars().picker.borrow().as_ref() {
+            list.setHidden(true);
+            *list.ivars().owner.borrow_mut() = None;
+        }
+    }
+
+    /// Whether a search list is open, which is what makes the document refuse to scroll
+    /// under it (`SettingsDocument::scrollWheel:`).
+    pub(crate) fn picker_is_open(&self) -> bool {
+        self.ivars()
+            .picker
+            .borrow()
+            .as_ref()
+            .is_some_and(|list| !list.isHidden())
     }
 
     fn lay_out(&self) {
@@ -232,6 +279,189 @@ impl RootView {
             && let Some(window) = self.window()
         {
             window.performClose(None);
+        }
+    }
+}
+
+/// `Control::Picker`'s search list (`R9g-02`).
+///
+/// A sibling of the scroll view rather than a subview of the row that opens it, and that
+/// is the whole of why it behaves like a dropdown: the row's own height never changes, so
+/// nothing in the document moves when the list opens, narrows or closes. It draws only
+/// `PICKER_VISIBLE_ROWS` at a time whatever the match count, so a machine with two
+/// hundred fonts costs the same per frame as one with eight.
+///
+/// It holds **no state of its own** beyond the last draw's hit rects: the query, the
+/// highlight and the scroll position all live on the owning row, because they have to
+/// survive this view being hidden.
+pub struct PickerListIvars {
+    /// The row this list belongs to. Cleared on hide, so a row torn down by a tab switch
+    /// while its list was open cannot be drawn from.
+    owner: RefCell<Option<Retained<RowView>>>,
+    /// Visible rows from the last draw, in this view's coordinates, with the family each
+    /// commits — the same "read the last draw's rects back" shape `RowView` uses for its
+    /// chips and its slider track.
+    hits: RefCell<Vec<(NSRect, String)>>,
+}
+
+define_class!(
+    // SAFETY: NSView imposes no subclassing requirements we violate; no Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTSettingsPickerList"]
+    #[ivars = PickerListIvars]
+    pub struct PickerListView;
+
+    impl PickerListView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            guard("picker list drawRect:", || self.draw());
+        }
+
+        /// A click on a row commits that family through the owning row — the same write
+        /// Return performs on a highlighted row, reached from the mouse.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            guard("picker list mouseDown:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.hit(point);
+            });
+        }
+
+        /// The list scrolls; the document behind it does not (that is refused in
+        /// `SettingsDocument::scrollWheel:`). The position lives on the row — this view
+        /// only draws it.
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            guard("picker list scrollWheel:", || {
+                let Some(owner) = self.ivars().owner.borrow().clone() else {
+                    return;
+                };
+                let delta = event.scrollingDeltaY();
+                if delta > 0.0 {
+                    owner.nudge_picker_scroll(-1);
+                } else if delta < 0.0 {
+                    owner.nudge_picker_scroll(1);
+                }
+            });
+        }
+    }
+);
+
+impl PickerListView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PickerListIvars {
+            owner: RefCell::new(None),
+            hits: RefCell::new(Vec::new()),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        this.setHidden(true);
+        this
+    }
+
+    /// The palette is read fresh rather than cached: this view is hidden far more often
+    /// than it draws, so there is no `retheme` to keep in step — a theme change simply
+    /// shows correctly the next time the list opens.
+    fn draw(&self) {
+        let Some(owner) = self.ivars().owner.borrow().clone() else {
+            return;
+        };
+        let bounds = self.bounds();
+        let palette = Palette::for_theme(&super::current_theme());
+        let font = fonts::body(fonts::VALUE_PT);
+
+        let path = unsafe {
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                bounds,
+                sc(TEXT_RADIUS),
+                sc(TEXT_RADIUS),
+            )
+        };
+        palette.bg_up.setFill();
+        path.fill();
+        palette.line.setStroke();
+        path.setLineWidth(1.0);
+        path.stroke();
+
+        let matches = owner.picker_matches();
+        let scroll = owner.picker_scroll();
+        let selected = owner.picker_selected();
+        let visible = matches.len().saturating_sub(scroll).min(PICKER_VISIBLE_ROWS);
+
+        let mut hits = Vec::with_capacity(visible);
+        if matches.is_empty() {
+            draw_text(
+                "no family matches",
+                NSPoint::new(
+                    sc(TEXT_PAD_X),
+                    (sc(PICKER_ROW_H) - fonts::VALUE_PT) / 2.0 - 2.0,
+                ),
+                &font,
+                &palette.tier(0.38),
+            );
+        } else {
+            for offset in 0..visible {
+                let index = scroll + offset;
+                let name = &matches[index];
+                let row = NSRect::new(
+                    NSPoint::new(0.0, offset as f64 * sc(PICKER_ROW_H)),
+                    NSSize::new(bounds.size.width, sc(PICKER_ROW_H)),
+                );
+                let is_selected = selected == Some(index);
+                if is_selected {
+                    Palette::wash(&palette.accent, 0.18).setFill();
+                    NSBezierPath::fillRect(row);
+                }
+                let ink = if is_selected {
+                    palette.accent.clone()
+                } else {
+                    palette.tier(0.72)
+                };
+                // Clipped to the row so a long family name stops at the list's edge
+                // rather than running out of it — `draw_text_clipped` crops, and the
+                // list is as wide as the box that opened it.
+                super::draw_text_clipped(
+                    name,
+                    NSRect::new(
+                        NSPoint::new(
+                            row.origin.x + sc(TEXT_PAD_X),
+                            row.origin.y + (sc(PICKER_ROW_H) - fonts::VALUE_PT) / 2.0 - 2.0,
+                        ),
+                        NSSize::new(
+                            (row.size.width - 2.0 * sc(TEXT_PAD_X)).max(1.0),
+                            sc(PICKER_ROW_H),
+                        ),
+                    ),
+                    &font,
+                    &ink,
+                );
+                hits.push((row, name.clone()));
+            }
+        }
+        self.ivars().hits.replace(hits);
+    }
+
+    fn hit(&self, point: NSPoint) {
+        let name = self
+            .ivars()
+            .hits
+            .borrow()
+            .iter()
+            .find(|(rect, _)| {
+                point.x >= rect.origin.x
+                    && point.x <= rect.origin.x + rect.size.width
+                    && point.y >= rect.origin.y
+                    && point.y <= rect.origin.y + rect.size.height
+            })
+            .map(|(_, name)| name.clone());
+        let owner = self.ivars().owner.borrow().clone();
+        if let (Some(name), Some(owner)) = (name, owner) {
+            owner.commit_picker_value(&name);
         }
     }
 }
