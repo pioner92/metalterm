@@ -769,6 +769,55 @@ impl Session {
         self.term.state.focus_report(focused)
     }
 
+    /// Takes a pending desktop notification (`OSC 9`, `OSC 777`) for the shell to post.
+    ///
+    /// Drain-once, the shape `take_clipboard_request` set: leaving it in place would post
+    /// the same banner on every pump.
+    pub fn take_notification(&mut self) -> Option<crate::Notification> {
+        self.term.state.notification.take()
+    }
+
+    /// Records light or dark as the app resolves it — the value `?996n` answers and
+    /// `?2031` reports. Not a mode: it survives DECSTR and RIS, and nothing a program
+    /// sends can change it.
+    pub fn set_color_scheme(&mut self, dark: bool) {
+        self.term.state.set_color_scheme(dark);
+    }
+
+    /// `?2031`: bytes owed to the child when the theme flips, or `None` while no program
+    /// has asked. The trigger is the shell's, exactly as `focus_report`'s is.
+    pub fn color_scheme_report(&self) -> Option<&'static [u8]> {
+        self.term.state.color_scheme_report()
+    }
+
+    /// The renderer's cell metrics, in device pixels — what `CSI 16 t` answers and what
+    /// the pixel half of `CSI 14 t` and `?2048` is derived from.
+    pub fn set_cell_size(&mut self, width_px: u16, height_px: u16) {
+        self.term.state.set_cell_size(width_px, height_px);
+    }
+
+    /// `?2048`: the in-band size report for the grid as it stands, appended to `out`, or
+    /// `false` while no program has asked. The buffer is the caller's and is reused, so a
+    /// live resize drag allocates nothing.
+    pub fn in_band_size_report(&self, out: &mut Vec<u8>) -> bool {
+        self.term.state.in_band_size_report(out)
+    }
+
+    /// The grid a `?2048` report would describe: `(rows, cols, height, width)`.
+    pub fn in_band_size(&self) -> (u16, u16, u16, u16) {
+        self.term.state.in_band_size()
+    }
+
+    /// Whether the child has asked for in-band size reports.
+    pub fn wants_in_band_size_reports(&self) -> bool {
+        self.term.state.wants_in_band_size_reports()
+    }
+
+    /// The cell metrics the shell last pushed, in device pixels.
+    pub fn cell_size(&self) -> (u16, u16) {
+        self.term.state.cell_size()
+    }
+
     /// `?1007`: the wheel over the alternate screen becomes arrow keys.
     pub fn alternate_scroll_keys(&self, up: bool) -> Option<&'static [u8]> {
         self.term.state.alternate_scroll_keys(up)

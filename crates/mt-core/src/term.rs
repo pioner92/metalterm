@@ -422,7 +422,44 @@ pub struct TermState {
     /// The oldest line the object table has already been trimmed to, so a boundary that
     /// has not moved costs one comparison rather than a walk.
     objects_trimmed_to: u64,
+    /// Pixel geometry of one cell, as the renderer measured it — the shell's half of the
+    /// XTWINOPS seam, set through [`Self::set_cell_size`].
+    ///
+    /// `TermState` never observes a window, the same boundary `focus_report` and
+    /// `set_color_scheme` draw. The *text area* is not stored beside this: it is
+    /// `cols × cell_width_px` by `rows × cell_height_px`, derived at the arm so it cannot
+    /// go stale on a resize the shell forgot to re-announce. Zero until the shell says
+    /// otherwise, which is the honest answer for a model with no window — a headless
+    /// `Term` in a test has no pixels, and reporting zero is what xterm does when it
+    /// cannot know. Silence is not an option: a program that queries and waits for an
+    /// answer hangs (defect `J2-a`).
+    cell_width_px: u16,
+    cell_height_px: u16,
+    /// `CSI 22 t` / `CSI 23 t`: window titles a program has parked.
+    ///
+    /// **Bounded at [`TITLE_STACK_MAX_DEPTH`], dropping the oldest** — rio's policy and
+    /// rio's depth, read from `rio-vt-0.5.25/src/crosswords/mod.rs:421,3165`, because rio
+    /// is the only engine of the three that implements the stack at all (wezterm parses
+    /// `PushWindowTitle` and does nothing with it, `term/src/terminalstate/mod.rs:2097`).
+    /// The `Vec` grows only as a program pushes, so an unused stack is three words; the
+    /// cap bounds a program that pushes without popping, not ordinary use.
+    title_stack: Vec<String>,
+    /// `?2048`: the child wants an unsolicited size report whenever the grid changes.
+    /// A mode bit here; the bytes and the trigger are [`Self::in_band_size_report`]'s,
+    /// the same split `?1004` and `?2031` take.
+    in_band_size_reports: bool,
     pub theme: Theme,
+    /// The theme's own default foreground and background, as the *user's* theme chose
+    /// them and before any `OSC 10`/`OSC 11` a program sent.
+    ///
+    /// `theme.fg`/`theme.bg` are overwritten in place by those two sets, so the value a
+    /// reset has to return to is not in `theme` any more once one has landed. Two `u32`
+    /// rather than a second `Theme`: these are the only two fields `OSC 110`/`OSC 111`
+    /// and RIS restore, and a whole spare palette would be 16 more words nothing reads.
+    /// `Term::set_theme` moves them with the theme, or a user switching palettes would
+    /// leave a reset pointing at the palette they left.
+    base_fg: u32,
+    base_bg: u32,
     ansi: [u32; 16],
     /// Saved primary-screen contents while the alternate screen is active.
     saved_primary: Option<Screen>,
@@ -538,6 +575,14 @@ pub struct TermState {
     pub mouse: Tracking,
     /// The most recent OSC 52 clipboard request, for the shell to act on.
     pub clipboard_request: Option<String>,
+    /// The most recent desktop notification a program asked for (`OSC 9`, `OSC 777`), for
+    /// the shell to act on — the same drain-once shape `clipboard_request` already uses.
+    ///
+    /// One slot, not a queue: a notification is a *current* state to surface, and a build
+    /// that finished twice while the app was in the background wants one banner, not two.
+    /// The two `String`s are the only allocation on either arm and they carry the text a
+    /// program sent — there is nothing to reuse, and this is a rare event on no hot path.
+    pub notification: Option<Notification>,
     /// Bytes owed to the child in answer to a query — DA, DSR.
     ///
     /// Buffered here rather than written straight out, for the reason the whole crate is
@@ -693,7 +738,13 @@ impl TermState {
             screen: Screen::new(cols.max(1), rows.max(1), theme.fg),
             objects: ObjectTable::default(),
             objects_trimmed_to: 0,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            title_stack: Vec::new(),
+            in_band_size_reports: false,
             theme,
+            base_fg: theme.fg,
+            base_bg: theme.bg,
             ansi: theme.ansi(),
             saved_primary: None,
             inactive_alternate: None,
@@ -725,6 +776,7 @@ impl TermState {
             cursor_visible: true,
             mouse: Tracking::default(),
             clipboard_request: None,
+            notification: None,
             reply: Vec::new(),
             dcs: None,
             dcs_payload: Vec::new(),
@@ -1274,6 +1326,86 @@ impl TermState {
         Some(if focused { &b"\x1b[I"[..] } else { &b"\x1b[O"[..] })
     }
 
+    /// The renderer's cell metrics, in device pixels — the shell's half of the XTWINOPS
+    /// seam, the same shape [`Self::set_color_scheme`] draws for the theme.
+    ///
+    /// Called from the layout path, which is the only place that knows them. Costs two
+    /// stores and is not on a per-frame path: the renderer calls it when the layout
+    /// changes, not per frame.
+    pub fn set_cell_size(&mut self, width_px: u16, height_px: u16) {
+        self.cell_width_px = width_px;
+        self.cell_height_px = height_px;
+    }
+
+    /// The text area in device pixels: `cols × cell_width` by `rows × cell_height`.
+    ///
+    /// **Derived, never stored.** Measured off Ghostty, whose `CSI 14 t` answers
+    /// `4;560;756t` beside a `CSI 18 t` of `8;14;42t` and a `CSI 16 t` of `6;40;18t` —
+    /// 14 × 40 = 560 and 42 × 18 = 756, exactly. The drawable is *not* this number: it
+    /// carries the window padding and the chrome bands, and a program that divides the
+    /// area by the cell count to recover the cell size would get neither.
+    fn text_area_px(&self) -> (u16, u16) {
+        (
+            self.cols().saturating_mul(self.cell_width_px),
+            self.rows().saturating_mul(self.cell_height_px),
+        )
+    }
+
+    /// The in-band size report (`?2048`) for the grid as it stands, appended to `out`, or
+    /// `false` while no program has asked.
+    ///
+    /// The model half of the mode, exactly as [`Self::focus_report`] is for `?1004`: the
+    /// bytes are the terminal's, the trigger is the shell's, and nothing goes out unasked
+    /// — a shell sitting at a prompt would print the report at the user. The buffer is
+    /// the caller's and is reused, so a resize storm allocates nothing.
+    ///
+    /// The wire form was measured from Ghostty rather than read off a specification:
+    /// enabling the mode on a live window answered `\x1b[48;38;130;1520;2340t`, and the
+    /// grid was 130 × 38 — so it is `CSI 48 ; rows ; cols ; height ; width t`, and the
+    /// pixels are the text area, not the drawable.
+    ///
+    /// Consumers: neovim ≥ 0.11 and tmux 3.5, which use it to learn a pixel geometry no
+    /// `SIGWINCH` carries.
+    pub fn in_band_size_report(&self, out: &mut Vec<u8>) -> bool {
+        if !self.in_band_size_reports {
+            return false;
+        }
+        let (width, height) = self.text_area_px();
+        out.extend_from_slice(b"\x1b[48;");
+        push_num(out, self.rows());
+        out.push(b';');
+        push_num(out, self.cols());
+        out.push(b';');
+        push_num(out, height);
+        out.push(b';');
+        push_num(out, width);
+        out.push(b't');
+        true
+    }
+
+    /// The grid a `?2048` report would describe: `(rows, cols, height, width)`.
+    ///
+    /// The shell's dedup reads this rather than re-deriving it, so the value it compares
+    /// against is by construction the value the report carries.
+    #[must_use]
+    pub fn in_band_size(&self) -> (u16, u16, u16, u16) {
+        let (width, height) = self.text_area_px();
+        (self.rows(), self.cols(), height, width)
+    }
+
+    /// Whether the child has asked for in-band size reports, for the shell's own guard.
+    #[must_use]
+    pub fn wants_in_band_size_reports(&self) -> bool {
+        self.in_band_size_reports
+    }
+
+    /// The renderer's cell metrics as last reported, for the guard that checks the shell
+    /// actually pushes them. Zero means no shell has said.
+    #[must_use]
+    pub fn cell_size(&self) -> (u16, u16) {
+        (self.cell_width_px, self.cell_height_px)
+    }
+
     /// The `?997` colour-scheme bytes for the value the shell last set — the one reply
     /// the `?996n` query arm and [`Self::color_scheme_report`] both use, so the two
     /// spellings cannot drift. `1` is dark, `2` is light, per the xterm/contour scheme
@@ -1396,6 +1528,33 @@ impl TermState {
     }
 
     /// Reinstates the power-on stop grid, discarding every edit a program made to it.
+    /// `CSI 22 t` — park the window title.
+    ///
+    /// Bounded at [`TITLE_STACK_MAX_DEPTH`], **dropping the oldest** rather than refusing
+    /// the push: rio's policy, read from `crosswords/mod.rs:3165`. A program that pushes
+    /// without popping therefore keeps its most recent titles and loses its first, which
+    /// is the failure mode that matters — the title it will pop next is the one it just
+    /// pushed. `remove(0)` is `O(n)` and runs only at the cap, which ordinary use never
+    /// reaches.
+    fn push_title(&mut self) {
+        if self.title_stack.len() >= TITLE_STACK_MAX_DEPTH {
+            self.title_stack.remove(0);
+        }
+        self.title_stack.push(self.title.clone());
+    }
+
+    /// `CSI 23 t` — restore the last parked title. An empty stack is a no-op, not a
+    /// clear: a program that pops more than it pushed must not lose the title it has.
+    fn pop_title(&mut self) {
+        let Some(title) = self.title_stack.pop() else {
+            return;
+        };
+        if self.title != title {
+            self.title = title;
+            self.title_revision = self.title_revision.wrapping_add(1);
+        }
+    }
+
     fn reset_tab_stops(&mut self) {
         self.tab_stops = default_tab_stops(self.cols());
     }
@@ -1939,6 +2098,42 @@ fn parse_colour_spec(spec: &[u8]) -> Option<u32> {
 /// each byte doubled into the 16-bit-per-channel form xterm itself replies with. The
 /// terminator echoes how the query itself arrived — a program that sent `ST` may not
 /// expect (or parse) a `BEL`-terminated answer.
+/// Appends a decimal number to a reply buffer without allocating.
+///
+/// Every existing reply in this file goes through `format!`, which builds and drops a
+/// `String` per query; the arms added by `R7-02e` do not, because `?2048` fires on every
+/// resize and a live window drag is a stream of them. Five digits covers `u16`.
+/// A desktop notification a program asked for — `OSC 9` (growl) or `OSC 777 ; notify`.
+///
+/// The core's whole job is to produce this; posting it is the shell's, because
+/// `UNUserNotificationCenter` is not something a terminal model can hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    /// `OSC 9` carries no title, so it is empty there — rio does the same
+    /// (`performer/handler.rs:1165`, `desktop_notification(String::new(), body)`).
+    pub title: String,
+    pub body: String,
+}
+
+/// How many titles `CSI 22 t` may park before the oldest is dropped. rio's depth, from
+/// `rio-vt-0.5.25/src/crosswords/mod.rs:421`.
+const TITLE_STACK_MAX_DEPTH: usize = 4096;
+
+fn push_num(out: &mut Vec<u8>, n: u16) {
+    let mut buf = [0u8; 5];
+    let mut i = buf.len();
+    let mut n = n;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
 fn format_colour_reply(prefix: &str, colour: u32, bell_terminated: bool) -> Vec<u8> {
     let (r, g, b) = (
         (colour >> 24) & 0xff,
@@ -2499,6 +2694,67 @@ impl Perform for Performer<'_> {
                 }
                 _ => {}
             },
+            // XTWINOPS, `CSI Ps [; Ps [; Ps]] t` — I13/I14/I15. Only the reporting and
+            // title-stack operations; nothing here moves, resizes, raises or lowers a
+            // window, which is the half of xterm's list every modern engine declines.
+            //
+            // **The three size reports answer from real state**, never from a constant:
+            // the cell metrics come from the renderer through `set_cell_size` and the
+            // grid from the model. Field order and framing were measured off Ghostty on
+            // this machine, not read off a specification — `CSI 14 t` → `\x1b[4;560;756t`,
+            // `CSI 16 t` → `\x1b[6;40;18t`, `CSI 18 t` → `\x1b[8;14;42t`, on a 42 × 14
+            // grid: height before width in all three, and 14 × 40 = 560, 42 × 18 = 756
+            // exactly. rio emits the same three shapes
+            // (`crosswords/mod.rs:4425-4461`).
+            //
+            // **`CSI 21 t` — report the window title — stays refused, and this is a
+            // security decision, not a gap.** The title carries whatever the shell put
+            // there: the current directory, a branch name, the command running. A
+            // program that can write to the tty can already ask; letting it *read back*
+            // turns the title into an exfiltration channel with no user action, which is
+            // the reasoning `REMEDIATION` §1.6 Group 1 records for `OSC 52` reads. We are
+            // not alone in it either — probed on this machine, **Ghostty answers nothing
+            // to `CSI 21 t`** while answering 14, 16 and 18 in the same run.
+            //
+            // Arity follows Ghostty, whose rule is the strictest of the three and the
+            // only one that is right about the sub-parameter: a report op carrying extra
+            // parameters is dropped (`qwertty-term-vt-0.4.0/src/stream.rs:1534-1546`,
+            // `params.len() == 1`), and `22`/`23` act only on the *window* title —
+            // `Ps2` of 0 (both) or 2 (window), never 1 (icon), which this terminal does
+            // not have. A bare `CSI 22 t` takes the parameter default of 0 and pushes,
+            // which is rio's reading and xterm's default-parameter convention that every
+            // other arm in this function already follows.
+            't' if intermediates.is_empty() => {
+                let count = params.len();
+                match arg(0, 0) {
+                    14 if count == 1 => {
+                        let (width, height) = t.text_area_px();
+                        t.reply.extend_from_slice(b"\x1b[4;");
+                        push_num(&mut t.reply, height);
+                        t.reply.push(b';');
+                        push_num(&mut t.reply, width);
+                        t.reply.push(b't');
+                    }
+                    16 if count == 1 => {
+                        t.reply.extend_from_slice(b"\x1b[6;");
+                        push_num(&mut t.reply, t.cell_height_px);
+                        t.reply.push(b';');
+                        push_num(&mut t.reply, t.cell_width_px);
+                        t.reply.push(b't');
+                    }
+                    18 if count == 1 => {
+                        let (cols, rows) = (t.cols(), t.rows());
+                        t.reply.extend_from_slice(b"\x1b[8;");
+                        push_num(&mut t.reply, rows);
+                        t.reply.push(b';');
+                        push_num(&mut t.reply, cols);
+                        t.reply.push(b't');
+                    }
+                    22 if matches!(arg(1, 0), 0 | 2) => t.push_title(),
+                    23 if matches!(arg(1, 0), 0 | 2) => t.pop_title(),
+                    _ => {}
+                }
+            }
             // DECSCUSR. `0` means "back to the terminal's own default", which is the
             // user's setting — hence `None` rather than a hard-coded block.
             'q' if intermediates == b" " => {
@@ -2847,6 +3103,23 @@ impl Perform for Performer<'_> {
                         // bit here, the bytes and the trigger with the shell — see
                         // `color_scheme_report` and `set_color_scheme`.
                         2031 => t.report_color_scheme = set,
+                        // `?2048`, in-band size reports — the same shape again: a bit
+                        // here, the bytes and the trigger in `in_band_size_report`.
+                        // **Setting it emits one report immediately**, which is measured
+                        // rather than assumed: Ghostty answered `\x1b[48;38;130;1520;2340t`
+                        // on the mode set alone, before any resize. That is the whole
+                        // point of the mode — a program learns its pixel geometry without
+                        // waiting for the user to drag a window — and a terminal that
+                        // only reported on resize would leave neovim measuring nothing
+                        // until the first drag. Clearing it is silent.
+                        2048 => {
+                            t.in_band_size_reports = set;
+                            if set {
+                                let mut out = std::mem::take(&mut t.reply);
+                                t.in_band_size_report(&mut out);
+                                t.reply = out;
+                            }
+                        }
                         1007 => t.alternate_scroll = set,
                         // Synchronized output. `h` opens a redraw, `l` closes it; the
                         // renderer withholds frames in between. Deliberately not
@@ -2955,6 +3228,7 @@ impl Perform for Performer<'_> {
                     1004 => Some(t.focus_events),
                     1006 => Some(t.mouse.sgr),
                     2031 => Some(t.report_color_scheme),
+                    2048 => Some(t.in_band_size_reports),
                     1007 => Some(t.alternate_scroll),
                     // tmux and neovim both probe for `?2026` before they use it, and read
                     // `0` as "not supported" — so this arm is what actually turns the
@@ -3030,6 +3304,11 @@ impl Perform for Performer<'_> {
                 // sending scheme reports at its successor. The light/dark *value*
                 // stays — it is the OS's truth, not the program's mode.
                 t.report_color_scheme = false;
+                // Same class again: a dead program must not leave the terminal narrating
+                // every resize at its successor's prompt. The cell metrics are *not*
+                // cleared with it — they are the renderer's measurement, not the
+                // program's mode, exactly as the light/dark value above is the OS's.
+                t.in_band_size_reports = false;
                 // Back to the *default*, not to zero — a reset that cleared this would
                 // leave the wheel dead for every pager started afterwards.
                 t.alternate_scroll = true;
@@ -3143,6 +3422,11 @@ impl Perform for Performer<'_> {
                 t.focus_events = false;
                 // As in DECSTR: the reporting mode clears, the light/dark value stays.
                 t.report_color_scheme = false;
+                // Same class again: a dead program must not leave the terminal narrating
+                // every resize at its successor's prompt. The cell metrics are *not*
+                // cleared with it — they are the renderer's measurement, not the
+                // program's mode, exactly as the light/dark value above is the OS's.
+                t.in_band_size_reports = false;
                 // Back to the *default*, not to zero — a reset that cleared this would
                 // leave the wheel dead for every pager started afterwards.
                 t.alternate_scroll = true;
@@ -3181,6 +3465,21 @@ impl Perform for Performer<'_> {
                 // the same granularity real RIS resets, without touching the theme
                 // choice itself (that is a user setting, not terminal state).
                 t.ansi = t.theme.ansi();
+                // The dynamic colours go back with the palette, which is what wezterm
+                // does and what this arm did **not** do until `R7-02e`: a program that
+                // set `OSC 11` and then died holding it left every later program on a
+                // background the user never chose, and `reset` could not undo it.
+                // Measured — wezterm answers its own default background after
+                // `OSC 11 ; rgb:ff/00/00 ST` `ESC c`, and we answered `ff0000`.
+                t.theme.fg = t.base_fg;
+                t.theme.bg = t.base_bg;
+                t.cursor_colour = None;
+                t.retint_default_foreground(t.base_fg);
+                // The parked titles go with it, as rio's full reset does
+                // (`crosswords/mod.rs:3329`). DECSTR deliberately does not: the soft
+                // reset's list is DEC's, and a program using it to unstick a mode has not
+                // asked to lose the titles it parked.
+                t.title_stack.clear();
                 t.wrap_pending = false;
                 t.col = 0;
                 t.row = 0;
@@ -3335,6 +3634,95 @@ impl Perform for Performer<'_> {
                         t.cursor_colour = Some(colour);
                     }
                 }
+            }
+            // `OSC 104 [; index …]`, and `OSC 110`/`111`/`112` — the inverse of the two
+            // arms above. Bare `104` restores the whole palette, `104;1;2` only the
+            // indices named; `110`/`111`/`112` restore the default foreground,
+            // background and cursor colour.
+            //
+            // **Each resets exactly what its set stored, and nothing wider.** `104` is
+            // the line RIS already ran (`t.ansi = t.theme.ansi()`), so the two spellings
+            // cannot drift; `110`/`111` restore `base_fg`/`base_bg`, which is where the
+            // theme's own values went when `OSC 10`/`11` overwrote `theme.fg`/`theme.bg`
+            // in place; `112` clears `cursor_colour` back to `None`, which is precisely
+            // what "no program has asked" means on that slot.
+            //
+            // **`113`–`119` are deliberately absent.** xterm's list runs to 119 —
+            // pointer, Tektronix and highlight colours — and none of their *set* halves
+            // (`13`–`19`) exists here. A reset arm for a colour this terminal never
+            // stored would be a claim of a capability we do not have, which is the rule
+            // `R4e` set for the terminfo and DA1: advertise only what is really there.
+            //
+            // Measured against wezterm, which is the only witness on this axis — rio's
+            // OSC-colour readback answers a constant in this embedding and so cannot
+            // distinguish a reset from a refusal (METHOD §6).
+            b"104" | b"110" | b"111" | b"112" => {
+                match *kind {
+                    b"104" if params.len() > 1 => {
+                        for index_raw in &params[1..] {
+                            let Ok(index) = std::str::from_utf8(index_raw)
+                                .unwrap_or_default()
+                                .parse::<u16>()
+                            else {
+                                continue;
+                            };
+                            // Only 0–15 are stored; past that the palette is pinned to
+                            // the theme and there is nothing a reset could restore.
+                            if let Some(slot) = t.ansi.get_mut(usize::from(index)) {
+                                *slot = t.theme.ansi()[usize::from(index)];
+                            }
+                        }
+                    }
+                    b"104" => t.ansi = t.theme.ansi(),
+                    b"110" => {
+                        t.theme.fg = t.base_fg;
+                        // The same repaint `OSC 10`'s set owes: cells hold resolved
+                        // colours, so the ones carrying the *overridden* default have to
+                        // follow it back.
+                        t.retint_default_foreground(t.base_fg);
+                    }
+                    b"111" => t.theme.bg = t.base_bg,
+                    _ => t.cursor_colour = None,
+                }
+            }
+            // **J9 — desktop notifications.** `OSC 9 ; body` is the growl/iTerm2 spelling;
+            // `OSC 777 ; notify ; title ; body` is the rxvt one. The core parses and
+            // surfaces; the shell posts. Consumers: a long build announcing itself, and
+            // Claude Code's own bell.
+            //
+            // **`OSC 9 ; 4` is not a notification.** OSC 9 carries two protocols on one
+            // number: the growl body, and ConEmu-style *progress* (`9;4;state;progress`).
+            // A terminal that does not separate them hands the user a banner reading
+            // `4;50` every time a program reports a percentage. rio tests for the progress
+            // form first and falls back (`performer/handler.rs:1158-1168`); so does this.
+            // Progress itself is not implemented — there is nothing in this app that would
+            // draw it — so the sequence is recognised and dropped rather than mistaken.
+            b"9" => {
+                let Some(body) = params.get(1).copied() else { return };
+                if body == b"4" {
+                    return;
+                }
+                let Ok(body) = std::str::from_utf8(body) else {
+                    return;
+                };
+                t.notification = Some(Notification {
+                    title: String::new(),
+                    body: body.to_owned(),
+                });
+            }
+            b"777" => {
+                if params.len() < 4 || params[1] != b"notify" {
+                    return;
+                }
+                let (Ok(title), Ok(body)) =
+                    (std::str::from_utf8(params[2]), std::str::from_utf8(params[3]))
+                else {
+                    return;
+                };
+                t.notification = Some(Notification {
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                });
             }
             b"52" => {
                 // `OSC 52 ; selection ; base64`. Only a *set* is honoured here; a read
@@ -3556,6 +3944,10 @@ impl Term {
     /// user just asked for explicitly.
     pub fn set_theme(&mut self, theme: Theme) {
         self.state.theme = theme;
+        // The reset targets move with the palette: after a user theme switch, `OSC 110`
+        // must return to the theme they are looking at, not to the one they left.
+        self.state.base_fg = theme.fg;
+        self.state.base_bg = theme.bg;
         self.state.ansi = theme.ansi();
         // The same test the cells get, not a colour comparison: `DEFAULT_FG` is the bit
         // that means "this follows the palette". Comparing `pen.fg` against the old
@@ -4175,7 +4567,7 @@ mod osc_and_mouse_tests {
             answered,
             vec![
                 1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049,
-                2004, 2026, 2027, 2031
+                2004, 2026, 2027, 2031, 2048
             ],
             "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
              add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \
@@ -5115,6 +5507,14 @@ mod tests {
 
     fn term(cols: u16, rows: u16) -> Term {
         Term::new(cols, rows)
+    }
+
+    /// Drains the reply buffer, so a test that sends several queries reads each answer on
+    /// its own rather than the running concatenation of all of them.
+    fn reply(t: &mut Term) -> String {
+        let out = String::from_utf8(t.state.reply.clone()).expect("replies are ASCII");
+        t.state.reply.clear();
+        out
     }
 
     /// Every way out of a printable run, each checked to have taken the run with it.
@@ -6349,6 +6749,310 @@ mod tests {
         assert!(!reply.contains('\x07'), "got {reply:?}");
     }
 
+    /// **J9 — `OSC 9` and `OSC 777 ; notify`.** The core parses and surfaces; the shell
+    /// posts. The witness is the parsed event, never a real banner.
+    ///
+    /// The control is the first assertion and the last: a reader that cannot say **no
+    /// event** witnesses nothing (METHOD §6), so the slot is checked empty before, and
+    /// checked empty again after a sequence that must not produce one.
+    #[test]
+    fn osc_9_and_777_surface_a_notification_the_shell_can_post() {
+        let mut t = term(20, 5);
+        assert_eq!(t.state.notification, None, "nothing has asked yet");
+
+        feed(&mut t, "\x1b]9;the build finished\x07");
+        assert_eq!(
+            t.state.notification.take(),
+            Some(Notification { title: String::new(), body: "the build finished".into() }),
+            "OSC 9 carries a body and no title"
+        );
+        assert_eq!(t.state.notification, None, "the slot is taken, not left filled");
+
+        feed(&mut t, "\x1b]777;notify;mt;the build finished\x1b\\");
+        assert_eq!(
+            t.state.notification.take(),
+            Some(Notification { title: "mt".into(), body: "the build finished".into() }),
+            "OSC 777 carries both"
+        );
+    }
+
+    /// **`OSC 9 ; 4` is ConEmu progress, not a notification.** A terminal that does not
+    /// separate the two hands the user a banner reading `4;50` every time a program
+    /// reports a percentage. rio tests for the progress form first and falls back; so do
+    /// we, and the reading is what the slot stays empty for.
+    #[test]
+    fn osc_9_progress_reports_do_not_become_notifications() {
+        let mut t = term(20, 5);
+        for sequence in ["\x1b]9;4;1;50\x07", "\x1b]9;4;0;0\x07", "\x1b]9\x07", "\x1b]777;notify\x07"] {
+            feed(&mut t, sequence);
+            assert_eq!(t.state.notification, None, "{sequence:?} must not raise a notification");
+        }
+        // The control: the arm is reached and does fire for a real one.
+        feed(&mut t, "\x1b]9;real\x07");
+        assert!(t.state.notification.is_some(), "the reader is stuck at `no event`");
+    }
+
+    /// **I14 — the three size reports answer from real state.** The consistency check is
+    /// the one that catches the whole class of error at once: `14 t` divided by `18 t`
+    /// must equal `16 t`, which it can only do if the pixel answer is the *text area* and
+    /// not the padded drawable. Ghostty's own numbers pass the same check
+    /// (14 x 40 = 560, 42 x 18 = 756).
+    #[test]
+    fn csi_t_size_reports_are_internally_consistent() {
+        let mut t = term(42, 14);
+        t.state.set_cell_size(18, 40);
+        feed(&mut t, "\x1b[14t");
+        assert_eq!(reply(&mut t), "\x1b[4;560;756t", "14 t: the text area in pixels");
+        feed(&mut t, "\x1b[16t");
+        assert_eq!(reply(&mut t), "\x1b[6;40;18t", "16 t: one cell in pixels");
+        feed(&mut t, "\x1b[18t");
+        assert_eq!(reply(&mut t), "\x1b[8;14;42t", "18 t: the text area in cells");
+    }
+
+    /// The reports follow the state rather than a constant — a resize and a font change
+    /// each move them, which is what "answer from real state" has to mean.
+    #[test]
+    fn csi_t_size_reports_follow_a_resize_and_a_font_change() {
+        let mut t = term(42, 14);
+        t.state.set_cell_size(18, 40);
+        feed(&mut t, "\x1b[18t");
+        assert_eq!(reply(&mut t), "\x1b[8;14;42t");
+        t.resize(80, 24);
+        feed(&mut t, "\x1b[18t");
+        assert_eq!(reply(&mut t), "\x1b[8;24;80t", "18 t must follow the grid");
+        feed(&mut t, "\x1b[14t");
+        assert_eq!(reply(&mut t), "\x1b[4;960;1440t", "14 t must follow it too");
+        t.state.set_cell_size(20, 44);
+        feed(&mut t, "\x1b[16t");
+        assert_eq!(reply(&mut t), "\x1b[6;44;20t", "16 t must follow the cell metrics");
+    }
+
+    /// A model with no window answers zero rather than staying silent: a program that
+    /// queries and waits for an answer hangs, which is defect `J2-a`'s lesson one row
+    /// over. `18 t` is always answerable — the grid exists with or without pixels.
+    #[test]
+    fn csi_t_answers_before_the_shell_has_reported_any_pixels() {
+        let mut t = term(42, 14);
+        feed(&mut t, "\x1b[14t");
+        assert_eq!(reply(&mut t), "\x1b[4;0;0t", "unknown pixels are zero, not silence");
+        feed(&mut t, "\x1b[18t");
+        assert_eq!(reply(&mut t), "\x1b[8;14;42t", "the cell answer needs no pixels");
+    }
+
+    /// **`CSI 21 t` — the title query — is refused, and that is a security decision.**
+    /// Reading the title back turns whatever the shell put there (cwd, branch, the
+    /// running command) into an exfiltration channel for any program that can write to
+    /// the tty, which is `REMEDIATION` §1.6 Group 1's reasoning for `OSC 52` reads.
+    /// Ghostty, probed on this machine, answers nothing to it either.
+    ///
+    /// A report op carrying extra parameters is dropped, which is Ghostty's arity rule.
+    #[test]
+    fn csi_t_refuses_the_title_query_and_every_op_it_does_not_implement() {
+        let mut t = term(42, 14);
+        t.state.set_cell_size(18, 40);
+        for sequence in ["\x1b[21t", "\x1b[19t", "\x1b[1t", "\x1b[14;1t", "\x1b[18;2t", "\x1b[t"] {
+            feed(&mut t, sequence);
+            assert_eq!(reply(&mut t), "", "{sequence:?} must be silent");
+        }
+        // The control: the arm is reached at all, and answers when it should.
+        feed(&mut t, "\x1b[18t");
+        assert_eq!(reply(&mut t), "\x1b[8;14;42t");
+    }
+
+    /// **I15 — the title stack.** Push, change, pop; and popping an empty stack keeps the
+    /// title the terminal has rather than clearing it.
+    #[test]
+    fn csi_t_pushes_and_pops_the_window_title() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]0;first\x07");
+        feed(&mut t, "\x1b[22;0t");
+        feed(&mut t, "\x1b]0;second\x07");
+        assert_eq!(t.state.title, "second");
+        feed(&mut t, "\x1b[23;0t");
+        assert_eq!(t.state.title, "first", "23 t restores the parked title");
+        feed(&mut t, "\x1b[23;0t");
+        assert_eq!(t.state.title, "first", "an empty stack pops to a no-op, not to a clear");
+    }
+
+    /// The sub-parameter is not decoration: `1` is the *icon* title, which this terminal
+    /// does not have, so `22;1t` must park nothing — Ghostty's rule
+    /// (`qwertty-term-vt-0.4.0/src/stream.rs:1551`). Bare `22 t` takes the parameter
+    /// default of 0 and pushes, which is rio's reading and this file's own convention.
+    #[test]
+    fn csi_t_title_stack_reads_the_sub_parameter() {
+        for (sequence, parked) in [("\x1b[22;1t", false), ("\x1b[22;2t", true), ("\x1b[22t", true)] {
+            let mut t = term(20, 5);
+            feed(&mut t, "\x1b]0;first\x07");
+            feed(&mut t, sequence);
+            feed(&mut t, "\x1b]0;second\x07");
+            feed(&mut t, "\x1b[23;0t");
+            let restored = t.state.title == "first";
+            assert_eq!(restored, parked, "{sequence:?} parked the title: {restored}, wanted {parked}");
+        }
+    }
+
+    /// The stack is bounded, and overflow drops the **oldest** — rio's policy. The one
+    /// that matters is that the most recent push is still the next pop.
+    #[test]
+    fn the_title_stack_is_bounded_and_drops_the_oldest() {
+        let mut t = term(20, 5);
+        for i in 0..TITLE_STACK_MAX_DEPTH + 10 {
+            feed(&mut t, &format!("\x1b]0;t{i}\x07"));
+            feed(&mut t, "\x1b[22;0t");
+        }
+        assert_eq!(t.state.title_stack.len(), TITLE_STACK_MAX_DEPTH, "the cap holds");
+        feed(&mut t, "\x1b[23;0t");
+        assert_eq!(
+            t.state.title,
+            format!("t{}", TITLE_STACK_MAX_DEPTH + 9),
+            "the newest push must survive the overflow"
+        );
+        assert_eq!(t.state.title_stack[0], format!("t{}", 10), "the oldest ten were dropped");
+    }
+
+    /// RIS clears the parked titles, as rio's full reset does; DECSTR deliberately does
+    /// not — a program unsticking a mode has not asked to lose them.
+    #[test]
+    fn ris_clears_the_title_stack_and_decstr_does_not() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]0;first\x07\x1b[22;0t\x1b]0;second\x07");
+        feed(&mut t, "\x1b[!p");
+        assert_eq!(t.state.title_stack.len(), 1, "DECSTR keeps the parked titles");
+        feed(&mut t, "\x1bc");
+        assert!(t.state.title_stack.is_empty(), "RIS clears them");
+    }
+
+    /// **H12 — `?2048`, in-band size reports.** Setting the mode emits one report at
+    /// once, measured off Ghostty rather than assumed; clearing it is silent; and while
+    /// the mode is off `in_band_size_report` writes nothing, which is the control that
+    /// makes the other two readings mean something.
+    #[test]
+    fn mode_2048_reports_on_the_set_and_on_demand_afterwards() {
+        let mut t = term(42, 14);
+        t.state.set_cell_size(18, 40);
+        let mut out = Vec::new();
+        assert!(!t.state.in_band_size_report(&mut out), "no program has asked yet");
+        assert!(out.is_empty(), "nothing may go out unasked");
+
+        feed(&mut t, "\x1b[?2048h");
+        assert_eq!(reply(&mut t), "\x1b[48;14;42;560;756t", "the set emits one report at once");
+        assert!(t.state.in_band_size_report(&mut out), "the mode is on");
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "\x1b[48;14;42;560;756t");
+
+        t.resize(80, 24);
+        out.clear();
+        assert!(t.state.in_band_size_report(&mut out));
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            "\x1b[48;24;80;960;1440t",
+            "the report follows the grid"
+        );
+
+        feed(&mut t, "\x1b[?2048l");
+        assert_eq!(reply(&mut t), "", "clearing the mode is silent");
+        out.clear();
+        assert!(!t.state.in_band_size_report(&mut out), "and stops the reports");
+        assert!(out.is_empty());
+    }
+
+    /// DECRQM answers `?2048` off the same field the `h`/`l` arm writes, and both resets
+    /// clear the mode without clearing the renderer's cell metrics.
+    #[test]
+    fn decrqm_reports_in_band_size_reports_and_the_resets_clear_it() {
+        let mut t = term(42, 14);
+        t.state.set_cell_size(18, 40);
+        feed(&mut t, "\x1b[?2048$p");
+        assert_eq!(reply(&mut t), "\x1b[?2048;2$y", "reset until a program asks");
+        feed(&mut t, "\x1b[?2048h");
+        let _ = reply(&mut t);
+        feed(&mut t, "\x1b[?2048$p");
+        assert_eq!(reply(&mut t), "\x1b[?2048;1$y");
+        feed(&mut t, "\x1b[!p");
+        feed(&mut t, "\x1b[?2048$p");
+        assert_eq!(reply(&mut t), "\x1b[?2048;2$y", "DECSTR clears it");
+        feed(&mut t, "\x1b[?2048h");
+        let _ = reply(&mut t);
+        feed(&mut t, "\x1bc");
+        feed(&mut t, "\x1b[?2048$p");
+        assert_eq!(reply(&mut t), "\x1b[?2048;2$y", "RIS clears it");
+        // The metrics are the renderer's measurement, not the program's mode.
+        feed(&mut t, "\x1b[16t");
+        assert_eq!(reply(&mut t), "\x1b[6;40;18t", "a reset must not forget the cell size");
+    }
+
+    /// **J8 — `OSC 104`.** Bare resets the whole palette, an index list resets only the
+    /// indices named. Read through a painted cell rather than through the query, so the
+    /// test witnesses the value `apply_sgr` actually reaches and not just the reply.
+    #[test]
+    fn osc_104_resets_the_palette_whole_or_by_index() {
+        let mut t = term(20, 5);
+        let stock_1 = default_theme().ansi()[1];
+        let stock_2 = default_theme().ansi()[2];
+        feed(&mut t, "\x1b]4;1;#ff0000;2;#00ff00\x07");
+        feed(&mut t, "\x1b]104;2\x07");
+        feed(&mut t, "\x1b[31mR\x1b[32mG");
+        assert_eq!(t.cell(0, 0).unwrap().fg, pack(0xff, 0x00, 0x00), "104;2 must leave index 1 set");
+        assert_eq!(t.cell(1, 0).unwrap().fg, stock_2, "104;2 must restore index 2");
+        feed(&mut t, "\x1b]104\x07");
+        feed(&mut t, "\x1b[H\x1b[31mR");
+        assert_eq!(t.cell(0, 0).unwrap().fg, stock_1, "bare 104 must restore the whole palette");
+    }
+
+    /// **J8 — `OSC 110`/`111`/`112`.** Each restores exactly the slot its set wrote, and
+    /// `112` restores it to `None` — "no program has asked" — rather than to a colour.
+    #[test]
+    fn osc_110_111_112_restore_the_defaults_their_sets_overwrote() {
+        let mut t = term(20, 5);
+        let (fg, bg) = (default_theme().fg, default_theme().bg);
+        feed(&mut t, "\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07");
+        assert_eq!(t.state.theme.fg, pack(0x11, 0x22, 0x33));
+        feed(&mut t, "\x1b]110\x07");
+        assert_eq!(t.state.theme.fg, fg, "110 restores the theme's own foreground");
+        assert_eq!(t.state.theme.bg, pack(0x44, 0x55, 0x66), "110 must not touch the background");
+        feed(&mut t, "\x1b]111\x07");
+        assert_eq!(t.state.theme.bg, bg, "111 restores the theme's own background");
+        assert_eq!(t.state.cursor_colour, Some(pack(0x77, 0x88, 0x99)), "111 must not touch the cursor");
+        feed(&mut t, "\x1b]112\x07");
+        assert_eq!(t.state.cursor_colour, None, "112 returns the slot to `None`, not to a colour");
+    }
+
+    /// The repaint half `OSC 10`'s set already owes: cells hold resolved colours, so a
+    /// cell painted under the *overridden* default has to follow the reset back.
+    #[test]
+    fn osc_110_retints_the_cells_that_followed_the_overridden_default() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]10;#112233\x07");
+        feed(&mut t, "A");
+        assert_eq!(t.cell(0, 0).unwrap().fg, pack(0x11, 0x22, 0x33));
+        feed(&mut t, "\x1b]110\x07");
+        assert_eq!(t.cell(0, 0).unwrap().fg, default_theme().fg, "the cell must follow the reset");
+    }
+
+    /// A user theme switch moves the reset targets with it, or `OSC 110` would return to
+    /// the palette the user left rather than the one they are looking at.
+    #[test]
+    fn a_theme_switch_moves_what_osc_110_restores() {
+        let mut t = term(20, 5);
+        let other = crate::THEMES.iter().find(|th| th.fg != default_theme().fg).copied().unwrap();
+        feed(&mut t, "\x1b]10;#112233\x07");
+        t.set_theme(other);
+        feed(&mut t, "\x1b]10;#445566\x07\x1b]110\x07");
+        assert_eq!(t.state.theme.fg, other.fg, "110 must restore the theme in force now");
+    }
+
+    /// **RIS restores the dynamic colours, and did not before `R7-02e`.** A program that
+    /// set `OSC 11` and died holding it left every later program on a background the
+    /// user never chose, and `reset` could not undo it. wezterm restores all three.
+    #[test]
+    fn ris_restores_the_dynamic_colours_as_well_as_the_palette() {
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07");
+        feed(&mut t, "\x1bc");
+        assert_eq!(t.state.theme.fg, default_theme().fg, "RIS restores the foreground");
+        assert_eq!(t.state.theme.bg, default_theme().bg, "RIS restores the background");
+        assert_eq!(t.state.cursor_colour, None, "RIS restores the cursor colour");
+    }
+
     /// base16-shell and similar palette scripts set the whole 16-colour table in one
     /// `OSC 4 ; i0 ; spec0 ; i1 ; spec1 ; …` sequence — every pair after the first must
     /// land, not just the leading one.
@@ -7046,6 +7750,40 @@ mod tests {
             t.cell(3, 0).unwrap().fg,
             "the pen the program was drawing with survives all three"
         );
+    }
+
+    /// The same fallback for `R7-02e`'s seven sequences, and the proof is byte equality
+    /// against a run that never sends them: **a program that sends none of these sees
+    /// exactly what it saw before this session existed.**
+    ///
+    /// Every arm added here is either a query (silent until asked), a mode bit (silent
+    /// until set), or a reset of something a set had to change first. None of them
+    /// prints, moves the cursor, or touches the pen — which is what makes the whole
+    /// group safe to add to a terminal shipping a beta.
+    #[test]
+    fn none_of_this_sessions_sequences_reach_the_screen() {
+        let plain = {
+            let mut t = term(20, 5);
+            feed(&mut t, "\x1b[31mab\x1b[32mcd");
+            (line(&t, 0), t.cursor(), t.cell(0, 0).unwrap().fg, t.cell(3, 0).unwrap().fg)
+        };
+        let mut t = term(20, 5);
+        feed(&mut t, "\x1b[31mab");
+        // The resets, the title stack, the size reports that need no query, and the
+        // notification arms — interleaved with the drawing rather than bracketing it.
+        feed(&mut t, "\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
+        feed(&mut t, "\x1b[22;0t\x1b[23;0t\x1b[21t\x1b[19t");
+        feed(&mut t, "\x1b]9;a build finished\x07\x1b]777;notify;mt;done\x1b\\");
+        feed(&mut t, "\x1b[32mcd");
+        assert_eq!(
+            (line(&t, 0), t.cursor(), t.cell(0, 0).unwrap().fg, t.cell(3, 0).unwrap().fg),
+            plain,
+            "one of this session's sequences reached the screen"
+        );
+        assert_eq!(t.state.reply, b"", "none of them answers unasked — `21 t` least of all");
+        // The two that *do* leave state leave it where the shell can see it and the
+        // screen cannot, which is the seam this whole group is built on.
+        assert!(t.state.notification.is_some(), "the notification arm was reached at all");
     }
 
     // --- alternate scroll (?1007) ---

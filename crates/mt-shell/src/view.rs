@@ -28,6 +28,72 @@ use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
 
 use crate::keys::{self, Modifiers};
+
+/// Posts a desktop notification a program asked for with `OSC 9` or `OSC 777` (J9).
+///
+/// **Three ways this does nothing, all of them by design.**
+///
+/// * **The app is not bundled.** `UNUserNotificationCenter.currentNotificationCenter` is
+///   documented to raise for a process with no bundle identifier, and every test binary in
+///   this repository is exactly that. The guard is therefore not defensive tidiness — it is
+///   what keeps `cargo xtask gate` from raising an Objective-C exception in `appkit`, and it
+///   is why no test here ever fires a real banner.
+/// * **The user has not granted permission.** The authorization request is fired once, and
+///   whether it is granted is Notification Centre's business; a refused request means the
+///   `add` below is dropped by the system. Nothing is retried and nothing is reported —
+///   a terminal that nagged about notification permission because a build script rang
+///   would be worse than one that stays quiet.
+/// * **The post fails.** The completion handler is `None`, so an error is discarded. There
+///   is no user-visible recovery from "the banner did not appear", and the alternative is
+///   printing at a terminal the user is reading.
+fn post_desktop_notification(notification: &mt_core::Notification) {
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNUserNotificationCenter,
+    };
+    // No bundle identifier, no notification centre — see the doc comment. This is the one
+    // check that must come before touching the framework at all.
+    if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
+    }
+    let centre = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
+    unsafe {
+        centre.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+            &block2::RcBlock::new(|_granted: objc2::runtime::Bool, _err: *mut objc2_foundation::NSError| {}),
+        );
+    }
+    let content = unsafe { UNMutableNotificationContent::new() };
+    // `OSC 9` carries no title of its own, so the app's name stands in rather than an
+    // empty line: a banner with a blank title reads as a system message, not as ours.
+    let title = if notification.title.is_empty() {
+        "Metal Terminal"
+    } else {
+        &notification.title
+    };
+    unsafe {
+        content.setTitle(&NSString::from_str(title));
+        content.setBody(&NSString::from_str(&notification.body));
+    }
+    // A fresh identifier per post: reusing one *replaces* the banner already on screen,
+    // which would silently collapse two finished builds into one.
+    let identifier = NSString::from_str(&format!(
+        "mt-osc-notification-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let request = unsafe {
+        UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &identifier,
+            &content,
+            None,
+        )
+    };
+    unsafe { centre.addNotificationRequest_withCompletionHandler(&request, None) };
+}
+
+
 use crate::split::PaneSplitView;
 
 const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
@@ -3759,6 +3825,11 @@ impl TerminalView {
             let string_type = unsafe { NSPasteboardTypeString };
             pasteboard.setString_forType(&NSString::from_str(&text), string_type);
         }
+        // J9: `OSC 9` / `OSC 777` asked for a desktop notification. The core parsed it;
+        // this is the only place that can post one.
+        if let Some(notification) = renderer.take_notification() {
+            post_desktop_notification(&notification);
+        }
         // CAMetalDisplayLink already owns this update's drawable. Prepare immediately
         // and commit before its targetTimestamp deadline; keeping this CPU section
         // small is what preserves the one-frame latency requested above.
@@ -5111,6 +5182,29 @@ fn even_dividers(split: &NSSplitView) {
 
 #[cfg(test)]
 mod tests {
+    /// **J9's guard, and the reason no test in this repository ever fires a banner.**
+    ///
+    /// `UNUserNotificationCenter::currentNotificationCenter` raises for a process with no
+    /// bundle identifier, and every test binary here is one. This calls the poster with a
+    /// real notification and asserts only that it returns: reaching the framework at all
+    /// would raise an Objective-C exception and take the `appkit` step with it.
+    ///
+    /// The control is the bundle check itself — if `bundleIdentifier` ever answers `Some`
+    /// under `cargo test`, this test would start posting and the assertion below says so
+    /// before the banner does.
+    #[test]
+    fn a_notification_from_an_unbundled_process_posts_nothing() {
+        assert!(
+            objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none(),
+            "the test binary has a bundle identifier — the notification guard is now live \
+             in tests and this test is about to post a real banner"
+        );
+        super::post_desktop_notification(&mt_core::Notification {
+            title: "mt".into(),
+            body: "the build finished".into(),
+        });
+    }
+
     /// The bug the owner hit: in a split, `⌘←` and `⌘→` did nothing in the right pane.
     ///
     /// They are pane chords, and `performKeyEquivalent:` stops at the first view that

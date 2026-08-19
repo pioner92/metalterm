@@ -47,9 +47,26 @@ draw() {
 
 trap draw WINCH
 draw
+# `read` failing is not the end of input. A `SIGWINCH` delivered while it is blocked
+# interrupts the call, and on a shell that does not restart it the line the test typed is
+# gone: the `&&` this loop used to carry then short-circuited and the `quit` was never
+# seen. Status above 128 is that interrupt, so the partial is kept and the read resumed;
+# status 1 with nothing read is the pane going away, which ends the fixture rather than
+# spinning on a closed pty. Measured on this machine `/bin/sh` is bash 3.2 and *does*
+# restart the read (R7-02e: 220 trials, quiet and loaded, none lost), so this is the loop
+# being correct on every `sh` rather than a repair of a reproduced failure here.
+pending=''
 while :; do
-    if IFS= read -r command && [ "$command" = quit ]; then
+    IFS= read -r chunk
+    status=$?
+    pending="$pending$chunk"
+    if [ "$pending" = quit ]; then
         break
     fi
+    if [ $status -gt 128 ]; then
+        continue
+    fi
+    pending=''
+    [ $status -eq 0 ] || break
 done
 printf '\033[r\r\nCODEX-RESIZE-FIXTURE-EXITED\r\n'
