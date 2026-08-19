@@ -1,8 +1,9 @@
 //! The auto-hiding scroll rail.
 //!
 //! "Scroll Indicator.dc.html" (`~/Downloads/Metal Terminal App Design/`), card `12a`,
-//! is the picked direction over the `elements::scroll` catalogue entry's 6 pt gutter +
-//! track + marks: a 3 pt hairline thumb, nothing else. "Answers 'where am I' and
+//! is the picked direction over the `scroll` catalogue entry's 6 pt gutter + track +
+//! marks — that entry went with the catalogue on 2026-08-19; this is what shipped
+//! instead: a 3 pt hairline thumb, nothing else. "Answers 'where am I' and
 //! nothing else — the cheapest honest indicator." Its own engineering note: *"Auto-hide
 //! belongs to the pointer, not the buffer: fade a second after the last wheel event,
 //! not a second after the last line."* — so [`Rail::note_scroll`] is wired to user

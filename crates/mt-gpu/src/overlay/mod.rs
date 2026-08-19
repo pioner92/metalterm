@@ -475,8 +475,6 @@ pub enum Action {
     Effect(u32),
     /// Select a palette by its index in [`mt_core::THEMES`].
     Theme(usize),
-    /// Place one output element by its catalogue id.
-    Element(u16),
     ClosePalette,
     ScrollToTop,
     ScrollToBottom,
