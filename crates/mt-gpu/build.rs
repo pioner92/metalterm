@@ -13,6 +13,21 @@
 
 use std::{env, fs, path::PathBuf, process::Command};
 
+/// The oldest macOS the shaders must run on, and the reason this file passes
+/// `-mmacosx-version-min` rather than letting `xcrun` pick.
+///
+/// Without the flag the Metal frontend takes its deployment target from the *SDK on the build
+/// machine*, so a host on macOS 26 stamps every function `air64_v28-apple-macosx26.0.0`. The
+/// library still loads on an older OS; the rejection lands one stage later, at
+/// `newRenderPipelineStateWithDescriptor:` — `Function substrate_fragment has a deployment
+/// target (0x00020008) which is incompatible with this OS (0x00020006)`. That shipped in 0.1.0
+/// and 0.1.1 and made the app unlaunchable on every macOS below 26 while `Info.plist` advertised
+/// 14.0. Nothing about the build was red.
+///
+/// Must equal `LSMinimumSystemVersion` in `xtask`'s `info_plist`; `xtask`'s bundle step reads the
+/// stamp back off the bundled `.metallib` and refuses to ship if the two drift apart.
+const MACOS_MIN: &str = "14.0";
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -39,6 +54,7 @@ fn main() {
 
         let mut cmd = Command::new("xcrun");
         cmd.args(["-sdk", "macosx", "metal", "-std=metal3.1", "-ffast-math"]);
+        cmd.arg(format!("-mmacosx-version-min={MACOS_MIN}"));
         if debug {
             // Shader source in Metal frame captures; strip in release.
             cmd.args(["-gline-tables-only", "-frecord-sources"]);

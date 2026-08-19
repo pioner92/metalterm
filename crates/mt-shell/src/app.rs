@@ -176,18 +176,33 @@ pub(crate) fn broadcast_settings() {
 /// A tab or split that cannot reach this has nothing to draw with, so the error is
 /// reported where it happens rather than papered over.
 pub(crate) fn context() -> Option<Rc<GpuContext>> {
+    try_context().ok()
+}
+
+/// The same, keeping the reason.
+///
+/// `context()` throws the error away because a tab that cannot reach the GPU has nothing to do
+/// with it. Start-up does: the reason is the whole diagnosis, and it used to reach the user as
+/// the fixed string `no Metal context` through an `eprintln!` that a Finder launch discards —
+/// which is how a shader library stamped for macOS 26 shipped twice with nobody able to say why
+/// the app would not open. Every failure now names its stage and lands in
+/// `~/Library/Logs/Metalterm/`.
+pub(crate) fn try_context() -> Result<Rc<GpuContext>, mt_gpu::GpuError> {
     CONTEXT.with_borrow_mut(|slot| {
         if let Some(ctx) = slot {
-            return Some(Rc::clone(ctx));
+            return Ok(Rc::clone(ctx));
         }
         match GpuContext::new(DRAWABLE_FORMAT) {
             Ok(ctx) => {
                 *slot = Some(Rc::clone(&ctx));
-                Some(ctx)
+                Ok(ctx)
             }
             Err(error) => {
-                eprintln!("metalterm: cannot create the Metal context: {error}");
-                None
+                crate::diag::log(format_args!(
+                    "gpu: {} failed: {error}",
+                    error.stage()
+                ));
+                Err(error)
             }
         }
     })
@@ -226,9 +241,34 @@ pub fn run() {
     // The window is not on screen yet, so take the main screen's scale; the view
     // re-creates the atlas if it lands on a display with a different one.
     let scale = NSScreen::mainScreen(mtm).map_or(2.0, |s| s.backingScaleFactor());
-    let Some(ctx) = context() else {
-        fatal(mtm, "Metalterm cannot start", "no Metal context");
-        return;
+    let ctx = match try_context() {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            // `try_context` has already named the stage and the error. What start-up adds is the
+            // environment, and it goes to the log rather than the alert: it is what a bug report
+            // needs and what nobody can be asked to retype. `device_report` runs only on the way
+            // out, so a healthy launch never pays for the second device enumeration.
+            crate::diag::log(format_args!("gpu: {}", mt_gpu::device_report()));
+            crate::diag::log(format_args!(
+                "gpu: shader library {}",
+                mt_gpu::metallib_path().display()
+            ));
+            crate::diag::log(format_args!("host: {}", crate::diag::host_report()));
+            // Redacted for the alert, whole in the log above. `MetallibMissing` carries
+            // `env!("MT_METALLIB")` — the *build machine's* absolute path, baked into every
+            // release binary — and a dialog on someone else's Mac is no place for it.
+            fatal(
+                mtm,
+                "Metalterm cannot start",
+                &format!(
+                    "{} failed.\n\n{}\n\nDetails were written to \
+                     ~/Library/Logs/Metalterm/metalterm.log",
+                    error.stage(),
+                    crate::diag::redact_for_display(&error.to_string())
+                ),
+            );
+            return;
+        }
     };
     let renderer = match Renderer::new(ctx, scale) {
         Ok(r) => r,

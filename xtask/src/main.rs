@@ -12,6 +12,14 @@ use std::{env, fs};
 
 const APP_NAME: &str = "Metalterm";
 const BUNDLE_ID: &str = "dev.metalterm.Metalterm";
+
+/// The oldest macOS this app claims to run on. Goes into `LSMinimumSystemVersion`, and
+/// `check_metallib_floor` holds the shipped shader library to it.
+///
+/// `crates/mt-gpu/build.rs` carries the same number as `MACOS_MIN` and passes it to the shader
+/// compiler. The two are separate because a build script cannot read a constant out of xtask;
+/// the check below is what keeps them honest.
+const MACOS_MIN: &str = "14.0";
 /// Base name of the icon: `assets/icon/<ICON_NAME>.iconset` in, `<ICON_NAME>.icns` out,
 /// and the extensionless value `CFBundleIconFile` wants.
 const ICON_NAME: &str = "Metalterm";
@@ -122,6 +130,10 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
     let metallib = find_metallib(&root, profile)?;
     fs::copy(&metallib, resources.join("default.metallib"))
         .map_err(|e| format!("copying the metallib: {e}"))?;
+    // On the copy that ships, not the one in `target/`: `find_metallib` picks newest-by-mtime
+    // across every `mt-gpu-*` build directory, so the file the check must vouch for is the one
+    // that ended up in the bundle.
+    check_metallib_floor(&resources.join("default.metallib"), MACOS_MIN)?;
 
     build_icon(&root, &resources)?;
     embed_sparkle(&root, &app)?;
@@ -736,6 +748,64 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 
 /// `build.rs` writes the metallib into `mt-gpu`'s `OUT_DIR`, whose hash we do not know
 /// here. Search for it rather than guessing.
+/// Refuses to ship a shader library stamped newer than the macOS the app claims to support.
+///
+/// This is the check that was missing. `xcrun metal` takes its deployment target from the SDK on
+/// the build machine unless told otherwise, so a host on macOS 26 produced a `.metallib` every
+/// function of which was stamped `macosx26.0`, while `Info.plist` advertised 14.0. The library
+/// loads on an older OS and then `newRenderPipelineStateWithDescriptor:` rejects the first
+/// function — the app died at start-up with `no Metal context` on every Mac below 26. It shipped
+/// that way in 0.1.0 and 0.1.1 because nothing in the build was red: the shaders compiled, the
+/// tests passed, and the developer's own machine was the one OS that could run the result.
+///
+/// Reads the `MTLB` header rather than shelling out to `metal-readobj`, which lives in a cryptex
+/// mount that is not guaranteed present. Layout, confirmed against `metal-readobj` at deployment
+/// targets 14.0/14.4/15.2/26.0/26.3: magic at 0, then a `u16` platform major at byte 12 and a
+/// `u8` platform minor at byte 14.
+fn check_metallib_floor(metallib: &Path, floor: &str) -> Result<(), String> {
+    let bytes = fs::read(metallib).map_err(|e| format!("reading {}: {e}", metallib.display()))?;
+    if bytes.len() < 16 || &bytes[0..4] != b"MTLB" {
+        return Err(format!("{} is not a metallib", metallib.display()));
+    }
+    // The version bytes are a *platform's* version, so reading them without checking which
+    // platform is how an iOS library built for 12.0 would sail past a macOS 14.0 floor. Low
+    // nibble of byte 11, confirmed against `metal-readobj`: macOS 0x1, iOS 0x2, simulator 0x7.
+    const PLATFORM_MACOS: u8 = 0x1;
+    let platform = bytes[11] & 0x0f;
+    if platform != PLATFORM_MACOS {
+        return Err(format!(
+            "{} is built for platform {platform:#x}, not macOS ({PLATFORM_MACOS:#x}) — check the \
+             `-sdk` passed to `metal` in crates/mt-gpu/build.rs",
+            metallib.display()
+        ));
+    }
+
+    let major = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let minor = bytes[14];
+
+    let (want_major, want_minor) = floor
+        .split_once('.')
+        .ok_or_else(|| format!("deployment floor `{floor}` is not `<major>.<minor>`"))?;
+    let want_major: u16 = want_major
+        .parse()
+        .map_err(|e| format!("deployment floor `{floor}`: {e}"))?;
+    let want_minor: u8 = want_minor
+        .parse()
+        .map_err(|e| format!("deployment floor `{floor}`: {e}"))?;
+
+    if (major, minor) > (want_major, want_minor) {
+        return Err(format!(
+            "the shader library is built for macOS {major}.{minor} but the app advertises \
+             LSMinimumSystemVersion {floor}. Every Mac below {major}.{minor} would fail at \
+             pipeline creation with `no Metal context`. Check `-mmacosx-version-min` in \
+             crates/mt-gpu/build.rs, and force a rebuild of the shaders \
+             (`cargo clean -p mt-gpu`) — build.rs does not re-run when only its output is stale."
+        ));
+    }
+    println!("xtask: shader library targets macOS {major}.{minor}, floor {floor} — ok");
+    Ok(())
+}
+
 fn find_metallib(root: &Path, profile: &str) -> Result<PathBuf, String> {
     let build_dir = root.join("target").join(profile).join("build");
     let mut found: Option<(PathBuf, std::time::SystemTime)> = None;
@@ -891,7 +961,7 @@ fn info_plist(build: &str, number: &str) -> String {
     <key>CFBundleShortVersionString</key><string>{version}</string>
     <key>CFBundleVersion</key><string>{number}</string>
     <key>MTBuildCommit</key><string>{build}</string>
-    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSMinimumSystemVersion</key><string>{MACOS_MIN}</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 {sparkle}{usage}</dict>
@@ -957,6 +1027,86 @@ mod tests {
         let none = "<a href=\"https://example.invalid/other.dmg\">x</a>";
         rewrite_download_link(none, "Metalterm-0.1.2.dmg", page)
             .expect_err("a page with no download link must be rejected");
+    }
+
+    /// A metallib header with the platform version this build was stamped with.
+    ///
+    /// Byte-for-byte the first 16 bytes `xcrun metallib` emits, with the two version fields
+    /// substituted — the real files differ past the header only in content this check ignores.
+    fn header(major: u16, minor: u8, platform: u8) -> Vec<u8> {
+        let mut bytes = vec![0u8; 16];
+        bytes[0..4].copy_from_slice(b"MTLB");
+        bytes[4] = 0x01;
+        bytes[5] = 0x80;
+        bytes[6] = 0x02;
+        bytes[11] = 0x80 | platform;
+        bytes[12..14].copy_from_slice(&major.to_le_bytes());
+        bytes[14] = minor;
+        bytes
+    }
+
+    /// The fixture path carries the pid: two overlapping runs of this binary — a developer's
+    /// `cargo test` alongside `cargo xtask gate app`, or two worktrees sharing `/tmp` — would
+    /// otherwise share one directory, and one run's `remove_dir_all` would delete the other's
+    /// fixture mid-read. That fails as `No such file or directory`, which reads like the guard
+    /// regressing rather than like a flake.
+    fn check_platform(major: u16, minor: u8, platform: u8) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-metallib-floor-{}-{major}-{minor}-{platform}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("a temp dir");
+        let path = dir.join("default.metallib");
+        fs::write(&path, header(major, minor, platform)).expect("writing the fixture");
+        let verdict = check_metallib_floor(&path, MACOS_MIN);
+        let _ = fs::remove_dir_all(&dir);
+        verdict
+    }
+
+    fn check(major: u16, minor: u8) -> Result<(), String> {
+        check_platform(major, minor, 0x1)
+    }
+
+    /// The regression this whole check exists for.
+    ///
+    /// 0.1.0 and 0.1.1 both shipped a library stamped `macosx26.0` behind an
+    /// `LSMinimumSystemVersion` of 14.0, and every Mac below macOS 26 died at start-up with
+    /// `no Metal context`. A build on any macOS 26 host reproduces it the moment
+    /// `-mmacosx-version-min` is dropped from `crates/mt-gpu/build.rs`, and nothing else in the
+    /// build — not the shader compile, not the test suite, not the signature — goes red.
+    #[test]
+    fn a_library_stamped_above_the_floor_is_refused() {
+        let error = check(26, 0).expect_err("macOS 26 shaders under a 14.0 floor must be refused");
+        assert!(error.contains("26.0"), "the error must name the stamp: {error}");
+        assert!(error.contains(MACOS_MIN), "the error must name the floor: {error}");
+    }
+
+    /// The fix's own output, and the two neighbours that bracket it.
+    #[test]
+    fn a_library_at_or_below_the_floor_is_accepted() {
+        check(14, 0).expect("a library built at the floor is exactly what ships");
+        check(13, 0).expect("older than the floor still runs on every supported Mac");
+    }
+
+    /// One minor version over is still over. `14.4` shaders would fail on `14.0`, which is
+    /// precisely the machine the plist promises.
+    #[test]
+    fn the_minor_version_counts() {
+        check(14, 4).expect_err("14.4 shaders under a 14.0 floor must be refused");
+    }
+
+    /// A version number means nothing without the platform it belongs to.
+    ///
+    /// iOS 12.0 compares *below* a macOS 14.0 floor, so reading the version bytes alone would
+    /// wave through a library no Mac can load — the guard reporting success on the exact class
+    /// of defect it exists to catch. Platform bytes per `metal-readobj`: macOS 0x1, iOS 0x2,
+    /// simulator 0x7.
+    #[test]
+    fn a_library_for_another_platform_is_refused() {
+        let error = check_platform(12, 0, 0x2)
+            .expect_err("an iOS library must be refused however low its version reads");
+        assert!(error.contains("not macOS"), "the error must say why: {error}");
+        check_platform(17, 0, 0x7).expect_err("a simulator library is not shippable either");
     }
 
     /// The exact shape the site carries, rewritten twice — once for the versioned URL and

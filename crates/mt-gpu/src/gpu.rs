@@ -10,8 +10,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::{
-    MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLPixelFormat,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLCommandQueue, MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
+    MTLPixelFormat, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
 };
 
 /// Pixel format of the window drawable on the fast path.
@@ -45,7 +45,49 @@ impl fmt::Display for GpuError {
     }
 }
 
+impl GpuError {
+    /// Which stage of bring-up this is, as a short stable word.
+    ///
+    /// The variants already carry the distinction, and every one of them used to reach the user
+    /// as the single string `no Metal context` — which is how a shader library stamped for the
+    /// wrong macOS survived two releases undiagnosed. The alert names the stage, so the next
+    /// start-up failure says which step died without anyone having to read a log.
+    #[must_use]
+    pub fn stage(&self) -> &'static str {
+        match self {
+            Self::NoDevice => "Metal device creation",
+            Self::NoQueue => "command queue creation",
+            Self::MetallibMissing(_) => "shader library lookup",
+            Self::LibraryLoad(_) => "shader library load",
+            Self::FunctionMissing(_) => "shader function lookup",
+            Self::PipelineCreate(..) => "pipeline creation",
+        }
+    }
+}
+
 impl std::error::Error for GpuError {}
+
+/// What the Metal layer can see, for a start-up failure report.
+///
+/// Deliberately **not** a device chooser. Apple documents `MTLCreateSystemDefaultDevice` as
+/// returning `nil` on macOS when the process is not linked against CoreGraphics, so a nil
+/// default with a non-empty `MTLCopyAllDevices` is a linkage bug in this binary, while an empty
+/// list is a machine with no usable Metal device at all. Those want opposite answers, and
+/// picking a device off the list would hide which one happened.
+///
+/// Names only — no serial numbers, no registry IDs, nothing tied to the user.
+#[must_use]
+pub fn device_report() -> String {
+    let default = MTLCreateSystemDefaultDevice();
+    let all = MTLCopyAllDevices();
+    let names: Vec<String> = all.iter().map(|d| d.name().to_string()).collect();
+    format!(
+        "MTLCreateSystemDefaultDevice: {}; MTLCopyAllDevices: {} [{}]",
+        default.map_or_else(|| "nil".to_owned(), |d| d.name().to_string()),
+        names.len(),
+        names.join(", ")
+    )
+}
 
 /// Resolves the `.metallib`, preferring a bundled copy so a shipped `.app` never
 /// depends on a build-time path.

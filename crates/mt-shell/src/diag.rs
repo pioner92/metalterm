@@ -104,6 +104,153 @@ fn bundle_commit() -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Replaces the user's home directory with `~` everywhere it appears in `text`.
+///
+/// Only at a path boundary. A plain `starts_with`/`replacen` would rewrite
+/// `/Users/alexander/…` as `~ander/…` for a user whose `HOME` is `/Users/alex` — a path that
+/// never existed, in the one line of a bug report that says where the app actually ran from.
+///
+/// This one handles the *running* user's home, which is what a log on their own machine wants.
+/// Text going to a dialog needs [`redact_for_display`] instead.
+#[must_use]
+pub fn redact_home(text: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) => redact_home_in(text, &home),
+        Err(_) => text.to_owned(),
+    }
+}
+
+/// The body, with the home directory passed in.
+///
+/// Split out so the tests never touch `$HOME`: this module already has one test that sets it
+/// process-wide, and the gate runs that one in a step of its own precisely because a second
+/// test racing it is a flake nobody can reproduce.
+fn redact_home_in(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let (before, matched) = rest.split_at(at);
+        let after = &matched[home.len()..];
+        out.push_str(before);
+        // End of string or the next path separator: anything else is a longer directory name
+        // that merely starts with the same characters.
+        if after.is_empty() || after.starts_with('/') {
+            out.push('~');
+        } else {
+            out.push_str(home);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The same, plus every *other* account's home directory, for text shown in a dialog.
+///
+/// [`redact_home`] alone is not enough here, and the difference matters. `GpuError::MetallibMissing`
+/// carries `env!("MT_METALLIB")` — the path baked in at build time, which is the *developer's*
+/// home, not the running user's. On a stranger's Mac `$HOME` does not match it, so nothing would
+/// be stripped and the dialog would read `/Users/<developer>/…`. This elides any `/Users/<name>`
+/// that survives, whoever it belongs to.
+///
+/// The log keeps the unredacted path: it lives on the user's own disk and the full path is the
+/// diagnosis.
+#[must_use]
+pub fn redact_for_display(text: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) => redact_for_display_in(text, &home),
+        Err(_) => redact_for_display_in(text, ""),
+    }
+}
+
+/// The body, with the home directory passed in. Split out for [`redact_home_in`]'s reason.
+fn redact_for_display_in(text: &str, home: &str) -> String {
+    let text = redact_home_in(text, home);
+
+    const USERS: &str = "/Users/";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(USERS) {
+        out.push_str(&rest[..at]);
+        out.push_str(USERS);
+        let tail = &rest[at + USERS.len()..];
+        // The account name runs to the next separator, or to the end.
+        let end = tail.find('/').unwrap_or(tail.len());
+        // `/Users/Shared` is not an account's home and names nobody.
+        if &tail[..end] == "Shared" {
+            out.push_str(&tail[..end]);
+        } else {
+            out.push('…');
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The machine and the process, for a start-up failure report.
+///
+/// Everything here is either compiled in or asked of the OS about *this process*. No user name,
+/// no serial, no hardware id — the home directory is stripped out of the executable path for the
+/// same reason, since a bug report is pasted into a public issue.
+///
+/// `sysctl.proc_translated` is the only supported way to ask whether Rosetta is in the picture:
+/// an `x86_64` build translated onto Apple Silicon sees `x86_64` from `uname` too, so the
+/// compile-time arch alone cannot tell the two apart.
+#[must_use]
+pub fn host_report() -> String {
+    let os = objc2_foundation::NSProcessInfo::processInfo()
+        .operatingSystemVersionString()
+        .to_string();
+
+    let translated = {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *mut std::ffi::c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut out: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: a documented read-only sysctl. The name is NUL-terminated, and the output
+        // buffer is exactly the `i32` the key returns. A non-zero return means the key is
+        // absent, which is itself the answer "not translated".
+        let rc = unsafe {
+            sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                std::ptr::from_mut(&mut out).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        rc == 0 && out == 1
+    };
+
+    let exe = std::env::current_exe().unwrap_or_default();
+    let path = exe.display().to_string();
+    // App Translocation runs a quarantined bundle from a read-only shadow mount. It changes
+    // where `Contents/Resources` is, so a resource lookup that works in `/Applications` can
+    // fail there — worth naming in a report even though it is not this bug.
+    let translocated = path.contains("/AppTranslocation/");
+    let shown = redact_home(&path);
+
+    format!(
+        "macOS {os}; process arch {}; rosetta {}; translocated {}; exe {shown}",
+        std::env::consts::ARCH,
+        if translated { "yes" } else { "no" },
+        if translocated { "yes" } else { "no" },
+    )
+}
+
 /// Appends one timestamped line to the log and to stderr.
 ///
 /// Both, not either: a developer running from a terminal should not have to tail a file,
@@ -209,6 +356,59 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bug a plain `starts_with` has: one account's home is a text prefix of another's.
+    ///
+    /// `HOME=/Users/alex` and an app under `/Users/alexander/` used to render `~ander/…` — a
+    /// path that exists nowhere, in the one log line that says where the app ran from.
+    #[test]
+    fn redaction_stops_at_a_path_boundary() {
+        let home = "/Users/alex";
+        assert_eq!(
+            redact_home_in("/Users/alex/Library/Logs", home),
+            "~/Library/Logs"
+        );
+        assert_eq!(redact_home_in("/Users/alex", home), "~");
+        assert_eq!(
+            redact_home_in("/Users/alexander/Applications/Metalterm.app", home),
+            "/Users/alexander/Applications/Metalterm.app",
+            "a longer name that merely starts the same must survive intact"
+        );
+    }
+
+    /// What the alert shows must not name anyone — least of all whoever built the binary.
+    ///
+    /// `GpuError::MetallibMissing` carries `env!("MT_METALLIB")`, an absolute path from the build
+    /// machine. On a user's Mac `$HOME` does not match it, so home-only redaction leaves the
+    /// developer's account name in the dialog.
+    #[test]
+    fn display_redaction_elides_a_foreign_account() {
+        // The running user is someone else entirely — which is the whole point: on a user's Mac
+        // `$HOME` never matches the path baked in on the developer's.
+        let home = "/Users/someone-else";
+
+        let shown = redact_for_display_in(
+            "shader library not found at /Users/alex/Documents/metal-terminal/target/release/x",
+            home,
+        );
+        assert!(!shown.contains("alex"), "the builder must not be named: {shown}");
+        assert!(
+            shown.contains("/Users/…/Documents/metal-terminal"),
+            "the rest of the path is still the diagnosis: {shown}"
+        );
+
+        // The running user's own home still reads as `~`, which is friendlier and says more.
+        assert_eq!(
+            redact_for_display_in("/Users/someone-else/Library/Logs", home),
+            "~/Library/Logs"
+        );
+
+        // `/Users/Shared` is nobody's home and names nobody.
+        assert_eq!(
+            redact_for_display_in("/Users/Shared/thing", home),
+            "/Users/Shared/thing"
+        );
+    }
 
     /// The date arithmetic is the only part here with a right answer to check.
     #[test]
