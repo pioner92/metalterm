@@ -142,11 +142,20 @@ const STEPS: &[Step] = &[
         // (METHOD §7 — a sibling's allocations once turned +4 MB into +651 MB), and this
         // step runs parallel. Not skipped: `--skip` here plus the serial `stress` step
         // below is the same coverage, minus the reading the soak's contract forbids. R8-01.
+        //
+        // The command-latency budget is lifted out for the same reason, into `cmd-latency`
+        // below. It holds ordinary commands (`true`, `node -v`) to 500 ms, which is a
+        // hundred times their real cost and therefore a bound on *not being broken* rather
+        // than a benchmark — but only when the machine is not running the other 690 tests
+        // of this step beside it. Measured here it would read their contention as the
+        // shell's latency, which is METHOD §9 exactly. Not skipped in the sense the gate
+        // penalises: it runs in full, serially, one step further down, and CI names it.
         name: "model",
         what: "mt-core and mt-atlas: VT semantics, history, reflow, glyph keys",
         needs: &[Cap::Shell],
         cmd: "cargo test -p mt-core -p mt-atlas --no-fail-fast -- --nocapture \\
-              --skip sustained_output_does_not_grow_memory_after_warm_up",
+              --skip sustained_output_does_not_grow_memory_after_warm_up \\
+              --skip a_group_of_ordinary_commands_finishes_inside_its_budget",
     },
     Step {
         name: "render",
@@ -195,6 +204,23 @@ const STEPS: &[Step] = &[
         what: "W9.1/W9.2: the combined stress matrix, and RSS slope over a sustained run",
         needs: &[Cap::Shell],
         cmd: "cargo test -p mt-core --test stress --test latency --no-fail-fast \
+              -- --test-threads=1 --nocapture",
+    },
+    Step {
+        // **Its own step rather than a passenger in `stress`, and CI is the reason.** The
+        // budget needs `--test-threads=1` — measured beside `model`'s 690 parallel tests it
+        // reads their contention as the shell's latency, METHOD §9 exactly — and `stress`
+        // is the only other serial step. But `stress` is in neither CI job: putting the
+        // budget there would have skipped it in `model` and run it nowhere, which is a gate
+        // that cannot fire. Folding `stress` into CI instead would have dragged the RSS soak
+        // onto a hosted runner, where nobody has measured whether its reading survives.
+        //
+        // Cheap enough to keep in the required job: about a third of a second, most of it
+        // the `sleep 0.15` control that proves the budget can go red at all.
+        name: "cmd-latency",
+        what: "a group of ordinary commands finishes inside its budget, through a real bare zsh",
+        needs: &[Cap::Shell],
+        cmd: "cargo test -p mt-core --test command_latency --no-fail-fast \
               -- --test-threads=1 --nocapture",
     },
     Step {
@@ -820,7 +846,7 @@ mod tests {
         // family — is the one that mattered.
         assert_eq!(
             unselected_steps(&["seam", "model", "app", "oracle"]),
-            vec!["render", "shell-unit", "crash-report", "appkit", "stress"],
+            vec!["render", "shell-unit", "crash-report", "appkit", "stress", "cmd-latency"],
             "the selection arithmetic no longer reports what a named subset leaves out"
         );
         assert!(

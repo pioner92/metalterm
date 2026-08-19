@@ -63,7 +63,8 @@ jobs:
           launchctl print gui/$(id -u) >/dev/null 2>&1 && echo "GUI session: present" || echo "GUI session: ABSENT or unreadable"
 
   # Everything measured to need no GPU and no window server on the developer's machine:
-  #   seam    1 test,   0 skips
+  #   seam        1 test,   0 skips
+  #   cmd-latency 1 test,   0 skips  — added 2026-08-19
   #   model   624 tests, 1 skip  (`no fish` — the only reason a waiver appears below)
   #   app     7 tests,   0 skips
   #   oracle  156 tests, 0 skips, 16 under #[ignore]  — WITH the third lineage
@@ -99,6 +100,18 @@ jobs:
   # `crates/mt-oracle/tools/ghostty-toolchain.sh --provision`, which nobody has measured on a
   # hosted runner yet — so it is not written here as though it had been.
   #
+  # `cmd-latency` is named in this job rather than left to `stress`, which no CI job runs.
+  # It needs `--test-threads=1` — a 500 ms budget measured beside `model`'s 690 parallel
+  # tests reads their contention as the shell's latency (METHOD §9) — and `stress` was the
+  # only other serial step, so putting it there would have skipped it in `model` and run it
+  # nowhere. Naming `stress` here instead would have dragged the RSS soak onto a hosted
+  # runner, where nobody has measured whether its reading survives. Its own step costs ~0.3 s.
+  #
+  # It spawns a real bare zsh, so it is a `shell` consumer like `model`, and it takes no
+  # waiver: a runner without `node` prints `not on PATH — no reading` and asserts the rest,
+  # which is deliberately not phrased as a skip — `; skipping` is what the gate classifies,
+  # and "no node" belongs to no capability it knows.
+  #
   # The waiver is written `model:other-shell`, not `other-shell`. Scoping matters: bare
   # `other-shell` would also cover the five `not zsh` sites in mt-gpu's renderer
   # (renderer.rs:8708, 9355, 9508, 9552, 9615), which live in the `render` step — measured
@@ -116,13 +129,13 @@ jobs:
           workspaces: |
             .
             crates/mt-oracle
-      - name: gate — seam, model, app, oracle
+      - name: gate — seam, model, app, oracle, cmd-latency
         # R1-19: the gate now exits 2 for PARTIAL, distinct from 0 (clean) and 1
         # (FAILED/INCOMPLETE) — before, a PARTIAL run exited 0, the same $? as green. This
         # job's own waiver is what produces PARTIAL here (the `no fish` skip), so 2 is the
         # expected outcome on this runner and must stay green; only 1 should fail the step.
         run: |
-          cargo xtask gate seam model app oracle --waive model:other-shell --waive oracle:zig || code=$?
+          cargo xtask gate seam model app oracle cmd-latency --waive model:other-shell --waive oracle:zig || code=$?
           code=${code:-0}
           if [ "$code" -eq 0 ] || [ "$code" -eq 2 ]; then
             exit 0
