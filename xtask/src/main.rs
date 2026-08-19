@@ -500,11 +500,54 @@ fn update_site_download(archives: &Path, dmg: &Path) -> Result<(), String> {
     let facts = format!("{name} · {:.1} MB", bytes as f64 / (1024.0 * 1024.0));
 
     let html = fs::read_to_string(&page).map_err(|e| format!("reading {}: {e}", page.display()))?;
-    let html = replace_between(&html, &format!("href=\"{DOWNLOAD_URL_PREFIX}"), "\"", &name, &page)?;
-    let html = replace_between(&html, "<span id=\"dlFacts\">", "</span>", &facts, &page)?;
+
+    let html = rewrite_download_link(&html, &name, &page)?;
+
+    // Soft, unlike the link: the facts span is a nicety, and a redesign is allowed to drop
+    // it. Saying so beats failing a release over a caption — but saying nothing would let
+    // the page keep advertising the previous build's size forever.
+    let html = match replace_between(&html, "<span id=\"dlFacts\">", "</span>", &facts, &page) {
+        Ok(updated) => updated,
+        Err(_) => {
+            println!(
+                "xtask: no `dlFacts` span in {} — the size caption was not updated. \
+                 If the page states a size, it should read {facts}",
+                page.display()
+            );
+            html
+        }
+    };
+
     fs::write(&page, html).map_err(|e| format!("writing {}: {e}", page.display()))?;
     println!("xtask: site download button now offers {facts}");
     Ok(())
+}
+
+/// Points the page's download button at `name`, in whichever of the two spellings the
+/// markup uses.
+///
+/// The page was rebuilt in 2026-08 as a document held inside a JavaScript string, so its
+/// markup reaches the file backslash-escaped — `href=\\"https://...` rather than
+/// `href="https://...`. Matching only the form that happened to ship first is how this
+/// silently stopped working, so both are accepted: either is a real page really offering
+/// a download.
+///
+/// Absence stays a hard error. A page whose download link cannot be found is a page that
+/// goes on offering the previous release, and once that dmg is pruned, nothing at all.
+fn rewrite_download_link(html: &str, name: &str, page: &Path) -> Result<String, String> {
+    let plain = format!("href=\"{DOWNLOAD_URL_PREFIX}");
+    if html.contains(&plain) {
+        return replace_between(html, &plain, "\"", name, page);
+    }
+    let escaped = format!("href=\\\"{DOWNLOAD_URL_PREFIX}");
+    if html.contains(&escaped) {
+        return replace_between(html, &escaped, "\\\"", name, page);
+    }
+    Err(format!(
+        "{} has no download link under {DOWNLOAD_URL_PREFIX} in either the plain or the \
+         backslash-escaped form, so the button cannot be pointed at {name}",
+        page.display()
+    ))
 }
 
 /// Replaces the text between the first `open` and the `close` that follows it.
@@ -882,6 +925,39 @@ fn sparkle_keys() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both spellings of the button, and the page that carries neither.
+    ///
+    /// The escaped case is the one that actually happened: the site was rebuilt as a
+    /// document inside a JavaScript string, every `"` in its markup reached the file as
+    /// `\\"`, and the rewrite stopped matching without anything about the release changing.
+    /// It failed loudly, which is why it was caught — but only after a release had already
+    /// been notarized, and the button then had to be edited by hand.
+    #[test]
+    fn the_download_link_is_found_in_either_spelling() {
+        let page = Path::new("index.html");
+
+        let plain = format!("<a href=\"{DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" download>x</a>");
+        let out = rewrite_download_link(&plain, "Metalterm-0.1.2.dmg", page).expect("plain form");
+        assert!(out.contains("Metalterm-0.1.2.dmg"), "the plain href was not rewritten: {out}");
+        assert!(!out.contains("0.1.0"), "the old version survived: {out}");
+
+        let escaped =
+            format!("<a href=\\\"{DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\\\" download>x</a>");
+        let out = rewrite_download_link(&escaped, "Metalterm-0.1.2.dmg", page).expect("escaped form");
+        assert!(out.contains("Metalterm-0.1.2.dmg"), "the escaped href was not rewritten: {out}");
+        assert!(!out.contains("0.1.0"), "the old version survived: {out}");
+        assert!(
+            out.contains("dmg\\\" download"),
+            "the escaping around the value was not preserved: {out}"
+        );
+
+        // A page offering no download at all must not pass silently: it would go on
+        // advertising the previous release.
+        let none = "<a href=\"https://example.invalid/other.dmg\">x</a>";
+        rewrite_download_link(none, "Metalterm-0.1.2.dmg", page)
+            .expect_err("a page with no download link must be rejected");
+    }
 
     /// The exact shape the site carries, rewritten twice — once for the versioned URL and
     /// once for the facts under the button.
