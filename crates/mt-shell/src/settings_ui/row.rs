@@ -20,6 +20,7 @@ use mt_core::settings::{
 };
 
 use super::edit::Line;
+use super::machine::Fact;
 use super::screen::Stub;
 
 use super::palette::{Palette, fonts};
@@ -50,6 +51,9 @@ pub struct TextPress {
 /// implement yet.
 pub enum Kind {
     Wired(Field),
+    /// A read-only line of `THIS MACHINE`. Drawn at full strength — it is not a stub, it
+    /// reports something true — and, like a stub, it takes no clicks.
+    Machine(Fact),
     Stub {
         label: &'static str,
         sublabel: &'static str,
@@ -303,7 +307,7 @@ impl RowView {
     pub(crate) fn field(&self) -> Option<Field> {
         match self.ivars().kind {
             Kind::Wired(field) => Some(field),
-            Kind::Stub { .. } => None,
+            Kind::Machine(_) | Kind::Stub { .. } => None,
         }
     }
 
@@ -342,6 +346,20 @@ impl RowView {
 
     /// How wide this row's control wants to be.
     fn control_width(&self, width: f64) -> f64 {
+        if matches!(self.ivars().kind, Kind::Machine(_)) {
+            // The widest value in the whole group, not this row's own: §2 draws them flush
+            // to one right edge, and a box measured per row would step that edge in and
+            // out down the column. `STUB_W` is the floor rather than the answer —
+            // a device name is whatever the machine says it is, and the design's mock was
+            // written against `Apple M3 Pro`.
+            let palette = self.ivars().palette.borrow();
+            let font = fonts::body(fonts::VALUE_PT);
+            let widest = Fact::ALL
+                .iter()
+                .map(|fact| text_width(&fact.value(), &font, &palette.fg))
+                .fold(sc(super::STUB_W), f64::max);
+            return widest.min(width);
+        }
         let Some(field) = self.wired() else {
             // A stub's control is drawn at a fixed size, so it reserves one.
             return sc(super::STUB_W);
@@ -442,9 +460,16 @@ impl RowView {
 
     fn draw(&self) {
         let bounds = self.bounds();
-        let Kind::Wired(field) = self.ivars().kind else {
-            self.draw_stub();
-            return;
+        let field = match self.ivars().kind {
+            Kind::Wired(field) => field,
+            Kind::Machine(fact) => {
+                self.draw_machine(fact);
+                return;
+            }
+            Kind::Stub { .. } => {
+                self.draw_stub();
+                return;
+            }
         };
         let palette = self.ivars().palette.borrow();
 
@@ -521,6 +546,73 @@ impl RowView {
             Control::Picker => self.draw_picker(x, avail),
             Control::Cards => {}
         }
+    }
+
+    /// One of `THIS MACHINE`'s read-only lines.
+    ///
+    /// A stub in shape only: same label column, same right-aligned value. It is drawn at
+    /// the wired rows' full strength because it is not a placeholder — the number is read
+    /// from this process as the row draws. The value is clipped to the control box, and
+    /// `a_machine_value_fits_the_designs_column` measures the formats against the width the
+    /// design reserved — a device name is whatever the machine says it is, and
+    /// `Apple M3 Pro` is one of the short ones.
+    fn draw_machine(&self, fact: Fact) {
+        let bounds = self.bounds();
+        let palette = self.ivars().palette.borrow();
+        let label_font = fonts::body(fonts::LABEL_PT);
+        let sub_font = fonts::body(fonts::SUBLABEL_PT);
+        let faint = palette.tier(0.38);
+        let (x, width) = self.control_box(bounds.size.width);
+        let column = (x - sc(LABEL_GAP)).max(0.0);
+        let note = fact.note();
+        // Centred on what is actually drawn. `draw_stub` centres a two-line stack because
+        // a stub always has two — it substitutes `not wired yet` for an empty sub-label —
+        // but `GPU` and `Backend` have no note at all, and centring their one line as if a
+        // second were under it lifts the label clear of the value beside it.
+        let stack = if note.is_empty() {
+            sc(fonts::LABEL_PT)
+        } else {
+            sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP) + sc(fonts::SUBLABEL_PT)
+        };
+        let top = (bounds.size.height - stack).max(0.0) / 2.0;
+        super::draw_text_clipped(
+            fact.label(),
+            NSRect::new(
+                NSPoint::new(0.0, top),
+                NSSize::new(column, sc(fonts::LABEL_PT) + 4.0),
+            ),
+            &label_font,
+            &palette.fg,
+        );
+        if !note.is_empty() {
+            super::draw_text_clipped(
+                note,
+                NSRect::new(
+                    NSPoint::new(0.0, top + sc(fonts::LABEL_PT) + sc(LABEL_STACK_GAP)),
+                    NSSize::new(column, sc(fonts::SUBLABEL_PT) + 4.0),
+                ),
+                &sub_font,
+                &faint,
+            );
+        }
+
+        // Right-aligned in the control box, on the metadata tier: it reads as a reported
+        // value rather than as something that can be moved.
+        let font = fonts::body(fonts::VALUE_PT);
+        let value = fact.value();
+        let w = text_width(&value, &font, &palette.fg).min(width);
+        super::draw_text_clipped(
+            &value,
+            NSRect::new(
+                NSPoint::new(
+                    x + width - w,
+                    bounds.size.height / 2.0 - fonts::VALUE_PT / 2.0 - 2.0,
+                ),
+                NSSize::new(w, sc(fonts::VALUE_PT) + 4.0),
+            ),
+            &font,
+            &faint,
+        );
     }
 
     /// A row the design draws and this build does not implement.
@@ -700,15 +792,6 @@ impl RowView {
                     ),
                     &cap_font,
                     &palette.fg,
-                );
-            }
-            Stub::Info(value) => {
-                let w = text_width(value, &font, &palette.fg);
-                draw_text(
-                    value,
-                    NSPoint::new(x + width - w, centre - fonts::VALUE_PT / 2.0 - 2.0),
-                    &font,
-                    &off,
                 );
             }
         }

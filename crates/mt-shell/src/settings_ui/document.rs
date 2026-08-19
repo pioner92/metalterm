@@ -168,6 +168,7 @@ impl SettingsDocument {
             for row in group.rows {
                 let kind = match row {
                     Row::Wired(field) => Kind::Wired(*field),
+                    Row::Machine(fact) => Kind::Machine(*fact),
                     Row::Stubbed {
                         label,
                         sublabel,

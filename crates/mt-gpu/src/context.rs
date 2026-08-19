@@ -287,6 +287,33 @@ impl GpuContext {
     pub fn atlas_count(&self) -> usize {
         self.atlases.borrow().len()
     }
+
+    /// Bytes of GPU texture the open atlases hold, coverage pages and colour pages
+    /// together.
+    ///
+    /// Counts every cached entry, including one no terminal references any more: the
+    /// texture is alive for as long as the cache holds the handle, so an entry waiting
+    /// for the next cold-path sweep to reclaim it is resident memory and saying
+    /// otherwise would under-report exactly the case worth seeing.
+    #[must_use]
+    pub fn atlas_bytes(&self) -> usize {
+        self.atlases
+            .borrow()
+            .iter()
+            .map(|(_, handle)| {
+                let atlas = handle.atlas.borrow();
+                // R8: one byte a texel, which is the whole reason the coverage atlas is
+                // not RGBA.
+                let coverage = (atlas.size() as usize).pow(2);
+                let colour = if handle.colour().is_some() {
+                    (atlas.colour_page_size() as usize).pow(2) * 4
+                } else {
+                    0
+                };
+                coverage + colour
+            })
+            .sum()
+    }
 }
 
 #[cfg(test)]
