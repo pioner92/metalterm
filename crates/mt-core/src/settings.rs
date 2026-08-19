@@ -119,7 +119,6 @@ pub enum Field {
     Bell,
     ClipboardOsc52,
     FrameCap,
-    SubstituteProgress,
     SubstituteSpinner,
 }
 
@@ -187,7 +186,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 29] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -223,7 +222,6 @@ impl Field {
         Self::Bell,
         Self::ClipboardOsc52,
         Self::FrameCap,
-        Self::SubstituteProgress,
         Self::SubstituteSpinner,
     ];
 
@@ -270,7 +268,6 @@ impl Field {
             Self::Bell => ("window", "bell"),
             Self::ClipboardOsc52 => ("clipboard", "osc52"),
             Self::FrameCap => ("renderer", "frame_cap"),
-            Self::SubstituteProgress => ("renderer", "substitute_progress"),
             Self::SubstituteSpinner => ("renderer", "substitute_spinner"),
         }
     }
@@ -510,7 +507,6 @@ impl Field {
             Self::WindowCloseOnExit => "Close on exit",
             Self::ClipboardOsc52 => "Clipboard writes",
             Self::FrameCap => "Frame cap",
-            Self::SubstituteProgress => "Progress bars",
             Self::SubstituteSpinner => "Spinners",
         }
     }
@@ -562,7 +558,6 @@ impl Field {
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::ClipboardOsc52 => "programs setting your clipboard",
             Self::FrameCap => "display follows ProMotion",
-            Self::SubstituteProgress => "a bar becomes a track",
             Self::SubstituteSpinner => "braille turns in the shader",
         }
     }
@@ -920,7 +915,6 @@ pub fn control_of(field: Field) -> Control {
         | Field::BlockDepth
         | Field::CursorBlink
         | Field::WindowCloseOnExit
-        | Field::SubstituteProgress
         | Field::SubstituteSpinner => Control::Toggle,
         Field::BlockFold
         | Field::NewLine

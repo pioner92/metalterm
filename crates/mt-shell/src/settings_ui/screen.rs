@@ -470,7 +470,10 @@ pub static TABS: &[Tab] = &[
                 // exactly that. `Section::Shell` for `⌘⇧R`'s purposes; the two partitions
                 // are not the same one and have not been since the tabs landed.
                 Row::Wired(Field::ClipboardOsc52),
-                Row::Wired(Field::SubstituteProgress),
+                // `Progress bars` was here until 2026-08-19, and so was the block-character
+                // bar substitution behind it: `Allowed::PROGRESS`, `detect::bars` and the
+                // track it drew. It shipped off by default, so the row was the only way to
+                // reach any of it.
                 Row::Wired(Field::SubstituteSpinner),
             ],
         )],

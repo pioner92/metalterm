@@ -1100,8 +1100,6 @@ pub struct Renderer {
     /// What [`Self::refresh_frames`] found last time, so it can say whether the set
     /// moved. Swapped with `frames`, never copied.
     frames_previous: Vec<detect::Frame>,
-    /// Determinate progress bars recognised in the output, drawn as §3.2's track.
-    bars: Vec<detect::Bar>,
     /// Braille spinner cells, drawn as the element's own ring so they turn in the shader.
     spinners: Vec<detect::Spinner>,
     /// §3.5 run-merge: runs of identical meter cells drawn as one bar. Tag `glyph`, so
@@ -1613,7 +1611,6 @@ impl Renderer {
             reported_find: (0, None, true),
             frames: Vec::new(),
             frames_previous: Vec::new(),
-            bars: Vec::new(),
             spinners: Vec::new(),
             meters: Vec::new(),
             hover_cell: None,
@@ -2197,9 +2194,6 @@ impl Renderer {
             }
             Field::FrameCap => {
                 self.frame_cap = value.as_text().and_then(|text| text.parse::<f32>().ok());
-            }
-            Field::SubstituteProgress => {
-                self.allow_substitution(detect::Allowed::PROGRESS, value.as_bool());
             }
             Field::SubstituteSpinner => {
                 self.allow_substitution(detect::Allowed::SPINNER, value.as_bool());
@@ -4560,7 +4554,6 @@ impl Renderer {
                 }
                 self.mark_rows_dirty(&changed_rows);
                 let had_elements = !self.frames.is_empty()
-                    || !self.bars.is_empty()
                     || !self.spinners.is_empty()
                     || !self.meters.is_empty();
                 // A frame is finished by the row that closes it, so output that adds or
@@ -4576,7 +4569,6 @@ impl Renderer {
                     self.mark_dirty();
                 } else if had_elements
                     || !self.frames.is_empty()
-                    || !self.bars.is_empty()
                     || !self.spinners.is_empty()
                     || !self.meters.is_empty()
                     || !self.search_query.is_empty()
@@ -5279,7 +5271,7 @@ impl Renderer {
         // `self.frames` is deliberately absent from this list. A frame is drawn by its own
         // `│ ─ ╭ ╮` glyphs now (#62); it is still *recognised*, so `refresh_frames` can say
         // whether the set moved, but recognising it no longer draws anything itself.
-        if self.bars.is_empty() && self.spinners.is_empty() && self.meters.is_empty() {
+        if self.spinners.is_empty() && self.meters.is_empty() {
             return;
         }
         let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
@@ -5288,7 +5280,6 @@ impl Renderer {
         let mut list = std::mem::take(&mut self.elements);
         {
             let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
-            detect::draw_bars(&mut kit, &self.bars, &self.layout);
             detect::draw_spinners(&mut kit, &self.spinners, &self.layout);
             detect::draw_meters(&mut kit, &self.meters, &self.layout);
         }
@@ -5314,7 +5305,6 @@ impl Renderer {
         // allocations and costs nothing at all.
         std::mem::swap(&mut self.frames, &mut self.frames_previous);
         self.frames.clear();
-        self.bars.clear();
         self.spinners.clear();
         self.meters.clear();
         let Some(session) = &self.session else {
@@ -5327,14 +5317,8 @@ impl Renderer {
         if !self.meters.is_empty() {
             detect::suppress_meters(&mut self.cells, self.layout.cols, &self.meters);
         }
-        if self.allowed.contains(detect::Allowed::PROGRESS) {
-            detect::bars(session, &mut self.bars);
-        }
         if self.allowed.contains(detect::Allowed::SPINNER) {
             detect::spinners(session, &mut self.spinners);
-        }
-        if !self.bars.is_empty() {
-            detect::suppress_bars(&mut self.cells, self.layout.cols, &self.bars);
         }
         if !self.spinners.is_empty() {
             detect::suppress_spinners(&mut self.cells, self.layout.cols, &self.spinners);

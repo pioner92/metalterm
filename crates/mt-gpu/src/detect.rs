@@ -37,7 +37,9 @@ use mt_core::GridSource;
 pub struct Allowed(u8);
 
 impl Allowed {
-    pub const PROGRESS: Self = Self(1 << 0);
+    // `PROGRESS`, bit 0, was here until 2026-08-19 with the block-character bar
+    // substitution it gated. `SPINNER` keeps its own bit rather than sliding down to 0:
+    // nothing outside this type compares the value, and moving it buys nothing.
     pub const SPINNER: Self = Self(1 << 2);
 
     /// Nothing — the default, and what §10 requires of a shipped configuration.
@@ -68,9 +70,8 @@ impl Allowed {
     pub fn from_list(list: &str) -> Self {
         list.split(',').fold(Self::none(), |set, name| {
             match name.trim().to_ascii_lowercase().as_str() {
-                "progress" | "meter" => set.with(Self::PROGRESS),
                 "spinner" | "activity" => set.with(Self::SPINNER),
-                "all" => set.with(Self::PROGRESS).with(Self::SPINNER),
+                "all" => set.with(Self::SPINNER),
                 _ => set,
             }
         })
@@ -78,7 +79,7 @@ impl Allowed {
 }
 
 use crate::elements::activity;
-use crate::elements::kit::{Kit, Role, TrackStyle};
+use crate::elements::kit::{Kit, Role};
 use crate::grid::{CellInstance, GridLayout};
 
 /// Stroke weight a run of box drawing was written in.
@@ -238,142 +239,6 @@ fn close(
         rounded: at(left, top) == '\u{256D}',
         ink: 0,
     })
-}
-
-/// A determinate progress bar a program drew out of block characters.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Bar {
-    pub row: u16,
-    /// Inclusive cell span of the run.
-    pub first_col: u16,
-    pub last_col: u16,
-    /// 0…1. Taken from a printed percentage where the row has one, because a program
-    /// quantises its own bar to whole cells and its number is the truer figure.
-    pub fraction: f32,
-}
-
-/// Shortest run worth taking for a bar. Long enough that a few shade characters used as
-/// decoration cannot trip it.
-const MIN_BAR: u16 = 6;
-
-/// How full one cell of a bar is, or `None` if the character cannot be part of one.
-///
-/// The shades are *track*, not fill: two-tone bars are written filled-then-shaded, and
-/// `░` at the tail is the empty remainder — which is exactly what makes the run's shape
-/// readable without knowing the program.
-fn density(c: char) -> Option<f32> {
-    match c {
-        '\u{2588}' => Some(1.0),
-        // ▉▊▋▌▍▎▏ — seven eighths down to one.
-        '\u{2589}'..='\u{258F}' => Some((0x2590 - c as u32) as f32 / 8.0),
-        '\u{2591}'..='\u{2593}' => Some(0.0),
-        _ => None,
-    }
-}
-
-const fn is_fill(c: char) -> bool {
-    matches!(c, '\u{2588}'..='\u{258F}')
-}
-
-/// Finds every determinate bar on screen, appending to `out`.
-///
-/// A run qualifies only if it is **monotonic** — every filled cell before every empty
-/// one. That one rule is what separates a bar from decorative shading, and it costs a
-/// single comparison per cell.
-pub fn bars(source: &dyn GridSource, out: &mut Vec<Bar>) {
-    out.clear();
-    let (cols, rows) = (source.cols(), source.rows());
-    let at = |col: u16, row: u16| source.cell(col, row).map_or(' ', |cell| cell.ch);
-
-    for row in 0..rows {
-        let mut col = 0;
-        while col < cols {
-            if density(at(col, row)).is_none() {
-                col += 1;
-                continue;
-            }
-            let first = col;
-            let mut filled = 0.0_f32;
-            let mut seen_empty = false;
-            let mut monotonic = true;
-            let mut any_fill = false;
-            while col < cols {
-                let Some(d) = density(at(col, row)) else { break };
-                if is_fill(at(col, row)) {
-                    any_fill = true;
-                    if seen_empty {
-                        monotonic = false;
-                    }
-                } else {
-                    seen_empty = true;
-                }
-                filled += d;
-                col += 1;
-            }
-            let span = col - first;
-            if !monotonic || !any_fill || span < MIN_BAR {
-                continue;
-            }
-            let fraction = percent_after(&at, col, cols, row)
-                .unwrap_or(filled / f32::from(span))
-                .clamp(0.0, 1.0);
-            out.push(Bar {
-                row,
-                first_col: first,
-                last_col: col - 1,
-                fraction,
-            });
-        }
-    }
-}
-
-/// The first `NN%` or `NN.N%` on the row at or after `from`, as a fraction.
-fn percent_after(
-    at: &impl Fn(u16, u16) -> char,
-    from: u16,
-    cols: u16,
-    row: u16,
-) -> Option<f32> {
-    let mut col = from;
-    while col < cols {
-        if !at(col, row).is_ascii_digit() {
-            col += 1;
-            continue;
-        }
-        let start = col;
-        let mut seen_dot = false;
-        while col < cols {
-            let c = at(col, row);
-            if c.is_ascii_digit() {
-                col += 1;
-            } else if c == '.' && !seen_dot {
-                seen_dot = true;
-                col += 1;
-            } else {
-                break;
-            }
-        }
-        if col < cols && at(col, row) == '%' {
-            // A stack buffer, not a `String`: every character here is a digit or a dot by
-            // construction, and this runs on the output path once per recognised bar.
-            // Sixteen is more than any percentage anyone writes; a longer run is not one.
-            let mut digits = [0u8; 16];
-            let len = usize::from(col - start);
-            if len > digits.len() {
-                col += 1;
-                continue;
-            }
-            for (slot, c) in digits.iter_mut().zip(start..col) {
-                *slot = at(c, row) as u8;
-            }
-            return std::str::from_utf8(&digits[..len])
-                .ok()
-                .and_then(|text| text.parse::<f32>().ok())
-                .map(|value| value / 100.0);
-        }
-        col += 1;
-    }
-    None
 }
 
 /// What a detected span points at.
@@ -783,44 +648,6 @@ pub fn draw_spinners(kit: &mut Kit, spinners: &[Spinner], layout: &GridLayout) {
     }
 }
 
-/// Height of a substituted bar, as a share of the cell. Leaves the row's ascender and
-/// descender clear so a bar sits in its line rather than filling it.
-const BAR_HEIGHT: f64 = 0.34;
-
-/// Blanks the block characters every bar is drawn from.
-///
-/// Only the run itself — the label before it and the percentage after it are ordinary
-/// text the program wrote, and they stay exactly where they were.
-pub fn suppress_bars(cells: &mut [CellInstance], cols: u16, bars: &[Bar]) {
-    let stride = usize::from(cols);
-    if stride == 0 {
-        return;
-    }
-    for bar in bars {
-        for col in bar.first_col..=bar.last_col {
-            let index = usize::from(bar.row) * stride + usize::from(col);
-            if let Some(cell) = cells.get_mut(index) {
-                cell.glyph = BLANK_INDEX;
-            }
-        }
-    }
-}
-
-/// Draws each bar as §3.2's track: rounded, gradient-filled, with the specular sweep.
-///
-/// The sweep is a fragment term on the fill and the fill width is a vertex attribute, so
-/// a bar that is *running* still uploads nothing per frame — only a change in the text
-/// behind it costs anything.
-pub fn draw_bars(kit: &mut Kit, bars: &[Bar], layout: &GridLayout) {
-    let h = (layout.cell_h * BAR_HEIGHT).round().max(2.0);
-    for bar in bars {
-        let x = layout.column_x(bar.first_col);
-        let w = f64::from(bar.last_col - bar.first_col + 1) * layout.cell_w;
-        let y = layout.row_y(bar.row) + ((layout.cell_h - h) / 2.0).round();
-        kit.track(x, y, w, h, bar.fraction, Role::Accent, TrackStyle::Progress);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,89 +767,6 @@ mod tests {
             cells.iter().zip(&before).all(|(now, was)| now.glyph == was.glyph),
             "recognising a frame must leave every glyph alone"
         );
-    }
-
-    mod progress {
-        use super::*;
-
-        fn found(lines: &[&str]) -> Vec<Bar> {
-            let mut out = Vec::new();
-            bars(&grid(lines), &mut out);
-            out
-        }
-
-        /// Alex's screenshot, verbatim: 20 full blocks then 3 shades, with the program's
-        /// own figure alongside.
-        #[test]
-        fn the_rtk_meter_reads_its_printed_figure() {
-            let f = found(&["Efficiency meter: ████████████████████░░░  88.8%"]);
-            assert_eq!(f.len(), 1, "expected one bar, got {f:?}");
-            assert_eq!((f[0].first_col, f[0].last_col), (18, 40));
-            assert!(
-                (f[0].fraction - 0.888).abs() < 0.001,
-                "the printed 88.8% is truer than the 20/23 the cells quantised to, \
-                 got {}",
-                f[0].fraction
-            );
-        }
-
-        #[test]
-        fn without_a_percentage_the_cells_give_the_fraction() {
-            let f = found(&["████░░░░"]);
-            assert_eq!(f.len(), 1);
-            assert!((f[0].fraction - 0.5).abs() < 0.001, "got {}", f[0].fraction);
-        }
-
-        /// A partial block is the sub-cell remainder, and ignoring it would make every
-        /// bar read low by up to a whole cell.
-        #[test]
-        fn a_partial_block_counts_for_its_eighths() {
-            let f = found(&["███▌░░░░░"]);
-            assert_eq!(f.len(), 1);
-            let want = 3.5 / 9.0;
-            assert!((f[0].fraction - want).abs() < 0.01, "got {}", f[0].fraction);
-        }
-
-        /// The rule that separates a bar from decoration: fill never comes after empty.
-        #[test]
-        fn shading_that_is_not_monotonic_is_not_a_bar() {
-            assert!(found(&["░█░█░█░█"]).is_empty(), "alternating is a pattern");
-            assert!(found(&["░░▒▒▓▓░░"]).is_empty(), "no fill at all is a wash");
-        }
-
-        #[test]
-        fn a_short_run_is_left_alone() {
-            assert!(found(&["a █░ b"]).is_empty(), "two cells is not a bar");
-            assert!(found(&["█████░"]).len() == 1, "six is the floor");
-        }
-
-        #[test]
-        fn two_bars_on_one_screen_are_both_found() {
-            let f = found(&["cpu ████████░░  80%", "mem ██████░░░░  60%"]);
-            assert_eq!(f.len(), 2, "got {f:?}");
-            assert!((f[0].fraction - 0.80).abs() < 0.001);
-            assert!((f[1].fraction - 0.60).abs() < 0.001);
-        }
-
-        #[test]
-        fn only_the_run_is_blanked() {
-            let lines = ["meter ████████░░ 80%"];
-            let source = grid(&lines);
-            let mut found = Vec::new();
-            bars(&source, &mut found);
-            assert_eq!(found.len(), 1);
-
-            let cols = source.cols();
-            let mut cells = vec![CellInstance::blank(); usize::from(cols)];
-            for cell in &mut cells {
-                cell.glyph = 7;
-            }
-            suppress_bars(&mut cells, cols, &found);
-            assert_ne!(cells[0].glyph, BLANK_INDEX, "the label is the program's text");
-            assert_eq!(cells[6].glyph, BLANK_INDEX, "the run is ours to draw");
-            assert_eq!(cells[15].glyph, BLANK_INDEX, "including its empty tail");
-            assert_ne!(cells[17].glyph, BLANK_INDEX, "the percentage stays text");
-        }
     }
 
     mod spinner {
@@ -1396,7 +1140,7 @@ mod tests {
         #[test]
         fn nothing_is_allowed_by_default() {
             let set = Allowed::default();
-            for one in [Allowed::PROGRESS, Allowed::SPINNER] {
+            for one in [Allowed::SPINNER] {
                 assert!(!set.contains(one), "a default build enabled {one:?}");
             }
             assert_eq!(set, Allowed::none());
@@ -1404,29 +1148,30 @@ mod tests {
 
         #[test]
         fn the_allow_list_turns_on_exactly_what_it_names() {
-            let set = Allowed::from_list("progress");
-            assert!(set.contains(Allowed::PROGRESS));
-            assert!(!set.contains(Allowed::SPINNER));
+            assert!(Allowed::from_list("spinner").contains(Allowed::SPINNER));
+            // `progress` and `meter` named the bar substitution, which is gone; an
+            // unknown name is ignored, so an old shell alias switches nothing on.
+            assert!(!Allowed::from_list("progress").contains(Allowed::SPINNER));
+            assert!(!Allowed::from_list("meter").contains(Allowed::SPINNER));
         }
 
         #[test]
         fn the_spelling_a_user_reaches_for_is_accepted() {
-            assert!(Allowed::from_list("METER").contains(Allowed::PROGRESS));
-            assert!(Allowed::from_list("activity").contains(Allowed::SPINNER));
+            assert!(Allowed::from_list("ACTIVITY").contains(Allowed::SPINNER));
         }
 
         /// A config naming something this build has not implemented must not disable the
         /// ones it has.
         #[test]
         fn an_unknown_name_is_ignored_not_fatal() {
-            let set = Allowed::from_list("progress,gitgraph,histogram");
-            assert!(set.contains(Allowed::PROGRESS));
+            let set = Allowed::from_list("spinner,gitgraph,histogram");
+            assert!(set.contains(Allowed::SPINNER));
         }
 
         #[test]
         fn all_is_a_deliberate_opt_in_not_the_default() {
-            assert!(Allowed::from_list("all").contains(Allowed::PROGRESS));
-            assert!(!Allowed::from_list("").contains(Allowed::PROGRESS));
+            assert!(Allowed::from_list("all").contains(Allowed::SPINNER));
+            assert!(!Allowed::from_list("").contains(Allowed::SPINNER));
         }
     }
 

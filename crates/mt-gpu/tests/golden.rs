@@ -5304,10 +5304,6 @@ fn dump_frames() {
     let mut frames = Vec::new();
     mt_gpu::detect::frames(&source, &mut frames);
     eprintln!("frames found: {frames:?}");
-    let mut meters = Vec::new();
-    mt_gpu::detect::bars(&source, &mut meters);
-    eprintln!("bars found: {meters:?}");
-    mt_gpu::detect::suppress_bars(&mut cells, layout.cols, &meters);
     let mut spins = Vec::new();
     mt_gpu::detect::spinners(&source, &mut spins);
     eprintln!("spinners: {spins:?}");
@@ -5318,7 +5314,6 @@ fn dump_frames() {
     {
         let m = Metrics::new(layout.scale, layout.cell_w, layout.cell_h);
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        mt_gpu::detect::draw_bars(&mut kit, &meters, &layout);
         mt_gpu::detect::draw_spinners(&mut kit, &spins, &layout);
     }
 
