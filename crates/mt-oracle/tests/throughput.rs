@@ -40,6 +40,15 @@
 //! is not optional, because this project's release profile sets `debug = 1` for Instruments
 //! and ghostty's `build.rs` reads that as "build Zig in Debug", which is 60x slower and
 //! perfectly plausible-looking; and `--release` is refused loudly, as `mt-core`'s stand does.
+//!
+//! **`ours` drives a bare `Term`, and that is the comparable shape, not an oversight**
+//! (R9d-03): a bare `Term` accrues `batch_rewrites` indices for the life of the process
+//! (~996 K u32 on this corpus, ~3.9 MB) because only `Session::pump` and the renderer clear
+//! them — which is why the RAM stands in `mt-core` must use the batch boundary. This stand
+//! reports time only, and R9i measured the boundary's effect on this exact corpus at 0–4%
+//! with no stable sign across three invocations — under the 14–20% the machine drifts on
+//! identical code — while every foreign engine here is driven equally bare through its own
+//! parser-to-model API. See `parse_throughput.rs`'s header for the numbers.
 
 use std::time::Instant;
 
@@ -63,7 +72,11 @@ const COLS: u16 = 200;
 const ROWS: u16 = 50;
 const LINES: usize = 20_000;
 const CHUNK: usize = 64 * 1024;
-const RUNS: u32 = 5;
+/// **6, not 5** (R9i, the same correction R1d-01 made to `parse_throughput.rs`'s copy):
+/// METHOD §7 requires N ≥ 6, `best_of` takes the min of `RUNS`, and a min over six samples
+/// can only be ≤ a min over five of the same distribution, so no recorded figure is
+/// re-baselined by the raise.
+const RUNS: u32 = 6;
 const SCROLLBACK_LINES: usize = 10_000;
 /// `qwertty` and `libghostty` count scrollback in bytes despite the documentation; a line of
 /// this corpus is about fifty bytes, so this is the byte budget for the same ten thousand.

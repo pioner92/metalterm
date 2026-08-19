@@ -277,12 +277,21 @@ mod tests {
         assert_eq!(parse_porcelain_v2(out).added, 1);
     }
 
+    /// The 5-second cap is a declared timing bound, not a hidden one (R3g-02/R9i). The
+    /// watcher answers a non-repo cwd in ~50 ms even at load average 11 on 14 cores —
+    /// 28 spinners plus two concurrent release builds, six rounds — so the deadline
+    /// carries ~100x headroom over the worst contention reproduced. R3g's one uncaptured
+    /// red under a concurrent build could not be reproduced against this test in twelve
+    /// loaded suite runs. If this ever fails on the TIMED OUT arm, suspect the machine or
+    /// a watcher hang, not the branch parser; the two arms fail with different messages
+    /// so the reason is named.
     #[test]
     fn set_cwd_on_a_non_repo_directory_eventually_reports_an_empty_branch() {
         let dir = std::env::temp_dir();
         let mut watcher = GitStatusWatcher::new();
         watcher.set_cwd(dir.to_str().unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(5);
         let mut last = None;
         while std::time::Instant::now() < deadline {
             if let Some(status) = watcher.poll() {
@@ -291,10 +300,18 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let Some(status) = last else {
+            panic!(
+                "TIMED OUT: the watcher gave no answer at all within 5 s (a quiet machine \
+                 answers in ~50 ms; measured 100x headroom under load 11) — this arm is \
+                 the deadline, not the branch logic"
+            );
+        };
         assert_eq!(
-            last.map(|s| s.branch),
-            Some(String::new()),
-            "a plain temp directory is not a git worktree"
+            status.branch,
+            String::new(),
+            "a plain temp directory is not a git worktree (answered in {:?})",
+            started.elapsed()
         );
     }
 }

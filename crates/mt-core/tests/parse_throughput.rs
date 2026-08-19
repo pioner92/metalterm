@@ -107,6 +107,22 @@
 //!
 //! Keep both tests honest about each other: they are serialised through `STAND`, because two
 //! timing tests running on the same cores measure the other one as well as themselves.
+//!
+//! # Why this stand may drive a bare `Term`, when `fuzz.rs`'s RAM stand may not (R9d-03)
+//!
+//! A bare `Term` never clears `Screen::batch_rewrites` — only `Session::pump` and the
+//! renderer reach the batch boundary — so a stand that skips the boundary accrues one `u32`
+//! per rewritten cell for the life of the process. On this corpus that is **996 005 held
+//! indices (~3.9 MB)**, which is why the RAM stands must use `Term::begin_batch`/
+//! `finish_batch` (`fuzz.rs` does, since R9i). This stand reports **time** and an
+//! **allocation count**, and R9i measured both channels against the boundary, interleaved
+//! best-of-6 in one process, release, load < 2.0, three invocations: bare 58.9/59.8/61.1
+//! against batched 57.8/59.6/58.6 MB/s whole-stream (chunked 58.5/58.9/58.8 vs
+//! 57.9/58.9/58.0) — 0–4% apart with no stable sign, under the 14–20% this machine drifts
+//! between runs of identical code. The artifact's share of the allocation count is the
+//! vector's ~21 doublings in 22 504 — 0.09%. So the bare shape stands **here**, because it
+//! keeps every figure in this header comparable to the recorded conditions and to the
+//! four-engine stand in `mt-oracle`, which drives every foreign engine equally bare.
 
 use mt_core::Term;
 use std::alloc::{GlobalAlloc, Layout, System};

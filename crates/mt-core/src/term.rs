@@ -4099,6 +4099,23 @@ impl Term {
         &self.state.screen
     }
 
+    /// Opens the repaint batch, exactly as `Session::pump` does before it parses.
+    ///
+    /// Public for the measurement stands: `Screen::batch_rewrites` is cleared only at the
+    /// batch boundary, so a bare `Term` driven by `advance` alone accrues one `u32` per
+    /// rewritten cell for the life of the process — R9d measured a soak at +406 MB from
+    /// this alone, against 0 KB for the same corpus through a `Session` (R9d-03). A stand
+    /// that skips the boundary measures the harness, not the engine.
+    pub fn begin_batch(&mut self) {
+        self.state.screen.begin_batch();
+    }
+
+    /// Closes the batch [`Term::begin_batch`] opened, as `Session::pump` does after its
+    /// last `advance` of the pump. Returns true when the batch was a repaint.
+    pub fn finish_batch(&mut self) -> bool {
+        self.state.screen.finish_batch()
+    }
+
     /// Takes the layout the last rewrap moved away from, if one is waiting.
     ///
     /// Drained rather than read: it describes one transition, and a second frame reading

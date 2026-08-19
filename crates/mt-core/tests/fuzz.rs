@@ -832,9 +832,14 @@ fn sustained_output_stays_inside_the_scrollback_limit() {
 
     let mut written = 0usize;
     let mut now = 0u32;
+    // Through the batch boundary `Session::pump` uses, not bare `advance` (R9d-03): a bare
+    // `Term` never clears `batch_rewrites`, and 16 MB of prints accrues ~16.7 M u32 indices
+    // — 65 288 KB, which was ~95% of the RSS figure this test used to print.
     while written < 16 * 1024 * 1024 {
         now = now.wrapping_add(8);
+        term.begin_batch();
         term.advance(&line, now);
+        term.finish_batch();
         written += line.len();
     }
 
@@ -859,14 +864,20 @@ fn sustained_output_stays_inside_the_scrollback_limit() {
     );
     // Printed, not asserted. `getrusage` reports the whole **process**, so what lands here
     // depends on what else ran in this binary — which is why the figures below name their
-    // condition. Both measured at `7827511`, release, `--test-threads=1`: **+68 496 KB**
-    // with the whole file (median of six, spread 0.05%) and **+71 848 KB** with this test
-    // alone. The pair this replaces — +4272 KB alone, +651152 KB beside the others — was
-    // taken before `--test-threads=1` was prescribed here, and following the prescription
-    // now gives 16.8x the smaller of them. The behaviour did not move: session 15 recorded
-    // +71 344 / +71 808 KB (THR-17) and session R2 reproduced it. A bare figure in a comment
-    // is what produced this drift, so: a number here without its condition and a commit is
-    // not a measurement (backlog R2x-08).
+    // condition. Measured at `1c012b5` + this stand fix, release, `--test-threads=1`, load
+    // < 2.3 with no other build (R9i): **+3 184 KB** with the whole file and **+3 952 KB**
+    // with this test alone, both min of six, spreads 0.5% / 1.2%.
+    //
+    // The pair this replaces — **+68 496 KB** whole file / **+71 848 KB** alone — was taken
+    // while the loop above skipped the batch boundary, and 65 288 KB of it was
+    // `batch_rewrites` itself: 16 713 840 held u32 indices, counted by
+    // `Screen::batch_rewrite_count` (R9i re-measured both sides back to back, METHOD §7:
+    // the pristine stand still reads +68 496 whole-file, median of six, spread 0.02%).
+    // Those figures measured the harness, not the engine — R9d-03. Earlier history of the
+    // same number: session 15 recorded +71 344 / +71 808 KB (THR-17), session R2 reproduced
+    // it, and the pre-`--test-threads=1` pair was +4272 alone / +651152 beside the others.
+    // A bare figure in a comment is what produced this drift, so: a number here without its
+    // condition and a commit is not a measurement (backlog R2x-08).
     //
     // The number that does not move is the model's own accounting — **4367 KB of cells**,
     // identical in every run — and it is what the ceiling above asserts, because it is what
