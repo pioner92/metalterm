@@ -1380,6 +1380,21 @@ pub struct Renderer {
     /// Last focus state successfully reported under DECSET 1004. Cleared while the mode
     /// is disabled so enabling it while already focused still emits the required edge.
     reported_focus: Option<bool>,
+    /// Last colour scheme successfully reported under DECSET 2031, on the same pattern as
+    /// [`Self::reported_focus`] and for the same reason: the *bit* is what a program hears,
+    /// so two different dark palettes must not produce two reports. Cleared while the mode
+    /// is off, so a program enabling it mid-session still gets the next real flip.
+    reported_color_scheme: Option<bool>,
+    /// The grid last announced under DECSET 2048, as `(rows, cols, height, width)`, or
+    /// `None` while no report has gone out — the same pattern as [`Self::reported_focus`]
+    /// and [`Self::reported_color_scheme`], one seam over.
+    ///
+    /// It is a dedup, not bookkeeping: `resize_session` runs on every reshape that tells
+    /// the child, and several of those leave the geometry exactly where it was — a live
+    /// drag that ends on the grid it started on, a chrome flip that costs no row. A
+    /// report for a size that did not change is a program being told to re-lay-out for
+    /// nothing.
+    reported_in_band_size: Option<(u16, u16, u16, u16)>,
     /// What the display link should be asked for, in Hz. `None` follows the display,
     /// which is §8's default.
     pub frame_cap: Option<f32>,
@@ -1589,6 +1604,8 @@ impl Renderer {
             cursor_blink: true,
             pane_focused: true,
             reported_focus: None,
+            reported_color_scheme: None,
+            reported_in_band_size: None,
             top: DrawList::default(),
             preedit: String::new(),
             top_generation: 0,
@@ -1895,6 +1912,7 @@ impl Renderer {
     /// while ANSI colours and the default foreground stayed on the built-in one.
     fn adopt_session_settings(&mut self) {
         let theme = self.theme;
+        let cell_px = (self.layout.cell_w as u16, self.layout.cell_h as u16);
         let scrollback = self
             .settings
             .borrow()
@@ -1905,9 +1923,15 @@ impl Renderer {
         };
         session.set_shell_theme(theme);
         session.set_theme(theme);
+        // At session start the cell size is already measured but no reshape has run, so
+        // a `CSI 16 t` before the first resize would answer zero without this.
+        session.set_cell_size(cell_px.0, cell_px.1);
         if let Some(lines) = scrollback {
             session.set_history_limit(lines.max(0) as usize);
         }
+        // The scheme the session starts on. Nothing goes out — `?2031` cannot be set yet,
+        // no program has run — but `?996n` must answer this palette from the first query.
+        let _ = self.report_color_scheme(theme.is_dark());
     }
 
     /// Applies one row to the renderer's live state.
@@ -2149,6 +2173,8 @@ impl Renderer {
             session.set_shell_theme(theme);
             session.set_theme(theme);
         }
+        // H13's unsolicited half: a program that asked with `?2031` hears the flip here.
+        let _ = self.report_color_scheme(theme.is_dark());
         // Every element, every overlay and every wash resolves through `Role`, so they
         // follow from here; the cells need the rebuild.
         self.grid_dirty = true;
@@ -2449,6 +2475,7 @@ impl Renderer {
     ///
     /// [`selection_after_reflow`] owns the decision and is tested on its own.
     fn resize_session(&mut self, size: WinSize, bounded: bool, notify_child: bool) {
+        let cell_px = (self.layout.cell_w as u16, self.layout.cell_h as u16);
         let Some(session) = &mut self.session else {
             return;
         };
@@ -2466,9 +2493,30 @@ impl Renderer {
                 + u64::from(feed_used_rows(session).saturating_sub(1)),
         };
         let before = describe(session);
+        // The cell metrics travel with every reshape, which is what makes `CSI 16 t` and
+        // the pixel half of `CSI 14 t` / `?2048` answer real state: this is the only
+        // function that runs for a window drag, a font-size change, the interface scale
+        // *and* the chrome flip, so nothing can move the cell size without passing here.
+        // Two stores; not a per-frame path.
+        session.set_cell_size(cell_px.0, cell_px.1);
         session.resize_model(size, bounded);
         if notify_child {
             session.notify_resize(size);
+            // `?2048`: the child asked to be told in band as well as by `SIGWINCH`, which
+            // carries no pixel geometry. Sent on the same edge the signal is — mouse-up
+            // for a primary drag, every grid for an alternate-screen TUI — so a program
+            // never sees a report for a size the pty does not have. `None` while no
+            // program has asked is the overwhelmingly common case and nothing goes out
+            // then: a shell at a prompt would print the report at the user.
+            let geometry = session.in_band_size();
+            if self.reported_in_band_size != Some(geometry) {
+                let mut out = std::mem::take(&mut self.mouse_scratch);
+                out.clear();
+                if session.in_band_size_report(&mut out) && session.write(&out) {
+                    self.reported_in_band_size = Some(geometry);
+                }
+                self.mouse_scratch = out;
+            }
         }
         let after = describe(session);
         // Claimed here and nowhere else, and before the early return below: it is
@@ -2887,6 +2935,43 @@ impl Renderer {
         }
     }
 
+    /// Resolves the palette to light or dark and tells the child — `R7-02b-01`, the half
+    /// of H13 the model already had and nothing called.
+    ///
+    /// Two things, and they are deliberately not one. **The value is always recorded**, so
+    /// `?996n` answers the palette actually in force rather than the model's default of
+    /// dark; a query is a question the child asked and it must be told the truth whether
+    /// or not it subscribed to reports. **The report only goes out on a real flip**, and
+    /// only to a program that asked with `?2031` — `color_scheme_report` returns `None`
+    /// otherwise, and nothing may go out unasked: a shell sitting at a prompt would print
+    /// the report at the user, which is `focus_report`'s rule one seam over.
+    ///
+    /// The dedup is on the **bit**, not on the theme: eighteen palettes resolve to two
+    /// answers, and switching between two dark ones is not news to the child. At session
+    /// start the mode is off by construction, so this records the value and emits nothing.
+    /// Returns whether bytes actually went to the child, which is `report_focus`'s
+    /// signature and is what makes the dedup measurable: the recorded bit is set either
+    /// way, so a test that reads it cannot tell a suppressed report from a sent one.
+    fn report_color_scheme(&mut self, dark: bool) -> bool {
+        let Some(session) = &mut self.session else {
+            self.reported_color_scheme = None;
+            return false;
+        };
+        session.set_color_scheme(dark);
+        let Some(bytes) = session.color_scheme_report() else {
+            self.reported_color_scheme = None;
+            return false;
+        };
+        if self.reported_color_scheme == Some(dark) {
+            return false;
+        }
+        if session.write(bytes) {
+            self.reported_color_scheme = Some(dark);
+            return true;
+        }
+        false
+    }
+
     /// Converts wheel lines to cursor keys under DECSET 1007. `None` means the mode did
     /// not claim the wheel; `Some` says it did and whether all bytes entered the queue.
     pub fn alternate_scroll(&mut self, up: bool, lines: usize, now: f64) -> Option<bool> {
@@ -2987,6 +3072,16 @@ impl Renderer {
     pub fn take_clipboard_request(&mut self) -> Option<String> {
         let taken = self.session.as_mut()?.take_clipboard_request();
         if self.clipboard_write { taken } else { None }
+    }
+
+    /// Takes a pending desktop notification (`OSC 9`, `OSC 777`) for the shell to post.
+    ///
+    /// No setting gates this the way `clipboard.osc52` gates a paste: the notification a
+    /// program raises is text the user is already looking at a terminal for, and macOS
+    /// owns the real switch — Notification Centre's own permission, which the user grants
+    /// or refuses per app.
+    pub fn take_notification(&mut self) -> Option<mt_core::Notification> {
+        self.session.as_mut()?.take_notification()
     }
 
     /// Whether OSC 52 writes reach the pasteboard, for the test that measures it.
@@ -13439,6 +13534,203 @@ line {line}"));
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **`R7-02b-01` — H13's unsolicited half, end to end.** `mt-core`'s primitive has
+    /// been complete and guarded since `R7-02b` and nothing called it, so `?996n` answered
+    /// the model's default whatever the palette was and a `?2031h` program heard nothing
+    /// on a flip. This is the wiring, measured where it lands: on the pty.
+    ///
+    /// Three readings, and the first two are the controls. **Before any program asks,
+    /// a theme flip writes nothing** — a shell at a prompt must not have `\x1b[?997;1n`
+    /// printed at it. **After `?2031h`, a flip writes the report.** And **a flip between
+    /// two palettes of the same polarity writes nothing more**, which is the dedup that
+    /// makes the bit rather than the theme the unit.
+    #[test]
+    fn a_theme_flip_reports_the_colour_scheme_only_to_a_program_that_asked() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+
+        // **Every shipped palette is dark** (`theme::tests::every_shipped_palette_is_a_dark_one`),
+        // so the light half is a palette inverted here rather than one picked out of
+        // `THEMES`. That is not a weaker test — the unit under test is the *bit*, and
+        // driving it from a real `Theme` through the real `set_theme` is the whole path.
+        // It is also the finding: wired correctly, this reports nothing on a theme switch
+        // today, because a user cannot reach a light palette to switch to.
+        let themes = mt_core::THEMES;
+        let dark = themes[0];
+        let other_dark = themes
+            .iter()
+            .find(|t| t.is_dark() && t.key != dark.key)
+            .copied()
+            .expect("a second dark palette");
+        let light = mt_core::Theme { bg: dark.fg, fg: dark.bg, ..dark };
+        assert!(dark.is_dark() && !light.is_dark(), "the two poles must actually differ");
+
+        // The control: `reported_color_scheme` stays `None` while no program has asked,
+        // however many times the palette moves.
+        renderer.set_theme(dark);
+        renderer.set_theme(light);
+        assert_eq!(
+            renderer.reported_color_scheme, None,
+            "a flip reported a scheme to a program that never asked for one"
+        );
+
+        // The program asks.
+        let mut clock = 1.0;
+        renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?2031h");
+        clock += 1.0;
+        renderer.poll_session(clock);
+        assert!(
+            renderer.session.as_ref().unwrap().color_scheme_report().is_some(),
+            "the mode did not reach the model — the rest of this test would measure nothing"
+        );
+
+        renderer.set_theme(dark);
+        assert_eq!(
+            renderer.reported_color_scheme,
+            Some(true),
+            "a flip to a dark palette must report dark"
+        );
+        renderer.set_theme(light);
+        assert_eq!(
+            renderer.reported_color_scheme,
+            Some(false),
+            "a flip to a light palette must report light"
+        );
+
+        // **The dedup, measured on the write rather than on the recorded bit.** The bit is
+        // set either way, so reading it cannot tell a suppressed report from a sent one —
+        // an injection that removed the dedup passed a test written that way (METHOD §5).
+        // `report_color_scheme` answers whether bytes went out, which is `report_focus`'s
+        // own signature and the only thing that separates the two states.
+        renderer.set_theme(dark);
+        assert!(
+            !renderer.report_color_scheme(true),
+            "a second dark palette must send nothing: eighteen palettes are two answers"
+        );
+        assert!(
+            renderer.report_color_scheme(false),
+            "the opposite polarity must still send — the control for the assertion above"
+        );
+        renderer.set_theme(other_dark);
+        assert_eq!(
+            renderer.reported_color_scheme,
+            Some(true),
+            "and the recorded bit still follows the palette"
+        );
+
+        // And the value the *query* answers follows the palette, which is the half that
+        // was wrong before this wiring: `?996n` used to answer dark whatever was on screen.
+        renderer.set_theme(light);
+        renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?996n");
+        clock += 1.0;
+        renderer.poll_session(clock);
+        assert_eq!(
+            renderer.session.as_ref().unwrap().color_scheme_report(),
+            Some(&b"\x1b[?997;2n"[..]),
+            "the query must answer the palette actually in force"
+        );
+    }
+
+    /// **The shell half of I14 and H12, which nothing witnessed until an injection said so.**
+    /// `mt-core`'s side is complete and guarded; this is the half that makes it true — the
+    /// cell metrics reaching the model on every reshape, and the `?2048` report leaving on
+    /// the same edge `SIGWINCH` does. Both lines survived a full gate when deleted, which
+    /// is precisely the defect `R7-02b-01` exists to fix one row over: a guarded primitive
+    /// with a trigger nobody measures.
+    ///
+    /// Measured on state a reader can see, not on the write itself: `Session::cell_size`
+    /// for the push, and `Renderer::reported_in_band_size` — which is only ever set when
+    /// bytes were actually accepted by the pty — for the emit.
+    #[test]
+    fn a_reshape_pushes_the_cell_metrics_and_reports_in_band_when_asked() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        renderer.start_clock(0.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        renderer.session = Some(session);
+        renderer.adopt_session_settings();
+
+        // **The push.** The metrics must be the layout's, and they must be non-zero — a
+        // test that only asserted equality would pass against two zeros.
+        let expected = (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16);
+        assert!(expected.0 > 0 && expected.1 > 0, "the layout has no cell size to push");
+        assert_eq!(
+            renderer.session.as_ref().unwrap().cell_size(),
+            expected,
+            "the session start did not push the cell metrics"
+        );
+        // **And they follow a reshape rather than being a one-off at startup**, which needs
+        // a change that actually moves the cell: a window drag at one font size leaves
+        // `cell_w`/`cell_h` exactly where they were, so asserting after one cannot tell the
+        // reshape push from the startup push. An injection that deleted the reshape push
+        // passed a test written that way. A font size is the change that moves it.
+        renderer.set_font_size(20.0);
+        let after = (renderer.layout.cell_w as u16, renderer.layout.cell_h as u16);
+        assert_ne!(after, expected, "the font change did not move the cell — no delta to measure");
+        assert_eq!(
+            renderer.session.as_ref().unwrap().cell_size(),
+            after,
+            "a reshape did not push the new cell metrics"
+        );
+        // The derived text area is the cell metrics times the grid, which is what makes
+        // `CSI 14 t` and the report agree with `CSI 16 t` — the identity, at the seam.
+        let (rows, cols, height, width) = renderer.session.as_ref().unwrap().in_band_size();
+        assert_eq!((height, width), (rows * after.1, cols * after.0));
+
+        // **The emit.** The control first: no program has asked, so a reshape reports
+        // nothing however far the window moves.
+        renderer.resize(1000.0, 650.0, 2.0);
+        assert_eq!(
+            renderer.reported_in_band_size, None,
+            "a reshape reported in band to a program that never asked"
+        );
+
+        let mut clock = 1.0;
+        renderer.session.as_mut().unwrap().feed_bytes(b"\x1b[?2048h");
+        clock += 1.0;
+        renderer.poll_session(clock);
+        assert!(
+            renderer.session.as_ref().unwrap().wants_in_band_size_reports(),
+            "the mode did not reach the model — the rest of this test would measure nothing"
+        );
+
+        renderer.resize(760.0, 520.0, 2.0);
+        let reported = renderer.reported_in_band_size.expect("a reshape must report in band");
+        assert_eq!(
+            reported,
+            renderer.session.as_ref().unwrap().in_band_size(),
+            "the reported geometry is not the one the model would describe"
+        );
+        assert!(reported.2 > 0 && reported.3 > 0, "the report carried no pixels");
+
+        // The dedup: a reshape that lands on the same geometry is not a resize to narrate.
+        renderer.resize(760.0, 520.0, 2.0);
+        assert_eq!(renderer.reported_in_band_size, Some(reported));
     }
 
     /// `clipboard.osc52` reaches the thing it controls, which is the pasteboard route and

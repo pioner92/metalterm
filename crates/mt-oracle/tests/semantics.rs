@@ -9467,3 +9467,121 @@ fn a_scroll_exposed_row_keeps_the_underline_and_drops_its_colour_as_qwertty_does
         "the 2–2 split this case records has moved — re-count before changing `Blank`"
     );
 }
+
+
+// ================================================ J8 — OSC colour resets (R7-02e) ===
+// `MATRIX:325` grades J8 `NO`/`MISSING`: *"`reset_color` in R and A; `ResetColors`/
+// `ResetDynamicColor` in W. RIS does restore the palette, but the OSC spellings are
+// unhandled."* The set halves landed with D-02 (`R3-10`); this is their inverse.
+//
+// **Only one of the two oracles can witness this axis, and saying so is the point.** rio's
+// OSC-colour readback in this embedding answers a *constant* — `8080/8080/8080` for
+// `OSC 10`/`11`/`12` and `1111/0909/0505` for palette index 1 — **including after a set it
+// should reflect**, which the controls below assert outright. A witness answering a constant
+// cannot distinguish a reset from a refusal (METHOD §6), so rio is recorded as blind here
+// rather than counted as agreeing. wezterm's controls move, so wezterm is the witness.
+//
+// The differential is not byte equality: the two engines have different default palettes, so
+// the shared claim is **"a reset returns each engine to its own baseline"**, measured on both.
+
+/// The reply an engine gives to `query` after `prefix`, for the three engines.
+fn reset_probe(prefix: &[u8], query: &[u8]) -> Three<Vec<u8>> {
+    let mut bytes = prefix.to_vec();
+    bytes.extend_from_slice(query);
+    three_replies(&bytes)
+}
+
+/// **The controls first** (METHOD §6): each engine's reader must be shown able to say
+/// *"changed"* before any of its *"back to the default"* readings is worth anything.
+#[test]
+fn control_the_osc_colour_readback_can_see_a_set() {
+    let mut rio_blind = Vec::new();
+    for (name, set, query) in [
+        ("palette index 1", &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..], &b"\x1b]4;1;?\x1b\\"[..]),
+        ("default foreground", &b"\x1b]10;rgb:ff/00/00\x1b\\"[..], &b"\x1b]10;?\x1b\\"[..]),
+        ("default background", &b"\x1b]11;rgb:ff/00/00\x1b\\"[..], &b"\x1b]11;?\x1b\\"[..]),
+        ("cursor colour", &b"\x1b]12;rgb:ff/00/00\x1b\\"[..], &b"\x1b]12;?\x1b\\"[..]),
+    ] {
+        let base = reset_probe(b"", query);
+        let after = reset_probe(set, query);
+        println!(
+            "J8 control {name:>20}: mt {:?} -> {:?} | rio {:?} -> {:?} | wez {:?} -> {:?}",
+            show(&base.mt), show(&after.mt), show(&base.rio), show(&after.rio),
+            show(&base.wez), show(&after.wez)
+        );
+        assert_ne!(base.mt, after.mt, "{name}: our own readback cannot see a set — it is measuring nothing");
+        assert_ne!(base.wez, after.wez, "{name}: wezterm's readback cannot see a set — the witness is blind");
+        if base.rio == after.rio {
+            rio_blind.push(name);
+        }
+    }
+    // Recorded, not asserted away: this is *why* the J8 verdict rests on one oracle. If rio
+    // ever starts reflecting a set here, this list shrinks and the row gains a second witness.
+    assert_eq!(
+        rio_blind,
+        ["palette index 1", "default foreground", "default background", "cursor colour"],
+        "rio's OSC-colour readback moved on an axis it used to answer a constant on — \
+         re-take J8's differential, it now has two witnesses"
+    );
+}
+
+/// **J8 — `OSC 104` and `OSC 110`/`111`/`112`.** Each reset returns the engine to its own
+/// baseline, and an *indexed* `104` leaves every other index alone — the case that separates
+/// a real reset from a blanket one.
+#[test]
+fn j8_osc_colour_resets_return_each_engine_to_its_own_default() {
+    for (name, set, reset, query) in [
+        ("104 bare", &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..], &b"\x1b]104\x1b\\"[..], &b"\x1b]4;1;?\x1b\\"[..]),
+        ("104;1", &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..], &b"\x1b]104;1\x1b\\"[..], &b"\x1b]4;1;?\x1b\\"[..]),
+        ("110", &b"\x1b]10;rgb:ff/00/00\x1b\\"[..], &b"\x1b]110\x1b\\"[..], &b"\x1b]10;?\x1b\\"[..]),
+        ("111", &b"\x1b]11;rgb:ff/00/00\x1b\\"[..], &b"\x1b]111\x1b\\"[..], &b"\x1b]11;?\x1b\\"[..]),
+        ("112", &b"\x1b]12;rgb:ff/00/00\x1b\\"[..], &b"\x1b]112\x1b\\"[..], &b"\x1b]12;?\x1b\\"[..]),
+    ] {
+        let baseline = reset_probe(b"", query);
+        let mut prefix = set.to_vec();
+        prefix.extend_from_slice(reset);
+        let after = reset_probe(&prefix, query);
+        println!(
+            "J8 {name:>9}: mt {:?} (baseline {:?}) | wez {:?} (baseline {:?})",
+            show(&after.mt), show(&baseline.mt), show(&after.wez), show(&baseline.wez)
+        );
+        assert_eq!(after.mt, baseline.mt, "{name}: our reset must land back on our own default");
+        assert_eq!(after.wez, baseline.wez, "wezterm's {name} must land back on its default — the witness moved");
+    }
+
+    // The discriminating case: resetting index 2 must not touch index 1. Both engines agree,
+    // and here they agree byte for byte because the value under test is the one *we* set.
+    let indexed = reset_probe(b"\x1b]4;1;rgb:ff/00/00\x1b\\\x1b]104;2\x1b\\", b"\x1b]4;1;?\x1b\\");
+    println!("J8 104;2 leaves index 1: mt {:?} | wez {:?}", show(&indexed.mt), show(&indexed.wez));
+    assert_eq!(indexed.mt, b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\", "104;2 reset an index it was not given");
+    assert_eq!(indexed.mt, indexed.wez, "104;2 must leave index 1 exactly where wezterm leaves it");
+
+    // A reset with nothing to undo is a no-op, not a change — the other half of the control.
+    let untouched = reset_probe(b"\x1b]110\x1b\\", b"\x1b]10;?\x1b\\");
+    assert_eq!(untouched.mt, reset_probe(b"", b"\x1b]10;?\x1b\\").mt, "110 moved a default nobody had set");
+}
+
+/// **RIS restores the dynamic colours too, and it did not before `R7-02e`.** The palette was
+/// already restored (`t.ansi = t.theme.ansi()`); `theme.fg`/`theme.bg`/`cursor_colour` were
+/// not, so a program that set `OSC 11` and died holding it left every later program on a
+/// background the user never chose and `reset` could not undo it. wezterm restores all of
+/// them, which is what makes this a defect of ours rather than a difference.
+#[test]
+fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
+    for (name, set, query) in [
+        ("foreground", &b"\x1b]10;rgb:ff/00/00\x1b\\"[..], &b"\x1b]10;?\x1b\\"[..]),
+        ("background", &b"\x1b]11;rgb:ff/00/00\x1b\\"[..], &b"\x1b]11;?\x1b\\"[..]),
+        ("cursor", &b"\x1b]12;rgb:ff/00/00\x1b\\"[..], &b"\x1b]12;?\x1b\\"[..]),
+    ] {
+        let baseline = reset_probe(b"", query);
+        let mut prefix = set.to_vec();
+        prefix.extend_from_slice(b"\x1bc");
+        let after = reset_probe(&prefix, query);
+        println!(
+            "J8 RIS {name:>10}: mt {:?} (baseline {:?}) | wez {:?} (baseline {:?})",
+            show(&after.mt), show(&baseline.mt), show(&after.wez), show(&baseline.wez)
+        );
+        assert_eq!(after.mt, baseline.mt, "RIS must restore the default {name}");
+        assert_eq!(after.wez, baseline.wez, "wezterm's RIS must restore the default {name} — the witness moved");
+    }
+}

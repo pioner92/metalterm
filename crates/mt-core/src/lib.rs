@@ -38,6 +38,6 @@ pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::{ChildExit, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};
 pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};
-pub use term::{CursorShape, Term};
+pub use term::{CursorShape, Notification, Term};
 pub use theme::{THEMES, Theme, default_theme};
 pub use width::{char_width, is_combining};

@@ -32,6 +32,11 @@ mt-noise = { path = "crates/mt-noise" }
 # it — a crash report with a full stack and no cause. `view::guard` catches it instead.
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = "0.3"
+# J9: `UNUserNotificationCenter`, the only supported route to a macOS notification
+# since `NSUserNotification` was removed. Same objc2 0.3 family as the frameworks above.
+objc2-user-notifications = "0.3"
+# The authorization request takes a completion block; `objc2` re-exports none.
+block2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
 objc2-quartz-core = "0.3"

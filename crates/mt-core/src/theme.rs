@@ -774,6 +774,18 @@ impl Theme {
         0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
     }
 
+    /// Whether this palette is a dark one — what `?996n` and `?2031` report.
+    ///
+    /// Derived from the palette rather than stored as a flag on each `Theme`: a
+    /// hand-maintained bit is one edit away from disagreeing with the colours beside it,
+    /// and there is nothing to disagree about — a theme whose background is darker than
+    /// its foreground *is* a dark theme. No threshold, so a palette near the middle is
+    /// still classified by the only comparison that means anything.
+    #[must_use]
+    pub fn is_dark(&self) -> bool {
+        Self::relative_luminance(self.bg) < Self::relative_luminance(self.fg)
+    }
+
     /// WCFG-style contrast ratio between two palette entries.
     pub fn contrast(a: u32, b: u32) -> f64 {
         let (la, lb) = (Self::relative_luminance(a), Self::relative_luminance(b));
@@ -785,6 +797,25 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which of the shipped palettes `?996n` calls dark. **All of them, today** — and
+    /// that is a fact about the product, not about the classifier: every palette in
+    /// `THEMES` is a dark one, so a user switching themes never flips the bit a `?2031`
+    /// program listens for. The wiring (`R7-02b-01`) is still the right wiring; what it
+    /// reports is simply constant until a light palette ships. Pinned here so the day one
+    /// does, this test says so rather than the behaviour changing silently.
+    #[test]
+    fn every_shipped_palette_is_a_dark_one() {
+        let light: Vec<&str> = THEMES.iter().filter(|t| !t.is_dark()).map(|t| t.key).collect();
+        assert!(
+            light.is_empty(),
+            "a light palette has shipped: {light:?}. `?996n` now has two answers to give,              and `a_theme_flip_reports_the_colour_scheme_only_to_a_program_that_asked` can              finally measure the flip it was written for"
+        );
+        // The control: the classifier is not stuck at `true`. An inverted palette must
+        // read light, or the assertion above is measuring nothing (METHOD §6).
+        let inverted = Theme { bg: THEMES[0].fg, fg: THEMES[0].bg, ..THEMES[0] };
+        assert!(!inverted.is_dark(), "`is_dark` answers `true` for everything — it reads nothing");
+    }
 
     #[test]
     fn there_are_eighteen_themes_with_unique_keys() {
