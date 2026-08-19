@@ -253,11 +253,14 @@ step_gate() {
     0) bold "gate clean" ;;
     2) warn "gate reported PARTIAL — coverage was waived, read the verdict above"
        confirm "cut the release on a partial verdict?" ;;
-    *) die "gate reported FAILED or INCOMPLETE.
+    *) die "gate reported FAILED or INCOMPLETE — the verdict above says which.
+  FAILED names a test that ran and did not pass. A waiver does not cover it: --waive
+  excuses a capability that is *absent*, not a check that failed. Fix it, or ship
+  without the gate and say so, with --skip-gate.
   INCOMPLETE means tests were skipped and nothing declared that they would be. The
-  usual cause is a missing shell, which is fixed by installing it:
+  usual cause is a shell the machine does not have:
     brew install fish
-  If that shell is not wanted here, waive the coverage explicitly instead:
+  If that shell is deliberately not wanted here, name the gap instead of hiding it:
     scripts/release.sh $VERSION --waive model:other-shell" ;;
   esac
 }
