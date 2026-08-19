@@ -14,6 +14,15 @@ its own block in `audit/SESSIONS-R.md` (101 KB whole — **only its own block**)
 `audit/BACKLOG.md` (92 KB). Everything else
 — `LEDGER.md`, `BACKLOG-CLOSED.md`, `SESSIONS.md`, the `docs/` plans — goes through `doc-reader`.
 
+`audit/CURATOR.md` (9 KB) is **the handoff**: what the curator role is, what is in flight, what is
+parked, and what to do next. A session taking over the curation reads it first and reads it whole;
+a remediation session never needs it.
+
+`audit/ROADMAP.md` (30 KB) is **the plan**: every step to the finish, `✅` / `🔄` / unmarked, the round schedule,
+and the three finish lines. It moved out of `REMEDIATION.md` §3 on 2026-08-18 in one piece, so
+there is exactly one list and one place statuses are written. The operator maintains it; no
+session reads it.
+
 `audit/BACKLOG-CLOSED.md` is a **verbatim archive and is never edited**. Rows move into it from
 `BACKLOG.md` when they close; they are not copied and not summarised, and their ids never change
 because open rows cite them.
