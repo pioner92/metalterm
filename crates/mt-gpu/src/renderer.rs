@@ -171,16 +171,31 @@ fn linear_rgba(c: u32) -> [f32; 4] {
 
 /// How far an unfocused split is washed toward its own background, 0 = untouched.
 ///
-/// Most of the way, and set there by eye. The parked caret already says where typing
-/// goes, but it says it in one cell of a pane that can be half the window — this is the
-/// part you read without looking for it, and the pane you are *reading* rather than
-/// typing into is still legible at this depth.
+/// Half the way, and set there by eye. The parked caret already says where typing goes,
+/// but it says it in one cell of a pane that can be half the window — this is the part
+/// you read without looking for it, and the pane you are *reading* rather than typing
+/// into has to survive it.
 ///
-/// Measured on `MT_SPLIT_TEST=1` captures, mean over the ink rows of the two panes in
-/// sRGB bytes: the focused pane reads 97 throughout, and the unfocused one 82 at 0.34,
-/// 77 at 0.44, 59 at 0.70 and 55 at 0.75. The encoded value moves much less than the
-/// wash behind it — the blend is linear and the drawable is `_srgb`.
-const UNFOCUSED_WASH: f32 = 0.75;
+/// The mix is linear, so the number is exactly the share of the ink's distance from its
+/// own background that the wash takes. On the default theme — `#e2d8c9` on `#0b0b0f`,
+/// which `theme.rs` holds to a 9:1 floor and which sits at 13.94:1 — the depths tried
+/// land the unfocused pane's body text at:
+///
+/// | wash | washed fg | contrast |
+/// |---|---|---|
+/// | 0.34 | `#bcb4a7` | 9.56:1 |
+/// | 0.50 | `#a69f94` | **7.49:1** |
+/// | 0.70 | `#847e75` | 4.89:1 |
+/// | 0.75 | `#79746c` | 4.24:1 |
+///
+/// 0.50 is the deepest of those that still leaves the pane you are not typing into
+/// comfortably readable; the last row is already under 4.5:1.
+///
+/// Arithmetic rather than bytes off a screen capture, deliberately: the two panes'
+/// absolute readings move with display brightness between sittings and the mix does not.
+/// That the GPU performs this exact mix is what
+/// `the_unfocused_wash_mutes_the_colour_and_keeps_the_alpha` witnesses.
+const UNFOCUSED_WASH: f32 = 0.50;
 
 /// How long the wash takes to arrive or leave when the keyboard moves between panes.
 ///
