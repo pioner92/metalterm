@@ -1,4 +1,4 @@
-//! `streams` — Multiplexed (OUTPUT_ELEMENTS §6, DATA).
+//! `streams` — Multiplexed (DATA).
 
 use crate::elements::kit::{Align, Kit, Rect, Role, Truncate};
 

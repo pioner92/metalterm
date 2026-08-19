@@ -1,4 +1,4 @@
-//! The session window's status bar (`SESSION.md` §7) — path, branch, and git dirty
+//! The session window's status bar — path, branch, and git dirty
 //! counts, always on, below the input dock. Distinct from `elements::status::Status`,
 //! which is a pill-based editor status *line* reachable only via the `ui status` inline
 //! command; this element is plain coloured text and is window chrome, not buffer content.
@@ -84,7 +84,7 @@ impl StatusBarCache {
                     (model.modified, '~', modified_colour),
                     (model.untracked, '?', dim2),
                     (model.ahead, '\u{2191}', dim2),
-                    // `COLORS_RESOLVED.md` §0 row 7 and §4: the `*` count is `w`, not a
+                    // By design the `*` count is `w`, not a
                     // dim tier. It is the only mark in the footer that means "there is
                     // uncommitted work here", and reading as chrome is what got it onto
                     // the list of ten values a build gets wrong.
@@ -130,7 +130,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     // not where the browser that authored the value put it and not a number anyone can
     // name. `--bg0` belongs to the theme (`Theme::bg0`), because the values the design
     // names for it do not share a ratio with their backgrounds.
-    // MATERIALS §4: over a material the fill and the hairline belong to pass 0, which
+    // Over a material the fill and the hairline belong to pass 0, which
     // composites them in sRGB — the blend unit here works in linear light and would put
     // this bar four times too bright. Only the text below is ours.
     let flat = theme.material.is_none();
@@ -170,8 +170,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     let left = rect.x + pad;
     let right = rect.right() - pad;
 
-    // `THEMES.md` §5.2's ladder, mixed in oklab by the palette itself. The separator is
-    // `--d4`, not `--d5`: §5.2 measures `--d5` at ≈1.5:1 against this very surface and
+    // The design's ladder, mixed in oklab by the palette itself. The separator is
+    // `--d4`, not `--d5`: the design measures `--d5` at ≈1.5:1 against this very surface and
     // rules it decoration only, never a mark on sunken chrome.
     let leaf_colour = theme.f2();
     let path_colour = theme.f4();
@@ -356,7 +356,7 @@ mod tests {
         let (list, _theme) = draw_model(&model(), 900.0);
         assert!(
             !list.shapes.iter().any(|s| s.radius > 0.0),
-            "SESSION.md §7 is plain text runs, never a pill — found a rounded shape"
+            "the status bar is plain text runs, never a pill — found a rounded shape"
         );
     }
 

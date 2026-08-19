@@ -1,4 +1,4 @@
-//! The sample payload each element shows when `ui` names it (OUTPUT_ELEMENTS §5).
+//! The sample payload each element shows when `ui` names it.
 //!
 //! `ui <name>` has to draw *something*, and the something is the same specimen the
 //! Render lab shows — §5's "the lab and the app are rendered by the same code, so they

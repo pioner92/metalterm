@@ -1,6 +1,6 @@
 //! The glyph atlas: a coverage texture plus the table the vertex shader indexes.
 //!
-//! The atlas stores **coverage**, not colour. Colour is per-instance (RENDERER §2).
+//! The atlas stores **coverage**, not colour. Colour is per-instance.
 //! This crate owns the CPU side — packing, rasterization, and the table — and hands
 //! `Upload`s to `mt-gpu`, which owns the texture.
 
@@ -134,7 +134,7 @@ const STRIP_GUTTER: u32 = 2;
 ///
 /// The strip is packed as fixed-size cells in a single run so the shader can pick a
 /// glyph by arithmetic instead of a lookup table — that is what makes glyph morph free
-/// (RENDERER §2).
+/// free.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScrambleStrip {
     /// Normalized atlas coordinates of the first cell.
@@ -1114,7 +1114,7 @@ mod tests {
         );
     }
 
-    /// The UI text of OUTPUT_ELEMENTS — pill labels at 10 pt, captions at 9.5 — is a
+    /// The design's UI text — pill labels at 10 pt, captions at 9.5 — is a
     /// second size in the *same* texture. A second `Atlas` would mean a second 16 MB
     /// allocation and a second fragment-texture binding, which one draw cannot have.
     #[test]
@@ -1545,7 +1545,7 @@ mod subpixel_question {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// Grid padding, device pixels at 2× (DESIGN_TOKENS §2: padX = 34 pt).
+    /// Grid padding, device pixels at 2× (the design's padX = 34 pt).
     const PAD_X: f64 = 68.0;
 
     fn buckets_used(size: f64, scale: f64) -> (BTreeSet<u8>, f64) {

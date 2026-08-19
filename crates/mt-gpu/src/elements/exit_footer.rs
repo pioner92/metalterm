@@ -1,11 +1,11 @@
-//! The dim footer a dead session leaves behind (`TERMINAL_CORE.md` §1).
+//! The dim footer a dead session leaves behind.
 //!
-//! §1 is one sentence — "on exit, keep the buffer visible with a dim footer rather than
+//! The design is one sentence — "on exit, keep the buffer visible with a dim footer rather than
 //! closing the tab instantly" — and it fixes three things: the buffer stays, something
 //! dim says so, and the window does not close. It names no wording, no placement and no
-//! exit code, so the rest comes from the documents that do cover those: `THEMES.md` §1
-//! for the colours (`d` is dim, and `b` is the role it lists for `exit N`), and
-//! `SESSION.md` §6 for the band and the restraint — a top hairline, no fill, text on the
+//! exit code, so the rest comes from the specs that do cover those: the palette rules
+//! for the colours (`d` is dim, and `b` is the role listed for `exit N`), and
+//! the dock's own spec for the band and the restraint — a top hairline, no fill, text on the
 //! window's own background.
 //!
 //! It draws in the input dock's band, because that is precisely the band whose meaning
@@ -28,7 +28,7 @@ const TEXT_WEIGHT: f64 = 0.0;
 pub struct ExitFooter<'a> {
     /// The dim run — everything up to the number.
     pub lead: &'a str,
-    /// The failure, in `THEMES.md` §1's error role. Empty for a clean exit, which has
+    /// The failure, in the error role. Empty for a clean exit, which has
     /// nothing to colour: `b` means "a thing went wrong", and dismissing a shell is not
     /// one.
     pub failure: &'a str,
@@ -88,8 +88,8 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &ExitFooter) {
         square_corners: 0,
     });
 
-    // `--d2`: `THEMES.md` §5.2 gives it every piece of metadata that must stay readable,
-    // and §1's "dim" is the `d` family. Not `--d4` or `--d5`, which §5.2 rules
+    // `--d2`: the design gives it every piece of metadata that must stay readable,
+    // and its "dim" is the `d` family. Not `--d4` or `--d5`, which the design rules
     // decoration only — a message the user cannot read is not a footer, it is a smudge.
     let dim = kit.theme().d2();
     let failed = Role::Err.color(kit.theme());
@@ -190,11 +190,11 @@ mod tests {
         let dim = theme.d2();
         assert!(
             list.glyphs.iter().all(|g| g.color == dim),
-            "TERMINAL_CORE §1 asks for a dim footer; a clean exit must be entirely dim"
+            "the design asks for a dim footer; a clean exit must be entirely dim"
         );
     }
 
-    /// `THEMES.md` §1 lists `exit N` under the error role, and only the number takes it —
+    /// The design lists `exit N` under the error role, and only the number takes it —
     /// a red sentence would read as the terminal itself having failed.
     #[test]
     fn only_the_code_takes_the_error_colour() {

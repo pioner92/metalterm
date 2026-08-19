@@ -1,4 +1,4 @@
-// UI-size text: pill labels, keycaps and captions (OUTPUT_ELEMENTS §3).
+// UI-size text: pill labels, keycaps and captions.
 //
 // The same coverage atlas and the same glyph table as cell.metal — only the pen is
 // different. A cell glyph derives its x from the instance id and its y from a row
@@ -22,14 +22,14 @@ struct UiGlyphInstance {
     uint   glyph;    // bits 0..24 table index, 24..32 atlas slice
     uint   color;    // RGBA8 sRGB
     uint   birthMs;  // when this instance was made, for the echo
-    uint   anim;     // 0 for ordinary text; 1 is SESSION.md §6's keypress echo
+    uint   anim;     // 0 for ordinary text; 1 is the dock's keypress echo
 };
 
 struct UiTextUniforms {
     float2 viewport;
     float  gammaBoost;
     uint   timeMs;
-    /// MOTION_SETTINGS §4's chip, and §9's duration scale — `0` is Reduce Motion, and it
+    /// The Keypress chip, and the duration scale — `0` is Reduce Motion, and it
     /// has to reach zero so `off` is really off.
     uint   keypressVariant;
     float  durationScale;
@@ -39,14 +39,14 @@ struct UiTextUniforms {
     float  rowH;
 };
 
-/// SESSION.md §6, `Keypress (Echo)`: a warm duplicate of the glyph that just landed
+/// `Keypress (Echo)`: a warm duplicate of the glyph that just landed
 /// expands off it, `opacity .85 / scale 1` → `opacity 0 / scale 2.3` over 220 ms.
 ///
 /// The glyph itself is *not* animated — §6 is explicit that it lands in the same frame
 /// as the key and never waits for an animation to reveal it. This is one extra instance
 /// on top of it, which is why it needs no second draw call and no second run.
 constant uint UI_ANIM_ECHO     = 1u;
-/// MOTION_SETTINGS §4's other nine, with the variant in `anim`'s upper bits.
+/// The Keypress variant's other nine, with the variant in `anim`'s upper bits.
 constant uint UI_ANIM_KEYPRESS = 2u;
 
 struct UiTextOut {

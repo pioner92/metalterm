@@ -1,4 +1,4 @@
-//! `⌘,` — routes to the settings window (`SETTINGS.md` §1).
+//! `⌘,` — routes to the settings window.
 //!
 //! Settings belong to the application, so this is one window for the process, not one
 //! panel per session. Until 2026-08-12 this module also hosted a second, Metal-drawn

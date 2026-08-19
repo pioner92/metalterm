@@ -1,6 +1,6 @@
-//! `styles` — Styles & widths (OUTPUT_ELEMENTS §6, TEXT).
+//! `styles` — Styles & widths (TEXT).
 //!
-//! §6: "**This card is the width-correctness test.**" It is the one element whose job is
+//! The design: "**This card is the width-correctness test.**" It is the one element whose job is
 //! to be wrong loudly when the cell lattice and the text disagree.
 
 use mt_atlas::Style;
@@ -66,7 +66,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Styles) {
     // ---- the 16 ANSI swatches ----
     //
     // The one place an element reads outside the seven roles, and it is the point: the
-    // ANSI table is a separate per-theme set (THEMES §6), and this card is its specimen.
+    // ANSI table is a separate per-theme set, and this card is its specimen.
     let ansi = kit.theme().ansi();
     let swatch_y = rect.y + m.row_pitch;
     let swatch_h = m.cell_h * 0.55;

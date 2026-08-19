@@ -23,9 +23,9 @@ use mt_core::GridSource;
 
 /// Which `parse`-tagged substitutions are switched on.
 ///
-/// SUBSTITUTION.md §4.4: `parse` primitives ship **off** and are enabled per program or
+/// By design `parse` primitives ship **off** and are enabled per program or
 /// by an explicit allow-list. There is deliberately no global "detect everything" switch
-/// — the spec calls that a correctness hazard rather than a feature — and §10 makes it an
+/// — the spec calls that a correctness hazard rather than a feature — and it makes it an
 /// acceptance criterion that no `data`-grade drawing can be triggered by third-party
 /// stdout in a default config.
 ///
@@ -515,7 +515,7 @@ fn is_path_start(rest: &[char]) -> bool {
 /// Puts the ⌘-hover underline under one link, or takes it away again.
 ///
 /// Solid for a URL, dotted for a path — the distinction the design draws. Only the link
-/// under the pointer is ever marked: `TERMINAL_CORE.md` §10 puts links in the design "only
+/// under the pointer is ever marked: the design puts links in "only
 /// as the ⌘-hover link underline", and everything else on screen has to draw exactly as
 /// the program sent it.
 ///
@@ -580,7 +580,7 @@ pub fn link_at(links: &[Link], col: u16, row: u16) -> Option<Link> {
         .copied()
 }
 
-/// A run of identical meter cells merged into one bar, per SUBSTITUTION.md §3.5.
+/// A run of identical meter cells merged into one bar, per the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Meter {
     pub row: u16,

@@ -1,5 +1,5 @@
 //! Reads git status off the shell's working directory, off the render thread
-//! (`SESSION.md` §7). Never called from `mt-gpu` directly with a blocking `Command` —
+//! (it feeds the status bar). Never called from `mt-gpu` directly with a blocking `Command` —
 //! `GitStatusWatcher` owns the subprocess on a background thread; the caller only ever
 //! does a non-blocking channel read.
 
@@ -24,7 +24,7 @@ pub struct GitStatus {
 /// Parses `git status --porcelain=v2 --branch --show-stash` output.
 ///
 /// Deliberately does not parse the `branch.upstream` line or the rename's old-path tail —
-/// SESSION.md §7 shows only the branch name and one ahead count, nothing this build has a
+/// the status bar shows only the branch name and one ahead count, nothing this build has a
 /// column for.
 fn parse_porcelain_v2(output: &str) -> GitStatus {
     let mut status = GitStatus::default();

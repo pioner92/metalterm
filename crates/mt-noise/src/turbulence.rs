@@ -1,7 +1,7 @@
 //! The SVG 1.1 Filter Effects reference Perlin generator, transcribed.
 //!
 //! Not "a Perlin implementation": the appendix pseudo-code, including its own linear
-//! congruential RNG and its own gradient normalisation, because `MATERIALS.md` §3.1
+//! congruential RNG and its own gradient normalisation, because the design
 //! names six seeds and expects the tiles those exact seeds produce.
 
 const BSIZE: usize = 0x100;

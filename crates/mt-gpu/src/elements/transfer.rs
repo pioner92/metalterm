@@ -1,4 +1,4 @@
-//! `transfer` — Transfer (OUTPUT_ELEMENTS §6, PROGRESS).
+//! `transfer` — Transfer (PROGRESS).
 
 use crate::elements::kit::{Kit, Rect, Role, TrackStyle, Truncate};
 

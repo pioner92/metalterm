@@ -1,4 +1,4 @@
-//! `prompt` — Interactive (OUTPUT_ELEMENTS §6, INPUT).
+//! `prompt` — Interactive (INPUT).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 

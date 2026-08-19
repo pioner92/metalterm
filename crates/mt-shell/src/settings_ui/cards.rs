@@ -128,7 +128,7 @@ impl CardsView {
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 10.0, 10.0)
             };
             if let Some(material) = theme.material {
-                // `MATERIALS.md` §0: the swatch is the real surface, not a screenshot of
+                // By design the swatch is the real surface, not a screenshot of
                 // one. These four palettes share Metalterm's ink — the five colour chips
                 // below are identical on all of them — so the surface is the only thing
                 // that tells them apart, and a card that did not show it would be four

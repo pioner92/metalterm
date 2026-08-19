@@ -1,4 +1,4 @@
-// Glyph decay (EFFECTS §7): a deleted character breaks into fragments and falls.
+// Glyph decay: a deleted character breaks into fragments and falls.
 //
 // The handoff specifies a compute kernel integrating the pool each frame with atomic
 // compaction. It does not need one: under constant gravity the trajectory is closed
@@ -54,7 +54,7 @@ struct DecayOut {
     float  progress;
 };
 
-// EFFECTS §7: gravity 52 px/s², life drains at 1.45 per second.
+// The design's figures: gravity 52 px/s², life drains at 1.45 per second.
 constant float DECAY_LIFE_RATE = 1.45;
 
 constant uint DM_IRIS      = 1u;

@@ -326,7 +326,7 @@ use mt_gpu::grid::{FlagRows, GridLayout, build_instances, rgba8};
 use mt_gpu::text::{CursorQuad, TextResources};
 use mt_gpu::variants::{Commit, Decay, Keypress, NewLine};
 
-/// Well past every animation in EFFECTS, so a frame drawn here is the settled state.
+/// Well past every animation in the design, so a frame drawn here is the settled state.
 const SETTLED_MS: u32 = 10_000;
 
 const TEXT_W: usize = 320;
@@ -509,7 +509,7 @@ impl TextHarness {
         self.target.read_bgra8()
     }
 
-    /// The same draw with one of `MOTION_SETTINGS.md` §2's chips selected.
+    /// The same draw with one of the New line chips selected.
     fn draw_new_line(&mut self, lines: &[&str], fg: u32, time_ms: u32, v: NewLine) -> Vec<u8> {
         self.draw_motion(lines, fg, time_ms, v, 1.0)
     }
@@ -1849,7 +1849,7 @@ fn glyph_colour_survives_the_srgb_round_trip() {
 
 // -------------------------------------------------------------------- motion (S3)
 
-/// MOTION_SETTINGS §4 runs in the **input dock**, which draws through the UI text pass.
+/// The Keypress variant runs in the **input dock**, which draws through the UI text pass.
 ///
 /// It used to run on grid cells, keyed off a per-cell flag that meant "this position held
 /// content before" — so it animated program output as if it had been typed. Typed input
@@ -1906,7 +1906,7 @@ fn every_keypress_variant_animates_the_typed_glyph_and_settles() {
 /// tells them apart from the physical key (`renderer::note_typed_cells`) and hands the
 /// shader the row and the batch clock; this is that pair arriving.
 ///
-/// The asymmetry it closes: `DECAY.md`'s removal is authorized the same way, so inside
+/// The asymmetry it closes: the decay's removal is authorized the same way, so inside
 /// those programs backspace animated and typing did not.
 #[test]
 fn a_keystroke_a_program_echoed_animates_in_the_grid() {
@@ -2039,9 +2039,9 @@ fn a_repaint_takes_no_entrance_however_much_it_changes() {
     }
 }
 
-/// MOTION_SETTINGS §2. A row that has just appeared ramps up over its variant's own
+/// The New line variant. A row that has just appeared ramps up over its variant's own
 /// duration and then stops. Every variant runs entirely from the `time` uniform, which
-/// is §0.1's zero-per-frame-upload requirement.
+/// is the design's zero-per-frame-upload requirement.
 ///
 /// §10 also requires the final frame to be identical to the static render of the same
 /// cells, and `off` to be indistinguishable from a terminal that never had motion —
@@ -2175,10 +2175,10 @@ fn a_burst_compresses_staggers_sweep_and_never_runs_a_cell_backwards() {
     );
 }
 
-/// MOTION_SETTINGS §3, every chip. The committed row flies from the pinned card to its
+/// The commit variant, every chip. The committed row flies from the pinned card to its
 /// place at the head of the block, and lands byte-identical to the static render.
 ///
-/// §3 calls this "the single most-seen animation in the product. It must be exact", so
+/// The design calls this "the single most-seen animation in the product. It must be exact", so
 /// every variant is checked rather than a representative one.
 #[test]
 fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
@@ -2317,7 +2317,7 @@ fn duration_zero_is_indistinguishable_from_off() {
     assert_eq!(off, zero, "Duration 0 did not match the `off` chip");
 }
 
-/// EFFECTS §1. A morphing cell shows a scramble glyph below phase 0.55 and the real
+/// The morph. A morphing cell shows a scramble glyph below phase 0.55 and the real
 /// glyph above it. The two must differ — if the strip were mis-indexed or empty, the
 /// early frame would look identical to the late one, or be blank.
 #[test]
@@ -2379,7 +2379,7 @@ fn morph_shows_a_scramble_glyph_before_it_resolves() {
     );
 }
 
-/// EFFECTS §3. A cell flagged FLASH gets a background pulse that decays over 620 ms,
+/// The flash. A cell flagged FLASH gets a background pulse that decays over 620 ms,
 /// even with no background colour of its own.
 #[test]
 fn diff_flash_pulses_and_decays() {
@@ -2417,7 +2417,7 @@ fn diff_flash_pulses_and_decays() {
     assert_eq!(gone, 0, "flash still visible past 620 ms");
 }
 
-/// EFFECTS §3 puts the peak at alpha 0.13 and calls it "barely a wash. Resist making it
+/// The design puts the flash peak at alpha 0.13 and calls it "barely a wash. Resist making it
 /// brighter." That figure is a *gamma-space* alpha, from the Canvas 2D prototype.
 ///
 /// Applied as a linear alpha it comes out around three times too bright, which is what
@@ -2677,7 +2677,7 @@ fn a_square_cornered_shape_fills_like_a_plain_quad() {
 }
 
 /// A radius cuts the corner and leaves the edges alone. `pill`, `row`, `bar` and `kbd`
-/// are all this shape at different radii (OUTPUT_ELEMENTS §4), so the corner is the one
+/// are all this shape at different radii, so the corner is the one
 /// piece of geometry the whole kit shares.
 #[test]
 fn a_radius_cuts_the_corner_and_leaves_the_edges_full() {
@@ -3254,7 +3254,7 @@ impl TextHarness {
 /// The inverse of `an_element_shape_draws_behind_the_glyph`, and the reason the overlay
 /// needs a ring of its own.
 ///
-/// `⌘⇧P` is a sheet **over** the session (`COMMAND_PALETTE.md` §2), so the same opaque
+/// `⌘⇧P` is a sheet **over** the session, so the same opaque
 /// white shape over the same black text must now swallow the glyph completely. If this
 /// and its sibling ever agree, one of the two passes is encoded in the wrong place.
 #[test]

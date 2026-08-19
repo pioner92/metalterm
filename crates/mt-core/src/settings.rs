@@ -1,4 +1,4 @@
-//! `~/.config/metalterm/settings.toml` (`SETTINGS.md` §7).
+//! `~/.config/metalterm/settings.toml`.
 //!
 //! **The file is the source of truth**; the settings screen is one of two editors for
 //! it, and `$EDITOR` is the other. That is the whole reason this is a *line* model
@@ -41,10 +41,10 @@ pub enum Apply {
     Respawn,
 }
 
-/// The six sections, in `SETTINGS.md` §3's fixed order, minus the one this build has
+/// The six sections, in the design's fixed order, minus the one this build has
 /// nothing to put in.
 ///
-/// `Keys` is absent: there is no rebinding, and §1.3 is explicit that "a greyed-out row
+/// `Keys` is absent: there is no rebinding, and the design is explicit that "a greyed-out row
 /// is worse than an absent one". The same rule applied to a whole section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
@@ -234,10 +234,10 @@ impl Field {
     pub const fn path(self) -> (&'static str, &'static str) {
         match self {
             Self::Theme => ("appearance", "theme"),
-            // `MATERIALS.md` §10's table, minus its `name` and `reacts` keys. Which
+            // The design's material table, minus its `name` and `reacts` keys. Which
             // surface is drawn is a property of the palette in this build, so the material
             // has no identity of its own to write down; and there is no reactivity left for
-            // `reacts` to govern. These two are the knobs §1 defines.
+            // `reacts` to govern. These two are the knobs the design defines.
             Self::Grain => ("appearance.material", "grain"),
             Self::Sheen => ("appearance.material", "sheen"),
             Self::CommandGutter => ("appearance", "command_gutter"),
@@ -378,20 +378,20 @@ impl Field {
     #[must_use]
     pub fn default_value(self) -> Value {
         match self {
-            // Not a literal: `SETTINGS.md` §8 names Metalterm, and this build ships
+            // Not a literal: the design names Metalterm, and this build ships
             // Palenight by explicit request (`theme::DEFAULT_THEME_KEY`, and the
             // deviation is recorded there). Reading the constant means the settings
             // screen cannot silently retheme a terminal the first time it is opened —
             // which a hardcoded "graphite" here did.
             Self::Theme => Value::Text(String::from(crate::theme::DEFAULT_THEME_KEY)),
-            // Ship off; SETTINGS.md's shipped default is on.
+            // Ship off; the design's shipped default is on.
             Self::CommandGutter | Self::BlockDepth => Value::Bool(false),
-            // §1: both default to 1.0, and `sh = 0` must stay a legal window.
+            // By design both default to 1.0, and `sh = 0` must stay a legal window.
             Self::Grain | Self::Sheen => Value::Float(1.0),
-            // §8: "never a Metalterm-only opinion" — the shipped value follows the
+            // The design: "never a Metalterm-only opinion" — the shipped value follows the
             // system, and the screen offers on/off as an override.
             Self::ReduceMotion => Value::Text(String::from("system")),
-            // MOTION_SETTINGS §1–§6 each name one default; new line, keypress and erase
+            // The design's six Motion rows each name one default; new line, keypress and erase
             // ship a different one here.
             Self::BlockFold => Value::Text(String::from("height")),
             Self::NewLine => Value::Text(String::from("slide")),
@@ -426,9 +426,9 @@ impl Field {
             // `family = "…"` would still be sitting in the file.
             Self::FontFamily => Value::Text(String::new()),
             Self::UiZoom => Value::Float(1.0),
-            // §8 flags this as a conflict between SETTINGS (block) and EFFECTS (bar).
-            // EFFECTS wins: it is the document the caret is actually implemented from,
-            // and `Cursor::rect` is written against it.
+            // Two design documents disagreed here — one asked for a block caret, the other
+            // for a bar. The bar won, because it is the spec the caret is actually
+            // implemented from, and `Cursor::rect` is written against it.
             Self::CursorShape => Value::Text(String::from("bar")),
             Self::CursorBlink => Value::Bool(true),
             // Empty is "whatever this machine's `$SHELL` says", which is what the build
@@ -475,7 +475,7 @@ impl Field {
             Self::Bell => Value::Text(String::from("off")),
             Self::Scrollback => Value::Int(10_000),
             Self::FrameCap => Value::Text(String::from("display")),
-            // §8.1, and SUBSTITUTION §10: no `parse` primitive may be triggered by
+            // The design's rule: no `parse` primitive may be triggered by
             // third-party stdout in a default config.
             _ => Value::Bool(false),
         }
@@ -561,8 +561,8 @@ impl Field {
             Self::ShellWorkingDirectory => "working directory for \u{2318}T",
             Self::ShellStartupCommand => "runs before the first prompt",
             Self::Scrollback => "lines kept above the screen",
-            // What it affects, not what the switch does (§5). Off leaves the pane up with
-            // the exit footer `TERMINAL_CORE.md` §1 already draws — "zsh exited 127" — so
+            // What it affects, not what the switch does. Off leaves the pane up with
+            // the dead-session exit footer already drawn — "zsh exited 127" — so
             // the window that stays is never a window with nothing in it.
             Self::Bell => "when a program rings it",
             Self::WindowOpacity => "the desktop behind the window",
@@ -609,7 +609,7 @@ pub fn shell_runs_startup_command(shell: &str) -> bool {
 /// The sub-label a row draws **given this configuration**.
 ///
 /// Almost always [`Field::sublabel`]. The exception is a row whose setting cannot do what
-/// it says on the machine it is being read on: `SETTINGS.md` §1.3's rule is that a row
+/// it says on the machine it is being read on: the design's rule is that a row
 /// which does nothing is worse than no row, and where the row has to exist anyway the
 /// next best thing is a row that says so. Every variant is measured against the 216 pt
 /// label column by `no_sub_label_overflows_the_label_column`, through [`row_notes`].
@@ -866,7 +866,7 @@ impl Settings {
     }
 }
 
-// ---- the form model (`SETTINGS.md` §4) ---------------------------------------
+// ---- the form model ----------------------------------------------------------
 //
 // Which control a row takes, what a chip row offers, a slider's bounds, how a value reads
 // with its unit. Data about fields, so it lives beside them rather than inside a renderer:
@@ -935,7 +935,7 @@ pub fn control_of(field: Field) -> Control {
 pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
     match field {
-        // MOTION_SETTINGS §1–§6. Ship the settings names, not the exploration ids (§0.2).
+        // The design's six Motion rows. Ship the settings names, not the exploration ids.
         Field::BlockFold => vec![
             text("off"),
             text("height"),
@@ -988,7 +988,7 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
             text("phosphor"),
             text("arc"),
         ],
-        // `DECAY.md` §1.1's character-scale modes, and only those: this row governs the
+        // The design's character-scale decay modes, and only those: this row governs the
         // glyph a **user** deletes with Backspace. The six grid-scale modes — `reverse`,
         // `sweep`, `drain`, `dissolve`, `collapse`, `gravity` — answer a different
         // question, the *application* removing a row or a screen (`CSI M`, `del`,
@@ -1039,14 +1039,14 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
 #[must_use]
 pub fn range(field: Field) -> (f64, f64, f64) {
     match field {
-        // EFFECTS' preamble: 0…1.8, step 0.05.
+        // The design's preamble: 0…1.8, step 0.05.
         Field::Intensity => (0.0, 1.8, 0.05),
-        // `MATERIALS.md` §1 and §10. `gm` never reaches 0 — grain is the material's
-        // floor, and 0.3 is the flattest the design will ship. `sh` does reach 0: §1
-        // makes that the accessibility escape hatch and the projector setting.
+        // The design's two material knobs. `gm` never reaches 0 — grain is the material's
+        // floor, and 0.3 is the flattest the design will ship. `sh` does reach 0: the
+        // design makes that the accessibility escape hatch and the projector setting.
         Field::Grain => (0.3, 1.8, 0.05),
         Field::Sheen => (0.0, 1.6, 0.05),
-        // MOTION_SETTINGS §9: 0–600 ms, and 0 is exactly every row set to `off`.
+        // The design's duration row: 0–600 ms, and 0 is exactly every row set to `off`.
         Field::Duration => (0.0, 600.0, 20.0),
         Field::Scrollback => (0.0, 50_000.0, 1_000.0),
         // The design's own row: `Opacity · 60–100%`. Not lower — below 60 % the glyphs are

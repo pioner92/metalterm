@@ -1,4 +1,4 @@
-//! The pseudoterminal and the child shell (TERMINAL_CORE §1).
+//! The pseudoterminal and the child shell.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
@@ -31,7 +31,7 @@ pub struct Pty {
 }
 
 /// Grid geometry the child needs, including pixel dimensions — the inline-graphics
-/// protocol reads those (TERMINAL_CORE §1).
+/// protocol reads those.
 #[derive(Debug, Clone, Copy)]
 pub struct WinSize {
     pub cols: u16,
@@ -1062,7 +1062,7 @@ struct ZshIntegration {
 /// Compiles our terminfo entry into the user's own `~/.terminfo`, and reports the `TERM`
 /// to use.
 ///
-/// SUBSTITUTION.md §7: programs only emit what the terminal claims. `xterm-256color`
+/// Programs only emit what the terminal claims. `xterm-256color`
 /// carries no `Smulx`, so `nvim` never sends a `4:3` undercurl however well we draw
 /// one — declaring the capability *is* the feature's other half.
 ///
@@ -1230,7 +1230,7 @@ fn write_integration_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// The interactive startup file the shell is given, in place of the user's.
 ///
-/// The terminal owns the input surface (`SESSION.md` §6): the prompt, what is typed, and
+/// The terminal owns the input surface: the prompt, what is typed, and
 /// the caret are all drawn by the dock, from the buffer the shell reports. For that to be
 /// true the shell has to paint no prompt of its own — and a prompt theme cannot be talked
 /// out of painting one. Blanking `PROMPT` from a `precmd` that runs after every other
@@ -1247,7 +1247,7 @@ fn zsh_interactive_wrapper() -> String {
     // The integration first, so its `precmd` ordering is in place before anything the
     // user's file adds; `~/.metaltermrc` second, so it can override what it wants to.
     //
-    // `PROMPT` is set last and unconditionally, to the two characters `SESSION.md` §6
+    // `PROMPT` is set last and unconditionally, to the two characters the dock
     // draws and nothing else. Not empty: a committed command keeps its `❯` in the feed,
     // which is exactly the committed row the handoff shows, and it comes for free from
     // the shell echoing its own prompt. The *live* one is still hidden and redrawn by
@@ -1442,7 +1442,7 @@ fn push_env(env: &mut Vec<CString>, key: &str, value: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The foreground process name, for the tab title (TERMINAL_CORE §9).
+/// The foreground process name, for the tab title.
 pub fn foreground_process_name(fd: RawFd) -> Option<String> {
     // SAFETY: reading the foreground process group of an owned fd.
     let pgrp = unsafe { libc::tcgetpgrp(fd) };

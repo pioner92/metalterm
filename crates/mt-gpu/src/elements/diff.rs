@@ -1,4 +1,4 @@
-//! `diff` — Diff (OUTPUT_ELEMENTS §6, DATA).
+//! `diff` — Diff (DATA).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 use crate::shape::ShapeInstance;

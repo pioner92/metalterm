@@ -453,7 +453,7 @@ impl RowView {
         let label_font = fonts::body(fonts::LABEL_PT);
         let sub_font = fonts::body(fonts::SUBLABEL_PT);
         let strong = palette.fg.clone();
-        // `#5f5c56` is `THEMES.md` §2's metadata tier.
+        // `#5f5c56` is the design's metadata tier.
         let faint = palette.tier(0.38);
         let (control_x, _) = self.control_box(bounds.size.width);
         let top = (self.bounds().size.height
@@ -525,7 +525,7 @@ impl RowView {
 
     /// A row the design draws and this build does not implement.
     ///
-    /// Dimmed, and its sub-label replaced with `not wired yet`. `SETTINGS.md` §1.3 wants
+    /// Dimmed, and its sub-label replaced with `not wired yet`. The design wants
     /// the row absent instead; drawing it was asked for, so the compromise is that it
     /// never pretends to work — it takes no clicks and writes nothing.
     fn draw_stub(&self) {

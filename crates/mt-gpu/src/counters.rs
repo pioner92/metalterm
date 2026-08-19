@@ -1,4 +1,4 @@
-//! Real GPU timing from `MTLCounterSampleBuffer` timestamps (RENDERER §11).
+//! Real GPU timing from `MTLCounterSampleBuffer` timestamps.
 //!
 //! Wall-clock deltas around the encode measure the CPU, not the GPU. The HUD is only
 //! honest if it reads stage-boundary timestamps and correlates them against the CPU

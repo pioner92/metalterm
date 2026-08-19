@@ -1,6 +1,6 @@
 //! Single-glyph rasterization into 8-bit coverage.
 //!
-//! Grayscale AA with LCD font smoothing **off** (RENDERER §2). We correct the gamma
+//! Grayscale AA with LCD font smoothing **off**, by design. We correct the gamma
 //! ourselves in the fragment shader, which is why the text stays consistent across
 //! backgrounds. Turning smoothing on here would bake the background assumption into
 //! the atlas.
@@ -22,7 +22,7 @@ use core_text::string_attributes::kCTFontAttributeName;
 
 use crate::font::Font;
 
-/// Horizontal subpixel variants (RENDERER §2, "Subpixel positioning").
+/// Horizontal subpixel variants — the design's "Subpixel positioning".
 ///
 /// A monospace advance is fractional, so column *n* lands on a fractional device pixel.
 /// Three variants at 0, 1/3, 2/3 of a pixel cover that. Vertical position is always

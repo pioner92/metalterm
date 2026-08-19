@@ -1,6 +1,6 @@
 //! The terminal: cursor state, SGR, and the VT parser driving a [`Screen`].
 //!
-//! The parser is `vte`, which is the Paul Williams ANSI DFA that TERMINAL_CORE §2(b)
+//! The parser is `vte`, which is the Paul Williams ANSI DFA the design
 //! describes writing by hand. Damage tracking is not the parser's job — `Screen::put`
 //! already diffs against the old cell, so morph and flash come out of a real terminal
 //! session for free.
@@ -417,7 +417,7 @@ impl KeyboardProtocol {
 
 pub struct TermState {
     pub screen: Screen,
-    /// Inline objects placed in this session's output (OUTPUT_ELEMENTS §5).
+    /// Inline objects placed in this session's output.
     pub objects: ObjectTable,
     /// The oldest line the object table has already been trimmed to, so a boundary that
     /// has not moved costs one comparison rather than a walk.
@@ -498,7 +498,7 @@ pub struct TermState {
     /// DECAWM. Deferred wrap: the cursor sits on the last column until one more
     /// character arrives, which is what stops a full-width line from scrolling early.
     wrap_pending: bool,
-    /// Where the visible grid's cells were before the last rewrap (`EFFECTS` §9).
+    /// Where the visible grid's cells were before the last rewrap, for the settle.
     ///
     /// Drained by the renderer on the frame after a resize. Held as an `Option` rather
     /// than a permanently-sized table because it is empty for the whole life of a
@@ -922,7 +922,7 @@ impl TermState {
     /// One list, called from both branches of `resize`, because absolute lines are the
     /// terminal's only stable identity and a rewrap renumbers all of them. Forgetting
     /// one does not fail loudly — it leaves a signal quietly describing the wrong rows.
-    /// `high_line` is the whole of `MOTION_SETTINGS` §2: left behind by a widening it
+    /// `high_line` is the whole of the New line variant: left behind by a widening it
     /// suppresses every arrival until the output climbs past it again, and left behind
     /// by a narrowing the next batch claims every row in between as newly arrived.
     ///
@@ -1026,7 +1026,7 @@ impl TermState {
             let new_cursor_line = out.viewport_line + u64::from(out.cursor.1);
             self.remap_absolute_lines(&out.map, old_cursor_line, new_cursor_line);
             (self.col, self.row) = out.cursor;
-            // Only the screen on display is worth animating (`EFFECTS` §9). The parked
+            // Only the screen on display is worth animating. The parked
             // primary's own rewrap above is not: by the time it is visible again the
             // settle would be describing a layout nobody saw.
             self.settle = Some(out.settle);
@@ -2003,7 +2003,7 @@ fn colour_report(colour: u32, index: Option<IndexedColour>, base: u16) -> String
 /// `OSC 4` can retint per session — not the theme's own fixed table, or the two would
 /// silently disagree the moment a program customizes the palette (`\e[38;5;1m` would still
 /// draw the old red after `OSC 4;1;#ff0000` changed what `\e[31m` draws). The cube and
-/// greyscale ramp (16-255) stay theme-derived: THEMES §6 calls tinting them a bug.
+/// greyscale ramp (16-255) stay theme-derived: the design calls tinting them a bug.
 fn palette_colour(ansi: &[u32; 16], theme: &Theme, n: u8) -> u32 {
     if n < 16 {
         ansi[n as usize]
@@ -2339,7 +2339,7 @@ impl TermState {
     ///
     /// The spelling is **remembered**, not recovered. Recovering the index by scanning
     /// `ansi[]` was the alternative and is worse — a truecolor value that merely collides
-    /// with a palette slot would come back as that slot, which is the rewrite THEMES.md §6
+    /// with a palette slot would come back as that slot, which is the rewrite the design
     /// forbids outright. `\e[38;2;…m` that happens to equal `ansi[1]` still reports as a
     /// triple, and `a_truecolour_pen_that_collides_with_the_palette_still_reports_a_triple`
     /// is the guard for that.
@@ -3550,7 +3550,7 @@ impl Perform for Performer<'_> {
             //
             // **A set** reaches only 0–15 — the same footprint `apply_sgr` reads for SGR
             // 30-37/90-97. The 256-cube and greyscale ramp stay pinned to the theme like
-            // every other exact colour a program asks for by number (THEMES §6), so a set
+            // every other exact colour a program asks for by number, so a set
             // past 15 is dropped rather than growing a table nothing else reads.
             //
             // **A query** answers the whole range, which the set's limit had quietly
@@ -3827,7 +3827,7 @@ impl Term {
 
     /// The furthest absolute line the output has ever reached on the primary screen.
     ///
-    /// **The signal for `MOTION_SETTINGS.md` §2's New line**, and the only honest one.
+    /// **The signal for the New line variant**, and the only honest one.
     /// A line is new when it takes a place the output has never occupied; a program
     /// repainting a list, a clock ticking in `top`, or `less` redrawing its page all
     /// write over lines that are already there, and none of them is a line arriving.
@@ -3931,7 +3931,7 @@ impl Term {
         self.state.row = 0;
     }
 
-    /// Switches the palette live (`SETTINGS.md` §6, Live).
+    /// Switches the palette live — a `Live` setting.
     ///
     /// Three things move: the ANSI table future output resolves against, the pen, and
     /// every cell already on screen whose foreground is the default. Everything a
@@ -3952,7 +3952,7 @@ impl Term {
         // The same test the cells get, not a colour comparison: `DEFAULT_FG` is the bit
         // that means "this follows the palette". Comparing `pen.fg` against the old
         // theme's would also move a `38;2` colour a program had asked for by number that
-        // happened to collide with it — which is exactly what THEMES §6 forbids.
+        // happened to collide with it — which is exactly what the design forbids.
         self.state.retint_default_foreground(theme.fg);
     }
 
@@ -4696,7 +4696,7 @@ mod osc_and_mouse_tests {
         assert_eq!(t.line_at_row(0), bottom_top);
     }
 
-    /// The signal `MOTION_SETTINGS.md` §2's New line needs, and the thing the per-cell
+    /// The signal the New line variant needs, and the thing the per-cell
     /// flags cannot express: a line is new when it takes a place the output has never
     /// occupied. Repainting one is not a line arriving, however many cells change.
     #[test]
@@ -6026,7 +6026,7 @@ mod tests {
         assert_eq!(t.cursor(), (0, 0));
     }
 
-    /// `SETTINGS.md` §6, Live: a theme change repaints the text that was following the
+    /// A `Live` setting: a theme change repaints the text that was following the
     /// palette and leaves alone the text that was not.
     #[test]
     fn a_theme_change_moves_default_text_and_only_default_text() {
@@ -6052,13 +6052,13 @@ mod tests {
         assert_eq!(
             t.cell(2, 0).unwrap().fg,
             pack(10, 20, 30),
-            "a 38;2 colour was repainted — THEMES §6 says an exact colour is exact"
+            "a 38;2 colour was repainted — the design says an exact colour is exact"
         );
     }
 
     /// The pen follows the palette by its **bit**, not by a colour comparison. A `38;2`
     /// that happens to equal the old theme's foreground is still a colour the program
-    /// asked for by number, and THEMES §6 says an exact colour is exact.
+    /// asked for by number, and the design says an exact colour is exact.
     #[test]
     fn a_pen_holding_an_exact_colour_equal_to_the_old_default_is_not_moved() {
         let ember = crate::THEMES
@@ -7367,7 +7367,7 @@ mod tests {
 
     /// The other half of that decision: the spelling is **remembered**, never recovered. A
     /// truecolour value that happens to equal a palette entry must not come back as that entry
-    /// — THEMES §6 forbids the rewrite, and avoiding it is why the index lives on the pen
+    /// — the design forbids the rewrite, and avoiding it is why the index lives on the pen
     /// instead of being reconstructed by scanning `ansi`.
     #[test]
     fn a_truecolour_pen_that_collides_with_the_palette_still_reports_a_triple() {
@@ -8994,9 +8994,9 @@ mod resize_tests {
 
     /// A screen parked behind a full-screen program is still the shell's own buffer, and
     /// `high_line` is the high-water mark of `cursor_line`, and the whole of
-    /// `MOTION_SETTINGS` §2 is "a line past this mark is a line arriving". A rewrap
+    /// the New line variant is "a line past this mark is a line arriving". A rewrap
     /// renumbers absolute lines, so a mark left behind describes a place that no longer
-    /// means what it meant — and §2 then reads the wrong rows, or none.
+    /// means what it meant — and the variant then reads the wrong rows, or none.
     ///
     /// Measured before the fix: printing six wrapped lines and halving the width left
     /// `high_line` at 10 with the cursor at 20.

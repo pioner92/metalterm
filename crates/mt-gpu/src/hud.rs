@@ -1,7 +1,7 @@
-//! Frame instrumentation (RENDERER §11).
+//! Frame instrumentation.
 //!
 //! The ring is 72 samples wide because that is what the inspector's GPU-frame graph
-//! expects (DESIGN_TOKENS §6).
+//! expects.
 //!
 //! `bytes_uploaded` is the counter that keeps the architecture honest: on an idle
 //! terminal with a running animation it must read 0.

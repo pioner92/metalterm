@@ -1,5 +1,5 @@
 // The text grid. One instanced draw for backgrounds, one for glyphs, both over the
-// same instance buffer (RENDERER §6).
+// same instance buffer.
 //
 // Everything is in **device pixels**. The instance carries no geometry at all: the
 // column comes from the instance id, the row's y from a per-row buffer, and the quad
@@ -47,7 +47,7 @@ struct Uniforms {
     uint   semanticPhase;
     float  revealScale;
 
-    // Motion rows (MOTION_SETTINGS §2, §4) and §0.1's s = duration / 260.
+    // Motion rows (New line, Keypress) and the design's s = duration / 260.
     uint   newLineVariant;
     uint   keypressVariant;
     float  durationScale;
@@ -62,7 +62,7 @@ struct Uniforms {
     float  strikeY;
     float  ruleThickness;
 
-    // MOTION_SETTINGS §3. Appended, so every offset above keeps its place.
+    // The commit variant. Appended, so every offset above keeps its place.
     float2 commitFrom;      // measured card → committed row displacement, device px
     uint   commitVariant;
     uint   cellCount;       // splits a doubled draw into ghosts and real glyphs
@@ -70,10 +70,10 @@ struct Uniforms {
     uint   newRowsFrom;     // first visible row of the run that arrived; ~0u for none
     uint   newRowsMs;       // the batch that brought them
     uint   commitBlock;     // C event's block; semanticBlock may already be the next prompt
-    float  reflowP;         // EFFECTS §9 settle, eased; 1.0 when nothing is settling
+    float  reflowP;         // the settle, eased; 1.0 when nothing is settling
     // §4's Keypress, for input a *program* draws — a TUI's own prompt is bytes from the
     // PTY, so its characters live in grid cells and nowhere else. The renderer decides
-    // which batch was a keystroke echo, exactly as `DECAY.md`'s removal is decided by the
+    // which batch was a keystroke echo, exactly as the decay's removal is decided by the
     // physical key rather than by the surface; the shader only matches the pair.
     uint   typedRow;        // ~0u when no batch is a keystroke echo
     // The run of cells the caret has stepped off, at most §1.2's eight. Each animates on
@@ -140,20 +140,20 @@ constant uint RF_FOCUSED  = 1u << 6;
 constant uint RF_DIMMED   = 1u << 7;
 constant uint ROW_META_SHIFT = 16u;
 
-// EFFECTS §1: 150 ms resolve, columns staggered 8 ms apart.
+// The design's morph: 150 ms resolve, columns staggered 8 ms apart.
 constant float MORPH_DURATION = 0.150;
 constant float MORPH_STAGGER  = 0.008;
-// EFFECTS §1, "Typed input": 130 ms, no stagger.
+// "Typed input": the design's 130 ms, no stagger.
 constant float MORPH_SHORT_DURATION = 0.130;
 // Scramble and real glyph overlap through this interval instead of switching abruptly.
 constant float SCRAMBLE_FADE_START = 0.28;
 constant float SCRAMBLE_FADE_END   = 0.78;
 constant float SCRAMBLE_HZ         = 18.0;
-// EFFECTS §3, diff flash.
+// The diff flash.
 constant float FLASH_DURATION = 0.620;
 constant float FLASH_PEAK = 0.13;
 
-// MOTION_SETTINGS §2, New line. Order is the wire format — matches `variants::NewLine`.
+// New line. Order is the wire format — matches `variants::NewLine`.
 constant uint NL_OFF     = 0u;
 constant uint NL_SLIDE   = 1u;
 constant uint NL_STAGGER = 2u;
@@ -175,7 +175,7 @@ constant float NL_RECEDE_DURATION  = 0.220;
 constant float NL_RECEDE_DIP       = 0.32;   // §2: other rows dip 1 → .32 → 1
 constant float NL_RECEDE_WINDOW    = 0.460;
 
-// MOTION_SETTINGS §3, Commit. Matches `variants::Commit`.
+// Commit. Matches `variants::Commit`.
 constant uint CM_OFF      = 0u;
 constant uint CM_CARRY    = 1u;
 constant uint CM_ARC      = 2u;
@@ -247,7 +247,7 @@ struct RowInfo {
     float prevY;       // pre-reflow / pre-fold y (S9)
     uint  block;       // absolute block index (S5)
     uint  packed;      // row flags, fold alpha (S5)
-    float dx;          // MOTION_SETTINGS §1 `Converge` / `Drain`, device px
+    float dx;          // the fold variants `Converge` / `Drain`, device px
     float wipe;        // §1 `Wipe`: left→right reveal, 1.0 when settled
 };
 
@@ -286,7 +286,7 @@ struct CellOut {
     float  scrambleFrameMix;
     float  scrambleMix;
     float  glow;
-    /// MOTION_SETTINGS §2 `Focus`: a fragment-side widening of the coverage tap. §10
+    /// New line `Focus`: a fragment-side widening of the coverage tap. The design
     /// requires this to stay a mip-style bias on the existing sample rather than a
     /// second render target, so it rides the same pass as the bloom halo.
     float  soften;
@@ -303,7 +303,7 @@ struct CellOut {
 //
 // Done per vertex, not per fragment: colours are authored in sRGB but the drawable is
 // `_srgb`, so blending needs linear input. Four invocations per cell is nothing; the
-// same work per fragment would not be (RENDERER §5.3).
+// same work per fragment would not be.
 static inline float3 srgbToLinear(float3 c) {
     return select(pow((c + 0.055) / 1.055, 2.4),
                   c / 12.92,
@@ -335,7 +335,7 @@ static inline float penX(constant Uniforms& U, uint col) {
     return floor(round(x * 3.0) / 3.0);
 }
 
-/// `EFFECTS` §9: the pen, walked back towards where this cell sat before the rewrap.
+/// The settle: the pen, walked back towards where this cell sat before the rewrap.
 ///
 /// `U.reflowP` is 1.0 whenever nothing is settling, and `prevCol`/`prevY` then report
 /// this cell's own position — so this is a `mix` against zero distance rather than a
@@ -383,7 +383,7 @@ static inline float smoother(float t) {
 
 // ------------------------------------------------------------------ entrances
 //
-// MOTION_SETTINGS §2 (New line) and §4 (Keypress). One function per row, both returning
+// New line and Keypress. One function per row, both returning
 // the same small record, because §0.1 requires every variant to be a pure function of
 // `time`, the cell's `birth` and static per-cell attributes — nothing here may need the
 // CPU to touch the instance buffer.
@@ -742,7 +742,7 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         entrance = commitEntrance(U, commitAge, col, s, shear);
     }
 
-    // EFFECTS §3: a cell that changed in place gets a brief background pulse. Quadratic
+    // A cell that changed in place gets a brief background pulse. Quadratic
     // falloff over 620 ms, peaking at 0.13 alpha — deliberately subtle, because at 30
     // updates a second anything stronger strobes.
     float flash = 0.0;
@@ -752,7 +752,7 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         flash = f * f * FLASH_PEAK * intensityClamped(U);
     }
 
-    // MOTION_SETTINGS §2 `Glow`: `accent @ .28 → accent @ .13 (30 %) → transparent` over
+    // New line `Glow`: `accent @ .28 → accent @ .13 (30 %) → transparent` over
     // 540 ms. One quad per row and no glyph work at all, which is why it is the variant
     // that survives being seen out of the corner of the eye.
     float wash = 0.0;
@@ -819,7 +819,7 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     if (flash > 0.0) {
         // Composite the flash in **sRGB**, not linear.
         //
-        // EFFECTS §3 specifies alpha 0.13 and calls it "barely a wash". That figure
+        // The design specifies alpha 0.13 and calls it "barely a wash". That figure
         // comes from the Canvas 2D prototype, which composites in gamma space. Applying
         // 0.13 as a linear alpha instead makes the pulse roughly three times brighter
         // than designed — it reads as a solid grey block rather than a hint. So the mix
@@ -1152,7 +1152,7 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         && age < morphEnd * s;
 
     if (morphing) {
-        // EFFECTS §1, and it is now only the substitution: the entrance above owns alpha
+        // The morph, and it is now only the substitution: the entrance above owns alpha
         // and geometry, so the scramble composes with whichever variant the Motion rows
         // are set to instead of replacing it.
         float p;
@@ -1291,7 +1291,7 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
     float raw = atlas.sample(s, in.uv).r;
 
     if (in.soften > 0.001) {
-        // MOTION_SETTINGS §2 `Focus`, and §10: a bias on the existing glyph sample, not a
+        // New line `Focus`: a bias on the existing glyph sample, not a
         // separate blur target. Four taps widening with the curve — the same shape as the
         // bloom halo below, so this pass gains no new sampling pattern.
         float2 texel = 1.0 / float2(atlas.get_width(), atlas.get_height());
@@ -1326,7 +1326,7 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
 
     // Coverage from CoreText carries its own gamma assumptions. Raw linear blending
     // makes light-on-dark text look thin and grey; this is the standard correction
-    // (RENDERER §5.4).
+    // (the design's coverage correction).
     float a = cov * in.color.a;
     return float4(in.color.rgb * a, a);   // premultiplied
 }

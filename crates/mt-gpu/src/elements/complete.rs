@@ -1,4 +1,4 @@
-//! `complete` — Completion (OUTPUT_ELEMENTS §6, INPUT).
+//! `complete` — Completion (INPUT).
 
 use crate::elements::kit::{Align, Kit, MatchMode, Rect, Role};
 

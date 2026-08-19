@@ -1,7 +1,7 @@
 //! Font loading and cell metrics.
 //!
 //! CoreText is used to rasterize individual glyphs and nothing else — never for line
-//! layout. The grid is the layout (RENDERER §12).
+//! layout. The grid is the layout.
 
 use core_graphics::geometry::CGRect;
 use core_text::font::CTFont;
@@ -127,7 +127,7 @@ pub fn resolved_family_if_different(name: &str) -> Option<String> {
     }
 }
 
-/// `LAYOUT_SCALE.md` §1.1: the one vertical unit in the feed.
+/// The one vertical unit in the feed, by design.
 pub const LINE_HEIGHT_RATIO: f64 = 1.74;
 
 /// JetBrains Mono's authored terminal advance. It deliberately remains fractional;
@@ -199,7 +199,7 @@ impl Font {
     /// Loads the first face in the fallback chain at a **CoreText weight** — 0.0 is
     /// regular, 0.23 is medium, 0.4 is bold.
     ///
-    /// This is how OUTPUT_ELEMENTS §3.1's "weight 600" is served without adding a fifth
+    /// This is how the design's "weight 600" is served without adding a fifth
     /// [`Style`](crate::Style): `STYLES` is baked into fallback `FontId` arithmetic, and
     /// a fifth face would renumber every id already baked into a `GlyphKey`.
     pub fn new_weighted(size: f64, scale: f64, weight: f64) -> Result<Self, FontError> {
@@ -281,14 +281,14 @@ impl Font {
     }
 
     fn from_ct(ct: CTFont, family: String, size: f64, scale: f64) -> Self {
-        // `LAYOUT_SCALE.md`: col = T · 0.60, never rounded.
+        // By design col = T · 0.60, never rounded.
         let cell_width = size * CELL_WIDTH_RATIO;
         let cell_height = (size * LINE_HEIGHT_RATIO).round();
 
         let (ascent, descent) = (ct.ascent(), ct.descent());
         // Centre the font's ink box inside the taller line box, then snap the baseline
         // to a whole device pixel: baselines live on a fixed grid, which is what lets
-        // the atlas skip vertical subpixel variants (RENDERER §2).
+        // the atlas skip vertical subpixel variants.
         let leading = (cell_height - (ascent + descent)).max(0.0);
         let baseline = snap(ascent + leading / 2.0, scale);
 
@@ -403,7 +403,7 @@ impl Font {
     }
 
     /// Width of `text` in points on this face — `textWidth(label, size, weight)` from
-    /// OUTPUT_ELEMENTS §3, which every pill, keycap and caption width derives from.
+    /// the design, which every pill, keycap and caption width derives from.
     ///
     /// This is a real measurement, not `len() * cell_width`: the UI face is a different
     /// size from the grid's, and a wide CJK glyph genuinely advances two cells. Chars
@@ -532,7 +532,7 @@ mod tests {
     }
 
     /// `textWidth(label, size, weight)` is what every pill, keycap and caption width in
-    /// OUTPUT_ELEMENTS §3 is derived from. The grid has never needed it — everything is
+    /// the design is derived from. The grid has never needed it — everything is
     /// `pad_x + col * cell_w` — so it is measured here rather than assumed.
     #[test]
     fn text_width_measures_the_face_it_is_asked_about() {

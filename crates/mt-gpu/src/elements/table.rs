@@ -1,4 +1,4 @@
-//! `table` — Table (OUTPUT_ELEMENTS §6, DATA).
+//! `table` — Table (DATA).
 
 use crate::elements::kit::{Align, Kit, Rect, Role, Truncate};
 

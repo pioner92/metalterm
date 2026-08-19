@@ -1,6 +1,6 @@
-//! `scroll` — Scrollbar (OUTPUT_ELEMENTS §6, CHROME).
+//! `scroll` — Scrollbar (CHROME).
 //!
-//! §6: "Marks are **absolute buffer positions**, not viewport positions." That is the
+//! The design: "Marks are **absolute buffer positions**, not viewport positions." That is the
 //! whole point of the element — a mark tells you where a thing is in the session, not
 //! where it is on screen, so scrolling moves the thumb and leaves the marks alone.
 
@@ -12,10 +12,10 @@ const GUTTER_PT: f64 = 6.0;
 const MARK_PT: f64 = 2.5;
 const TRACK_ALPHA: f32 = 0.06;
 
-/// What a mark points at. Each has its role, and §6 fixes the mapping.
+/// What a mark points at. Each has its role, and the design fixes the mapping.
 ///
-/// **Unsettled (D7).** `TERMINAL_CORE §9` gives search hits `warn @ 55 %` at 8×2 pt;
-/// §6 gives them `accent` at 2.5 pt. This follows §6, because `scroll` is category B —
+/// **Unsettled (D7).** One design document gives search hits `warn @ 55 %` at 8×2 pt;
+/// the elements spec gives them `accent` at 2.5 pt. This follows the elements spec, because `scroll` is category B —
 /// "we own semantics *and* drawing" — but the two documents disagree and one has to
 /// give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,8 +259,8 @@ mod tests {
         );
     }
 
-    /// §6 fixes the mapping: matches accent, errors error, warnings warn, block starts
-    /// ok. Recorded as following §6 over `TERMINAL_CORE §9` — see D7.
+    /// The design fixes the mapping: matches accent, errors error, warnings warn, block starts
+    /// ok. Recorded as following the elements spec over the other document — see D7.
     #[test]
     fn each_mark_kind_keeps_its_own_role() {
         let (list, _, theme) = draw_model(&model());

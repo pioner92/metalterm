@@ -1,4 +1,4 @@
-//! `secret` — Masked input (OUTPUT_ELEMENTS §6, INPUT).
+//! `secret` — Masked input (INPUT).
 
 use crate::elements::kit::{Align, Kit, Rect, Role};
 use crate::motion::{CellMetrics, CursorShape};

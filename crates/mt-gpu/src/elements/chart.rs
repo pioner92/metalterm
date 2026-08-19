@@ -1,4 +1,4 @@
-//! `chart` — Charts (OUTPUT_ELEMENTS §6, CHROME).
+//! `chart` — Charts (CHROME).
 //!
 //! §6: "All three come from one vertex buffer; **no glyph work**." The line, its fill,
 //! the bar row and the meter stack are geometry end to end — the only text on the card

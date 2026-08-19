@@ -1,4 +1,4 @@
-//! `diag` — Diagnostic (OUTPUT_ELEMENTS §6, TEXT).
+//! `diag` — Diagnostic (TEXT).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 use crate::shape::{ShapeInstance, shape_anim};

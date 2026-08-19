@@ -1,6 +1,6 @@
-//! The shared primitive kit (OUTPUT_ELEMENTS §3).
+//! The shared primitive kit.
 //!
-//! Implemented **exactly once** each, which is what §8's acceptance criteria are
+//! Implemented **exactly once** each, which is what the design's acceptance criteria are
 //! written against: if `pill` exists once, no element can hand-roll a variant with a
 //! different radius, inset or alpha.
 
@@ -194,22 +194,22 @@ pub enum Truncate {
 /// How a [`Kit::row_in`] rect is painted.
 ///
 /// The shape is one implementation; the paint is not, because the two specs disagree and
-/// each is normative for its own surface. `OUTPUT_ELEMENTS.md` §3.3 gives an element's
-/// selected row `accent @ .12` and a hairline; `COMMAND_PALETTE.md` §3 gives the
+/// each is normative for its own surface. The elements spec gives an element's
+/// selected row `accent @ .12` and a hairline; the palette spec gives the
 /// palette's band a flat `accent @ .15` and no border. A hairline and three hundredths of
 /// alpha is not worth forcing one of the two documents to be wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStyle {
     /// An unselected row: `fg @ .06`.
     Passive,
-    /// `OUTPUT_ELEMENTS.md` §3.3's selected element row.
+    /// The selected element row.
     Active,
-    /// `COMMAND_PALETTE.md` §3's selection band, with §7.2's journey attached: `anim` is
+    /// The palette's selection band, with the design's journey attached: `anim` is
     /// a packed [`shape_anim::slide`](crate::shape::shape_anim::slide) and `birth_ms` is
     /// the clock this rebuild happened on. The band is emitted at its *target* and the
     /// vertex stage puts it back where it still is.
     Band { anim: u32, birth_ms: u32 },
-    /// `DESIGN_TOKENS.md` §3's `hover` surface, under the pointer.
+    /// The design token `hover` surface, under the pointer.
     Hover,
 }
 
@@ -494,8 +494,8 @@ impl<'a> Kit<'a> {
         );
     }
 
-    /// §3.3 in an explicit box and at an explicit corner — the **dense variant**
-    /// `COMMAND_PALETTE.md` §3 asks for.
+    /// The selected row in an explicit box and at an explicit corner — the **dense variant**
+    /// the palette spec asks for.
     ///
     /// A palette row is radius 5 against an element's 7 and takes its left edge from the
     /// panel rather than from the element padding, so the box and the corner are
@@ -519,7 +519,7 @@ impl<'a> Kit<'a> {
                     0.5 * self.m.device_scale,
                 )
             }
-            // `DESIGN_TOKENS.md` §3's `hover` surface. Neutral where the band is
+            // The design token `hover` surface. Neutral where the band is
             // accent-tinted, so the row the pointer is on and the row `⏎` would run are
             // different in *kind* and not merely in strength.
             RowStyle::Hover => {
@@ -613,7 +613,7 @@ impl<'a> Kit<'a> {
         self.atlas.font().cell_height() * self.atlas.font().scale()
     }
 
-    /// The character that just landed, carrying `MOTION_SETTINGS.md` §4's entrance.
+    /// The character that just landed, carrying the Keypress variant's entrance.
     ///
     /// Its own run rather than a stamp over the line's, because a run's instances skip
     /// blanks — the nth glyph is not the nth character, and the one that has to animate
@@ -636,10 +636,10 @@ impl<'a> Kit<'a> {
         advance
     }
 
-    /// `SESSION.md` §6's keypress echo: a warm duplicate of a glyph that has just
+    /// The keypress echo: a warm duplicate of a glyph that has just
     /// landed, expanding off it over 220 ms.
     ///
-    /// Pushed *after* the glyph it copies and never in place of it — §6 is explicit that
+    /// Pushed *after* the glyph it copies and never in place of it — the design is explicit that
     /// the character arrives in the same frame as the key and never waits for an
     /// animation to reveal it.
     pub fn echo(&mut self, ch: char, pen: [f64; 2], size: f64, weight: f64, color: u32, birth_ms: u32) {
@@ -950,8 +950,8 @@ impl<'a> Kit<'a> {
     /// so the specimen card and the real thing cannot drift apart. Blinking is the
     /// shader's `PULSE` curve, so a caret costs no upload per frame.
     /// `thickness_pt` is the caller's, because the handoff gives three different
-    /// answers: `EFFECTS §8` says `max(1.5, cellWidth · 0.14)`, the live caret uses
-    /// [`CURSOR_THICKNESS_POINTS`] = 2.0, and OUTPUT_ELEMENTS §6 says 2.5 for this
+    /// answers: the caret spec says `max(1.5, cellWidth · 0.14)`, the live caret uses
+    /// [`CURSOR_THICKNESS_POINTS`] = 2.0, and the elements spec says 2.5 for this
     /// card. Passing it keeps the specimen honest to its spec without silently
     /// restyling the caret the user actually types against — that is decision D5, and
     /// it is not settled.
@@ -1341,9 +1341,9 @@ impl Role {
 /// Every `rgba()` in the handoff was authored in a browser, and CSS composites in sRGB
 /// space. This renderer composites in linear space, because the drawable is an `_srgb`
 /// format and the hardware blends after the transfer function — which is physically
-/// right and is what makes the grid's own text land where `EFFECTS` says it does.
+/// right and is what makes the grid's own text land where the design says it does.
 ///
-/// The two disagree, and not by a little: `COMMAND_PALETTE.md` §3's selection band,
+/// The two disagree, and not by a little: the palette's selection band,
 /// `accent @ .15` over Metalterm's background, is `(48, 36, 29)` in the mock and
 /// `(109, 75, 46)` composited linearly — more than twice the luminance. So a value taken
 /// from the design is a *target colour*, not a blend factor, and this converts one into
@@ -1387,7 +1387,7 @@ fn to_linear(c: f64) -> f64 {
 
 /// A chrome hairline: white at a design alpha over the theme's background.
 ///
-/// `THEMES.md`'s chrome table gives every rule in this window as `rgba(255,255,255,.0x)`
+/// The design's chrome table gives every rule in this window as `rgba(255,255,255,.0x)`
 /// — white, not the theme's foreground, which is warm in most palettes and reads as a
 /// tinted seam. Through [`design_alpha`] for the reason that function exists: the figure
 /// is a browser's sRGB-space value and the hardware blends in linear light, so passing it
@@ -1409,7 +1409,7 @@ pub fn with_alpha(rgba: u32, alpha: f32) -> u32 {
 mod tests {
 
     /// `design_alpha` has one job: reproduce what the mock shows. Pinned against the
-    /// numbers measured off `COMMAND_PALETTE.md`'s own reference — Metalterm's accent at
+    /// numbers measured off the palette spec's own reference — Metalterm's accent at
     /// the spec's `.15` is `(48, 36, 29)` there, and `(109, 75, 46)` if the figure is
     /// used as a blend factor instead.
     #[test]

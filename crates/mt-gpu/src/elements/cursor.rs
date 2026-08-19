@@ -1,4 +1,4 @@
-//! `cursor` — Cursor shapes (OUTPUT_ELEMENTS §6, INPUT).
+//! `cursor` — Cursor shapes (INPUT).
 
 use crate::elements::kit::{Kit, Rect, Role};
 use crate::motion::{CellMetrics, CursorShape};

@@ -1,4 +1,4 @@
-//! `alt-screen` — Alt screen (OUTPUT_ELEMENTS §6, CHROME).
+//! `alt-screen` — Alt screen (CHROME).
 //!
 //! The card imitates `htop`, and that is the point: its meters are built from `|`
 //! **cells**, not from geometry, because a full-screen program draws with characters and

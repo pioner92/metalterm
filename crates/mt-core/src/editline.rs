@@ -1,6 +1,6 @@
 //! The shell's line-editor buffer, reported straight to the terminal.
 //!
-//! The pinned input (`SESSION.md` §6) has to draw what the user is typing. The obvious
+//! The pinned input has to draw what the user is typing. The obvious
 //! source is the screen — read the cells to the right of the prompt — and it does not
 //! work: it needs to know where the theme's prompt ends, and every theme ends it
 //! somewhere else. OSC 133's `B` marker was meant to answer that, but it rides on

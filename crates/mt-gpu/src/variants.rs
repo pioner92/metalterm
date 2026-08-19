@@ -1,4 +1,4 @@
-//! The Motion section's named variants (`MOTION_SETTINGS.md` §1–§6).
+//! The Motion section's named variants.
 //!
 //! Each row is a small enum rather than a bit in [`crate::grid::fx`]: the passes are
 //! independent and compose, but a row's chips are mutually exclusive, and a bitmask
@@ -77,7 +77,7 @@ variant!(Keypress, Extrude, {
     "pop" => Pop,
     "extrude" => Extrude,
     "heat" => Heat,
-    // Not in `MOTION_SETTINGS.md` §4's six, and not in the settings mockup's chip row —
+    // Not in the design's six Keypress chips, and not in the settings mockup's chip row —
     // `echo` is one of four `Keypress.dc.html` explorations the handoff left unshipped
     // (`drop`, `ink`, `squeeze`, `echo`), added here by explicit request. Appended, never
     // inserted: declaration order is the wire format the shader switches on.
@@ -104,7 +104,7 @@ variant!(CursorMotion, Ease, {
     "beam" => Beam,
 });
 
-// SHELL_COLORS/MOTION_SETTINGS §7b. `Auto` is resolved per deletion before it reaches
+// `Auto` is resolved per deletion before it reaches
 // the shader: a single Backspace uses Iris, key repeat within 170 ms uses Echo.
 variant!(Decay, Auto, {
     "auto" => Auto,
@@ -126,7 +126,7 @@ variant!(Decay, Auto, {
 
 impl Decay {
     /// Whether this mode removes **one glyph**, which is the only thing a user's
-    /// Backspace ever removes (`DECAY.md` §1.1).
+    /// Backspace ever removes, by design.
     ///
     /// The list splits in two and the halves are not stylistic alternatives: the
     /// character modes answer "the user deleted a character", the grid modes answer "the
@@ -140,7 +140,7 @@ impl Decay {
     /// in the enum, in the shader and in `DecayPool`, but **nothing triggers them**: this
     /// build has no line-scale removal pass, so `CSI M`, `del` and `clear` do not spawn
     /// decay at all. They are parsed and kept so a settings file naming one survives a
-    /// round trip, and they are ready for the pass `DECAY.md` §3 describes — they are not
+    /// round trip, and they are ready for the pass the design describes — they are not
     /// reachable today.
     #[must_use]
     pub const fn is_character_scale(self) -> bool {
@@ -162,7 +162,7 @@ impl Decay {
     /// This mode if it can remove a single glyph, and the row's default if it cannot.
     ///
     /// A settings file written before the Erase row was narrowed can still name a grid
-    /// mode, and so can one edited by hand (`SETTINGS.md` §7 keeps unknown values rather
+    /// mode, and so can one edited by hand (the settings file keeps unknown values rather
     /// than rejecting the file). Resolving here means the *input* path cannot run one
     /// whatever the file says.
     #[must_use]
@@ -210,7 +210,7 @@ impl Decay {
 mod decay_scale_tests {
     use super::Decay;
 
-    /// `DECAY.md` §1.1: the six grid-scale modes answer the *application* removing a row
+    /// By design the six grid-scale modes answer the *application* removing a row
     /// or a screen. Offering them for a Backspace put a per-column front, a noise
     /// threshold or a height collapse on one cell — "a light show on every Backspace",
     /// and in `collapse`'s and `gravity`'s case a row-layout change the character scale
@@ -265,7 +265,7 @@ mod decay_scale_tests {
     }
 }
 
-/// How one row behaves inside the fold's container envelope (`MOTION_SETTINGS.md` §1).
+/// How one row behaves inside the fold's container envelope.
 ///
 /// The container animates height in every variant; these are the *rows inside it*, which
 /// is the only thing the seven chips actually differ on.

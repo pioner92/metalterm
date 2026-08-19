@@ -1,4 +1,4 @@
-//! `md` — Markdown (OUTPUT_ELEMENTS §6, TEXT).
+//! `md` — Markdown (TEXT).
 //!
 //! §6: "Typography, never ANSI recolouring." The distinction is the element's whole
 //! point — a heading is a heading because of its weight and its rule, not because

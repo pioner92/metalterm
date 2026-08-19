@@ -323,7 +323,7 @@ fn gap_to(frame: NSRect, point: NSPoint) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Fills `rect` with a packed theme colour. `THEMES.md` §1: no literals, and both of the
+/// Fills `rect` with a packed theme colour. By design: no literals, and both of the
 /// divider's colours are ones the header already paints.
 fn fill(rect: NSRect, color: u32) {
     if rect.size.width <= 0.0 || rect.size.height <= 0.0 {

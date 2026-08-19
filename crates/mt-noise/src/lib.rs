@@ -3,7 +3,7 @@
 //! The shipped `mat/*.svg` files are `feTurbulence` *filter descriptors*, not pixels —
 //! they carry a seed and a base frequency and nothing else. Reproducing them means
 //! implementing the SVG 1.1 Filter Effects reference Perlin generator so the seeds land
-//! on the same lattice (`MATERIALS.md` §3.1). This crate is that generator plus the
+//! on the same lattice, as the design requires. This crate is that generator plus the
 //! bake, and it runs in `mt-gpu`'s build script: nothing here costs a running terminal
 //! anything at all.
 
@@ -57,7 +57,7 @@ pub struct TileSpec {
     pub blur_sigma: f64,
 }
 
-/// `MATERIALS.md` §3.1, exactly.
+/// The design's tile specs, exactly.
 pub static SPECS: [TileSpec; 6] = [
     TileSpec {
         id: TileId::Blotch,

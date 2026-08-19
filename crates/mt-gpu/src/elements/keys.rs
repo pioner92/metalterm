@@ -1,4 +1,4 @@
-//! `keys` — Key hints (OUTPUT_ELEMENTS §6, CHROME).
+//! `keys` — Key hints (CHROME).
 //!
 //! §3.4: "Keys are **always** chips, never inverted text and never bare glyphs in a help
 //! bar." Both halves of this card are the same vocabulary — the wrapping list and the

@@ -5523,7 +5523,7 @@ fn attribute_ties_are_broken_by_a_third_lineage() {
                     {
                         known_blank_pen += 1;
                     }
-                    Some(m) => {
+                    Some(_) => {
                         if against_us.len() < 6 {
                             let text = ours(&mine_term, col, row);
                             against_us.push(format!(

@@ -1,4 +1,4 @@
-//! `⌘⇧P` — the command palette (`COMMAND_PALETTE.md`).
+//! `⌘⇧P` — the command palette.
 //!
 //! The spec's binding is `⌘K`; this build uses `⌘⇧P`, which is what an editor or a
 //! terminal binds a palette to, and leaves `⌘K` free of iTerm2's *clear buffer*. The
@@ -1069,9 +1069,9 @@ impl Palette {
             selected,
         );
 
-        // §3: "`f` at rest, `#ffd0a2` when selected". That literal is the theme's `link`
+        // The design: "`f` at rest, `#ffd0a2` when selected". That literal is the theme's `link`
         // — Metalterm's `l` is exactly `#ffd0a2` — so the selected label reads a role
-        // rather than a colour, and every other palette follows it (THEMES §1).
+        // rather than a colour, and every other palette follows it.
         let plain = if selected {
             controls::ink(kit, Role::Link, 1.0, opacity)
         } else {
@@ -1361,7 +1361,7 @@ fn catalogue() -> Vec<Command> {
         out.push(command(id, Scope::Settings, title, None, Action::Effect(effect)));
     }
 
-    // A theme is picked as a whole palette, never as a colour: `SETTINGS.md` §4's "no
+    // A theme is picked as a whole palette, never as a colour: the design's "no
     // free colour picker anywhere" is the same rule seen from the palette.
     for (index, theme) in THEMES.iter().enumerate() {
         out.push(Command {
@@ -1374,8 +1374,8 @@ fn catalogue() -> Vec<Command> {
         });
     }
 
-    // §4: "`ELEMENT · …` entries expose every primitive from OUTPUT_ELEMENTS.md, which
-    // is how the catalogue stays reachable without the `ui` command."
+    // The design: "`ELEMENT · …` entries expose every primitive the elements spec names,
+    // which is how the catalogue stays reachable without the `ui` command."
     for element in Element::ALL {
         out.push(Command {
             id: "element",

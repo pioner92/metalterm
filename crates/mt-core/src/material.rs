@@ -1,9 +1,9 @@
-//! The window substrate (`MATERIALS.md`).
+//! The window substrate.
 //!
 //! A material is the surface the window is made of: the procedural substrate drawn
 //! under everything else, in place of a flat background fill.
 //!
-//! `MATERIALS.md` treats materials and palettes as two orthogonal axes. **This build
+//! The design treats materials and palettes as two orthogonal axes. **This build
 //! ships them as one.** Each of the four materials is part of a palette — see
 //! [`Theme::material`](crate::Theme::material) — so the user picks a surface the same
 //! way they pick colours, from the same card grid, and the other fourteen palettes
@@ -152,7 +152,7 @@ const _SECTION_9_NOT_IMPLEMENTED: () = ();
 
 /// A card-sized preview of a material, RGBA8, row-major, `w * h * 4` bytes.
 ///
-/// `MATERIALS.md` §0 asks the settings swatch to be "the same shader… not a screenshot".
+/// The design asks the settings swatch to be "the same shader… not a screenshot".
 /// This is the same *numbers* — one source of truth for the base radial, the lighting
 /// sheets, the signature glow and the corner occlusion — evaluated on the CPU instead of
 /// through a second `CAMetalLayer` per card inside a scrolling document. Four extra
@@ -381,7 +381,7 @@ mod tests {
         }
     }
 
-    /// `MATERIALS.md`'s table, and the default it names.
+    /// The design's table, and the default it names.
     #[test]
     fn the_four_materials_are_the_four_approved_ones() {
         let keys: Vec<&str> = Material::ALL.iter().map(|m| m.key()).collect();

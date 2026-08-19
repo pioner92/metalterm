@@ -1,4 +1,4 @@
-//! `alert` — Callouts (OUTPUT_ELEMENTS §6, CHROME).
+//! `alert` — Callouts (CHROME).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 use crate::shape::ShapeInstance;

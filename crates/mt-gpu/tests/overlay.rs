@@ -144,7 +144,7 @@ fn a_change_is_reported_for_broadcast() {
 
 /// The whole loop: `⌘⇧P`, type, `⏎` — the palette runs the command, the renderer's live
 /// state moves, and the file records it. No Save button was pressed because there is not
-/// one (`SETTINGS.md` §1.1).
+/// one, by design.
 #[test]
 fn running_a_theme_command_applies_it_and_writes_the_file() {
     let Some(Harness {
@@ -393,7 +393,7 @@ fn clearing_drops_the_scrollback_and_keeps_the_prompt() {
 
 /// `⌘F` — the whole find loop through the real renderer: open, type, walk, dismiss.
 ///
-/// `MOTION_SETTINGS.md` §7 requires every panel shape to restore **the caret column
+/// The design requires every panel shape to restore **the caret column
 /// exactly** on `esc`. `Options` is a floating card and satisfies that by never touching
 /// the caret at all — which is a claim worth a test, because it stays true only while
 /// nothing starts moving it.

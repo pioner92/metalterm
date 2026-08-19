@@ -232,10 +232,10 @@ pub struct RowInfo {
     pub block: u32,
     /// Bits 0..8 row flags, bits 8..16 fold alpha, rest reserved.
     pub packed: u32,
-    /// Horizontal offset in device pixels, for `MOTION_SETTINGS.md` §1's `Converge` and
+    /// Horizontal offset in device pixels, for the fold variants `Converge` and
     /// `Drain`. Zero for every other fold variant and for every settled row.
     pub dx: f32,
-    /// §1 `Wipe`: the left→right reveal, as a fraction of the row's width. 1.0 is the
+    /// The `Wipe` variant: the left→right reveal, as a fraction of the row's width. 1.0 is the
     /// settled state and the only value any other variant ever writes.
     pub wipe: f32,
 }
@@ -298,8 +298,8 @@ pub struct Uniforms {
     pub semantic_phase: u32,
     pub reveal_scale: f32,
 
-    /// The Motion rows the cell shader switches on (`MOTION_SETTINGS.md` §2, §4), and
-    /// §0.1's `s = duration / 260`, which every variant multiplies its own numbers by.
+    /// The Motion rows the cell shader switches on, and the design's
+    /// `s = duration / 260`, which every variant multiplies its own numbers by.
     pub new_line_variant: u32,
     pub keypress_variant: u32,
     pub duration_scale: f32,
@@ -313,7 +313,7 @@ pub struct Uniforms {
     pub strike_y: f32,
     pub rule_thickness: f32,
 
-    /// `MOTION_SETTINGS.md` §3. Appended rather than inserted so every offset above
+    /// The commit variant. Appended rather than inserted so every offset above
     /// stays where the shader's struct already puts it.
     ///
     /// `commit_from` is the **measured** displacement from the pinned input card to the
@@ -330,7 +330,7 @@ pub struct Uniforms {
     /// The first visible row of the run that **arrived** in the batch stamped
     /// `new_rows_ms`, or `u32::MAX` when nothing arrived.
     ///
-    /// `MOTION_SETTINGS.md` §2's New line is an event — the output gained a line — and
+    /// The New line variant is an event — the output gained a line — and
     /// this is the only place that event is expressed. The per-cell flags cannot: a
     /// `MORPH_SHORT` cell is one whose position held content before, which on any screen
     /// that has scrolled once is every cell, output included. Rows below this one had
@@ -342,19 +342,19 @@ pub struct Uniforms {
     /// The block whose input actually crossed OSC 133 C. Separate from
     /// `semantic_block`, which may already name the next prompt after a fast command.
     pub commit_block: u32,
-    /// `EFFECTS` §9's settle, eased: 0 is the pre-rewrap layout, 1 the settled one.
+    /// The settle, eased: 0 is the pre-rewrap layout, 1 the settled one.
     ///
     /// Held at 1 whenever nothing is settling, so the shader's lerp is a no-op rather
     /// than a branch. Appended, like `commit_from`, so every offset above keeps the
     /// place the shader's struct already gives it.
     pub reflow_p: f32,
 
-    /// `MOTION_SETTINGS.md` §4's Keypress, for the input a **program** draws.
+    /// The Keypress variant, for the input a **program** draws.
     ///
     /// The dock's own typed glyph goes through the UI-text pass; a TUI that owns its
     /// prompt — `claude`, `fzf`, a REPL — echoes the character as PTY output, so its
     /// cells are the only place that character exists. Without this the two halves of
-    /// input motion disagreed on the same surface: `DECAY.md`'s removal is authorized by
+    /// input motion disagreed on the same surface: the decay's removal is authorized by
     /// the physical Backspace and fires wherever the character was, while insertion had
     /// no entrance there at all — deleting animated, typing did not.
     ///
@@ -398,7 +398,7 @@ pub struct Uniforms {
     pub ul_colours: u32,
 }
 
-/// Inspector pass toggles (EFFECTS: each pass has one, default on).
+/// Inspector pass toggles — by design each pass has one, default on.
 ///
 /// `ALL` is not "what a fresh `Renderer` starts with" — it is the sensible-everything
 /// default for a caller that never touches settings at all, `GridLayout::uniforms()`
@@ -416,10 +416,10 @@ pub mod fx {
     pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY | BLOCKS | DEPTH;
 }
 
-/// Default INTENSITY (EFFECTS preamble: range 0…1.8, default 1.0).
+/// Default INTENSITY (the design's range 0…1.8, default 1.0).
 pub const DEFAULT_INTENSITY: f32 = 1.0;
 
-/// Default coverage correction for light-on-dark text (RENDERER §5.4).
+/// Default coverage correction for light-on-dark text, per the design.
 pub const GAMMA_BOOST: f32 = 1.0 / 1.4;
 
 /// Compact terminal-style grid padding in points. The left inset still leaves room
@@ -430,7 +430,7 @@ pub const PAD_BOTTOM_POINTS: f64 = 10.0;
 pub const GUTTER_X_POINTS: f64 = 4.0;
 pub const GUTTER_WIDTH_POINTS: f64 = 2.0;
 
-/// Window chrome the grid must not draw under (DESIGN_TOKENS §3).
+/// Window chrome the grid must not draw under, per the design's tokens.
 ///
 /// The window uses `FullSizeContentView` so the chrome can be ours rather than
 /// AppKit's, which means the content view covers the titlebar too. Without these insets
@@ -451,10 +451,10 @@ pub fn effective_ui_scale(ui_scale: f64) -> f64 {
 pub const CHROME_TOP_POINTS: f64 = TITLEBAR_POINTS;
 
 /// Height of the git status bar reserved at the foot of the window, in points
-/// (`SESSION.md` §7: "28 pt, fill `--bg0`...").
+/// (the design: "28 pt, fill `--bg0`...").
 pub const STATUS_BAR_POINTS: f64 = 28.0;
 
-// SESSION.md §7's status bar sits below the input card. `GridLayout::new` adds the
+// The status bar sits below the input card. `GridLayout::new` adds the
 // card's own band on top of this, and `card_band()`'s `chrome_bottom.max(height)` is
 // exactly what stacks the card directly above this band rather than overlapping it —
 // no further geometry change needed for the stacking to be correct.
@@ -496,7 +496,7 @@ pub const CARD_ROW_H_POINTS: f64 = 20.0;
 
 /// The band the card occupies, in points, for a given cell height in points.
 ///
-/// Taken off the grid rather than floated over it: `MOTION_SETTINGS.md` §3 has the
+/// Taken off the grid rather than floated over it: the commit variant has the
 /// committed command *leave* the card and become the block's first row, and that only
 /// reads as motion if the card sits somewhere the row does not.
 #[must_use]
@@ -506,7 +506,7 @@ pub fn card_band_points(cell_h_points: f64) -> f64 {
 
 /// The grid cell height the handoff's chrome numbers were authored at.
 ///
-/// `LAYOUT_SCALE.md`: the default T is 11.5 pt and the row is
+/// By design the default T is 11.5 pt and the row is
 /// `round(T · 1.74)` — 20 pt at that default.
 pub const DESIGN_CELL_H_POINTS: f64 = 20.0;
 
@@ -573,7 +573,7 @@ pub struct GridLayout {
 }
 
 impl GridLayout {
-    /// Computes columns and rows for a drawable size (RENDERER §9.1), reserving the
+    /// Computes columns and rows for a drawable size, reserving the
     /// window chrome bands.
     pub fn new(atlas: &Atlas, width_px: f64, height_px: f64) -> Self {
         // The card's band is in *points*, so it is taken from the font's own cell height
@@ -856,7 +856,7 @@ impl GridLayout {
     }
 
     /// Vertical offset added to every feed row so a short buffer sits on the input dock
-    /// instead of floating under the titlebar (`SESSION.md` §5, §1.3).
+    /// instead of floating under the titlebar, as the design requires.
     ///
     /// `used_rows` is how many of `self.rows` the live screen has actually written — the
     /// caller passes the cursor's row plus one. The rows below it, still blank, become the
@@ -878,7 +878,7 @@ impl GridLayout {
     /// The pinned input card's band, device pixels, as `(top, height)`.
     ///
     /// It is the reservation `new` took off the bottom, so it is below every grid row by
-    /// construction — which is what makes `MOTION_SETTINGS.md` §3's flight from the card
+    /// construction — which is what makes the commit variant's flight from the card
     /// to the block's first row a real, measurable displacement rather than a no-op.
     #[must_use]
     pub fn card_band(&self) -> (f64, f64) {
@@ -888,7 +888,7 @@ impl GridLayout {
         (top.round(), height.round())
     }
 
-    /// The status bar's band, device pixels, as `(top, height)` — `SESSION.md` §7.
+    /// The status bar's band, device pixels, as `(top, height)`.
     #[must_use]
     pub fn status_bar_band(&self) -> (f64, f64) {
         let height = (STATUS_BAR_POINTS * self.ui_scale * self.scale).round();
@@ -924,7 +924,7 @@ impl GridLayout {
             gutter_width: (GUTTER_WIDTH_POINTS * self.scale) as f32,
             reveal_scale: 1.0,
             // The Motion rows' shipped chips, so a caller that never touches settings
-            // still gets `MOTION_SETTINGS.md`'s defaults rather than silent `off`.
+            // still gets the design's defaults rather than silent `off`.
             new_line_variant: crate::variants::NewLine::default().code(),
             keypress_variant: crate::variants::Keypress::default().code(),
             duration_scale: 1.0,
@@ -981,7 +981,7 @@ pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
 
 /// Fills `out` with one instance per cell, reading from a [`GridSource`].
 ///
-/// Blank cells still emit an instance — layout option (a) from RENDERER §3, which keeps
+/// Blank cells still emit an instance — the design's layout option (a), which keeps
 /// every row's offset fixed at the cost of degenerate quads the rasterizer discards for
 /// free.
 ///
@@ -1043,7 +1043,7 @@ pub(crate) fn write_column_buckets(layout: &GridLayout, out: &mut Vec<u8>) {
     );
 }
 
-/// `prev_cols` is `EFFECTS` §9's pre-rewrap column per cell, and is empty — the usual
+/// `prev_cols` is the settle's pre-rewrap column per cell, and is empty — the usual
 /// case — whenever nothing is settling.
 pub(crate) fn build_instances_with_buckets(
     atlas: &mut Atlas,
@@ -1069,7 +1069,7 @@ pub(crate) fn build_instances_with_buckets(
 
 /// Rebuilds only the given rows, in place.
 ///
-/// This is the hot path once the terminal is live: RENDERER §3's dirty-row rebuild. A
+/// This is the hot path once the terminal is live: the design's dirty-row rebuild. A
 /// three-row update touches 3 × cols × 20 bytes instead of the whole grid.
 pub fn build_instance_rows(
     atlas: &mut Atlas,
@@ -1569,7 +1569,7 @@ mod tests {
             (15.0, 50.0),
             (17.0, 54.0),
         ] {
-            // `LAYOUT_SCALE.md`'s row: round(T · 1.74).
+            // The design's row: round(T · 1.74).
             let row = (t * 1.74_f64).round();
             assert_eq!(card_band_points(row), expected, "the dock at T {t}");
         }
@@ -2006,7 +2006,7 @@ mod tests {
         );
 
         // The bottom band is the pinned input card's reservation, taken off the grid so
-        // the committed row and the card are never the same place (MOTION_SETTINGS §3).
+        // the committed row and the card are never the same place.
         let band = l.cell_h + CARD_PAD_POINTS * l.ui_scale * l.scale;
         assert_eq!(
             l.chrome_bottom,

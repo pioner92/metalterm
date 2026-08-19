@@ -1,4 +1,4 @@
-//! `activity` — Activity (OUTPUT_ELEMENTS §6, PROGRESS).
+//! `activity` — Activity (PROGRESS).
 //!
 //! Three spinners, **all continuous** — §7.1 bans frame-stepped glyph swapping outright,
 //! so every curve here is a function of the frame clock evaluated in the shader. A

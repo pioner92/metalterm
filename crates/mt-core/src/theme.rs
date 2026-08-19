@@ -1,10 +1,10 @@
-//! Palettes (THEMES.md).
+//! Palettes.
 //!
 //! A theme is **eight semantic colours**. Nothing in the renderer or the chrome may
-//! hardcode a colour outside this set — THEMES §1 is explicit that a theme name typed
+//! hardcode a colour outside this set — the design is explicit that a theme name typed
 //! into a string anywhere else is a bug.
 //!
-//! The ANSI table and the 256-colour cube are derived here too, per THEMES §6: the 16
+//! The ANSI table and the 256-colour cube are derived here too, by design: the 16
 //! ANSI colours follow the theme, and everything above them stays **untinted**, because
 //! a program that emits an exact colour expects that exact colour.
 
@@ -31,14 +31,14 @@ pub struct Theme {
     pub err: u32,
     /// Success.
     pub ok: u32,
-    /// The window substrate this palette is drawn on (`MATERIALS.md`), or `None` for a
+    /// The window substrate this palette is drawn on, or `None` for a
     /// flat background.
     ///
     /// A material is not a second axis the user has to think about: it is part of the
     /// theme, picked with it, in the same card grid. Fourteen of the eighteen palettes
     /// carry `None` and render exactly as they always have — same clear, same opaque
     /// chrome, not one pixel of pass 0. The four that carry `Some` turn on the whole of
-    /// `MATERIALS.md`: the procedural substrate, §4's chrome tints and §5.4-§8.4's one
+    /// the material design: the procedural substrate, its chrome tints and its one
     /// reactive channel.
     pub material: Option<crate::material::Material>,
 }
@@ -230,9 +230,9 @@ const fn c(rgb: u32) -> u32 {
     (rgb << 8) | 0xff
 }
 
-/// `THEMES.md` §5's ladders, as the share of the first colour mixed into `bg`.
+/// The design's ladders, as the share of the first colour mixed into `bg`.
 ///
-/// Every surface and text tier outside the grid is one of these — §5 is explicit that
+/// Every surface and text tier outside the grid is one of these — the design is explicit that
 /// nothing outside the grid gets a hand-picked value, so a new palette lights the whole
 /// app with no extra table to fill in.
 mod share {
@@ -261,8 +261,8 @@ mod share {
     pub const D3: f32 = 0.70;
     pub const D4: f32 = 0.52;
     pub const D5: f32 = 0.34;
-    /// `COLORS_RESOLVED.md` §4: the dock's `type a command · help`. Its own share, not a
-    /// text tier — §0 row 8 lists drawing it at `d`'s full strength as one of the ten
+    /// The dock's `type a command · help`. Its own share, not a
+    /// text tier — the design lists drawing it at `d`'s full strength as one of the ten
     /// values a build gets wrong, and `--d3` is still nearly twice this.
     pub const PLACEHOLDER: f32 = 0.30;
     pub const THUMB: f32 = 0.32;
@@ -302,9 +302,9 @@ macro_rules! theme {
     };
 }
 
-/// The eighteen palettes: THEMES.md's fourteen, then `MATERIALS.md`'s four surfaces.
+/// The eighteen palettes: the design's fourteen, then its four material surfaces.
 pub const THEMES: [Theme; 18] = [
-    // §2 The product's own palette, and the reference for anything drawn after the first
+    // The product's own palette, and the reference for anything drawn after the first
     // handoff — the settings screen, the app icon, the agent status light. Near-neutral
     // background with the hue in the ink: colder walls, warmer text.
     theme!(
@@ -491,7 +491,7 @@ pub const THEMES: [Theme; 18] = [
         0xef8c9b,
         0x9fdcb4
     ),
-    // ---- MATERIALS.md's four surfaces, as palettes ------------------------------
+    // ---- the four material surfaces, as palettes --------------------------------
     //
     // These four differ from the fourteen above in exactly one way: they name a material,
     // so the window is drawn on a procedural substrate instead of a flat fill. Everything
@@ -503,9 +503,9 @@ pub const THEMES: [Theme; 18] = [
     // previews and `Material Frame.dc.html` is the UI inside every one of them; between
     // them they use one ink — `#e2d8c9`, `#75726b`, `#ffb46e`, `#ffd0a2`, `#8fa896` — over
     // one `--bg` of `#0b0b0f`, with Metalterm's derived ladder (`#101013`, `#08080b`,
-    // `#1c1b1e`, `#2a292b`, `#221c1a`) throughout. MATERIALS §0 says the same thing in
+    // `#1c1b1e`, `#2a292b`, `#221c1a`) throughout. The design says the same thing in
     // words: switching material leaves "the eight theme roles and every derived token:
-    // identical", and the only pixels allowed to differ are the background, §4's four
+    // identical", and the only pixels allowed to differ are the background, the four
     // chrome rows, and material 10's accent glow.
     //
     // So the surface is the whole of what distinguishes these four from each other and
@@ -577,7 +577,7 @@ pub const THEMES: [Theme; 18] = [
 
 /// The palette that ships selected.
 ///
-/// **Metalterm**, which is what THEMES §2 and `SETTINGS.md` §8 both ask for: the
+/// **Metalterm**, which is what two design documents both ask for: the
 /// product's own palette, and the one everything designed after the first handoff — the
 /// settings screen, the app icon, the agent status light — is drawn in. The build
 /// carried Palenight for a while by explicit request; that request was withdrawn, so
@@ -630,9 +630,9 @@ fn mix(a: u32, b: u32, t: f64) -> u32 {
 /// The bright ANSI ladder, in Oklch: raise perceptual lightness a little, pull chroma in
 /// a little, keep the hue.
 ///
-/// `COLORS_RESOLVED.md` §10 restates this as
+/// The design restates this as
 /// `lift(c) = oklch(min(0.94, L + 0.06), C × 0.86, h)` with gamut mapping, superseding
-/// SHELL_COLORS' `L + 0.12, C × 0.92`. The reason is in §10 and it is not cosmetic: the
+/// an earlier draft's `L + 0.12, C × 0.92`. The reason is recorded there and it is not cosmetic: the
 /// old pair clips `br-yellow` to `#ffxxxx` on every warm palette, which turns four
 /// distinguishable brights into the same near-white.
 fn lift_oklch(c: u32) -> u32 {
@@ -678,7 +678,7 @@ fn in_gamut(big_l: f64, a: f64, b: f64) -> bool {
 
 impl Theme {
     /// The three ANSI hues that cannot be derived from the eight semantic roles.
-    /// SHELL_COLORS §7 fixes them per palette; every other ANSI entry is derived.
+    /// The design fixes them per palette; every other ANSI entry is derived.
     fn shell_hues(&self) -> [u32; 3] {
         let hues = match self.key {
             "metalterm" => [0x8fb5e8, 0xcf9ad4, 0x7fc4bd],
@@ -696,7 +696,7 @@ impl Theme {
             "palenight" => [0x8fa8f0, 0xc79ceb, 0x8ad4f0],
             "cappuccino" => [0x90b8f0, 0xf0aecb, 0x90c8d0],
             // The four material palettes carry Metalterm's ink (see `THEMES`), so they
-            // carry its hue table too — `COLORS_RESOLVED.md` §5.1 lists one row for all
+            // carry its hue table too — the design lists one row for all
             // of them. Without these they fell to the arm below, whose derived cyan is
             // what BSD `ls` paints directories with.
             "anodised-obsidian" | "dark-ceramic" | "carbon-surface" | "smoked-glass" => {
@@ -707,18 +707,18 @@ impl Theme {
         [c(hues[0]), c(hues[1]), c(hues[2])]
     }
 
-    /// The 16 ANSI colours, derived per SHELL_COLORS §7.
+    /// The 16 ANSI colours, derived per the design's rule.
     ///
     /// The semantic red/green/yellow/white roles follow the theme directly. Blue,
     /// magenta and cyan come from the palette's hue table; bright entries use the same
     /// perceptual lift for every theme. The 256 cube and truecolor remain untouched.
     pub fn ansi(&self) -> [u32; 16] {
         let [blue, magenta, cyan] = self.shell_hues();
-        // No per-palette special case any more. SHELL_COLORS §7 printed a hand-copied
+        // No per-palette special case any more. An earlier design draft printed a hand-copied
         // Metalterm row whose index 0 (`#252425`) disagreed with its own formula, and
-        // this build honoured the row over the formula. `COLORS_RESOLVED.md` §10 settles
+        // this build honoured the row over the formula. The later design settles
         // it the other way — "the formula wins" — and resolves index 0 to `#1f1f21`.
-        // §5.1 and §5.2 are now the generated truth for all fourteen palettes, so the
+        // Its generated tables are now the truth for all fourteen palettes, so the
         // derivation below is the only path.
         [
             mix_oklab(self.fg, self.bg, 0.12),
@@ -743,7 +743,7 @@ impl Theme {
     /// The xterm-256 palette entry for `n`.
     ///
     /// Only 0–15 follow the theme. The cube and the grey ramp are **untinted**:
-    /// THEMES §6 calls theming them a bug, because a program emitting an exact colour
+    /// the design calls theming them a bug, because a program emitting an exact colour
     /// expects that exact colour.
     pub fn xterm256(&self, n: u8) -> u32 {
         match n {
@@ -760,7 +760,7 @@ impl Theme {
         }
     }
 
-    /// Luminance in 0…1, for the contrast checks in THEMES §1.
+    /// Luminance in 0…1, for the design's contrast checks.
     fn relative_luminance(c: u32) -> f64 {
         let f = |v: f64| {
             let v = v / 255.0;
@@ -824,8 +824,8 @@ mod tests {
         assert_eq!(keys.len(), 18, "duplicate theme key");
     }
 
-    /// `THEMES.md`'s fourteen carry no material and must keep rendering exactly as they
-    /// did before `MATERIALS.md` existed. This is the test that catches a substrate
+    /// The original fourteen carry no material and must keep rendering exactly as they
+    /// did before materials existed. This is the test that catches a substrate
     /// leaking onto a palette that never asked for one.
     #[test]
     fn only_the_four_material_palettes_name_a_material() {
@@ -849,10 +849,10 @@ mod tests {
     /// The four material palettes carry Metalterm's ink, exactly.
     ///
     /// `Metalterm Materials.dc.html` and `Material Frame.dc.html` draw all four previews
-    /// in one palette, and MATERIALS §0 requires it in words: switching material leaves
+    /// in one palette, and the design requires it in words: switching material leaves
     /// "the eight theme roles and every derived token: identical". A material that also
-    /// recoloured the syntax would be a theme wearing a texture, which is the thing §0
-    /// says a material is not.
+    /// recoloured the syntax would be a theme wearing a texture, which is the thing the
+    /// design says a material is not.
     #[test]
     fn a_material_palette_is_metalterm_ink_on_a_surface() {
         let reference = by_key("metalterm").expect("no such palette");
@@ -876,7 +876,7 @@ mod tests {
         }
     }
 
-    /// `THEMES.md` §5 prints its ladders worked through for Metalterm and Palenight.
+    /// The design prints its ladders worked through for Metalterm and Palenight.
     /// Every one of them, to the byte — mixed in the wrong space the surfaces land close
     /// enough to look plausible and wrong enough to be nobody's value.
     #[test]
@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn the_shipped_default_is_a_real_palette() {
-        // THEMES §2 and `SETTINGS.md` §8 both name Metalterm.
+        // Two design documents both name Metalterm.
         assert_eq!(DEFAULT_THEME_KEY, "metalterm");
         assert!(
             by_key(DEFAULT_THEME_KEY).is_some(),
@@ -958,7 +958,7 @@ mod tests {
         assert!(by_key(DEFAULT_THEME_KEY).is_some());
     }
 
-    /// THEMES §1 rules 1 and 2: never `#000`, never `#fff`.
+    /// The design's rules 1 and 2: never `#000`, never `#fff`.
     #[test]
     fn no_palette_uses_pure_black_or_white() {
         for t in THEMES {
@@ -978,7 +978,7 @@ mod tests {
         }
     }
 
-    /// THEMES §1 rule 6, the contrast floors that the palettes actually meet.
+    /// The design's rule 6, the contrast floors that the palettes actually meet.
     #[test]
     fn every_palette_meets_the_contrast_floor() {
         for t in THEMES {
@@ -1001,12 +1001,12 @@ mod tests {
         }
     }
 
-    /// THEMES §1 rule 6: `d` on `bg` ≥ 4:1, in every palette.
+    /// The design's rule 6: `d` on `bg` ≥ 4:1, in every palette.
     ///
     /// This used to track a discrepancy rather than assert the rule — the handoff's `d`
     /// ran 3.63–4.23 and only three palettes cleared 4, so the test pinned the count of
     /// failures at ten so the set could not drift further while the design was asked
-    /// about it. The updated `THEMES.md` re-tuned `d` in ten palettes and raised the
+    /// about it. The updated design re-tuned `d` in ten palettes and raised the
     /// floor's scope besides, and the discrepancy is gone: the assertion is the rule now.
     ///
     /// It matters more than the small numbers suggest. Rule 3 justifies the floor by the
@@ -1022,7 +1022,7 @@ mod tests {
         }
     }
 
-    /// A red gutter must never be mistakable for a green one at 2 px wide (THEMES §7).
+    /// A red gutter must never be mistakable for a green one at 2 px wide.
     #[test]
     fn error_and_success_are_distinguishable_in_every_palette() {
         for t in THEMES {
@@ -1039,11 +1039,11 @@ mod tests {
         }
     }
 
-    /// `COLORS_RESOLVED.md` §5.1 and §5.2, which §10 makes "the generated truth" over
-    /// the hand-copied row SHELL_COLORS §7 published.
+    /// The design's generated tables, which it makes "the generated truth" over
+    /// the hand-copied row an earlier draft published.
     ///
     /// The normal row is exact — every entry is a role, a hue-table value, or
-    /// `mix(f 12 %, bg)`. The bright row is `lift()`, which §10 says reproduces the
+    /// `mix(f 12 %, bg)`. The bright row is `lift()`, which the design says reproduces the
     /// previously published row within 3/255, so it is checked to that tolerance rather
     /// than byte-equal: a build that matched a table exactly would be carrying the table,
     /// which is the thing §10 removed.
@@ -1073,7 +1073,7 @@ mod tests {
     ///
     /// Twelve of the fourteen come out byte-exact from the formulas alone. `Dune` and
     /// `Palenight` differ on one entry each — `br-yellow`, the colour that sits on the
-    /// sRGB boundary, by 4 and 5 of 255 — because `COLORS_RESOLVED.md` §10 specifies the
+    /// sRGB boundary, by 4 and 5 of 255 — because the design specifies the
     /// gamut map only as "reducing C 6 % at a time until the sRGB triple is in range"
     /// and leaves the in-range test itself unstated. `in_gamut` reads it as "does this
     /// survive the trip to 8 bit", which is what reproduces the reference's own mix of
@@ -1110,7 +1110,7 @@ mod tests {
         }
     }
 
-    /// THEMES §6: theming the cube is a bug, not a feature.
+    /// By design, theming the cube is a bug, not a feature.
     #[test]
     fn the_256_cube_is_identical_across_themes() {
         for n in [16u8, 100, 231, 232, 244, 255] {

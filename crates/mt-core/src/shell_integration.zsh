@@ -20,7 +20,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   typeset -gri _metalterm_history_max=256
   typeset -ga _metalterm_history_recent=()
 
-  # SHELL_COLORS.md: the shell palette is derived from the same eight roles as chrome.
+  # The shell palette is derived from the same eight roles as chrome.
   # The app exports `#rrggbb` values, which zsh-syntax-highlighting accepts directly;
   # GNU LS_COLORS needs the equivalent SGR components.
   _metalterm_rgb_triplet() {
@@ -130,7 +130,7 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     local special=$(_metalterm_rgb_sgr "$MT_SHELL_W80")
     local privilege_bg=$(_metalterm_bg_sgr "$MT_SHELL_B18")
     export CLICOLOR=1
-    # SHELL_COLORS.md §6 names its classes in roles — directory `l` bold, symlink `a`,
+    # The design names its classes in roles — directory `l` bold, symlink `a`,
     # executable `ok`, special files `w` @ 0.8, privilege `b` on a `b`-tinted ground — and
     # the `LS_COLORS` below says exactly that. Only GNU `ls` and `eza` read it.
     #

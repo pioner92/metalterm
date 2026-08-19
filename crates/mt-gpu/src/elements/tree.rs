@@ -1,4 +1,4 @@
-//! `tree` — Tree (OUTPUT_ELEMENTS §6, DATA).
+//! `tree` — Tree (DATA).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 

@@ -146,7 +146,7 @@ impl FontSet {
     }
 
     /// A set whose regular face is a specific CoreText weight — 0.3 is semibold, the
-    /// "weight 600" OUTPUT_ELEMENTS §3.1 asks for on pill labels and keycaps.
+    /// "weight 600" the design asks for on pill labels and keycaps.
     ///
     /// Bold and italic are still derived by symbolic traits from that face, so a
     /// semibold set's bold is the family's bold, not a double-weighted cut.
@@ -415,7 +415,7 @@ mod tests {
         raster.coverage.iter().map(|&v| u32::from(v)).sum()
     }
 
-    /// OUTPUT_ELEMENTS §3.1 and §3.4 want weight 600 for every pill label and keycap.
+    /// The design wants weight 600 for every pill label and keycap.
     /// `Style` has no weight axis and `STYLES = 4` is baked into fallback `FontId`
     /// arithmetic, so the UI face asks CoreText for the cut directly instead of becoming
     /// a fifth style.

@@ -1,4 +1,4 @@
-// `MOTION_SETTINGS.md` §4 / `INPUT_MOTION.md` §2 — the ten ways a typed character lands.
+// The Keypress variants — the ten ways a typed character lands.
 //
 // One table, included by both passes that can draw typed input:
 //
@@ -8,7 +8,7 @@
 //
 // The two used to disagree by construction: this table lived in `cell.metal`, moved to
 // `uitext.metal` when Keypress was correctly taken off program output, and the grid then
-// had no arrival for typed characters at all — while `DECAY.md`'s removal, which is gated
+// had no arrival for typed characters at all — while the decay's removal, which is gated
 // on the physical key rather than on the surface, kept firing on both. Deleting a
 // character animated and typing one did not. A shared header is what keeps one law here.
 //

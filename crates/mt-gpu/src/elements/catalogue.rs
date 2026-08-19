@@ -1,4 +1,4 @@
-//! The catalogue: every output element by name (OUTPUT_ELEMENTS §5–§6).
+//! The catalogue: every output element by name.
 //!
 //! `ui` names elements with these strings, and the palette lists them in this order —
 //! the lab's own grouping, INPUT → PROGRESS → DATA → TEXT → CHROME.

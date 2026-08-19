@@ -1,4 +1,4 @@
-//! `progress` — Progress (OUTPUT_ELEMENTS §6, PROGRESS).
+//! `progress` — Progress (PROGRESS).
 
 use crate::elements::kit::{Kit, Rect, Role, TrackStyle, Truncate};
 use crate::shape::{ShapeInstance, shape_anim};

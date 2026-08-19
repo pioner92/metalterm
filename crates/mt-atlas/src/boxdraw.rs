@@ -1,6 +1,6 @@
 //! Box-drawing and block-element glyphs, synthesised from the cell rectangle.
 //!
-//! OUTPUT_ELEMENTS §3.7 forbids taking these outlines from the font, and the reason is
+//! The design forbids taking these outlines from the font, and the reason is
 //! measurable. On JetBrains Mono at 15 pt (cell 9.0 × 24.0 pt):
 //!
 //! * `│` covers y 0.70..23.50 of the 24 pt cell — a hard **1.2 px gap** at every row
@@ -30,7 +30,7 @@ pub const LAST: char = '\u{259F}';
 
 /// Powerline separators, U+E0B0–U+E0BF.
 ///
-/// SUBSTITUTION.md §3.1 tags these `glyph` and warns to treat the private-use area as a
+/// The design tags these `glyph` and warns to treat the private-use area as a
 /// second atlas, never as text metrics. Drawing the separators ourselves does two things
 /// a font cannot: they abut their neighbours exactly, under the same hard-edge rule as
 /// the box drawing above — a triangle whose flat side is anti-aliased leaves the same

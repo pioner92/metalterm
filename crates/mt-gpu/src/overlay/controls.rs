@@ -1,7 +1,7 @@
-//! The overlay's drawing vocabulary: the scrim, the panel, and `SETTINGS.md` §4's chip —
+//! The overlay's drawing vocabulary: the scrim, the panel, and the design's chip —
 //! the one control Palette and Find still draw over a session.
 //!
-//! §4's other five controls (toggle, slider, stepper, dropdown, card) moved with the
+//! The design's other five controls (toggle, slider, stepper, dropdown, card) moved with the
 //! settings screen to `mt-shell::settings_ui`'s AppKit views on 2026-08-12; this file
 //! keeps only what still draws here, plus the type-scale and ink/wash/tier tokens that
 //! module re-exports so its window and this one read one ladder. An overlay surface lays
@@ -9,9 +9,9 @@
 
 use crate::elements::kit::{Kit, Rect, Role, design_alpha, with_alpha};
 
-/// `DESIGN_TOKENS.md` §3: a real half point, one device pixel at 2×.
+/// A real half point, one device pixel at 2×.
 pub const HAIRLINE_PT: f64 = 0.5;
-/// §4's chip corner, and the dense variant the terminal rows use.
+/// The design's chip corner, and the dense variant the terminal rows use.
 pub const CHIP_RADIUS_PT: f64 = 7.0;
 pub const CHIP_RADIUS_DENSE_PT: f64 = 5.0;
 /// Chip padding: 5 / 10 at the full size, 4 / 9 dense. Gap 5 either way.
@@ -35,7 +35,7 @@ pub const EYEBROW_TRACKING_EM: f64 = 0.14;
 pub const WEIGHT_MEDIUM: f64 = 0.23;
 pub const WEIGHT_REGULAR: f64 = 0.0;
 
-/// `THEMES.md` §2's text tiers, as fractions of the role they descend from.
+/// The design's text tiers, as fractions of the role they descend from.
 ///
 /// The four semantic text steps used by chrome. `text_tier` resolves these shares to
 /// each theme's opaque oklab-derived `f*`/`d*` token; the numbers are identifiers as
@@ -51,7 +51,7 @@ pub mod tier {
     pub const FAINT: f32 = 0.52;
 }
 
-/// The dim over the session (`COMMAND_PALETTE.md` §2).
+/// The dim over the session.
 ///
 /// One full-screen quad, **not** a pause: the session keeps rendering underneath, so a
 /// running command's spinner keeps spinning through it.
@@ -70,7 +70,7 @@ pub fn scrim(kit: &mut Kit, viewport: [f64; 2], opacity: f64) {
     );
 }
 
-/// `DESIGN_TOKENS.md` §3's modal shadow, current as of the design handoff's
+/// The design's modal shadow, current as of the design handoff's
 /// 2026-08-12 re-share: `0 40px 90px -24px rgba(0,0,0,.95)`. (An older `0 24px 54px
 /// -18px` was cited here before the spec moved ahead of the code — see
 /// `metalterm-design-handoff` on re-reading the governing file rather than a comment's
@@ -90,10 +90,10 @@ const SHADOW_SPREAD_PT: f64 = -24.0;
 // literal token number reads far darker here than in the spec's own renderer. Tuned by
 // eye against that difference rather than copied.
 const SHADOW_ALPHA: f64 = 0.22;
-/// `scrim`'s 50%-black backdrop (`COMMAND_PALETTE.md` §2) already darkens everything
+/// `scrim`'s 50%-black backdrop already darkens everything
 /// behind a modal panel before this shadow adds anything of its own — the same marginal
 /// alpha reads much fainter laid over that than over Find's untouched background, which
-/// has no scrim at all (§7). Tuned by eye against a Palette screenshot, not derived.
+/// has no scrim at all. Tuned by eye against a Palette screenshot, not derived.
 const SHADOW_ALPHA_SCRIMMED: f64 = 0.5;
 
 /// The panel itself: fill, hairline border, and the modal shadow behind it.
@@ -252,7 +252,7 @@ pub fn wash(kit: &Kit, role: Role, alpha: f32, opacity: f64) -> u32 {
     with_alpha(colour, converted * opacity as f32)
 }
 
-/// One of `THEMES.md` §2's text tiers, as a step down from the role it descends from.
+/// One of the design's text tiers, as a step down from the role it descends from.
 ///
 /// A tier is an opaque colour in the reference, so it converts like any other design
 /// value: the step is an sRGB-space fraction and `design_alpha` turns it into the one

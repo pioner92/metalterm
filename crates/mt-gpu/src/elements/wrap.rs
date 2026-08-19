@@ -1,4 +1,4 @@
-//! `wrap` — Wrap & pager (OUTPUT_ELEMENTS §6, TEXT).
+//! `wrap` — Wrap & pager (TEXT).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 

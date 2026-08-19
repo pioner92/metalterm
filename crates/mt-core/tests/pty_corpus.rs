@@ -602,7 +602,7 @@ fn a_status_line_asked_for_in_reverse_video_arrives_inverted() {
 ///
 /// `vim` paints its visual selection with `SGR 48;5;248` — the xterm-256 grey ramp, whose
 /// published rule is `8 + (n - 232) * 10`, so 248 is 168 and the cell background is
-/// `#a8a8a8`. THEMES §6 calls tinting the cube or the ramp a bug for exactly this reason:
+/// `#a8a8a8`. The design calls tinting the cube or the ramp a bug for exactly this reason:
 /// a program naming an exact colour expects that colour. The oracle is the xterm
 /// specification, not a recorded pixel.
 ///

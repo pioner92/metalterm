@@ -1,4 +1,4 @@
-//! `fuzzy` — Fuzzy find (OUTPUT_ELEMENTS §6, INPUT).
+//! `fuzzy` — Fuzzy find (INPUT).
 //!
 //! The Phase 1 proof: it exercises nearly the whole kit — `matchRun` with run merging
 //! and accent recolour, `row(active:)`, §7.2's eased selection, grid-size body text, a

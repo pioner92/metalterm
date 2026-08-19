@@ -1,4 +1,4 @@
-//! `panes` — Panes (OUTPUT_ELEMENTS §6, CHROME).
+//! `panes` — Panes (CHROME).
 //!
 //! §6: "**Focus is border weight + colour** (1.1 pt accent @ 0.45 vs 0.75 pt fg @ 0.12),
 //! never a title bar and never a whole-row highlight." Both bans matter: a focused pane

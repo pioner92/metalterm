@@ -1,6 +1,6 @@
-//! Glyph decay: a deleted character breaks into fragments and falls (EFFECTS §7).
+//! Glyph decay: a deleted character breaks into fragments and falls.
 //!
-//! **Deviation from the handoff.** RENDERER/EFFECTS §7 calls for a compute kernel that
+//! **Deviation from the handoff.** The design calls for a compute kernel that
 //! integrates the pool every frame and compacts the dead with an atomic counter. Under
 //! constant gravity the trajectory is closed form, so a particle's position follows from
 //! its birth, start position and start velocity — the same trick glyph morph uses. That
@@ -20,7 +20,7 @@ use crate::variants::Decay;
 pub const POOL: usize = 1024;
 const INITIAL_POOL_CAPACITY: usize = 256;
 
-/// EFFECTS §7: one ghost glyph plus fourteen fragments per deleted character.
+/// The design's count: one ghost glyph plus fourteen fragments per deleted character.
 pub const FRAGMENTS_PER_GLYPH: usize = 14;
 const PER_DELETION: usize = FRAGMENTS_PER_GLYPH + 1;
 const LIFE_RATE: f32 = 1.45;
@@ -489,7 +489,7 @@ impl DecayPool {
 
         self.generation = self.generation.wrapping_add(1);
 
-        // Life drains at 1.45 per second (EFFECTS §7), so a life of 1.0 lasts ~0.69 s.
+        // Life drains at 1.45 per second by design, so a life of 1.0 lasts ~0.69 s.
         longest / LIFE_RATE
     }
 
@@ -828,7 +828,7 @@ mod tests {
                 "fragment started outside the cell at {}",
                 q.origin[1]
             );
-            // EFFECTS §7: life 0.7…1.1, size 1…2.6 pt.
+            // The design's ranges: life 0.7…1.1, size 1…2.6 pt.
             assert!(
                 (0.7..=1.1).contains(&q.life),
                 "life {} out of range",

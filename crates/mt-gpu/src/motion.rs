@@ -11,10 +11,10 @@
 
 use crate::variants::CursorMotion;
 
-/// EFFECTS §8: `sin(time / 0.290) > -0.35`, roughly a 1.8 s period with a longer
+/// The design's blink: `sin(time / 0.290) > -0.35`, roughly a 1.8 s period with a longer
 /// on-phase than off.
 const BLINK_PERIOD: f64 = std::f64::consts::TAU * 0.290;
-/// EFFECTS §5: the running-block gutter breath, ~3.3 s.
+/// The running-block gutter breath, ~3.3 s, by design.
 const BREATH_PERIOD: f64 = std::f64::consts::TAU * 0.300;
 /// The phase at which `sin(t / 0.290)` falls to -0.35, and the phase at which it comes
 /// back — the two instants the blink flips, once per period each.
@@ -61,19 +61,19 @@ pub fn next_cell_blink_transition(now: f64) -> f64 {
     };
     (whole + next_phase) * BLINK_PERIOD
 }
-/// EFFECTS §8: blink is suppressed for this long after the last keystroke, so the
+/// By design the blink is suppressed for this long after the last keystroke, so the
 /// cursor is solid while typing.
 const BLINK_SUPPRESS: f64 = 0.500;
-/// INPUT_MOTION §5.4: "Stop the blink entirely … after ~10 s idle. It is a wake-up cost
+/// The design: "Stop the blink entirely … after ~10 s idle. It is a wake-up cost
 /// on every frame for a caret nobody is watching."
 ///
 /// This is the one thing that lets an unattended terminal reach **zero** wakeups:
 /// `next_blink_transition` is the pacer's only unbounded schedule, so until it returns
 /// `None` the app wakes ~2x/second forever.
 const BLINK_IDLE_STOP: f64 = 10.0;
-/// EFFECTS §8: `cursor.pos += (target - pos) * min(1, dt * 26)`, ~40 ms to settle.
+/// The design's ease: `cursor.pos += (target - pos) * min(1, dt * 26)`, ~40 ms to settle.
 const CURSOR_EASE_RATE: f64 = 26.0;
-/// INPUT_MOTION §4: "Cap total travel at ~180 ms regardless of distance, or a wrap
+/// The design: "Cap total travel at ~180 ms regardless of distance, or a wrap
 /// across a 200-column window feels like lag."
 ///
 /// A fixed-rate chase cannot honour that: its settle time grows with `ln(distance)`, so
@@ -128,7 +128,7 @@ impl Clock {
 
 /// Caret shape.
 ///
-/// EFFECTS §8 specifies a filled block and calls bar and underline "a settings
+/// The design specifies a filled block and calls bar and underline "a settings
 /// concern". This is that setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CursorShape {
@@ -153,7 +153,7 @@ impl CursorShape {
     /// The vertical span is the **glyph box** — baseline minus ascent, down to baseline
     /// plus descent — not a fraction of the cell.
     ///
-    /// EFFECTS §8 gives `cellHeight · 0.86` sitting `cellHeight · 0.22` down. Those are
+    /// The design gives `cellHeight · 0.86` sitting `cellHeight · 0.22` down. Those are
     /// cell fractions, and they do not land on the text: at 15 pt the ascender starts
     /// around 0.09 of the cell, so a caret at 0.22 hangs visibly below the line it is
     /// marking. Font metrics put it exactly over the glyphs at every size.
@@ -181,11 +181,11 @@ pub struct CellMetrics {
 
 /// Caret thickness for the bar and underline shapes, in points.
 ///
-/// 2 pt matches the block gutter in DESIGN_TOKENS §3 — the design's one existing
+/// 2 pt matches the design's block gutter — its one existing
 /// thin-vertical-mark weight, so the caret reads as part of the same system.
 pub const CURSOR_THICKNESS_POINTS: f64 = 2.0;
 
-/// The caret. Interpolates between cells instead of teleporting (EFFECTS §8).
+/// The caret. Interpolates between cells instead of teleporting, by design.
 pub struct Cursor {
     /// Current position in cells, fractional.
     pos: [f64; 2],
@@ -198,9 +198,9 @@ pub struct Cursor {
     /// mid-type reads as dropped input." It is also what the ~10 s idle stop measures.
     blink_origin: f64,
     visible: bool,
-    /// Which of `MOTION_SETTINGS.md` §5's seven paths the caret takes.
+    /// Which of the design's seven caret paths the caret takes.
     variant: CursorMotion,
-    /// §0.1's duration multiplier. Scales the chase rate, so a longer Duration means a
+    /// The design's duration multiplier. Scales the chase rate, so a longer Duration means a
     /// slower settle rather than a different curve.
     scale: f64,
     /// Cells per second, for `Squash`'s stretch and `Smear`'s trail length. Derived from
@@ -761,7 +761,7 @@ impl Cursor {
 
     /// The next instant the blink flips, or `None` when it never will.
     ///
-    /// This is what lets an idle terminal submit no frames at all (RENDERER §1): the
+    /// This is what lets an idle terminal submit no frames at all, as the design requires: the
     /// pacer sleeps until the transition instead of polling. Returning a small fixed
     /// delay here — as an earlier draft did — schedules a wake every 50 ms and pins an
     /// idle terminal at ~20 fps, which defeats the whole three-state design.
@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(c.position(), [10.0, 5.0]);
     }
 
-    /// MOTION_SETTINGS §4: "Caret still animates" — stated under the Keypress row's
+    /// The design says "Caret still animates" — stated under the Keypress row's
     /// `Off` chip, so it holds for *every* Keypress variant. "The caret catching up to
     /// the glyph is not decoration, it is the input latency made visible."
     ///

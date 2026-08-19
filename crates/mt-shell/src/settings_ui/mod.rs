@@ -1,4 +1,4 @@
-//! `⌘,` — the settings screen on AppKit (`SETTINGS.md`).
+//! `⌘,` — the settings screen on AppKit.
 //!
 //! An `NSScrollView` over a flipped document. The framework owns the scrolling, the
 //! clipping and the reflow on resize; what this module owns is §2's layout arithmetic and

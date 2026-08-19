@@ -1,4 +1,4 @@
-//! `shell` — Prompt (OUTPUT_ELEMENTS §6, INPUT).
+//! `shell` — Prompt (INPUT).
 
 use crate::elements::kit::{Align, Kit, Rect, Role, Truncate};
 use crate::shape::{ShapeInstance, shape_anim};

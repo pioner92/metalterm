@@ -1,4 +1,4 @@
-//! `json` — Structured (OUTPUT_ELEMENTS §6, DATA).
+//! `json` — Structured (DATA).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 use crate::shape::ShapeInstance;

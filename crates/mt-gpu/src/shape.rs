@@ -64,7 +64,7 @@ pub mod shape_anim {
     // 11 was the agent status light, removed with the feature. The kind is a wire format
     // shared with `shape.metal`, so the number stays retired rather than being reused.
 
-    /// `SESSION.md` §6's input caret: a hard `steps(1)` blink **and** a 110 ms slide
+    /// The dock's input caret: a hard `steps(1)` blink **and** a 110 ms slide
     /// between characters. Param is the travel still to go at birth, device pixels,
     /// signed and biased exactly as [`SLIDE`] packs it.
     ///

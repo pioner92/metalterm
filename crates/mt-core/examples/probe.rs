@@ -1,6 +1,6 @@
-//! Substrate control points, diffed against `COLORS_RESOLVED.md` §8.2.
+//! Substrate control points, diffed against the design's published samples.
 //!
-//! §11 check 5: the samples within ±2/255 at `gm = sh = 1.0`. `preview` is base +
+//! The design's check 5: the samples within ±2/255 at `gm = sh = 1.0`. `preview` is base +
 //! lighting + AO only, which is exactly what §8.2 specifies, so this is a like-for-like
 //! comparison rather than an approximation of one.
 

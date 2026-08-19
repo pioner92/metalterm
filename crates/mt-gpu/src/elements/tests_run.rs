@@ -1,4 +1,4 @@
-//! `tests` — Test run (OUTPUT_ELEMENTS §6, PROGRESS).
+//! `tests` — Test run (PROGRESS).
 //!
 //! Named `tests_run` because `tests` is what every module calls its test submodule.
 

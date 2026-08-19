@@ -155,7 +155,7 @@ pub struct Session {
     parse_buf: Vec<u8>,
     title_revision: u64,
     semantic_revision: u64,
-    /// Set once the child is gone; the buffer stays visible (TERMINAL_CORE §1).
+    /// Set once the child is gone; the buffer stays visible.
     pub child_exited: bool,
     /// How it ended, once `waitpid` has said. Separate from `child_exited` because the
     /// two become true at different moments and for different reasons: the reader's EOF
@@ -498,7 +498,7 @@ impl Session {
         if was_exited || !self.child_exited {
             return false;
         }
-        // TERMINAL_CORE §1 keeps the *buffer* visible, and on the alternate screen there
+        // The design keeps the *buffer* visible, and on the alternate screen there
         // is no buffer to see: a program killed mid-screen never sent `DECRST ?1049`, so
         // its frozen corpse would sit there with the session's scrollback hidden behind
         // it — the one thing §1 promises would be the one thing missing. Putting the
@@ -626,7 +626,7 @@ impl Session {
         // `child_exited` is the same condition arrived at from the other side, and it is
         // not covered by `stopping`: a child that exits on its own leaves the writer to
         // break out on `EIO` while `stopping` stays false, so every keystroke into the
-        // dead session (`TERMINAL_CORE` §1 keeps the window open to be scrolled, and
+        // dead session (the design keeps the window open to be scrolled, and
         // people do type into it) would pile into a queue nothing drains — and once that
         // queue hit its cap, each further keystroke would stall the UI thread for the
         // input behind a child that is not coming back.

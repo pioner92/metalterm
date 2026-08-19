@@ -1,6 +1,6 @@
-//! `COLORS_RESOLVED.md` §11 check 2, as a test.
+//! The design's check 2, as a test.
 //!
-//! "Every §3 token for every theme byte-equal to `palettes.resolved.json`." That file is
+//! "Every token for every theme byte-equal to `palettes.resolved.json`." That file is
 //! generated from the formulas by one script, and its own preamble says it wins wherever
 //! a hex elsewhere in the handoff disagrees — so this is the one place the build's colour
 //! ladder is checked against an authority rather than against another copy of itself.
@@ -15,7 +15,7 @@
 
 use mt_core::{THEMES, Theme};
 
-/// One theme's resolved surfaces and text tiers, in `COLORS_RESOLVED.md` §3's order.
+/// One theme's resolved surfaces and text tiers, in the design's order.
 struct Resolved {
     key: &'static str,
     bg0: u32,
@@ -124,10 +124,10 @@ fn the_mix_function_is_oklab_not_srgb() {
     );
 }
 
-/// `COLORS_RESOLVED.md` §0's ten values a build gets wrong, as colours.
+/// The design's ten values a build gets wrong, as colours.
 ///
 /// Six of the ten are a token this file already checks; these are the four that name a
-/// value §3 does not list, and each one was drawn with the wrong token in the first Dark
+/// value the token table does not list, and each one was drawn with the wrong token in the first Dark
 /// Ceramic build.
 #[test]
 fn the_values_section_zero_calls_out_resolve_correctly() {
@@ -151,7 +151,7 @@ fn the_values_section_zero_calls_out_resolve_correctly() {
 
 /// The four material palettes resolve the same sixteen ANSI colours as Metalterm.
 ///
-/// They carry its ink, so `COLORS_RESOLVED.md` §5.1/§5.2 lists one row for all of them.
+/// They carry its ink, so the design lists one row for all of them.
 /// This is the test that would have caught the yellow `ls`: the four were missing from
 /// `shell_hues`' per-palette table and fell through to a derived fallback, so BSD `ls`'s
 /// bold-cyan directories came out `#f4d200` instead of `#7fc4bd`.
@@ -194,9 +194,9 @@ fn no_palettes_hue_table_loses_its_blue_channel() {
 }
 
 
-/// `SHELL_COLORS.md` §6's classes reach the screen on a machine with nothing installed.
+/// The design's shell-colour classes reach the screen on a machine with nothing installed.
 ///
-/// §6 names its classes in roles — directory `l` bold, symlink `a`, executable `ok` —
+/// The design names its classes in roles — directory `l` bold, symlink `a`, executable `ok` —
 /// and `LS_COLORS` says exactly that, but only GNU `ls` and `eza` read it. macOS ships
 /// BSD `ls`, which reads `LSCOLORS`: twelve slots drawn from the eight legacy ANSI
 /// colours, where `l` and `a` cannot be named at all.

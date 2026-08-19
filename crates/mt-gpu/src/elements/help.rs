@@ -1,4 +1,4 @@
-//! `help` — Usage (OUTPUT_ELEMENTS §6, TEXT).
+//! `help` — Usage (TEXT).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 

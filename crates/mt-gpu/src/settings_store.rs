@@ -1,6 +1,6 @@
 //! The one `Settings` in the process.
 //!
-//! `SETTINGS.md` §1 makes this a property of the application, not of a session: two tabs
+//! The design makes this a property of the application, not of a session: two tabs
 //! and the settings window all read and write the same object. Before this, every
 //! [`Renderer`](crate::Renderer) loaded its own copy and the one-second `mtime` poll was
 //! the only thing bringing them back together — which made two tabs agree on a delay, and

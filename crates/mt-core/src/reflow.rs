@@ -35,7 +35,7 @@ pub(crate) struct OutRow {
     /// Where each cell of this row sat before the rewrap, as an index into the input
     /// rows and a column, packed. [`NO_SOURCE`] for a column nothing landed in.
     ///
-    /// The rewrap is the only thing that ever knows this, and `EFFECTS` §9's settle is
+    /// The rewrap is the only thing that ever knows this, and the settle is
     /// the only consumer — so it is recorded here rather than reconstructed later from
     /// an inverted [`ReflowMap`], which would cost a search per cell.
     pub from: Vec<u32>,
@@ -64,8 +64,8 @@ pub const fn source_col(packed: u32) -> u16 {
 
 /// Where every old display position went.
 ///
-/// `TERMINAL_CORE` §5: the rewrap computes this anyway, and three separate consumers need
-/// it — the absolute-line remap, the viewport anchor, and eventually the `EFFECTS` §9
+/// The rewrap computes this anyway, and three separate consumers need
+/// it — the absolute-line remap, the viewport anchor, and eventually the
 /// settle. So it is returned rather than thrown away.
 pub struct ReflowMap {
     base_old: u64,

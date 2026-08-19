@@ -2,7 +2,7 @@
 //!
 //! Glyphs are all of similar height, so shelves keyed by rounded height waste very
 //! little and cost ~40 lines. The handoff calls for skyline-with-shelf-fallback and
-//! then says to prefer the shelf; this is that (RENDERER §2, "Packing").
+//! then says to prefer the shelf; this is that.
 
 /// A packed rectangle's origin, in atlas texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl ShelfPacker {
     /// Places a `w × h` rectangle, or returns `None` when the atlas is full.
     ///
     /// A full atlas is not handled by evicting individual rectangles — that fragments.
-    /// The caller allocates another slice instead (RENDERER §2).
+    /// The caller allocates another slice instead.
     pub fn insert(&mut self, w: u32, h: u32) -> Option<Slot> {
         if w == 0 || h == 0 || w > self.width || h > self.height {
             return None;

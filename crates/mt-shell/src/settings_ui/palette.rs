@@ -1,6 +1,6 @@
 //! `Theme` as AppKit sees it.
 //!
-//! `THEMES.md` §1 forbids colour literals, so every colour here is read from the theme and
+//! The design forbids colour literals, so every colour here is read from the theme and
 //! nothing is cached across a change: the screen holds one [`Palette`] and builds a new one
 //! when the theme moves.
 
@@ -24,7 +24,7 @@ pub(crate) struct Palette {
 /// A packed `0xRRGGBBAA` as an `NSColor`.
 ///
 /// Explicitly sRGB rather than `deviceRGB`: the Metal path tags its drawable sRGB for the
-/// same reason (RENDERER §1), and a colour read in the display's native space is a
+/// same reason, and a colour read in the display's native space is a
 /// different colour on a P3 panel than on a sRGB one.
 fn colour(packed: u32) -> Retained<NSColor> {
     let channel = |shift: u32| f64::from((packed >> shift) & 0xFF) / 255.0;
@@ -93,7 +93,7 @@ impl Palette {
         }
     }
 
-    /// `THEMES.md` §2's text tiers, as a fraction of `fg`.
+    /// The design's text tiers, as a fraction of `fg`.
     ///
     /// The Metal screen holds the measured fractions in `overlay::controls::tier` and steps
     /// them down the same way; these are the same numbers reached through alpha, which is

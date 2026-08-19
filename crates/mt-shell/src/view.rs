@@ -1,7 +1,6 @@
 //! The terminal surface: a plain `NSView` backed by a `CAMetalLayer`.
 //!
-//! Not `MTKView` — we need manual control over drawable acquisition and present timing
-//! (RENDERER §1).
+//! Not `MTKView` — we need manual control over drawable acquisition and present timing.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -447,7 +446,7 @@ define_class!(
         }
 
         /// `window.opacity` (`R9e-06`). The comment this replaced said "window
-        /// transparency is a setting, default off (DESIGN_TOKENS §1): translucency makes
+        /// transparency is a setting, default off, by design: translucency makes
         /// the compositor blend the whole window every frame and gives back a meaningful
         /// slice of the latency win" — and that reason still holds, so it is the
         /// **default** rather than the rule: at 100 % this answers `true` exactly as it
@@ -470,9 +469,9 @@ define_class!(
                 // method does. Routing through the IME first would hand a plain letter
                 // to `insertText:`, which writes to the pty — and that would break the
                 // one thing `esc` promises: that leaving the palette is a no-op on the
-                // session (`COMMAND_PALETTE.md` §1.2).
+                // session, which the design requires.
                 //
-                // §6.2: an unhandled chord closed the panel and belongs to the session,
+                // An unhandled chord closed the panel and belongs to the session,
                 // so `on_overlay_key` returning false falls through to the normal path.
                 if self.ivars().renderer.borrow().overlay_has_focus() {
                     let handled = self.on_overlay_key(event);
@@ -667,7 +666,7 @@ define_class!(
                 let (point, cell) = self.event_grid_location(event);
                 let iv = self.ivars();
                 // An open panel takes the pointer as well as the keyboard. Outside it,
-                // the click dismisses — `DESIGN_TOKENS.md` §8's click-through.
+                // the click dismisses — the design's click-through.
                 if iv.renderer.borrow().overlay_has_focus() {
                     let action = iv
                         .renderer
@@ -1169,7 +1168,7 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), viewWillStartLiveResize] };
                 self.ivars().renderer.borrow_mut().set_live_resizing(true);
                 // The link owns drawable acquisition, so it has to let go before
-                // `resize_drawable` can take one for itself (RENDERER §9.3).
+                // `resize_drawable` can take one for itself.
                 if let Some(link) = self.ivars().link.borrow_mut().take() {
                     link.invalidate();
                     self.ivars().link_down_for_resize.set(true);
@@ -1189,7 +1188,7 @@ define_class!(
                 drop(renderer);
                 // Back to the pacer's asynchronous path: held on permanently,
                 // `presentsWithTransaction` puts a main-thread wait on every frame,
-                // which is what RENDERER §10 spends its latency budget avoiding.
+                // which is what the design spends its latency budget avoiding.
                 self.ivars().link_down_for_resize.set(false);
                 self.ivars().layer.setPresentsWithTransaction(false);
                 self.start_display_link();
@@ -1802,7 +1801,7 @@ impl TerminalView {
         }
 
         // One CATransaction with actions disabled, so the drawable resize does not get
-        // an implicit animation (RENDERER §9.3).
+        // an implicit animation.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         iv.layer.setContentsScale(scale);
@@ -3082,7 +3081,7 @@ impl TerminalView {
         // it has to, because a chord handled in this method is unreachable the moment a
         // window that is not a terminal becomes key.
         //
-        // `COMMAND_PALETTE.md` §6.2 gives `⌘K` to the palette. Here it clears, because
+        // The design gives `⌘K` to the palette. Here it clears, because
         // that is the binding people arrive with, and the palette takes `⌘⇧P`.
         if mods.command && !mods.control && !mods.option {
             let kind = if mods.shift && chars.eq_ignore_ascii_case("p") {
@@ -3605,7 +3604,7 @@ impl TerminalView {
     }
 
     /// Puts the focused pane's title on the window — which is also its tab's label, so one
-    /// call answers both (`TERMINAL_CORE.md` §9).
+    /// call answers both.
     ///
     /// Driven from the 20 Hz model pump, not the frame path: the pump is the one tick that
     /// runs whatever the window's presentation state is, so a background window's tab is
@@ -3919,10 +3918,10 @@ pub(crate) fn configure_layer(layer: &CAMetalLayer, device: &ProtocolObject<dyn 
     layer.setDisplaySyncEnabled(true);
     layer.setPresentsWithTransaction(false);
 
-    // Tag the layer sRGB explicitly (RENDERER §1). Without this the drawable is
+    // Tag the layer sRGB explicitly, as the design requires. Without this the drawable is
     // interpreted in the display's native space, and on a machine with a P3 built-in
     // and a wider external panel the same buffer reads as two different colours.
-    // Display P3 is out of scope for v1 (RENDERER §5.6) precisely so this stays fixed.
+    // Display P3 is out of scope for v1 precisely so this stays fixed.
     // SAFETY: `kCGColorSpaceSRGB` is an immutable CFString constant exported by
     // CoreGraphics; reading it is always valid.
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
@@ -3957,7 +3956,7 @@ fn is_window_visible(window: &NSWindow) -> bool {
         .contains(NSWindowOcclusionState::Visible)
 }
 
-/// The system's Reduce Motion setting (EFFECTS §11).
+/// The system's Reduce Motion setting.
 ///
 /// Under it, morph and the cursor ease are dropped and the flash is kept: the flash
 /// carries information about what changed, the others are motion for its own sake.
@@ -4087,7 +4086,7 @@ fn wants_mouse_moved(panel_open: bool, hover_armed: bool, terminal_motion: bool)
 /// child that is not reading: something typed or pasted is genuinely lost, the hand has no
 /// other way to learn it, and a beep is the right answer. The other is a session that has
 /// already ended — and there the beep is wrong twice over. Nothing was lost that could have
-/// arrived, and `TERMINAL_CORE` §1 keeps the pane of a dead session open precisely so it can
+/// arrived, and by design the pane of a dead session stays open precisely so it can
 /// be scrolled and read, which people do while typing into it. Beeping on every keystroke
 /// there turns a held key into a machine gun.
 fn input_loss_is_audible(accepted: bool, child_exited: bool) -> bool {
@@ -4401,7 +4400,7 @@ enum ExitDisposition {
     Wait,
     /// However it ended, the terminal goes with it.
     Close,
-    /// The shell never started. The pane stays, with `TERMINAL_CORE.md` §1's footer and
+    /// The shell never started. The pane stays, with the dead-session footer and
     /// whatever the shell managed to print before it died — which is the message.
     ///
     /// Unlike `Wait` this is final: asking again on the next pump gives the same answer.
@@ -4411,7 +4410,7 @@ enum ExitDisposition {
     /// A separate answer from `Keep` rather than the same one, because `Keep` carries a
     /// diagnosis — "the shell exited before its first prompt" — and printing that about a
     /// shell the user dismissed at a prompt would be a lie the setting caused (`R9e-03`).
-    /// Nothing is printed here: `TERMINAL_CORE.md` §1's footer is already on screen with
+    /// Nothing is printed here: the dead-session footer is already on screen with
     /// the shell's name and its exit code, which is the explanation this case needs.
     ///
     /// Not latched, unlike `Keep`: the answer depends on a setting rather than on an age,
@@ -4443,7 +4442,7 @@ const STARTUP_GRACE_SECONDS: f64 = 3.0;
 /// latches on the reader's EOF before `waitpid` answers — and it is also what a session
 /// that never had a child looks like, which is why it cannot close. Waiting for the status
 /// costs that pump and buys a close only ever taken on a child known to be gone. One that
-/// never lands at all (`ECHILD`, someone else reaped) leaves `TERMINAL_CORE.md` §1's footer
+/// never lands at all (`ECHILD`, someone else reaped) leaves the dead-session footer
 /// up, which is what this app did before this task.
 ///
 /// # The shell that never started (W2-29 Part B)
@@ -4921,7 +4920,7 @@ fn folder_label<'a>(cwd: &'a str, home: Option<&str>) -> Option<&'a str> {
     trimmed.rsplit('/').next().filter(|name| !name.is_empty())
 }
 
-/// The title a window wears, in the order `TERMINAL_CORE.md` §9 gives it: what the program
+/// The title a window wears, in the order the design gives it: what the program
 /// set, then the foreground process's name, then — before the app's own name — the folder
 /// the shell is in.
 ///
@@ -5244,7 +5243,7 @@ mod tests {
     /// The bug reported: `⌘,` opened Settings on the Russian layout only.
     ///
     /// Settings has no arm anywhere in `on_key` any more — the menu item owns the chord
-    /// (`SETTINGS.md` §1) — so a pane claiming it here just swallows the keystroke with
+    /// (by design) — so a pane claiming it here just swallows the keystroke with
     /// nothing behind it, silently, which is exactly what "does nothing" looks like from
     /// the keyboard. It went unnoticed because it only bites when
     /// `charactersIgnoringModifiers` for the physical comma key actually produces `","`,
@@ -7062,7 +7061,7 @@ mod tests {
 
     /// Refused input is worth a sound only while there is still a child refusing it.
     ///
-    /// The dead-session case is the one that matters: `TERMINAL_CORE` §1 keeps that pane
+    /// The dead-session case is the one that matters: the design keeps that pane
     /// open to be scrolled, people type into it, and a beep per keystroke makes a held key
     /// into a machine gun. It is also the case a later edit is most likely to collapse
     /// back into a plain `!accepted`.

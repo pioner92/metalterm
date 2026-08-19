@@ -1,4 +1,4 @@
-//! Three-state present pacing (RENDERER §1).
+//! Three-state present pacing.
 //!
 //! Burning 120 fps to redraw an unchanged grid is indefensible on a laptop. Frames are
 //! submitted only when something is actually moving, and every effect has a known
@@ -22,7 +22,7 @@ pub enum Cadence {
 
 /// Idle threshold: how long after the last activity we stop submitting frames.
 ///
-/// RENDERER §1 specifies 400 ms. It matters for latency as well as power: a keystroke
+/// The design specifies 400 ms. It matters for latency as well as power: a keystroke
 /// marks activity, and the shell's echo lands one or two frames later, so the window has
 /// to outlast the round trip comfortably.
 const IDLE_AFTER: f64 = 0.400;
@@ -891,7 +891,7 @@ mod end_to_end {
 mod idle_regression {
     use super::*;
 
-    /// An idle terminal must submit **no** frames (RENDERER §1), and a scheduled blink
+    /// An idle terminal must submit **no** frames, and a scheduled blink
     /// must not quietly defeat that.
     ///
     /// Regression: `Cursor::next_blink_transition` returned `now + 0.05` as a

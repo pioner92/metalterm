@@ -16,7 +16,7 @@ use objc2_metal::{
 
 /// Pixel format of the window drawable on the fast path.
 ///
-/// `_srgb`, deliberately, against RENDERER §5.1 — see spec §9.6. The fast path renders
+/// `_srgb`, deliberately, against the design's own choice — see its fast-path note. The fast path renders
 /// glyphs straight into the drawable, so the hardware has to linearize for blending and
 /// re-encode on write. The manual encode stays in the composite pass, which targets a
 /// linear `rgba16Float` intermediate instead.
@@ -67,7 +67,7 @@ pub fn metallib_path() -> PathBuf {
 pub enum Blend {
     /// No blend unit at all: the pass owns every pixel it covers.
     Off,
-    /// Premultiplied `over`, RENDERER §5.5. Everything that draws on top of something
+    /// Premultiplied `over`, as the design specifies. Everything that draws on top of something
     /// else uses this.
     Over,
     /// Premultiplied `over` on the colour, with the destination's **alpha** left exactly
@@ -108,7 +108,7 @@ impl Gpu {
     }
 
     /// Builds a render pipeline from a vertex/fragment pair, with premultiplied-alpha
-    /// blending as specified in RENDERER §5.5.
+    /// blending as the design specifies.
     pub fn pipeline(
         &self,
         label: &'static str,

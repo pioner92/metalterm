@@ -168,7 +168,7 @@ pub struct TextResources {
     atlas_staging: Vec<Buffer>,
     atlas_staging_capacities: [usize; FRAMES_IN_FLIGHT],
     /// Bytes written to GPU-visible memory this frame. The counter that keeps the
-    /// architecture honest — it must read 0 on an idle terminal (RENDERER §11).
+    /// architecture honest — it must read 0 on an idle terminal.
     bytes_uploaded: u32,
 }
 
@@ -306,7 +306,7 @@ impl TextResources {
 
     /// Blits newly rasterized glyphs into the atlas.
     ///
-    /// Never write to the atlas from a render encoder (RENDERER §4). Returns false when
+    /// Never write to the atlas from a render encoder. Returns false when
     /// there was nothing to do, so the caller can skip creating the blit encoder.
     pub fn upload_atlas(
         &mut self,
@@ -594,7 +594,7 @@ impl TextResources {
 
     /// Writes only the given rows of the instance buffer for a frame slot.
     ///
-    /// The dirty-row path from RENDERER §3. Rows are copied as contiguous spans, and
+    /// The design's dirty-row path. Rows are copied as contiguous spans, and
     /// adjacent rows are coalesced into a single `copy_nonoverlapping`.
     pub fn write_instance_rows(
         &mut self,
@@ -1036,7 +1036,7 @@ impl TextResources {
     /// Draws the caret. Returns the draw count.
     ///
     /// A separate draw from the grid so it can update on its own cadence and so the
-    /// blink stays trivial (RENDERER §7, passes 7–9).
+    /// blink stays trivial.
     pub fn encode_cursor(
         &self,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -1194,7 +1194,7 @@ pub fn make_colour_texture(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
 pub(crate) fn make_atlas_texture(gpu: &Gpu, size: u32) -> Result<Texture, GpuError> {
     let desc = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            // One channel: the atlas stores coverage, not colour (RENDERER §2).
+            // One channel: the atlas stores coverage, not colour.
             MTLPixelFormat::R8Unorm,
             size as usize,
             size as usize,
@@ -1218,7 +1218,7 @@ pub(crate) fn make_atlas_texture(gpu: &Gpu, size: u32) -> Result<Texture, GpuErr
 
 fn make_buffer(gpu: &Gpu, bytes: usize, label: &str) -> Result<Buffer, GpuError> {
     // Shared on Apple silicon: unified memory, so there is nothing to blit and a
-    // managed-mode round trip would be pure waste (RENDERER §4).
+    // managed-mode round trip would be pure waste.
     let buffer = gpu
         .device
         .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)

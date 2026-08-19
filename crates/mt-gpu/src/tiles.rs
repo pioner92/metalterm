@@ -1,6 +1,6 @@
 //! The baked noise tiles, as read-only data.
 //!
-//! `MATERIALS.md` §3: six turbulence tiles plus §2.6's blue-noise dither tile, baked by
+//! Six turbulence tiles plus the blue-noise dither tile, baked by
 //! `mt-noise` in `build.rs` and `include_bytes!`-ed here. That puts them in the binary's
 //! rodata — file-backed, pageable, evictable — rather than on the heap, and costs a
 //! launching terminal nothing at all.

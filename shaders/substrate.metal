@@ -1,4 +1,4 @@
-//  substrate.metal — pass 0, the window material (MATERIALS.md).
+//  substrate.metal — pass 0, the window material.
 //
 //  One full-screen triangle written straight into the drawable before anything else.
 //  Not an offscreen target: §11 is explicit that compositing one would spend the whole
@@ -298,7 +298,7 @@ inline float3 smokedGlass(float2 p, constant SubstrateUniforms& u, Tiles t) {
 // The handoff's `white 5 %` was authored in a browser, which composites in sRGB, and the
 // two are not close: on Ceramic's `#111114` dock row the sRGB answer is `#1d1d20` and
 // the linear one is `#434347` — nearly four times the luminance, and exactly the
-// "mid-grey" divider `COLORS_RESOLVED.md` §0 row 3 lists as a bug. Doing it in this
+// "mid-grey" divider the design lists as a bug. Doing it in this
 // fragment, before the linearise, is the only place the alpha means what the design says
 // it means *and* the substrate's own gradient still shows through the tint.
 
@@ -313,7 +313,7 @@ inline float3 chromeOver(float3 c, float2 p, constant SubstrateUniforms& u) {
         c = over(c, float3(1.0), 0.025);
     }
     if (p.y >= statusTop) {
-        // `black 16 %` — exactly `THEMES.md` §5.1's `mix(#000 15 %, bg)` floor.
+        // `black 16 %` — exactly the design's `mix(#000 15 %, bg)` floor.
         c = over(c, float3(0.0), 0.16);
     }
     if (p.y >= titlebarH && p.y < titlebarH + hair) {

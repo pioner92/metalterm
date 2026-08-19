@@ -1,5 +1,5 @@
 //! Compiles every `shaders/*.metal` into a single `default.metallib`, and bakes
-//! `MATERIALS.md`'s noise tiles into one blob.
+//! the design's noise tiles into one blob.
 //!
 //! The path is baked in via `rustc-env` so `cargo test` and `cargo run` find it
 //! without an app bundle. `xtask bundle` copies the same file into
@@ -60,7 +60,7 @@ fn main() {
     bake_tiles(&out);
 }
 
-/// `MATERIALS.md` §3's six turbulence tiles plus §2.6's blue-noise dither tile,
+/// The design's six turbulence tiles plus its blue-noise dither tile,
 /// concatenated in that order. `crate::tiles::LAYOUT` carries the offsets — the blob has
 /// no header, because a header would be runtime parsing of something the compiler
 /// already knows.

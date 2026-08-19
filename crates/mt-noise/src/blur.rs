@@ -1,6 +1,6 @@
 //! Separable Gaussian, wrapping at the tile edge.
 //!
-//! CSS `blur(Npx)` is a Gaussian with σ = N points (`MATERIALS.md` §2.5), and §2.5 is
+//! CSS `blur(Npx)` is a Gaussian with σ = N points, and the design is
 //! explicit that the blur is baked at load and never run per frame.
 
 /// Blurs one channel in place. `sigma` is in tile pixels.

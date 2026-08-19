@@ -1,4 +1,4 @@
-//! Inline objects: output elements that occupy whole grid rows (OUTPUT_ELEMENTS §5).
+//! Inline objects: output elements that occupy whole grid rows.
 //!
 //! An object is **not** a run of text lines. It reserves N rows and owns their
 //! drawing, but those rows are real grid rows: they scroll, fold and reflow with

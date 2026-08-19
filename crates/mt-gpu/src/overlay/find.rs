@@ -6,8 +6,8 @@
 //! tallest panel of the set."* That price is the whole design: the panel is taller than
 //! `Float` or `Chip` because `case · regex · word` are visible and one click away.
 //!
-//! `MOTION_SETTINGS.md` §7 requires every shape to restore **the caret column exactly**
-//! on `esc`. That rule is aimed at the shapes which take the input line over — §7's own
+//! The design requires every shape to restore **the caret column exactly**
+//! on `esc`. That rule is aimed at the shapes which take the input line over — the design's own
 //! `Last line` note calls a still caret "the only variant that costs no rows", and
 //! `Prompt swap` turns the prompt itself into the query field. `Options` is a floating
 //! card: it never touches the terminal caret, so it satisfies the rule by construction

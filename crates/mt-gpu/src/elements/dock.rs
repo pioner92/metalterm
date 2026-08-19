@@ -1,7 +1,7 @@
-//! `dock` — the pinned input line (`SESSION.md` §6).
+//! `dock` — the pinned input line.
 //!
 //! Deliberately not `elements::shell::Shell`. That element is the *inline* `ui shell`
-//! sample: two lines, with the cwd, a branch pill and a duration/exit pill. §6's dock is
+//! sample: two lines, with the cwd, a branch pill and a duration/exit pill. The dock is
 //! one line — a prompt glyph, what the user typed, and the caret — because the path,
 //! branch and dirty counts live in the status bar below it (§7), not here.
 //!
@@ -197,7 +197,7 @@ pub struct DockGeometry {
     /// What [`window`] dropped off the front, in cells.
     ///
     /// A buffer longer than the dock is wide scrolls, and everything drawn is offset by
-    /// this. An effect that has to land on a character the dock drew — `DECAY.md`'s
+    /// this. An effect that has to land on a character the dock drew — the decay's
     /// scatter, which is placed from the character's offset in the *buffer* — is wrong by
     /// exactly this much without it, and on a long line that is off the end of the row.
     pub hidden_cells: f64,
@@ -223,10 +223,10 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     // browser, which composites in sRGB — the rule measured `#393734` against the
     // `#17171b` the design asks for, four times the luminance and the most visible
     // seam in the window.
-    // MATERIALS §4: over a material this hairline belongs to pass 0, which composites it
+    // Over a material this hairline belongs to pass 0, which composites it
     // in sRGB. Blended here it would land at `#434347` instead of `#1d1d20` — the same
-    // linear-versus-sRGB trap the paragraph above describes, and `COLORS_RESOLVED.md`
-    // §0 row 3's "mid-grey" divider.
+    // linear-versus-sRGB trap the paragraph above describes, and the design's
+    // "mid-grey" divider.
     if kit.theme().material.is_none() {
         let top_rule = rule(kit.theme(), 1.0);
         kit.push_shape(ShapeInstance {
@@ -366,7 +366,7 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     }
 
     // No caret here. It is the *terminal's* caret, drawn by `Renderer::cursor_quad`
-    // wherever it happens to live, so it takes `MOTION_SETTINGS.md` §5's variant, its
+    // wherever it happens to live, so it takes the caret variant, its
     // easing and its blink from the one animator the app has. The dock only says where
     // it goes, in `caret_cells`.
 
@@ -402,8 +402,8 @@ mod tests {
         draw_sized(command, cursor, 24.0)
     }
 
-    /// `cell_h_pt` is the grid's cell height, which is what §6's point sizes scale off.
-    /// 24 pt is the design's own — `DESIGN_TOKENS.md` §2's default 15 pt type.
+    /// `cell_h_pt` is the grid's cell height, which is what the design's point sizes scale off.
+    /// 24 pt is the design's own — its default 15 pt type.
     fn draw_sized(command: &str, cursor: usize, cell_h_pt: f64) -> (DrawList, mt_core::Theme) {
         let (list, _) = draw_at_size(command, cursor, cell_h_pt);
         (list, default_theme())
@@ -555,8 +555,8 @@ mod tests {
     fn the_empty_dock_hints_what_to_type() {
         let (empty, theme) = draw_model("");
         let (typed, _) = draw_model("ls");
-        // `COLORS_RESOLVED.md` §4: the placeholder is `mix(d 30 %, bg)`, its own token
-        // rather than a text tier — §0 row 8 lists drawing it brighter as a bug.
+        // The placeholder is `mix(d 30 %, bg)`, its own token
+        // rather than a text tier — the design lists drawing it brighter as a bug.
         let dim = theme.placeholder();
         let first = empty
             .glyphs

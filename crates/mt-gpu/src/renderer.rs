@@ -2,7 +2,7 @@
 //!
 //! S2 shape: an optional blit for newly rasterized glyphs, then one render pass with
 //! two instanced draws — backgrounds, then glyphs — straight into the drawable. That is
-//! the fast path from RENDERER §7, which is the state the terminal is in ~95% of the
+//! the design's fast path, which is the state the terminal is in ~95% of the
 //! time. The offscreen target and composite arrive at S6.
 
 use std::collections::HashSet;
@@ -115,7 +115,7 @@ pub fn theme_bg_srgb() -> [u8; 3] {
     rgb_bytes(default_theme().bg)
 }
 
-/// Default grid font size in points. `LAYOUT_SCALE.md` puts the range at 10–20; the
+/// Default grid font size in points. The design puts the range at 10–20; the
 /// default within it (was 11.5) is now 14 — mirrors `Field::FontSize::default_value`,
 /// which is what a fresh install and `⌘0` both resolve to.
 pub const DEFAULT_FONT_SIZE: f64 = 14.0;
@@ -132,7 +132,7 @@ pub const DEFAULT_FONT_SIZE: f64 = 14.0;
 ///
 /// `0.55` rather than `1.0` at the peak: the band is drawn in the palette's accent, which
 /// on a high-chroma theme at full alpha is a wall of colour across a terminal someone is
-/// reading. `SETTINGS.md` §3.2 lists the bell as *not in this build*, so there is no
+/// reading. The design lists the bell as *not in this build*, so there is no
 /// authored value to match here and this one is a judgement, stated rather than implied.
 #[must_use]
 fn bell_flash_alpha(elapsed: f64) -> Option<f64> {
@@ -226,7 +226,7 @@ fn fade_progress(start: Option<f64>, now: f64) -> f32 {
     crate::motion::ease_in_out_cubic(p) as f32
 }
 
-/// `EFFECTS` §9: how long a rewrapped grid takes to reach its new layout.
+/// The settle: how long a rewrapped grid takes to reach its new layout. A design figure.
 const SETTLE_SECONDS: f64 = 0.420;
 
 /// The settle's eased progress, or 1.0 — settled — when nothing is animating.
@@ -307,9 +307,9 @@ fn cursor_view_row(live_row: f64, scroll_lines: usize, visible_rows: u16) -> Opt
 /// surface is visible whenever it owns input; the grid test only applies otherwise.
 /// Whether these bytes are one printable character the user typed.
 ///
-/// `INPUT_MOTION.md` §1.2: "one is what separates a keystroke from a paste". Control
+/// The design's rule is that "one is what separates a keystroke from a paste". Control
 /// bytes, escape sequences and multi-character insertions are all excluded — Return,
-/// arrow keys and a 400-character paste are not keypresses, and §1.2 requires a paste to
+/// arrow keys and a 400-character paste are not keypresses, and the design requires a paste to
 /// render in one frame with no wave.
 fn is_printable_keystroke(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -335,7 +335,7 @@ fn shell_name() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
 }
 
-/// `TERMINAL_CORE.md` §1's footer text, built once when the child goes.
+/// The dead-session footer text, built once when the child goes.
 ///
 /// `status` is kept beside the strings because the two facts it is built from do not
 /// arrive together: the reader's EOF makes the session dead, and `waitpid` supplies the
@@ -349,7 +349,7 @@ struct ExitFooterText {
 }
 
 /// How long the GPU↔CPU clock correlation stays good enough.
-/// How often the settings file is checked for an outside edit (`SETTINGS.md` §7).
+/// How often the settings file is checked for an outside edit.
 const SETTINGS_POLL_INTERVAL: f64 = 1.0;
 
 const RESYNC_INTERVAL: f64 = 1.0;
@@ -397,8 +397,8 @@ fn facing_corners(upper: (u16, u16), lower: (u16, u16)) -> (u32, u32) {
     (up, down)
 }
 
-/// A buffer search hit. `w` is the search-hit role by definition (THEMES §1); the
-/// matched glyph itself goes to `accent`, per §3.6.
+/// A buffer search hit. `w` is the search-hit role by definition; the
+/// matched glyph itself goes to `accent`, both by design.
 const SEARCH_ROLE: Role = Role::Warn;
 /// How much of the scrollback one frame is allowed to search.
 ///
@@ -539,7 +539,7 @@ fn feed_used_rows(session: &Session) -> u16 {
 /// screen do not trigger row-geometry rebuilds. A changed `Some` value means every row's
 /// y offset changed and the cached `RowInfo` buffer must be rebuilt.
 ///
-/// It is the *live screen* that has to be sparse, not the session — `SESSION.md` §5 asks
+/// It is the *live screen* that has to be sparse, not the session — the design asks
 /// for a nearly-empty session to sit on the input rather than float at the top, and a
 /// screen is nearly empty whether or not something once scrolled. Keying this off an
 /// empty scrollback retired the anchor permanently the first time transient UI scrolled
@@ -597,11 +597,11 @@ fn recolour_matches(
 /// partial lift is worse than none, because it slides part of the way and cuts the rest.
 const FEED_SMOOTH_LINES: f64 = 30.0;
 
-/// Quads `MOTION_SETTINGS.md` §5 can put behind the caret: the animator's eight trail
+/// Quads the caret's motion variants can put behind it: the animator's eight trail
 /// instances, plus `Beam`'s single leading edge.
 const CURSOR_GHOST_MAX: usize = crate::motion::TRAIL_MAX + 1;
 
-/// `INPUT_MOTION.md` §1.2: "Cap concurrency at 8 live cells. Past 8, new keys jump
+/// The design's cap: "Cap concurrency at 8 live cells. Past 8, new keys jump
 /// straight to their final state — a paste must render instantly, not as a wave."
 const MAX_LIVE_KEYPRESS: usize = 8;
 
@@ -629,12 +629,12 @@ const MORPH_DURATION: f64 = 0.150;
 const MORPH_STAGGER: f64 = 0.008;
 const MORPH_SHORT_DURATION: f64 = 0.130;
 const FLASH_DURATION: f64 = 0.620;
-/// `MOTION_SETTINGS.md` §1: the fold container animates height over **260 ms** at
-/// `s = 1`, in every variant. This was 180 ms before the Motion rows landed; the spec's
-/// figure wins, because §0.1 makes 260 ms the base every other number is stated against.
+/// The fold container animates height over **260 ms** at `s = 1`, in every variant.
+/// This was 180 ms before the Motion rows landed; the spec's figure wins, because the
+/// design makes 260 ms the base every other number is stated against.
 const FOLD_DURATION: f64 = 0.260;
 
-/// `MOTION_SETTINGS.md` §3: the commit's base duration, and `Ripple`'s capped tail.
+/// The commit's base duration, and `Ripple`'s capped tail. Both are design figures.
 /// Both mirror `cell.metal`'s `CM_DURATION` / `CM_RIPPLE_CAP`.
 const COMMIT_DURATION: f64 = 0.320;
 const COMMIT_RIPPLE_CAP: f64 = 0.180;
@@ -643,10 +643,10 @@ struct FoldTransition {
     started: f64,
     from: Vec<RowInfo>,
     to: Vec<RowInfo>,
-    /// Where the block's rows went, in device pixels. `MOTION_SETTINGS.md` §1 `Seam`
+    /// Where the block's rows went, in device pixels. The `Seam` variant
     /// marks this line — it is the only variant that says *where* the content went.
     seam_y: f32,
-    /// §1: the seam runs 340 ms closing, 220 ms opening (the same keyframes reversed).
+    /// By design the seam runs 340 ms closing, 220 ms opening (the same keyframes reversed).
     closing: bool,
 }
 
@@ -1030,9 +1030,9 @@ pub struct Renderer {
     semantic_event_block: u32,
     semantic_event_phase: SemanticPhase,
     reveal_scale: f32,
-    /// Birth of the most recent write, for `MOTION_SETTINGS.md` §2 `Recede`.
+    /// Birth of the most recent write, for the `Recede` variant.
     newest_birth_ms: u32,
-    /// §1 `Seam`'s rule as `(y, height, alpha)`, recomputed each frame of a fold and
+    /// The `Seam` variant's rule as `(y, height, alpha)`, recomputed each frame of a fold and
     /// consumed by `rebuild_overlays`. `None` in every other variant.
     fold_seam: Option<(f32, f32, f32)>,
     /// §3: when the command was committed, and the **measured** card → row displacement
@@ -1042,7 +1042,7 @@ pub struct Renderer {
     commit_ms: u32,
     commit_block: u32,
     commit_from: [f32; 2],
-    /// The Motion section's six variant rows (`MOTION_SETTINGS.md` §1–§6) and §9's
+    /// The design's six Motion variant rows and its
     /// duration multiplier. Live settings: read every frame, never uploaded per frame.
     motion: MotionVariants,
     selection_anchor: Option<SelectionPoint>,
@@ -1118,7 +1118,7 @@ pub struct Renderer {
     link_chars: Vec<char>,
     link_scan: Vec<detect::Link>,
     /// Which `parse`-tagged substitutions are switched on. Empty by default —
-    /// SUBSTITUTION.md §4.4, and §10's "no `data` primitive can be triggered by
+    /// the design's rule that "no `data` primitive can be triggered by
     /// third-party stdout in a default config".
     allowed: detect::Allowed,
     /// Set when the grid content changed and the instance data must be rebuilt.
@@ -1162,17 +1162,17 @@ pub struct Renderer {
     /// Each distinct column count during a drag would otherwise be its own
     /// `TIOCSWINSZ`, its own `SIGWINCH`, and its own prompt redraw — a wide drag
     /// produced a stack of twenty prompts. Real terminals reflow, which hides it; until
-    /// reflow lands (TERMINAL_CORE §5) the fix is to ask the shell once, at the end.
+    /// reflow lands the fix is to ask the shell once, at the end.
     live_resizing: bool,
     pty_resize_pending: bool,
-    /// `EFFECTS` §9. The layout the last rewrap moved away from, and when it started.
+    /// The settle. The layout the last rewrap moved away from, and when it started.
     ///
     /// Held here rather than in the model because a write during the 420 ms rebuilds its
     /// row, and the rebuild has to be able to see the old position again. Cleared when
     /// the settle ends, so the steady-state cost is an empty `Vec` and one compare.
     settle: Settle,
     settle_start: Option<f64>,
-    /// `EFFECTS` §9's "where each row was before the rewrap" ys, reused every
+    /// The settle's "where each row was before the rewrap" ys, reused every
     /// `build_row_infos_into` call during the settle window rather than allocated fresh —
     /// same idiom as `changed_rows_scratch`/`deletions_scratch` below.
     settle_ys_scratch: Vec<f32>,
@@ -1280,7 +1280,7 @@ pub struct Renderer {
     /// Caches the git branch/counts run `draw_status_bar` draws — see
     /// `elements::statusbar::StatusBarCache`.
     status_bar_cache: crate::elements::statusbar::StatusBarCache,
-    /// `TERMINAL_CORE.md` §1's dim footer, once there is a dead child to describe, with
+    /// The dead-session dim footer, once there is a dead child to describe, with
     /// its runs already formatted.
     ///
     /// `None` for the whole of a living session, which is what makes the footer free: the
@@ -1309,7 +1309,7 @@ pub struct Renderer {
     dock_geometry: Option<crate::elements::dock::DockGeometry>,
     /// The clock the dock's caret measures its slide and its blink from.
     dock_caret_birth_ms: u32,
-    /// `MOTION_SETTINGS.md` §2's New line, as an event: the first visible row of the run
+    /// The New line variant's event: the first visible row of the run
     /// that arrived, and the batch that brought it. `u32::MAX` means no live event.
     ///
     /// Kept across idle parser polls for the variant's full duration. The cell shader
@@ -1317,7 +1317,7 @@ pub struct Renderer {
     /// repaint that happens to touch the same row.
     new_rows: (u32, u32),
     /// The buffer as the dock last drew it, and what the diff against the new one turned
-    /// up. `EFFECTS`'s decay is driven from *this*, not from the screen: the shell's echo
+    /// up. The decay is driven from *this*, not from the screen: the shell's echo
     /// of the line is hidden, so there are no visible cells to come apart, and the
     /// characters that actually left are the ones the report stopped carrying.
     dock_text: String,
@@ -1351,7 +1351,7 @@ pub struct Renderer {
     /// how far it has moved since — see `content_origin`.
     last_content_origin: Option<f64>,
     /// Set when the buffer was rewrapped since the last frame: the same content in a
-    /// different shape, which is `EFFECTS` §9's settle to animate rather than the lift's.
+    /// different shape, which is the settle to animate rather than the lift's.
     rewrapped: bool,
     /// Physical printable keys waiting to be matched to the cells they echo into.
     ///
@@ -1405,7 +1405,7 @@ pub struct Renderer {
     ///
     /// **Two entrances, one per background path, because the two never both run.** A flat
     /// palette clears the drawable and the alpha rides in [`Self::clear_color_rgba`]. The
-    /// four material palettes skip the clear entirely — `MATERIALS.md` §11's pass 0 writes
+    /// four material palettes skip the clear entirely — the substrate's pass 0 writes
     /// every pixel first — so there the alpha rides in `SubstrateUniforms::window_alpha`
     /// and is multiplied into `substrate_fragment`'s return (`R9h-02`). Both are
     /// premultiplied and both cover exactly the same pixels; the setting reads the same on
@@ -1468,12 +1468,12 @@ pub struct Renderer {
     /// The interface Zoom setting (`Field::UiZoom`) — multiplies palette/settings chrome
     /// text sizes. Never applied to the grid's own font.
     pub ui_zoom: f64,
-    /// When the settings file was last polled for §7's reload-on-write.
+    /// When the settings file was last polled for the reload-on-write.
     last_settings_poll: f64,
-    /// The active palette. Everything drawn reads its colours from here (THEMES §1).
+    /// The active palette. Everything drawn reads its colours from here.
     pub theme: Theme,
     clear_srgb: [u8; 3],
-    /// `MATERIALS.md`'s pass 0 and its reactive channels. Live only while the active
+    /// The material's pass 0 and its reactive channels. Live only while the active
     /// palette names a material; on the other fourteen this struct is inert and pass 0
     /// is never encoded.
     substrate: crate::substrate::Substrate,
@@ -1481,7 +1481,7 @@ pub struct Renderer {
     last_resync: f64,
     frame_index: usize,
     /// The command buffer most recently submitted for each slot. Writing a slot waits
-    /// on its previous frame, which is the triple-buffering guarantee from RENDERER §4
+    /// on its previous frame, which is the design's triple-buffering guarantee
     /// expressed with the objects we already hold rather than a semaphore and a block.
     in_flight: Vec<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
     dropped_drawables: u32,
@@ -1533,7 +1533,7 @@ impl Renderer {
             eprintln!("mt-gpu: device exposes no timestamp counter set; GPU timings will read 0");
         }
 
-        // One object for the process, not one per terminal: `SETTINGS.md` §1 makes these
+        // One object for the process, not one per terminal: by design these are
         // the application's.
         let settings = crate::settings_store::shared();
         let size = configured_font_size();
@@ -1719,7 +1719,7 @@ impl Renderer {
             queue_high_water: 0,
             parse_ms: 0.0,
         };
-        // The file is the source of truth (`SETTINGS.md` §7), so it is read before the
+        // The file is the source of truth, so it is read before the
         // first frame rather than layered on top of one.
         renderer.apply_all_settings();
         Ok(renderer)
@@ -2005,7 +2005,7 @@ impl Renderer {
 
     /// Applies one row to the renderer's live state.
     ///
-    /// Every arm here is genuinely live (`SETTINGS.md` §6) except the font size, which is
+    /// Every arm here is genuinely live except the font size, which is
     /// a Regrid: it rebuilds the atlas, re-lays out the grid and tells the child.
     fn apply_setting(&mut self, field: mt_core::Field, value: &mt_core::Value) {
         use mt_core::Field;
@@ -2024,9 +2024,9 @@ impl Renderer {
                 let key = value.as_text().unwrap_or("graphite");
                 self.set_theme(mt_core::theme::by_key(key).unwrap_or(mt_core::THEMES[0]));
             }
-            // `MATERIALS.md` §1's two knobs. Both are set together: clamping one against
+            // The material's two knobs. Both are set together: clamping one against
             // a stale copy of the other is how a slider drag silently resets its
-            // neighbour. §10 makes both `Live` — the material is not part of the grid
+            // neighbour. The design makes both `Live` — the material is not part of the grid
             // model and must never trigger a regrid.
             Field::Grain | Field::Sheen => {
                 let settings = self.settings.borrow();
@@ -2068,7 +2068,7 @@ impl Renderer {
                 }
             }
             // The six variant rows. `chip` is the row's own default when the file holds
-            // a chip this build does not know (`SETTINGS.md` §7).
+            // a chip this build does not know.
             Field::BlockFold => {
                 self.motion.block_fold = variants::BlockFold::parse(chip(value));
             }
@@ -2181,7 +2181,7 @@ impl Renderer {
                 }
             }
             // Anything that is not `off` is `write`, including a chip this build has never
-            // heard of — `SETTINGS.md` §7's rule for an unknown chip is the row's own
+            // heard of — the design's rule for an unknown chip is the row's own
             // default, and this row's default is `write`. A future `read` chip written by
             // hand into the file therefore does **not** silently enable a read path that
             // does not exist; it reads as `write`.
@@ -2231,7 +2231,7 @@ impl Renderer {
         self.pacer.note_activity(now);
     }
 
-    /// Switches the palette live (THEMES §1, `SETTINGS.md` §6).
+    /// Switches the palette live.
     pub fn set_theme(&mut self, theme: Theme) {
         if theme == self.theme {
             return;
@@ -2461,7 +2461,7 @@ impl Renderer {
         )
     }
 
-    /// Takes the layout the rewrap moved away from and starts the settle (`EFFECTS` §9).
+    /// Takes the layout the rewrap moved away from and starts the settle.
     ///
     /// **Not armed during a drag.** A drag rewraps at every column count, so the stamp
     /// would reset twenty times a second and the grid would sit at the animation's start
@@ -2475,7 +2475,7 @@ impl Renderer {
         let alternate = session.is_alternate_screen();
         let settle = session.take_settle();
         if live_resizing || !self.motion_enabled || alternate {
-            // `EFFECTS` §11: under Reduce Motion the grid is simply in its new shape.
+            // Under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
             // against a layout from several resizes ago.
             return;
@@ -2646,7 +2646,7 @@ impl Renderer {
             should_notify_child(live, self.pty_resize_pending, stale, alternate);
         if (reshape || notify_child) && self.session.is_some() {
             // Mid-drag the history rewrap is bounded to what fills the screen; the
-            // pass on mouse-up takes the rest (TERMINAL_CORE §5).
+            // pass on mouse-up takes the rest.
             self.resize_session(size, live, notify_child);
             // Keep the final unbounded pass armed until `viewDidEndLiveResize`, no
             // matter how many intermediate grids AppKit reports. Primary children are
@@ -2657,7 +2657,7 @@ impl Renderer {
             // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
             // shift this may have changed.
             self.sync_scroll_to_view();
-            // The rewrap is `EFFECTS` §9's settle to animate, not §2's lift — and unlike
+            // The rewrap is the settle to animate, not the New line lift — and unlike
             // the chrome's, this one happens outside the pump entirely.
             self.rewrapped = true;
             self.arm_settle(live);
@@ -2704,7 +2704,7 @@ impl Renderer {
     ///   directory: that is what a worktree and a submodule have, and this repository is
     ///   itself checked out through worktrees.
     ///
-    /// An unknown chip reads as the row's own default, `same` (`SETTINGS.md` §7).
+    /// An unknown chip reads as the row's own default, `same`.
     ///
     /// Read at the spawn rather than applied by `apply_setting`, for the same reason
     /// `shell.command` is: the field is `Apply::Respawn`, so the answer is only ever needed
@@ -2803,7 +2803,7 @@ impl Renderer {
                 {
                     eprintln!("metalterm: no output element named `{name}`");
                 }
-                // SUBSTITUTION.md §4.4's allow-list, until there is a config surface for
+                // The design's substitution allow-list, until there is a config surface for
                 // it. Gating by program name is the spec's other route and is not open to
                 // us: our OSC 133 emits bare `A`/`B`/`C`/`D;status`, so the command record
                 // carries timings and an exit code but no command line.
@@ -2883,7 +2883,7 @@ impl Renderer {
     }
 
     /// Sends bytes to the child. Called straight from the key handler, never coalesced
-    /// into the frame loop (RENDERER §10).
+    /// into the frame loop, which is where the design spends its latency budget.
     /// Places an output element in the buffer by name, as `ui <name>` will.
     ///
     /// Returns false for a name the catalogue does not have, so a caller can say so
@@ -2930,9 +2930,9 @@ impl Renderer {
         if text_deletion {
             self.input_decay.arm(now);
         } else if is_printable_keystroke(bytes) {
-            // §4's other half. A program that draws its own prompt echoes the character
-            // back as output, so the only evidence it was *typed* is this key — the same
-            // evidence `DECAY.md` requires before a removal may come apart.
+            // The other half of the typed-input rule. A program that draws its own prompt echoes
+            // the character back as output, so the only evidence it was *typed* is this key —
+            // the same evidence the design requires before a removal may come apart.
             self.input_typed.arm(now);
         }
         self.cursor.note_keystroke(now);
@@ -3373,7 +3373,7 @@ impl Renderer {
     /// Adopts an offset the model moved on its own.
     ///
     /// A rewrap recomputes `view_offset` inside `Screen::reflow` so the line being read
-    /// keeps its place (`TERMINAL_CORE` §5). The animator is the authority on view
+    /// keeps its place. The animator is the authority on view
     /// position and is not part of that: left holding its pre-resize position it writes
     /// that back on the next gesture, and the view jumps to unrelated content. The
     /// correction is a discrete one — the content is already drawn where the rewrap put
@@ -4210,7 +4210,7 @@ impl Renderer {
         // every row on every keystroke.
         let dock_owned_before = self.dock_is_input();
         // How far the output had reached before this batch. What comes after it is a
-        // line *arriving*, which is the event `MOTION_SETTINGS.md` §2's New line is
+        // line *arriving*, which is the event the New line variant is
         // about — see `Term::high_line`.
         let high_before = self.session.as_ref().map(|s| s.high_line());
 
@@ -4452,7 +4452,7 @@ impl Renderer {
             self.refresh_row_infos();
             self.slot_dirty.mark_row_info();
 
-            // MOTION_SETTINGS §3: OSC 133 C is the authoritative commit. It is carried
+            // By design OSC 133 C is the authoritative commit. It is carried
             // as an event rather than inferred from the final phase because C/D/A/B can
             // all land in one pump. Measure after the rebuild, when the old input block
             // is no longer pinned into the card.
@@ -4486,9 +4486,9 @@ impl Renderer {
             } else {
                 (1.0 - pressure * 0.76).clamp(0.24, 1.0)
             };
-            // MOTION_SETTINGS §2 `Recede` dips every row *except* the newest, so the
+            // `Recede` dips every row *except* the newest, so the
             // shader needs to know which that is. Withheld while the view is scrolled
-            // back: §2 requires the dip suppressed there, or text the user is reading
+            // back: the design requires the dip suppressed there, or text the user is reading
             // flickers as output streams past it.
             if self.scroll.is_at_bottom() {
                 self.newest_birth_ms = self.clock.time_ms();
@@ -4497,7 +4497,7 @@ impl Renderer {
 
         self.note_typed_cells(now, &changed_rows);
 
-        // Whose deletion is this? `DECAY.md` authorizes the effect by the physical key, and
+        // Whose deletion is this? The design authorizes the effect by the physical key, and
         // a physical Backspace edits exactly one input surface. When the dock is that
         // surface, every cell the shell blanks on the grid in the same batch is the shell
         // *redrawing* — its hidden echo of the line, and the completion list it reflows
@@ -4722,7 +4722,7 @@ impl Renderer {
         rows
     }
 
-    /// `SESSION.md` §5/§1.3: delegates the geometry to `GridLayout::feed_anchor_shift`.
+    /// The sparse-session anchor: delegates the geometry to `GridLayout::feed_anchor_shift`.
     /// This is only where the session state that decides `anchor_enabled` lives — the pure
     /// math stays in `grid.rs` so it can be tested without a session.
     ///
@@ -4894,7 +4894,7 @@ impl Renderer {
             }
         }
 
-        // `EFFECTS` §9: where each row was before the rewrap. A row's y is a pure
+        // The settle needs where each row was before the rewrap. A row's y is a pure
         // function of its index, so the y that index `p` carries *now* is exactly where
         // old row `p` sat — no second layout to keep around.
         //
@@ -5143,7 +5143,7 @@ impl Renderer {
         // unconditionally — one element with two conditions, so the wash came and went
         // underneath text that stayed.
 
-        // MOTION_SETTINGS §1 `Seam`: the rule at the fold line. Drawn before the
+        // The `Seam` variant's rule at the fold line. Drawn before the
         // selection so a selected row still reads over it.
         if let Some((y, height, alpha)) = self.fold_seam
             && height > 0.0
@@ -5641,7 +5641,7 @@ impl Renderer {
         u.time_ms = self.clock.time_ms();
         u.scramble_time = self.clock.scramble_time();
         u.intensity = self.intensity;
-        // Reduce Motion used to keep one pass — `fx::FLASH` — because EFFECTS §11 calls
+        // Reduce Motion used to keep one pass — `fx::FLASH` — because the design calls
         // it the one that carries information rather than decoration. `FlashFx`'s removal
         // took away every way to ever set that bit, so `self.flags_mask & fx::FLASH` was
         // provably always 0; masking down to it and masking down to nothing are now the
@@ -5712,7 +5712,7 @@ impl Renderer {
             0.0
         };
         u.newest_birth_ms = self.newest_birth_ms;
-        // SGR 5. Held solid under Reduce Motion — EFFECTS §11, and blinking body text is
+        // SGR 5. Held solid under Reduce Motion — the design says so, and blinking body text is
         // the hazard that preference exists for. **Deliberately not the caret's rule**:
         // the caret's blink is gated on the Typography setting and stays independent of
         // Reduce Motion (see the note beside `cursor.update`), because a caret is a
@@ -5744,7 +5744,7 @@ impl Renderer {
     /// Uploads grid buffers for `slot`, but only when they hold stale data.
     ///
     /// This is what makes the HUD's byte counter meaningful: a still terminal must
-    /// upload nothing but uniforms (RENDERER §3).
+    /// upload nothing but uniforms, which is a design requirement.
     fn upload_grid(&mut self, slot: usize) -> Result<(), GpuError> {
         // Unconditionally, and before the match: the glyph table is shared by the cell
         // pass *and* the UI-text pass, and the overlay rasterizes its own faces into the
@@ -5833,10 +5833,10 @@ impl Renderer {
         // the entire idle gap and jumping several animation frames ahead.
         let dt = frame_dt.clamp(0.0, 0.048);
 
-        // MATERIALS §2.6: walk the dither phase, and nothing else. The substrate has no
+        // Walk the dither phase, and nothing else. The substrate has no
         // reactive channel left to integrate, so — unlike every other animator in this
         // function — it never calls `note_activity` and can never hold the frame loop
-        // open. §11's "idle frames skipped entirely" is now structural rather than a
+        // open. The design's "idle frames skipped entirely" is now structural rather than a
         // property something has to keep being true.
         self.substrate.advance();
 
@@ -5988,7 +5988,7 @@ impl Renderer {
         // geometry `draw_input_dock` produced, so running first meant targeting the
         // column the caret had *last* frame. The glyph a keystroke adds is drawn in this
         // frame's chrome, so the caret was a frame behind the character it follows —
-        // `MOTION_SETTINGS.md` §5's one hard constraint, and plainly visible on `Snap`,
+        // the caret variants' one hard constraint, and plainly visible on `Snap`,
         // which is 0 ms and should arrive with the glyph.
         //
         // Nothing between the two reads the caret: the grid, the fold and the overlays
@@ -6049,7 +6049,7 @@ impl Renderer {
             self.pacer.note_animation(now, 0.050);
         }
         // The blink is the only unbounded animator; wake only for its transitions rather
-        // than rendering continuously (RENDERER §1). `blink_active` already excludes a
+        // than rendering continuously, as the design requires. `blink_active` already excludes a
         // hidden or scrolled-off grid caret while retaining the visible dock caret.
         let next_blink = self.cursor.next_blink_transition(now, blink_active);
         self.pacer.set_next_blink(next_blink);
@@ -6229,14 +6229,14 @@ impl Renderer {
         }
     }
 
-    /// `SESSION.md` §7. Draws into `self.top`, the same arbitrary-x chrome layer the
+    /// The header band. Draws into `self.top`, the same arbitrary-x chrome layer the
     /// overlay uses, so it needs no second GPU sync path.
     /// The divider under the header band.
     ///
     /// The blueprint lifts the titlebar one surface step above the feed (`--bgUp`) and
     /// closes it with the shared `--line` hairline.
     ///
-    /// `THEMES.md`'s chrome table gives every rule in this window as
+    /// The design's chrome table gives every rule in this window as
     /// `rgba(255,255,255,.06)`, so this is the same `Kit::rule` the status bar's top
     /// border and the dock's use.
     fn draw_header_rule(&mut self, atlas: &mut mt_atlas::Atlas) {
@@ -6245,8 +6245,8 @@ impl Renderer {
         let width = self.layout.viewport[0];
         let m = self.dock_metrics();
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
-        // MATERIALS §4: over a material this band and its hairline are painted by pass 0,
-        // in sRGB, where the alpha means what the handoff says it means. Drawing them
+        // Over a material this band and its hairline are painted by pass 0,
+        // in sRGB, where the alpha means what the design says it means. Drawing them
         // here as well would put a second, linear-blended copy on top.
         if self.theme.material.is_some() {
             return;
@@ -6558,7 +6558,7 @@ impl Renderer {
         }
     }
 
-    /// Keeps `TERMINAL_CORE.md` §1's footer text in step with the session, and does
+    /// Keeps the dead-session footer text in step with the session, and does
     /// nothing at all the rest of the time.
     ///
     /// Alive: one `is_some_and` over a `bool` field and one `Option::is_some`, both on
@@ -6596,7 +6596,7 @@ impl Renderer {
         self.pacer.note_activity(now);
     }
 
-    /// `TERMINAL_CORE.md` §1. Draws into the band the dock has vacated, from strings
+    /// The dead-session footer. Draws into the band the dock has vacated, from strings
     /// `sync_exit_footer` built when the child went: no formatting and no allocation
     /// here, however often `chrome_dirty` brings the layer round.
     fn draw_exit_footer(&mut self, atlas: &mut mt_atlas::Atlas) {
@@ -6624,10 +6624,10 @@ impl Renderer {
         );
     }
 
-    /// `SESSION.md` §6. Draws into `self.top`, same as `draw_status_bar` and the overlay
+    /// The input dock. Draws into `self.top`, same as `draw_status_bar` and the overlay
     /// panels — the arbitrary-x chrome layer needs no second GPU sync path per element.
     fn draw_input_dock(&mut self, atlas: &mut mt_atlas::Atlas, now: f64) {
-        // §1's footer takes the band the moment the dock's meaning expires. Checked
+        // The dead-session footer takes the band the moment the dock's meaning expires. Checked
         // before `dock_is_input`, not after: the shell's last reported edit line outlives
         // the shell, so the dock would happily go on drawing a chevron and a caret
         // inviting input into a process that is not there.
@@ -6840,7 +6840,7 @@ impl Renderer {
             .is_some_and(|s| s.is_alternate_screen())
     }
 
-    /// Whether the child is gone. `TERMINAL_CORE.md` §1: the window stays, the buffer
+    /// Whether the child is gone. By design the window stays, the buffer
     /// stays, and a dim footer says so.
     fn session_dead(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.child_exited)
@@ -6876,7 +6876,7 @@ impl Renderer {
         // `⌘]` strobe.
         self.focus_fade_from = self.wash_alpha(now);
         self.pane_focused = focused;
-        // `EFFECTS` §11: under Reduce Motion the cue arrives whole. It carries
+        // Under Reduce Motion the cue arrives whole. It carries
         // information — which pane takes the keys — so it is never dropped, only the
         // travel is.
         self.focus_fade_start = self.motion_enabled.then_some(now);
@@ -6951,7 +6951,7 @@ impl Renderer {
     ///
     /// What the window reserves, which is **not** the same question as who owns input.
     ///
-    /// `SESSION.md` §1's first invariant: "The input is pinned and never scrolls. It is a
+    /// The design's first invariant: "The input is pinned and never scrolls. It is a
     /// dock at the bottom of the pane, not the last row of the buffer." A dock that is
     /// part of the pane cannot have its band handed back and taken again on every
     /// command, and keying this to `dock_is_input` did exactly that — the phase goes
@@ -7105,7 +7105,7 @@ impl Renderer {
         {
             let att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
             att.setTexture(Some(&drawable.texture()));
-            // MATERIALS §11: the substrate writes every pixel before anything else reads
+            // The substrate writes every pixel before anything else reads
             // the target, so the clear is free work we never need. Without a material
             // the flat theme background still has to come from somewhere.
             if self.theme.material.is_some() {
@@ -7304,7 +7304,7 @@ impl Renderer {
             .is_some_and(|info| info.packed & row_flags::FOLD_ALPHA_MASK == 0)
     }
 
-    /// Works out which characters left the input, for `EFFECTS`'s decay.
+    /// Works out which characters left the input, for the decay.
     ///
     /// A common prefix and suffix, which is all a line editor ever produces: typing
     /// appends, Backspace removes at the caret, an arrow key changes nothing but the
@@ -7472,8 +7472,8 @@ impl Renderer {
                     feed_origin: 0.0,
                     pinned: true,
                 },
-                // One glyph left, so only a character-scale mode can describe it
-                // (`DECAY.md` §1.1). A row-scale front or collapse would be `n = 1`
+                // One glyph left, so only a character-scale mode can describe it,
+                // by design. A row-scale front or collapse would be `n = 1`
                 // columns of per-column math, and would want to take the row's height
                 // with it.
                 self.motion.decay.for_one_glyph(),
@@ -7487,7 +7487,7 @@ impl Renderer {
         }
     }
 
-    /// `MOTION_SETTINGS.md` §2: the feed translates by what the content just moved, so the
+    /// The New line variant: the feed translates by what the content just moved, so the
     /// eye keeps its place. **How far it moved is measured, not inferred** — see
     /// `content_origin`.
     ///
@@ -7525,7 +7525,7 @@ impl Renderer {
         // test below actually measures.
         let at_bottom = self.scroll.is_at_bottom();
         // A rewrap is not a scroll: the same content comes back in a different shape, and
-        // `EFFECTS` §9's settle owns that motion. Two animations on one displacement fight.
+        // the settle owns that motion. Two animations on one displacement fight.
         if displacement == 0.0 || streaming || rewrapped || !at_bottom || !self.motion_enabled {
             return;
         }
@@ -7541,12 +7541,12 @@ impl Renderer {
         }
     }
 
-    /// `MOTION_SETTINGS.md` §4 for input a program draws itself.
+    /// The typed-input variant, for input a program draws itself.
     ///
     /// A TUI's prompt — `claude`, a REPL, `fzf` — is not the dock: the character the user
     /// typed comes back as PTY output and lands in grid cells. Those cells look exactly
     /// like program output, so the classification cannot come from the screen. It comes
-    /// from the same place `DECAY.md`'s does: a physical key, matched to the batch that
+    /// from the same place the decay's does: a physical key, matched to the batch that
     /// echoed it, one permit per batch.
     ///
     /// The cell named is **the one the caret stepped off**, not "everything the batch
@@ -7717,8 +7717,8 @@ impl Renderer {
                     feed_origin,
                     pinned: false,
                 },
-                // One glyph left, so only a character-scale mode can describe it
-                // (`DECAY.md` §1.1). A row-scale front or collapse would be `n = 1`
+                // One glyph left, so only a character-scale mode can describe it,
+                // by design. A row-scale front or collapse would be `n = 1`
                 // columns of per-column math, and would want to take the row's height
                 // with it.
                 self.motion.decay.for_one_glyph(),
@@ -7733,10 +7733,10 @@ impl Renderer {
 
     /// The caret rect, or `None` when it is hidden or blinked off.
     ///
-    /// EFFECTS §8: a filled block, `cellWidth × cellHeight · 0.86`, sitting
+    /// The design's caret: a filled block, `cellWidth × cellHeight · 0.86`, sitting
     /// `cellHeight · 0.22` below the row top. Those two add to 1.08, so the block
     /// overhangs the cell bottom by 8 % — the handoff's numbers, kept as given.
-    /// The instances `MOTION_SETTINGS.md` §5 puts *behind* the caret.
+    /// The instances the caret variants put *behind* the caret.
     ///
     /// `Smear` and `Phosphor` supply a decaying trail of past positions; `Beam` supplies
     /// one wide leading edge spanning the whole travel. All three are derived from the
@@ -7838,7 +7838,7 @@ impl Renderer {
         if !self.cursor.visible() {
             return None;
         }
-        // A dead session has no input surface, so it has no caret. `TERMINAL_CORE.md` §1
+        // A dead session has no input surface, so it has no caret. The design
         // keeps the window open to be *read*, and a caret still blinking under the last
         // prompt is the same lie the dock would have told: it invites typing into a
         // process that is gone. The shell leaves its cursor visible on the way out, so
@@ -7914,7 +7914,7 @@ impl Renderer {
             return None;
         }
 
-        // MOTION_SETTINGS §5's variants that change the caret's *body* rather than only
+        // The caret variants that change its *body* rather than only
         // its path. Each is a departure from the plain rect above, applied here so the
         // shape logic stays in one place.
         //
@@ -9472,7 +9472,7 @@ mod tests {
         );
     }
 
-    /// `EFFECTS` §11: Reduce Motion keeps the cue and drops the travel. The wash says
+    /// Reduce Motion keeps the cue and drops the travel. The wash says
     /// which pane takes the keys, which is information, so it arrives whole on the frame
     /// `wake_once` already bought — and arms no fade for the frames after it.
     #[test]
@@ -9583,7 +9583,7 @@ mod tests {
         assert_eq!(renderer.input_method_rect(), [136.0, 220.0, 12.0, 28.0]);
     }
 
-    /// `TERMINAL_CORE.md` §1, end to end against a shell that really exits: the footer
+    /// The dead-session rule, end to end against a shell that really exits: the footer
     /// draws with the real code in it, the band it draws in is still reserved, the caret
     /// goes, and the buffer is still there to be scrolled, selected and copied.
     #[test]
@@ -9651,7 +9651,7 @@ mod tests {
         let failed = crate::elements::kit::Role::Err.color(&renderer.theme);
         assert!(
             renderer.top.glyphs.iter().any(|g| g.color == failed),
-            "the exit code did not draw in THEMES.md §1's error role"
+            "the exit code did not draw in the error role"
         );
         assert!(
             renderer.dock_geometry.is_none(),
@@ -9827,7 +9827,7 @@ mod tests {
         );
     }
 
-    /// `MOTION_SETTINGS.md` §5's trailing variants have to be measured in the same space
+    /// The trailing caret variants have to be measured in the same space
     /// as the caret they trail. They were not: the ghosts were always placed from the
     /// grid's own padding and cell width, so in the input dock `Smear`, `Phosphor` and
     /// `Beam` drew their trail well to the left of the caret — on a surface whose text
@@ -10126,7 +10126,7 @@ mod tests {
         );
     }
 
-    /// `MOTION_SETTINGS.md` §5: "the caret must never lag the character … the caret's
+    /// The design's caret rule: "the caret must never lag the character … the caret's
     /// arrival is what tells the user the keystroke landed."
     ///
     /// The dock's caret column comes from the geometry `draw_input_dock` produces, and
@@ -10222,7 +10222,7 @@ mod tests {
     /// Drives output through the whole renderer — pump, animators, row buffer — and
     /// watches how far the content moves between consecutive frames.
     ///
-    /// `MOTION_SETTINGS.md` §2's feed translate exists so the eye keeps its place when a
+    /// The New line variant's feed translate exists so the eye keeps its place when a
     /// line arrives: the buffer's displacement is cancelled and the cancellation eased to
     /// zero. Everything below is one question asked in different circumstances — *did any
     /// frame move the content more than the eased curve's own first step?* A larger jump
@@ -10501,7 +10501,7 @@ mod tests {
             self.emit(&run);
         }
 
-        /// A window resize. `EFFECTS` §9's settle animates the rewrap from each row's own
+        /// A window resize. The settle animates the rewrap from each row's own
         /// previous position — a motion measured in row space, which this harness's
         /// line-space measurement cannot see — so the rewrap itself is excluded and the
         /// tracked line re-read after it.
@@ -12983,7 +12983,7 @@ line {line}"));
         );
     }
 
-    /// `SETTINGS.md` §10: "Regrid must not lose scrollback or reflow position; the row
+    /// The design's Regrid rule: "Regrid must not lose scrollback or reflow position; the row
     /// under the caret stays under the caret."
     ///
     /// Font size is the Regrid row most likely to break that quietly: it rebuilds the
@@ -14279,7 +14279,7 @@ line {line}"));
     #[test]
     fn the_visual_bells_flash_ramps_down_and_then_stops_existing() {
         // The peak is 0.55 of the accent, and it is a judgement rather than an authored
-        // number — `SETTINGS.md` §3.2 lists the bell as not in this build at all.
+        // number — the design lists the bell as not in this build at all.
         assert_eq!(bell_flash_alpha(0.0), Some(0.55));
         // A square, not a line: half way through the flash it is already at a quarter
         // strength, which is what makes it read as a flash rather than a slow pulse.
@@ -14577,7 +14577,7 @@ line {line}"));
         );
     }
 
-    /// `TERMINAL_CORE` §5's rewrap recomputes `view_offset` itself, so the line being read
+    /// The rewrap recomputes `view_offset` itself, so the line being read
     /// keeps its place across a resize. The animator is the authority on where the
     /// viewport is and it is not part of that conversation: left holding its pre-resize
     /// position it writes that back on the next gesture, and the view jumps to whatever
@@ -14803,7 +14803,7 @@ line {line}"));
         );
     }
 
-    /// `EFFECTS` §11: the whole grid changing position is exactly the class of motion
+    /// The whole grid changing position is exactly the class of motion
     /// Reduce Motion exists to switch off.
     #[test]
     fn reduce_motion_settles_the_rewrap_instantly() {
@@ -14827,7 +14827,7 @@ line {line}"));
         assert!(renderer.settle_start.is_none());
     }
 
-    /// `EFFECTS` §9's settle branch used to `collect()` a fresh `Vec<f32>` on every
+    /// The settle branch used to `collect()` a fresh `Vec<f32>` on every
     /// `build_row_infos_into` call during the ~420 ms settle window. It should instead
     /// reuse `settle_ys_scratch`, the same `take`/`clear`/refill idiom
     /// `changed_rows_scratch` and `deletions_scratch` already use in this file.
@@ -15183,7 +15183,7 @@ line {line}"));
         );
     }
 
-    /// `TERMINAL_CORE.md` §10: a link is in the design "only as the ⌘-hover link
+    /// A link is in the design "only as the ⌘-hover link
     /// underline". End to end through the wiring the unit tests cannot see — `FlagRows`,
     /// which decides whether the decoration pass runs at all, and the rebuild, which
     /// writes fresh flags over the mark.

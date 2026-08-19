@@ -64,7 +64,7 @@ pub struct Pipelines {
 impl Pipelines {
     pub fn new(gpu: &Gpu, format: MTLPixelFormat) -> Result<Self, GpuError> {
         // Backgrounds blend over the clear; glyphs blend over the backgrounds. Both
-        // premultiplied (RENDERER §5.5).
+        // premultiplied.
         Ok(Self {
             substrate: gpu.pipeline(
                 "substrate",
@@ -211,7 +211,7 @@ pub struct GpuContext {
     pub gpu: Gpu,
     pub pipelines: Pipelines,
     pub format: MTLPixelFormat,
-    /// One set of `MATERIALS.md` noise tiles for the whole process — the same sharing
+    /// One set of material noise tiles for the whole process — the same sharing
     /// the glyph atlas gets, and for the same reason: a second tab must cost its buffers
     /// and nothing else. 620 KiB, once.
     pub tiles: crate::substrate::MaterialTiles,

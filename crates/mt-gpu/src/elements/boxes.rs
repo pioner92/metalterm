@@ -1,4 +1,4 @@
-//! `box` — Box drawing (OUTPUT_ELEMENTS §6, CHROME).
+//! `box` — Box drawing (CHROME).
 //!
 //! Named `boxes` because `box` is a reserved word.
 //!

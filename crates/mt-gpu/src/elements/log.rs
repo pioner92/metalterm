@@ -1,4 +1,4 @@
-//! `log` — Log levels (OUTPUT_ELEMENTS §6, DATA).
+//! `log` — Log levels (DATA).
 
 use crate::elements::kit::{Align, Kit, Rect, Role, Truncate};
 

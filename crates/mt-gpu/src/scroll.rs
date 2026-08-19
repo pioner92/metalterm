@@ -25,7 +25,7 @@ const TAU: f64 = 0.055;
 /// sub-pixel differences nobody can see.
 const EPSILON: f64 = 0.001;
 
-/// `MOTION_SETTINGS.md` §2: a line is appended and the feed translates up by the new
+/// The New line variant: a line is appended and the feed translates up by the new
 /// line's height, `translateY(h) → 0` over 250 ms, in **every** variant including `Off` —
 /// without it output teleports and the eye loses its place.
 const FEED_DURATION: f64 = 0.250;
@@ -592,8 +592,8 @@ mod tests {
         assert!(!s.advance(1.0 / 60.0), "a settled scroll must not wake the pacer");
     }
 
-    /// MOTION_SETTINGS §2: the feed slides up by the new line's height and lands on zero.
-    /// §0.3 makes "lands on zero" exact — a feed that stops a fraction of a pixel out
+    /// The New line variant: the feed slides up by the new line's height and lands on zero.
+    /// The design makes "lands on zero" exact — a feed that stops a fraction of a pixel out
     /// leaves every row off the lattice for the rest of the session.
     #[test]
     fn the_feed_translate_slides_up_and_lands_exactly() {

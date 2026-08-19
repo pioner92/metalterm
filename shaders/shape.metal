@@ -1,5 +1,5 @@
 // The shape pipeline: the geometry every output element is assembled from
-// (OUTPUT_ELEMENTS §3 — pill, track, row, bar, kbd, matchRun — and the synthesised box
+// (the design's pill, track, row, bar, kbd, matchRun — and the synthesised box
 // frames of §3.7).
 //
 // Everything is in device pixels, like cell.metal. One instanced draw, quad corners
@@ -50,7 +50,7 @@ constant uint ANIM_ROTATE        = 9u;
 constant uint ANIM_SLIDE         = 10u;
 // 11 was the agent status light, removed with the feature. Kinds are a wire format shared
 // with `shape.rs`, so the number stays retired rather than being reused.
-/// SESSION.md §6's input caret: it blinks *and* it slides. Param is the travel still to
+/// The dock's input caret: it blinks *and* it slides. Param is the travel still to
 /// go at birth, device px, signed and biased — the same packing ANIM_SLIDE uses.
 ///
 /// One kind rather than two because `anim` carries one kind per instance, and a caret
@@ -104,7 +104,7 @@ constant float SWEEP_PERIOD_MS = 9000.0;
 /// The indeterminate traverse (§6).
 constant float INDETERMINATE_PERIOD_MS = 1800.0;
 
-/// The continuous curves of OUTPUT_ELEMENTS §7.1, as functions of the frame clock.
+/// The design's continuous curves, as functions of the frame clock.
 ///
 /// Nothing here is frame-stepped and nothing is re-uploaded: the instance buffer is
 /// written once and read at a new `timeMs` every frame.
@@ -349,7 +349,7 @@ vertex ShapeOut shape_vertex(uint vid                            [[vertex_id]],
     // colour and passing 0 says so; but §6's `chart` needs a fill that fades *to
     // transparent*, which is the same colour at alpha 0 and therefore not zero. Testing
     // the alpha alone made that unrepresentable. Interpolated in linear space, like the
-    // theme cross-fade (THEMES §5).
+    // theme cross-fade.
     out.grad = s.gradTo != 0u ? unpackSrgb(s.gradTo) : unpackSrgb(s.fill);
     out.grad.a *= pulse;
     out.stroke = unpackSrgb(s.strokeCol);

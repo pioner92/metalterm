@@ -1,4 +1,4 @@
-//! `steps` — Task list (OUTPUT_ELEMENTS §6, PROGRESS).
+//! `steps` — Task list (PROGRESS).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 use crate::shape::{ShapeInstance, shape_anim};

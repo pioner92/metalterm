@@ -1,7 +1,7 @@
-//! Pass 0 — the window substrate (`MATERIALS.md`).
+//! Pass 0 — the window substrate.
 //!
 //! One full-screen triangle written straight into the drawable before anything else.
-//! Not a separate render target: §11 is explicit that compositing an offscreen would
+//! Not a separate render target: the design is explicit that compositing an offscreen would
 //! spend the whole background budget on bandwidth.
 //!
 //! **What this costs, per frame.** One draw call, three vertices, no vertex buffer.
@@ -188,7 +188,7 @@ impl MaterialTiles {
 /// switching to a flat theme genuinely free rather than "a material that happens to be
 /// off".
 ///
-/// **There is no reactivity here, by decision.** `MATERIALS.md` §5.4–§8.4 specify five
+/// **There is no reactivity here, by decision.** The design specifies five
 /// reactive channels — the glow following the prompt row, the softbox azimuth and Carbon's
 /// tilt under the pointer, Ceramic's bounce under the agent, Smoked Glass's parallax under
 /// the window, and the focus dim. Every one of them is authored to sit *below the threshold
@@ -353,7 +353,7 @@ fn unpack(rgba: u32) -> [f32; 4] {
     ]
 }
 
-/// `MATERIALS.md` §4 and `COLORS_RESOLVED.md` §8.3, as a test.
+/// The design's chrome tints, as a test.
 ///
 /// The tints themselves live in `substrate.metal`'s `chromeOver`, not here. The blend
 /// unit composites in **linear** light and these alphas were authored in sRGB, so the
@@ -379,7 +379,7 @@ mod chrome_tests {
     ///
     /// This is the check that pins the divider bug: the same arithmetic run in linear
     /// light gives `#434347` for the Ceramic dock hairline instead of `#1d1d20`, which
-    /// is `COLORS_RESOLVED.md` §0 row 3's "mid-grey" divider exactly.
+    /// is the design's "mid-grey" divider exactly.
     #[test]
     fn the_chrome_alphas_composite_to_the_published_values() {
         // (material, titlebar substrate, dock substrate, status substrate)

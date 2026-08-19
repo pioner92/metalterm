@@ -5,7 +5,7 @@
 //! than §3's single scrolling document.
 //!
 //! A row is either a real [`Field`] or a [`Stub`]: something the design draws and this
-//! build does not implement. `SETTINGS.md` §1.3 says an absent row is better than a dead
+//! build does not implement. The design says an absent row is better than a dead
 //! one, and this table deliberately breaks that rule on request — a stub is drawn dimmed
 //! and labelled `not wired yet`, so the screen matches the design without claiming a
 //! setting works. Wiring one means deleting its stub and naming its `Field`.
@@ -70,8 +70,8 @@ pub struct Group {
     /// shortcuts rather than a list of settings, and it reads as one.
     pub ruled: bool,
     /// True for `SURFACE`, whose two knobs only exist on the four palettes that carry a
-    /// material. On the other fourteen the group is **absent**, not greyed: `SETTINGS.md`
-    /// §1.3 is explicit that "a greyed-out row is worse than an absent one", and a Grain
+    /// material. On the other fourteen the group is **absent**, not greyed: the design
+    /// is explicit that "a greyed-out row is worse than an absent one", and a Grain
     /// slider that moves nothing is exactly that.
     pub needs_material: bool,
 }
@@ -111,7 +111,7 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
 /// (2026-08-17: the field and its `apply_setting` arm are gone, `diff_flash` is now
 /// unknown) took that second exit — and in both cases the surrounding machinery they
 /// merely *switched* stayed: `fx::FLASH`'s shader pass, `animation_duration`'s
-/// flash-duration formula and Reduce Motion's masking (EFFECTS §11) are none of them
+/// flash-duration formula and Reduce Motion's masking are none of them
 /// owned by the setting that used to turn them on, so deleting the setting left them in
 /// place with no way left to reach them.
 ///
@@ -138,8 +138,8 @@ pub static TABS: &[Tab] = &[
             },
             Group {
                 title: "SURFACE",
-                // §5: one factual note, and it must be checkable. `sh = 0` really is a
-                // shippable window — `MATERIALS.md` §1 makes it the projector setting.
+                // One factual note, and it must be checkable. `sh = 0` really is a
+                // shippable window — the design makes it the projector setting.
                 note: "sheen 0 is a flat matte body",
                 rows: &[Row::Wired(Field::Grain), Row::Wired(Field::Sheen)],
                 cards: false,
@@ -151,7 +151,7 @@ pub static TABS: &[Tab] = &[
                 "text is measured in points, chrome in multiples of it",
                 &[
                     Row::Wired(Field::FontSize),
-                    // After the size, by `SETTINGS.md` §3.1's own rule — the size is
+                    // After the size, by the design's own rule — the size is
                     // nudged, the family is chosen once. `R9b-05` shipped free text on
                     // purpose — a picker needed a list control the Kit did not have —
                     // and a name this machine does not have fell back to the design
@@ -630,10 +630,10 @@ mod tests {
         }
     }
 
-    /// `MATERIALS.md` §1's two knobs sit directly under the palette grid, and only the
+    /// The two material knobs sit directly under the palette grid, and only the
     /// four palettes that carry a material ever show them.
     ///
-    /// The order matters as much as the membership: §3's groups run "most likely to be
+    /// The order matters as much as the membership: the design's groups run "most likely to be
     /// changed first", and a surface knob is meaningless until a surface is picked — so
     /// it follows the cards rather than sitting above them or in a section of its own.
     #[test]
@@ -646,7 +646,7 @@ mod tests {
         assert_eq!(surface.title, "SURFACE");
         assert!(
             surface.needs_material,
-            "SURFACE must vanish on the fourteen palettes with no substrate —              SETTINGS.md §1.3: a greyed-out row is worse than an absent one"
+            "SURFACE must vanish on the fourteen palettes with no substrate — a greyed-out row is worse than an absent one"
         );
         let fields: Vec<Field> = surface
             .rows

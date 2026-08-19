@@ -1,5 +1,4 @@
-//! Text at a size the grid does not use: pill labels, keycaps and captions
-//! (OUTPUT_ELEMENTS §3.1, §3.4, §3.5).
+//! Text at a size the grid does not use: pill labels, keycaps and captions.
 //!
 //! Two things separate this from the cell pass. The pen is **explicit** rather than
 //! derived from a column — a pill label sits inside a rect whose width is
@@ -34,14 +33,14 @@ pub struct UiGlyphInstance {
 pub mod ui_anim {
     /// Ordinary chrome text.
     pub const NONE: u32 = 0;
-    /// `SESSION.md` §6's keypress echo: a warm duplicate of the glyph that just landed,
+    /// The keypress echo: a warm duplicate of the glyph that just landed,
     /// expanding off it over 220 ms.
     ///
-    /// An extra instance rather than a property of the glyph, because §6 is explicit
+    /// An extra instance rather than a property of the glyph, because the design is explicit
     /// that the glyph itself lands in the same frame as the key and never waits for an
     /// animation to reveal it. The duplicate is what moves.
     pub const ECHO: u32 = 1;
-    /// `MOTION_SETTINGS.md` §4's other nine, on the character that just landed. The
+    /// The Keypress variant's other nine, on the character that just landed. The
     /// variant comes from the uniforms, so one kind serves all of them.
     pub const KEYPRESS: u32 = 2;
 }
@@ -57,7 +56,7 @@ pub struct UiTextUniforms {
     pub gamma_boost: f32,
     /// The frame clock, for [`ui_anim::ECHO`] and [`ui_anim::KEYPRESS`].
     pub time_ms: u32,
-    /// `MOTION_SETTINGS.md` §4's chip, and §9's duration scale.
+    /// The Keypress chip, and the duration scale.
     pub keypress_variant: u32,
     pub duration_scale: f32,
     /// One character's advance in the surface being drawn, for `Extrude`.
@@ -65,7 +64,7 @@ pub struct UiTextUniforms {
     /// The surface's row height, for the vertical variants.
     ///
     /// `Rise` and `Drop` are authored as `+5 px` and `−7 px` against the prototype's
-    /// 24 px row (`INPUT_MOTION.md` §1.1). Sending them to the shader as literal device
+    /// 24 px row, by design. Sending them to the shader as literal device
     /// pixels made them half the designed height on a 2x display and a different height
     /// again at every font size; as a fraction of the row they are the same gesture
     /// everywhere.

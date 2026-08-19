@@ -1,7 +1,6 @@
 //! The overlay layer: `⌘⇧P` and `⌘F`.
 //!
-//! Specs: `COMMAND_PALETTE.md`. Plan:
-//! `docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`.
+//! Plan: `docs/superpowers/plans/2026-08-10-command-palette-and-settings.md`.
 //!
 //! Both surfaces are a **second grid drawn by the same renderer** — same atlas, same
 //! shape and UI-text pipelines — over a session that keeps rendering and keeps scrolling
@@ -28,7 +27,7 @@ use find::{FindAction, FindUi};
 pub use palette::{Palette, Scope};
 
 /// The open/close curve: 140 ms of opacity and a 6 px translate, no scale and no blur
-/// (`COMMAND_PALETTE.md` §7).
+/// as the design specifies.
 const FADE_SECONDS: f64 = 0.140;
 /// How far the panel travels on that curve, in points.
 const FADE_TRAVEL_PT: f64 = 6.0;
@@ -90,7 +89,7 @@ pub enum ShellAction {
     ShowFind,
     Copy,
     Paste,
-    /// `SETTINGS.md` §1's window. Opening one is not something a renderer can do, and the
+    /// The settings window. Opening one is not something a renderer can do, and the
     /// screen it opens is the application's rather than this session's.
     OpenSettings,
 }

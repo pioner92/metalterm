@@ -1,4 +1,4 @@
-#	metalterm — xterm-256color plus the extended capabilities SUBSTITUTION.md §7 names.
+#	metalterm — xterm-256color plus the extended capabilities the design names.
 #
 #	Compiled with `tic -x` into the user's own ~/.terminfo at session start. TERM is only
 #	set to `metalterm` once that has succeeded: claiming a TERM the child cannot look up

@@ -1,4 +1,4 @@
-//! `links` — Hyperlinks (OUTPUT_ELEMENTS §6, TEXT).
+//! `links` — Hyperlinks (TEXT).
 
 use crate::elements::kit::{Kit, Rect, Role, Truncate};
 use crate::shape::ShapeInstance;

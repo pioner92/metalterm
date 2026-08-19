@@ -194,9 +194,9 @@ impl SettingsDocument {
 
     /// Whether a group belongs on screen at all.
     ///
-    /// `SURFACE`'s two knobs reach `MATERIALS.md`'s substrate, which only four of the
+    /// `SURFACE`'s two knobs reach the material substrate, which only four of the
     /// eighteen palettes have. On the other fourteen the group is dropped rather than
-    /// disabled — `SETTINGS.md` §1.3: "a greyed-out row is worse than an absent one",
+    /// disabled — the design: "a greyed-out row is worse than an absent one",
     /// and a Grain slider that moves nothing is precisely that.
     fn group_applies(&self, group: &screen::Group) -> bool {
         !group.needs_material || super::current_theme().material.is_some()

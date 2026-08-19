@@ -1,9 +1,9 @@
 //! A writable screen with character-level damage tracking.
 //!
-//! This is where EFFECTS §1a and §3 are actually decided. The renderer cannot know
+//! This is where the morph and flash effects are actually decided. The renderer cannot know
 //! which cells *changed* — only the thing doing the writing can, and it only knows while
 //! it still holds the old value. So the diff happens here, at write time, and the
-//! renderer just reads `birth_ms` and `flags` (TERMINAL_CORE §3).
+//! renderer just reads `birth_ms` and `flags`.
 //!
 //! At S3 the writer is a scripted demo. At S4 it is the VT parser, calling the same
 //! `write_row`.
@@ -106,11 +106,11 @@ pub const NO_UL_COLOUR: u32 = 0;
 const NO_WRAP: u16 = u16::MAX;
 
 pub mod flags {
-    /// Newly written: 150 ms resolve with a per-column stagger (EFFECTS §1).
+    /// Newly written: the design's 150 ms resolve with a per-column stagger.
     pub const MORPH: u16 = 1 << 0;
-    /// Rewritten in place: 130 ms resolve, no stagger (EFFECTS §1, "Typed input").
+    /// Rewritten in place — "Typed input": the design's 130 ms resolve, no stagger.
     pub const MORPH_SHORT: u16 = 1 << 1;
-    /// Changed in place: background pulse (EFFECTS §3).
+    /// Changed in place: background pulse.
     pub const FLASH: u16 = 1 << 2;
     pub const BOLD: u16 = 1 << 3;
     pub const ITALIC: u16 = 1 << 4;
@@ -138,7 +138,7 @@ pub mod flags {
     /// Cells store resolved colours, so without it "which cells follow the palette?"
     /// could only be answered by comparing against the old theme — and that would also
     /// rewrite a program's exact `38;2` colour that happened to collide, which
-    /// `THEMES.md` §6 forbids outright. Not mirrored into `mt_gpu::grid::flags`: the
+    /// the design forbids outright. Not mirrored into `mt_gpu::grid::flags`: the
     /// shader has no use for it and the write path masks it off.
     pub const DEFAULT_FG: u16 = 1 << 15;
 }
@@ -435,10 +435,10 @@ pub enum ScreenMode {
 /// Fraction of the grid which, rewritten inside a single update, marks that update a
 /// **repaint** rather than a change.
 ///
-/// EFFECTS §1a's premise is that only the changed cells animate, so the eye finds the
+/// The design's premise is that only the changed cells animate, so the eye finds the
 /// delta. That premise fails when almost everything changes at once: `top` redraws its
-/// whole table each sample and does not use the alternate screen, so the §9.7 gate does
-/// not apply and most of the visible characters end up mid-scramble.
+/// whole table each sample and does not use the alternate screen, so the alternate-screen
+/// gate does not apply and most of the visible characters end up mid-scramble.
 ///
 /// 0.25 is chosen against the two workloads that matter. A `watch`-style row update or
 /// htop's percentages touch well under a tenth of the grid and must keep animating —
@@ -621,7 +621,7 @@ pub struct Reflowed {
     pub cursor: (u16, u16),
     /// The absolute display line live row 0 now sits on.
     pub viewport_line: u64,
-    /// Where the live grid's cells were before the rewrap (`EFFECTS` §9).
+    /// Where the live grid's cells were before the rewrap, for the settle.
     pub settle: Settle,
 }
 
@@ -851,7 +851,7 @@ pub struct Screen {
     /// before the fix.
     batch_mark: Vec<u32>,
     batch_id: u32,
-    /// Cells that lost a character during the current update (EFFECTS §7).
+    /// Cells that lost a character during the current update, for the decay.
     deletions: Vec<Deletion>,
     deletion_candidates: Vec<DeletionCandidate>,
     deletion_mark: Vec<u32>,
@@ -1139,9 +1139,9 @@ impl Screen {
         self.batch_rewrites.push(index as u32);
     }
 
-    /// A character that just disappeared earns a decay burst (EFFECTS §7).
+    /// A character that just disappeared earns a decay burst.
     ///
-    /// Only in the primary screen: §7 says the application-clears case "gets busy in a
+    /// Only in the primary screen: the design says the application-clears case "gets busy in a
     /// full-screen TUI" and should be behind a setting, and the alternate screen is
     /// where that happens.
     fn note_deletion(&mut self, col: u16, row: u16, force: bool) {
@@ -1429,7 +1429,7 @@ impl Screen {
     /// Rewraps the buffer — history and live rows as one stream — to a new shape.
     ///
     /// Primary screen only. The alternate screen is an application's canvas, not a
-    /// stream of logical lines (`TERMINAL_CORE` §5); it keeps `resize_dropping`.
+    /// stream of logical lines; it keeps `resize_dropping`.
     ///
     /// `first_line` is the absolute display line of the oldest history row, which is the
     /// only thing this type cannot work out for itself. `window` bounds the pass to that
@@ -1575,7 +1575,7 @@ impl Screen {
             cursor_line.saturating_sub(u64::from(keep_row)).max(base)
         };
 
-        // The anchor (`TERMINAL_CORE` §5): the line the user is reading keeps its
+        // The anchor: the line the user is reading keeps its
         // absolute number, so the offset is recomputed from where it now sits relative
         // to the live bottom. Read before `view_offset` is overwritten.
         let watched = (self.view_offset > 0)
@@ -1604,7 +1604,7 @@ impl Screen {
         // already records where each cell came from — `record_settle` below reads it — so
         // the timing could be carried through the same origins. What stops it being worth
         // the two-geometry bookkeeping is that a rewrap is the same content in a different
-        // shape, `EFFECTS` §9 arms the settle for exactly that, and the whole grid is
+        // shape, the settle is armed for exactly that, and the whole grid is
         // re-laying out anyway. `resize_dropping` is a different case and does carry it:
         // there the cells keep their positions, so cutting their animation would be a loss
         // with nothing taking over.
@@ -1866,7 +1866,7 @@ impl Screen {
     /// False after `clear`, and after anything else that erases row 0 outright: the
     /// scrollback is still there and still scrollable, but it is no longer the thing the
     /// screen is showing the end of. The renderer uses it to decide whether the blank
-    /// `SESSION.md` §5's anchor holds above a sparse feed should be filled with that
+    /// the sparse-feed anchor holds above a short buffer should be filled with that
     /// history — which is what the user is looking for when a completion list closes, and
     /// exactly what they asked to be rid of when they typed `clear`.
     pub fn history_joins_screen(&self) -> bool {
@@ -2483,7 +2483,7 @@ impl Screen {
 
     /// Writes a row, giving a fresh `birth_ms` **only** to cells whose content changed.
     ///
-    /// This is EFFECTS §1a, and it is what makes the effect functional rather than
+    /// This is the design's central premise, and it is what makes the effect functional rather than
     /// decorative: in a `top`-style redraw the numbers visibly recompute while the
     /// process names stay perfectly still.
     pub fn write_row(&mut self, row: u16, text: &str, now_ms: u32) {
@@ -2717,7 +2717,7 @@ impl Screen {
     /// ground for both: a full-screen TUI repaint clears its canvas line by line — `CUP
     /// home` then `EL 2` per row is exactly what Ink emits on `SIGWINCH`, measured on
     /// `claude` — and nothing in that says the user wants the scrollback hidden. Reading
-    /// it as `clear` left `SESSION.md` §5's anchor holding a window of blank over a deep
+    /// it as `clear` left the sparse-feed anchor holding a window of blank over a deep
     /// history that it then refused to fill, which is RD-01: after any window resize the
     /// text above the TUI vanished, and one pixel of scroll brought all of it back.
     pub fn erase_screen_cells(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank) {
@@ -4475,7 +4475,7 @@ mod tests {
         assert!(!s.has_dirty_rows(), "an identical rewrite dirtied the row");
     }
 
-    /// EFFECTS §1a, the highest-value behaviour in the whole design: only the cells that
+    /// The highest-value behaviour in the whole design: only the cells that
     /// actually changed re-animate.
     #[test]
     fn only_changed_cells_get_a_fresh_birth() {
@@ -4886,7 +4886,7 @@ mod repaint_tests {
 
     #[test]
     fn a_small_in_place_update_keeps_its_animation() {
-        // The behaviour EFFECTS §1a exists for: a few characters change and they morph.
+        // The behaviour the design's premise exists for: a few characters change and they morph.
         let mut s = screen();
         s.write_row(0, "cpu  12%", 1000);
         s.finish_batch();
@@ -5324,7 +5324,7 @@ mod deletion_tests {
 
     #[test]
     fn the_alternate_screen_does_not_spawn_decay() {
-        // EFFECTS §7 gates the application-clears case; a TUI would be a blizzard.
+        // The design gates the application-clears case; a TUI would be a blizzard.
         let mut s = Screen::new(20, 4, FG);
         s.set_mode(ScreenMode::Alternate);
         s.write_row(0, "abc", 1000);
@@ -5817,7 +5817,7 @@ mod reflow_screen_tests {
         assert_eq!(line(&s, 0), anchored, "the view jumped instead of holding");
     }
 
-    /// `EFFECTS` §9 needs where each cell *was*, in the old live grid's coordinates.
+    /// The settle needs where each cell *was*, in the old live grid's coordinates.
     #[test]
     fn the_settle_says_where_a_split_line_came_from() {
         let mut s = Screen::new(10, 4, FG);
@@ -5936,7 +5936,7 @@ mod contiguity_tests {
     /// after a window resize.
     ///
     /// Reading that first `EL 2` as `clear` cut the screen loose from history, so
-    /// `SESSION.md` §5's anchor held a window of blank above the redrawn frame and
+    /// the sparse-feed anchor held a window of blank above the redrawn frame and
     /// refused to fill it — the text above the TUI vanished, and one pixel of scroll
     /// brought all of it back. `ED` and `RIS` still mean it; `EL` and `ECH` do not.
     #[test]

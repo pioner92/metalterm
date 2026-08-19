@@ -1,4 +1,4 @@
-//! `status` — Status line (OUTPUT_ELEMENTS §6, CHROME).
+//! `status` — Status line (CHROME).
 //!
 //! §6: "Segments are pills on one bar — **never inverted runs**, and **never powerline
 //! arrow glyphs** (they depend on a patched font)." Both bans are structural here: there
