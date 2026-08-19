@@ -1942,9 +1942,28 @@ mod tests {
     }
 
     /// Reads until `needle` appears or the deadline passes.
+    /// Reads until `needle`, standing in for the terminal on the queries that block.
+    ///
+    /// A shell that probes its terminal gets no answer here — the harness drives a bare
+    /// `Pty`, not the model that would reply — and fish 4.x probes twice before it will
+    /// read a keystroke. Measured under a pty: unanswered, fish emits 83 bytes of questions
+    /// and never prints a prompt; with DA1 answered it prints one and then stalls again,
+    /// silently swallowing anything typed; with the cursor report answered too it runs
+    /// commands normally.
+    ///
+    /// Both are answered every time they appear rather than once, because the second round
+    /// (`ESC[6n ESC[0c`, after the `133;A` marker) repeats the first. bash and zsh ask
+    /// nothing and read exactly as they did before.
+    ///
+    /// DA1 gets the reply `term.rs` itself sends, so the shell sees the terminal this
+    /// project presents. The cursor report is answered `1;1`: nothing here depends on the
+    /// position, only on an answer arriving.
     fn read_until(pty: &Pty, needle: &str, timeout: Duration) -> String {
+        const DA1: (&str, &[u8]) = ("\x1b[0c", b"\x1b[?62;22c");
+        const CPR: (&str, &[u8]) = ("\x1b[6n", b"\x1b[1;1R");
         let deadline = Instant::now() + timeout;
         let mut out = String::new();
+        let (mut served_da1, mut served_cpr) = (0usize, 0usize);
         let mut buf = [0u8; 4096];
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1956,6 +1975,15 @@ mod tests {
                 Ok(0) => break,
                 Ok(n) => {
                     out.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    for (query, reply, served) in [
+                        (DA1.0, DA1.1, &mut served_da1),
+                        (CPR.0, CPR.1, &mut served_cpr),
+                    ] {
+                        while *served < out.matches(query).count() {
+                            let _ = pty.write(reply);
+                            *served += 1;
+                        }
+                    }
                     if out.contains(needle) {
                         break;
                     }
