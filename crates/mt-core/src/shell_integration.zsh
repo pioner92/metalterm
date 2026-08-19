@@ -205,6 +205,16 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   _metalterm_precmd_start() {
     local command_status=$?
     _metalterm_reload_theme
+    # `precmd` survives what takes the zle hooks away — measured, and the same seam
+    # ghostty's integration relies on — so this is where they get put back. It runs before
+    # `line-init` does, so the dock returns on the very next prompt rather than the next
+    # tab. A hook added beside ours by `add-zle-hook-widget` leaves the dispatcher's name
+    # alone, so composing with a plugin does not trip this; only losing or replacing a
+    # widget does.
+    if (( ${_metalterm_line_editor_ready:-0} )); then
+      _metalterm_zle_signature
+      [[ $REPLY == ${_metalterm_zle_installed-} ]] || _metalterm_install_zle_hooks
+    fi
     if (( _metalterm_command_running )); then
       printf '\e]133;D;%d\a' "$command_status"
       _metalterm_command_running=0
@@ -542,17 +552,45 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       _metalterm_bindkey_if_stock '^[OB' history-beginning-search-forward down-line-or-history
     fi
 
+    _metalterm_install_zle_hooks
+  }
+
+  # The three widgets the pinned input rides on, as one string. No fork, no subshell — it
+  # is recomputed on every prompt.
+  _metalterm_zle_signature() {
+    REPLY="${widgets[zle-line-init]-}|${widgets[zle-line-finish]-}|${widgets[zle-line-pre-redraw]-}"
+  }
+
+  # Idempotent, because it runs again whenever something has taken a widget away.
+  #
+  # `source ~/.zshrc` in a live shell is common and does real damage: oh-my-zsh and prezto
+  # both *remove* `zle-line-init` and `zle-line-finish` when their setup runs a second
+  # time. Ghostty's integration documents the same behaviour and gives up on it, which is
+  # a fair trade there — it costs them OSC 133 marks. Here it costs the pinned input,
+  # because `line-init` is what re-establishes the dock after every `OSC 133;A`, and the
+  # terminal drops the edit line on each of those by design. One lost hook and the input
+  # falls back into the grid for the rest of the session, on every command.
+  _metalterm_install_zle_hooks() {
+    zmodload -i zsh/parameter 2>/dev/null
     # Installed after .metaltermrc, so either our history hook updates its private suffix
     # or an autosuggestion plugin updates POSTDISPLAY before the report snapshots it.
     if autoload -Uz add-zle-hook-widget 2>/dev/null \
       && (( $+functions[add-zle-hook-widget] )); then
-      (( _metalterm_owns_suggestion )) \
-        && add-zle-hook-widget line-pre-redraw _metalterm_history_suggest
+      # Delete before adding. Re-installing a hook that is still registered would leave
+      # two copies of it, and every keystroke would be reported twice.
+      if (( _metalterm_owns_suggestion )); then
+        add-zle-hook-widget -d line-pre-redraw _metalterm_history_suggest 2>/dev/null
+        add-zle-hook-widget line-pre-redraw _metalterm_history_suggest
+      fi
+      add-zle-hook-widget -d line-pre-redraw _metalterm_report_buffer 2>/dev/null
       add-zle-hook-widget line-pre-redraw _metalterm_report_buffer
+      add-zle-hook-widget -d line-init _metalterm_report_line_init 2>/dev/null
       add-zle-hook-widget line-init _metalterm_report_line_init
+      add-zle-hook-widget -d line-finish _metalterm_report_done 2>/dev/null
       add-zle-hook-widget line-finish _metalterm_report_done
     else
-      if [[ ${widgets[zle-line-pre-redraw]-} == user:* ]]; then
+      if [[ ${widgets[zle-line-pre-redraw]-} == user:* \
+        && ${widgets[zle-line-pre-redraw]-} != user:_metalterm_zle_line_pre_redraw ]]; then
         typeset -g _metalterm_prev_redraw=${widgets[zle-line-pre-redraw]#user:}
       fi
       _metalterm_zle_line_pre_redraw() {
@@ -563,6 +601,8 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       }
       zle -N zle-line-pre-redraw _metalterm_zle_line_pre_redraw
     fi
+    _metalterm_zle_signature
+    typeset -g _metalterm_zle_installed=$REPLY
   }
 
   # Status capture must run before user hooks; the prompt suffix must run after them.

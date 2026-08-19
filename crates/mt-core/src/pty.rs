@@ -2439,6 +2439,54 @@ mod tests {
 
     /// Every `OSC 7784;buf` report in `raw`, as `(cursor, text, suggestion)`. The text is
     /// escaped on the wire, so its own `;` cannot split a field.
+    /// The pinned input survives a plugin taking the line-editor hooks away.
+    ///
+    /// `source ~/.zshrc` in a live shell is the everyday way this happens: oh-my-zsh and
+    /// prezto both *remove* `zle-line-init` and `zle-line-finish` when their setup runs a
+    /// second time — ghostty's integration documents the same behaviour. That matters more
+    /// here than there, because the terminal drops the edit line on every `OSC 133;A` and
+    /// `line-init`'s report is what puts it back: lose that hook once and the input falls
+    /// into the grid for the rest of the session, on every single command.
+    ///
+    /// `zle -D` is that removal, without needing oh-my-zsh installed to run the test.
+    #[test]
+    fn the_pinned_input_comes_back_after_a_plugin_removes_the_zle_hooks() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let pty = Pty::spawn(size()).expect("could not spawn zsh");
+        pty.write(b"echo METALTERM_DOCK_BEFORE\n").unwrap();
+        let before = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
+        assert!(
+            !buffer_reports(&before).is_empty(),
+            "no buffer reports before the hooks were removed:\n{before:?}"
+        );
+
+        // Exactly what a re-sourced framework does to us.
+        pty.write(
+            b"zle -D zle-line-init zle-line-finish zle-line-pre-redraw 2>/dev/null; echo METALTERM_HOOKS_GONE\n",
+        )
+            .unwrap();
+        let _ = read_until(&pty, "METALTERM_HOOKS_GONE", Duration::from_secs(10));
+
+        // The next prompt has to have healed itself: `precmd` outlives the removal, and it
+        // runs before `line-init` would have. Typing must reach the dock again.
+        pty.write(b"echo METALTERM_DOCK_AFTER").unwrap();
+        let after = read_until(&pty, "METALTERM_DOCK_AFTER", Duration::from_secs(10));
+        let typed: Vec<_> = buffer_reports(&after)
+            .into_iter()
+            .filter(|(_, text, _)| text.contains("METALTERM_DOCK_AFTER"))
+            .collect();
+        assert!(
+            !typed.is_empty(),
+            "the dock never got the typed line back after the hooks were removed:\n{after:?}"
+        );
+    }
+
     fn buffer_reports(raw: &str) -> Vec<(&str, &str, &str)> {
         raw.split("\x1b]7784;buf;")
             .skip(1)
