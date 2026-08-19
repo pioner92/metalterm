@@ -20,7 +20,6 @@ use std::fmt::Write as _;
 
 use mt_core::THEMES;
 
-use crate::elements::catalogue::Element;
 use crate::elements::kit::{Kit, MatchMode, Rect, Role, RowEase, RowStyle, with_alpha};
 use crate::grid::fx;
 use crate::shape::{ShapeInstance, shape_anim};
@@ -83,17 +82,18 @@ pub enum Scope {
     Session,
     Blocks,
     Theme,
-    Element,
+    // `Element` was a scope until 2026-08-19, holding one `show <name>` row per catalogue
+    // primitive. Nothing can place one any more, so the group would have been a header
+    // with nothing under it — which §4 calls worse than a missing one.
     Settings,
 }
 
 impl Scope {
     /// Fixed order, never re-ranked. Only the rows inside a group move (§4).
-    pub const ORDER: [Self; 5] = [
+    pub const ORDER: [Self; 4] = [
         Self::Session,
         Self::Blocks,
         Self::Theme,
-        Self::Element,
         Self::Settings,
     ];
 
@@ -103,7 +103,6 @@ impl Scope {
             Self::Session => "SESSION",
             Self::Blocks => "BLOCKS",
             Self::Theme => "THEME",
-            Self::Element => "ELEMENT",
             Self::Settings => "SETTINGS",
         }
     }
@@ -1373,19 +1372,6 @@ fn catalogue() -> Vec<Command> {
             action: Action::Theme(index),
         });
     }
-
-    // The design: "`ELEMENT · …` entries expose every primitive the elements spec names,
-    // which is how the catalogue stays reachable without the `ui` command."
-    for element in Element::ALL {
-        out.push(Command {
-            id: "element",
-            scope: Scope::Element,
-            title: format!("show {}", element.name()),
-            binding: None,
-            destructive: false,
-            action: Action::Element(element.id()),
-        });
-    }
     out
 }
 
@@ -1443,8 +1429,11 @@ fn parse_recency(text: &str, commands: &[Command]) -> (Vec<f32>, Vec<f64>) {
             },
             None => (head, last as f32, 0.0),
         };
-        // Elements and themes share an id space with their titles, so the title is the
-        // key for those; `id` is the key for everything with a stable dotted one.
+        // `id` is the key everything is written under. A **title** is still accepted as
+        // one, and only for reading: a file from a build that still had the catalogue
+        // filed its 31 element rows under their titles, and dropping those lines silently
+        // is what this branch exists to prevent. No surviving command can collide — theme
+        // ids are single bare words, every other id is dotted, and no title is one word.
         for (index, command) in commands.iter().enumerate() {
             if command.id == key || command.title == key {
                 recency[index] = value;
@@ -1467,12 +1456,12 @@ fn format_recency(commands: &[Command], recency: &[f32], used_at: &[f64]) -> Str
         if *value < 0.01 && *at <= 0.0 {
             continue;
         }
-        let key = if command.id == "element" {
-            &command.title
-        } else {
-            command.id
-        };
-        let _ = writeln!(text, "{key} {value:.3} {at:.3}");
+        // Every id is unique now — dotted for most, a bare theme key for the 22 palettes.
+        // `element` was the exception, one id shared across 31 rows, so those filed under
+        // their titles instead; it went with the catalogue on 2026-08-19. `parse_recency`
+        // still accepts a title as a key, which is what lets a file written by that build
+        // load rather than having those lines dropped.
+        let _ = writeln!(text, "{} {value:.3} {at:.3}", command.id);
     }
     text
 }
@@ -1498,16 +1487,27 @@ mod tests {
     /// `draw_list` drops any line that would straddle the panel's bottom edge, so a
     /// selection that walks past it stops being drawn at all — no band, no row — while
     /// `⏎` goes on running whatever is selected. Only the upward half of the follow
-    /// existed, and the list is longer than the panel for the empty query, which is how
-    /// the palette opens.
+    /// existed.
+    ///
+    /// Driven by a query rather than by the empty list. Until 2026-08-19 the group
+    /// listing alone overflowed the panel, because the catalogue's own group was a fifth
+    /// one; four groups of three fit it with 11 pt to spare.
+    ///
+    /// `use` matches 26 rows across **three** groups — the 22 themes, three block commands
+    /// whose titles carry u·s·e as a subsequence, and `toggle cursor easing`. Three is not
+    /// *more* than `BROAD_GROUP_COUNT`, so §4's three-per-group cap does not apply and the
+    /// full set is listed. That is a boundary: a fourth matching scope would re-apply the
+    /// cap and collapse this to 12 rows — which is what the guard below is for, so the
+    /// test says so rather than quietly passing on a short list.
     #[test]
     fn the_list_follows_the_selection_downwards() {
         let mut palette = Palette::in_memory();
+        type_query(&mut palette, "use");
         let window =
             (PANEL_MAX_H_PT - QUERY_H_PT - LIST_PAD_TOP_PT - LIST_PAD_BOTTOM_PT).max(ROW_H_PT);
         assert!(
             palette.content_pt() > PANEL_MAX_H_PT,
-            "the catalogue no longer overflows the panel; this test has nothing to check"
+            "the list no longer overflows the panel; this test has nothing to check"
         );
 
         for _ in 0..palette.lines.len() {
@@ -2260,34 +2260,40 @@ mod tests {
         );
     }
 
-    /// The loader read `key value` with `split_once(' ')`, and an `ELEMENT` key *is* a
-    /// title — 2–4 words (§8) — so every element row was dropped on load.
+    /// Both counters survive a write and a read.
+    ///
+    /// This used to run on an element row, because those filed their history under a
+    /// *title* — 2–4 words (§8) — and the loader's `split_once(' ')` dropped every one of
+    /// them. No command writes a multi-word key any more; the read half of that hazard is
+    /// still live and is covered by the test below.
     #[test]
-    fn a_multi_word_key_survives_a_round_trip() {
+    fn both_counters_survive_a_round_trip() {
         let commands = catalogue();
-        let element = commands
+        let theme = commands
             .iter()
-            .position(|c| c.id == "element" && c.title.contains(' '))
-            .expect("a multi-word element title");
+            .position(|c| c.title.starts_with("use "))
+            .expect("a theme command");
         let mut recency = vec![0.0; commands.len()];
         let mut used_at = vec![0.0; commands.len()];
-        recency[element] = 0.93;
-        used_at[element] = 1_786_500_000.5;
+        recency[theme] = 0.93;
+        used_at[theme] = 1_786_500_000.5;
 
         let text = format_recency(&commands, &recency, &used_at);
         let (read_recency, read_used_at) = parse_recency(&text, &commands);
         assert!(
-            (read_recency[element] - 0.93).abs() < 0.001,
+            (read_recency[theme] - 0.93).abs() < 0.001,
             "the counter was dropped: {text:?}"
         );
         assert!(
-            (read_used_at[element] - 1_786_500_000.5).abs() < 0.001,
+            (read_used_at[theme] - 1_786_500_000.5).abs() < 0.001,
             "the timestamp was dropped: {text:?}"
         );
     }
 
-    /// A file written before `used_at` existed still loads — including the element lines
-    /// the old loader wrote correctly and then could never read back.
+    /// A file written before `used_at` existed still loads — including a line keyed by a
+    /// **title with a space in it**, which is what the old element rows wrote and what the
+    /// `rsplit_once(' ')` reader has to keep handling. A theme's title is the multi-word
+    /// key that outlived them.
     #[test]
     fn a_two_field_file_from_an_older_build_still_loads() {
         let commands = catalogue();
@@ -2295,17 +2301,17 @@ mod tests {
             .iter()
             .position(|c| c.id == "session.find")
             .expect("session.find");
-        let element = commands
+        let spaced = commands
             .iter()
-            .position(|c| c.id == "element" && c.title.contains(' '))
-            .expect("a multi-word element title");
-        let text = format!("session.find 0.500\n{} 0.250\n", commands[element].title);
+            .position(|c| c.title.starts_with("use "))
+            .expect("a multi-word title");
+        let text = format!("session.find 0.500\n{} 0.250\n", commands[spaced].title);
 
         let (recency, used_at) = parse_recency(&text, &commands);
         assert!((recency[dotted] - 0.5).abs() < 0.001, "a dotted id was dropped");
         assert!(
-            (recency[element] - 0.25).abs() < 0.001,
-            "an old element line has to be recovered, not dropped again"
+            (recency[spaced] - 0.25).abs() < 0.001,
+            "a line keyed by a spaced title has to be recovered, not dropped"
         );
         assert_eq!(used_at[dotted], 0.0, "an old line means `never run`");
     }

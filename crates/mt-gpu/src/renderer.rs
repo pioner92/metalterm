@@ -32,10 +32,7 @@ use crate::counters::GpuTimer;
 use crate::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms, InputDecayGate};
 use crate::detect;
 use crate::dirty::{SlotDirty, SlotWork};
-use crate::elements::catalogue::{self, Element};
-use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Rect, Role, UiFaces};
-use crate::elements::place::{Placed, visible_objects};
-use crate::elements::samples::draw_sample;
+use crate::elements::kit::{DrawList, Kit, MatchMode, Metrics, Role, UiFaces};
 use crate::gpu::GpuError;
 #[allow(unused_imports)]
 use crate::grid::DEFAULT_INTENSITY;
@@ -1069,10 +1066,8 @@ pub struct Renderer {
     /// `clear` keeps capacity, so a rebuild allocates nothing.
     elements: DrawList,
     /// Where each visible object draws. Scratch, reused.
-    placed: Vec<Placed>,
     /// Which element each placed object is, resolved out of the model before the atlas is
     /// borrowed. Scratch, reused.
-    element_kinds: Vec<(Element, Rect)>,
     /// The whole-buffer search, run a slice of lines per frame. `None` whenever there is
     /// no query, which is what makes an idle terminal cost nothing here: no scan, no
     /// rebuild, no upload, and the overlay's generation untouched.
@@ -1602,8 +1597,6 @@ impl Renderer {
             overlay_generation: 0,
             ui_faces: UiFaces::default(),
             elements: DrawList::default(),
-            placed: Vec::new(),
-            element_kinds: Vec::new(),
             scan: None,
             matches_in_view: Vec::new(),
             current_in_view: None,
@@ -1843,11 +1836,6 @@ impl Renderer {
                     mt_core::Field::Theme,
                     mt_core::Value::Text(theme.key.to_string()),
                 );
-            }
-            Action::Element(id) => {
-                if let Some(element) = Element::from_id(id) {
-                    self.show_element(element.name(), now);
-                }
             }
             Action::Find(what) => self.apply_find(what, now),
             Action::ClosePalette => self.overlay.close(),
@@ -2788,9 +2776,6 @@ impl Renderer {
                 // The file was read in `new`, before there was a child to give half of it
                 // to. Everything that lives in the model has to be handed over now.
                 self.adopt_session_settings();
-                // `MT_ELEMENT` places one output element at startup, so the whole
-                // transport can be exercised headlessly — the same reason `MT_INPUT`
-                // exists. Unknown names are reported rather than ignored.
                 // `MT_SEARCH` arms the find bar at startup, the same bring-up path as
                 // `MT_INPUT`: the highlight is geometry under the glyphs and a recolour
                 // of the matched cells, and neither is reachable from a headless run
@@ -2798,11 +2783,6 @@ impl Renderer {
                 // set before the text it will match exists.
                 if let Ok(query) = std::env::var("MT_SEARCH") {
                     self.set_search_query(&query, 0.0);
-                }
-                if let Ok(name) = std::env::var("MT_ELEMENT")
-                    && !self.show_element(&name, 0.0)
-                {
-                    eprintln!("metalterm: no output element named `{name}`");
                 }
                 // The design's substitution allow-list, until there is a config surface for
                 // it. Gating by program name is the spec's other route and is not open to
@@ -2885,33 +2865,6 @@ impl Renderer {
 
     /// Sends bytes to the child. Called straight from the key handler, never coalesced
     /// into the frame loop, which is where the design spends its latency budget.
-    /// Places an output element in the buffer by name, as `ui <name>` will.
-    ///
-    /// Returns false for a name the catalogue does not have, so a caller can say so
-    /// rather than silently doing nothing.
-    ///
-    /// D4's internal transport: the rows are written into the terminal model, not out to
-    /// the pty. `Session::place_element` states the consequence.
-    pub fn show_element(&mut self, name: &str, now: f64) -> bool {
-        let Some(element) = Element::from_name(name) else {
-            return false;
-        };
-        let Some(session) = &mut self.session else {
-            return false;
-        };
-        session.place_element(element.id(), catalogue::ROWS, self.clock.time_ms());
-        self.grid_dirty = true;
-        self.mark_dirty();
-        self.pacer.note_activity(now);
-        true
-    }
-
-    /// Every element name, in the catalogue's order — what `ui` with no argument lists
-    /// and what the palette builds its actions from.
-    pub fn element_names() -> impl Iterator<Item = (&'static str, &'static str)> {
-        Element::ALL.iter().map(|e| (e.name(), e.group()))
-    }
-
     pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) -> bool {
         if bytes.is_empty() {
             return true;
@@ -4616,59 +4569,14 @@ impl Renderer {
         self.slot_dirty.mark_rows(rows, self.layout.rows);
     }
 
-    /// Rebuilds the inline objects' geometry for the rows as they now stand.
+    /// Rebuilds the element draw list for the rows as they now stand.
     ///
-    /// Only called when the rows have actually moved — an idle frame does not touch
-    /// this, and a session that never places an element pays one `is_empty`.
+    /// Only the detections put anything in it now — meters always, spinners when the row
+    /// allows them. Until 2026-08-19 this also walked the session's inline objects and
+    /// drew a catalogue sample for each; nothing can place one any more.
     fn rebuild_elements(&mut self) {
         self.elements.clear();
         self.draw_frames();
-        let Some(session) = &self.session else {
-            return;
-        };
-        if session.objects().is_empty() {
-            return;
-        }
-
-        let objects = session.objects();
-        visible_objects(
-            &self.rows,
-            self.layout.cell_h,
-            self.layout.viewport[0],
-            |index| objects.get(index).map_or(0, |object| object.rows),
-            &mut self.placed,
-        );
-        if self.placed.is_empty() {
-            return;
-        }
-
-        // The table is read before the atlas is borrowed: `Kit` wants `&mut Atlas`, and
-        // the session's borrow would still be live otherwise. Into a kept buffer, not a
-        // fresh `Vec` — this runs on every rebuild, and the comment above promises a
-        // rebuild allocates nothing.
-        let mut wanted = std::mem::take(&mut self.placed);
-        let mut kinds = std::mem::take(&mut self.element_kinds);
-        kinds.clear();
-        kinds.extend(wanted.iter().filter_map(|placed| {
-            let object = session.objects().get(placed.index)?;
-            Element::from_id(object.kind).map(|element| (element, placed.rect))
-        }));
-
-        let atlas = Rc::clone(&self.atlas_handle.atlas);
-        let mut atlas = atlas.borrow_mut();
-        let m = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h);
-        let mut list = std::mem::take(&mut self.elements);
-        {
-            let mut kit = Kit::new(&mut atlas, &mut self.ui_faces, &mut list, &self.theme, m);
-            for &(element, rect) in &kinds {
-                draw_sample(&mut kit, rect, element, 0.0);
-            }
-        }
-        self.elements = list;
-        kinds.clear();
-        self.element_kinds = kinds;
-        wanted.clear();
-        self.placed = wanted;
     }
 
     /// Whether `self.rows` was built under a different answer than the one that holds now.
@@ -4704,7 +4612,7 @@ impl Renderer {
         }
         self.rows = rows;
         self.applied_anchor_shift = self.feed_anchor_shift();
-        // The objects' boxes are anchored to row positions, so they follow the rows.
+        // The detections are anchored to row positions, so they follow the rows.
         self.rebuild_elements();
         self.rebuild_overlays();
         // The input dock's content (the typed command, which row is even live) is
@@ -6327,8 +6235,9 @@ impl Renderer {
     }
 
     /// The auto-hiding scroll rail — "Scroll Indicator.dc.html" 12a, the picked
-    /// direction over `elements::scroll`'s gutter+track+marks: a 3 pt hairline thumb,
-    /// nothing else, visible only while [`crate::rail::Rail`]'s fade says so.
+    /// direction over the removed `scroll` catalogue entry's gutter+track+marks: a 3 pt
+    /// hairline thumb, nothing else, visible only while [`crate::rail::Rail`]'s fade
+    /// says so.
     ///
     /// Position and length are read fresh every call and never eased — the design note
     /// is explicit ("never animate the thumb's length"); only `rail.opacity()` is.
