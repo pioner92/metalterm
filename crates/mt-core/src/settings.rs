@@ -105,7 +105,6 @@ pub enum Field {
     Duration,
     ReduceMotion,
     Intensity,
-    DecayFx,
     FontSize,
     FontFamily,
     UiZoom,
@@ -188,7 +187,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 30] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -207,7 +206,6 @@ impl Field {
         Self::Duration,
         Self::ReduceMotion,
         Self::Intensity,
-        Self::DecayFx,
         Self::FontSize,
         // After the size, by §3.1's own rule: the size is nudged, the family is chosen
         // once. Reading the rule the other way — the family is the more *important* of
@@ -251,7 +249,6 @@ impl Field {
             Self::Duration => ("motion", "duration"),
             Self::ReduceMotion => ("motion", "reduce_motion"),
             Self::Intensity => ("motion", "intensity"),
-            Self::DecayFx => ("motion", "decay"),
             Self::FontSize => ("typography", "font_size"),
             Self::FontFamily => ("typography", "family"),
             Self::UiZoom => ("appearance", "ui_scale"),
@@ -304,8 +301,7 @@ impl Field {
             | Self::DecayMode
             | Self::Duration
             | Self::ReduceMotion
-            | Self::Intensity
-            | Self::DecayFx => Section::Motion,
+            | Self::Intensity => Section::Motion,
             // §3.1: cursor blink is Typography, not Motion — it is a glyph property, and
             // turning Motion off must never take the caret away.
             Self::FontSize | Self::FontFamily | Self::CursorShape | Self::CursorBlink => {
@@ -403,7 +399,6 @@ impl Field {
             // under §9's own 260.
             Self::Duration => Value::Int(240),
             Self::Intensity => Value::Float(1.0),
-            Self::DecayFx => Value::Bool(true),
             // **The size decides the atlas cost of the same text by 3×, and 14.0 is on the
             // expensive side of that cliff.** The cell is `pt × 1.2` device pixels on a 2×
             // backing, so only the sizes where that lands on a whole pixel ask
@@ -499,7 +494,6 @@ impl Field {
             Self::Duration => "Speed",
             Self::ReduceMotion => "Reduce motion",
             Self::Intensity => "Intensity",
-            Self::DecayFx => "Decay",
             Self::FontSize => "Text size",
             Self::FontFamily => "Font",
             Self::UiZoom => "UI scale",
@@ -545,7 +539,6 @@ impl Field {
             Self::Duration => "multiplier on every duration",
             Self::ReduceMotion => "follow the system setting",
             Self::Intensity => "global effect multiplier",
-            Self::DecayFx => "glyph breakup on delete",
             Self::FontSize => "terminal glyphs \u{b7} 10\u{2013}20 pt",
             // What it affects, not what the control does (§5). The fallback is deliberately
             // not advertised here: a name this machine does not have resolves to the design
@@ -725,8 +718,32 @@ impl Settings {
             stamp,
             invalid: Vec::new(),
         };
+        settings.migrate();
         settings.revalidate();
         settings
+    }
+
+    /// Carries a config written by an older build forward, in memory.
+    ///
+    /// **`motion.decay`, the `Decay` toggle, until 2026-08-19.** It defaulted to `true` and
+    /// took a `Control::Toggle`, so the only way a file holds `false` is that someone
+    /// turned the effect off on purpose. The switch is the Erase row's own `off` chip now,
+    /// and an unknown key is preserved and read by nothing — so without this, that user
+    /// gets glyph breakup back on the next launch and a line in their file that still says
+    /// otherwise. The old toggle beat the mode, so `false` becomes `off` whatever
+    /// `delete_mode` says.
+    ///
+    /// In memory and not written back: a build must not rewrite the user's file merely by
+    /// starting. That makes it idempotent — it runs on every load, and on the first `set`
+    /// the document saved is the one this already fixed, so the stale key leaves on its
+    /// own the first time anything is changed.
+    fn migrate(&mut self) {
+        if let Some(raw) = self.document.get("motion", "decay") {
+            if raw.trim() == "false" {
+                self.document.set("motion", "delete_mode", "\"off\"");
+            }
+            self.document.remove("motion", "decay");
+        }
     }
 
     /// The value of `field`: the file's if it holds a usable one, otherwise §8's default.
@@ -855,6 +872,7 @@ impl Settings {
             return false;
         };
         self.document = Document::parse(&text);
+        self.migrate();
         self.revalidate();
         true
     }
@@ -900,7 +918,6 @@ pub fn control_of(field: Field) -> Control {
         Field::Grain | Field::Sheen => Control::Slider,
         Field::CommandGutter
         | Field::BlockDepth
-        | Field::DecayFx
         | Field::CursorBlink
         | Field::WindowCloseOnExit
         | Field::SubstituteProgress
@@ -997,8 +1014,16 @@ pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
         // on every Backspace". The six are still parsed and still in the shader, but this
         // build has no line-scale removal pass to trigger them — they are reserved for
         // §3's, not hidden behind another row.
+        //
+        // `off` is the first chip, §4's rule for a mode row, and it is where the separate
+        // `Decay` toggle went on 2026-08-19: one row said *whether* the effect runs and
+        // another said *which* one, which is two controls for one decision and a state
+        // (`off` plus a named mode) that the row could not show. It replaced `auto` rather
+        // than lengthening the run — `Decay::Auto` is still the enum's default and still
+        // what a grid-scale mode resolves to for a one-glyph deletion, so a file naming it
+        // by hand keeps working; it is off the row, not out of the build.
         Field::DecayMode => vec![
-            text("auto"),
+            text("off"),
             text("iris"),
             text("undertow"),
             text("echo"),
@@ -1494,6 +1519,58 @@ favourite = \"a value this build has never heard of\"
         assert!(
             gutter > out.find("[appearance]").unwrap() && gutter < out.find("[mine]").unwrap(),
             "the key landed outside its table: {out}"
+        );
+    }
+
+    /// A config that turned the old `Decay` toggle off still has decay off.
+    ///
+    /// The `true` half is the control: without it, a migration that fired unconditionally
+    /// would pass the `false` half and look exactly like a working one. The third case is
+    /// the one that makes it a migration rather than a rename — the old toggle beat the
+    /// mode, so `decay = false` alongside a named `delete_mode` still reads as `off`.
+    #[test]
+    fn the_old_decay_toggle_becomes_the_erase_rows_off_chip() {
+        let migrated = |text: &str| {
+            let mut settings = Settings {
+                document: Document::parse(text),
+                path: None,
+                stamp: None,
+                invalid: Vec::new(),
+            };
+            settings.migrate();
+            settings
+        };
+
+        let off = migrated("[motion]\ndecay = false\n");
+        assert_eq!(
+            off.get(Field::DecayMode),
+            Value::Text(String::from("off")),
+            "a config with the effect switched off got it switched back on"
+        );
+
+        let on = migrated("[motion]\ndecay = true\n");
+        assert_eq!(
+            on.get(Field::DecayMode),
+            Field::DecayMode.default_value(),
+            "a config that never switched it off had its mode overwritten"
+        );
+
+        let beats_the_mode = migrated("[motion]\ndecay = false\ndelete_mode = \"iris\"\n");
+        assert_eq!(
+            beats_the_mode.get(Field::DecayMode),
+            Value::Text(String::from("off")),
+            "the old toggle beat the mode, and the migration has to keep beating it"
+        );
+
+        // Idempotent: it runs on every load and on every reload, and a second pass over
+        // its own output must not move anything.
+        let mut twice = migrated("[motion]\ndecay = false\n");
+        let once = twice.document.to_string();
+        twice.migrate();
+        assert_eq!(twice.document.to_string(), once);
+        assert!(
+            !once.contains("decay ="),
+            "the dead key is still in the document: {once}"
         );
     }
 

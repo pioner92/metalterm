@@ -105,7 +105,17 @@ variant!(CursorMotion, Ease, {
 });
 
 // `Auto` is resolved per deletion before it reaches
-// the shader: a single Backspace uses Iris, key repeat within 170 ms uses Echo.
+// the shader: a single Backspace uses Iris, key repeat within 170 ms uses Echo. It stays
+// the enum's default and the fallback `for_one_glyph` returns, but the Erase row stopped
+// offering it as a chip on 2026-08-19 — the row's first chip is `off` now, which is where
+// the separate `Decay` toggle went.
+//
+// `Off` is last rather than first, unlike every other variant list here: declaration order
+// is the wire format the shader switches on, and moving `Auto` off 0 would repoint every
+// mode already in a settings file. Nothing hands its code to the shader, and the thing
+// that guarantees that is `Renderer::decay_enabled`, which tests the *mode* and not only
+// `fx::DECAY` — the flag alone is not enough, because the command palette can flip it
+// behind the row's back.
 variant!(Decay, Auto, {
     "auto" => Auto,
     "iris" => Iris,
@@ -122,6 +132,7 @@ variant!(Decay, Auto, {
     "shatter" => Shatter,
     "collapse" => Collapse,
     "gravity" => Gravity,
+    "off" => Off,
 });
 
 impl Decay {
@@ -167,6 +178,11 @@ impl Decay {
     /// whatever the file says.
     #[must_use]
     pub const fn for_one_glyph(self) -> Self {
+        // `Off` removes nothing at either scale, so it is not "a mode that cannot do this
+        // one" — resolving it to the default would turn the row's own off switch back on.
+        if matches!(self, Self::Off) {
+            return Self::Off;
+        }
         if self.is_character_scale() {
             self
         } else {
@@ -190,6 +206,8 @@ impl Decay {
             Self::Shatter => 0.760,
             Self::Collapse => 0.420,
             Self::Gravity => 0.760,
+            // Nothing is spawned, so nothing has a lifetime to keep the pacer awake for.
+            Self::Off => 0.0,
         }
     }
 
@@ -250,18 +268,31 @@ mod decay_scale_tests {
         }
     }
 
-    /// And the Erase row offers exactly those — a chip the input path would silently
-    /// refuse is worse than no chip.
+    /// And the Erase row offers exactly those, plus its own `off` — a chip the input path
+    /// would silently refuse is worse than no chip.
     #[test]
     fn the_erase_row_lists_only_what_a_backspace_can_run() {
+        let mut off_chips = 0;
         for (_, value) in mt_core::settings::choices(mt_core::Field::DecayMode) {
             let chip = value.as_text().expect("a chip that is not text");
             let mode = Decay::parse(chip);
+            if mode == Decay::Off {
+                // The row's switch, not a mode: it runs no burst at all, which is a thing
+                // a Backspace can do and the one state the old `Decay` toggle used to hold.
+                off_chips += 1;
+                assert_eq!(
+                    mode.for_one_glyph(),
+                    Decay::Off,
+                    "`off` resolved back into a mode, so the row cannot turn the effect off"
+                );
+                continue;
+            }
             assert!(
                 mode.is_character_scale(),
                 "the Erase row offers {chip}, which no Backspace can run"
             );
         }
+        assert_eq!(off_chips, 1, "the Erase row is the only place decay is switched off");
     }
 }
 

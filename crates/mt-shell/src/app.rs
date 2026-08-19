@@ -193,6 +193,16 @@ pub(crate) fn context() -> Option<Rc<GpuContext>> {
     })
 }
 
+/// The shared GPU context **only if something has already built it**.
+///
+/// For a reader that wants to report on the context rather than draw with one:
+/// `THIS MACHINE`'s rows would otherwise create a device, a queue, a shader library and
+/// every pipeline as a side effect of opening the settings window on a build where
+/// nothing else had.
+pub(crate) fn context_if_built() -> Option<Rc<GpuContext>> {
+    CONTEXT.with_borrow(|slot| slot.as_ref().map(Rc::clone))
+}
+
 /// Runs the application. Returns only when the user quits.
 pub fn run() {
     // First thing, before any window exists: a failure during start-up is exactly the one

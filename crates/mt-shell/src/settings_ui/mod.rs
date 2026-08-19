@@ -10,6 +10,7 @@ pub(crate) mod cards;
 pub(crate) mod chrome;
 pub(crate) mod document;
 mod edit;
+pub(crate) mod machine;
 pub(crate) mod palette;
 pub(crate) mod row;
 pub(crate) mod screen;
@@ -532,6 +533,86 @@ mod tests {
                     sc(LABEL_COL_W)
                 );
             }
+        }
+    }
+
+    /// Every `Fact` has exactly one row, and every `THIS MACHINE` row has a `Fact`.
+    ///
+    /// The analogue of `every_field_appears_once` for the group that is not made of
+    /// fields. A variant with no row is the same failure in a different enum: it exists,
+    /// it reports something true, and nothing ever draws it.
+    #[test]
+    fn every_machine_fact_appears_once() {
+        let mut seen = Vec::new();
+        for tab in screen::TABS {
+            for group in tab.groups {
+                for row in group.rows {
+                    if let screen::Row::Machine(fact) = row {
+                        assert!(!seen.contains(fact), "{fact:?} has more than one row");
+                        seen.push(*fact);
+                    }
+                }
+            }
+        }
+        for fact in machine::Fact::ALL {
+            assert!(seen.contains(fact), "{fact:?} has no row in `TABS`");
+        }
+        assert_eq!(seen.len(), machine::Fact::ALL.len());
+    }
+
+    /// A machine row's label and note share the 216 pt column with every other row's.
+    ///
+    /// `Fact::note` is a function of the variant alone precisely so this can be measured
+    /// without a Metal device — the value cannot be, which is what the test below is for.
+    #[test]
+    fn no_machine_label_overflows_the_label_column() {
+        let label_font = palette::fonts::body(palette::fonts::LABEL_PT);
+        let sub_font = palette::fonts::body(palette::fonts::SUBLABEL_PT);
+        let colour = palette::swatch_colour(0xffff_ffff);
+        for fact in machine::Fact::ALL {
+            for (text, font) in [(fact.label(), &label_font), (fact.note(), &sub_font)] {
+                if text.is_empty() {
+                    continue;
+                }
+                let width = text_width(text, font, &colour);
+                assert!(
+                    width <= sc(LABEL_COL_W),
+                    "{fact:?} draws {text:?} at {width:.0} pt in a {:.0} pt column, so it \
+                     is cropped",
+                    sc(LABEL_COL_W)
+                );
+            }
+        }
+    }
+
+    /// The values `machine.rs` can format fit the width the design reserved for them.
+    ///
+    /// Measured against literals rather than against `Fact::value`, which needs a Metal
+    /// device and would report `—` under `cargo test`. The strings are this module's own
+    /// formats at their longest plausible arguments — a four-digit residency with a dozen
+    /// atlases open — plus the widest GPU name Apple currently ships, since that one is
+    /// not ours to choose.
+    ///
+    /// `STUB_W` is a floor, not a limit: `control_width` grows the box to the widest
+    /// value in the group and only the window's own edge crops it. What this guards is
+    /// the design's layout — a value past the reserved width pushes the group's right
+    /// edge out past every other control on the tab.
+    #[test]
+    fn a_machine_value_fits_the_designs_column() {
+        let font = palette::fonts::body(palette::fonts::VALUE_PT);
+        let colour = palette::swatch_colour(0xffff_ffff);
+        for value in [
+            "Apple M2 Ultra",
+            "Metal 4 \u{00b7} discrete memory",
+            "1024 MB \u{00b7} 12 sizes cached",
+        ] {
+            let width = text_width(value, &font, &colour);
+            assert!(
+                width <= sc(STUB_W),
+                "{value:?} is {width:.0} pt wide against the {:.0} pt the design reserves, \
+                 so `THIS MACHINE` pushes its right edge past the rest of the tab",
+                sc(STUB_W)
+            );
         }
     }
 

@@ -15,6 +15,8 @@
 
 use mt_core::settings::Field;
 
+use super::machine::Fact;
+
 /// A control the design draws that no `Field` backs yet.
 #[derive(Debug, Clone, Copy)]
 pub enum Stub {
@@ -31,13 +33,19 @@ pub enum Stub {
     // control nothing could ever ask for.
     /// A recorded shortcut, drawn as a keycap.
     Keycap(&'static str),
-    /// Read-only: `THIS MACHINE`'s four lines.
-    Info(&'static str),
+    // `Info(&'static str)` — `THIS MACHINE`'s four lines — was here until 2026-08-19.
+    // Those four rows are `Row::Machine` now and read the device, the shared
+    // `GpuContext` and the last published frame as they draw. Same rule as `Slider` and
+    // `Dropdown` above: an unconstructed variant is dead code, and `draw_stub` had an arm
+    // drawing a value nothing could ever ask for.
 }
 
 pub enum Row {
     /// A real setting. Its label, sub-label and control all come from `mt-core`.
     Wired(Field),
+    /// A read-only fact about this machine, read at draw time. Not a setting, so not a
+    /// `Field` — see [`machine`](super::machine).
+    Machine(Fact),
     /// In the design, not in the build.
     Stubbed {
         label: &'static str,
@@ -426,14 +434,14 @@ pub static TABS: &[Tab] = &[
                 "THIS MACHINE",
                 "",
                 &[
-                    Row::stub("GPU", "", Stub::Info("Apple M3 Pro \u{00b7} 18-core")),
-                    Row::stub("Backend", "", Stub::Info("Metal 3 \u{00b7} unified memory")),
-                    Row::stub("Frame budget", "", Stub::Info("1.8 ms of 8.3 ms")),
-                    Row::stub(
-                        "Atlas residency",
-                        "",
-                        Stub::Info("31 MB \u{00b7} 2 sizes cached"),
-                    ),
+                    Row::Machine(Fact::Gpu),
+                    Row::Machine(Fact::Backend),
+                    // The design's `Frame budget` row is deliberately absent. A frame time
+                    // is only current if something measures it every frame, and that is a
+                    // cost every terminal pays for as long as it runs, whether or not this
+                    // window is even open. The `Hud` still has the number for anyone
+                    // debugging — it is not worth a standing tax to put it on a row.
+                    Row::Machine(Fact::AtlasResidency),
                 ],
             ),
         ],
@@ -445,7 +453,11 @@ pub static TABS: &[Tab] = &[
             "settings this build has and the handoff has no row for",
             &[
                 Row::Wired(Field::Intensity),
-                Row::Wired(Field::DecayFx),
+                // `Decay` was here until 2026-08-19. Whether the effect runs is the Erase
+                // row's own `off` chip now, on the Motion tab beside the mode it turns
+                // off — two rows for one decision could sit in states the design has no
+                // way to draw (`off` and `shatter` at once), and the switch belongs where
+                // the thing it switches is.
                 // The design draws no close-on-exit row anywhere, and this is the tab for
                 // exactly that. Wired 2026-08-18 (`R9e-03`); `Section::Shell` for
                 // `reset_section`'s purposes, because it is a property of a session
@@ -653,7 +665,7 @@ mod tests {
             .iter()
             .filter_map(|row| match row {
                 Row::Wired(field) => Some(*field),
-                Row::Stubbed { .. } => None,
+                Row::Machine(_) | Row::Stubbed { .. } => None,
             })
             .collect();
         assert_eq!(fields, vec![Field::Grain, Field::Sheen]);

@@ -2064,16 +2064,6 @@ impl Renderer {
                     &mut self.flags_mask,
                 );
             }
-            Field::DecayFx => {
-                let enabled = value.as_bool().unwrap_or(true);
-                flag(fx::DECAY, enabled, &mut self.flags_mask);
-                if !enabled {
-                    // A disabled effect must not reappear halfway through an old burst
-                    // if the toggle is switched back on before its prior lifetime ends.
-                    self.decay.clear();
-                    self.input_decay.clear();
-                }
-            }
             // The six variant rows. `chip` is the row's own default when the file holds
             // a chip this build does not know.
             Field::BlockFold => {
@@ -2090,9 +2080,19 @@ impl Renderer {
             Field::CursorMotion => {
                 self.motion.cursor = variants::CursorMotion::parse(chip(value));
             }
+            // The row is both switch and mode since 2026-08-19: `off` is a chip here
+            // rather than a `Decay` toggle of its own. Both pools are emptied either way —
+            // a mode change must not leave half a burst running in the previous one, and a
+            // switch-off must not let an old burst finish after the user said stop.
             Field::DecayMode => {
                 self.motion.decay = variants::Decay::parse(chip(value));
+                flag(
+                    fx::DECAY,
+                    self.motion.decay != variants::Decay::Off,
+                    &mut self.flags_mask,
+                );
                 self.decay.clear();
+                self.input_decay.clear();
             }
             Field::Duration => {
                 self.motion.scale = variants::duration_scale(value.as_int().unwrap_or(260));
@@ -4529,7 +4529,7 @@ impl Renderer {
         // visible deletion to each recent physical Backspace/Forward Delete key.
         let allowed_deletions = self.input_decay.take(now, deletions.len());
         deletions.truncate(allowed_deletions);
-        if self.flags_mask & fx::DECAY != 0 && self.motion_enabled && !deletions.is_empty() {
+        if self.decay_enabled() && !deletions.is_empty() {
             self.spawn_decay(now, &deletions);
         }
         deletions.clear();
@@ -7292,6 +7292,20 @@ impl Renderer {
         });
     }
 
+    /// Whether a deletion may spawn anything at all.
+    ///
+    /// Three conditions, not two. The `Off` chip is the third and it is not redundant with
+    /// the flag: `settings.fx.decay` on the command palette flips `fx::DECAY` directly
+    /// (`toggle_effect`), so `off` on the Erase row and the flag set is a reachable state,
+    /// and without this a `Decay::Off` burst would be spawned — one particle carrying a
+    /// mode code `decay.metal` has no case for. It draws nothing today only because its
+    /// lifetime is zero and the shader rejects it before the switch.
+    fn decay_enabled(&self) -> bool {
+        self.motion_enabled
+            && self.flags_mask & fx::DECAY != 0
+            && self.motion.decay != variants::Decay::Off
+    }
+
     /// True while any particle is still alive, so the pass can be skipped entirely
     /// once the last one has faded.
     fn decay_live(&self, now: f64) -> bool {
@@ -7432,7 +7446,7 @@ impl Renderer {
         if self.dock_removed.is_empty() {
             return;
         }
-        if self.flags_mask & fx::DECAY == 0 || !self.motion_enabled {
+        if !self.decay_enabled() {
             self.dock_removed.clear();
             return;
         }
@@ -14042,6 +14056,68 @@ line {line}"));
     /// A round trip through `Settings` would prove nothing: the failure mode this row
     /// exists to avoid is a setting that persists and changes nothing.
     ///
+    /// The Erase row is the switch as well as the mode: its `off` chip is what used to be
+    /// the `Decay` toggle.
+    ///
+    /// `shatter` is the control. A `flags_mask` stuck with `fx::DECAY` clear would pass the
+    /// `off` half on its own and look exactly like a working chip — and the unknown-chip
+    /// case is here for the opposite failure: §7 resolves a value this build does not know
+    /// to the row's own default, so a typo in the file must leave decay *on*, never off.
+    #[test]
+    fn the_erase_rows_off_chip_is_what_switches_decay_off() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        let mode = |renderer: &mut Renderer, chip: &str| {
+            renderer.apply_setting(
+                mt_core::Field::DecayMode,
+                &mt_core::Value::Text(String::from(chip)),
+            );
+        };
+
+        mode(&mut renderer, "shatter");
+        assert_eq!(renderer.motion.decay, variants::Decay::Shatter);
+        assert!(
+            renderer.flags_mask & fx::DECAY != 0,
+            "a named mode left the effect switched off"
+        );
+
+        mode(&mut renderer, "off");
+        assert_eq!(renderer.motion.decay, variants::Decay::Off);
+        assert_eq!(
+            renderer.flags_mask & fx::DECAY,
+            0,
+            "`off` did not switch the effect off"
+        );
+        assert!(
+            renderer.decay.particles().is_empty(),
+            "`off` left a burst running that the user asked to stop"
+        );
+
+        mode(&mut renderer, "no such chip");
+        assert!(
+            renderer.flags_mask & fx::DECAY != 0,
+            "a chip this build has never heard of read as `off` rather than as the default"
+        );
+
+        // `settings.fx.decay` on the command palette flips the flag directly, so `off` on
+        // the row and the flag set is a state a user can actually reach. It must still be
+        // off: a spawn here would carry `Decay::Off`'s code into a shader that has no case
+        // for it.
+        mode(&mut renderer, "off");
+        renderer.motion_enabled = true;
+        renderer.flags_mask |= fx::DECAY;
+        assert!(
+            !renderer.decay_enabled(),
+            "the palette's `toggle decay` overrode the row's own `off`"
+        );
+    }
+
     /// The `write` half is its own control: without it, a gate stuck at `None` would pass
     /// the `off` half and look exactly like a working setting.
     #[test]
