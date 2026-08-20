@@ -157,8 +157,22 @@ current_version() {
 step_preflight() {
   info "preflight"
   local tool
-  for tool in cargo git gh brew xcrun codesign ditto hdiutil plutil awk shasum; do
+  for tool in cargo rustc git gh brew xcrun lipo codesign ditto hdiutil plutil awk shasum; do
     command -v "$tool" >/dev/null || die "$tool is not in PATH"
+  done
+
+  # The app handed to users is one Mach-O containing both slices. Find missing standard
+  # libraries now rather than after the gate, signing credential check and first target
+  # have already consumed minutes.
+  local rust_target target_libdir
+  for rust_target in aarch64-apple-darwin x86_64-apple-darwin; do
+    target_libdir="$(rustc --print target-libdir --target "$rust_target" 2>/dev/null)" \
+      || die "Rust cannot resolve target $rust_target"
+    compgen -G "$target_libdir/libstd-*.rlib" >/dev/null \
+      || die "Rust target $rust_target is missing from the active compiler: $(command -v rustc)
+  rustup target add only installs components for a rustup-managed toolchain. Make sure
+  ~/.cargo/bin precedes Homebrew in PATH, then run:
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin"
   done
 
   # The Developer ID identity, not the Apple Development certs sharing the keychain:

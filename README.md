@@ -47,7 +47,17 @@ live git status.
 
 ## Requirements
 
-macOS 14+, Xcode command line tools (for `xcrun metal`), Rust 1.90+.
+macOS 14+, Xcode command line tools (for `xcrun metal` and `lipo`), Rust 1.90+.
+
+Release bundles need both macOS Rust targets (one-time setup per toolchain):
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+```
+
+Use the matching rustup-managed `cargo` and `rustc` for release builds. If Homebrew Rust is
+also installed, put `~/.cargo/bin` before the Homebrew bin directory in `PATH`; installing a
+target with rustup does not add it to Homebrew's separate compiler.
 
 ## Build and run
 
@@ -61,9 +71,13 @@ Bundle without launching:
 cargo xtask bundle --release
 ```
 
-The bundle lands in `dist/Metalterm.app`. `build.rs` compiles `shaders/*.metal` into a
-single `default.metallib`; `xtask` copies it into `Contents/Resources`, runs `iconutil`
-over `assets/icon/Metalterm.iconset` into the same place, and ad-hoc signs the bundle.
+The bundle lands in `dist/Metalterm.app`. A release bundle compiles both macOS targets and
+joins them into one universal `arm64 + x86_64` executable; a debug bundle and `xtask run`
+stay native for fast local iteration. `build.rs` compiles `shaders/*.metal` into a single,
+CPU-architecture-independent `default.metallib`; `xtask` copies it into
+`Contents/Resources`, runs `iconutil` over `assets/icon/Metalterm.iconset` into the same
+place, verifies that the app and every Sparkle executable contain both architectures, and
+then signs the bundle.
 
 ## Test
 

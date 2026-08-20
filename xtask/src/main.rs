@@ -12,6 +12,13 @@ use std::{env, fs};
 
 const APP_NAME: &str = "Metalterm";
 const BUNDLE_ID: &str = "dev.metalterm.Metalterm";
+const UNIVERSAL_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundleKind {
+    Native,
+    Universal,
+}
 
 /// The oldest macOS this app claims to run on. Goes into `LSMinimumSystemVersion`, and
 /// `check_metallib_floor` holds the shipped shader library to it.
@@ -61,8 +68,20 @@ fn main() -> ExitCode {
     }
 
     let result = match task.as_str() {
-        "bundle" => bundle(release).map(|_| ()),
-        "run" => bundle(release).and_then(|app| launch(&app)),
+        // A release bundle is the artifact handed to users, so it carries both Mac
+        // architectures. `run` stays native even with release optimizations: making a
+        // developer compile the other architecture before every local launch buys no
+        // coverage, because the process still runs on this machine's GPU and OS.
+        "bundle" => bundle(
+            release,
+            if release {
+                BundleKind::Universal
+            } else {
+                BundleKind::Native
+            },
+        )
+        .map(|_| ()),
+        "run" => bundle(release, BundleKind::Native).and_then(|app| launch(&app)),
         "stress" => stress(),
         "release" => cut_release(),
         "appcast" => appcast(),
@@ -93,24 +112,23 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn bundle(release: bool) -> Result<PathBuf, String> {
+fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     let root = workspace_root();
     let profile = if release { "release" } else { "debug" };
 
-    let mut cargo = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    cargo.current_dir(&root).args(["build", "-p", "mt-app"]);
-    if release {
-        cargo.arg("--release");
-    }
-    let status = cargo.status().map_err(|e| format!("cargo build: {e}"))?;
-    if !status.success() {
-        return Err(format!("cargo build failed with {status}"));
-    }
-
-    let exe = root.join("target").join(profile).join("metalterm");
-    if !exe.is_file() {
-        return Err(format!("binary not found at {}", exe.display()));
-    }
+    let executables = match kind {
+        BundleKind::Native => vec![cargo_build(&root, release, None)?],
+        BundleKind::Universal => {
+            if !release {
+                return Err("a universal bundle must be a release build".into());
+            }
+            require_universal_rust_targets()?;
+            UNIVERSAL_TARGETS
+                .iter()
+                .map(|target| cargo_build(&root, true, Some(target)))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
 
     let app = root.join("dist").join(format!("{APP_NAME}.app"));
     let macos = app.join("Contents/MacOS");
@@ -122,12 +140,26 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(&macos).map_err(|e| format!("creating {}: {e}", macos.display()))?;
     fs::create_dir_all(&resources).map_err(|e| format!("creating {}: {e}", resources.display()))?;
 
-    fs::copy(&exe, macos.join(APP_NAME)).map_err(|e| format!("copying the binary: {e}"))?;
+    let bundled_exe = macos.join(APP_NAME);
+    match kind {
+        BundleKind::Native => {
+            fs::copy(&executables[0], &bundled_exe)
+                .map_err(|e| format!("copying the binary: {e}"))?;
+        }
+        BundleKind::Universal => make_universal_binary(&executables, &bundled_exe)?,
+    }
     let build = build_stamp(&root);
     fs::write(app.join("Contents/Info.plist"), info_plist(&build, &build_number(&root)))
         .map_err(|e| format!("writing Info.plist: {e}"))?;
 
-    let metallib = find_metallib(&root, profile)?;
+    // A metallib contains GPU code, not CPU instructions. Both target builds invoke the
+    // same host `xcrun metal`, so one target's copy is the resource for the whole bundle.
+    // Select the path explicitly instead of searching both target trees newest-first.
+    let build_root = match kind {
+        BundleKind::Native => root.join("target"),
+        BundleKind::Universal => root.join("target").join(UNIVERSAL_TARGETS[0]),
+    };
+    let metallib = find_metallib(&build_root, profile)?;
     fs::copy(&metallib, resources.join("default.metallib"))
         .map_err(|e| format!("copying the metallib: {e}"))?;
     // On the copy that ships, not the one in `target/`: `find_metallib` picks newest-by-mtime
@@ -138,10 +170,150 @@ fn bundle(release: bool) -> Result<PathBuf, String> {
     build_icon(&root, &resources)?;
     embed_sparkle(&root, &app)?;
 
+    if kind == BundleKind::Universal {
+        verify_universal_bundle(&app)?;
+    }
+
     sign(&app, &root)?;
 
-    println!("xtask: bundled {} ({build})", app.display());
+    let architecture = match kind {
+        BundleKind::Native => "native",
+        BundleKind::Universal => "universal arm64 + x86_64",
+    };
+    println!("xtask: bundled {} ({build}, {architecture})", app.display());
     Ok(app)
+}
+
+fn require_universal_rust_targets() -> Result<(), String> {
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    for target in UNIVERSAL_TARGETS {
+        let output = Command::new(&rustc)
+            .args(["--print", "target-libdir", "--target", target])
+            .output()
+            .map_err(|e| format!("checking Rust target {target} with {rustc}: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Rust cannot resolve target {target} with {rustc}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+
+        let libdir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        let installed = fs::read_dir(&libdir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("libstd-") && name.ends_with(".rlib")
+            });
+        if !installed {
+            return Err(format!(
+                "Rust target {target} is missing from the active compiler ({rustc}). `rustup \
+                 target add` only affects a rustup-managed toolchain; make sure ~/.cargo/bin \
+                 precedes Homebrew in PATH, then run `rustup target add {target}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cargo_build(root: &Path, release: bool, target: Option<&str>) -> Result<PathBuf, String> {
+    let profile = if release { "release" } else { "debug" };
+    let mut cargo = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cargo.current_dir(root).args(["build", "-p", "mt-app"]);
+    if release {
+        cargo.arg("--release");
+    }
+    if let Some(target) = target {
+        cargo.args(["--target", target]);
+    }
+
+    let status = cargo.status().map_err(|e| format!("cargo build: {e}"))?;
+    if !status.success() {
+        let target_hint = target
+            .map(|target| format!(" for {target}; install it with `rustup target add {target}`"))
+            .unwrap_or_default();
+        return Err(format!("cargo build{target_hint} failed with {status}"));
+    }
+
+    let mut exe = root.join("target");
+    if let Some(target) = target {
+        exe.push(target);
+    }
+    exe.push(profile);
+    exe.push("metalterm");
+    if !exe.is_file() {
+        return Err(format!("binary not found at {}", exe.display()));
+    }
+    Ok(exe)
+}
+
+fn make_universal_binary(executables: &[PathBuf], output: &Path) -> Result<(), String> {
+    if executables.len() != UNIVERSAL_TARGETS.len() {
+        return Err(format!(
+            "universal build needs {} executables, got {}",
+            UNIVERSAL_TARGETS.len(),
+            executables.len()
+        ));
+    }
+
+    run(
+        "lipo",
+        &[
+            "-create".as_ref(),
+            executables[0].as_os_str(),
+            executables[1].as_os_str(),
+            "-output".as_ref(),
+            output.as_os_str(),
+        ],
+    )?;
+    verify_universal_binary(output)
+}
+
+fn verify_universal_binary(binary: &Path) -> Result<(), String> {
+    run(
+        "lipo",
+        &[
+            binary.as_os_str(),
+            "-verify_arch".as_ref(),
+            "arm64".as_ref(),
+            "x86_64".as_ref(),
+        ],
+    )
+    .map_err(|e| {
+        format!(
+            "{} is not universal (arm64 + x86_64): {e}",
+            binary.display()
+        )
+    })
+}
+
+/// Every executable nested in the distributed app must be able to follow the root process
+/// onto either architecture. Checking the root alone would still permit an Intel launch to
+/// fail the first time Sparkle loads an arm64-only framework or updater.
+fn verify_universal_bundle(app: &Path) -> Result<(), String> {
+    let version = app.join("Contents/Frameworks/Sparkle.framework/Versions/B");
+    let binaries = [
+        app.join("Contents/MacOS").join(APP_NAME),
+        version.join("Sparkle"),
+        version.join("Autoupdate"),
+        version.join("Updater.app/Contents/MacOS/Updater"),
+    ];
+
+    for binary in &binaries {
+        if !binary.is_file() {
+            return Err(format!(
+                "universal bundle check cannot find {}",
+                binary.display()
+            ));
+        }
+        verify_universal_binary(binary)?;
+    }
+    println!("xtask: every bundled executable is universal (arm64 + x86_64)");
+    Ok(())
 }
 
 /// Everything inside the bundle carrying its own signature, innermost first.
@@ -309,7 +481,7 @@ fn cut_release() -> Result<(), String> {
 
     // Always release: notarizing a debug build wastes a round trip to Apple on a binary
     // nobody will ship.
-    let app = bundle(true)?;
+    let app = bundle(true, BundleKind::Universal)?;
     reject_debug_entitlement(&app)?;
 
     let archive = app.with_extension("zip");
@@ -820,8 +992,8 @@ fn check_metallib_floor(metallib: &Path, floor: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn find_metallib(root: &Path, profile: &str) -> Result<PathBuf, String> {
-    let build_dir = root.join("target").join(profile).join("build");
+fn find_metallib(build_root: &Path, profile: &str) -> Result<PathBuf, String> {
+    let build_dir = build_root.join(profile).join("build");
     let mut found: Option<(PathBuf, std::time::SystemTime)> = None;
 
     for entry in fs::read_dir(&build_dir).map_err(|e| format!("reading {}: {e}", build_dir.display()))? {

@@ -52,6 +52,22 @@ MT_SIGN_IDENTITY="Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)" MT_
 One command, and on the other side `dist/` holds three things ready to hand to someone:
 `Metalterm.app`, `Metalterm.zip`, `Metalterm-<version>.dmg`.
 
+The release build compiles `aarch64-apple-darwin` and `x86_64-apple-darwin`, joins the two
+unsigned executables with `lipo`, and only then signs the completed universal bundle. Both
+Rust targets must be installed before release:
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+```
+
+The `cargo` and `rustc` on `PATH` must come from that rustup toolchain. A Homebrew Rust
+installation has a separate sysroot and cannot see targets downloaded by rustup; put
+`~/.cargo/bin` first when both are installed.
+
+There is one app, dmg, Sparkle enclosure, Homebrew cask and website download for both Apple
+silicon and Intel Macs. `xtask` verifies both slices in Metalterm and every nested Sparkle
+executable before codesigning, so an architecture can never disappear silently.
+
 It checks the notary profile first — seconds, before a build that costs minutes — then
 builds release, signs with the hardened runtime and a secure timestamp, archives with
 `ditto`, submits, staples the ticket into the bundle, builds the dmg **around the already
