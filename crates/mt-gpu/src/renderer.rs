@@ -319,6 +319,66 @@ fn is_printable_keystroke(bytes: &[u8]) -> bool {
     !ch.is_control() && ch != '\u{7f}'
 }
 
+/// The command word of a dock submission — what learning and prediction key on.
+///
+/// Deliberately conservative: `VAR=x` prefixes, paths, quotes and the shell's
+/// `command`/`exec` wrappers are peeled off, but pipelines and compound commands are not
+/// guessed at. A wrong word here is not fatal the way the old name list's false positive
+/// was — prediction only ever acts on words that observation has already confirmed, and a
+/// word that turns out wrong is unlearned by the same observation — but a stable word per
+/// command is what lets one confirmation cover every later launch.
+fn submitted_executable(command: &str) -> Option<&str> {
+    let mut words = command.split_ascii_whitespace();
+    let mut executable = words.next();
+    while executable.is_some_and(|word| word.contains('=') && !word.starts_with('/')) {
+        executable = words.next();
+    }
+    if matches!(executable, Some("command" | "exec")) {
+        executable = words.next();
+    }
+    let executable = executable?.trim_matches(|ch| matches!(ch, '\'' | '"'));
+    let executable = executable.rsplit('/').next().unwrap_or(executable);
+    (!executable.is_empty()).then_some(executable)
+}
+
+/// Command words observed to run a raw-input primary-screen program, shared by every
+/// window in the process so a new tab predicts what an old one learned.
+///
+/// This set is what replaced a hardcoded `"claude" | "codex"` list. Nothing ships in it:
+/// a name enters when [`Session::foreground_reads_raw_input`] confirms the running
+/// command took character-at-a-time input on the primary screen, and leaves when a
+/// predicted launch ends without that confirmation — so `npx <agent>` teaching "npx" is
+/// mispredicted exactly once by the next `npx <formatter>`, then forgotten. The cost of
+/// the symmetric flap (`claude --version` runs canonical and unlearns "claude") is one
+/// reactive resize on the next real launch, which is the first-launch experience anyway.
+///
+/// A `Mutex`, not a per-renderer field: touched on Return and on confirmation — human
+/// frequency — never per frame.
+static LEARNED_AGENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn learned_agents() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    LEARNED_AGENTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn agent_is_learned(executable: &str) -> bool {
+    learned_agents().contains(executable)
+}
+
+fn learn_agent(executable: &str) {
+    let mut set = learned_agents();
+    if !set.contains(executable) {
+        set.insert(executable.to_owned());
+    }
+}
+
+fn unlearn_agent(executable: &str) {
+    learned_agents().remove(executable);
+}
+
 fn cursor_blink_active(
     setting: bool,
     dock_is_input: bool,
@@ -986,6 +1046,45 @@ struct RailGeometry {
     scroll_range: f64,
 }
 
+/// Lifetime of the dock handoff for a primary-screen raw-input program.
+///
+/// Two doors in, one door out. `Held → Submitted` is prediction: `send_input` saw Return
+/// on a learned name and released before the shell could start the child. `Held → Active`
+/// is observation: `poll_session`'s termios probe confirmed the running command took raw
+/// input, whatever it was called. Both end the same way — the shell's next drawable
+/// prompt returns the band. `observe` walks every transition except the observed entry,
+/// which needs state (`inline_agent_raw_streak`) this `Copy` enum does not carry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum InlineAgentDock {
+    #[default]
+    Held,
+    Submitted,
+    Active,
+}
+
+impl InlineAgentDock {
+    fn observe(&mut self, phase: SemanticPhase, committed: bool, dock_ready: bool) {
+        *self = match *self {
+            Self::Held => Self::Held,
+            Self::Submitted if committed => {
+                if dock_ready && phase != SemanticPhase::Output {
+                    Self::Held
+                } else {
+                    Self::Active
+                }
+            }
+            Self::Submitted if phase == SemanticPhase::Output => Self::Active,
+            Self::Submitted => Self::Submitted,
+            Self::Active if dock_ready => Self::Held,
+            Self::Active => Self::Active,
+        };
+    }
+
+    fn releases_dock(self) -> bool {
+        self != Self::Held
+    }
+}
+
 pub struct Renderer {
     /// Device, queue, pipelines and the atlas cache, shared with every other terminal
     /// in the process.
@@ -1138,6 +1237,21 @@ pub struct Renderer {
     /// The live terminal. `None` when the pty could not be spawned; the window still
     /// opens and says so rather than vanishing.
     session: Option<Session>,
+    /// A raw-input program owns the hidden dock band — from before Return is even
+    /// written when its name has been learned, from its first observed raw pump
+    /// otherwise — until the shell's next drawable prompt.
+    inline_agent_dock: InlineAgentDock,
+    /// The command word of the last Return the dock owned: what learning and unlearning
+    /// act on once the command's behaviour becomes known.
+    inline_agent_executable: Option<String>,
+    /// Consecutive pumps the foreground has held raw input on the primary screen. Two
+    /// are required before the geometry moves, so a blip between a program's own termios
+    /// changes cannot.
+    inline_agent_raw_streak: u8,
+    /// Whether raw input has been observed during the current handoff. Set, it stops the
+    /// probe's syscalls; still clear when the handoff ends, it refutes the prediction
+    /// and unlearns the name.
+    inline_agent_confirmed: bool,
     /// When that session was spawned. The startup guard asks how old a session was when
     /// its child died: one that never lived long enough to reach a prompt has to leave
     /// its window up rather than take it down with it.
@@ -1620,6 +1734,10 @@ impl Renderer {
             mouse_scratch: Vec::new(),
             needs_warm: true,
             session: None,
+            inline_agent_dock: InlineAgentDock::default(),
+            inline_agent_executable: None,
+            inline_agent_raw_streak: 0,
+            inline_agent_confirmed: false,
             session_started: None,
             startup_error: None,
             last_batch_rewrites: 0,
@@ -2852,6 +2970,10 @@ impl Renderer {
         if let Some(session) = self.session.take() {
             session.close();
         }
+        self.inline_agent_dock = InlineAgentDock::Held;
+        self.inline_agent_executable = None;
+        self.inline_agent_raw_streak = 0;
+        self.inline_agent_confirmed = false;
         self.session_started = None;
         // Dropping the watcher drops the `Sender` its thread is parked on, which is the
         // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
@@ -2873,8 +2995,46 @@ impl Renderer {
         if bytes.is_empty() {
             return true;
         }
+        // The prediction half of the agent handoff: a learned name gets the dock's rows
+        // before the shell can even start it, so the child is born at its final
+        // geometry. The observation half — which teaches the names — lives in
+        // `poll_session`. Releasing on generic Output instead would be too broad and
+        // make every ordinary command resize. An empty Return starts no child and
+        // captures nothing; an unlearned word is captured but releases nothing.
+        let mut predicted = false;
+        if bytes.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
+            let submitted = self.session.as_ref().and_then(|session| {
+                if dock_owns_input(session, session.semantic_phase()) {
+                    submitted_executable(dock_command(session).0).map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            if let Some(executable) = submitted {
+                predicted = agent_is_learned(&executable);
+                self.inline_agent_executable = Some(executable);
+                self.inline_agent_raw_streak = 0;
+                self.inline_agent_confirmed = false;
+                if predicted {
+                    self.inline_agent_dock = InlineAgentDock::Submitted;
+                    self.rewrapped |= self.sync_chrome();
+                }
+            }
+        }
+        let cancelling_submission = self.inline_agent_dock == InlineAgentDock::Submitted
+            && bytes.contains(&b'\x03');
+        if cancelling_submission {
+            self.inline_agent_dock = InlineAgentDock::Held;
+            self.inline_agent_executable = None;
+            self.rewrapped |= self.sync_chrome();
+        }
         let accepted = self.session.as_ref().is_some_and(|s| s.write(bytes));
         if !accepted {
+            if predicted {
+                self.inline_agent_dock = InlineAgentDock::Held;
+                self.inline_agent_executable = None;
+                self.rewrapped |= self.sync_chrome();
+            }
             return false;
         }
         if self.focused_block.take().is_some() {
@@ -4324,6 +4484,60 @@ impl Renderer {
         let alternate_now = self.on_alternate_screen();
         if !alternate_before && alternate_now {
             self.primary_scroll_fraction = Some(self.scroll.position().fract());
+        }
+        // The observation half of the agent handoff. Prediction (`send_input`) covers
+        // names already seen; this probe covers everything else by the class's defining
+        // behaviour: a foreground program on the primary screen that turned ICANON off
+        // is reading its own input, and the dock's reservation under it is a hole in the
+        // window. Ghostty samples the same termios on a repeating timer for its
+        // password-input heuristic (`termio/Exec.zig`, `canonical and !echo`); this is
+        // the complementary class, gated instead of timed. Two consecutive sightings are
+        // required so a blip of raw mode between a program's own termios changes cannot
+        // move the geometry. The probe costs two syscalls (`tcgetpgrp` + `tcgetattr`,
+        // no allocation) and runs only while an unconfirmed command is in Output on the
+        // primary screen of a dock-reporting shell — at a prompt, on the alternate
+        // screen, or once confirmed, it is skipped entirely, and it never runs per
+        // frame.
+        if let Some(session) = self.session.as_ref() {
+            let phase = session.semantic_phase();
+            let dock_ready = dock_owns_input(session, phase);
+            let watching = phase == SemanticPhase::Output
+                && !session.is_alternate_screen()
+                && !self.inline_agent_confirmed
+                && session.expects_edit_line();
+            if watching && session.foreground_reads_raw_input() {
+                self.inline_agent_raw_streak = self.inline_agent_raw_streak.saturating_add(1);
+            } else {
+                self.inline_agent_raw_streak = 0;
+            }
+            if self.inline_agent_raw_streak >= 2 {
+                self.inline_agent_confirmed = true;
+                if let Some(executable) = self.inline_agent_executable.as_deref() {
+                    learn_agent(executable);
+                }
+                if self.inline_agent_dock == InlineAgentDock::Held {
+                    self.inline_agent_dock = InlineAgentDock::Active;
+                }
+            }
+            // Keep the handoff alive through Output, then return the band at the next
+            // prompt. The committed event matters when C/D/A/B for a fast command all
+            // land in this pump and the final phase is already Input again.
+            let before = self.inline_agent_dock;
+            self.inline_agent_dock
+                .observe(phase, !committed_blocks.is_empty(), dock_ready);
+            if before.releases_dock() && !self.inline_agent_dock.releases_dock() {
+                // The handoff is over. A prediction raw input never confirmed was wrong
+                // — a learned launcher ran something ordinary — and unlearning it here
+                // makes a bad entry cost one command instead of every one after it.
+                if !self.inline_agent_confirmed {
+                    if let Some(executable) = self.inline_agent_executable.as_deref() {
+                        unlearn_agent(executable);
+                    }
+                }
+                self.inline_agent_executable = None;
+                self.inline_agent_confirmed = false;
+                self.inline_agent_raw_streak = 0;
+            }
         }
         self.rewrapped |= self.sync_chrome();
         if alternate_before != alternate_now {
@@ -6853,24 +7067,11 @@ impl Renderer {
 
     /// The chrome the current session state calls for.
     ///
-    /// What the window reserves, which is **not** the same question as who owns input.
-    ///
-    /// The design's first invariant: "The input is pinned and never scrolls. It is a
-    /// dock at the bottom of the pane, not the last row of the buffer." A dock that is
-    /// part of the pane cannot have its band handed back and taken again on every
-    /// command, and keying this to `dock_is_input` did exactly that — the phase goes
-    /// Input → Output → Input per command, so the grid gained two rows when a command
-    /// started and lost them again when it ended.
-    ///
-    /// Measured on a real `zsh` running `git` and then short commands: every command
-    /// pushed the buffer down and pulled it back within a few frames, a visible wobble on
-    /// content that had no business moving at all. Each swing also went through
-    /// `session.resize`, so an ordinary `1⏎` rewrapped the whole buffer twice.
-    ///
-    /// The band is still reclaimed for a full-screen program — that is what the reserve
-    /// was always for, and `nvim` owning the window is a real geometry change rather than
-    /// one the shell makes twice a second. A session whose shell reports no edit line has
-    /// no dock to reserve for, and keeps the plain grid.
+    /// The shell keeps the band across ordinary commands. Only a program that owns raw
+    /// input on the primary screen — observed by the termios probe, or predicted before
+    /// Return once its name has been learned — gets those rows back, so an inline agent
+    /// starts at its final geometry without making `ls`, `git`, or other commands
+    /// regrid. A session whose shell reports no edit line has no dock to reserve for.
     ///
     /// A dead session is the one case that reserves the band without a dock to put in it:
     /// §1's footer draws there, and a band handed back to the grid is one the footer would
@@ -6889,7 +7090,8 @@ impl Renderer {
             dock_can_render(session) || session.expects_edit_line()
         });
         Chrome {
-            dock: (has_dock && !alt) || self.session_dead(),
+            dock: (has_dock && !self.inline_agent_dock.releases_dock() && !alt)
+                || self.session_dead(),
             alt,
         }
     }
@@ -8891,6 +9093,52 @@ mod selection_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_submitted_executable_is_the_command_word_alone() {
+        for (command, executable) in [
+            ("codex", Some("codex")),
+            ("claude --model opus", Some("claude")),
+            ("/Users/alex/.local/bin/claude", Some("claude")),
+            ("command codex --resume", Some("codex")),
+            ("exec claude", Some("claude")),
+            ("DEBUG=1 codex", Some("codex")),
+            ("'quoted-agent' --flag", Some("quoted-agent")),
+            ("git status", Some("git")),
+            ("echo claude", Some("echo")),
+            ("", None),
+            ("   ", None),
+            ("DEBUG=1", None),
+        ] {
+            assert_eq!(submitted_executable(command), executable, "parsing: {command:?}");
+        }
+    }
+
+    /// The learned set starts empty — no name ships in the code — and forgets on demand,
+    /// which is what makes a wrong entry cost one command instead of every one after it.
+    #[test]
+    fn only_observed_agents_release_the_dock_predictively() {
+        assert!(!agent_is_learned("mt-test-never-seen"));
+        learn_agent("mt-test-learned");
+        assert!(agent_is_learned("mt-test-learned"));
+        unlearn_agent("mt-test-learned");
+        assert!(!agent_is_learned("mt-test-learned"));
+    }
+
+    #[test]
+    fn an_agent_handoff_lasts_until_the_next_dock_prompt() {
+        let mut handoff = InlineAgentDock::Submitted;
+        handoff.observe(SemanticPhase::Input, false, true);
+        assert_eq!(handoff, InlineAgentDock::Submitted);
+        handoff.observe(SemanticPhase::Output, true, false);
+        assert_eq!(handoff, InlineAgentDock::Active);
+        handoff.observe(SemanticPhase::Input, false, true);
+        assert_eq!(handoff, InlineAgentDock::Held);
+
+        let mut fast = InlineAgentDock::Submitted;
+        fast.observe(SemanticPhase::Input, true, true);
+        assert_eq!(fast, InlineAgentDock::Held);
+    }
+
     /// The gutter is drawn 4 pt from the window edge, which is inside column zero once
     /// the padding has stood down — and it has nothing to mark on a canvas it does not
     /// own. Masked, not unset: the user's own chip comes back when the program exits.
@@ -9045,6 +9293,154 @@ mod tests {
         let rows = renderer.layout.rows;
         renderer.sync_chrome();
         assert_eq!(renderer.layout.rows, rows);
+    }
+
+    /// The whole handoff against a real shell: an ordinary command keeps the
+    /// reservation, the first run of a raw-input program releases it reactively and
+    /// teaches its name, the second run of that name releases before Return reaches the
+    /// shell, and a prediction that observation refutes is unlearned. The fake agent's
+    /// name is deliberately one no list could have shipped.
+    #[test]
+    fn submitting_a_command_reclaims_the_dock_before_the_child_starts() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1600.0, 1000.0, 2.0);
+        let Ok(session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        if !session.expects_edit_line() {
+            eprintln!("the configured shell has no dock; skipping");
+            return;
+        }
+        renderer.session = Some(session);
+        renderer.sync_chrome();
+        assert!(renderer.layout.chrome.dock, "the setup never reserved the dock");
+        let reserved_rows = renderer.layout.rows;
+
+        fn pump_until(
+            renderer: &mut Renderer,
+            mut done: impl FnMut(&mut Renderer) -> bool,
+        ) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while std::time::Instant::now() < deadline {
+                renderer.poll_session(0.0);
+                if done(renderer) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        }
+        fn type_command(renderer: &mut Renderer, command: &str) {
+            assert!(renderer.send_input(command.as_bytes(), 0.0, false));
+            assert!(
+                pump_until(renderer, |r| {
+                    r.session
+                        .as_ref()
+                        .is_some_and(|session| dock_command(session).0 == command)
+                }),
+                "the shell never echoed {command:?} into its edit line"
+            );
+        }
+
+        // Install local functions under names no shipped list could contain: one that
+        // behaves like an inline agent (raw input on the primary screen) and one that is
+        // an ordinary canonical command wearing a learned name. `sleep 1` keeps the
+        // definition line itself an ordinary command — the control group for "plain
+        // output must not regrid".
+        let definition = "sleep 1; mt_fake_agent(){ stty -icanon -echo; sleep 30; }; \
+                          mt_fake_tool(){ sleep 2; }";
+        if !pump_until(&mut renderer, |r| r.dock_is_input()) {
+            eprintln!("the shell never reported its edit line; skipping");
+            return;
+        }
+        assert!(renderer.send_input(definition.as_bytes(), 0.0, false));
+        assert!(pump_until(&mut renderer, |r| {
+            r.session
+                .as_ref()
+                .is_some_and(|session| !dock_command(session).0.is_empty())
+        }));
+        assert!(renderer.send_input(b"\r", 0.0, false));
+        assert!(renderer.layout.chrome.dock, "an ordinary command released the dock");
+        assert_eq!(renderer.layout.rows, reserved_rows);
+
+        let mut saw_output = false;
+        assert!(
+            pump_until(&mut renderer, |r| {
+                saw_output |= r.session.as_ref().unwrap().semantic_phase() == SemanticPhase::Output;
+                saw_output && r.dock_is_input()
+            }),
+            "the setup command never ran"
+        );
+        assert!(renderer.layout.chrome.dock, "plain output released the dock");
+        assert_eq!(renderer.layout.rows, reserved_rows);
+
+        // First launch of an unknown raw-input program: nothing is predicted at Return —
+        // no name ships — but observation must release the band within a few pumps and
+        // teach the name it was launched under.
+        assert!(!agent_is_learned("mt_fake_agent"));
+        type_command(&mut renderer, "mt_fake_agent");
+        assert!(renderer.send_input(b"\r", 0.0, false));
+        assert!(renderer.layout.chrome.dock, "an unknown name was predicted");
+        assert!(
+            pump_until(&mut renderer, |r| !r.layout.chrome.dock),
+            "a raw-input program never released the dock reactively"
+        );
+        assert!(renderer.layout.rows > reserved_rows);
+        assert!(agent_is_learned("mt_fake_agent"), "the confirmed name was not learned");
+
+        // Interrupt it: the band returns at the prompt, and the name survives — this
+        // handoff was confirmed, not refuted.
+        assert!(renderer.send_input(b"\x03", 0.0, false));
+        assert!(
+            pump_until(&mut renderer, |r| r.dock_is_input() && r.layout.chrome.dock),
+            "the dock never came back after the agent exited"
+        );
+        assert_eq!(renderer.layout.rows, reserved_rows);
+        assert!(agent_is_learned("mt_fake_agent"));
+
+        // Second launch: the learned name releases before Return reaches the shell, so
+        // the child is born at its final geometry and never resized after it starts.
+        type_command(&mut renderer, "mt_fake_agent");
+        assert!(renderer.send_input(b"\r", 0.0, false));
+        assert!(
+            !renderer.layout.chrome.dock,
+            "Return reached the shell before the dock rows were reclaimed"
+        );
+        assert!(renderer.layout.rows > reserved_rows);
+        let child_rows = renderer.layout.rows;
+        assert!(pump_until(&mut renderer, |r| {
+            r.session.as_ref().unwrap().semantic_phase() == SemanticPhase::Output
+        }));
+        assert_eq!(
+            renderer.layout.rows, child_rows,
+            "the child was resized again after it started"
+        );
+        assert!(renderer.send_input(b"\x03", 0.0, false));
+        assert!(
+            pump_until(&mut renderer, |r| r.dock_is_input() && r.layout.chrome.dock),
+            "the dock never came back after the second run"
+        );
+
+        // A wrong prediction heals itself: a learned name that runs an ordinary
+        // canonical command mispredicts once and is unlearned when the band returns.
+        learn_agent("mt_fake_tool");
+        type_command(&mut renderer, "mt_fake_tool");
+        assert!(renderer.send_input(b"\r", 0.0, false));
+        assert!(!renderer.layout.chrome.dock, "a learned name was not predicted");
+        assert!(
+            pump_until(&mut renderer, |r| r.dock_is_input() && r.layout.chrome.dock),
+            "the dock never returned after the mispredicted command"
+        );
+        assert_eq!(renderer.layout.rows, reserved_rows);
+        assert!(!agent_is_learned("mt_fake_tool"), "a refuted prediction stayed learned");
     }
 
     /// DECSET 1049 is the signal, and it is the only one that retires the padding.

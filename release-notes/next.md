@@ -10,6 +10,7 @@
 
 ## Fixed
 
+- Inline terminal apps that take over typing — Claude, Codex, REPLs, and similar — now reclaim the hidden input dock's space, with no fixed app list: the terminal detects them by behavior.
 - GNU `ls` now accepts Metalterm's generated color palette without errors or losing colored output.
 - Made the Appearance settings open and scroll smoothly by caching material previews outside the main drawing path.
 - Pasted text now appears in the pinned command line immediately.
