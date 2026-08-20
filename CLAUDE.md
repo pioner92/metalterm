@@ -30,3 +30,15 @@ because open rows cite them.
 The ledger is authoritative only in the main checkout —
 `/Users/alex/Documents/metal-terminal/audit/LEDGER.md`. `.claude/worktrees/*/audit/LEDGER.md` is a
 divergent copy; editing it is the failure `audit/METHOD.md` warns about.
+
+# Code comments
+
+The global rule in `~/.claude/CLAUDE.md` — "one concise line on the non-obvious *why*, never
+multi-line blocks" — **does not apply to this repository.** Here a comment carries the argument
+for a decision, at whatever length that argument takes: which alternative was measured and
+rejected, which invariant the line holds, which bug the shape of the code exists to prevent.
+`crates/mt-gpu/src/renderer.rs` and `crates/mt-shell/src/view.rs` are written that way throughout,
+and the audit process reads those comments as evidence.
+
+What the global rule still forbids holds everywhere: a comment that restates what the code
+already says. Length is earned by rationale, never by narration.

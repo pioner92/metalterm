@@ -9,8 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSCursor, NSEvent, NSEventModifierFlags, NSPasteboard, NSPasteboardTypeString, NSSplitView,
-    NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboard,
+    NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceSRGB};
 use objc2_foundation::{
@@ -27,6 +29,7 @@ use mt_gpu::grid::TITLEBAR_POINTS;
 use mt_gpu::{Button, DRAWABLE_FORMAT, MouseEvent, MouseModifiers, Renderer};
 
 use crate::keys::{self, Modifiers};
+use crate::pasteboard::{self, PromptPaste};
 
 /// Posts a desktop notification a program asked for with `OSC 9` or `OSC 777` (J9).
 ///
@@ -1283,6 +1286,40 @@ define_class!(
             });
         }
 
+        /// A constant, and that is the design rather than a shortcut (#59): there is no
+        /// borrow to fail and nothing to catch, so `guard` would wrap an answer that
+        /// cannot go wrong — and `NSDragOperation` has no `Default` for it to return.
+        ///
+        /// **`draggingUpdated:` is deliberately not implemented.** Without it AppKit
+        /// reuses this answer for the rest of the session, so a drag held over the window
+        /// costs this view nothing per pointer sample. With it, AppKit would call back on
+        /// every sample *and* run a ~100 ms timer while the pointer stands still, because
+        /// `wantsPeriodicDraggingUpdates` defaults to true. Ghostty leaves it out for the
+        /// same reason.
+        ///
+        /// The type check Ghostty does do here is left out too. `registerForDraggedTypes:`
+        /// is already the guarantee, and reading `draggingPasteboard` is a crossing into
+        /// another process — this way the whole hover costs no IPC at all. If a type ever
+        /// did slip through, `performDragOperation:` below finds nothing and answers false,
+        /// which is the same thing the user would have seen.
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, _sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+
+        /// The drop. Wrapped, unlike the above, because it borrows the renderer — but it
+        /// is a discrete user action arriving where a paste does, so it is exactly as safe.
+        ///
+        /// It goes to the pane under the pointer, which is not necessarily the pane holding
+        /// the keyboard. That is AppKit's routing and it is the right answer: you dropped
+        /// on *that* pane.
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            guard("performDragOperation:", || {
+                self.insert_dropped(&sender.draggingPasteboard())
+            })
+        }
+
         /// `⌘W`, taken ahead of the window.
         ///
         /// The Window menu's Close item has no target, so the chord walks the responder
@@ -1549,6 +1586,7 @@ impl TerminalView {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
+        this.registerForDraggedTypes(&dragged_types());
         this
     }
 
@@ -2830,19 +2868,71 @@ impl TerminalView {
     }
 
     fn paste_clipboard(&self) {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        // SAFETY: AppKit initializes this process-wide constant.
-        let string_type = unsafe { NSPasteboardTypeString };
-        let Some(text) = pasteboard.stringForType(string_type) else {
-            return;
+        self.insert_from_pasteboard(&NSPasteboard::generalPasteboard());
+    }
+
+    /// A drop, wherever it landed.
+    ///
+    /// This is the one entry point that can arrive while a panel owns the keyboard: a drop
+    /// never passes through the key handler, so nothing upstream has had the chance to
+    /// claim it the way `paste_into_overlay` claims `⌘V`. The overlay test lives here and
+    /// **not** in [`Self::insert_from_pasteboard`] — putting it there would also catch the
+    /// palette's own `Paste` command, which `⌘⏎` runs with the panel deliberately left
+    /// open, and send the clipboard into the search box the user was typing the command
+    /// into.
+    fn insert_dropped(&self, pasteboard: &NSPasteboard) -> bool {
+        if self.ivars().renderer.borrow().overlay_has_focus() {
+            // Unescaped, because a panel's field is a search box and not a shell: the
+            // backslashes that keep a name one argument at the prompt would only stop the
+            // query matching the name it was taken from.
+            if let Some(text) = pasteboard::panel_paste(pasteboard) {
+                self.ivars()
+                    .renderer
+                    .borrow_mut()
+                    .overlay_paste(&text, current_time());
+                return true;
+            }
+            // Nothing a text field can hold — an image, which `panel_paste` will not
+            // materialise. Falling through to the session rather than refusing keeps
+            // `draggingEntered:` honest: it answers `Copy` without reading the pasteboard,
+            // so a drop it invited must not bounce back off a panel that happens to be up.
+        }
+        self.insert_from_pasteboard(pasteboard)
+    }
+
+    /// Text arriving from outside the terminal — a `⌘V` or a drop — sent to the session.
+    /// Returns whether anything was inserted.
+    ///
+    /// One function for both because they are one question: [`pasteboard::prompt_paste`]
+    /// decides what a pasteboard means, and this decides how it reaches the pty. A file
+    /// copied in Finder and the same file dragged in therefore behave identically, which
+    /// is the point.
+    fn insert_from_pasteboard(&self, pasteboard: &NSPasteboard) -> bool {
+        let Some(found) = pasteboard::prompt_paste(pasteboard) else {
+            return false;
         };
         let now = current_time();
         let mut renderer = self.ivars().renderer.borrow_mut();
-        let bytes = keys::encode_paste(&text.to_string(), renderer.bracketed_paste());
+        let bytes = match found {
+            // As if typed, never bracketed: under bracketed paste a shell takes the run as
+            // literal text, and having it read the escaping as characters is the one thing
+            // the escaping exists to prevent.
+            PromptPaste::Words(words) => words.into_bytes(),
+            PromptPaste::Text(text) => keys::encode_paste(&text, renderer.bracketed_paste()),
+            // The clipboard held a picture and the disk would not take it. Staying quiet
+            // is what would make that indistinguishable from an empty clipboard — `⌘V`
+            // pressed, nothing happened, nothing said — so it beeps like any other lost
+            // input.
+            PromptPaste::Unwritable => {
+                objc2_app_kit::NSBeep();
+                return false;
+            }
+        };
         let accepted = renderer.send_input(&bytes, now, false);
         if input_loss_is_audible(accepted, renderer.child_exited()) {
             objc2_app_kit::NSBeep();
         }
+        true
     }
 
     /// Asks the window for `mouseMoved:` while a panel is open, ⌘ is held, or the child
@@ -4089,6 +4179,28 @@ fn wants_mouse_moved(panel_open: bool, hover_armed: bool, terminal_motion: bool)
 /// arrived, and by design the pane of a dead session stays open precisely so it can
 /// be scrolled and read, which people do while typing into it. Beeping on every keystroke
 /// there turns a held key into a machine gun.
+/// What a pane accepts from a drag.
+///
+/// Registration is a flag on the view, not a subscription. Until a drag session actually
+/// enters this window nothing here is called, no timer runs and no extra event is asked
+/// for — which is what makes this the opposite of `acceptsMouseMovedEvents`, and why that
+/// one is gated four ways in [`TerminalView::sync_mouse_moved_events`] and this one is not
+/// gated at all.
+///
+/// Images are on the list so that an image dragged out of a browser — which is pixels, not
+/// a file — takes the same route a pasted screenshot does.
+fn dragged_types() -> Retained<NSArray<NSPasteboardType>> {
+    // SAFETY: AppKit initializes these process-wide constants.
+    unsafe {
+        NSArray::from_slice(&[
+            NSPasteboardTypeFileURL,
+            NSPasteboardTypeString,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+        ])
+    }
+}
+
 fn input_loss_is_audible(accepted: bool, child_exited: bool) -> bool {
     !accepted && !child_exited
 }
