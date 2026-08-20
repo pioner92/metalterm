@@ -20,7 +20,7 @@
 //! ```
 //!
 //! **What makes it end to end rather than a replay:** the child is spawned by `Pty`, so it
-//! inherits the `TERM=metalterm` and the compiled `~/.terminfo` entry that `install_terminfo`
+//! inherits the `TERM=xterm-metalterm` and the compiled `~/.terminfo` entry that `install_terminfo`
 //! writes from `metalterm.terminfo`'s own bytes. Nothing here tells neovim what to send. It
 //! reads the capability we publish and decides for itself.
 
@@ -130,7 +130,7 @@ fn a_real_neovim_paints_an_undercurl_in_the_colour_it_asked_for() {
 
     // **The fake-`$SHELL` device**, exactly as `shell_command.rs` uses it: `shell.command`
     // names the probe, so the program under test is spawned through the one real spawn path
-    // — with the `TERM=metalterm` and the compiled terminfo entry that path installs. That is
+    // — with the `TERM=xterm-metalterm` and the compiled terminfo entry that path installs. That is
     // the whole point: nothing here hands neovim a capability list.
     let config = root.join("config");
     std::fs::create_dir_all(config.join("metalterm")).expect("could not create the config");

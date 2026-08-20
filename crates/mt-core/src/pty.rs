@@ -772,7 +772,7 @@ impl ShellExec {
 
         let mut env = Vec::new();
         for (key, value) in std::env::vars_os() {
-            if overridden(key.as_bytes()) {
+            if overridden(key.as_bytes()) || inherited_lie(key.as_bytes()) {
                 continue;
             }
             let mut pair = Vec::with_capacity(key.as_bytes().len() + value.as_bytes().len() + 1);
@@ -877,6 +877,52 @@ impl ShellExec {
             expects_edit_line: zsh_reports,
         })
     }
+}
+
+/// A variable this process inherited that would be a lie inside the session it is about
+/// to open, and so is dropped rather than passed on. Two families:
+///
+/// * `COLUMNS`/`LINES`/`TERMCAP` describe a terminal that is not this one. The pty's
+///   winsize is the authority on the geometry and is set before the child ever runs, but
+///   a stale `COLUMNS` inherited from whatever launched us outranks that ioctl in every
+///   program that reads the variable first.
+/// * the identity of *another* terminal emulator, which is exactly what a `cargo run` out
+///   of Ghostty or iTerm hands the child. `LC_TERMINAL` is the worst of them because it
+///   does not stop at this machine: `SendEnv LANG LC_*` in `/etc/ssh/ssh_config` carries
+///   it across an `ssh`, where a remote program is told it is talking to iTerm2 and
+///   nothing on that side can contradict it. The prefixed families are what those
+///   terminals' own shell integrations look themselves up by.
+///
+/// **Only whole prefixes that name a product**, never `LC_`: `LC_ALL`, `LC_CTYPE` and the
+/// rest are the user's locale and have nothing to do with any terminal.
+/// `TERM`, `COLORTERM` and both `TERM_PROGRAM` variables are dropped by `overridden`
+/// instead, for the plainer reason that this spawn sets its own.
+fn inherited_lie(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"COLUMNS"
+            | b"LINES"
+            | b"TERMCAP"
+            | b"TERM_SESSION_ID"
+            | b"LC_TERMINAL"
+            | b"LC_TERMINAL_VERSION"
+            | b"VTE_VERSION"
+            | b"WINDOWID"
+            // Multiplexers, which are the same lie one layer up: a session started from
+            // inside one hands the child a socket path for a session it is not in, and
+            // shell integrations and prompts branch on exactly these names.
+            | b"TMUX"
+            | b"TMUX_PANE"
+            | b"STY"
+            | b"TERMINOLOGY"
+    ) || key.starts_with(b"ITERM_")
+        || key.starts_with(b"GHOSTTY_")
+        || key.starts_with(b"KITTY_")
+        || key.starts_with(b"ALACRITTY_")
+        || key.starts_with(b"WEZTERM_")
+        || key.starts_with(b"WARP_")
+        || key.starts_with(b"KONSOLE_")
+        || key.starts_with(b"ZELLIJ")
 }
 
 fn push_theme_env(env: &mut Vec<CString>, theme: Theme) -> io::Result<()> {
@@ -1091,13 +1137,27 @@ struct ZshIntegration {
 /// program then drops to `dumb` and the session is barely usable. Over `ssh` the remote
 /// host has its own database and this entry is not there, which is the same reason every
 /// terminal that ships one keeps the fallback.
+/// The name of the entry we ship, which is the `TERM` a child gets once it compiles.
+///
+/// **The `xterm-` prefix is the point of the name.** Software that decides what a
+/// terminal can do by matching `$TERM` against `xterm*` — rather than by reading the
+/// database — is still everywhere, which is why kitty ships `xterm-kitty` and Ghostty
+/// ships `xterm-ghostty`. `metalterm` stays on as an alias inside the entry, so a `TERM`
+/// inherited from an older build still resolves to the same capabilities — and it takes
+/// [`file_the_alias`] to make that true rather than only the entry declaring it.
+pub const TERM_NAME: &str = "xterm-metalterm";
+
+/// The `TERM` a child gets when the entry could not be compiled: it understates us
+/// rather than naming something the child cannot look up.
+const TERM_FALLBACK: &str = "xterm-256color";
+
 fn prepare_terminfo() -> &'static str {
     static TERM: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     TERM.get_or_init(|| {
         if install_terminfo().is_ok() {
-            "metalterm"
+            TERM_NAME
         } else {
-            "xterm-256color"
+            TERM_FALLBACK
         }
     })
 }
@@ -1129,14 +1189,19 @@ const fn fnv1a(bytes: &[u8]) -> u64 {
 const TERMINFO_HASH: u64 = fnv1a(include_bytes!("metalterm.terminfo"));
 
 /// Where the compiled-from source for the embedded terminfo entry lives, once written.
-/// The version stays in the name purely as a human-readable hint for anyone listing
-/// `/tmp` — the hash is what the cache decision below actually keys on.
+///
+/// **The content hash is the whole key, and `CARGO_PKG_VERSION` is deliberately no longer
+/// in the name.** It used to be, described as a human-readable hint — but the name *is*
+/// the key here, so every version bump recompiled an entry whose bytes had not moved and
+/// left another file behind doing it. Measured before the change: two files, one hash,
+/// `…-0.1.1-c8a522762755395f.ti` beside `…-0.1.2-c8a522762755395f.ti`. Now the file
+/// invalidates exactly when the entry's bytes change, which is what the paragraph below
+/// always claimed it did.
 fn terminfo_source_path(temp_dir: &Path) -> PathBuf {
     temp_dir.join(format!(
-        "metalterm-terminfo-{}-{}-{:016x}.ti",
+        "metalterm-terminfo-{}-{:016x}.ti",
         // SAFETY: getuid has no preconditions and does not allocate.
         unsafe { libc::getuid() },
-        env!("CARGO_PKG_VERSION"),
         TERMINFO_HASH,
     ))
 }
@@ -1149,24 +1214,80 @@ fn install_terminfo() -> io::Result<()> {
     install_terminfo_into(&db, &std::env::temp_dir())
 }
 
+/// The `|`-joined names a compiled copy of *this* entry begins with — what a file has to
+/// say to be this entry rather than an older one filed under the same name. It is the
+/// first thing in a compiled entry after its 12-byte header, and the only part of the
+/// binary format anything here reads.
+const ENTRY_NAMES: &str = "xterm-metalterm|metalterm|MetalTerm terminal emulator";
+
+/// Where a compiled entry called `name` would be filed under `db`, and whether it is
+/// there. `tic` uses the first letter of the name — but ncurses 6 on macOS uses that
+/// letter's hex code instead (`78`, not `x`), so both spellings are candidates and an
+/// existing file wins over either.
+fn compiled_entry_path(db: &Path, name: &str, prefer_hex: bool) -> PathBuf {
+    let first = name.as_bytes().first().copied().unwrap_or(b'_');
+    let letter = (first as char).to_string();
+    let hex = format!("{first:02x}");
+    let (first_choice, second) = if prefer_hex { (&hex, &letter) } else { (&letter, &hex) };
+    let preferred = db.join(first_choice).join(name);
+    let other = db.join(second).join(name);
+    if !preferred.exists() && other.exists() {
+        other
+    } else {
+        preferred
+    }
+}
+
+/// The names section of the compiled entry filed under `name`, or `None` when nothing is
+/// filed there (or the file is too short to be an entry).
+fn compiled_entry_names(db: &Path, name: &str) -> Option<String> {
+    for prefer_hex in [false, true] {
+        let path = compiled_entry_path(db, name, prefer_hex);
+        let Ok(bytes) = fs::read(&path) else { continue };
+        // magic + five shorts, then the NUL-terminated names.
+        let names = bytes.get(12..)?.split(|&b| b == 0).next()?;
+        return Some(String::from_utf8_lossy(names).into_owned());
+    }
+    None
+}
+
 /// `db` and `temp_dir` are parameters (rather than reading `HOME`/`std::env::temp_dir()`
 /// directly) so tests can point both at a scratch directory and never touch the user's
 /// real `~/.terminfo`.
+///
+/// **A database that already holds a build older than the `xterm-` rename** gets its
+/// primary entry from `tic` and its alias from [`file_the_alias`], which exists because
+/// `tic` refuses that half. See its comment for what was measured.
 fn install_terminfo_into(db: &Path, temp_dir: &Path) -> io::Result<()> {
-    // `tic` files an entry under the first letter of its name — but ncurses 6 on macOS
-    // uses the letter's hex code instead (`6d`, not `m`). Checking only one of the two
-    // means recompiling on every single session, which is how this was found.
-    let compiled = ["m", "6d"]
+    // The letters follow `TERM_NAME`, and it is the *primary* name that is probed for:
+    // compiling the entry writes `78/xterm-metalterm`, and the `metalterm` alias is filed
+    // separately — by `file_the_alias` below rather than by `tic`, for the reason given
+    // there.
+    // **What counts as compiled is an entry that says it is ours**, not merely a file at
+    // the right path. Dropping the version from the cache marker cost one thing on the
+    // way: under the old scheme a version bump recompiled everything, so a truncated or
+    // hand-edited `~/.terminfo` entry was eventually rewritten by simple churn, and a
+    // purely content-keyed cache would trust that file for good. Reading the names
+    // section — twelve bytes in, which `compiled_entry_names` already does for the
+    // alias — buys the self-healing back without the spurious recompiles.
+    let compiled = ["x", "78"]
         .iter()
-        .map(|dir| db.join(dir).join("metalterm"))
-        .find(|path| path.exists());
+        .map(|dir| db.join(dir).join(TERM_NAME))
+        .find(|path| path.exists())
+        .filter(|_| compiled_entry_names(db, TERM_NAME).as_deref() == Some(ENTRY_NAMES));
     let source = terminfo_source_path(temp_dir);
     // Content-hash-keyed (see `fnv1a`): invalidates exactly when the embedded entry's
     // bytes change, never otherwise. Stale files for old content/versions are left
-    // behind in /tmp uncleaned — they're a few KB each and /tmp self-clears, and this
-    // matches the pre-existing behaviour (the version-stamped name was never cleaned
-    // up either).
+    // behind in the temp directory uncleaned — they're a few KB each and it self-clears,
+    // and this matches the pre-existing behaviour (the version-stamped name was never
+    // cleaned up either).
     if compiled.is_some() && source.exists() {
+        // The alias is checked on this path too, and not only after a compile. A database
+        // can hold the current primary entry beside an older build's `metalterm` — an
+        // upgrade whose `tic` run predates `file_the_alias` leaves exactly that — and a
+        // cache hit would otherwise mean the alias stays stale for good. It costs one
+        // stat and one short read, once per process, against a `OnceLock`.
+        file_the_alias(db);
         return Ok(());
     }
     fs::create_dir_all(db)?;
@@ -1192,7 +1313,57 @@ fn install_terminfo_into(db: &Path, temp_dir: &Path) -> io::Result<()> {
             Err(err) => Err(err),
         };
     }
+    file_the_alias(db);
     Ok(())
+}
+
+/// Files the `metalterm` alias, which is the one part of the entry `tic` will not install
+/// on the machines that need it.
+///
+/// **`tic` writes an alias only when the name is free.** A machine that ran a build from
+/// before the `xterm-` rename has this app's *older* entry filed as `metalterm`, and `tic`
+/// declines to touch it — measured: `alias metalterm multiply defined`, exit status 0, the
+/// old file left exactly as it was. So the primary entry lands correctly and the alias
+/// silently stays behind on the old capabilities: no `rep`, no `Smulx`, and the
+/// `u8=\E[?1;2c` this entry exists to stop claiming. The alias would then be decorative
+/// precisely where it was meant to help, which is the opposite of what it promises.
+///
+/// What is written is a byte-for-byte copy of the primary — which is exactly what `tic`
+/// itself writes on a clean machine, measured: after compiling into an empty directory,
+/// `6d/metalterm` and `78/xterm-metalterm` were both 3807 bytes with the same SHA-256.
+///
+/// **Only over this app's own entry.** An entry whose primary name is `metalterm` has only
+/// ever come from this app; anything else filed under that name belongs to whoever put it
+/// there and is left alone. Best-effort throughout: the primary entry is what `TERM` names
+/// and it is already installed, so a failure here costs the alias and nothing else.
+fn file_the_alias(db: &Path) {
+    const ALIAS: &str = "metalterm";
+    match compiled_entry_names(db, ALIAS).as_deref() {
+        // Already this entry — nothing to do, and the common case after the first run.
+        Some(ENTRY_NAMES) => return,
+        // Somebody else's `metalterm`. Not ours to replace.
+        Some(names) if !names.starts_with("metalterm|") => return,
+        _ => {}
+    }
+    let Some(primary) = ["x", "78"]
+        .iter()
+        .map(|dir| db.join(dir).join(TERM_NAME))
+        .find(|path| path.exists())
+    else {
+        return;
+    };
+    // The alias is filed the way `tic` filed the primary on this machine: hex for hex,
+    // letter for letter, so the two never land in different halves of one database.
+    let prefer_hex = primary
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir.len() > 1);
+    let path = compiled_entry_path(db, ALIAS, prefer_hex);
+    let Ok(bytes) = fs::read(&primary) else { return };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, bytes);
 }
 
 /// Where the user's own startup files are read from, and whether they had a `ZDOTDIR` of
@@ -2119,7 +2290,7 @@ mod tests {
     fn term_names_an_entry_that_actually_resolves() {
         let term = prepare_terminfo();
         assert!(
-            matches!(term, "metalterm" | "xterm-256color"),
+            matches!(term, TERM_NAME | TERM_FALLBACK),
             "unexpected TERM {term:?}"
         );
         let found = std::process::Command::new("infocmp")
@@ -2145,7 +2316,7 @@ mod tests {
         ));
         let db = dir.join("db");
         let temp_dir = dir.join("tmp");
-        fs::create_dir_all(db.join("m")).unwrap();
+        fs::create_dir_all(db.join("x")).unwrap();
         fs::create_dir_all(&temp_dir).unwrap();
         (db, temp_dir)
     }
@@ -2153,13 +2324,24 @@ mod tests {
     /// When both the compiled entry and the content-hashed source already exist, the
     /// cache must skip straight to `Ok` and touch neither — this is the fast path that
     /// makes `prepare_terminfo` cheap on every ordinary launch.
+    ///
+    /// **The entry is planted with `tic` rather than faked with a marker string**, and the
+    /// difference is `a_damaged_entry_does_not_count_as_compiled`: since the cache reads
+    /// the names section before trusting a file, a stand-in that is not this entry no
+    /// longer counts as compiled — it forces exactly the recompile this test is asserting
+    /// the absence of. The source file is the discriminator that survives, and it is the
+    /// stronger one: a real run rewrites it before it ever reaches `tic`.
     #[test]
     fn install_terminfo_skips_recompiling_when_the_content_hash_is_already_cached() {
         let (db, temp_dir) = scratch_terminfo_dirs("skip");
-        // Satisfies `compiled.is_some()`; `tic` writes under `6d` on this machine's
-        // ncurses, so a successful (real) compile would never touch this file — safe
-        // to use as a "did tic run" sentinel too.
-        fs::write(db.join("m").join("metalterm"), b"compiled-marker").unwrap();
+        if !plant_entry(
+            &db,
+            &temp_dir,
+            std::str::from_utf8(include_bytes!("metalterm.terminfo")).unwrap(),
+        ) {
+            let _ = fs::remove_dir_all(db.parent().unwrap());
+            return; // no tic on this machine
+        }
         let source = terminfo_source_path(&temp_dir);
         fs::write(&source, b"SENTINEL-DO-NOT-OVERWRITE").unwrap();
 
@@ -2170,14 +2352,209 @@ mod tests {
             b"SENTINEL-DO-NOT-OVERWRITE",
             "the cached source was rewritten even though nothing should have run"
         );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// Backdates a file an hour.
+    ///
+    /// **This is what makes the two tests below reproduce the field**, and it took a
+    /// bisect to find. `tic`'s refusal to replace an entry filed under an alias is decided
+    /// by mtime, in the direction nobody guesses: an existing entry *older* than the
+    /// source is kept and warned about (`alias metalterm multiply defined`), while one
+    /// dated *later* than the source is silently overwritten. A planted entry is newer
+    /// than the source `install_terminfo_into` has just written, so without this call the
+    /// tests measure the overwrite branch — the one that never happens on a real machine,
+    /// where the alias was compiled long before the build that replaces it.
+    fn backdate(path: &Path) {
+        let stamp = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let secs = stamp
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as libc::time_t;
+        let times = [
+            libc::timeval { tv_sec: secs, tv_usec: 0 },
+            libc::timeval { tv_sec: secs, tv_usec: 0 },
+        ];
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is NUL-terminated and `times` is the two-element array utimes
+        // documents.
+        assert_eq!(unsafe { libc::utimes(c_path.as_ptr(), times.as_ptr()) }, 0);
+    }
+
+    /// Compiles `body` into `db` under whatever name it declares, the way a build from
+    /// before the `xterm-` rename left its entry behind.
+    fn plant_entry(db: &Path, temp_dir: &Path, body: &str) -> bool {
+        let source = temp_dir.join("planted.ti");
+        fs::write(&source, body).unwrap();
+        let Ok(status) = std::process::Command::new("tic")
+            .args(["-x", "-o"])
+            .arg(db)
+            .arg(&source)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        else {
+            return false; // no tic on this machine
+        };
+        assert!(status.success(), "could not plant {body:?}");
+        true
+    }
+
+    /// A compiled entry that is not ours must not satisfy the cache. The version left the
+    /// marker's filename so that unchanged content stops recompiling, and this is what
+    /// keeps that from also meaning "trust whatever file is at that path forever": a
+    /// truncated or hand-edited entry used to be washed away by the next version bump.
+    #[test]
+    fn a_damaged_entry_does_not_count_as_compiled() {
+        let (db, temp_dir) = scratch_terminfo_dirs("damaged");
+        if !plant_entry(
+            &db,
+            &temp_dir,
+            std::str::from_utf8(include_bytes!("metalterm.terminfo")).unwrap(),
+        ) {
+            let _ = fs::remove_dir_all(db.parent().unwrap());
+            return; // no tic on this machine
+        }
+        // Damaged *where this machine's `tic` actually filed it*: the letter or its hex
+        // code is an ncurses build's choice, and planting junk at the other spelling would
+        // be planting a file nothing ever reads.
+        let path = ["x", "78"]
+            .iter()
+            .map(|dir| db.join(dir).join(TERM_NAME))
+            .find(|path| path.exists())
+            .expect("the planted entry went somewhere unexpected");
+        // Enough of a header to be read, and the wrong entry inside it.
+        fs::write(&path, b"\x1a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00truncated-junk\0")
+            .unwrap();
+        fs::write(terminfo_source_path(&temp_dir), include_bytes!("metalterm.terminfo")).unwrap();
+
+        install_terminfo_into(&db, &temp_dir).expect("a damaged entry must be recompiled");
+
         assert_eq!(
-            fs::read(db.join("m").join("metalterm")).unwrap(),
-            b"compiled-marker",
-            "the compiled marker was touched even though the cache should have short-circuited"
+            compiled_entry_names(&db, TERM_NAME).as_deref(),
+            Some(ENTRY_NAMES),
+            "the cache trusted a file that was not this entry"
         );
-        assert!(
-            !db.join("6d").join("metalterm").exists(),
-            "tic ran and wrote to db/6d/metalterm even though the cache should have short-circuited"
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// The same repair on the *cache-hit* path: a database holding the current primary
+    /// entry beside an older build's `metalterm`, which is what an upgrade performed by a
+    /// build between the rename and this repair leaves behind. Nothing recompiles there,
+    /// so a fix that only ran after `tic` would never reach it.
+    #[test]
+    fn a_stale_alias_is_replaced_even_when_nothing_needs_recompiling() {
+        let (db, temp_dir) = scratch_terminfo_dirs("cached");
+        if !plant_entry(
+            &db,
+            &temp_dir,
+            std::str::from_utf8(include_bytes!("metalterm.terminfo")).unwrap(),
+        ) {
+            let _ = fs::remove_dir_all(db.parent().unwrap());
+            return;
+        }
+        // The older build's alias lands on top, and the content marker makes the install
+        // take its short-circuit — the state this test exists for.
+        assert!(plant_entry(&db, &temp_dir, "metalterm|Metalterm,\n\tuse=xterm-256color,\n"));
+        fs::write(terminfo_source_path(&temp_dir), include_bytes!("metalterm.terminfo")).unwrap();
+        assert_eq!(
+            compiled_entry_names(&db, "metalterm").as_deref(),
+            Some("metalterm|Metalterm"),
+            "the older build's alias is not in place"
+        );
+
+        install_terminfo_into(&db, &temp_dir).expect("the cached path must succeed");
+
+        assert_eq!(
+            compiled_entry_names(&db, "metalterm").as_deref(),
+            Some(ENTRY_NAMES),
+            "a cache hit left the older build's alias in place"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// The upgrade this rename actually meets: a database that already holds the entry an
+    /// older build installed under `metalterm`.
+    ///
+    /// `tic` will not replace it — measured, and the reason [`file_the_alias`] exists — so
+    /// without that step the alias keeps answering with the *old* capabilities while the
+    /// primary name has the new ones, and a `TERM=metalterm` inherited from a session
+    /// started before the upgrade quietly gets neither `rep` nor `Smulx`.
+    #[test]
+    fn an_older_builds_alias_is_replaced_by_this_entry() {
+        let (db, temp_dir) = scratch_terminfo_dirs("alias");
+        if !plant_entry(
+            &db,
+            &temp_dir,
+            "metalterm|Metalterm,\n\tuse=xterm-256color,\n",
+        ) {
+            let _ = fs::remove_dir_all(db.parent().unwrap());
+            return;
+        }
+        assert_eq!(
+            compiled_entry_names(&db, "metalterm").as_deref(),
+            Some("metalterm|Metalterm"),
+            "the older build's entry is not what was planted"
+        );
+        backdate(&compiled_entry_path(&db, "metalterm", true));
+
+        install_terminfo_into(&db, &temp_dir).expect("install must succeed over an old alias");
+
+        assert_eq!(
+            compiled_entry_names(&db, "metalterm").as_deref(),
+            Some(ENTRY_NAMES),
+            "the alias still answers with the older build's entry"
+        );
+        assert_eq!(
+            compiled_entry_names(&db, TERM_NAME).as_deref(),
+            Some(ENTRY_NAMES),
+            "the primary name is not this entry"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// The other side of that: a `metalterm` somebody else put there is theirs. The guard
+    /// is the primary name of the entry already filed, and only this app has ever shipped
+    /// one whose primary name is `metalterm`.
+    ///
+    /// **[`file_the_alias`] is called directly rather than through `install_terminfo_into`,
+    /// and the distinction is the honest scope of the guard.** What this app writes is
+    /// ours to promise. What `tic` does to a colliding alias is not: measured, `tic` will
+    /// overwrite a foreign `metalterm` of its own accord whenever that file is dated later
+    /// than the source being compiled. Asserting through the whole install would be
+    /// claiming a protection this code cannot give.
+    #[test]
+    fn an_entry_this_app_did_not_write_is_left_alone() {
+        let (db, temp_dir) = scratch_terminfo_dirs("foreign");
+        const FOREIGN: &str = "someone-elses|metalterm|not ours at all";
+        // Ours first, so `file_the_alias` has a primary to copy and reaches the guard
+        // rather than returning for want of a source; the foreign entry lands on the
+        // alias afterwards, which is the state the guard has to recognise.
+        if !plant_entry(
+            &db,
+            &temp_dir,
+            std::str::from_utf8(include_bytes!("metalterm.terminfo")).unwrap(),
+        ) {
+            let _ = fs::remove_dir_all(db.parent().unwrap());
+            return;
+        }
+        assert!(plant_entry(
+            &db,
+            &temp_dir,
+            &format!("{FOREIGN},\n\tuse=xterm-256color,\n")
+        ));
+        assert_eq!(
+            compiled_entry_names(&db, "metalterm").as_deref(),
+            Some(FOREIGN),
+            "the planted foreign entry did not survive its own planting"
+        );
+
+        file_the_alias(&db);
+
+        assert_eq!(
+            compiled_entry_names(&db, "metalterm").as_deref(),
+            Some(FOREIGN),
+            "an entry this app did not write was overwritten"
         );
         let _ = fs::remove_dir_all(db.parent().unwrap());
     }
@@ -2185,11 +2562,11 @@ mod tests {
     /// Pins the bug this fix closes: editing `metalterm.terminfo`'s content — with no
     /// version bump, exactly what commit 77824d6 did — must cause a recompile.
     ///
-    /// Simulated as what a real upgrade leaves behind: a machine that ran the previous
-    /// binary has the *legacy, version-only* filename cached in `/tmp`, holding whatever
-    /// was compiled from the pre-edit entry — the exact name `terminfo_source_path`
-    /// produced before this fix. This test plants that legacy file (not a fabricated
-    /// hash) and expects the current, differently-shaped path to be created fresh.
+    /// Simulated as what a real upgrade leaves behind: a machine that ran a previous
+    /// binary has an older cache filename sitting in the temp directory, holding whatever
+    /// was compiled from the pre-edit entry. This test plants every shape
+    /// `terminfo_source_path` has ever produced (not a fabricated hash) and expects the
+    /// current, differently-shaped path to be created fresh.
     ///
     /// `assert_ne!` below is the other half of the guarantee this relies on: different
     /// content must hash differently, or a content edit could coincidentally collide
@@ -2203,14 +2580,30 @@ mod tests {
         );
 
         let (db, temp_dir) = scratch_terminfo_dirs("invalidate");
-        fs::write(db.join("m").join("metalterm"), b"compiled-marker").unwrap();
-        // The pre-fix cache filename: version-stamped, no content hash.
-        let legacy_source = temp_dir.join(format!(
-            "metalterm-terminfo-{}-{}.ti",
-            unsafe { libc::getuid() },
-            env!("CARGO_PKG_VERSION"),
-        ));
-        fs::write(&legacy_source, b"the pre-edit entry, compiled by the previous binary").unwrap();
+        fs::write(db.join("x").join(TERM_NAME), b"compiled-marker").unwrap();
+        // Both filename shapes this cache has ever used, because a machine upgrading from
+        // either must still recompile: the original version-only name, and the
+        // version-*and*-hash one that replaced it (and that recompiled on a version bump
+        // alone — the reason the version is gone from the name now).
+        for legacy in [
+            format!(
+                "metalterm-terminfo-{}-{}.ti",
+                unsafe { libc::getuid() },
+                env!("CARGO_PKG_VERSION"),
+            ),
+            format!(
+                "metalterm-terminfo-{}-{}-{:016x}.ti",
+                unsafe { libc::getuid() },
+                env!("CARGO_PKG_VERSION"),
+                TERMINFO_HASH,
+            ),
+        ] {
+            fs::write(
+                temp_dir.join(legacy),
+                b"the pre-edit entry, compiled by the previous binary",
+            )
+            .unwrap();
+        }
 
         let Ok(tic_version) = std::process::Command::new("tic")
             .arg("-V")
@@ -2276,7 +2669,7 @@ mod tests {
         assert!(status.success(), "tic could not compile the metalterm entry");
         let out = std::process::Command::new("infocmp")
             .env("TERMINFO", &dir)
-            .args(["-x", "metalterm"])
+            .args(["-x", TERM_NAME])
             .output()
             .expect("infocmp");
         let text = String::from_utf8_lossy(&out.stdout);
@@ -2295,14 +2688,50 @@ mod tests {
         // advertising an unimplemented capability sends every program down a path we drop
         // (R4e), and *not* advertising an implemented one means neovim never emits the
         // sequence at all, which is the state G6 was filed against.
-        for capability in ["E3", "Setulc", "Setulc1", "Smulx", "Su", "Sync", "Tc"] {
+        //
+        // The second row is the batch this entry had been understating since the features
+        // themselves landed: strikeout, `REP`, the title, SGR mouse, bracketed paste,
+        // focus reporting, the palette reset and the kitty keyboard protocol all work, and
+        // all of them were invisible to any program that reads the database first.
+        for capability in [
+            "E3", "Setulc", "Setulc1", "Smulx", "Su", "Sync", "Tc", //
+            "smxx", "rmxx", "rep", "hs", "tsl", "fsl", "dsl", "XM", "xm", "BE", "BD", "PS",
+            "PE", "fe", "fd", "kxIN", "kxOUT", "oc", "fullkbd",
+        ] {
             assert!(tokens.contains(capability), "{capability} missing from the entry");
         }
+        // The alias has to survive too, or a `TERM=metalterm` written down anywhere — an
+        // older build's session, an entry installed by hand on a remote host — stops
+        // resolving the day the primary name gains its `xterm-` prefix.
+        //
+        // **Read out of the compiled file, never asked of `infocmp`**, and that is the
+        // whole point of this assertion's shape. `TERMINFO=<dir>` is not isolation:
+        // ncurses searches it and *then* `$HOME/.terminfo`, so `infocmp -x metalterm`
+        // answers from the developer's own database when the scratch entry has no alias
+        // at all. Measured — with `|metalterm|` deleted from the source, `tic` wrote only
+        // `78/xterm-metalterm` and the `infocmp` spelling of this assertion still exited
+        // 0, reading `~/.terminfo/6d/metalterm`. It could not fail, which is not a test.
+        assert_eq!(
+            compiled_entry_names(&dir, "metalterm").as_deref(),
+            Some(ENTRY_NAMES),
+            "the `metalterm` alias is not a copy of this entry"
+        );
+        assert_eq!(
+            compiled_entry_names(&dir, TERM_NAME).as_deref(),
+            Some(ENTRY_NAMES),
+            "the primary name is not this entry"
+        );
         // `ol` stays here and it is not the underline-colour reset: no entry on this machine
         // defines it (checked with `infocmp -x` against xterm-direct, tmux-256color and
         // alacritty), and every consumer of `Setulc` emits `\e[59m` literally instead.
+        //
+        // `RV`/`XR` are refusals of a different kind and belong here for it: `CSI > c` and
+        // `CSI > q` are both answered, but ncurses reads the answer through `rv`/`xr`,
+        // regular expressions this entry cannot check against our replies. Declaring the
+        // query without a pattern that matches leaves a prober waiting out a timeout for
+        // an answer it was handed and could not read.
         for capability in [
-            "Cr", "Cs", "ccc", "flash", "initc", "mc0", "mc4", "mc5",
+            "Cr", "Cs", "RV", "XR", "ccc", "flash", "initc", "mc0", "mc4", "mc5",
             "mc5i", "meml", "memu", "ol", "rmm", "smm",
         ] {
             assert!(
@@ -2312,7 +2741,7 @@ mod tests {
         }
         let erase_saved = std::process::Command::new("tput")
             .env("TERMINFO", &dir)
-            .args(["-T", "metalterm", "E3"])
+            .args(["-T", TERM_NAME, "E3"])
             .output()
             .expect("tput");
         assert!(erase_saved.status.success(), "tput could not expand E3");
@@ -2320,7 +2749,7 @@ mod tests {
         for (parameter, expected) in [("1", b"\x1b[?2026h"), ("2", b"\x1b[?2026l")] {
             let expanded = std::process::Command::new("tput")
                 .env("TERMINFO", &dir)
-                .args(["-T", "metalterm", "Sync", parameter])
+                .args(["-T", TERM_NAME, "Sync", parameter])
                 .output()
                 .expect("tput");
             assert!(expanded.status.success(), "tput could not expand Sync");
@@ -2343,7 +2772,7 @@ mod tests {
         ] {
             let expanded = std::process::Command::new("tput")
                 .env("TERMINFO", &dir)
-                .args(["-T", "metalterm", capability, parameter])
+                .args(["-T", TERM_NAME, capability, parameter])
                 .output()
                 .expect("tput");
             assert!(expanded.status.success(), "tput could not expand {capability}");
@@ -2352,7 +2781,117 @@ mod tests {
                 "{capability} {parameter} expanded to something the parser does not read"
             );
         }
+        // The same pinning for the capabilities that carry more than one parameter, which
+        // are the ones an entry gets subtly wrong. `rep` prints the character once and
+        // repeats it `n-1` times, which is what `CSI b`'s arm does with `last_printed`,
+        // and `XM` asks for exactly the two modes `Tracking` implements.
+        //
+        // **`xm` expands with a trailing `;` that our own reports do not carry** —
+        // `\x1b[<0;4;5;M` here against `mouse.rs`'s `\x1b[<0;4;5M` — and the difference is
+        // deliberate on both sides. Nothing expands `xm` to *generate* bytes: the terminal
+        // writes the report itself and ncurses' SGR-1006 reader is hardcoded, so `xm`'s
+        // only job is to say which of the mouse encodings to expect. The string is
+        // ncurses' own `xterm+sm+1006`, byte-identical to the one Ghostty ships (checked
+        // with `infocmp -x -1 xterm-ghostty` against its bundle) — a "corrected" spelling
+        // would differ from the one every consumer compares against, and would be
+        // measuring our own guess instead of the ecosystem's contract.
+        for (capability, parameters, expected) in [
+            ("rep", &["65", "5"][..], &b"A\x1b[4b"[..]),
+            ("xm", &["3", "4", "0", "1"][..], &b"\x1b[<0;4;5;M"[..]),
+            ("XM", &["1"][..], &b"\x1b[?1006;1000h"[..]),
+            ("XM", &["0"][..], &b"\x1b[?1006;1000l"[..]),
+        ] {
+            let expanded = std::process::Command::new("tput")
+                .env("TERMINFO", &dir)
+                .args(["-T", TERM_NAME, capability])
+                .args(parameters)
+                .output()
+                .expect("tput");
+            assert!(expanded.status.success(), "tput could not expand {capability}");
+            assert_eq!(
+                expanded.stdout, expected,
+                "{capability} {parameters:?} expanded to something this terminal does not \
+                 speak"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `u8` is the shape of the answer to `u9`, and the two have to describe one
+    /// terminal. The entry inherited `u8=\E[?1;2c` from `xterm-256color` — a VT100 with
+    /// AVO — while `csi_dispatch` answers `\E[?62;22c`, a VT220 that does ANSI colour, so
+    /// anything matching the reply against the declared literal never matched. The fix is
+    /// the pattern form, and this is what stops the literal coming back: the reply is
+    /// generated by the parser, not typed in here, so a change to either side has to keep
+    /// them agreeing.
+    #[test]
+    fn the_primary_da_answer_has_the_shape_the_entry_declares() {
+        let entry = std::str::from_utf8(include_bytes!("metalterm.terminfo")).unwrap();
+        assert!(
+            entry.contains("u8=\\E[?%[;0123456789]c,"),
+            "the entry no longer declares `u8` as a pattern"
+        );
+
+        let mut term = crate::term::Term::new(20, 5);
+        term.advance(b"\x1b[c", 0);
+        let reply = std::mem::take(&mut term.state.reply);
+
+        let body = reply
+            .strip_prefix(b"\x1b[?")
+            .and_then(|rest| rest.strip_suffix(b"c"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "primary DA answered {:?}, which `\\E[?%[;0123456789]c` cannot match",
+                    String::from_utf8_lossy(&reply)
+                )
+            });
+        assert!(
+            !body.is_empty() && body.iter().all(|b| b.is_ascii_digit() || *b == b';'),
+            "primary DA answered {:?}, whose body is not the `;0123456789` set the \
+             pattern accepts",
+            String::from_utf8_lossy(&reply)
+        );
+    }
+
+    /// The scrub is a predicate rather than a `set_var` dance in a test because `$SHELL`
+    /// already taught this file what process-wide environment mutation costs: it needs a
+    /// lock, and it makes the test order-dependent. Both directions are pinned here — the
+    /// dropping matters, and so does the *not* dropping, since one careless prefix would
+    /// take the user's whole locale with it.
+    #[test]
+    fn only_another_terminals_leftovers_are_dropped_from_the_child_environment() {
+        for key in [
+            "COLUMNS",
+            "LINES",
+            "TERMCAP",
+            "TERM_SESSION_ID",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "VTE_VERSION",
+            "WINDOWID",
+            "ITERM_PROFILE",
+            "ITERM_SESSION_ID",
+            "GHOSTTY_RESOURCES_DIR",
+            "KITTY_WINDOW_ID",
+            "ALACRITTY_WINDOW_ID",
+            "WEZTERM_PANE",
+            "WARP_HONOR_PS1",
+            "KONSOLE_VERSION",
+            "ZELLIJ",
+            "ZELLIJ_SESSION_NAME",
+            "TMUX",
+            "TMUX_PANE",
+            "STY",
+            "TERMINOLOGY",
+        ] {
+            assert!(inherited_lie(key.as_bytes()), "{key} is passed on to the child");
+        }
+        for key in [
+            "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "USER",
+            "TMPDIR", "SSH_AUTH_SOCK", "EDITOR", "TERMINFO", "COLUMNS_PER_PAGE",
+        ] {
+            assert!(!inherited_lie(key.as_bytes()), "{key} is wrongly dropped");
+        }
     }
 
     #[test]
@@ -2364,6 +2903,18 @@ mod tests {
             out.contains("TP=metalterm"),
             "TERM_PROGRAM not set; got:\n{out}"
         );
+    }
+
+    /// The other half of `term_names_an_entry_that_actually_resolves`: that name has to
+    /// reach the child. The two are separate failures — the entry can compile perfectly
+    /// and the variable still not arrive — and only this one goes through a real spawn.
+    #[test]
+    fn the_child_sees_the_term_the_entry_was_installed_under() {
+        let expected = format!("T={}", prepare_terminfo());
+        let pty = Pty::spawn(size()).expect("could not spawn a pty");
+        pty.write(b"printf 'T=%s\\n' \"$TERM\"\n").unwrap();
+        let out = read_until(&pty, &expected, Duration::from_secs(10));
+        assert!(out.contains(&expected), "expected {expected}; got:\n{out}");
     }
 
     #[test]
