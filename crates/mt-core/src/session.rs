@@ -492,6 +492,45 @@ impl Session {
         pgrp > 0 && pgrp != self.pty.child_pid()
     }
 
+    /// Whether the pty's foreground program has taken character-at-a-time input for
+    /// itself: something other than the shell holds the terminal *and* has turned
+    /// ICANON off.
+    ///
+    /// This is the behavioural definition of the inline-TUI class — an agent like
+    /// claude or codex, a REPL, a standalone `fzf --height` — measured directly instead
+    /// of guessed from an executable name. A program physically cannot read keystroke
+    /// input without clearing ICANON, so the predicate cannot go stale the way a name
+    /// list does. The two guards each exclude a real false positive:
+    ///
+    /// * the pgrp check excludes the shell's own prompt, which zle also holds raw, and
+    ///   with it every zle widget (a ctrl-R `fzf` runs in the shell's own pgrp);
+    /// * keying on ICANON rather than ECHO excludes password prompts — `sudo` and
+    ///   `read -s` clear only ECHO and stay canonical.
+    ///
+    /// Costs a `tcgetpgrp` and a `tcgetattr` — two syscalls, no allocation. Cheap
+    /// enough for a pump-rate caller that gates it, not for a per-frame path.
+    #[must_use]
+    pub fn foreground_reads_raw_input(&self) -> bool {
+        let fd = self.pty.raw_fd();
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: reading the foreground process group of an fd this session owns.
+        let pgrp = unsafe { libc::tcgetpgrp(fd) };
+        if pgrp <= 0 || pgrp == self.pty.child_pid() {
+            return false;
+        }
+        let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `modes` is a valid out-pointer; the struct is read only after the
+        // call reports it was filled in.
+        if unsafe { libc::tcgetattr(fd, modes.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: tcgetattr returned 0, so the struct is initialized.
+        let modes = unsafe { modes.assume_init() };
+        modes.c_lflag & libc::ICANON == 0
+    }
+
     /// Whether this pump is the one that first saw the child go, and the moment to put
     /// the screen back into a state the footer can honestly sit over.
     fn note_child_exit(&mut self, was_exited: bool, now_ms: u32) -> bool {
@@ -1190,6 +1229,73 @@ mod tests {
             session.has_foreground_command(),
             "the command holding the terminal was not seen as one"
         );
+    }
+
+    /// The distinction `foreground_reads_raw_input` exists to draw: a foreground program
+    /// that took character-at-a-time input for itself (an inline agent TUI, a REPL) versus
+    /// everything the dock must not move for. `sleep` runs canonical — no. The shell at
+    /// its prompt *is* raw under zle, but it is its own foreground — no. Only a foreground
+    /// command that turned ICANON off answers yes, and `stty -icanon -echo; sleep` is the
+    /// smallest real program in that class.
+    ///
+    /// Driven with a real shell for the same reason `has_foreground_command`'s test is:
+    /// both halves of the predicate are properties of the pty, and there is nothing to
+    /// fake.
+    #[test]
+    fn only_a_raw_mode_foreground_command_reads_raw_input() {
+        let Ok(mut session) = Session::spawn(size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session.write(b"echo mt-raw-probe\r");
+        assert!(
+            pump_until(&mut session, "mt-raw-probe", Duration::from_secs(20)),
+            "the shell never reached a prompt"
+        );
+        // At the prompt zle itself holds the tty raw; the pgrp half of the predicate is
+        // what must say no here. Polled like the prompt test above: the integration's
+        // hooks hold the foreground for a few milliseconds after a command.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut idle = false;
+        while Instant::now() < deadline && !idle {
+            session.pump(1000);
+            idle = !session.has_foreground_command();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(idle, "the shell never settled at its prompt");
+        assert!(
+            !session.foreground_reads_raw_input(),
+            "the shell's own raw prompt was mistaken for a raw-input command"
+        );
+
+        // A canonical foreground command: the other half of the predicate says no.
+        session.write(b"sleep 30\r");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            session.pump(1000);
+            if session.foreground_process_name().as_deref() == Some("sleep") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(session.has_foreground_command(), "`sleep` never took the foreground");
+        assert!(
+            !session.foreground_reads_raw_input(),
+            "a canonical command was mistaken for a raw-input TUI"
+        );
+        session.write(b"\x03");
+
+        // The class the predicate exists for: a foreground command holding the tty raw.
+        session.write(b"stty -icanon -echo; sleep 30\r");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut raw = false;
+        while Instant::now() < deadline && !raw {
+            session.pump(1000);
+            raw = session.foreground_reads_raw_input();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(raw, "a raw-mode foreground command was never detected");
+        session.write(b"\x03");
     }
 
     /// The session-level half of [`Pty::spawn_in`]: a tab opened from another one starts
