@@ -56,7 +56,9 @@ fn read_until(pty: &Pty, needle: &str, timeout: Duration) -> String {
 #[test]
 fn a_startup_command_runs_in_the_shell_before_its_first_prompt_mark() {
     if !Path::new("/bin/zsh").exists() {
-        eprintln!("no /bin/zsh; skipping");
+        // "shell" is what puts this on `xtask/src/gate.rs`'s `shell` capability rather
+        // than `unclassified`, which is where a message without it lands.
+        eprintln!("no /bin/zsh shell; skipping");
         return;
     }
     let root = std::env::temp_dir().join(format!(
