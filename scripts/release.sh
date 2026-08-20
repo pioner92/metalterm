@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cuts a release end to end: bump, gate, commit, build+sign+notarize+staple+dmg,
-# appcast, upload, publish the site, tag and push.
+# appcast, Sparkle upload, public GitHub Release, Homebrew cask, site, tag and push.
 #
 # The expensive middle already lives in `cargo xtask release` / `cargo xtask appcast`.
 # Nothing here reimplements it; this adds the preflight, the ordering, and the publishing
@@ -16,15 +16,19 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SITE_DEFAULT="$HOME/Documents/metalterm-site"
 SITE_REPO="pioner92/metalterm-site"
-RELEASE_TAG="downloads"          # one immutable tag; the assets accumulate on it
+SPARKLE_RELEASE_TAG="downloads"  # stable URL prefix for appcast enclosures
+TAP_NAME="pioner92/tap"
+TAP_REPO="pioner92/homebrew-tap"
+TAP_CASK="Casks/metalterm.rb"
 APP_NAME="Metalterm"
 
 : "${MT_SIGN_IDENTITY:=Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)}"
 : "${MT_NOTARY_PROFILE:=metalterm-notary}"
 : "${MT_APPCAST_DIR:=$SITE_DEFAULT}"
-export MT_SIGN_IDENTITY MT_NOTARY_PROFILE MT_APPCAST_DIR
+: "${MT_HOMEBREW_DIR:=}"
+export MT_SIGN_IDENTITY MT_NOTARY_PROFILE MT_APPCAST_DIR MT_HOMEBREW_DIR
 
-STEPS=(preflight bump gate commit build appcast upload site push)
+STEPS=(preflight bump gate commit build appcast upload public brew site push)
 
 # The files a version bump legitimately touches. `crates/mt-oracle/Cargo.lock` is on the
 # list because mt-oracle is excluded from the workspace but depends on mt-core by path, so
@@ -61,22 +65,22 @@ usage: scripts/release.sh VERSION [options]
   VERSION          the version to cut, e.g. 0.1.2 — never auto-incremented
 
 options:
-  --yes            do not ask before the two irreversible pushes
+  --yes            do not ask before publishing the release and repository pushes
   --skip-gate      do not run `cargo xtask gate` (only when it was just run green)
   --skip-oracle    run every gate step except `oracle` (it drives a Zig toolchain)
   --waive CAPS     passed to gate: capabilities this machine does not have, comma
                    separated (`other-shell`, or `model:other-shell` for one step).
                    A waived run reports PARTIAL and this script stops to ask.
-  --notes FILE     HTML release notes for the Sparkle dialog. Untested on a live
-                   release; worst case generate_appcast ignores it and the feed
-                   entry simply carries no description.
+  --notes FILE     Markdown notes for GitHub and Sparkle
+                   (default release-notes/VERSION.md; the file is required)
   --from STEP      start at STEP and run everything after it (resume a failed run)
   --only STEP      run exactly one step
   --site DIR       the metalterm-site checkout (default ~/Documents/metalterm-site)
+  --tap DIR        the pioner92/tap checkout (default `brew --repo pioner92/tap`)
   --dry-run        print what would run, change nothing
   -h, --help       this text
 
-steps: preflight bump gate commit build appcast upload site push
+steps: preflight bump gate commit build appcast upload public brew site push
 EOF
 }
 
@@ -94,6 +98,7 @@ while [ $# -gt 0 ]; do
     --from)        FROM="${2:-}"; shift ;;
     --only)        ONLY="${2:-}"; shift ;;
     --site)        MT_APPCAST_DIR="${2:-}"; export MT_APPCAST_DIR; shift ;;
+    --tap)         MT_HOMEBREW_DIR="${2:-}"; export MT_HOMEBREW_DIR; shift ;;
     -*)            die "unknown flag $1 — see --help" ;;
     *)             [ -n "$VERSION" ] && die "version given twice: $VERSION and $1"
                    VERSION="$1" ;;
@@ -103,6 +108,23 @@ done
 
 [ -n "$VERSION" ] || die "a version is required: scripts/release.sh 0.1.2"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "version '$VERSION' is not MAJOR.MINOR.PATCH"
+
+# A committed file is the source of truth for both surfaces that show the notes. Resolve
+# an explicit relative path against the caller's directory before later steps `cd`.
+if [ -z "$NOTES" ]; then
+  NOTES="$ROOT/release-notes/$VERSION.md"
+elif [[ "$NOTES" != /* ]]; then
+  NOTES="$PWD/$NOTES"
+fi
+PUBLIC_RELEASE_TAG="v$VERSION"
+
+# Homebrew installs taps wherever its own prefix lives (`/opt/homebrew` on Apple Silicon,
+# `/usr/local` on Intel). Discover that path instead of baking either machine into the
+# release script. An explicit --tap remains useful for a separate checkout.
+if [ -z "$MT_HOMEBREW_DIR" ] && command -v brew >/dev/null 2>&1; then
+  MT_HOMEBREW_DIR="$(brew --repo "$TAP_NAME" 2>/dev/null || true)"
+  export MT_HOMEBREW_DIR
+fi
 
 known_step() { local s; for s in "${STEPS[@]}"; do [ "$s" = "$1" ] && return 0; done; return 1; }
 [ -n "$ONLY" ] && { known_step "$ONLY" || die "unknown step '$ONLY'"; }
@@ -135,7 +157,7 @@ current_version() {
 step_preflight() {
   info "preflight"
   local tool
-  for tool in cargo git gh xcrun codesign ditto hdiutil plutil awk; do
+  for tool in cargo git gh brew xcrun codesign ditto hdiutil plutil awk shasum; do
     command -v "$tool" >/dev/null || die "$tool is not in PATH"
   done
 
@@ -153,7 +175,10 @@ step_preflight() {
   [ -x "$ROOT/assets/sparkle-tools/generate_appcast" ] \
     || die "no assets/sparkle-tools/generate_appcast — unpack the Sparkle tarball's bin/ there (the directory is gitignored)"
 
-  [ -n "$NOTES" ] && { [ -f "$NOTES" ] || die "no such notes file: $NOTES"; }
+  [ -f "$NOTES" ] || die "no release notes: $NOTES
+  Add release-notes/$VERSION.md, commit it, and run the release again."
+  [ -s "$NOTES" ] || die "the release notes are empty: $NOTES"
+  case "$NOTES" in *.md) ;; *) die "release notes must be Markdown (.md): $NOTES" ;; esac
 
   # --- source checkout ---
   local branch
@@ -193,10 +218,42 @@ step_preflight() {
   grep -qF "<title>$VERSION</title>" "$MT_APPCAST_DIR/appcast.xml" \
     && warn "appcast.xml already carries a $VERSION entry — generate_appcast will rewrite it"
 
+  # --- Homebrew tap ---
+  [ -n "$MT_HOMEBREW_DIR" ] || die "$TAP_NAME is not tapped. Run: brew tap $TAP_NAME"
+  git -C "$MT_HOMEBREW_DIR" rev-parse --git-dir >/dev/null 2>&1 \
+    || die "the Homebrew tap is not a git checkout: $MT_HOMEBREW_DIR"
+  [ "$(git -C "$MT_HOMEBREW_DIR" rev-parse --abbrev-ref HEAD)" = "main" ] \
+    || die "the Homebrew tap must be on main: $MT_HOMEBREW_DIR"
+  [ -z "$(git -C "$MT_HOMEBREW_DIR" status --porcelain)" ] \
+    || die "the Homebrew tap is dirty: $MT_HOMEBREW_DIR
+  Finish or discard that work before publishing a cask. If a failed release left only
+  the intended $TAP_CASK edit, resume it with: scripts/release.sh $VERSION --from brew"
+  run git -C "$MT_HOMEBREW_DIR" pull --ff-only --quiet \
+    || die "could not fast-forward $TAP_REPO"
+  [ -f "$MT_HOMEBREW_DIR/$TAP_CASK" ] \
+    || die "no $TAP_CASK in $MT_HOMEBREW_DIR"
+  grep -qF 'releases/download/downloads/Metalterm-#{version}.dmg' \
+    "$MT_HOMEBREW_DIR/$TAP_CASK" \
+    || die "$TAP_CASK no longer uses the Sparkle download container; review it before release"
+
+  local tap_ahead tap_paths
+  tap_ahead="$(git -C "$MT_HOMEBREW_DIR" rev-list --count origin/main..HEAD)"
+  if [ "$tap_ahead" -gt 0 ]; then
+    tap_paths="$(git -C "$MT_HOMEBREW_DIR" diff --name-only origin/main..HEAD)"
+    [ "$tap_paths" = "$TAP_CASK" ] \
+      || die "$TAP_REPO has unpushed commits beyond $TAP_CASK:
+$tap_paths"
+    [ "$(git -C "$MT_HOMEBREW_DIR" log -1 --format=%s)" = "metalterm: $VERSION" ] \
+      || die "$TAP_REPO is ahead for a different release; inspect it before continuing"
+    warn "$TAP_REPO has an unpushed metalterm: $VERSION commit — the brew step will resume it"
+  fi
+
   # --- publishing ---
   gh auth status >/dev/null 2>&1 || die "gh is not authenticated — run: gh auth login"
-  gh release view "$RELEASE_TAG" --repo "$SITE_REPO" >/dev/null 2>&1 \
-    || die "no '$RELEASE_TAG' release in $SITE_REPO — every dmg accumulates on that one tag"
+  gh release view "$SPARKLE_RELEASE_TAG" --repo "$SITE_REPO" >/dev/null 2>&1 \
+    || die "no '$SPARKLE_RELEASE_TAG' release in $SITE_REPO — Sparkle needs its stable URL prefix"
+  gh release view "$PUBLIC_RELEASE_TAG" --repo "$SITE_REPO" >/dev/null 2>&1 \
+    && warn "$PUBLIC_RELEASE_TAG already has a public release — the public step will reconcile it"
 
   bold "preflight passed"
 }
@@ -312,9 +369,9 @@ step_build() {
 }
 
 # ---------------------------------------------------------------- appcast
-# Notes, when given, are placed next to the dmg in the archives directory: generate_appcast
-# picks up `Metalterm-VERSION.html` and puts it in the feed as the update's description.
-# Removed afterwards so it never lands in the site's history.
+# Notes are placed next to the dmg in the archives directory: generate_appcast picks up
+# `Metalterm-VERSION.md` and embeds it in the feed. Removed afterwards so it never lands in
+# the site's history; the committed source remains `release-notes/VERSION.md` here.
 step_appcast() {
   info "appcast"
   [ "$DRY_RUN" != 1 ] && [ ! -f "$DMG" ] && die "no $DMG — run the build step first"
@@ -328,8 +385,8 @@ step_appcast() {
     git -C $MT_APPCAST_DIR checkout -- appcast.xml index.html"
   fi
 
-  local notes_dst="$MT_APPCAST_DIR/$APP_NAME-$VERSION.html"
-  [ -n "$NOTES" ] && { run cp "$NOTES" "$notes_dst" || die "could not stage the notes"; }
+  local notes_dst="$MT_APPCAST_DIR/$APP_NAME-$VERSION.md"
+  run cp "$NOTES" "$notes_dst" || die "could not stage the notes"
 
   if [ "$DRY_RUN" = 1 ]; then
     printf '   [dry-run] cargo xtask appcast (MT_APPCAST_DIR=%s)\n' "$MT_APPCAST_DIR"
@@ -339,7 +396,7 @@ step_appcast() {
 
   ( cd "$ROOT" && cargo xtask appcast )
   local rc=$?
-  [ -n "$NOTES" ] && rm -f "$notes_dst"
+  rm -f "$notes_dst"
 
   if [ $rc -ne 0 ]; then
     # The failure can arrive late. `generate_appcast` writes the feed and the dmg is moved
@@ -367,16 +424,148 @@ step_appcast() {
 # Before the site push, deliberately: the feed the site serves points at this asset, and a
 # feed live ahead of its binary is a 404 for whoever updates in that window.
 step_upload() {
-  info "upload -> the '$RELEASE_TAG' release on $SITE_REPO"
+  info "upload -> the '$SPARKLE_RELEASE_TAG' release on $SITE_REPO"
   [ "$DRY_RUN" != 1 ] && [ ! -f "$UPLOAD_DMG" ] && die "no $UPLOAD_DMG — run the appcast step first"
-  run gh release upload "$RELEASE_TAG" "$UPLOAD_DMG" --repo "$SITE_REPO" --clobber \
+  run gh release upload "$SPARKLE_RELEASE_TAG" "$UPLOAD_DMG" --repo "$SITE_REPO" --clobber \
     || die "the upload failed"
   if [ "$DRY_RUN" != 1 ]; then
-    gh release view "$RELEASE_TAG" --repo "$SITE_REPO" --json assets \
-      --jq '.assets[].name' | grep -qx "$APP_NAME-$VERSION.dmg" \
-      || die "the asset $APP_NAME-$VERSION.dmg is not visible on the release"
+    verify_release_asset "$SPARKLE_RELEASE_TAG"
   fi
-  bold "dmg published"
+  bold "Sparkle dmg published"
+}
+
+# GitHub calculates the digest after an upload. Checking it here catches a clobber pointed
+# at the wrong local build, and also proves that the public and Sparkle releases carry the
+# exact same notarized bytes rather than merely files with the same name.
+local_asset_digest() {
+  shasum -a 256 "$UPLOAD_DMG" | awk '{print "sha256:" $1}'
+}
+
+remote_asset_digest() {
+  gh release view "$1" --repo "$SITE_REPO" --json assets \
+    --jq ".assets[] | select(.name == \"$APP_NAME-$VERSION.dmg\") | .digest" \
+    | awk 'NR == 1 { print; exit }'
+}
+
+verify_release_asset() {
+  local tag="$1" expected actual
+  expected="$(local_asset_digest)" || die "could not hash $UPLOAD_DMG"
+  actual="$(remote_asset_digest "$tag")" || die "could not inspect $tag on $SITE_REPO"
+  [ -n "$actual" ] && [ "$actual" != "null" ] \
+    || die "$tag has no digest for $APP_NAME-$VERSION.dmg"
+  [ "$actual" = "$expected" ] \
+    || die "$tag carries the wrong $APP_NAME-$VERSION.dmg: expected $expected, got $actual"
+}
+
+# ---------------------------------------------------------------- public
+# This happens before the site is pushed: update_site_download points the public button at
+# this versioned asset, so publishing the page first would create a brief but real 404.
+# `gh release create` uploads through a draft and publishes only after the asset is ready.
+step_public() {
+  info "public release -> $PUBLIC_RELEASE_TAG on $SITE_REPO"
+  [ "$DRY_RUN" != 1 ] && [ ! -f "$UPLOAD_DMG" ] \
+    && die "no $UPLOAD_DMG — run the appcast and upload steps first"
+  [ -f "$NOTES" ] || die "no release notes: $NOTES"
+
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '   [dry-run] create or reconcile %s with %s and mark it Latest\n' \
+      "$PUBLIC_RELEASE_TAG" "$UPLOAD_DMG"
+    bold "public release ready"
+    return 0
+  fi
+
+  confirm "publish Release $VERSION with its dmg and mark it Latest?"
+  if gh release view "$PUBLIC_RELEASE_TAG" --repo "$SITE_REPO" >/dev/null 2>&1; then
+    local expected actual
+    expected="$(local_asset_digest)" || die "could not hash $UPLOAD_DMG"
+    actual="$(remote_asset_digest "$PUBLIC_RELEASE_TAG")" \
+      || die "could not inspect $PUBLIC_RELEASE_TAG"
+    if [ "$actual" != "$expected" ]; then
+      run gh release upload "$PUBLIC_RELEASE_TAG" "$UPLOAD_DMG" --repo "$SITE_REPO" --clobber \
+        || die "could not reconcile the public release asset"
+    fi
+    run gh release edit "$PUBLIC_RELEASE_TAG" --repo "$SITE_REPO" \
+      --draft=false --title "Release $VERSION" --notes-file "$NOTES" --latest \
+      || die "could not publish or update $PUBLIC_RELEASE_TAG"
+  else
+    run gh release create "$PUBLIC_RELEASE_TAG" "$UPLOAD_DMG" --repo "$SITE_REPO" \
+      --target main --title "Release $VERSION" --notes-file "$NOTES" --latest \
+      || die "could not create $PUBLIC_RELEASE_TAG"
+  fi
+
+  verify_release_asset "$PUBLIC_RELEASE_TAG"
+  bold "Release $VERSION is public and Latest"
+}
+
+# ---------------------------------------------------------------- brew
+# The cask deliberately downloads Sparkle's copy: `downloads` is already live at this point,
+# its filename is versioned, and the appcast/public-release/site work may still be resumed
+# independently. `brew fetch --force` is the end-to-end checksum check, not just syntax.
+step_brew() {
+  info "Homebrew cask -> $TAP_REPO"
+  [ -n "$MT_HOMEBREW_DIR" ] || die "$TAP_NAME is not tapped. Run: brew tap $TAP_NAME"
+  local cask="$MT_HOMEBREW_DIR/$TAP_CASK"
+  [ -f "$cask" ] || die "no $cask"
+  [ "$DRY_RUN" != 1 ] && [ ! -f "$UPLOAD_DMG" ] \
+    && die "no $UPLOAD_DMG — run the appcast and upload steps first"
+
+  local sha current_version current_sha changed other ahead
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '   [dry-run] update %s to version %s and sha256(local dmg)\n' "$cask" "$VERSION"
+    printf '   [dry-run] brew audit + forced fetch, commit, and push %s\n' "$TAP_REPO"
+    bold "Homebrew cask ready"
+    return 0
+  fi
+
+  sha="$(shasum -a 256 "$UPLOAD_DMG" | awk '{print $1}')" \
+    || die "could not hash $UPLOAD_DMG for Homebrew"
+  current_version="$(awk '/^  version "/ { gsub(/\"/, "", $2); print $2; exit }' "$cask")"
+  current_sha="$(awk '/^  sha256 "/ { gsub(/\"/, "", $2); print $2; exit }' "$cask")"
+  changed="$(git -C "$MT_HOMEBREW_DIR" status --porcelain)"
+  other="$(printf '%s\n' "$changed" | awk -v c="$TAP_CASK" 'NF && $2 != c { print }')"
+  [ -z "$other" ] || die "the Homebrew tap contains unrelated changes:
+$other"
+
+  # A failed push leaves a clean checkout one commit ahead. Do not manufacture a duplicate
+  # commit; finish the one whose exact scope preflight already validated.
+  ahead="$(git -C "$MT_HOMEBREW_DIR" rev-list --count origin/main..HEAD)"
+  if [ "$current_version" = "$VERSION" ] && [ "$current_sha" = "$sha" ] \
+    && [ -z "$changed" ]; then
+    if [ "$ahead" -gt 0 ]; then
+      confirm "push the existing Homebrew cask commit?"
+      run git -C "$MT_HOMEBREW_DIR" push --quiet \
+        || die "git push of $TAP_REPO failed"
+      bold "Homebrew cask published"
+    else
+      bold "Homebrew cask is already at $VERSION with the right digest"
+    fi
+    return 0
+  fi
+
+  if [ "$current_version" != "$VERSION" ] || [ "$current_sha" != "$sha" ]; then
+    [ -z "$changed" ] || die "$TAP_CASK is already edited but does not match $VERSION/$sha"
+    local tmp="$cask.tmp.$$"
+    awk -v version="$VERSION" -v sha="$sha" '
+      /^  version "/ { print "  version \"" version "\""; saw_version=1; next }
+      /^  sha256 "/  { print "  sha256 \"" sha "\""; saw_sha=1; next }
+      { print }
+      END { if (!saw_version || !saw_sha) exit 2 }
+    ' "$cask" > "$tmp" || { rm -f "$tmp"; die "could not rewrite $TAP_CASK"; }
+    mv "$tmp" "$cask" || die "could not replace $TAP_CASK"
+  fi
+
+  brew audit --cask --strict --git "$TAP_NAME/metalterm" \
+    || die "Homebrew audit failed"
+  brew fetch --force --retry --cask "$TAP_NAME/metalterm" \
+    || die "Homebrew could not download and verify Metalterm $VERSION"
+
+  git -C "$MT_HOMEBREW_DIR" diff -- "$TAP_CASK"
+  confirm "commit and push the Homebrew cask for $VERSION?"
+  run git -C "$MT_HOMEBREW_DIR" add -- "$TAP_CASK" || die "git add in $TAP_REPO"
+  run git -C "$MT_HOMEBREW_DIR" commit -q -m "metalterm: $VERSION" \
+    || die "git commit in $TAP_REPO"
+  run git -C "$MT_HOMEBREW_DIR" push --quiet || die "git push of $TAP_REPO"
+  bold "Homebrew cask published"
 }
 
 # ---------------------------------------------------------------- site
@@ -430,7 +619,9 @@ cat <<EOF
 
   dmg      $UPLOAD_DMG
   feed     https://metalterm.dev/appcast.xml
-  release  https://github.com/$SITE_REPO/releases/tag/$RELEASE_TAG
+  sparkle  https://github.com/$SITE_REPO/releases/tag/$SPARKLE_RELEASE_TAG
+  release  https://github.com/$SITE_REPO/releases/tag/$PUBLIC_RELEASE_TAG
+  brew     https://github.com/$TAP_REPO/blob/main/$TAP_CASK
 
 To confirm an update actually reaches people, launch the previous version from
 /Applications and press "Check for Updates".

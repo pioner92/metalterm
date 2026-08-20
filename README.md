@@ -121,37 +121,40 @@ step says the profile is missing, this is why.
 Also unpack the Sparkle tarball's `bin/` into `assets/sparkle-tools/` (gitignored; the
 framework itself is vendored, the tools are not).
 
-**Every release**, from a committed tree — a dirty one is refused, because a build stamped
-`-dirty` matches no commit and a crash report from it names nothing:
+The release machine also needs the public Homebrew tap checked out:
 
 ```bash
-cargo test --workspace
+brew tap pioner92/tap
 ```
+
+**Every release**, review the notes Codex and Claude accumulated in
+`release-notes/next.md`, rename it to `release-notes/<version>.md`, recreate the empty
+`next.md` template, and commit both. The versioned file is the single source for the GitHub
+Release body and the notes shown by Sparkle. Then run, from a committed tree — a dirty one
+is refused, because a build stamped `-dirty` matches no commit and a crash report from it
+names nothing:
 
 ```bash
-MT_SIGN_IDENTITY="Developer ID Application: Oleksandr Shumihin (ZWH5674R5H)" MT_NOTARY_PROFILE=metalterm-notary cargo run -p xtask -- release
+scripts/release.sh 0.1.3
 ```
 
-Builds release, signs with the hardened runtime, notarizes the app, staples it, builds the
-dmg around the stapled app, notarizes and staples that too, then assesses quarantined
-copies of both. Two submissions to Apple, so expect several minutes. It must end with
-`accepted, source=Notarized Developer ID` twice.
+The script runs the full gate, bumps and commits the version, signs with the hardened
+runtime, notarizes and staples both the app and dmg, generates the appcast, and publishes
+in a safe order:
 
-```bash
-MT_APPCAST_DIR=/Users/alex/Documents/metalterm-site cargo run -p xtask -- appcast
-```
+1. The dmg is uploaded to the permanent **`downloads`** release used by Sparkle.
+2. `Release <version>` is created with the same dmg and Markdown notes, and marked Latest.
+3. `pioner92/tap/metalterm` is updated with the version and exact dmg SHA-256; `brew audit`
+   and a forced `brew fetch` must both pass before the tap commit is pushed.
+4. The site button is pointed at that versioned release and the appcast is pushed.
+5. The source commit and `v<version>` tag are pushed.
 
-Adds the build to the feed, moves the dmg out of the site checkout into `dist/upload/`, and
-rewrites the site's download button and the facts under it from the real artifact.
-
-Then, by hand:
-
-1. Upload `dist/upload/Metalterm-<version>.dmg` to the **`downloads`** release on
-   `metalterm-site`, replacing the previous asset. One rolling tag, never one per version —
-   the appcast takes a single download URL prefix for the whole feed.
-2. Commit and push `appcast.xml` and `index.html` in `metalterm-site`. The feed goes live at
-   `https://metalterm.dev/appcast.xml`; until it does, Check for Updates shows Sparkle's
-   error dialog.
+Two submissions to Apple make the build the slow part; expect several minutes. The release
+must end with both GitHub asset digests matching the local dmg. Use `--from STEP` to resume
+an interrupted run; every publishing step reconciles existing state instead of duplicating
+it. `--notes FILE` overrides the conventional notes path when needed.
+`--tap DIR` selects a separate Homebrew tap checkout; normally Homebrew's own
+`brew --repo pioner92/tap` checkout is used.
 
 **Verify like a stranger would**, because the build machine is the one place where a broken
 release still works:
