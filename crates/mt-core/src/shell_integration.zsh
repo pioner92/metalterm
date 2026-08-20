@@ -224,7 +224,6 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       printf '\e]133;D;%d\a' "$command_status"
       _metalterm_command_running=0
     fi
-    printf '\e]133;A\a'
     # OSC 7 keeps the terminal's idea of the working directory current — the status bar's
     # path and the branch it polls git for both hang off this, and without it the bar is
     # blank however well the 133 markers land. bash and fish have always reported it.
@@ -240,6 +239,11 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # the prompt keeps their override; it is only unset if the integration was sourced
   # without the wrapper, and then this touches nothing.
   _metalterm_precmd_prompt_end() {
+    # `A` belongs immediately before the prompt, after every user precmd has finished.
+    # Pure deliberately prints a newline from its precmd; emitting `A` in the status hook
+    # above marked the blank row it left behind, so the semantic status colour was applied
+    # there while the visible `❯` on the next row kept the ordinary foreground.
+    printf '\e]133;A\a'
     # Only when something actually replaced it. Assigning `PROMPT` on every prompt even
     # when the value is identical is not free: it made a live-resize drag leave three
     # copies of the output on screen where one belonged, which `mt-gpu`'s
@@ -688,7 +692,8 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     typeset -g _metalterm_zle_installed=$REPLY
   }
 
-  # Status capture must run before user hooks; the prompt suffix must run after them.
+  # Status capture must run before user hooks; the prompt boundary and suffix must run
+  # after them so `A` names the row zsh is actually about to draw the prompt on.
   precmd_functions=(
     _metalterm_precmd_start
     ${precmd_functions:#_metalterm_precmd_start}

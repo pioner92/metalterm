@@ -1905,6 +1905,103 @@ mod tests {
         TEST_USER_ZDOTDIR.with(|dir| dir.borrow().clone())
     }
 
+    /// A user precmd may write before zsh draws the prompt. Pure does exactly this: its
+    /// preprompt renderer calls a bare `print`, leaving the prompt one row below the point
+    /// where the first integration hook runs. OSC 133 `A` must therefore come from the
+    /// final hook, or the renderer colours that empty row instead of the visible chevron.
+    #[test]
+    fn a_newline_from_a_user_precmd_does_not_separate_the_prompt_mark_from_its_chevron() {
+        if std::env::var_os("SHELL")
+            .as_deref()
+            .and_then(|shell| Path::new(shell).file_name())
+            != Some(std::ffi::OsStr::new("zsh"))
+        {
+            return;
+        }
+        let home = scratch_dir("zsh-newline-before-prompt");
+        fs::write(
+            home.join(".zshrc"),
+            "_newlining_precmd() { print; }\n\
+             precmd_functions=(_newlining_precmd)\n",
+        )
+        .unwrap();
+
+        TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
+        let mut session = crate::Session::spawn(size()).expect("could not spawn zsh");
+        TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
+
+        let mut now_ms = 0u32;
+        let mut pump_until = |session: &mut crate::Session,
+                              done: &dyn Fn(&crate::Session) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                now_ms = now_ms.wrapping_add(5);
+                session.pump(now_ms);
+                if done(session) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the zsh diagnostic did not reach its next prompt");
+        };
+        pump_until(&mut session, &|session| {
+            session.edit_line().is_some()
+                && session.command_blocks().next_back().is_some_and(|block| {
+                    block.input_start.is_some() && block.exit_code.is_none()
+                })
+        });
+
+        for (command, status) in [(b"false\r".as_slice(), 1), (b"true\r".as_slice(), 0)] {
+            let running = session.command_blocks().next_back().unwrap().id;
+            assert!(session.write(command), "the command was not queued");
+            pump_until(&mut session, &|session| {
+                session
+                    .command_blocks()
+                    .find(|block| block.id == running)
+                    .is_some_and(|block| block.exit_code == Some(status))
+                    && session.command_blocks().next_back().is_some_and(|block| {
+                        block.id != running && block.input_start.is_some()
+                    })
+                    && session.edit_line().is_some()
+            });
+        }
+
+        let completed: Vec<_> = session
+            .command_blocks()
+            .filter(|block| block.exit_code.is_some())
+            .collect();
+        assert_eq!(completed.len(), 2, "expected the false and true command blocks");
+        for block in completed {
+            let row = session
+                .viewport_row(block.prompt_start.line)
+                .expect("the completed prompt scrolled out of the test viewport");
+            let semantic = crate::GridSource::row_semantic(&session, row);
+            assert_ne!(
+                semantic.flags & crate::row_flags::PROMPT,
+                0,
+                "OSC 133 A no longer marks the completed prompt row: {block:?}"
+            );
+            assert_ne!(
+                semantic.flags & crate::row_flags::COMPLETE,
+                0,
+                "the prompt row lost its completion status: {block:?}"
+            );
+            assert_eq!(
+                semantic.flags & crate::row_flags::FAILED != 0,
+                block.exit_code != Some(0),
+                "the prompt row carries the wrong success/failure state: {block:?}"
+            );
+            let glyph = crate::GridSource::cell(&session, block.prompt_start.col, row)
+                .expect("OSC 133 A points at an empty cell instead of the prompt chevron");
+            assert_eq!(
+                glyph.ch, '\u{276f}',
+                "OSC 133 A points at {:?}, not the visible prompt chevron",
+                glyph.ch
+            );
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
     /// The whole point of loading the user's own files: what they configured is there, and
     /// what their theme paints is not.
     ///
