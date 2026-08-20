@@ -2142,6 +2142,10 @@ impl Renderer {
             // than folded into a `_` arm — the match is exhaustive on purpose (D-11), so
             // that adding a setting forces this decision instead of skipping it.
             Field::ShellCommand | Field::ShellWorkingDirectory | Field::ShellStartupCommand => {}
+            // AppKit owns keyboard-layout translation. `TerminalView` reads these rows
+            // into its cached routing policy when settings are adopted; keeping an
+            // explicit arm here preserves this match's compile-time exhaustiveness.
+            Field::LeftOption | Field::RightOption => {}
             Field::Scrollback => {
                 if let (Some(lines), Some(session)) = (value.as_int(), self.session.as_mut()) {
                     session.set_history_limit(lines.max(0) as usize);
@@ -6079,6 +6083,11 @@ impl Renderer {
         let changed = self.settings.borrow_mut().reload_if_changed();
         if changed {
             self.apply_all_settings();
+            // The settings object is process-wide, so the first renderer to observe the
+            // new mtime also advances its shared stamp. Mark a broadcast here; otherwise
+            // every later renderer sees the new stamp as already handled and never
+            // applies the document this one just loaded.
+            self.settings_changed = true;
         }
     }
 

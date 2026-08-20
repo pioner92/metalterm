@@ -11,10 +11,13 @@ use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_
 use objc2_app_kit::{
     NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSPasteboard,
     NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient, NSView, NSWindow, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSPasteboardTypeTIFF, NSSplitView, NSTextInputClient,
+    NSTextInputContextKeyboardSelectionDidChangeNotification, NSView, NSWindow,
+    NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_core_graphics::{CGColor, CGColorSpace, kCGColorSpaceSRGB};
+use objc2_core_graphics::{
+    CGColor, CGColorSpace, CGEventSource, CGEventSourceStateID, kCGColorSpaceSRGB,
+};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotFound, NSNotification, NSNotificationCenter, NSPoint, NSRange,
     NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
@@ -99,6 +102,20 @@ fn post_desktop_notification(notification: &mt_core::Notification) {
 use crate::split::PaneSplitView;
 
 const SELECTION_DRAG_THRESHOLD_POINTS: f64 = 3.0;
+
+/// Hardware key codes are stable at the CoreGraphics boundary and distinguish the two
+/// Option keys where `NSEventModifierFlags::Option` deliberately does not.
+const LEFT_OPTION_KEY_CODE: u16 = 0x3a;
+const RIGHT_OPTION_KEY_CODE: u16 = 0x3d;
+
+/// Resolved away from settings and input-source lookups before a key reaches the hot path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EffectiveOptionMode {
+    Native,
+    /// Historical US behaviour: terminal Alt except for the five US dead keys.
+    LegacyUs,
+    Esc,
+}
 
 /// `MT_SPLIT_TEST` has already fired. Process-wide, because the pane a split creates is
 /// another `TerminalView` that reads the same environment.
@@ -365,6 +382,10 @@ pub struct Ivars {
     /// it as a transient overlay at the same caret used by the candidate window.
     marked_text: RefCell<String>,
     marked_selection: Cell<NSRange>,
+    /// Effective settings, resolved against the active keyboard layout. The key path
+    /// reads these cells only; layout and settings lookups happen on change callbacks.
+    left_option_mode: Cell<EffectiveOptionMode>,
+    right_option_mode: Cell<EffectiveOptionMode>,
     /// The title this pane last handed to `setTitle:`, so an unchanged one costs a string
     /// compare instead of an AppKit call. `None` while another pane holds the keyboard:
     /// the window is then wearing *its* title, and a cache kept across that would skip the
@@ -488,10 +509,11 @@ define_class!(
                 // source can compose. Editing keys never do: an input source must not
                 // get the chance to swallow Return or an arrow, and this module already
                 // has the right encoding for them.
-                if self.route_through_input_method(event) {
+                let option_mode = self.option_mode_for_event(event);
+                if self.route_through_input_method(event, option_mode) {
                     return;
                 }
-                self.on_key(event);
+                self.on_key(event, option_mode);
             });
         }
 
@@ -1143,7 +1165,9 @@ define_class!(
                 // the Window menu can take a digit first.
                 || goto_tab(&chars, mods).is_some();
             if handled {
-                guard("performKeyEquivalent:on_key", || self.on_key(event));
+                guard("performKeyEquivalent:on_key", || {
+                    self.on_key(event, self.option_mode_for_event(event));
+                });
             }
             handled
             })
@@ -1238,6 +1262,11 @@ define_class!(
                 // A move between displays can change the panel's rate.
                 self.sync_frame_rate_range();
             });
+        }
+
+        #[unsafe(method(keyboardInputSourceChanged:))]
+        fn keyboard_input_source_changed(&self, _note: &NSNotification) {
+            guard("keyboardInputSourceChanged:", || self.sync_option_policy());
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -1580,6 +1609,10 @@ impl TerminalView {
             last_refresh: Cell::new(0.0),
             marked_text: RefCell::new(String::new()),
             marked_selection: Cell::new(NSRange::new(NSNotFound as usize, 0)),
+            // Preserve the historical terminal-Alt behaviour until the first policy
+            // sync immediately below resolves the actual input source and settings.
+            left_option_mode: Cell::new(EffectiveOptionMode::LegacyUs),
+            right_option_mode: Cell::new(EffectiveOptionMode::LegacyUs),
             last_title: RefCell::new(None),
             link_cursor: Cell::new(false),
             maximized: RefCell::new(None),
@@ -1587,6 +1620,7 @@ impl TerminalView {
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         this.setWantsLayer(true);
         this.registerForDraggedTypes(&dragged_types());
+        this.sync_option_policy();
         this
     }
 
@@ -2759,6 +2793,7 @@ impl TerminalView {
         // note the change, render nothing, and hold the old theme until clicked.
         renderer.pacer.wake_once(current_time());
         drop(renderer);
+        self.sync_option_policy();
         // After the borrow is dropped: this reaches `sync_layer_background`, which reads
         // the renderer's theme.
         self.sync_window_opacity(opacity);
@@ -3096,29 +3131,66 @@ impl TerminalView {
         }
     }
 
+    /// Resolves `automatic` only when a setting or the system input source changes. A
+    /// normal key press never touches the settings store or asks AppKit for a layout.
+    fn sync_option_policy(&self) {
+        let us_layout = self
+            .inputContext()
+            .and_then(|context| context.selectedKeyboardInputSource())
+            // A view can briefly have no input context while it is being attached to a
+            // window. Keep the historical policy for that transient state; the input
+            // source notification (and `viewDidMoveToWindow`) resolves it afterwards.
+            .map_or(true, |source| is_us_input_source_id(&source.to_string()));
+        let settings = mt_gpu::settings_store::shared();
+        let settings = settings.borrow();
+        let left = mt_core::settings::MacosOptionMode::parse(
+            &settings.get(mt_core::Field::LeftOption),
+        );
+        let right = mt_core::settings::MacosOptionMode::parse(
+            &settings.get(mt_core::Field::RightOption),
+        );
+        let iv = self.ivars();
+        iv.left_option_mode.set(effective_option_mode(left, us_layout));
+        iv.right_option_mode.set(effective_option_mode(right, us_layout));
+    }
+
+    /// The common case is two cell reads. CoreGraphics is queried only when the user
+    /// deliberately configured the left and right Option keys differently.
+    fn option_mode_for_event(&self, event: &NSEvent) -> EffectiveOptionMode {
+        if !event.modifierFlags().contains(NSEventModifierFlags::Option) {
+            return EffectiveOptionMode::Native;
+        }
+        let iv = self.ivars();
+        let left_mode = iv.left_option_mode.get();
+        let right_mode = iv.right_option_mode.get();
+        if left_mode == right_mode {
+            return left_mode;
+        }
+        let left_down = CGEventSource::key_state(
+            CGEventSourceStateID::CombinedSessionState,
+            LEFT_OPTION_KEY_CODE,
+        );
+        let right_down = CGEventSource::key_state(
+            CGEventSourceStateID::CombinedSessionState,
+            RIGHT_OPTION_KEY_CODE,
+        );
+        option_side_policy(left_down, right_down, left_mode, right_mode)
+    }
+
     /// Hands a key event to the input method, returning true when it was consumed.
     ///
     /// Text keys only. Once a composition is open every key belongs to it — including
     /// Return, which commits rather than sending a carriage return — so marked text
     /// overrides the editing-key exclusion.
-    fn route_through_input_method(&self, event: &NSEvent) -> bool {
+    fn route_through_input_method(&self, event: &NSEvent, option_mode: EffectiveOptionMode) -> bool {
         let composing = !self.ivars().marked_text.borrow().is_empty();
-        if !composing {
-            let flags = event.modifierFlags();
-            // Option is excluded along with Command and Control: this terminal treats
-            // Option as Meta (`keys::encode`), so Option-f must send `ESC f` for
-            // readline's word motion. Handing it to the input method would compose `ƒ`
-            // and insert that instead. The five dead-key lead-ins are the exception —
-            // see `option_should_reach_ime`.
-            if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
-                || (flags.contains(NSEventModifierFlags::Option)
-                    && !option_should_reach_ime(flags, event.keyCode()))
-            {
-                return false;
-            }
-            if keys::is_editing_key(event.keyCode()) {
-                return false;
-            }
+        if !text_input_owns_key(
+            composing,
+            event.modifierFlags(),
+            event.keyCode(),
+            option_mode,
+        ) {
+            return false;
         }
         let Some(context) = self.inputContext() else {
             return false;
@@ -3126,7 +3198,7 @@ impl TerminalView {
         context.handleEvent(event)
     }
 
-    fn on_key(&self, event: &NSEvent) {
+    fn on_key(&self, event: &NSEvent, option_mode: EffectiveOptionMode) {
         let flags = event.modifierFlags();
         let mods = Modifiers {
             control: flags.contains(NSEventModifierFlags::Control),
@@ -3406,10 +3478,22 @@ impl TerminalView {
         // program that pushed kitty flags or set `modifyOtherKeys` asked for its keys
         // unambiguously encoded. Both are zero until one does, and `encode_with_keyboard`
         // is then the legacy encoder byte for byte.
+        // Shortcut matching above uses the physical Option flag. Only the terminal
+        // encoder gets the resolved policy: native Option text must use AppKit's
+        // layout-produced characters and must never acquire an Escape prefix. Editing
+        // keys and multi-modifier chords remain terminal keys even in native mode.
+        let terminal_mods = terminal_modifiers(mods, option_mode, key_code);
+        let native_chars;
+        let encoded_chars = if mods.option && !terminal_mods.option {
+            native_chars = event.characters().map(|s| s.to_string()).unwrap_or_default();
+            native_chars.as_str()
+        } else {
+            chars.as_str()
+        };
         let Some(bytes) = keys::encode_with_keyboard(
             key_code,
-            &chars,
-            mods,
+            encoded_chars,
+            terminal_mods,
             application_cursor,
             application_keypad,
             newline_mode,
@@ -3419,7 +3503,7 @@ impl TerminalView {
         };
 
         let now = current_time();
-        let text_deletion = keys::is_text_deletion(key_code, mods);
+        let text_deletion = keys::is_text_deletion(key_code, terminal_mods);
         let mut renderer = self.ivars().renderer.borrow_mut();
         let accepted = renderer.send_input(&bytes, now, text_deletion);
         if input_loss_is_audible(accepted, renderer.child_exited()) {
@@ -3493,6 +3577,7 @@ impl TerminalView {
         let terminal_focused = owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
         let rang;
         let opacity;
+        let settings_changed;
         {
             let now = current_time();
             let mut renderer = self.ivars().renderer.borrow_mut();
@@ -3515,8 +3600,15 @@ impl TerminalView {
             // live `window.opacity` edit out to `isOpaque` and the window. A plain `f64`
             // test against the value already applied — no AppKit call on the pump.
             opacity = renderer.window_opacity();
+            settings_changed = renderer.took_setting_change();
         }
         self.ring_bell(rang);
+        // Includes `$EDITOR` reloads. The first renderer that observes the shared file
+        // stamp broadcasts after dropping its borrow, so every tab applies the same
+        // document and refreshes its cached Option policy.
+        if settings_changed {
+            crate::app::broadcast_settings();
+        }
         if (self.ivars().window_opacity.get() - opacity).abs() >= f64::EPSILON {
             self.sync_window_opacity(opacity);
         }
@@ -3646,6 +3738,15 @@ impl TerminalView {
                 );
             }
         }
+        unsafe {
+            center.addObserver_selector_name_object(
+                self.as_ref(),
+                sel!(keyboardInputSourceChanged:),
+                Some(NSTextInputContextKeyboardSelectionDidChangeNotification),
+                None,
+            );
+        }
+        self.sync_option_policy();
         self.sync_window_state();
     }
 
@@ -4267,19 +4368,28 @@ fn open_target(target: &str) {
     objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
-/// Whether Option with this key is a dead-key lead-in, and so still belongs to the input
-/// method even though this terminal reads Option as Meta.
-///
-/// macOS's stock US layout composes an accent from Option+e/i/u/n/` and the next letter
-/// (é î ü ñ è), with no opt-in anywhere — a user who types `é` gets it from the keyboard
-/// they already have. Excluding Option wholesale from composition took that away.
-///
-/// These five are the entire carve-out: Meta keeps Option everywhere else, so Option-f is
-/// still `ESC f` for readline's word motion. A chord is not a composition either — with
-/// Command or Control also down the key belongs to the session, not the input method.
-/// When the current layout has no dead key here, `handleEvent:` declines it and the Meta
-/// encoding runs anyway.
-fn option_should_reach_ime(flags: NSEventModifierFlags, key_code: u16) -> bool {
+/// The two Apple layouts whose Option key historically acted as terminal Alt here.
+/// Other identifiers — including custom layouts — use macOS text in `automatic` mode;
+/// choosing `Esc+` remains the explicit, layout-independent terminal-Alt override.
+fn is_us_input_source_id(identifier: &str) -> bool {
+    matches!(identifier, "com.apple.keylayout.US" | "com.apple.keylayout.ABC")
+}
+
+fn effective_option_mode(
+    setting: mt_core::settings::MacosOptionMode,
+    us_layout: bool,
+) -> EffectiveOptionMode {
+    use mt_core::settings::MacosOptionMode;
+    match setting {
+        MacosOptionMode::Auto if us_layout => EffectiveOptionMode::LegacyUs,
+        MacosOptionMode::Auto | MacosOptionMode::Native => EffectiveOptionMode::Native,
+        MacosOptionMode::Esc => EffectiveOptionMode::Esc,
+    }
+}
+
+/// The compatibility exception belongs only to automatic mode on the two standard US
+/// sources. Explicit `Esc+` is unconditionally terminal Alt, like other terminals.
+fn legacy_us_dead_key(flags: NSEventModifierFlags, key_code: u16) -> bool {
     const DEAD_KEY_LEAD_INS: [u16; 5] = [
         keys::vk::E,
         keys::vk::I,
@@ -4290,6 +4400,59 @@ fn option_should_reach_ime(flags: NSEventModifierFlags, key_code: u16) -> bool {
     flags.contains(NSEventModifierFlags::Option)
         && !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
         && DEAD_KEY_LEAD_INS.contains(&key_code)
+}
+
+/// Pure policy seam for the AppKit route. Once composition has started the input method
+/// owns every key until it commits or cancels; otherwise terminal editing keys and real
+/// Command/Control chords stay out of text interpretation.
+fn text_input_owns_key(
+    composing: bool,
+    flags: NSEventModifierFlags,
+    key_code: u16,
+    option_mode: EffectiveOptionMode,
+) -> bool {
+    let option_is_terminal = flags.contains(NSEventModifierFlags::Option)
+        && match option_mode {
+            EffectiveOptionMode::Native => false,
+            EffectiveOptionMode::LegacyUs => !legacy_us_dead_key(flags, key_code),
+            EffectiveOptionMode::Esc => true,
+        };
+    composing
+        || (!flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+            && !option_is_terminal
+            && !keys::is_editing_key(key_code))
+}
+
+/// Resolves an asymmetric left/right policy. If synthetic input supplies Option without
+/// a pressed side, prefer native text: inventing an Escape byte is the irreversible path.
+fn option_side_policy(
+    left_down: bool,
+    right_down: bool,
+    left_mode: EffectiveOptionMode,
+    right_mode: EffectiveOptionMode,
+) -> EffectiveOptionMode {
+    match (left_down, right_down) {
+        (true, true) => left_mode.max(right_mode),
+        (true, false) => left_mode,
+        (false, true) => right_mode,
+        (false, false) => EffectiveOptionMode::Native,
+    }
+}
+
+/// Keeps physical modifiers for application shortcuts while giving the encoder only the
+/// Option semantics it should put on the wire.
+fn terminal_modifiers(
+    mut mods: Modifiers,
+    option_mode: EffectiveOptionMode,
+    key_code: u16,
+) -> Modifiers {
+    if mods.option {
+        mods.option = option_mode != EffectiveOptionMode::Native
+            || mods.control
+            || mods.command
+            || keys::is_editing_key(key_code);
+    }
+    mods
 }
 
 /// The origin a press leaves behind for a later drag to extend from.
@@ -5392,11 +5555,13 @@ mod tests {
         RESIZE_SPLIT_STEP_POINTS, TabTarget, autoscroll_lines_per_second,
         display_frame_delta, divider_move, equalize_moves, exit_disposition, focus_direction,
         font_size_chord, goto_tab, guard, is_maximize_chord,
-        link_hover_armed, maximize_moves, neighbour_pane, new_pane_slot, option_should_reach_ime,
-        pane_in_direction, pane_owns_caret, pane_removal, pane_to_focus_after_close, panic_message,
-        release_report_cell, scroll_history_key, scroll_page_lines, selection_drag_started,
-        selection_origin_at, settle_dividers, split_placement, tab_step, titlebar_contains_y,
-        wants_mouse_moved, window_is_opaque,
+        effective_option_mode, is_us_input_source_id, legacy_us_dead_key, link_hover_armed,
+        maximize_moves, neighbour_pane, new_pane_slot, option_side_policy, pane_in_direction,
+        pane_owns_caret, pane_removal,
+        pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
+        scroll_page_lines, selection_drag_started, selection_origin_at, settle_dividers,
+        split_placement, tab_step, terminal_modifiers, text_input_owns_key, titlebar_contains_y,
+        wants_mouse_moved, window_is_opaque, EffectiveOptionMode,
     };
     use super::{BellAction, bell_action};
     use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title};
@@ -5472,56 +5637,125 @@ mod tests {
         );
     }
 
-    /// `kVK_ANSI_F`. Not in `vk`, which names only the keys this app encodes specially —
-    /// the point of the test is that Option-f is *not* one of them.
+    #[test]
+    fn automatic_terminal_alt_is_limited_to_the_standard_us_sources() {
+        assert!(is_us_input_source_id("com.apple.keylayout.US"));
+        assert!(is_us_input_source_id("com.apple.keylayout.ABC"));
+        assert!(!is_us_input_source_id("com.apple.keylayout.Danish"));
+        assert!(!is_us_input_source_id("com.example.custom-layout"));
+        use mt_core::settings::MacosOptionMode;
+        assert_eq!(
+            effective_option_mode(MacosOptionMode::Auto, true),
+            EffectiveOptionMode::LegacyUs,
+        );
+        assert_eq!(
+            effective_option_mode(MacosOptionMode::Auto, false),
+            EffectiveOptionMode::Native,
+        );
+    }
+
     const VK_F: u16 = 0x03;
 
     #[test]
-    fn option_e_is_still_handed_to_the_input_method_for_a_pending_dead_key() {
-        assert!(
-            option_should_reach_ime(NSEventModifierFlags::Option, vk::E),
-            "Option-e is the US-layout dead key lead-in for é and must reach the input method"
+    fn native_option_text_belongs_to_the_input_method() {
+        assert!(text_input_owns_key(
+            false,
+            NSEventModifierFlags::Option,
+            VK_F,
+            EffectiveOptionMode::Native,
+        ));
+    }
+
+    #[test]
+    fn terminal_alt_option_bypasses_the_input_method() {
+        assert!(!text_input_owns_key(
+            false,
+            NSEventModifierFlags::Option,
+            VK_F,
+            EffectiveOptionMode::Esc,
+        ));
+    }
+
+    #[test]
+    fn native_option_characters_reach_the_legacy_encoder_without_escape() {
+        let physical = Modifiers { option: true, ..Modifiers::default() };
+        let native = terminal_modifiers(physical, EffectiveOptionMode::Native, VK_F);
+        assert!(!native.option);
+        for (character, expected) in [
+            ("~", b"~".as_slice()),
+            ("@", b"@".as_slice()),
+            ("\\", b"\\".as_slice()),
+            ("|", b"|".as_slice()),
+            ("[", b"[".as_slice()),
+            ("]", b"]".as_slice()),
+            ("{", b"{".as_slice()),
+            ("}", b"}".as_slice()),
+            ("€", "€".as_bytes()),
+        ] {
+            assert_eq!(crate::keys::encode(VK_F, character, native).as_deref(), Some(expected));
+        }
+
+        let esc = terminal_modifiers(physical, EffectiveOptionMode::Esc, VK_F);
+        assert_eq!(
+            crate::keys::encode(VK_F, "'", esc).as_deref(),
+            Some(b"\x1b'".as_slice()),
         );
     }
 
     #[test]
-    fn option_f_still_sends_meta_f_for_readline_word_motion() {
-        assert!(
-            !option_should_reach_ime(NSEventModifierFlags::Option, VK_F),
-            "Option-f has no dead-key meaning on the default layout and must stay ESC f"
-        );
-    }
-
-    /// The whole carve-out, so a key added to the table by accident shows up here.
-    #[test]
-    fn the_five_us_layout_dead_keys_are_the_entire_carve_out() {
+    fn automatic_us_preserves_its_five_dead_keys_and_meta_everywhere_else() {
         for key in [vk::E, vk::I, vk::U, vk::N, vk::GRAVE] {
-            assert!(option_should_reach_ime(NSEventModifierFlags::Option, key));
-        }
-        // A sample of the keys Meta owns: none of them may reach composition.
-        for key in [VK_F, vk::LEFT, vk::RETURN, vk::TAB] {
-            assert!(!option_should_reach_ime(NSEventModifierFlags::Option, key));
-        }
-    }
-
-    /// A chord is not a composition. Without this, `⌃⌥e` and `⌘⌥e` would compose an
-    /// accent instead of reaching the session — the readline bug the gate exists for.
-    #[test]
-    fn a_dead_key_under_control_or_command_is_still_a_chord() {
-        for extra in [NSEventModifierFlags::Control, NSEventModifierFlags::Command] {
-            assert!(!option_should_reach_ime(
-                NSEventModifierFlags::Option | extra,
-                vk::E
+            assert!(legacy_us_dead_key(NSEventModifierFlags::Option, key));
+            assert!(text_input_owns_key(
+                false,
+                NSEventModifierFlags::Option,
+                key,
+                EffectiveOptionMode::LegacyUs,
             ));
         }
+        assert!(!text_input_owns_key(
+            false,
+            NSEventModifierFlags::Option,
+            VK_F,
+            EffectiveOptionMode::LegacyUs,
+        ));
     }
 
     #[test]
-    fn a_key_without_option_is_not_the_dead_key_path() {
-        assert!(!option_should_reach_ime(
-            NSEventModifierFlags::empty(),
-            vk::E
+    fn chords_and_editing_keys_stay_terminal_keys_in_native_mode() {
+        for extra in [NSEventModifierFlags::Control, NSEventModifierFlags::Command] {
+            assert!(!text_input_owns_key(
+                false,
+                NSEventModifierFlags::Option | extra,
+                VK_F,
+                EffectiveOptionMode::Native,
+            ));
+        }
+        assert!(!text_input_owns_key(
+            false,
+            NSEventModifierFlags::Option,
+            vk::LEFT,
+            EffectiveOptionMode::Native,
         ));
+    }
+
+    #[test]
+    fn an_open_composition_owns_even_commit_and_cancel_keys() {
+        assert!(text_input_owns_key(
+            true,
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            vk::LEFT,
+            EffectiveOptionMode::Esc,
+        ));
+    }
+
+    #[test]
+    fn asymmetric_option_settings_follow_the_pressed_side() {
+        use EffectiveOptionMode::{Esc, LegacyUs, Native};
+        assert_eq!(option_side_policy(true, false, Esc, Native), Esc);
+        assert_eq!(option_side_policy(false, true, Esc, Native), Native);
+        assert_eq!(option_side_policy(true, true, LegacyUs, Esc), Esc);
+        assert_eq!(option_side_policy(false, false, Esc, LegacyUs), Native);
     }
 
     #[test]

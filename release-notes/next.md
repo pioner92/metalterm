@@ -11,6 +11,7 @@
 
 ## Fixed
 
+- Option-key characters and dead-key composition now follow non-US macOS keyboard layouts, with independent automatic, macOS, and Esc+ modes for each Option key.
 - GNU `ls` now accepts Metalterm's generated color palette without errors or losing colored output.
 - Made the Appearance settings open and scroll smoothly by caching material previews outside the main drawing path.
 - Pasted text now appears in the pinned command line immediately.

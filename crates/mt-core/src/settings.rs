@@ -41,26 +41,24 @@ pub enum Apply {
     Respawn,
 }
 
-/// The six sections, in the design's fixed order, minus the one this build has
-/// nothing to put in.
-///
-/// `Keys` is absent: there is no rebinding, and the design is explicit that "a greyed-out row
-/// is worse than an absent one". The same rule applied to a whole section.
+/// The six sections, in the design's fixed order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
     Appearance,
     Motion,
     Typography,
     Shell,
+    Keys,
     Renderer,
 }
 
 impl Section {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Motion,
         Self::Typography,
         Self::Shell,
+        Self::Keys,
         Self::Renderer,
     ];
 
@@ -71,6 +69,7 @@ impl Section {
             Self::Motion => "Motion",
             Self::Typography => "Typography",
             Self::Shell => "Shell",
+            Self::Keys => "Keys",
             Self::Renderer => "Renderer",
         }
     }
@@ -83,6 +82,7 @@ impl Section {
             Self::Motion => "every animation is a shader path",
             Self::Typography => "resizes the grid",
             Self::Shell => "10 000 lines is the memory budget",
+            Self::Keys => "Option follows the active keyboard layout",
             Self::Renderer => "off by default, per program",
         }
     }
@@ -118,6 +118,8 @@ pub enum Field {
     WindowOpacity,
     Bell,
     ClipboardOsc52,
+    LeftOption,
+    RightOption,
     EnergySaving,
     FrameCap,
     SubstituteSpinner,
@@ -187,7 +189,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 32] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -222,6 +224,8 @@ impl Field {
         Self::WindowCloseOnExit,
         Self::Bell,
         Self::ClipboardOsc52,
+        Self::LeftOption,
+        Self::RightOption,
         Self::EnergySaving,
         Self::FrameCap,
         Self::SubstituteSpinner,
@@ -269,6 +273,8 @@ impl Field {
             // own edge. The third is the renderer's and it is still this key.
             Self::Bell => ("window", "bell"),
             Self::ClipboardOsc52 => ("clipboard", "osc52"),
+            Self::LeftOption => ("keyboard", "left_option"),
+            Self::RightOption => ("keyboard", "right_option"),
             Self::EnergySaving => ("renderer", "energy_saving"),
             Self::FrameCap => ("renderer", "frame_cap"),
             Self::SubstituteSpinner => ("renderer", "substitute_spinner"),
@@ -317,6 +323,7 @@ impl Field {
             | Self::WindowCloseOnExit
             | Self::Bell
             | Self::ClipboardOsc52 => Section::Shell,
+            Self::LeftOption | Self::RightOption => Section::Keys,
             _ => Section::Renderer,
         }
     }
@@ -446,6 +453,10 @@ impl Field {
             // Group 1, an exfiltration path ghostty also declines), and a menu offering a
             // mode this build refuses would be a defect, not a feature.
             Self::ClipboardOsc52 => Value::Text(String::from("write")),
+            // Layout-aware keeps the terminal shortcuts existing US users have while
+            // leaving Option to macOS on international and custom layouts. Either side
+            // can be made explicit from the Keys screen.
+            Self::LeftOption | Self::RightOption => Value::Text(String::from("auto")),
             // **Today's behaviour, deliberately, and it is not what
             // `prod-readiness.md:1290` specifies.** That document wants the row to default
             // *off*; `view.rs`'s `exit_disposition` carries the owner's own later call —
@@ -513,6 +524,8 @@ impl Field {
             Self::WindowOpacity => "Opacity",
             Self::WindowCloseOnExit => "Close on exit",
             Self::ClipboardOsc52 => "Clipboard writes",
+            Self::LeftOption => "Left Option",
+            Self::RightOption => "Right Option",
             Self::EnergySaving => "Energy saving",
             Self::FrameCap => "Frame cap",
             Self::SubstituteSpinner => "Spinners",
@@ -565,6 +578,7 @@ impl Field {
             Self::WindowOpacity => "the desktop behind the window",
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::ClipboardOsc52 => "programs setting your clipboard",
+            Self::LeftOption | Self::RightOption => "characters or terminal Alt",
             Self::EnergySaving => "background and idle frame throttling",
             Self::FrameCap => "display follows ProMotion",
             Self::SubstituteSpinner => "braille turns in the shader",
@@ -666,6 +680,43 @@ impl BellMode {
             "attention" => Self::Attention,
             "visual" => Self::Visual,
             _ => Self::Off,
+        }
+    }
+}
+
+/// How one macOS Option key participates in terminal input.
+///
+/// The stored names describe the observable result. `Esc` is the modern terminal Meta
+/// encoding; the historical high-bit Meta encoding is deliberately not supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacosOptionMode {
+    /// Terminal Alt on the built-in US layouts, native composition everywhere else.
+    #[default]
+    Auto,
+    /// Let the active macOS input source produce Unicode and dead-key compositions.
+    Native,
+    /// Treat Option as terminal Alt (ESC prefix in the legacy keyboard protocol).
+    Esc,
+}
+
+impl MacosOptionMode {
+    /// Unknown values follow the shipped default rather than disabling native input.
+    #[must_use]
+    pub fn parse(value: &Value) -> Self {
+        match value.as_text() {
+            Some("native") => Self::Native,
+            Some("esc") => Self::Esc,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Resolve the layout-dependent mode when the input source or setting changes.
+    #[must_use]
+    pub const fn option_as_alt(self, us_layout: bool) -> bool {
+        match self {
+            Self::Auto => us_layout,
+            Self::Native => false,
+            Self::Esc => true,
         }
     }
 }
@@ -947,7 +998,9 @@ pub fn control_of(field: Field) -> Control {
         | Field::DecayMode
         | Field::ReduceMotion
         | Field::CursorShape
-        | Field::FrameCap => Control::Chips,
+        | Field::FrameCap
+        | Field::LeftOption
+        | Field::RightOption => Control::Chips,
         Field::Intensity | Field::Duration | Field::Scrollback | Field::WindowOpacity => {
             Control::Slider
         }
@@ -969,6 +1022,11 @@ pub fn control_of(field: Field) -> Control {
 pub fn choices(field: Field) -> Vec<(&'static str, Value)> {
     let text = |t: &'static str| (t, Value::Text(t.to_string()));
     match field {
+        Field::LeftOption | Field::RightOption => vec![
+            ("automatic", Value::Text(String::from("auto"))),
+            ("macOS", Value::Text(String::from("native"))),
+            ("Esc+", Value::Text(String::from("esc"))),
+        ],
         // The design's six Motion rows. Ship the settings names, not the exploration ids.
         Field::BlockFold => vec![
             text("off"),
@@ -1636,6 +1694,42 @@ favourite = \"a value this build has never heard of\"
             .document
             .to_string()
             .contains("[renderer]\nenergy_saving = false"));
+    }
+
+    #[test]
+    fn option_modes_are_live_independent_and_layout_aware() {
+        for field in [Field::LeftOption, Field::RightOption] {
+            assert_eq!(field.default_value(), Value::Text(String::from("auto")));
+            assert_eq!(field.section(), Section::Keys);
+            assert_eq!(field.apply(), Apply::Live);
+            assert_eq!(control_of(field), Control::Chips);
+            assert_eq!(choices(field), vec![
+                ("automatic", Value::Text(String::from("auto"))),
+                ("macOS", Value::Text(String::from("native"))),
+                ("Esc+", Value::Text(String::from("esc"))),
+            ]);
+        }
+
+        assert!(MacosOptionMode::Auto.option_as_alt(true));
+        assert!(!MacosOptionMode::Auto.option_as_alt(false));
+        assert!(!MacosOptionMode::Native.option_as_alt(true));
+        assert!(MacosOptionMode::Esc.option_as_alt(false));
+        assert_eq!(
+            MacosOptionMode::parse(&Value::Text(String::from("future-mode"))),
+            MacosOptionMode::Auto,
+            "unknown chips must fall back to the shipped mode"
+        );
+
+        let mut settings = Settings {
+            document: Document::parse(""),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.set(Field::LeftOption, &Value::Text(String::from("native")));
+        settings.set(Field::RightOption, &Value::Text(String::from("esc")));
+        assert_eq!(settings.get(Field::LeftOption), Value::Text(String::from("native")));
+        assert_eq!(settings.get(Field::RightOption), Value::Text(String::from("esc")));
     }
 
     /// §7: reset removes the section's keys rather than writing the defaults in.

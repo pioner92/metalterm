@@ -99,8 +99,8 @@ pub mod vk {
 
     // The stock US layout's dead keys: with Option held these compose an accent onto the
     // next letter (´ ˆ ¨ ˜ `) rather than standing for themselves. Named here because
-    // that makes them the one carve-out in this terminal's Option-as-Meta rule — see
-    // `view::option_should_reach_ime`.
+    // that makes them the compatibility carve-out in automatic US mode — see
+    // `view::legacy_us_dead_key`.
     pub const E: u16 = 0x0E;
     pub const I: u16 = 0x22;
     pub const U: u16 = 0x20;

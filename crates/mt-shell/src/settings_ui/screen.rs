@@ -278,6 +278,14 @@ pub static TABS: &[Tab] = &[
                     Stub::Chips(&["Default"], 0),
                 )],
             ),
+            group(
+                "OPTION KEYS",
+                "automatic keeps terminal Alt on US layouts and macOS text elsewhere",
+                &[
+                    Row::Wired(Field::LeftOption),
+                    Row::Wired(Field::RightOption),
+                ],
+            ),
             Group {
                 title: "SESSION",
                 note: "every one of these fires today \u{b7} recording a new one is not built yet",

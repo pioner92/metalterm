@@ -142,6 +142,46 @@ fn a_change_is_reported_for_broadcast() {
     assert_eq!(second.theme.key, "ember", "the broadcast did not land");
 }
 
+/// The first tab to notice a `$EDITOR` write advances the process-wide file stamp. It
+/// must request the same broadcast as an in-app edit, or every later tab sees the stamp
+/// as already handled and keeps its old live state and cached keyboard policy.
+#[test]
+fn an_external_edit_is_reported_once_for_all_tabs_to_adopt() {
+    let Some(Harness {
+        mut renderer,
+        ctx,
+        settings: path,
+        ..
+    }) = harness("external-broadcast") else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let mut second = Renderer::new(Rc::clone(&ctx), 2.0).expect("second renderer");
+    std::fs::create_dir_all(path.parent().expect("settings parent")).expect("create config dir");
+    std::fs::write(
+        &path,
+        "[appearance]\ntheme = \"ember\"\n\n[keyboard]\nleft_option = \"native\"\n",
+    )
+    .expect("write external settings");
+
+    renderer.poll_session(1.0);
+    assert_eq!(renderer.theme.key, "ember", "the observing tab did not reload");
+    assert!(renderer.took_setting_change(), "the reload requested no broadcast");
+    assert!(!renderer.took_setting_change(), "one reload requested two broadcasts");
+    assert_ne!(second.theme.key, "ember", "the fixture adopted without a broadcast");
+
+    second.adopt_all_settings();
+    assert_eq!(second.theme.key, "ember", "the peer did not adopt the shared document");
+    assert_eq!(
+        mt_gpu::settings_store::shared()
+            .borrow()
+            .get(mt_core::Field::LeftOption)
+            .as_text(),
+        Some("native"),
+        "the same document lost the keyboard setting",
+    );
+}
+
 /// The whole loop: `⌘⇧P`, type, `⏎` — the palette runs the command, the renderer's live
 /// state moves, and the file records it. No Save button was pressed because there is not
 /// one, by design.
