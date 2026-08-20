@@ -35,8 +35,18 @@ pub(crate) const TITLEBAR_PAD_X: f64 = 16.0;
 /// Measured against the real close/minimise/zoom buttons: they end ~62 pt from the
 /// window's left edge. §2 drew a panel with no buttons in it.
 pub(crate) const TITLEBAR_TRAFFIC_INSET: f64 = 78.0;
-pub(crate) const FOOTER_H: f64 = 28.0;
+/// §2 says `32·U`, and this was 28 until the footer grew a button: the extra four points
+/// are what put a `20 pt` pill's hit target over §9's floor without a second row of chrome.
+pub(crate) const FOOTER_H: f64 = 32.0;
 pub(crate) const FOOTER_PAD_X: f64 = 16.0;
+/// §9's floor for anything clickable, whatever the drawn control measures.
+pub(crate) const MIN_HIT: f64 = 29.0;
+/// The footer's `Reset all` pill: drawn at 20, clicked at [`MIN_HIT`].
+pub(crate) const RESET_H: f64 = 20.0;
+pub(crate) const RESET_PAD_X: f64 = 10.0;
+pub(crate) const RESET_RADIUS: f64 = 5.0;
+/// Between the pill and the `⌘⇧R … ⌘, close` note it sits beside.
+pub(crate) const RESET_GAP: f64 = 12.0;
 pub(crate) const SIDEBAR_W: f64 = 196.0;
 pub(crate) const SIDEBAR_PAD_Y: f64 = 14.0;
 pub(crate) const SIDEBAR_PAD_X: f64 = 8.0;
@@ -281,7 +291,7 @@ pub(crate) fn current_theme() -> mt_core::Theme {
 
 /// §2's frame, in the design's own units. Ships at 1120×780, not §2's 1180×800.
 const DESIGN_SIZE: NSSize = NSSize::new(1120.0, 780.0);
-const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
+pub(crate) const DESIGN_MIN: NSSize = NSSize::new(640.0, 420.0);
 
 /// One of the two sizes above, scaled like everything else and then held to the screen.
 ///

@@ -3,23 +3,27 @@
 //! Three siblings of the scroll view rather than rows inside it — §2 has them fixed while
 //! the document moves under them, which is what an `NSScrollView`'s content insets are for.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSEvent, NSScrollView, NSView};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSBezierPath, NSCursor, NSEvent, NSScrollView, NSView,
+};
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
+    NSString,
 };
 
 use super::document::SettingsDocument;
 use super::palette::{Palette, fonts};
 use super::row::RowView;
 use super::{
-    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, PICKER_ROW_H, PICKER_VISIBLE_ROWS, SCROLLER_W,
-    SIDEBAR_DOT, SIDEBAR_DOT_X, SIDEBAR_LABEL_X, SIDEBAR_PAD_X, SIDEBAR_PAD_Y, SIDEBAR_ROW_GAP,
-    SIDEBAR_ROW_H, SIDEBAR_ROW_RADIUS, SIDEBAR_W, TEXT_PAD_X, TEXT_RADIUS, TITLEBAR_PAD_X,
-    TITLEBAR_TRAFFIC_INSET, draw_text, sc, text_width,
+    CONTENT_PAD_X, FOOTER_H, FOOTER_PAD_X, HAIRLINE, MIN_HIT, PICKER_ROW_H, PICKER_VISIBLE_ROWS,
+    RESET_GAP, RESET_H, RESET_PAD_X, RESET_RADIUS, SCROLLER_W, SIDEBAR_DOT, SIDEBAR_DOT_X,
+    SIDEBAR_LABEL_X, SIDEBAR_PAD_X, SIDEBAR_PAD_Y, SIDEBAR_ROW_GAP, SIDEBAR_ROW_H,
+    SIDEBAR_ROW_RADIUS, SIDEBAR_W, TEXT_PAD_X, TEXT_RADIUS, TITLEBAR_PAD_X, TITLEBAR_TRAFFIC_INSET,
+    draw_text, sc, text_width,
 };
 use crate::view::guard;
 
@@ -252,27 +256,30 @@ impl RootView {
     fn on_key(&self, event: &NSEvent) {
         let key = crate::view::overlay_key_of(event);
         let mods = crate::view::overlay_mods_of(event);
-        // §9: `⌘⇧R` resets the visible section.
+        // §9: `⌘⇧R` resets the visible section — except that it does not, and has not for
+        // as long as this window has existed. Measured 2026-08-20 with the window key on
+        // the Appearance tab: the file comes back byte-identical. `⌘`-chords go through
+        // `performKeyEquivalent:`, and this window implements it nowhere — `TerminalView`
+        // has one (`view.rs:1089`), `RootView` does not — so nothing below runs. The
+        // footer no longer advertises it (see `FOOTER_NOTE`); the branch stays because it
+        // is correct and one `performKeyEquivalent:` away from being reachable.
         if mods.command && mods.shift && key == Some(mt_gpu::Key::Char('r')) {
             // Every setting on the tab, whichever `Section` each belongs to — the design's
-            // tabs and `mt-core`'s sections are not the same partition any more.
-            let tab = self
-                .ivars()
-                .document
-                .borrow()
-                .as_ref()
-                .map_or(0, |d| d.tab());
-            let store = mt_gpu::settings_store::shared();
-            for row in super::screen::TABS[tab].groups.iter().flat_map(|g| g.rows) {
-                if let super::screen::Row::Wired(field) = row {
-                    store.borrow_mut().reset_one(*field);
-                }
-            }
-            crate::app::broadcast_settings();
-            self.retheme();
-            if let Some(document) = self.ivars().document.borrow().as_ref() {
-                document.refresh_values();
-            }
+            // tabs and `mt-core`'s sections are not the same partition any more. Handed
+            // over in one call: per-field it rewrote the whole file once per row.
+            let document = self.ivars().document.borrow().clone();
+            let tab = document.as_ref().map_or(0, |d| d.tab());
+            mt_gpu::settings_store::shared().borrow_mut().reset_fields(
+                super::screen::TABS[tab]
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.rows)
+                    .filter_map(|row| match row {
+                        super::screen::Row::Wired(field) => Some(*field),
+                        _ => None,
+                    }),
+            );
+            after_reset(document.as_deref());
             return;
         }
         if key == Some(mt_gpu::Key::Escape)
@@ -654,12 +661,68 @@ impl SidebarView {
     }
 }
 
+/// Where the footer's three pieces go, given the two widths only a font can measure.
+///
+/// A free function, and pure on purpose: this is the one piece of geometry in the window
+/// that a *click* and a *drawing* have to agree about, and `draw` and `mouseDown:` are
+/// both callers. A pill drawn from one formula and hit-tested from another is the bug.
+pub(super) struct FooterLayout {
+    /// The `Reset all` pill, as drawn.
+    pub pill: NSRect,
+    /// What a click has to land in. §9's floor, grown around the pill rather than by
+    /// inflating the pill to meet it.
+    pub hit: NSRect,
+    /// The left edge of the [`FOOTER_NOTE`].
+    pub note_x: f64,
+    /// How much of the config path fits before the note. Zero on a narrow window: the
+    /// path is the only one of the three that can be read from a prefix, so it is the one
+    /// that gives way.
+    pub path_w: f64,
+}
+
+pub(super) fn footer_layout(bounds: NSRect, note_w: f64, label_w: f64) -> FooterLayout {
+    let pill = NSRect::new(
+        NSPoint::new(
+            bounds.size.width - sc(FOOTER_PAD_X) - label_w - 2.0 * sc(RESET_PAD_X),
+            (bounds.size.height - sc(RESET_H)) / 2.0,
+        ),
+        NSSize::new(label_w + 2.0 * sc(RESET_PAD_X), sc(RESET_H)),
+    );
+    // Centred on the pill in both axes, so growing the target never moves the thing the
+    // user is aiming at.
+    let size = NSSize::new(
+        pill.size.width.max(sc(MIN_HIT)),
+        pill.size.height.max(sc(MIN_HIT)).min(bounds.size.height),
+    );
+    let hit = NSRect::new(
+        NSPoint::new(
+            pill.origin.x + (pill.size.width - size.width) / 2.0,
+            (bounds.size.height - size.height) / 2.0,
+        ),
+        size,
+    );
+    // Held to the band's own left padding. It never binds at `DESIGN_MIN` — the test says
+    // so — and what it stops is the note sliding off the left edge on a window narrower
+    // than the minimum, which `window_size` can hand back on a small screen at a large
+    // `UI scale`.
+    let note_x = (hit.origin.x - sc(RESET_GAP) - note_w).max(sc(FOOTER_PAD_X));
+    FooterLayout {
+        pill,
+        hit,
+        note_x,
+        // The same 16 pt the note has always kept between itself and the path.
+        path_w: (note_x - sc(16.0) - sc(FOOTER_PAD_X)).max(0.0),
+    }
+}
+
 pub struct BandIvars {
     /// True for the titlebar, false for the footer.
     top: bool,
-    /// The footer's, so its `⌘⇧R` hint can name the tab that `⌘⇧R` would reset.
+    /// The footer's, so `Reset all…` can redraw the rows it just emptied.
     document: Option<Retained<SettingsDocument>>,
     palette: RefCell<Palette>,
+    /// Set while a `mouseDown:` that landed on `Reset all` is waiting for its `mouseUp:`.
+    armed: Cell<bool>,
 }
 
 define_class!(
@@ -680,8 +743,104 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             guard("band drawRect:", || self.draw());
         }
+
+        /// Arms the button, and forwards everything else.
+        ///
+        /// The alert is put up on `mouseUp:` rather than here, for two reasons: a control
+        /// that fires on release is what every other button on the system does, and
+        /// `runModal` spins a nested event loop — from inside `mouseDown:` that loop opens
+        /// while the drag is still tracking, and the matching `mouseUp:` never arrives.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            guard("band mouseDown:", || {
+                self.ivars().armed.set(self.on_button(event));
+                if !self.ivars().armed.get() {
+                    // Not ours. The titlebar band is where the window's own drag region
+                    // is, and a swallowed click there is a window that cannot be dragged —
+                    // `BandView` had no `mouseDown:` at all before the button, so the
+                    // responder chain saw every one of them.
+                    let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+                }
+            });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            guard("band mouseUp:", || {
+                // Both ends of the click have to land on the button, the way a drag off a
+                // control cancels it everywhere else.
+                if self.ivars().armed.replace(false) && self.on_button(event) {
+                    self.press();
+                    return;
+                }
+                let _: () = unsafe { msg_send![super(self), mouseUp: event] };
+            });
+        }
+
+        /// The pill is the only clickable thing in either band, so it is the only thing
+        /// that changes the pointer.
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            guard("band resetCursorRects", || {
+                if self.ivars().top {
+                    return;
+                }
+                self.addCursorRect_cursor(self.layout().hit, &NSCursor::pointingHandCursor());
+            });
+        }
     }
 );
+
+/// The label on the pill. `…` because it opens a dialog rather than acting on the spot —
+/// macOS's own convention, and the only warning the button itself can carry.
+const RESET_LABEL: &str = "Reset all\u{2026}";
+
+/// What the footer says beside the button.
+///
+/// It said `⌘⇧R reset <tab> · ⌘, close` until 2026-08-20, and the first half of that was a
+/// lie: measured with the settings window key on the Appearance tab, `⌘⇧R` leaves the file
+/// byte-identical. `⌘`-chords are dispatched through `performKeyEquivalent:`, which this
+/// window implements nowhere — `TerminalView` has one (`view.rs:1089`), `RootView` does
+/// not — so `RootView::on_key`'s branch for it is never reached. A hint for a chord that
+/// does nothing is worse than no hint, and `Reset all…` is the affordance now.
+const FOOTER_NOTE: &str = "\u{2318}, close";
+
+/// Everything a reset has to do once the file has changed.
+///
+/// One function, because `⌘⇧R` and the footer's button are the same action reached two
+/// ways: a reset that skipped `refresh_values` would leave every row drawing the value it
+/// no longer has, and one that skipped `broadcast_settings` would leave the renderer on it.
+fn after_reset(document: Option<&SettingsDocument>) {
+    crate::app::broadcast_settings();
+    // `rebuild`, not `repaint`: a reset can put `UI scale` back to 1.0, and that moves
+    // every measurement in the window rather than only its colours.
+    super::rebuild_open_window();
+    if let Some(document) = document {
+        document.refresh_values();
+    }
+}
+
+/// The guard on `Reset all`.
+///
+/// §1.1 forbids a Save or Apply step, and this is neither — every other change in this
+/// window is one row deep and undone by setting it back, while this one is the whole file
+/// and there is no undo. An `NSAlert`, the same one-shot system prompt `app::fatal` and
+/// the tab rename already use; the app's own surfaces stay drawn by the Kit.
+fn confirm_reset_all(mtm: MainThreadMarker) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Reset all settings?"));
+    // Says what actually happens to the file, because §7 makes that visible: the keys are
+    // removed, so the config inherits whatever this build's defaults are — and anything in
+    // there that is not ours is left exactly where it is.
+    alert.setInformativeText(&NSString::from_str(
+        "Every setting goes back to its default. The keys are removed from settings.toml \
+         rather than rewritten, and anything in the file this build does not recognise is \
+         left alone. This cannot be undone.",
+    ));
+    alert.addButtonWithTitle(&NSString::from_str("Reset"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    alert.runModal() == NSAlertFirstButtonReturn
+}
 
 impl BandView {
     fn new(
@@ -693,6 +852,7 @@ impl BandView {
             top,
             document: document.map(Message::retain),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+            armed: Cell::new(false),
         });
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
     }
@@ -700,6 +860,55 @@ impl BandView {
     pub(crate) fn retheme(&self) {
         *self.ivars().palette.borrow_mut() = Palette::for_theme(&super::current_theme());
         self.setNeedsDisplay(true);
+    }
+
+    /// The footer's geometry, measured the same way for the drawing and for the click.
+    /// Recomputed rather than cached: a stale rect from the last draw is a button that
+    /// answers where it no longer is.
+    fn layout(&self) -> FooterLayout {
+        let palette = self.ivars().palette.borrow();
+        let font = fonts::body(fonts::SUBLABEL_PT);
+        footer_layout(
+            self.bounds(),
+            text_width(FOOTER_NOTE, &font, &palette.fg),
+            text_width(RESET_LABEL, &font, &palette.fg),
+        )
+    }
+
+    /// Whether an event landed on the `Reset all` pill. Always false for the titlebar,
+    /// which has no button in it.
+    fn on_button(&self, event: &NSEvent) -> bool {
+        if self.ivars().top {
+            return false;
+        }
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let hit = self.layout().hit;
+        // Half-open on the far edges, the way `NSMouseInRect` is.
+        point.x >= hit.origin.x
+            && point.x < hit.origin.x + hit.size.width
+            && point.y >= hit.origin.y
+            && point.y < hit.origin.y + hit.size.height
+    }
+
+    /// The button. Every setting in the file, back to what this build ships.
+    fn press(&self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        // A focused text row holds a draft this reset knows nothing about, and it would be
+        // written straight back out on the next blur (`row.rs`'s `resignFirstResponder`).
+        // So the click ends the edit first, the way a click on the document's background
+        // does — then the reset removes the key that commit just wrote.
+        if let Some(window) = self.window() {
+            super::with_root(|root| {
+                window.makeFirstResponder(Some(root));
+            });
+        }
+        if !confirm_reset_all(mtm) {
+            return;
+        }
+        mt_gpu::settings_store::shared().borrow_mut().reset_all();
+        after_reset(self.ivars().document.as_deref());
     }
 
     fn draw(&self) {
@@ -752,35 +961,156 @@ impl BandView {
             NSSize::new(bounds.size.width, HAIRLINE),
         ));
         let y = (bounds.size.height - fonts::SUBLABEL_PT) / 2.0 - 2.0;
-        // `⌘⇧R` resets the tab that is showing, so it says which one rather than
-        // "section" — the tabs and `mt-core`'s sections are not the same partition.
-        let tab = self
-            .ivars()
-            .document
-            .as_ref()
-            .map_or("section", |d| super::screen::TABS[d.tab()].title);
-        let note = format!("\u{2318}\u{21e7}R reset {tab} \u{00b7} \u{2318}, close");
-        let w = text_width(&note, &note_font, &palette.fg);
+        let layout = footer_layout(
+            bounds,
+            text_width(FOOTER_NOTE, &note_font, &palette.fg),
+            text_width(RESET_LABEL, &note_font, &palette.fg),
+        );
+
+        // The one control in the chrome. §1.2 rules out a per-row reset — it would double
+        // the row count — and leaves this: one button for the whole file, beside the
+        // keyboard route to the same thing.
+        Palette::wash(&palette.fg, 0.07).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            layout.pill,
+            sc(RESET_RADIUS),
+            sc(RESET_RADIUS),
+        )
+        .fill();
         draw_text(
-            &note,
-            NSPoint::new(bounds.size.width - sc(FOOTER_PAD_X) - w, y),
+            RESET_LABEL,
+            NSPoint::new(layout.pill.origin.x + sc(RESET_PAD_X), y),
+            &note_font,
+            &palette.tier(0.72),
+        );
+
+        draw_text(
+            FOOTER_NOTE,
+            NSPoint::new(layout.note_x, y),
             &note_font,
             &palette.tier(0.34),
         );
         // §7: the file is the source of truth, so the footer says which file — clipped to
-        // whatever the note leaves it. A long path and a long tab name would otherwise
-        // overprint each other, and neither would be readable.
+        // whatever the note and the button leave it. A long path and a long tab name would
+        // otherwise overprint each other, and neither would be readable.
         super::draw_text_clipped(
             &path,
             NSRect::new(
                 NSPoint::new(sc(FOOTER_PAD_X), y),
-                NSSize::new(
-                    (bounds.size.width - 2.0 * sc(FOOTER_PAD_X) - w - sc(16.0)).max(0.0),
-                    sc(fonts::SUBLABEL_PT) + 4.0,
-                ),
+                NSSize::new(layout.path_w, sc(fonts::SUBLABEL_PT) + 4.0),
             ),
             &note_font,
             &palette.tier(0.34),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A footer of the given width, at whatever UI scale this machine is set to.
+    fn band(width: f64) -> NSRect {
+        NSRect::new(NSPoint::ZERO, NSSize::new(width, sc(FOOTER_H)))
+    }
+
+    /// §9 puts the floor at 29 × 29 even where the drawn control is 18–24 pt tall, so the
+    /// hit rect grows around the pill rather than the pill growing to meet it.
+    #[test]
+    fn the_reset_button_meets_the_minimum_hit_target() {
+        let layout = footer_layout(band(900.0), sc(220.0), sc(52.0));
+        assert!(
+            layout.hit.size.height >= sc(MIN_HIT),
+            "the reset button is {} tall, under §9's floor of {}",
+            layout.hit.size.height,
+            sc(MIN_HIT)
+        );
+        assert!(layout.hit.size.width >= sc(MIN_HIT));
+        assert!(
+            layout.hit.origin.x <= layout.pill.origin.x
+                && layout.hit.origin.y <= layout.pill.origin.y
+                && layout.hit.origin.x + layout.hit.size.width
+                    >= layout.pill.origin.x + layout.pill.size.width
+                && layout.hit.origin.y + layout.hit.size.height
+                    >= layout.pill.origin.y + layout.pill.size.height,
+            "the hit rect does not contain the pill it is for"
+        );
+    }
+
+    /// The button is the rightmost thing in the band and stays inside it — a pill hanging
+    /// past the hairline is a click that lands on the window's edge.
+    #[test]
+    fn the_reset_button_sits_at_the_right_edge_inside_the_band() {
+        let bounds = band(900.0);
+        let layout = footer_layout(bounds, sc(220.0), sc(52.0));
+        assert!(
+            (layout.pill.origin.x + layout.pill.size.width
+                - (bounds.size.width - sc(FOOTER_PAD_X)))
+                .abs()
+                < 0.01,
+            "the pill is not flush to the footer's right padding"
+        );
+        assert!(layout.hit.origin.y >= 0.0);
+        assert!(layout.hit.origin.y + layout.hit.size.height <= bounds.size.height + 0.01);
+        assert!(
+            (layout.pill.origin.y + layout.pill.size.height / 2.0 - bounds.size.height / 2.0).abs()
+                < 0.01,
+            "the pill is not centred in the band"
+        );
+    }
+
+    /// Three things share one 32 pt strip. The path is the one that gives way, because it
+    /// is the only one that can be read from a prefix — the note and the button cannot.
+    #[test]
+    fn the_config_path_stops_before_the_note_and_the_button() {
+        let note_w = sc(220.0);
+        let layout = footer_layout(band(900.0), note_w, sc(52.0));
+        // Against the gap itself, not against `note_x`: written as
+        // `pad + path_w <= note_x` this reduces to `note_x - 16 <= note_x` and holds even
+        // with the gap term deleted, which is the whole thing it is here to protect.
+        assert!(
+            (layout.note_x - (sc(FOOTER_PAD_X) + layout.path_w) - sc(16.0)).abs() < 0.01,
+            "the path's clip does not leave the note its 16 pt"
+        );
+        assert!(
+            layout.note_x + note_w <= layout.hit.origin.x,
+            "the note runs into the reset button"
+        );
+        assert!(layout.path_w > 0.0, "a 900 pt footer has room for a path");
+    }
+
+    /// A window dragged down to `DESIGN_MIN` still fits all three, measured against the
+    /// real strings rather than round numbers.
+    #[test]
+    fn the_footer_still_fits_at_the_window_minimum() {
+        let font = fonts::body(fonts::SUBLABEL_PT);
+        let ink = Palette::for_theme(&super::super::current_theme()).fg;
+        let note_w = text_width(FOOTER_NOTE, &font, &ink);
+        let label_w = text_width(RESET_LABEL, &font, &ink);
+
+        let layout = footer_layout(band(sc(super::super::DESIGN_MIN.width)), note_w, label_w);
+        assert!(
+            layout.note_x > sc(FOOTER_PAD_X),
+            "at the window's minimum the note is already against the left pad"
+        );
+        assert!(
+            layout.note_x + note_w <= layout.hit.origin.x,
+            "the note runs into the reset button at the window's minimum"
+        );
+        assert!(layout.pill.origin.x > sc(FOOTER_PAD_X));
+    }
+
+    /// Narrower than any window this app opens, and still nothing goes negative or off the
+    /// left edge: the path is what disappears, and the note stops at the padding.
+    #[test]
+    fn an_impossibly_narrow_footer_keeps_every_measurement_on_screen() {
+        let layout = footer_layout(band(120.0), sc(220.0), sc(52.0));
+        assert_eq!(layout.path_w, 0.0);
+        // Not `note_x >= sc(FOOTER_PAD_X)` — `note_x` is that `max`, so the assert would be
+        // its own definition. What is worth saying is that the clamp *bound* here, which is
+        // the case the unclamped formula would have drawn off the left edge.
+        assert_eq!(layout.note_x, sc(FOOTER_PAD_X));
+        assert!(layout.pill.size.width > 0.0);
+        assert!(layout.hit.size.width >= sc(MIN_HIT));
     }
 }
