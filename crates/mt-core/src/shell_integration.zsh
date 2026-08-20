@@ -214,6 +214,11 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     if (( ${_metalterm_line_editor_ready:-0} )); then
       _metalterm_zle_signature
       [[ $REPLY == ${_metalterm_zle_installed-} ]] || _metalterm_install_zle_hooks
+      # Not part of the signature above, and it cannot be: the paste report hangs off a
+      # zstyle, and `zstyle :bracketed-paste-magic paste-finish theirs` — the idiom every
+      # example of that widget shows — replaces the list while every widget name stays put.
+      # Two builtins, no fork, and it returns at the first subscript once ours is in.
+      _metalterm_install_paste_finish
     fi
     if (( _metalterm_command_running )); then
       printf '\e]133;D;%d\a' "$command_status"
@@ -438,9 +443,25 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
   # it; then the boundary is a guess, and a right-hand prompt lands in the input as if the
   # user had typed it. A string off `$BUFFER` has no boundary to guess.
   #
-  # See `crates/mt-core/src/editline.rs` for the wire format.
   _metalterm_report_buffer() {
-    if (( ${#BUFFER} > _metalterm_buffer_max )) || [[ $BUFFER == *$'\n'* ]]; then
+    _metalterm_report_edit_line "$BUFFER" "$CURSOR" live
+  }
+
+  # The report itself, off a buffer and a cursor that are not always the ones zle is
+  # holding: `_metalterm_report_paste` reports a line that has not been inserted yet.
+  #
+  # `live` in `$3` is what says the suffix sources may be read. The paste caller must not
+  # pass it: at `paste-finish` time `POSTDISPLAY` still holds the suffix computed for the
+  # line *before* the paste, and an end-of-line paste satisfies `cursor == ${#buffer}` —
+  # so without the flag the dock would ghost the old suggestion against the new line.
+  #
+  # `$1` is tested before it is copied. This is the per-keystroke path, and a buffer past
+  # the cap is discarded: copying it first cost 5.6 ms against 3.2 ms for a megabyte,
+  # measured, all of it inside a blocking zle hook.
+  #
+  # See `crates/mt-core/src/editline.rs` for the wire format.
+  _metalterm_report_edit_line() {
+    if (( ${#1} > _metalterm_buffer_max )) || [[ $1 == *$'\n'* ]]; then
       if (( ! _metalterm_reported_plain )); then
         printf '\e]7784;off\a'
       fi
@@ -450,17 +471,21 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
       _metalterm_reported_suggestion=
       return 0
     fi
+    local buffer=$1
+    # An assignment, not `(( cursor = ... ))`: that form returns *non-zero* for a cursor of
+    # 0 — the caret at the start of the line — and a shell run with `err_return` would take
+    # it for a failed report.
+    integer cursor=$(( $2 < _metalterm_buffer_max ? $2 : _metalterm_buffer_max ))
     if (( _metalterm_reported_plain )); then
       _metalterm_reported_plain=0
       _metalterm_reported_cursor=-1
     fi
-    local text=${BUFFER[1,$_metalterm_buffer_max]}
-    integer cursor=$(( CURSOR < _metalterm_buffer_max ? CURSOR : _metalterm_buffer_max ))
+    local text=${buffer[1,$_metalterm_buffer_max]}
     local suggestion=
     # An empty buffer has no suffix to complete, whichever source holds one. Both can
     # still be carrying the previous line's: this hook does not run between `line-finish`
     # and the next `line-init`, and neither does whatever clears them.
-    if [[ -n $BUFFER ]] && (( CURSOR == ${#BUFFER} )); then
+    if [[ ${3-} == live && -n $buffer ]] && (( cursor == ${#buffer} )); then
       if (( _metalterm_owns_suggestion )); then
         suggestion=${_metalterm_suggested_suffix[1,$_metalterm_suggestion_max]}
       else
@@ -481,6 +506,60 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     _metalterm_escape_report "$suggestion"
     suggestion=$REPLY
     printf '\e]7784;buf;%d;%s;%s\a' "$cursor" "$text" "$suggestion"
+  }
+
+  # A paste the pinned input would otherwise not see until the next keystroke.
+  #
+  # oh-my-zsh binds `bracketed-paste-magic` for every user it has (`lib/misc.zsh`, unless
+  # `DISABLE_MAGIC_FUNCTIONS=true`), and that widget ends in `zle .read-command` — a
+  # *blocking* read, waiting for the next key so it can drop the paste's highlight. Until
+  # that key arrives the widget has not returned, so zle never reaches `line-pre-redraw`
+  # and no report is written: zsh's buffer and the grid both hold the pasted text while
+  # the dock still draws the line without it, and ⌘V looks like it took two presses.
+  #
+  # `paste-finish` is the last hook that widget runs *before* the block, and `$PASTED` is
+  # what it is about to insert at the cursor — so the line reported here is the line the
+  # next redraw reports, which is what leaves the dedupe above with nothing to say when
+  # that redraw finally comes.
+  #
+  # Measured against the buffer the widget actually ends up with: mid-line, over an active
+  # region (zle has already dropped it by the time this runs), through `url-quote-magic` —
+  # which oh-my-zsh binds to `self-insert` in the same block, and whose quoting is already
+  # in `$PASTED` here, because the widget assigns `PASTED=$BUFFER` after reprocessing.
+  _metalterm_report_paste() {
+    # A numeric argument makes `.bracketed-paste` shell-quote what it inserts, and nothing
+    # here can predict that: `⎋3 ⌘V` of `hello world` lands as `'hello world'` at 13, not
+    # at 11. Reporting the raw text would put a line in the dock that Enter does not run,
+    # which is worse than the stale line this whole function exists to prevent — so the
+    # rare case keeps the old behaviour and waits for the next keystroke.
+    (( ${NUMERIC:-1} != 1 )) && return 0
+    # Ours, not the widget's: `_metalterm_escape_report` writes `$REPLY`, and
+    # `bracketed-paste-magic` holds one of its own (`local PASTED REPLY`).
+    local REPLY
+    _metalterm_report_edit_line "${LBUFFER}${PASTED}${RBUFFER}" \
+      $(( ${#LBUFFER} + ${#PASTED} ))
+    # `bracketed-paste-magic` runs these as `$hook || break`, so a non-zero status here
+    # would silently drop every hook the user has after ours.
+    return 0
+  }
+
+  # A zstyle rather than a widget, so this composes with whatever the user has on
+  # `paste-finish` instead of replacing it, and costs nothing on a shell that leaves the
+  # builtin paste widget alone — nothing reads the style there.
+  #
+  # Appended last on purpose: `quote-paste` and anything like it rewrite `$PASTED`, and a
+  # report taken ahead of them would describe text the widget then does not insert. The
+  # price is that a hook of theirs returning non-zero breaks the `$hook || break` loop
+  # before ours runs, which costs the paste its report — the old lag, not a wrong line.
+  #
+  # `|| hooks=()` because `zstyle -a` returns non-zero for a style nobody has set, which is
+  # the common case, and this is the first statement of the installer below: under
+  # `err_return` that status would take the *whole* dock down, not just the paste.
+  _metalterm_install_paste_finish() {
+    local -a hooks
+    zstyle -a :bracketed-paste-magic paste-finish hooks || hooks=()
+    (( ${hooks[(I)_metalterm_report_paste]} )) && return 0
+    zstyle :bracketed-paste-magic paste-finish "${hooks[@]}" _metalterm_report_paste
   }
 
   # `accept-line` leaves the buffer behind; nothing else would say it is gone until the
@@ -557,6 +636,10 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
 
   # The three widgets the pinned input rides on, as one string. No fork, no subshell — it
   # is recomputed on every prompt.
+  #
+  # `bracketed-paste` is deliberately not here. Whoever binds that widget, and whenever,
+  # the paste report rides on a zstyle it reads at paste time — so there is nothing to
+  # notice, and `_metalterm_precmd_start` re-registers the style directly instead.
   _metalterm_zle_signature() {
     REPLY="${widgets[zle-line-init]-}|${widgets[zle-line-finish]-}|${widgets[zle-line-pre-redraw]-}"
   }
