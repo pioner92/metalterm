@@ -2225,8 +2225,8 @@ fn push_hex(value: &str, out: &mut Vec<u8>) {
 ///   would have this terminal contradict its own terminfo.
 /// - `TN`/`name` is **refused**, and that is the interesting one. The honest value is the
 ///   `TERM` the child was actually given, which `pty::prepare_terminfo` decides at spawn
-///   time — `metalterm` when the entry compiled into `~/.terminfo`, `xterm-256color` when
-///   `tic` failed. That decision is not visible from the model, and answering the wrong
+///   time — `pty::TERM_NAME` when the entry compiled into `~/.terminfo`,
+///   `xterm-256color` when `tic` failed. That decision is not visible from the model, and answering the wrong
 ///   one sends a program looking up an entry that does not exist on the machine. A
 ///   program refused here reads `$TERM` instead, which is correct by construction.
 fn xtgettcap_value(name: &[u8]) -> Option<&'static str> {
@@ -6612,7 +6612,7 @@ mod tests {
     // --- SCS / SO-SI (DEC special graphics charset) ---
 
     /// The common real-world idiom (`xterm-256color`'s `smacs=\E(0`/`rmacs=\E(B`, the
-    /// terminfo this app's own `TERM=metalterm` inherits `use=`s): GL is G0 already at
+    /// terminfo this app's own `TERM=xterm-metalterm` inherits `use=`s): GL is G0 already at
     /// power-on, so redesignating G0 alone — no `SO`/`SI` at all — must switch drawing
     /// immediately.
     #[test]

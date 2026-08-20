@@ -1,9 +1,19 @@
 #	metalterm — xterm-256color plus the extended capabilities the design names.
 #
 #	Compiled with `tic -x` into the user's own ~/.terminfo at session start. TERM is only
-#	set to `metalterm` once that has succeeded: claiming a TERM the child cannot look up
-#	is worse than claiming none, because every curses program then falls back to dumb.
-metalterm|Metalterm,
+#	set to `xterm-metalterm` once that has succeeded: claiming a TERM the child cannot
+#	look up is worse than claiming none, because every curses program then falls back to
+#	dumb.
+#
+#	**The `xterm-` prefix is deliberate.** A large amount of software still decides what a
+#	terminal can do by matching `$TERM` against `xterm*` rather than by reading the
+#	database, which is why kitty ships `xterm-kitty` and Ghostty ships `xterm-ghostty`
+#	(`/Applications/Ghostty.app/Contents/Resources/terminfo/78/xterm-ghostty` on this
+#	machine). `metalterm` stays on as an alias, so a `TERM` inherited from an older build —
+#	or an entry a user has already installed on a remote host — still resolves. The third
+#	field is a description with a space in it, which is what stops older `tic` from reading
+#	it as a third alias.
+xterm-metalterm|metalterm|MetalTerm terminal emulator,
 	use=xterm-256color,
 #	Do not inherit output capabilities the model cannot honour. Silent no-ops are not
 #	harmless here: applications choose redraw/input paths from this contract. Printer
@@ -56,3 +66,57 @@ metalterm|Metalterm,
 #	SGR 53/55 overline.
 	Smol=\E[53m,
 	Rmol=\E[55m,
+#	`Ms` is inherited rather than added, and it is deliberately left standing though only
+#	half of OSC 52 is honoured: a *set* reaches the clipboard, a *read* is refused so that
+#	any program able to write to the tty cannot exfiltrate it. `Ms` promises the write and
+#	says nothing about the read, which is why Ghostty declares the same string with the
+#	same refusal — the silence here was the only thing worth fixing.
+#	SGR 9/29 strikeout, which `apply_sgr` has carried from the start and `xterm-256color`
+#	has no name for. The rule was always both ways round: an implemented capability nobody
+#	declares is never emitted, which is the same dead end as an undeclared one.
+	smxx=\E[9m,
+	rmxx=\E[29m,
+#	REP — `CSI Ps b`, repeat the last printed character. ncurses reaches for it to compress
+#	a run rather than sending the character n times.
+	rep=%p1%c\E[%p2%{1}%-%db,
+#	The window title, which `OSC 0`/`1`/`2` sets. tmux and screen write a title through to
+#	the terminal underneath them with `tsl`/`fsl`, and without `hs` they take it that there
+#	is nowhere to write one at all.
+	hs,
+	tsl=\E]2;,
+	fsl=^G,
+	dsl=\E]2;\007,
+#	SGR mouse: how ncurses is told to ask for DECSET 1006, and how to read what comes back.
+#	Without the pair it falls back to the X10 encoding `kmous` names, where a coordinate is
+#	one byte at an offset of 32 and nothing past column 223 can be reported — the exact
+#	limit `mouse.rs` documents 1006 as existing to remove.
+	XM=\E[?1006;1000%?%p1%{1}%=%th%el%;,
+	xm=\E[<%i%p3%d;%p1%d;%p2%d;%?%p4%tM%em%;,
+#	Bracketed paste, and the brackets themselves so a reader can tell typed input from
+#	pasted.
+	BE=\E[?2004h,
+	BD=\E[?2004l,
+	PS=\E[200~,
+	PE=\E[201~,
+#	Focus reporting and the two events it delivers.
+	fe=\E[?1004h,
+	fd=\E[?1004l,
+	kxIN=\E[I,
+	kxOUT=\E[O,
+#	`OSC 104`, restore the palette. `ccc`/`initc` stay cancelled because a *set* reaches
+#	only 0-15, but the reset is whole: it is the one sequence a program sends to put back
+#	colours it changed, and refusing to name it leaves those colours changed.
+	oc=\E]104\007,
+#	The kitty keyboard protocol, which `CSI ? u`, `CSI > u`, `CSI < u` and `CSI = u`
+#	implement including the per-screen flag stack.
+	fullkbd,
+#	The answer to `u9` is ours and not xterm's: primary DA replies `\E[?62;22c`, a VT220
+#	that does ANSI colour, where the inherited `u8=\E[?1;2c` claims a VT100 with AVO — a
+#	program matching the reply against that literal never matches. A pattern rather than a
+#	literal, the form Ghostty uses, so it keeps matching if the level list ever grows.
+	u8=\E[?%[;0123456789]c,
+#	**`RV`/`XR` are deliberately absent**, though `CSI > c` and `CSI > q` are both
+#	answered. Each is only half of a pair: ncurses matches the reply against `rv`/`xr`, and
+#	those are regular expressions whose exact spelling this entry cannot verify against our
+#	reply. Declaring the query without a pattern that matches leaves a prober waiting out a
+#	timeout for an answer it was given and could not read.
