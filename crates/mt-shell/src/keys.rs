@@ -649,6 +649,74 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Characters a shell would otherwise act on, each escaped with a backslash. Ghostty's
+/// set, less the whitespace controls — those cannot reach this branch, see below.
+const SHELL_UNSAFE: &[u8] = b"\\ ()[]{}<>\"'`!#$&;|*?";
+
+/// Appends `text` to `out` as one word, separated from anything already there by a single
+/// space, escaped for a shell when `escape` asks for it.
+///
+/// The separator lives here and only here. A panel's text field wants the same words
+/// joined the same way but *not* escaped — its query has no shell in it — and open-coding
+/// that at the second call site is how the two rules drift apart.
+///
+/// Writing into the caller's buffer rather than returning a `String` is what lets a drop of
+/// several files cost one allocation instead of one per path.
+pub fn push_word(out: &mut String, text: &str, escape: bool) {
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    if !escape {
+        out.push_str(text);
+        return;
+    }
+    let path = text;
+    out.reserve(path.len() + 8);
+    // The bytes go in as if typed, so a control byte is a keystroke rather than a
+    // character: a newline at a prompt is Enter, and a tab is completion. Backslashes
+    // cannot rescue either — `\` before a newline is a line continuation, which *removes*
+    // the newline instead of escaping it, and would leave the tail of the name running as
+    // a command. ANSI-C quoting spells them instead, so none is ever put on the wire.
+    if path.bytes().any(is_control_byte) {
+        push_ansi_c_quoted(out, path);
+        return;
+    }
+    for ch in path.chars() {
+        // Only ASCII can be shell-significant; every byte of a multi-byte character is
+        // >= 0x80, so this never splits one.
+        if ch.is_ascii() && SHELL_UNSAFE.contains(&(ch as u8)) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn is_control_byte(b: u8) -> bool {
+    b < 0x20 || b == 0x7f
+}
+
+/// `$'…'`, understood by bash and zsh. fish has no such form and shows it literally, which
+/// is wrong but still inert — the point of this branch is that nothing executes either way.
+fn push_ansi_c_quoted(out: &mut String, path: &str) {
+    use std::fmt::Write as _;
+
+    out.push_str("$'");
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii() && is_control_byte(c as u8) => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,5 +1399,112 @@ mod tests {
         assert_eq!(kitty::DISAMBIGUATE, 1);
         assert_eq!(kitty::REPORT_ALL_AS_ESCAPE, 8);
         assert_eq!(kitty::REPORT_ASSOCIATED_TEXT, 16);
+    }
+
+    /// `push_word` writes into a caller's buffer, which is the whole point of it; these
+    /// read better against a function that returns the word on its own.
+    fn word(path: &str) -> String {
+        let mut out = String::new();
+        push_word(&mut out, path, true);
+        out
+    }
+
+    #[test]
+    fn an_unescaped_word_is_appended_as_it_stands() {
+        let mut out = String::new();
+        push_word(&mut out, "/tmp/my file.txt", false);
+        assert_eq!(out, "/tmp/my file.txt");
+    }
+
+    /// The reason the separator lives in one function: both callers have to join words the
+    /// same way, and only one of them escapes.
+    #[test]
+    fn escaped_and_unescaped_words_are_separated_alike() {
+        let mut escaped = String::new();
+        push_word(&mut escaped, "/tmp/a b", true);
+        push_word(&mut escaped, "/tmp/c", true);
+        assert_eq!(escaped, "/tmp/a\\ b /tmp/c");
+
+        let mut plain = String::new();
+        push_word(&mut plain, "/tmp/a b", false);
+        push_word(&mut plain, "/tmp/c", false);
+        assert_eq!(plain, "/tmp/a b /tmp/c");
+    }
+
+    #[test]
+    fn a_path_needing_nothing_is_passed_through_unchanged() {
+        assert_eq!(word("/Users/alex/notes.txt"), "/Users/alex/notes.txt");
+    }
+
+    #[test]
+    fn a_space_is_escaped_so_the_path_stays_one_word() {
+        assert_eq!(word("/Users/alex/my file.txt"), "/Users/alex/my\\ file.txt");
+    }
+
+    #[test]
+    fn shell_metacharacters_are_escaped() {
+        assert_eq!(word("/tmp/a(1).txt"), "/tmp/a\\(1\\).txt");
+        assert_eq!(word("/tmp/a[1].txt"), "/tmp/a\\[1\\].txt");
+        assert_eq!(word("/tmp/$HOME"), "/tmp/\\$HOME");
+        assert_eq!(word("/tmp/a&b"), "/tmp/a\\&b");
+        assert_eq!(word("/tmp/a;b"), "/tmp/a\\;b");
+        assert_eq!(word("/tmp/a*b"), "/tmp/a\\*b");
+        assert_eq!(word("/tmp/it's"), "/tmp/it\\'s");
+    }
+
+    /// The trap in escaping character-by-character in a fixed order: a backslash inserted
+    /// for one character must not be seen again as input by the next.
+    #[test]
+    fn a_backslash_in_the_name_is_escaped_exactly_once() {
+        assert_eq!(word("/tmp/a\\b"), "/tmp/a\\\\b");
+    }
+
+    /// A backslash before a newline is a line continuation — it *removes* the newline
+    /// rather than escaping it — and a raw newline byte at a prompt is Enter, which would
+    /// run whatever the path was split into. Quoting is the only correct answer.
+    #[test]
+    fn a_newline_in_the_name_switches_to_ansi_c_quoting() {
+        assert_eq!(word("/tmp/a\nb"), "$'/tmp/a\\nb'");
+    }
+
+    /// A raw tab byte at a zsh or bash prompt triggers completion instead of inserting a
+    /// tab, so it can no more be sent literally than a newline can.
+    #[test]
+    fn a_tab_in_the_name_switches_to_ansi_c_quoting() {
+        assert_eq!(word("/tmp/a\tb"), "$'/tmp/a\\tb'");
+    }
+
+    #[test]
+    fn a_quote_and_a_backslash_survive_ansi_c_quoting() {
+        assert_eq!(word("/tmp/it's\nhere"), "$'/tmp/it\\'s\\nhere'");
+        assert_eq!(word("/tmp/a\\b\nc"), "$'/tmp/a\\\\b\\nc'");
+    }
+
+    /// The invariant both branches exist to hold: whatever the name contains, the bytes
+    /// handed to the pty are printable. A control byte is a keystroke, not a character.
+    #[test]
+    fn no_control_byte_ever_reaches_the_output() {
+        for raw in ['\n', '\r', '\t', '\u{1}', '\u{1b}', '\u{7f}'] {
+            let out = word(&format!("/tmp/a{raw}b"));
+            assert!(
+                !out.bytes().any(|b| b < 0x20 || b == 0x7f),
+                "{raw:?} survived into {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn several_paths_are_separated_by_one_space() {
+        let mut out = String::new();
+        push_word(&mut out, "/tmp/a.txt", true);
+        push_word(&mut out, "/tmp/b c.txt", true);
+        assert_eq!(out, "/tmp/a.txt /tmp/b\\ c.txt");
+    }
+
+    #[test]
+    fn the_separator_is_not_written_before_the_first_word() {
+        let mut out = String::new();
+        push_word(&mut out, "/tmp/a.txt", true);
+        assert_eq!(out, "/tmp/a.txt");
     }
 }

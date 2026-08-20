@@ -28,8 +28,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSPasteboardTypeFileURL,
+    NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
 
@@ -59,6 +59,16 @@ fn panes(window: &NSWindow) -> Vec<Retained<TerminalView>> {
         panes_under(&content, &mut out);
     }
     out
+}
+
+/// How many panes have registered for a file drag.
+fn panes_accepting_files(window: &NSWindow) -> usize {
+    // SAFETY: AppKit initializes this process-wide constant.
+    let file_url = unsafe { NSPasteboardTypeFileURL };
+    panes(window)
+        .iter()
+        .filter(|pane| pane.registeredDraggedTypes().iter().any(|ty| &*ty == file_url))
+        .count()
 }
 
 fn main() {
@@ -149,6 +159,17 @@ fn main() {
         "the nested split produced three panes",
         panes(&window).len() == 3,
         format!("{} panes (want 3)", panes(&window).len()),
+    );
+
+    // A pane that is not a drop target fails silently — the drag just shows a no-entry
+    // cursor over that half of the window, and nothing anywhere reports it. Registration
+    // happens in `TerminalView::new`, and a split builds its new pane through the same
+    // constructor, but "the same constructor" is exactly what a refactor changes quietly.
+    let accepting = panes_accepting_files(&window);
+    expect(
+        "every pane in the split tree accepts a file drag",
+        accepting == 3,
+        format!("{accepting} of {} panes registered", panes(&window).len()),
     );
 
     // ⌘W on a pane that is not the whole window: the tree collapses back the other way,

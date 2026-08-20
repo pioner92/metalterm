@@ -7,6 +7,7 @@ pub mod app;
 pub mod diag;
 pub mod keys;
 pub mod menu;
+pub mod pasteboard;
 pub mod settings_ui;
 pub mod settings_window;
 pub mod split;
