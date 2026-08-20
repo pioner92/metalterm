@@ -5,11 +5,13 @@
 
 ## Changed
 
+- Simplified the selected Appearance theme card to use its accent border without an additional “active” label.
 - Improved compatibility with terminal applications by advertising more supported capabilities while preserving the legacy terminal-name alias.
 
 ## Fixed
 
 - GNU `ls` now accepts Metalterm's generated color palette without errors or losing colored output.
+- Made the Appearance settings open and scroll smoothly by caching material previews outside the main drawing path.
 - Pasted text now appears in the pinned command line immediately.
 - Background terminal content continues updating correctly.
 - Command status colors remain correct when Zsh precmd hooks print additional output.
