@@ -339,6 +339,122 @@ fn the_gnu_ls_colors_string_says_section_six_exactly() {
     }
 }
 
+/// GNU `ls` accepts only its two-letter indicators and suffix mappings beginning with
+/// `*`. An eza-style glob in this shared value makes GNU reject the entire palette.
+#[test]
+fn every_ls_colors_key_is_in_gnu_ls_grammar() {
+    let integration = include_str!("../src/shell_integration.zsh");
+    let line = integration
+        .lines()
+        .find(|l| l.trim_start().starts_with("export LS_COLORS="))
+        .expect("the integration sets LS_COLORS");
+    let value = line
+        .split_once('"')
+        .and_then(|(_, rest)| rest.rsplit_once('"').map(|(value, _)| value))
+        .expect("LS_COLORS is not a double-quoted value");
+    const INDICATORS: &[&str] = &[
+        "lc", "rc", "ec", "rs", "no", "fi", "di", "ln", "pi", "so", "bd", "cd", "mi", "or", "ex",
+        "do", "su", "sg", "st", "ow", "tw", "ca", "mh", "cl",
+    ];
+    for entry in value.split(':') {
+        let key = entry
+            .split_once('=')
+            .unwrap_or_else(|| panic!("LS_COLORS entry has no `=`: {entry}"))
+            .0;
+        assert!(
+            key.starts_with('*') || INDICATORS.contains(&key),
+            "`{key}` is neither a GNU ls indicator nor a suffix rule; GNU ls will reject the whole LS_COLORS value"
+        );
+    }
+}
+
+/// The GNU-safe split must not cost eza its dotfile class, overwrite a user's mappings,
+/// or grow the value every time a live theme switch reapplies the palette.
+#[test]
+fn eza_keeps_dotfiles_user_overrides_and_a_stable_theme_overlay() {
+    use std::process::Command;
+
+    if !std::path::Path::new("/bin/zsh").exists() {
+        eprintln!("no /bin/zsh; skipping eza colour composition check");
+        return;
+    }
+
+    let integration =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shell_integration.zsh");
+    let script = format!(
+        r#"source {integration:?}
+_metalterm_apply_shell_colors
+print -r -- $EZA_COLORS
+MT_D='#112233'
+MT_SHELL_D70='#445566'
+_metalterm_apply_shell_colors
+print -r -- $EZA_COLORS"#,
+    );
+    let probe = |eza: Option<&str>, exa: Option<&str>| {
+        let mut command = Command::new("/bin/zsh");
+        command.args(["-f", "-c", &script]);
+        for name in [
+            "MT_F",
+            "MT_OK",
+            "MT_B",
+            "MT_A",
+            "MT_L",
+            "MT_SHELL_L55",
+            "MT_SHELL_L60",
+            "MT_W",
+            "MT_SHELL_W85",
+            "MT_D",
+            "MT_SHELL_F72",
+            "MT_SHELL_D80",
+            "MT_SHELL_A14",
+            "MT_SHELL_D62",
+            "MT_SHELL_A75",
+            "MT_SHELL_D70",
+            "MT_SHELL_W80",
+            "MT_SHELL_B18",
+        ] {
+            command.env(name, "#010203");
+        }
+        command.env_remove("EZA_COLORS").env_remove("EXA_COLORS");
+        if let Some(value) = eza {
+            command.env("EZA_COLORS", value);
+        }
+        if let Some(value) = exa {
+            command.env("EXA_COLORS", value);
+        }
+        let output = command
+            .output()
+            .expect("failed to run the zsh colour composition probe");
+        assert!(
+            output.status.success(),
+            "zsh colour composition probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("zsh printed non-UTF-8 EZA_COLORS")
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let lines = probe(Some("reset:.*=31:*.mine=32"), None);
+    assert_eq!(
+        lines,
+        [
+            "reset:.*=38;2;1;2;3:*.lock=38;2;1;2;3:.*=31:*.mine=32",
+            "reset:.*=38;2;17;34;51:*.lock=38;2;68;85;102:.*=31:*.mine=32",
+        ],
+        "eza's overlay lost reset/user precedence or accumulated across a theme change"
+    );
+
+    let legacy = probe(None, Some("*.legacy=33"));
+    assert_eq!(
+        legacy[0],
+        ".*=38;2;1;2;3:*.lock=38;2;1;2;3:*.legacy=33",
+        "the legacy EXA_COLORS fallback was discarded"
+    );
+}
+
 /// A pipe gets plain `ls`. Colour in a pipe is the caller's to ask for, and re-columning
 /// output something is about to parse would be worse than useless.
 #[test]

@@ -9,6 +9,7 @@
 
 ## Fixed
 
+- GNU `ls` now accepts Metalterm's generated color palette without errors or losing colored output.
 - Pasted text now appears in the pinned command line immediately.
 - Background terminal content continues updating correctly.
 - Command status colors remain correct when Zsh precmd hooks print additional output.

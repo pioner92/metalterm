@@ -184,7 +184,33 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     elif (( $+commands[gls] )); then
       alias ls='gls --color=auto'
     fi
-    export LS_COLORS="di=${l};1:ln=${a}:or=${b}:mi=${b}:ex=${ok}:so=${special}:pi=${special}:bd=${special}:cd=${special}:su=${b};${privilege_bg}:sg=${b};${privilege_bg}:tw=${b};${privilege_bg}:ow=${b};${privilege_bg}:st=${b};${privilege_bg}:*.zip=${w}:*.tar=${w}:*.gz=${w}:*.zst=${w}:*.xz=${w}:*.7z=${w}:*.png=${media}:*.jpg=${media}:*.jpeg=${media}:*.gif=${media}:*.webp=${media}:*.mp4=${media}:*.mov=${media}:*.mp3=${media}:*.wav=${media}:*.toml=${d}:*.yaml=${d}:*.yml=${d}:*.json=${d}:*.ini=${d}:.*=${d}:*.lock=${build}"
+    # GNU treats an entry as a suffix rule only when its key starts with `*`; every other
+    # key must be one of its two-letter indicators. `.*` is a real glob in eza but an
+    # unknown indicator in GNU `ls`, which rejects the whole value and turns all colours
+    # off. Keep this shared string in GNU's strict grammar.
+    export LS_COLORS="di=${l};1:ln=${a}:or=${b}:mi=${b}:ex=${ok}:so=${special}:pi=${special}:bd=${special}:cd=${special}:su=${b};${privilege_bg}:sg=${b};${privilege_bg}:tw=${b};${privilege_bg}:ow=${b};${privilege_bg}:st=${b};${privilege_bg}:*.zip=${w}:*.tar=${w}:*.gz=${w}:*.zst=${w}:*.xz=${w}:*.7z=${w}:*.png=${media}:*.jpg=${media}:*.jpeg=${media}:*.gif=${media}:*.webp=${media}:*.mp4=${media}:*.mov=${media}:*.mp3=${media}:*.wav=${media}:*.toml=${d}:*.yaml=${d}:*.yml=${d}:*.json=${d}:*.ini=${d}:*.lock=${build}"
+
+    # eza accepts full globs, so keep the dotfile class there without poisoning GNU `ls`.
+    # Capture the user's eza config once, just as FZF's base below is captured once: a live
+    # theme change rebuilds our colours from that base instead of appending another copy.
+    # `EXA_COLORS` is eza's legacy fallback when `EZA_COLORS` is unset. User mappings come
+    # last and therefore still win; `reset` alone must remain the first entry to retain its
+    # documented meaning. `*.lock` follows `.*` as it did in the old shared string.
+    if [[ -z ${_metalterm_eza_base_set+x} ]]; then
+      if [[ -n ${EZA_COLORS+x} ]]; then
+        typeset -g _metalterm_eza_base=$EZA_COLORS
+      else
+        typeset -g _metalterm_eza_base=${EXA_COLORS:-}
+      fi
+      typeset -g _metalterm_eza_base_set=1
+    fi
+    if [[ $_metalterm_eza_base == reset ]]; then
+      export EZA_COLORS="reset:.*=${d}:*.lock=${build}"
+    elif [[ $_metalterm_eza_base == reset:* ]]; then
+      export EZA_COLORS="reset:.*=${d}:*.lock=${build}:${_metalterm_eza_base#reset:}"
+    else
+      export EZA_COLORS=".*=${d}:*.lock=${build}${_metalterm_eza_base:+:$_metalterm_eza_base}"
+    fi
     if [[ -z ${_metalterm_fzf_base_set+x} ]]; then
       typeset -g _metalterm_fzf_base=${FZF_DEFAULT_OPTS:-}
       typeset -g _metalterm_fzf_base_set=1
