@@ -169,28 +169,62 @@ for the installs already out there — they become unreachable, permanently.
 ### Where updates are served
 
 The appcast lives in the public `metalterm-site` repo and is served by Pages at
-`https://metalterm.dev/appcast.xml`. The dmg is a GitHub Release asset on that same repo,
-not a file in it: every release committed to git is a binary blob git can never forget, and
-Pages has a bandwidth budget that a feed of a few kilobytes will never touch but a dmg
-might. Sparkle refuses a plain-`http` feed, so both must stay HTTPS.
+`https://metalterm.dev/appcast.xml`. Each dmg is uploaded twice as a GitHub Release asset
+on that repo, never committed to git: Pages has a bandwidth budget that a feed of a few
+kilobytes will never touch but a dmg might. Sparkle refuses a plain-`http` feed, so all of
+these URLs stay HTTPS.
 
-**One release tag, not one per version.** `generate_appcast` takes a single
-`--download-url-prefix` for the whole feed, so every dmg has to sit under the same URL
-prefix. A tag per version would give each file a different one with no way to say so in one
-feed. The dmgs therefore all go to a single release on `metalterm-site` tagged `downloads`,
-with assets accumulating.
+The two uploads serve different contracts:
+
+- **`downloads` is Sparkle infrastructure.** `generate_appcast` takes one
+  `--download-url-prefix` for newly generated entries, so the updater's copies accumulate
+  under this permanent tag and keep their stable enclosure URLs.
+- **`vVERSION` is the human-facing release.** It carries the same notarized bytes, the
+  Markdown release notes, and the Latest badge. The website button points here, so
+  `downloads` can remain a deliberately boring storage container.
+
+The release script checks GitHub's SHA-256 digest for both assets. A matching filename is
+not enough: the appcast signature belongs to one exact byte sequence.
+
+### Homebrew cask
+
+`pioner92/homebrew-tap` carries `Casks/metalterm.rb`. Its URL deliberately remains under
+the permanent `downloads` tag and interpolates the version into the filename, so each
+release changes only two fields: `version` and `sha256`.
+
+The release script discovers the checkout with `brew --repo pioner92/tap` (or accepts
+`--tap DIR`), requires its `main` branch to be clean and current, and updates it only after
+the `downloads` asset has been uploaded and verified. Before committing, it runs both:
+
+```bash
+brew audit --cask --strict --git pioner92/tap/metalterm
+brew fetch --force --retry --cask pioner92/tap/metalterm
+```
+
+The forced fetch is load-bearing: it downloads the published dmg through the cask URL and
+lets Homebrew verify the new SHA-256 instead of trusting that the Ruby file merely looks
+right. The tap commit is `metalterm: VERSION`. A failed push can be resumed without making
+a second commit; any unrelated tap change stops the release.
 
 ### Publishing an update
 
+Review the entries accumulated by Codex and Claude in `release-notes/next.md`, rename it to
+`release-notes/VERSION.md`, recreate the empty `next.md` template, and commit both. Then
+run:
+
 ```bash
-MT_APPCAST_DIR=~/path/to/metalterm-site cargo run -p xtask -- appcast
+scripts/release.sh VERSION
 ```
 
-`MT_APPCAST_DIR` is required and has no default on purpose. `generate_appcast` is
-incremental — it reads the `appcast.xml` already in that directory and appends to it — so
-pointing it at a scratch folder produces a feed containing only the newest version, which
-silently strands everyone whose installed build the feed no longer mentions. The checkout
-that serves the feed is the only correct answer.
+`--notes FILE` selects a different Markdown file. Notes are required, embedded in the
+appcast for Sparkle, and used unchanged as the body of the public GitHub Release.
+
+The lower-level `cargo xtask appcast` command still requires `MT_APPCAST_DIR`; the release
+script supplies its `~/Documents/metalterm-site` default or accepts `--site DIR`.
+`generate_appcast` is incremental — it reads the `appcast.xml` already in that directory
+and appends to it — so pointing it at a scratch folder produces a feed containing only the
+newest version, which silently strands everyone whose installed build the feed no longer
+mentions. The checkout that serves the feed is the only correct answer.
 
 The site checkout must ignore `old_updates/` — the task refuses otherwise. `generate_appcast`
 moves superseded updates into that directory, so without the rule the first `git add -A`
@@ -204,12 +238,14 @@ nothing it produces can be traced to a commit and appcast entries are permanent:
 one for a build that is then rebuilt leaves the feed pointing at a dmg nobody uploads.
 
 Afterwards it moves the dmg out of the checkout into `dist/upload/` and rewrites the site's
-download button and the facts under it from the real artifact. Both are mechanisms rather
-than instructions: "do not commit the dmg" and "remember to update the button" are the
-steps someone forgets on the release they cut at midnight, and the button's failure is the
-quiet kind — the page goes on offering a build that is no longer newest, then one that is
-no longer there. A missing `index.html` is fine; a missing marker inside one that exists is
-an error, so a redesign that drops them stops the release instead of leaving it stale.
+download button and the facts under it from the real artifact. The script uploads the
+Sparkle copy first, creates the versioned public Release second, updates and verifies the
+Homebrew cask third, and only then pushes the site and feed. Every URL is therefore live
+before a page, cask, or appcast can advertise it.
+These are mechanisms rather than instructions: "do not commit the dmg" and "remember to
+update the button" are the steps someone forgets on the release they cut at midnight. A
+missing `index.html` is fine; a missing marker inside one that exists is an error, so a
+redesign that drops it stops the release instead of leaving it stale.
 
 ### What a generated item looks like
 
@@ -232,8 +268,9 @@ stated on the website: an Intel Mac is never offered a build it cannot launch. S
 Verified about the URL prefix rather than assumed: `generate_appcast` offers no per-item
 URL override. `--download-url-prefix`, `--release-notes-url-prefix`,
 `--full-release-notes-url` and `--link` are the only URL options it has, and `--versions`
-chooses which versions to generate, not where they live. The single rolling tag is the only
-shape that works.
+chooses which versions to generate, not where they live. The single rolling tag remains
+the safe shape for Sparkle's copy; the separate versioned copy exists for GitHub's Release
+UI and the website.
 
 The tools come from the Sparkle tarball's `bin/`, unpacked into `assets/sparkle-tools/`.
 That directory is **gitignored** — the framework is vendored because it ships and must be

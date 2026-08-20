@@ -401,16 +401,22 @@ fn sign_file(file: &Path, identity: &str) -> Result<(), String> {
     ])
 }
 
-/// Where Sparkle will fetch the dmg from. One prefix for every entry in the feed, because
-/// `generate_appcast` takes exactly one — which is why the dmgs go to a **single** release
-/// whose tag never changes, assets accumulating, rather than to a release per version.
+/// Where Sparkle will fetch the dmg from. One prefix for every entry generated in a run,
+/// which is why Sparkle's copies go to a **single** release whose tag never changes and
+/// whose assets accumulate. Human-facing releases get a second copy under `vVERSION`.
 ///
 /// A tag per version would give each file a different URL prefix and no way to express that
 /// in one feed. The alternative, serving the dmgs from Pages, would put a permanent binary
 /// in the site's git history on every release. This keeps the prefix stable and the
 /// binaries out of git.
-const DOWNLOAD_URL_PREFIX: &str =
+const SPARKLE_DOWNLOAD_URL_PREFIX: &str =
     "https://github.com/pioner92/metalterm-site/releases/download/downloads/";
+
+/// The site points at the human-facing release, not at Sparkle's storage container. The
+/// version is appended at rewrite time, so a new release moves the button from (for
+/// example) `v0.1.2/Metalterm-0.1.2.dmg` to `v0.1.3/Metalterm-0.1.3.dmg`.
+const PUBLIC_DOWNLOAD_URL_BASE: &str =
+    "https://github.com/pioner92/metalterm-site/releases/download/";
 
 /// Adds the freshly released dmg to the appcast.
 ///
@@ -470,7 +476,8 @@ fn appcast() -> Result<(), String> {
         ));
     }
     run(tool.to_string_lossy().as_ref(), &[
-        "--download-url-prefix".as_ref(), DOWNLOAD_URL_PREFIX.as_ref(),
+        "--download-url-prefix".as_ref(), SPARKLE_DOWNLOAD_URL_PREFIX.as_ref(),
+        "--embed-release-notes".as_ref(),
         "--link".as_ref(), "https://metalterm.dev".as_ref(),
         archives.as_os_str(),
     ])?;
@@ -488,7 +495,8 @@ fn appcast() -> Result<(), String> {
 
     println!("xtask: appcast updated in {}", archives.display());
     println!("  1. upload {} to the `downloads` release on metalterm-site", ready.display());
-    println!("  2. commit appcast.xml and index.html — the dmg is no longer in the checkout");
+    println!("  2. create the public `v{}` release with the same dmg", env!("CARGO_PKG_VERSION"));
+    println!("  3. commit appcast.xml and index.html — the dmg is no longer in the checkout");
     Ok(())
 }
 
@@ -513,7 +521,7 @@ fn update_site_download(archives: &Path, dmg: &Path) -> Result<(), String> {
 
     let html = fs::read_to_string(&page).map_err(|e| format!("reading {}: {e}", page.display()))?;
 
-    let html = rewrite_download_link(&html, &name, &page)?;
+    let html = rewrite_download_link(&html, env!("CARGO_PKG_VERSION"), &name, &page)?;
 
     // Soft, unlike the link: the facts span is a nicety, and a redesign is allowed to drop
     // it. Saying so beats failing a release over a caption — but saying nothing would let
@@ -546,17 +554,23 @@ fn update_site_download(archives: &Path, dmg: &Path) -> Result<(), String> {
 ///
 /// Absence stays a hard error. A page whose download link cannot be found is a page that
 /// goes on offering the previous release, and once that dmg is pruned, nothing at all.
-fn rewrite_download_link(html: &str, name: &str, page: &Path) -> Result<String, String> {
-    let plain = format!("href=\"{DOWNLOAD_URL_PREFIX}");
+fn rewrite_download_link(
+    html: &str,
+    version: &str,
+    name: &str,
+    page: &Path,
+) -> Result<String, String> {
+    let target = format!("v{version}/{name}");
+    let plain = format!("href=\"{PUBLIC_DOWNLOAD_URL_BASE}");
     if html.contains(&plain) {
-        return replace_between(html, &plain, "\"", name, page);
+        return replace_between(html, &plain, "\"", &target, page);
     }
-    let escaped = format!("href=\\\"{DOWNLOAD_URL_PREFIX}");
+    let escaped = format!("href=\\\"{PUBLIC_DOWNLOAD_URL_BASE}");
     if html.contains(&escaped) {
-        return replace_between(html, &escaped, "\\\"", name, page);
+        return replace_between(html, &escaped, "\\\"", &target, page);
     }
     Err(format!(
-        "{} has no download link under {DOWNLOAD_URL_PREFIX} in either the plain or the \
+        "{} has no download link under {PUBLIC_DOWNLOAD_URL_BASE} in either the plain or the \
          backslash-escaped form, so the button cannot be pointed at {name}",
         page.display()
     ))
@@ -1007,16 +1021,26 @@ mod tests {
     fn the_download_link_is_found_in_either_spelling() {
         let page = Path::new("index.html");
 
-        let plain = format!("<a href=\"{DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" download>x</a>");
-        let out = rewrite_download_link(&plain, "Metalterm-0.1.2.dmg", page).expect("plain form");
-        assert!(out.contains("Metalterm-0.1.2.dmg"), "the plain href was not rewritten: {out}");
+        // The first run migrates the button from the legacy Sparkle container.
+        let plain = format!(
+            "<a href=\"{SPARKLE_DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" download>x</a>"
+        );
+        let out = rewrite_download_link(&plain, "0.1.2", "Metalterm-0.1.2.dmg", page)
+            .expect("plain form");
+        assert!(
+            out.contains("releases/download/v0.1.2/Metalterm-0.1.2.dmg"),
+            "the plain href was not rewritten: {out}"
+        );
         assert!(!out.contains("0.1.0"), "the old version survived: {out}");
 
-        let escaped =
-            format!("<a href=\\\"{DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\\\" download>x</a>");
-        let out = rewrite_download_link(&escaped, "Metalterm-0.1.2.dmg", page).expect("escaped form");
+        // Later runs replace both the old version tag and the filename.
+        let escaped = format!(
+            "<a href=\\\"{PUBLIC_DOWNLOAD_URL_BASE}v0.1.1/Metalterm-0.1.1.dmg\\\" download>x</a>"
+        );
+        let out = rewrite_download_link(&escaped, "0.1.2", "Metalterm-0.1.2.dmg", page)
+            .expect("escaped form");
         assert!(out.contains("Metalterm-0.1.2.dmg"), "the escaped href was not rewritten: {out}");
-        assert!(!out.contains("0.1.0"), "the old version survived: {out}");
+        assert!(!out.contains("0.1.1"), "the old version survived: {out}");
         assert!(
             out.contains("dmg\\\" download"),
             "the escaping around the value was not preserved: {out}"
@@ -1025,7 +1049,7 @@ mod tests {
         // A page offering no download at all must not pass silently: it would go on
         // advertising the previous release.
         let none = "<a href=\"https://example.invalid/other.dmg\">x</a>";
-        rewrite_download_link(none, "Metalterm-0.1.2.dmg", page)
+        rewrite_download_link(none, "0.1.2", "Metalterm-0.1.2.dmg", page)
             .expect_err("a page with no download link must be rejected");
     }
 
@@ -1119,18 +1143,12 @@ mod tests {
     fn the_download_markers_are_rewritten_in_place() {
         let page = Path::new("index.html");
         let html = format!(
-            "<a href=\"{DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" id=\"downloadCta\" download>x</a>\
+            "<a href=\"{SPARKLE_DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" id=\"downloadCta\" download>x</a>\
              <span id=\"dlFacts\">Metalterm-0.1.0.dmg · 2.5 MB</span>"
         );
 
-        let out = replace_between(
-            &html,
-            &format!("href=\"{DOWNLOAD_URL_PREFIX}"),
-            "\"",
-            "Metalterm-0.2.0.dmg",
-            page,
-        )
-        .expect("the href marker");
+        let out = rewrite_download_link(&html, "0.2.0", "Metalterm-0.2.0.dmg", page)
+            .expect("the href marker");
         let out = replace_between(
             &out,
             "<span id=\"dlFacts\">",
@@ -1140,7 +1158,9 @@ mod tests {
         )
         .expect("the facts marker");
 
-        assert!(out.contains(&format!("href=\"{DOWNLOAD_URL_PREFIX}Metalterm-0.2.0.dmg\"")));
+        assert!(out.contains(&format!(
+            "href=\"{PUBLIC_DOWNLOAD_URL_BASE}v0.2.0/Metalterm-0.2.0.dmg\""
+        )));
         assert!(out.contains("<span id=\"dlFacts\">Metalterm-0.2.0.dmg · 3.1 MB</span>"));
         assert!(!out.contains("0.1.0"), "the old version survived somewhere");
         assert!(out.contains("id=\"downloadCta\" download>x</a>"), "the tag was damaged");

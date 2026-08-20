@@ -42,3 +42,22 @@ and the audit process reads those comments as evidence.
 
 What the global rule still forbids holds everywhere: a comment that restates what the code
 already says. Length is earned by rationale, never by narration.
+
+# Release notes
+
+Every task that changes tracked files must evaluate whether the change belongs in the next
+Metalterm release. Before handing off or committing a change that affects the shipped app,
+its behaviour, UI, compatibility, performance, fixes, settings, build, update, or download
+experience, add or update one concise user-facing bullet in `release-notes/next.md`.
+
+- Put the bullet under `What's new`, `Changed`, or `Fixed`.
+- Write in English, in completed-action language, without commit hashes or implementation
+  details.
+- Combine related edits into one useful bullet and do not duplicate an existing entry.
+- Never edit an already released `release-notes/VERSION.md` file.
+- Pure tests, audit bookkeeping, refactors, and documentation-only changes need no entry
+  unless they materially change the release or user experience.
+- Changes to the release-note mechanism itself do not add a note about themselves.
+
+At release time, promote the accumulated `next.md` to `VERSION.md` and commit a fresh
+`next.md` template for the following release.
