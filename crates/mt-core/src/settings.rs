@@ -806,24 +806,16 @@ impl Settings {
         self.save();
     }
 
-    /// Removes one key, so a caller that groups fields its own way can reset exactly the
-    /// set it shows. The AppKit screen's tabs and [`Section`] are no longer the same
-    /// partition — `Keys` and `Other` cut across it.
-    pub fn reset_one(&mut self, field: Field) {
-        let (table, key) = field.path();
-        self.document.remove(table, key);
-        if let Some((legacy_table, legacy_key)) = field.legacy_path() {
-            self.document.remove(legacy_table, legacy_key);
-        }
-        self.revalidate();
-        self.save();
-    }
-
-    /// §7: `⌘⇧R` resets a section by **removing** its keys from the file, not by writing
-    /// the defaults into it. A config that names no value inherits the next default we
-    /// ship; a config full of written-out defaults never does.
-    pub fn reset_section(&mut self, section: Section) {
-        for field in Field::ALL.iter().filter(|f| f.section() == section) {
+    /// §7: every reset **removes** the keys from the file rather than writing the defaults
+    /// into it. A config that names no value inherits the next default we ship; a config
+    /// full of written-out defaults never does.
+    ///
+    /// One `revalidate` and one `save` for the whole set, whatever its size. The callers
+    /// that used to loop over [`reset_one`](Self::reset_one) rewrote the file once per
+    /// field — 29 atomic writes for `Reset all`, and the intermediate files were states no
+    /// reader was ever meant to see.
+    pub fn reset_fields(&mut self, fields: impl IntoIterator<Item = Field>) {
+        for field in fields {
             let (table, key) = field.path();
             self.document.remove(table, key);
             if let Some((legacy_table, legacy_key)) = field.legacy_path() {
@@ -832,6 +824,27 @@ impl Settings {
         }
         self.revalidate();
         self.save();
+    }
+
+    /// Removes one key, so a caller that groups fields its own way can reset exactly the
+    /// set it shows. The AppKit screen's tabs and [`Section`] are no longer the same
+    /// partition — `Keys` and `Other` cut across it.
+    pub fn reset_one(&mut self, field: Field) {
+        self.reset_fields([field]);
+    }
+
+    /// The footer's `Reset all`: every setting this build has, back to shipped state.
+    ///
+    /// Keys this build has never heard of are **not** ours to remove — they survive a
+    /// reset the same way they survive a save (§7), which is what lets a config outlive a
+    /// downgrade.
+    pub fn reset_all(&mut self) {
+        self.reset_fields(Field::ALL);
+    }
+
+    /// §7: `⌘⇧R` resets a section.
+    pub fn reset_section(&mut self, section: Section) {
+        self.reset_fields(Field::ALL.into_iter().filter(|f| f.section() == section));
     }
 
     fn save(&mut self) {
@@ -1754,6 +1767,153 @@ favourite = \"a value this build has never heard of\"
         assert_eq!(
             settings.get(Field::Scrollback),
             Field::Scrollback.default_value()
+        );
+    }
+
+    /// The footer's `Reset all` button, and the rule that makes it safe to press: it
+    /// **removes** every key this build knows (§7), so the config inherits the next
+    /// defaults we ship rather than being frozen at today's. A key we have never heard of
+    /// is not ours to delete, and neither are the comments around it.
+    #[test]
+    fn reset_all_removes_every_known_key_and_keeps_the_rest() {
+        let mut settings = Settings {
+            document: Document::parse(HAND_WRITTEN),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.set(Field::Scrollback, &Value::Int(1_000));
+        settings.set(Field::ShellCommand, &Value::Text(String::from("/bin/bash")));
+
+        settings.reset_all();
+
+        for field in Field::ALL {
+            assert_eq!(
+                settings.get(field),
+                field.default_value(),
+                "{field:?} survived reset_all"
+            );
+            let (table, key) = field.path();
+            assert_eq!(
+                settings.document.get(table, key),
+                None,
+                "reset_all wrote a default for {field:?} instead of removing the key"
+            );
+        }
+        let out = settings.document.to_string();
+        assert!(
+            out.contains("favourite = \"a value this build has never heard of\""),
+            "an unknown key went with the reset: {out}"
+        );
+        assert!(
+            out.contains("# my terminal"),
+            "a comment went with the reset: {out}"
+        );
+    }
+
+    /// A legacy spelling is the same setting under an older name, so it has to go with the
+    /// reset. Left behind, `get` would read it straight back and the row would come back
+    /// to life on the next open.
+    #[test]
+    fn reset_all_takes_the_legacy_spellings_too() {
+        let mut settings = Settings {
+            document: Document::parse("[typography]\nui_zoom = 1.15\n"),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        assert_eq!(settings.get(Field::UiZoom), Value::Float(1.15));
+
+        settings.reset_all();
+
+        assert_eq!(settings.get(Field::UiZoom), Field::UiZoom.default_value());
+        assert!(
+            !settings.document.to_string().contains("ui_zoom"),
+            "the legacy key survived: {}",
+            settings.document
+        );
+    }
+
+    /// `invalid in file` is a report about keys that are now gone, so it has to be
+    /// recomputed rather than carried over — a row still marked invalid after its key was
+    /// removed accuses the user of a value they no longer have.
+    #[test]
+    fn reset_all_clears_the_invalid_report() {
+        let mut settings = Settings {
+            document: Document::parse("[typography]\nfont_size = \"enormous\"\n"),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.revalidate();
+        assert!(
+            settings.is_invalid(Field::FontSize),
+            "the fixture is not invalid"
+        );
+
+        settings.reset_all();
+
+        assert!(!settings.is_invalid(Field::FontSize));
+    }
+
+    /// The reset has to reach **disk**, and every other test here builds a `Settings` with
+    /// no path at all — where [`save`](Settings::save) returns on its first line. Without
+    /// this one, deleting the `self.save()` in `reset_fields` leaves all six reset tests
+    /// green while `Reset all` empties the screen and writes nothing: the next launch
+    /// reads the old config straight back. Found by review, not by a failure.
+    #[test]
+    fn reset_all_writes_the_file_it_emptied() {
+        let dir = std::env::temp_dir().join(format!("mt-reset-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        let mut settings = Settings {
+            document: Document::parse("[shell]\nscrollback = 1000\n\n[mine]\nfavourite = 1\n"),
+            path: Some(path.clone()),
+            stamp: None,
+            invalid: Vec::new(),
+        };
+
+        settings.reset_all();
+
+        let written = std::fs::read_to_string(&path).expect("reset_all did not write the file");
+        assert!(
+            !written.contains("scrollback"),
+            "the reset never reached disk: {written}"
+        );
+        assert!(
+            written.contains("favourite = 1"),
+            "an unknown key was dropped on the way to disk: {written}"
+        );
+        // `save` also refreshes the stamp the one-second `mtime` poll compares against.
+        // Left stale, the next poll would read the file back as if someone else had
+        // changed it.
+        assert!(settings.stamp.is_some(), "the reset left the stamp unset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `⌘⇧R` resets the tab that is showing, and the tabs are not [`Section`]s — so the
+    /// shell hands over the exact set it drew. Whatever is not in that set stays.
+    #[test]
+    fn reset_fields_touches_only_the_fields_it_is_given() {
+        let mut settings = Settings {
+            document: Document::parse(""),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.set(Field::Scrollback, &Value::Int(1_000));
+        settings.set(Field::ShellCommand, &Value::Text(String::from("/bin/bash")));
+
+        settings.reset_fields([Field::Scrollback]);
+
+        assert_eq!(
+            settings.get(Field::Scrollback),
+            Field::Scrollback.default_value()
+        );
+        assert_eq!(
+            settings.get(Field::ShellCommand),
+            Value::Text(String::from("/bin/bash")),
+            "a field nobody named was reset"
         );
     }
 
