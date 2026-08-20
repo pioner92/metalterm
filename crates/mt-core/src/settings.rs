@@ -118,6 +118,7 @@ pub enum Field {
     WindowOpacity,
     Bell,
     ClipboardOsc52,
+    EnergySaving,
     FrameCap,
     SubstituteSpinner,
 }
@@ -186,7 +187,7 @@ impl Value {
 }
 
 impl Field {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Theme,
         Self::Grain,
         Self::Sheen,
@@ -221,6 +222,7 @@ impl Field {
         Self::WindowCloseOnExit,
         Self::Bell,
         Self::ClipboardOsc52,
+        Self::EnergySaving,
         Self::FrameCap,
         Self::SubstituteSpinner,
     ];
@@ -267,6 +269,7 @@ impl Field {
             // own edge. The third is the renderer's and it is still this key.
             Self::Bell => ("window", "bell"),
             Self::ClipboardOsc52 => ("clipboard", "osc52"),
+            Self::EnergySaving => ("renderer", "energy_saving"),
             Self::FrameCap => ("renderer", "frame_cap"),
             Self::SubstituteSpinner => ("renderer", "substitute_spinner"),
         }
@@ -466,6 +469,10 @@ impl Field {
             // an upgrade (`R9e-05`).
             Self::Bell => Value::Text(String::from("off")),
             Self::Scrollback => Value::Int(10_000),
+            // Visible windows follow the display by default. The low-cadence background
+            // policy is an explicit power-saving opt-in, not a surprise pause applied to
+            // a fresh install.
+            Self::EnergySaving => Value::Bool(false),
             Self::FrameCap => Value::Text(String::from("display")),
             // The design's rule: no `parse` primitive may be triggered by
             // third-party stdout in a default config.
@@ -506,6 +513,7 @@ impl Field {
             Self::WindowOpacity => "Opacity",
             Self::WindowCloseOnExit => "Close on exit",
             Self::ClipboardOsc52 => "Clipboard writes",
+            Self::EnergySaving => "Energy saving",
             Self::FrameCap => "Frame cap",
             Self::SubstituteSpinner => "Spinners",
         }
@@ -557,6 +565,7 @@ impl Field {
             Self::WindowOpacity => "the desktop behind the window",
             Self::WindowCloseOnExit => "the pane goes with its shell",
             Self::ClipboardOsc52 => "programs setting your clipboard",
+            Self::EnergySaving => "background and idle frame throttling",
             Self::FrameCap => "display follows ProMotion",
             Self::SubstituteSpinner => "braille turns in the shader",
         }
@@ -928,6 +937,7 @@ pub fn control_of(field: Field) -> Control {
         | Field::BlockDepth
         | Field::CursorBlink
         | Field::WindowCloseOnExit
+        | Field::EnergySaving
         | Field::SubstituteSpinner => Control::Toggle,
         Field::BlockFold
         | Field::NewLine
@@ -1605,6 +1615,27 @@ favourite = \"a value this build has never heard of\"
         let out = doc.to_string();
         assert!(out.contains("[renderer]"));
         assert!(out.trim_end().ends_with("frame_cap = \"display\""));
+    }
+
+    #[test]
+    fn energy_saving_is_a_live_renderer_toggle_that_defaults_off() {
+        assert_eq!(Field::EnergySaving.default_value(), Value::Bool(false));
+        assert_eq!(Field::EnergySaving.section(), Section::Renderer);
+        assert_eq!(Field::EnergySaving.apply(), Apply::Live);
+        assert_eq!(control_of(Field::EnergySaving), Control::Toggle);
+
+        let mut settings = Settings {
+            document: Document::parse(""),
+            path: None,
+            stamp: None,
+            invalid: Vec::new(),
+        };
+        settings.set(Field::EnergySaving, &Value::Bool(false));
+        assert_eq!(settings.get(Field::EnergySaving), Value::Bool(false));
+        assert!(settings
+            .document
+            .to_string()
+            .contains("[renderer]\nenergy_saving = false"));
     }
 
     /// §7: reset removes the section's keys rather than writing the defaults in.

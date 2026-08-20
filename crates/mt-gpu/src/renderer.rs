@@ -2180,6 +2180,10 @@ impl Renderer {
             Field::ClipboardOsc52 => {
                 self.clipboard_write = chip(value) != "off";
             }
+            Field::EnergySaving => {
+                self.pacer
+                    .set_energy_saving(value.as_bool().unwrap_or(false));
+            }
             Field::FrameCap => {
                 self.frame_cap = value.as_text().and_then(|text| text.parse::<f32>().ok());
             }
@@ -4182,7 +4186,7 @@ impl Renderer {
             let update = session.pump(self.clock.time_ms());
             if update.changed {
                 session.take_dirty_rows_into(&mut changed_rows);
-                self.pacer.note_activity(now);
+                self.pacer.note_content_activity(now);
                 content_changed = true;
             }
             // `self.flags_mask` can never carry `fx::MORPH` or `fx::FLASH` any more
@@ -9425,6 +9429,10 @@ mod tests {
             eprintln!("no renderer; skipping");
             return;
         };
+        // The shipped setting is off. This regression is specifically about the
+        // energy-saving policy, so opt into that policy before exercising its one-frame
+        // focus handoff.
+        renderer.pacer.set_energy_saving(true);
         renderer.pacer.should_render(0.0);
         renderer.pacer.set_key(false);
         assert_eq!(

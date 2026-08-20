@@ -11,7 +11,8 @@ pub enum Cadence {
     Active,
     /// Nothing to draw. No frames submitted at all.
     Idle,
-    /// Window occluded or not key. No frames submitted.
+    /// Window occluded, or no frame is due at the throttled background cadence.
+    /// No frames submitted.
     Suspended,
     /// A synchronized-output block (DECSET `?2026`) is assembling. No frames submitted —
     /// not because there is nothing to draw, but because what there is to draw is half a
@@ -26,6 +27,11 @@ pub enum Cadence {
 /// marks activity, and the shell's echo lands one or two frames later, so the window has
 /// to outlast the round trip comfortably.
 const IDLE_AFTER: f64 = 0.400;
+
+/// Visible background windows coalesce output into at most twenty presentations a second.
+/// This matches the presentation-independent model pump: fast enough for progress to read
+/// as live, while a flood costs one sixth of a 120 Hz foreground window.
+const BACKGROUND_FRAME_INTERVAL: f64 = 0.050;
 
 pub struct Pacer {
     dirty: bool,
@@ -42,6 +48,16 @@ pub struct Pacer {
     next_cell_blink: Option<f64>,
     occluded: bool,
     key: bool,
+    /// Whether idle and background presentation are allowed to save power. Disabling it
+    /// keeps every visible, unheld window at its configured display cadence.
+    energy_saving: bool,
+    /// Terminal content changed while a background window may have no foreground cadence
+    /// to present it with. Kept set through any bounded animation that content started.
+    /// Separate from `dirty`: drawing a scroll frame itself calls `note_activity`, and
+    /// using that flag here would turn one background gesture into an unbounded frame loop.
+    background_dirty: bool,
+    /// Last frame submitted while the window was not key, for the 20 Hz ceiling.
+    last_background_frame: f64,
     /// One frame owed to a window that is not key: it has something new to show and no
     /// cadence of its own to show it with.
     owed: bool,
@@ -76,6 +92,12 @@ impl Pacer {
             next_cell_blink: None,
             occluded: false,
             key: true,
+            // `Renderer::apply_all_settings` replaces this before the first frame. A bare
+            // pacer keeps the conservative policy so its pacing primitives remain usable
+            // without constructing the settings stack around them.
+            energy_saving: true,
+            background_dirty: false,
+            last_background_frame: f64::NEG_INFINITY,
             owed: false,
             sync_block: false,
             input_last_activity: 0.0,
@@ -86,6 +108,13 @@ impl Pacer {
     pub fn note_activity(&mut self, now: f64) {
         self.dirty = true;
         self.last_activity = now;
+    }
+
+    /// Visible terminal content changed. Unlike generic activity, this also buys a
+    /// throttled frame while the window is visible but not key.
+    pub fn note_content_activity(&mut self, now: f64) {
+        self.note_activity(now);
+        self.background_dirty = true;
     }
 
     /// The pointer itself acting on this view: a click, a drag, or a wheel/trackpad
@@ -117,6 +146,16 @@ impl Pacer {
 
     pub fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
+    }
+
+    /// Enables or disables all presentation throttling for visible windows. Occluded
+    /// windows and synchronized-output blocks remain suspended: neither has a complete
+    /// frame that can usefully be presented.
+    pub fn set_energy_saving(&mut self, enabled: bool) {
+        self.energy_saving = enabled;
+        if !enabled {
+            self.dirty = true;
+        }
     }
 
     pub fn set_key(&mut self, key: bool) {
@@ -164,8 +203,16 @@ impl Pacer {
         if self.sync_block {
             return Cadence::Held;
         }
+        if !self.energy_saving {
+            return Cadence::Active;
+        }
         if !self.key {
-            return if self.owed || now - self.input_last_activity < IDLE_AFTER {
+            let background_frame_due = self.background_dirty
+                && now - self.last_background_frame >= BACKGROUND_FRAME_INTERVAL;
+            return if self.owed
+                || now - self.input_last_activity < IDLE_AFTER
+                || background_frame_due
+            {
                 Cadence::Active
             } else {
                 Cadence::Suspended
@@ -189,6 +236,17 @@ impl Pacer {
         if render {
             self.dirty = false;
             self.owed = false;
+            if !self.key && self.energy_saving {
+                self.last_background_frame = now;
+                // Keep one final frame owed until a bounded animation has landed at its
+                // resting state. Without it the last low-cadence sample can freeze a few
+                // milliseconds before the endpoint indefinitely.
+                if now >= self.animations_live_until {
+                    self.background_dirty = false;
+                }
+            } else {
+                self.background_dirty = false;
+            }
         }
         render
     }
@@ -372,8 +430,8 @@ mod tests {
         assert_eq!(p.cadence(1.0), Cadence::Suspended, "and only the one");
     }
 
-    /// The owed frame is owed once. A window already asleep does not wake for the next
-    /// thing the session does behind it.
+    /// Generic activity is not enough to wake a background window. Frame preparation
+    /// itself can call this, so only explicit content activity may enter the low cadence.
     #[test]
     fn a_window_that_is_not_key_stays_asleep_through_later_activity() {
         let mut p = Pacer::new();
@@ -382,6 +440,69 @@ mod tests {
         p.set_key(false);
         p.note_activity(2.0);
         assert_eq!(p.cadence(2.0), Cadence::Suspended);
+    }
+
+    #[test]
+    fn changed_content_in_a_visible_background_window_is_rate_limited() {
+        let mut p = Pacer::new();
+        p.should_render(1.0);
+        p.set_key(false);
+
+        p.note_content_activity(2.0);
+        assert!(p.should_render(2.0), "the first changed batch was not shown");
+
+        p.note_content_activity(2.01);
+        assert_eq!(
+            p.cadence(2.01),
+            Cadence::Suspended,
+            "a second batch ignored the background ceiling"
+        );
+        assert_eq!(p.cadence(2.049), Cadence::Suspended);
+        assert!(
+            p.should_render(2.051),
+            "the coalesced batch did not land at 20 Hz"
+        );
+        assert_eq!(
+            p.cadence(2.102),
+            Cadence::Suspended,
+            "an unchanged background window kept drawing"
+        );
+    }
+
+    #[test]
+    fn a_background_animation_gets_a_final_resting_frame() {
+        let mut p = Pacer::new();
+        p.should_render(1.0);
+        p.set_key(false);
+        p.note_content_activity(2.0);
+        p.note_animation(2.0, 0.12);
+
+        assert!(p.should_render(2.0));
+        assert!(p.should_render(2.051));
+        assert!(p.should_render(2.102));
+        assert!(
+            p.should_render(2.153),
+            "the animation froze before its resting state"
+        );
+        assert_eq!(p.cadence(2.204), Cadence::Suspended);
+    }
+
+    #[test]
+    fn disabling_energy_saving_keeps_every_visible_complete_window_active() {
+        let mut p = Pacer::new();
+        p.should_render(1.0);
+        p.set_key(false);
+        p.set_energy_saving(false);
+
+        for now in [2.0, 10.0, 100.0] {
+            assert!(p.should_render(now), "visible window slept at {now}");
+        }
+
+        p.set_sync_block(true);
+        assert_eq!(p.cadence(101.0), Cadence::Held);
+        p.set_sync_block(false);
+        p.set_occluded(true);
+        assert_eq!(p.cadence(101.0), Cadence::Suspended);
     }
 
     /// The pointer itself is exempt from the sleep the previous test locks in — a

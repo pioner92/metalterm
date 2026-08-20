@@ -402,11 +402,7 @@ pub static TABS: &[Tab] = &[
                 "metal 3 \u{00b7} one pass for text, one for ambient light",
                 &[
                     Row::Wired(Field::FrameCap),
-                    Row::stub(
-                        "Idle throttle",
-                        "drop to 10 fps when nothing changes",
-                        Stub::Toggle(true),
-                    ),
+                    Row::Wired(Field::EnergySaving),
                     Row::stub(
                         "Pause when hidden",
                         "agent light keeps running in the tab",
