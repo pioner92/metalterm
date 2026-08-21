@@ -1,0 +1,963 @@
+use super::*;
+
+impl Renderer {
+    /// Scrolls the way a finger does: the gesture has already done the animating, so
+    /// the viewport lands exactly where the delta says, fractional lines and all.
+    pub fn scroll_drag(&mut self, delta_lines: f64, now: f64) -> bool {
+        let max = self.max_scroll();
+        let dead_zone = self.anchor_gap().0;
+        if !self.scroll.drag_visible(delta_lines, dead_zone, max) {
+            return false;
+        }
+        self.apply_scroll(now);
+        if self.rail_enabled {
+            self.rail.note_scroll(now);
+        }
+        true
+    }
+
+    /// Scrolls the way a wheel notch does: a discrete step with no motion of its own,
+    /// so the viewport eases toward it over the next few frames.
+    pub fn scroll_glide(&mut self, delta_lines: f64, now: f64) -> bool {
+        let max = self.max_scroll();
+        let dead_zone = self.anchor_gap().0;
+        if !self.scroll.glide_visible(delta_lines, dead_zone, max) {
+            return false;
+        }
+        self.pacer.note_activity(now);
+        if self.rail_enabled {
+            self.rail.note_scroll(now);
+        }
+        true
+    }
+
+    /// Lines of history above the live screen. Public for the Regrid acceptance test,
+    /// which has to see that a font change did not throw any of them away.
+    pub fn scrollback_lines(&self) -> f64 {
+        self.session
+            .as_ref()
+            .map_or(0.0, |s| s.scrollback_len() as f64)
+    }
+
+    /// Counts a marker across history and the live grid.
+    ///
+    /// This is an acceptance-test probe for primary-screen redraws: visible-row checks
+    /// miss exactly the Codex failure, because each stale copy is pushed into scrollback
+    /// before the next repaint appears. No buffer text is retained after the call.
+    #[doc(hidden)]
+    pub fn buffer_occurrences_for_test(&self, needle: &str) -> usize {
+        let Some(session) = &self.session else {
+            return 0;
+        };
+        let cols = mt_core::GridSource::cols(session);
+        let mut text = String::new();
+        for line in session.line_range() {
+            if let Some(line) = session.absolute_line(line) {
+                line.write_text(0, cols, &mut text);
+                text.push('\n');
+            }
+        }
+        text.matches(needle).count()
+    }
+
+    /// How far back the viewport may travel — history, less what §5's anchor has already
+    /// pulled down to fill its gap.
+    ///
+    /// `apply_scroll` asks the model for `placement.lines + fill`, so this is exactly the
+    /// bound that keeps that sum inside the buffer: at the limit the first line of history
+    /// sits on the first row, which is what "scrolled to the top" means. Without it the
+    /// last `fill` lines of the gesture ask for history that is already on screen and the
+    /// content stops moving — the same dead zone `anchor_gap` describes, arrived at from
+    /// the other side.
+    ///
+    /// Unlike `scrollback_lines` this can *decrease*: dismissing a completion list leaves
+    /// the live screen sparse, the gap opens, and the fill takes rows the viewport was
+    /// using. The clamp that follows is an ordinary content displacement, so §2's lift
+    /// covers it like any other.
+    ///
+    /// Cost: one `anchor_gap` — two cached row reads and integer compares, no scan and no
+    /// allocation — per scroll event, not per frame.
+    pub(super) fn max_scroll(&self) -> f64 {
+        (self.scrollback_lines() - self.anchor_gap().1 as f64).max(0.0)
+    }
+
+    /// Pushes the animator's position into the model and the row buffer.
+    ///
+    /// The split is the point of the whole feature: whole lines are a model change and
+    /// rebuild the instance buffer, while the sub-line remainder is a float in
+    /// `RowInfo.y` — 16 bytes a row, no glyph data touched. A finger dragging within one
+    /// line therefore uploads a few hundred bytes a frame instead of the whole grid.
+    /// A gesture used to clear the selection here. It no longer does: the anchors are
+    /// absolute lines, so the text they name is the text they named before the scroll,
+    /// and `rebuild_overlays` — reached below through `grid_dirty`, or by the shift on the
+    /// cheap path — puts the band back over it wherever it now sits.
+    pub(super) fn apply_scroll(&mut self, now: f64) {
+        // Encoded zero and the far edge of the anchor's dead zone draw the same picture.
+        // A returning wheel glide stops at that far edge so it never animates through an
+        // interval where only the clip changes; fold it back before deriving model rows.
+        self.scroll.normalize_dead_zone(self.anchor_gap().0);
+        let placement = self.scroll.placement(self.layout.cell_h);
+        let previous_shift = self.scroll_shift;
+        // The rows history fills under §5's anchor are view lines like any other: the
+        // model shows them above the live screen, and every consumer of
+        // `applied_scroll_lines` — the caret's row, the content origin — maps through the
+        // same number.
+        let fill = self.anchor_gap().1;
+        let reached = match &mut self.session {
+            Some(session) => session.set_view_lines(placement.lines + fill),
+            None => 0,
+        };
+        let lines_changed = reached != self.applied_scroll_lines;
+        self.applied_scroll_lines = reached;
+        self.scroll_shift = placement.shift;
+
+        // The rail reads `applied_scroll_lines`/`scroll_shift` straight from `self`
+        // rather than tracking its own copy (see `draw_rail`), so it needs telling
+        // separately from `grid_dirty` whenever either moves — including the sub-line
+        // remainder alone, mid-drag, between whole-line steps. Gated on the rail
+        // actually being visible: an invisible rail has nothing to redraw, and this is
+        // the one path that would otherwise force a full chrome-layer rebuild (status
+        // bar text re-shaped and all) on every trackpad delta regardless.
+        if (lines_changed || (self.scroll_shift - previous_shift).abs() > f64::EPSILON)
+            && self.rail.opacity() > 0.0
+        {
+            self.chrome_dirty = true;
+        }
+
+        if lines_changed {
+            // Different content in every row: the instance buffer has to be rebuilt.
+            self.grid_dirty = true;
+            self.mark_dirty();
+        } else if self.fold_transition.is_some() {
+            // Preserve the existing behaviour for the rare overlap with a fold: the
+            // transition owns row positions, so rebuild its settled destination.
+            self.refresh_row_infos();
+            self.slot_dirty.mark_row_info();
+        } else if !self.grid_dirty {
+            // Same glyphs, drawn a few pixels higher. This is the cheap path, and it is
+            // the one a smooth gesture spends almost all of its time on. Every row and
+            // overlay receives the same delta; semantic metadata and search matches do
+            // not need to be rediscovered for each trackpad event.
+            //
+            // The anchor is part of that delta. It shrinks by exactly what the gesture
+            // moves while blank rows are still holding the feed on the dock, so the two
+            // halves cancel and nothing moves until the gap is spent — which is the whole
+            // point of subtracting the gesture there.
+            let anchor = self.feed_anchor_shift();
+            let delta =
+                (self.scroll_shift - previous_shift) as f32 + (anchor - self.applied_anchor_shift);
+            self.applied_anchor_shift = anchor;
+            if delta != 0.0 {
+                for row in &mut self.rows {
+                    row.y += delta;
+                }
+                for overlay in &mut self.overlays {
+                    overlay.origin[1] += delta;
+                }
+                if !self.overlays.is_empty() {
+                    self.overlay_generation = self.overlay_generation.wrapping_add(1);
+                }
+                self.slot_dirty.mark_row_info();
+            }
+        }
+        self.pacer.note_activity(now);
+    }
+
+    /// Adopts an offset the model moved on its own.
+    ///
+    /// A rewrap recomputes `view_offset` inside `Screen::reflow` so the line being read
+    /// keeps its place. The animator is the authority on view
+    /// position and is not part of that: left holding its pre-resize position it writes
+    /// that back on the next gesture, and the view jumps to unrelated content. The
+    /// correction is a discrete one — the content is already drawn where the rewrap put
+    /// it — so it snaps rather than glides.
+    ///
+    /// At the live bottom, which is where the view spends nearly all of its time, the
+    /// rewrap leaves the offset at zero (`reflow` only anchors when `view_offset > 0`)
+    /// and the animator is already there, so this is a `placement` and a comparison and
+    /// nothing else runs.
+    pub(super) fn sync_scroll_to_view(&mut self) {
+        self.sync_scroll_to_view_with_fraction(None);
+    }
+
+    /// Adopts the model's whole-line offset while retaining a known sub-line position.
+    ///
+    /// `Screen::view_offset` includes the sparse-feed fill applied in `apply_scroll`;
+    /// `ScrollAnimator` deliberately does not. Keeping those coordinate spaces separate
+    /// avoids adding the fill a second time after reflow or an alternate-screen round
+    /// trip. `fraction` is supplied when the primary screen was parked behind a TUI;
+    /// otherwise the animator's current remainder is retained.
+    pub(super) fn sync_scroll_to_view_with_fraction(&mut self, fraction: Option<f64>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let offset = session.view_offset();
+        let fill = self.anchor_gap().1;
+        let animator_lines = offset.saturating_sub(fill);
+        let fraction = fraction
+            .unwrap_or_else(|| self.scroll.position().fract())
+            .clamp(0.0, 0.999_999);
+        // A fractional placement names the next whole model line. For example 3.25 is
+        // handed to the model as four lines plus a negative pixel shift, so rebuilding
+        // it from a model offset of four requires `(4 - 1) + .25`.
+        let target = if fraction > f64::EPSILON && animator_lines > 0 {
+            animator_lines as f64 - 1.0 + fraction
+        } else {
+            animator_lines as f64
+        };
+        // Compared through `placement`, which is what the model is actually handed: a
+        // fractional position agrees with an offset one line further back, by design.
+        // Comparing the raw position would call that a desync and snap the remainder
+        // away on every resize — including one that only changed the row count — which
+        // is the sub-line fidelity this whole path exists for.
+        let placement = self.scroll.placement(self.layout.cell_h);
+        if placement.lines + fill == offset
+            && (self.scroll.position() - target).abs() < f64::EPSILON
+            && !self.scroll.is_animating()
+        {
+            return;
+        }
+        let max = self.max_scroll();
+        self.scroll.snap_to(target, max);
+        // The same follow-up `poll_session` does after `follow_history`: the animator's
+        // position is only real once it has been pushed into the model and the row shift.
+        self.apply_scroll(self.clock.now());
+    }
+
+    /// The URL or path under a cell, resolved to something openable.
+    ///
+    /// A path is checked against the filesystem **here**, not during detection: touching
+    /// the disk on a scan would put I/O on the output path. A path that does not exist
+    /// simply is not a link, and the click falls through.
+    ///
+    /// Scans the clicked row on the spot rather than reading a table the rebuild filled.
+    /// It costs the two scratch buffers this `&self` cannot borrow — once per ⌘-click,
+    /// against a screen scan that used to run on every rebuild.
+    #[must_use]
+    pub fn link_target(&self, cell: (u16, u16)) -> Option<String> {
+        let session = self.session.as_ref()?;
+        // An OSC 8 first, and unconditionally: the program named the target, so there is
+        // nothing to detect and nothing to check on disk. It also outranks a scanned URL
+        // deliberately — the *visible* text of an explicit link need not be an address at
+        // all, and where both exist the program's own answer is the right one.
+        if let Some((.., uri)) = session.link_at(cell.0, cell.1) {
+            return Some(uri.to_owned());
+        }
+        let (mut chars, mut found) = (Vec::new(), Vec::new());
+        detect::links_in_row(session, cell.1, &mut chars, &mut found);
+        let link = detect::link_at(&found, cell.0, cell.1)?;
+        let text: String = (link.first_col..=link.last_col)
+            .filter_map(|col| session.cell(col, link.row).map(|c| c.ch))
+            .collect();
+        match link.kind {
+            detect::LinkKind::Url => Some(text),
+            detect::LinkKind::Path => {
+                // `src/render.rs:42:18` names a file at a line. The suffix is not part of
+                // the path, and leaving it on makes every compiler location unopenable.
+                let bare = text.split(':').next().unwrap_or(&text);
+                let expanded = match bare.strip_prefix("~/") {
+                    Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+                    // A relative path is relative to the **shell's** directory, which OSC
+                    // 7 reports, not to whatever the app was launched from. Resolving it
+                    // against the process cwd made `./src/main.rs` a link that never
+                    // opened, or — worse — opened a same-named file somewhere else.
+                    None if !bare.starts_with('/') => {
+                        PathBuf::from(session.cwd()?).join(bare)
+                    }
+                    None => PathBuf::from(bare),
+                };
+                expanded
+                    .exists()
+                    .then(|| expanded.to_string_lossy().into_owned())
+            }
+        }
+    }
+
+    /// Where the ⌘-hover is, and the only thing that ever underlines a link.
+    ///
+    /// `cell` is `Some` only while ⌘ is held **and** the pointer is over a grid cell;
+    /// `None` the moment either stops being true — a released ⌘ has to arrive here, or the
+    /// underline stays lit under a pointer that no longer means anything by it.
+    ///
+    /// Returns whether a link is under the pointer, which is the caller's cue for the
+    /// pointing-hand cursor. That return is load-bearing, not a convenience: on a cell the
+    /// program underlined itself the mark is deliberately left alone (see
+    /// [`detect::mark_hover_link`]), so the cursor is the whole affordance there.
+    pub fn set_link_hover(&mut self, cell: Option<(u16, u16)>, now: f64) -> bool {
+        // A pointer sitting still still samples, and most samples that do move land on the
+        // cell the last one did. The row scan is for the samples that actually changed
+        // cell; whether the row's *content* changed under a still pointer is
+        // `refresh_frames`'s question, not this one's.
+        if cell == self.hover_cell {
+            return self.hover_link.is_some();
+        }
+        self.hover_cell = cell;
+        let found = cell.and_then(|cell| self.link_under(cell));
+        if found != self.hover_link {
+            self.paint_hover_link(found);
+            // The mark lands on cells that are already uploaded; without this the pacer can
+            // stay idle and the underline appears whenever something else asks for a frame.
+            self.pacer.note_activity(now);
+        }
+        found.is_some()
+    }
+
+    /// The link under a cell, scanning that row and no other.
+    ///
+    /// An OSC 8 short-circuits the scan entirely: the model already knows the span, so
+    /// this costs one array index instead of a row of text. It takes precedence for the
+    /// same reason [`Self::link_target`] does — and it is expressed as a `detect::Link`
+    /// so the hover underline, the cursor and the click all keep the one code path.
+    pub(super) fn link_under(&mut self, cell: (u16, u16)) -> Option<detect::Link> {
+        let session = self.session.as_ref()?;
+        if let Some((first_col, last_col, _)) = session.link_at(cell.0, cell.1) {
+            return Some(detect::Link {
+                row: cell.1,
+                first_col,
+                last_col,
+                kind: detect::LinkKind::Url,
+            });
+        }
+        detect::links_in_row(session, cell.1, &mut self.link_chars, &mut self.link_scan);
+        detect::link_at(&self.link_scan, cell.0, cell.1)
+    }
+
+    /// Moves the hover underline from wherever it is to `next`, unconditionally.
+    ///
+    /// Both halves are idempotent — `mark_hover_link` decides from the model, not from the
+    /// flags it finds — so this is also the repair after a rebuild wrote fresh flags over
+    /// the mark, and it does not need to know whether that happened.
+    pub(super) fn paint_hover_link(&mut self, next: Option<detect::Link>) {
+        let previous = self.hover_link.take();
+        if previous.is_none() && next.is_none() {
+            return;
+        }
+        let cols = self.layout.cols;
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if let Some(link) = previous {
+            detect::mark_hover_link(&mut self.cells, cols, &link, session, false);
+        }
+        if let Some(link) = next {
+            detect::mark_hover_link(&mut self.cells, cols, &link, session, true);
+        }
+        self.hover_link = next;
+        // Two rows at most, and usually the same row twice — a duplicate would spend
+        // `SlotDirty`'s budget towards collapsing the frame into a full upload.
+        let previous_row = previous.map(|link| link.row);
+        let next_row = next.map(|link| link.row).filter(|row| Some(*row) != previous_row);
+        let mut rows = [0u16; 2];
+        let mut count = 0;
+        for row in [previous_row, next_row].into_iter().flatten() {
+            // Without this the decoration pass skips the row and the mark draws nothing.
+            self.flag_rows.update(&self.cells, cols, row);
+            rows[count] = row;
+            count += 1;
+        }
+        self.mark_rows_dirty(&rows[..count]);
+    }
+
+    pub fn scroll_to_bottom(&mut self, now: f64) {
+        if self.scroll.is_at_bottom() {
+            return;
+        }
+        self.scroll.jump_to_bottom();
+        self.apply_scroll(now);
+    }
+
+    /// How many whole lines of history the viewport is showing above the live screen.
+    #[must_use]
+    pub fn view_lines_back(&self) -> usize {
+        self.applied_scroll_lines
+    }
+
+    /// Whether the viewport is showing the live screen rather than history.
+    pub fn is_at_bottom(&self) -> bool {
+        self.scroll.is_at_bottom()
+    }
+
+    /// Cells rewritten in the last pty update, and how many updates the repaint gate
+    /// has suppressed.
+    pub fn repaint_stats(&self) -> (usize, u32, u32) {
+        (self.last_batch_rewrites, self.repaints, self.batches)
+    }
+
+    pub fn child_exited(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.child_exited)
+    }
+
+    /// How the child ended, or `None` while it is alive — and also for the pump or two
+    /// between the reader's EOF and `waitpid` answering, which is why the shell reads
+    /// this alongside `child_exited` rather than in place of it.
+    pub fn child_exit(&self) -> Option<mt_core::ChildExit> {
+        self.session.as_ref().and_then(Session::child_exit)
+    }
+
+    /// Whether the shell has ever reported a prompt, through shell integration's OSC 133.
+    ///
+    /// A latch: the tracker moves between Prompt, Input, Output and Complete and never
+    /// writes `Unknown` back, so this stays true for the rest of the session — including
+    /// after the child has gone, which is when the shell asks.
+    ///
+    /// `false` also for a shell that speaks no integration at all, so a caller must not
+    /// read it as "this shell is broken" on its own.
+    pub fn shell_reached_prompt(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.semantic_phase() != mt_core::SemanticPhase::Unknown)
+    }
+
+    /// Seconds since the shell was spawned, or `None` when there is no session.
+    ///
+    /// Monotonic (`Instant`), because the only question asked of it is "did the child die
+    /// before it could start" and a wall clock that steps backwards would answer wrongly.
+    pub fn session_age(&self) -> Option<f64> {
+        self.session_started
+            .map(|started| started.elapsed().as_secs_f64())
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(Session::title)
+            .filter(|t| !t.is_empty())
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(Session::application_cursor)
+    }
+
+    pub fn application_keypad(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.application_keypad())
+    }
+
+    pub fn newline_mode(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.newline_mode())
+    }
+
+    /// The kitty keyboard protocol's flags and the `modifyOtherKeys` level, for the key
+    /// encoder. No session means no program has asked for either.
+    pub fn keyboard_protocol(&self) -> mt_core::term::KeyboardProtocol {
+        self.session
+            .as_ref()
+            .map(|session| session.keyboard_protocol())
+            .unwrap_or_default()
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::bracketed_paste)
+    }
+
+    /// The whole selection as text — not the part of it that happens to be on screen.
+    ///
+    /// Read straight out of the model, by the absolute line numbers the anchors already
+    /// speak: `Term::line_range` says which of them still exist and `Term::absolute_line`
+    /// hands back any one of them whether it is on screen or ten thousand lines above it.
+    ///
+    /// It used to walk the *viewport* across the selection a screenful at a time and put
+    /// it back — `GridSource::cell` only answers for the rows on display, so a selection
+    /// taller than the window came back truncated until that walk was added. Correct, but
+    /// it read the model through a window for no reason and cost a full-grid repaint per
+    /// step: `Screen::set_view_offset` marks every row dirty. Measured on a 50 000-line
+    /// selection at 62 columns, release, best of five: **9.69 ms the old way, 0.70 ms
+    /// this way** — 14 ns a line, and no viewport left to put back.
+    ///
+    /// One `'\n'` per **display** row, deliberately: `LineRef::wrapped` could join a
+    /// wrapped logical line back into one, but that is a different feature from "stop
+    /// truncating", and the band the user drew is per row.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let (anchor, head) = (self.selection_anchor?, self.selection_head?);
+        let (start, end) = if anchor.key() <= head.key() {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        let cols = self.layout.cols;
+        let session = self.session.as_ref()?;
+        // Clamped to what the buffer still holds rather than left to `absolute_line`'s
+        // `None`: a selection whose top has fallen out of history would otherwise spin
+        // once per line that no longer exists.
+        let range = session.line_range();
+        let first = start.line.max(range.start);
+        let last = end.line.min(range.end.saturating_sub(1));
+        if last < first {
+            // Every line it named has scrolled off the far end. Empty, not `None`: the
+            // selection is still a selection, it just has nothing left to say.
+            return Some(String::new());
+        }
+
+        let mut text = String::new();
+        // Whether a row has been emitted yet, rather than `text.is_empty()`: a selection
+        // that opens on blank rows produces no characters for them and would otherwise
+        // lose every one of its leading newlines.
+        let mut emitted = false;
+        for line in first..=last {
+            let Some(row) = session.absolute_line(line) else {
+                break;
+            };
+            if emitted {
+                text.push('\n');
+            }
+            emitted = true;
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line {
+                end.col.saturating_add(1).min(cols)
+            } else {
+                cols
+            };
+            // Appends into the buffer the loop keeps: no allocation per line, and the
+            // continuation columns and combining marks are the model's business.
+            row.write_text(from, to, &mut text);
+        }
+        Some(text)
+    }
+
+    /// How far past the top or bottom of the grid a point sits, in **points**.
+    ///
+    /// Negative above the first row, positive below the last, zero anywhere inside — and
+    /// zero is what stops the autoscroll pump, so the sign convention is load-bearing.
+    /// Measured against the layout's own band rather than against [`Self::grid_cell_at`],
+    /// which answers `None` for the whole area outside the rows and cannot say how far.
+    #[must_use]
+    pub fn grid_overshoot(&self, y: f64) -> f64 {
+        let scale = self.layout.scale.max(1.0);
+        let top = self.layout.pad_y;
+        let bottom = top + f64::from(self.layout.rows) * self.layout.cell_h;
+        if y < top {
+            (y - top) / scale
+        } else if y >= bottom {
+            (y - bottom) / scale
+        } else {
+            0.0
+        }
+    }
+
+    /// The column a device-space `x` falls in, clamped into the grid.
+    ///
+    /// Unlike [`Self::grid_cell_at`] this answers for a pointer that has left the grid
+    /// entirely, which is exactly where an autoscrolling drag lives.
+    #[must_use]
+    pub fn grid_column_at(&self, x: f64) -> u16 {
+        let last = self.layout.cols.saturating_sub(1);
+        let col = (x - self.layout.pad_x) / self.layout.cell_w.max(1.0);
+        if col <= 0.0 {
+            return 0;
+        }
+        (col as u32).min(u32::from(last)) as u16
+    }
+
+    /// Scrolls the view while a selection drag is held past its edge, and drags the head
+    /// along to the edge row it uncovers.
+    ///
+    /// Returns whether the view actually moved. History runs out, and then the caller has
+    /// to stop rather than re-extend the selection onto the same row every frame.
+    ///
+    /// `lines` is already multiplied by the frame interval by the caller, so a 120 Hz
+    /// display covers the same ground per second as a 60 Hz one — the same arrangement
+    /// `MT_SCROLL_TEST` uses.
+    pub fn autoscroll_selection(&mut self, lines: f64, x: f64, now: f64) -> bool {
+        if self.selection_anchor.is_none() || lines == 0.0 || !self.scroll_drag(lines, now) {
+            return false;
+        }
+        // The row the scroll just uncovered. Extending to the pointer's own row is not an
+        // option — it is off the grid, which is why we are scrolling at all.
+        let row = if lines > 0.0 {
+            0
+        } else {
+            self.layout.rows.saturating_sub(1)
+        };
+        self.update_selection((self.grid_column_at(x), row), now);
+        true
+    }
+
+    /// The selection's absolute line span, oldest first, and how many viewport rows of it
+    /// are on screen. For the bring-up report — absolute lines are the thing under test
+    /// and there is otherwise no way to read them from outside.
+    #[must_use]
+    pub fn selection_lines(&self) -> Option<(u64, u64, u16)> {
+        let (anchor, head) = (self.selection_anchor?, self.selection_head?);
+        let (first, last) = if anchor.key() <= head.key() {
+            (anchor.line, head.line)
+        } else {
+            (head.line, anchor.line)
+        };
+        let rows = self
+            .selection_in_view()
+            .map_or(0, |(start, end)| end.1 - start.1 + 1);
+        Some((first, last, rows))
+    }
+
+    pub fn grid_cell_at(&self, x: f64, y: f64) -> Option<(u16, u16)> {
+        if x < self.layout.pad_x || x >= self.layout.viewport[0] {
+            return None;
+        }
+        let col = ((x - self.layout.pad_x) / self.layout.cell_w).floor() as u16;
+        if col >= self.layout.cols {
+            return None;
+        }
+        let (col, row) = self.rows.iter().enumerate().find_map(|(index, row)| {
+            let alpha = (row.packed & row_flags::FOLD_ALPHA_MASK) >> row_flags::FOLD_ALPHA_SHIFT;
+            (alpha != 0 && y >= f64::from(row.y) && y < f64::from(row.y) + self.layout.cell_h)
+                .then_some((col, index as u16))
+        })?;
+
+        // Clicking the right half of a double-width character selects the character,
+        // not the empty column it happens to occupy.
+        let on_trail = self
+            .session
+            .as_ref()
+            .and_then(|session| session.cell(col, row))
+            .is_some_and(|cell| cell.is_wide_trail());
+        Some((if on_trail { col - 1 } else { col }, row))
+    }
+
+    /// The absolute line on viewport row 0.
+    ///
+    /// `Term::line_at_row` already folds the scrollback offset in, and it is two integer
+    /// operations. With no session attached — the band tests, and a terminal whose pty
+    /// never came up — viewport rows *are* the absolute lines, which keeps every
+    /// conversion below an identity rather than a special case.
+    pub(super) fn viewport_top_line(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.line_at_row(0))
+    }
+
+    /// A viewport cell as an absolute point. The one place a row becomes a line.
+    pub(super) fn selection_point(&self, cell: (u16, u16)) -> SelectionPoint {
+        SelectionPoint {
+            line: self.viewport_top_line() + u64::from(cell.1),
+            col: cell.0,
+        }
+    }
+
+    /// The selection as ordered viewport cells, clipped to what is on screen.
+    pub(super) fn selection_in_view(&self) -> Option<((u16, u16), (u16, u16))> {
+        selection_span_in_view(
+            self.selection_anchor?,
+            self.selection_head?,
+            self.viewport_top_line(),
+            self.layout.rows,
+            self.layout.cols,
+        )
+    }
+
+    /// Whether the alternate screen is on display. The selection is keyed on it because
+    /// the alternate screen borrows the parked primary's frozen origin for its own rows.
+    pub(super) fn on_alternate_screen(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.is_alternate_screen())
+    }
+
+    pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
+        let point = self.selection_point(cell);
+        self.selection_grain = SelectionGrain::Cell;
+        self.selection_anchor_span = (cell.0, cell.0);
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(point);
+        self.selection_head = Some(point);
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    /// Double click: the word under the pointer, and every later drag extends by word.
+    ///
+    /// Returns whether anything was selected, so the caller can tell a click on empty
+    /// space from one that took something.
+    pub fn select_word(&mut self, cell: (u16, u16), now: f64) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
+        self.selection_grain = SelectionGrain::Word;
+        self.selection_anchor_span = (first, last);
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(self.selection_point((first, cell.1)));
+        self.selection_head = Some(self.selection_point((last, cell.1)));
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Triple click: the row's content, trailing blanks dropped.
+    pub fn select_line(&mut self, cell: (u16, u16), now: f64) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let Some((first, last)) = line_bounds(session, self.layout.cols, cell.1) else {
+            // An empty row has nothing to take. Clearing rather than selecting a blank
+            // run is what keeps a triple click on whitespace from looking like a bug.
+            self.clear_selection(now);
+            return false;
+        };
+        self.selection_grain = SelectionGrain::Line;
+        self.selection_anchor_span = (first, last);
+        self.selection_alternate = self.on_alternate_screen();
+        self.selection_anchor = Some(self.selection_point((first, cell.1)));
+        self.selection_head = Some(self.selection_point((last, cell.1)));
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    pub fn clear_selection(&mut self, now: f64) {
+        let had_anchor = self.selection_anchor.take().is_some();
+        let had_head = self.selection_head.take().is_some();
+        if !had_anchor && !had_head {
+            return;
+        }
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    pub fn update_selection(&mut self, cell: (u16, u16), now: f64) {
+        let Some(anchor) = self.selection_anchor else {
+            return;
+        };
+        let (anchor, head) = self.extend(anchor, cell);
+        if self.selection_head == Some(head) && self.selection_anchor == Some(anchor) {
+            return;
+        }
+        self.selection_anchor = Some(anchor);
+        self.selection_head = Some(head);
+        self.rebuild_overlays();
+        self.pacer.note_activity(now);
+    }
+
+    /// Snaps a drag to the granularity the opening click set.
+    ///
+    /// The anchor moves as well as the head: dragging left past the first word has to put
+    /// the anchor on that word's *right* edge, or the word that started the selection
+    /// loses its tail as soon as the drag reverses.
+    ///
+    /// The anchor arrives as an absolute point and the pointer as a viewport cell, which
+    /// is the honest split: the anchor may be scrolled off screen by now — that is what
+    /// autoscroll does to it — while the pointer is by definition on a row.
+    pub(super) fn extend(
+        &self,
+        anchor: SelectionPoint,
+        cell: (u16, u16),
+    ) -> (SelectionPoint, SelectionPoint) {
+        let head_line = self.viewport_top_line() + u64::from(cell.1);
+        let (start, end) = self.selection_anchor_span;
+        let backwards = (head_line, cell.0) < (anchor.line, start);
+        let anchor = SelectionPoint {
+            line: anchor.line,
+            col: if backwards { end } else { start },
+        };
+        let at = |col| SelectionPoint {
+            line: head_line,
+            col,
+        };
+        let Some(session) = &self.session else {
+            return (anchor, at(cell.0));
+        };
+        let head = match self.selection_grain {
+            SelectionGrain::Cell => return (anchor, at(cell.0)),
+            SelectionGrain::Word => {
+                let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
+                if backwards { first } else { last }
+            }
+            SelectionGrain::Line => {
+                let Some((first, last)) = line_bounds(session, self.layout.cols, cell.1) else {
+                    return (anchor, at(cell.0));
+                };
+                if backwards { first } else { last }
+            }
+        };
+        (anchor, at(head))
+    }
+
+    pub fn set_search_query(&mut self, query: &str, now: f64) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_query.clear();
+        self.search_query.push_str(query);
+        self.arm_scan();
+        // A new query starts the walk over. Keeping the old index would put the strong
+        // wash on an arbitrary hit of a set the user has not looked at yet.
+        self.current_match = None;
+        self.rebuild_overlays();
+        // The matched glyphs are recoloured in the instance buffer, so the query
+        // changing is a grid change — §3.6 makes the recoloured glyph the primary
+        // signal, not the wash behind it.
+        self.grid_dirty = true;
+        self.pacer.note_activity(now);
+    }
+
+    /// Starts a fresh sweep for the query and switches as they now stand, or puts the
+    /// scan away entirely when there is no query left to run.
+    ///
+    /// Away, not idled: with no `Scan` there is nothing per frame to skip past, which is
+    /// what "an idle terminal uploads nothing" asks for.
+    pub(super) fn arm_scan(&mut self) {
+        self.scan = (!self.search_query.is_empty())
+            .then(|| crate::search::Scan::new(&self.search_query, self.search_options));
+    }
+
+    /// Tells the panel what the search knows, and only when that has changed.
+    ///
+    /// `complete` is the honest half: while the sweep is running — or once either half
+    /// has hit its cap — the count is a floor, and the card says so rather than
+    /// presenting a partial number as a total.
+    pub(super) fn report_find(&mut self, now: f64) {
+        let state = self.scan.as_ref().map_or((0, None, true), |scan| {
+            (
+                scan.total(),
+                self.current_match.and_then(|key| scan.index_of(key)),
+                scan.is_complete(),
+            )
+        });
+        if state == self.reported_find {
+            return;
+        }
+        self.reported_find = state;
+        self.overlay.find.report(state.0, state.1, state.2);
+        // Only while the card is up: `touch` bumps the geometry revision, and doing that
+        // for a panel nobody can see would rebuild the whole overlay layer for nothing.
+        if self.overlay.kind() == overlay::Kind::Find {
+            self.overlay.touch();
+            self.pacer.note_activity(now);
+        }
+    }
+
+    pub fn toggle_effect(&mut self, effect: u32, now: f64) {
+        self.flags_mask ^= effect;
+        self.pacer.note_activity(now);
+    }
+
+    pub fn effect_enabled(&self, effect: u32) -> bool {
+        self.flags_mask & effect != 0
+    }
+
+    /// Moves the command focus without sending an arrow key to the shell.
+    pub fn focus_command(&mut self, direction: i8, now: f64) -> bool {
+        self.refresh_row_infos();
+        let mut blocks = Vec::new();
+        for row in &self.rows {
+            if row.block != 0 && blocks.last().copied() != Some(row.block) {
+                blocks.push(row.block);
+            }
+        }
+        if blocks.is_empty() {
+            return false;
+        }
+
+        let next = match self
+            .focused_block
+            .and_then(|focused| blocks.iter().position(|block| *block == focused))
+        {
+            Some(index) if direction < 0 => index.saturating_sub(1),
+            Some(index) => (index + 1).min(blocks.len() - 1),
+            None if direction < 0 => blocks.len() - 1,
+            None => 0,
+        };
+        self.focused_block = Some(blocks[next]);
+        self.refresh_row_infos();
+        self.slot_dirty.mark_row_info();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Collapses or expands the focused command's output rows.
+    pub fn toggle_focused_fold(&mut self, now: f64) -> bool {
+        self.refresh_row_infos();
+        let block = self.focused_block.or_else(|| {
+            self.rows
+                .iter()
+                .rev()
+                .find_map(|row| (row.block != 0).then_some(row.block))
+        });
+        let Some(block) = block else { return false };
+        let output_rows = self
+            .rows
+            .iter()
+            .filter(|row| row.block == block && row.packed & (1 << 2) != 0)
+            .count();
+        if output_rows < 2 {
+            return false;
+        }
+
+        let from = self.rows.clone();
+        let closing = if self.folded_blocks.remove(&block) {
+            false
+        } else {
+            self.folded_blocks.insert(block);
+            true
+        };
+        self.focused_block = Some(block);
+        let to = self.build_row_infos();
+        // The fold line: where the block's first row ends up. §1 `Seam` draws its rule
+        // here, and it is the only variant that marks where the content went.
+        let seam_y = to
+            .iter()
+            .find(|row| row.block == block)
+            .map_or(0.0, |row| row.y);
+        if self.motion_enabled && self.motion.block_fold != variants::BlockFold::Off {
+            // §0.5: stay awake for the whole envelope *and* the staggered tail, which on
+            // `Stagger` or `Drain` outlives the container.
+            let scale = f64::from(self.motion.scale);
+            let rows = to.len();
+            let tail = (0..rows)
+                .map(|rank| {
+                    let spec = self.motion.block_fold.row(rank, rows);
+                    (spec.delay * scale).min(FOLD_DURATION * scale) + spec.span * scale
+                })
+                .fold(FOLD_DURATION * scale, f64::max);
+            let seam = if self.motion.block_fold == variants::BlockFold::Seam {
+                (if closing { SEAM_CLOSING } else { SEAM_OPENING }) * scale
+            } else {
+                0.0
+            };
+            self.fold_transition = Some(FoldTransition {
+                started: now,
+                from,
+                to,
+                seam_y,
+                closing,
+            });
+            self.pacer.note_animation(now, tail.max(seam));
+        } else {
+            self.rows = to;
+            self.fold_transition = None;
+            self.fold_seam = None;
+        }
+        self.slot_dirty.mark_row_info();
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Enters or leaves a live window drag.
+    ///
+    /// Leaving flushes the one resize the child actually needs.
+    pub fn set_live_resizing(&mut self, live: bool) {
+        if self.live_resizing == live {
+            return;
+        }
+        self.live_resizing = live;
+        if !live {
+            self.pty_resize_pending = true;
+            self.grid_dirty = true;
+            self.flush_pty_resize();
+        }
+    }
+
+    pub fn is_live_resizing(&self) -> bool {
+        self.live_resizing
+    }
+
+    pub fn note_keystroke(&mut self, now: f64) {
+        self.cursor.note_keystroke(now);
+    }
+
+}

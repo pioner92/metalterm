@@ -1,0 +1,695 @@
+#![cfg(test)]
+
+use super::*;
+
+/// Stepping onto a hit that is already on screen must not move the view: the key
+/// changes which match is washed strongly, and nothing else.
+#[test]
+fn a_visible_match_does_not_move_the_view() {
+    // Live row 0 on line 900, the view scrolled back to 800, twenty-four rows.
+    assert_eq!(reveal_offset(800, 800, 900, 24), None);
+    assert_eq!(reveal_offset(823, 800, 900, 24), None);
+    assert!(reveal_offset(824, 800, 900, 24).is_some(), "the row below the view");
+    // A zero-row viewport has nowhere to reveal anything.
+    assert_eq!(reveal_offset(10, 800, 900, 0), None);
+}
+
+/// A match becomes one run per display row it covers, and only for the rows on
+/// screen. A run handed over whole would draw straight off the end of the row it
+/// started on — `recolour_matches` clamps, but the wash is geometry and would not.
+#[test]
+fn a_match_becomes_one_run_per_row_it_covers() {
+    use crate::search::Match;
+    let mut runs = Vec::new();
+
+    // Wholly inside one row.
+    push_match_runs(Match { line: 105, col: 3, len: 4 }, 100, 24, 80, &mut runs);
+    assert_eq!(runs, vec![(5, 3, 4)]);
+
+    // Across a wrap: the tail of one row and the head of the next.
+    runs.clear();
+    push_match_runs(Match { line: 105, col: 78, len: 5 }, 100, 24, 80, &mut runs);
+    assert_eq!(runs, vec![(5, 78, 2), (6, 0, 3)]);
+
+    // Half off the top edge: the visible half survives, as the selection band does.
+    runs.clear();
+    push_match_runs(Match { line: 99, col: 78, len: 5 }, 100, 24, 80, &mut runs);
+    assert_eq!(runs, vec![(0, 0, 3)]);
+
+    // And a match nowhere near the view draws nothing at all.
+    runs.clear();
+    push_match_runs(Match { line: 40, col: 0, len: 6 }, 100, 24, 80, &mut runs);
+    assert!(runs.is_empty());
+
+    // A run that reaches the bottom edge keeps only the rows that exist.
+    runs.clear();
+    push_match_runs(Match { line: 123, col: 76, len: 8 }, 100, 24, 80, &mut runs);
+    assert_eq!(runs, vec![(23, 76, 4)]);
+}
+
+/// A match above the view comes back as a model offset measured from live row 0, with
+/// the hit a third of the way down rather than jammed against the top edge.
+#[test]
+fn revealing_a_match_lands_it_below_the_top_edge() {
+    // rows/3 = 8, so line 500 wants line 492 on the top row: 900 - 492.
+    assert_eq!(reveal_offset(500, 800, 900, 24), Some(408));
+    // And a match below the view scrolls back down towards the live screen.
+    assert_eq!(reveal_offset(890, 800, 900, 24), Some(18));
+    // The oldest lines in the buffer cannot ask for a top above the buffer itself.
+    assert_eq!(reveal_offset(2, 800, 900, 24), Some(900));
+}
+
+/// §3.6: the recoloured glyph is the primary signal, so it is a per-cell `fg`
+/// change — and it must touch the matched cells and nothing else.
+#[test]
+fn recolouring_touches_exactly_the_matched_cells() {
+    let mut cells = vec![CellInstance::blank(); 8];
+    for cell in &mut cells {
+        cell.fg = 0x1111_11ff;
+    }
+    recolour_matches(&mut cells, 4, &[(1, 1, 2)], 0xaabb_ccff);
+
+    // Row 1 starts at index 4; the run covers 5 and 6.
+    assert_eq!(cells[4].fg, 0x1111_11ff, "before the run");
+    assert_eq!(cells[5].fg, 0xaabb_ccff);
+    assert_eq!(cells[6].fg, 0xaabb_ccff);
+    assert_eq!(cells[7].fg, 0x1111_11ff, "after the run");
+    assert_eq!(cells[0].fg, 0x1111_11ff, "another row entirely");
+}
+
+/// A run reported at the very end of a row must not bleed into the next one.
+#[test]
+fn recolouring_stops_at_the_row_edge() {
+    let mut cells = vec![CellInstance::blank(); 8];
+    recolour_matches(&mut cells, 4, &[(0, 3, 3)], 0xaabb_ccff);
+    assert_eq!(cells[3].fg, 0xaabb_ccff);
+    assert_eq!(cells[4].fg, 0, "the run was clamped to its own row");
+}
+
+#[test]
+fn srgb_transfer_matches_known_points() {
+    assert!((srgb_to_linear(0) - 0.0).abs() < 1e-9);
+    assert!((srgb_to_linear(255) - 1.0).abs() < 1e-9);
+    // 8/255 = 0.031373, on the linear segment: /12.92
+    assert!((srgb_to_linear(8) - 0.031_372_549 / 12.92).abs() < 1e-9);
+    // 128/255 is on the power segment; the midpoint must not be 0.5.
+    let mid = srgb_to_linear(128);
+    assert!(mid > 0.21 && mid < 0.22, "got {mid}");
+}
+
+#[test]
+fn transfer_is_monotonic() {
+    let mut prev = -1.0;
+    for b in 0..=255u8 {
+        let v = srgb_to_linear(b);
+        assert!(v > prev, "not monotonic at {b}");
+        prev = v;
+    }
+}
+
+#[test]
+fn staggered_animation_duration_reaches_the_rightmost_column() {
+    let animations = BatchAnimations {
+        max_morph_col: Some(119),
+        ..Default::default()
+    };
+    // With the New line row `off`, the scramble's own stagger is the only clock, so
+    // this stays the figure the pass was written against.
+    let motion = MotionVariants {
+        new_line: variants::NewLine::Off,
+        keypress: variants::Keypress::Off,
+        ..MotionVariants::default()
+    };
+    let duration = animation_duration(animations, fx::ALL, true, motion);
+    assert!((duration - 1.102).abs() < 1e-9, "got {duration}");
+}
+
+/// §0.5: the dock's pacer window follows the selected Keypress chip. Grid rewrite
+/// flags must never borrow this clock now that typed input lives outside the grid.
+#[test]
+fn the_pacer_window_follows_the_chosen_variant() {
+    let with = |keypress, scale| {
+        keypress_animation_duration(
+            true,
+            MotionVariants {
+                keypress,
+                scale,
+                ..MotionVariants::default()
+            },
+        )
+    };
+    // `Heat` runs 460 ms against `Fade`'s 110 — the window has to cover it.
+    assert!((with(variants::Keypress::Heat, 1.0) - 0.460).abs() < 1e-9);
+    assert!((with(variants::Keypress::Fade, 1.0) - 0.110).abs() < 1e-9);
+    // §0.1: `s` scales every number.
+    assert!((with(variants::Keypress::Heat, 2.0) - 0.920).abs() < 1e-9);
+    // §9: Duration 0 is every row off, so there is nothing to stay awake for.
+    assert_eq!(with(variants::Keypress::Heat, 0.0), 0.0);
+    assert_eq!(with(variants::Keypress::Off, 1.0), 0.0);
+
+    let rewrite = BatchAnimations {
+        short_morph: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        animation_duration(rewrite, 0, true, MotionVariants::default()),
+        0.0,
+        "a grid rewrite borrowed the dock's Keypress clock"
+    );
+}
+
+/// The caret belongs to a cell. Scrolled back, it must travel down with its line
+/// rather than stay put and blink over whatever history happens to be there.
+#[test]
+fn the_caret_follows_its_line_down_as_the_view_scrolls_back() {
+    // Prompt on the last row of a 24-row screen, view at the bottom.
+    assert_eq!(cursor_view_row(23.0, 0, 24), Some(23.0));
+
+    // Scrolled back one line: the prompt is now off the bottom edge.
+    assert_eq!(cursor_view_row(23.0, 1, 24), None);
+
+    // A caret higher up stays visible, one row further down for each line back.
+    assert_eq!(cursor_view_row(10.0, 0, 24), Some(10.0));
+    assert_eq!(cursor_view_row(10.0, 5, 24), Some(15.0));
+    assert_eq!(cursor_view_row(10.0, 13, 24), Some(23.0));
+    assert_eq!(
+        cursor_view_row(10.0, 14, 24),
+        None,
+        "scrolled past the bottom"
+    );
+}
+
+/// The caret's row is animated, so it arrives fractional. The offset must ride on
+/// top of that rather than replace it.
+#[test]
+fn a_mid_animation_caret_keeps_its_fraction_through_the_offset() {
+    assert_eq!(cursor_view_row(4.25, 3, 24), Some(7.25));
+}
+
+#[test]
+fn a_caret_deep_in_history_is_not_drawn_at_all() {
+    assert_eq!(cursor_view_row(12.0, 5_000, 24), None);
+}
+
+#[test]
+fn reduce_motion_keeps_flash_but_drops_morph() {
+    let animations = BatchAnimations {
+        max_morph_col: Some(119),
+        short_morph: true,
+        flash: true,
+    };
+    let motion = MotionVariants::default();
+    assert_eq!(
+        animation_duration(animations, fx::ALL, false, motion),
+        FLASH_DURATION
+    );
+    assert_eq!(
+        animation_duration(animations, fx::MORPH, false, motion),
+        0.0
+    );
+}
+
+/// DECSCUSR's blink bit reaching the caret the same way its shape already does —
+/// a program that asks for a solid block (`CSI 2 SP q`) must not keep blinking
+/// under the user's own Typography setting. Set the renderer's own setting to the
+/// *opposite* of what the program asks, both directions, so a version of this test
+/// that only read the raw model field (and never touched `resolved_cursor_blink`'s
+/// override) could not pass by accident.
+#[test]
+fn cursor_blink_state_is_read_by_the_renderer() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    let Ok(mut session) = Session::spawn(WinSize {
+        cols: 80,
+        rows: 24,
+        width_px: 640,
+        height_px: 384,
+    }) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    // Fed straight into the model rather than written to the pty and waited on: a
+    // real shell's echo of raw bytes is exactly what `session.rs`'s own pty tests
+    // exercise, and routing through it here would make this test's timing depend
+    // on the child's line discipline instead of on the one thing it actually
+    // checks — whether the renderer reads what the model already has.
+    renderer.cursor_blink = true; // user setting says "blink"
+    session.term_mut().advance(b"\x1b[2 q", 0); // program says "solid"
+    renderer.session = Some(session);
+    assert_eq!(
+        renderer.cursor_blink_for_test(),
+        Some(false),
+        "DECSCUSR's blink bit never reached the model"
+    );
+    assert!(
+        !renderer.resolved_cursor_blink(),
+        "the program's DECSCUSR must override the user's own blink setting"
+    );
+
+    // And the reverse: a program asking for blink must win over a user setting of
+    // solid, not just happen to agree with a `true` default.
+    renderer.cursor_blink = false;
+    renderer.session.as_mut().unwrap().term_mut().advance(b"\x1b[1 q", 0);
+    assert!(
+        renderer.resolved_cursor_blink(),
+        "the program's DECSCUSR must override the user's own solid setting"
+    );
+}
+
+/// A link is in the design "only as the ⌘-hover link
+/// underline". End to end through the wiring the unit tests cannot see — `FlagRows`,
+/// which decides whether the decoration pass runs at all, and the rebuild, which
+/// writes fresh flags over the mark.
+#[test]
+fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    const URL: &str = "https://example.dev/x";
+    session.term_mut().advance(b"see https://example.dev/x here", 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    let underlined = |r: &Renderer| -> Vec<u16> {
+        (0..r.layout.cols)
+            .filter(|&col| {
+                r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
+            })
+            .collect()
+    };
+    let span: Vec<u16> = (4..4 + URL.len() as u16).collect();
+
+    assert!(
+        underlined(&renderer).is_empty(),
+        "a link nobody is pointing at was underlined"
+    );
+    assert_eq!(
+        renderer.flag_rows.span(),
+        None,
+        "the decoration pass runs for a screen with nothing decorated on it"
+    );
+
+    assert!(
+        renderer.set_link_hover(Some((6, 0)), 0.0),
+        "the pointer is on the URL, so the cursor has to be told"
+    );
+    assert_eq!(underlined(&renderer), span, "the hover marked the wrong cells");
+    assert_eq!(
+        renderer.flag_rows.span(),
+        Some((0, 0)),
+        "the marked row never reaches the decoration pass"
+    );
+
+    // Output arriving under a held ⌘ rebuilds the row and writes fresh flags over the
+    // mark; the post-pass has to put it back.
+    renderer.rebuild_grid();
+    assert_eq!(
+        underlined(&renderer),
+        span,
+        "the rebuild took the hover underline away"
+    );
+
+    assert!(
+        !renderer.set_link_hover(None, 0.0),
+        "nothing is under the pointer once ⌘ is released"
+    );
+    assert!(
+        underlined(&renderer).is_empty(),
+        "the underline outlived the hover"
+    );
+    assert_eq!(renderer.flag_rows.span(), None);
+
+    // And the click still resolves, now that it scans the row itself.
+    assert_eq!(renderer.link_target((6, 0)).as_deref(), Some(URL));
+    assert_eq!(
+        renderer.link_target((1, 0)),
+        None,
+        "`see` is not a link, whatever the row also holds"
+    );
+}
+
+/// B4, end to end: an OSC 8 hyperlink is clickable and hoverable.
+///
+/// The visible text is deliberately **not** a URL. That is the whole difference from
+/// the scanner above and the reason B4 could not be served by it: `click here` is
+/// prose, and only the program's own `OSC 8` says where it goes. A terminal that
+/// scans text alone cannot open this link at all, whatever the scan is worth.
+#[test]
+fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    const URL: &str = "https://example.dev/ticket/42";
+    session
+        .term_mut()
+        .advance(b"see \x1b]8;;https://example.dev/ticket/42\x07click here\x1b]8;;\x07 ok", 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    // "see " is columns 0..4, "click here" is 4..14, " ok" follows.
+    assert_eq!(
+        renderer.link_target((6, 0)).as_deref(),
+        Some(URL),
+        "a click inside the link did not reach the program's own target"
+    );
+    assert_eq!(
+        renderer.link_target((1, 0)),
+        None,
+        "`see` is outside the link and must not open it"
+    );
+    assert_eq!(
+        renderer.link_target((15, 0)),
+        None,
+        "the empty OSC 8 closed the link and the text after it is plain"
+    );
+
+    // And the hover underlines exactly the linked run — no scan, the model knew.
+    let underlined = |r: &Renderer| -> Vec<u16> {
+        (0..r.layout.cols)
+            .filter(|&col| {
+                r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
+            })
+            .collect()
+    };
+    assert!(renderer.set_link_hover(Some((6, 0)), 0.0));
+    assert_eq!(
+        underlined(&renderer),
+        (4..14).collect::<Vec<u16>>(),
+        "the hover underlined something other than the link's own cells"
+    );
+    assert!(!renderer.set_link_hover(Some((1, 0)), 0.0));
+    assert!(underlined(&renderer).is_empty());
+}
+
+/// SGR 8, end to end: the parser's `ext` bit, through the instance builder, to a cell
+/// that draws nothing. The character stays in the model on purpose — that is what lets
+/// a ⌘C of what was typed at a password prompt still copy it.
+#[test]
+fn a_concealed_run_draws_no_glyph_but_keeps_its_text() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    // `pw:` visible, `secret` concealed, `!` visible again once SGR 28 closes it.
+    session.term_mut().advance(b"pw:\x1b[8msecret\x1b[28m!", 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    let glyph = |col: usize| renderer.cells[col].glyph;
+    assert_ne!(glyph(0), mt_atlas::BLANK_INDEX, "`p` is not concealed");
+    for col in 3..9 {
+        assert_eq!(
+            glyph(col),
+            mt_atlas::BLANK_INDEX,
+            "column {col} of the concealed run drew its glyph"
+        );
+    }
+    assert_ne!(glyph(9), mt_atlas::BLANK_INDEX, "SGR 28 reopened the run");
+
+    let session = renderer.session.as_ref().expect("no session");
+    let text: String =
+        (3..9).filter_map(|col| session.cell(col, 0).map(|c| c.ch)).collect();
+    assert_eq!(text, "secret", "the model dropped what was concealed");
+}
+
+/// Closing has to survive being asked twice. Both close paths funnel through
+/// `teardown_window_runtime`, and a pane closed with `⌘W` inside a window the user
+/// then closes would reach it a second time — on a `Session` that is already gone.
+#[test]
+fn closing_a_session_is_idempotent() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.session.is_none() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    assert!(
+        renderer.git_watcher.is_some(),
+        "the git watcher is the session's, so it starts with one"
+    );
+
+    renderer.close_session();
+    assert!(renderer.session.is_none(), "the session was not taken");
+    assert!(
+        renderer.git_watcher.is_none(),
+        "the watcher thread outlived the shell whose cwd it was polling"
+    );
+
+    // The one that matters: no second `Session` to shut down, no second detached
+    // escalation thread, no panic.
+    renderer.close_session();
+    assert!(renderer.session.is_none());
+}
+
+/// SGR 5, end to end: the parser's `ext` bit, through the instance builder and the
+/// row counter, to a uniform that turns the ink off and a pacer that wakes the window
+/// to show it — and to nothing at all on a terminal with no blinking cell.
+#[test]
+fn a_blinking_run_draws_on_a_clock_and_costs_nothing_without_one() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.term_mut().advance(b"ok:\x1b[5malert\x1b[25m.", 0);
+    renderer.session = Some(session);
+    renderer.rebuild_grid();
+
+    let blinking = |r: &Renderer, col: usize| r.cells[col].flags & crate::grid::flags::BLINK != 0;
+    assert!(!blinking(&renderer, 0), "`o` is not blinking");
+    for col in 3..8 {
+        assert!(blinking(&renderer, col), "column {col} of the run is not marked");
+    }
+    assert!(!blinking(&renderer, 8), "SGR 25 left the rest of the row blinking");
+    assert!(renderer.flag_rows.any_blink(), "no row was counted as blinking");
+
+    // The waveform, through the uniform the shader multiplies by. Both phases are
+    // reachable inside one period, so this cannot pass by the value never moving.
+    let alpha_at = |renderer: &mut Renderer, t: f64| {
+        renderer.clock.tick(t);
+        renderer.uniforms().blink_alpha
+    };
+    let period = std::f64::consts::TAU * 0.290;
+    let phases: Vec<f32> = (0..24)
+        .map(|step| alpha_at(&mut renderer, f64::from(step) * period / 24.0))
+        .collect();
+    assert!(phases.contains(&1.0), "the ink never came on");
+    assert!(phases.contains(&0.0), "the ink never went off");
+
+    // Reduce Motion holds it solid: a blink is the effect that preference is for.
+    renderer.motion_enabled = false;
+    let solid: Vec<f32> = (0..24)
+        .map(|step| alpha_at(&mut renderer, f64::from(step) * period / 24.0))
+        .collect();
+    assert!(
+        solid.iter().all(|a| *a == 1.0),
+        "Reduce Motion left the text blinking: {solid:?}"
+    );
+
+    // And a terminal with nothing blinking counts nothing, so it schedules nothing.
+    renderer
+        .session
+        .as_mut()
+        .expect("no session")
+        .term_mut()
+        .advance(b"\x1b[2J\x1b[H", 0);
+    renderer.rebuild_grid();
+    assert!(
+        !renderer.flag_rows.any_blink(),
+        "the count outlived the run that was cleared away"
+    );
+}
+
+/// A split opens where the pane it came from was.
+///
+/// Asserted against the child's own `getcwd` — `/bin/pwd`, not the inherited `$PWD` —
+/// because a `start_session_in` that quietly dropped the directory would leave a
+/// perfectly good session behind too.
+#[test]
+fn a_session_started_in_a_directory_opens_there() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+
+    let dir = std::env::temp_dir().join(format!("mt-gpu-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("could not make a directory to open in");
+    // `/var` is a symlink to `/private/var`, and `getcwd` answers with the resolved
+    // path — so the needle has to be resolved too.
+    let want = std::fs::canonicalize(&dir)
+        .expect("could not resolve the directory")
+        .to_string_lossy()
+        .into_owned();
+
+    renderer.start_session_in(Some(dir.as_path()));
+    let Some(session) = renderer.session.as_mut() else {
+        eprintln!("no shell; skipping");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    session.write(b"/bin/pwd\r");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // The rows joined without separators: a path this long wraps at any ordinary
+    // window width, and the join is what puts it back together.
+    let screen = |session: &mt_core::Session| {
+        (0..session.rows())
+            .flat_map(|row| {
+                (0..session.cols()).map(move |col| (col, row))
+            })
+            .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
+            .collect::<String>()
+    };
+    let mut found = false;
+    while std::time::Instant::now() < deadline && !found {
+        session.pump(0);
+        found = screen(session).contains(&want);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shown = screen(session);
+    renderer.close_session();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        found,
+        "the shell started somewhere other than {want}; the screen read:\n{shown}"
+    );
+}
+
+/// The other half of the same signature: no directory falls back to `$HOME`, and a
+/// session that never reported one over OSC 7 has nothing to hand the next split.
+#[test]
+fn a_session_started_without_a_directory_still_starts() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    assert_eq!(renderer.session_cwd(), None, "no session, no directory");
+    renderer.start_session_in(None);
+    if renderer.session.is_none() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    // OSC 7 arrives with the first prompt, so the only thing that can be asserted
+    // synchronously is that asking costs nothing and answers honestly.
+    assert_eq!(
+        renderer.session_cwd(),
+        None,
+        "a shell that has not reported yet claimed a directory"
+    );
+    renderer.close_session();
+}
+
+/// A fresh window has no pane to inherit from — `start_session_in(None)` — and should
+/// still land where every other terminal's new-window default does: `$HOME`, not the
+/// app process's own directory.
+#[test]
+fn a_session_started_without_a_directory_opens_at_home() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+
+    let Some(home) = std::env::var_os("HOME") else {
+        eprintln!("no HOME; skipping");
+        return;
+    };
+    let want = std::fs::canonicalize(&home)
+        .expect("could not resolve HOME")
+        .to_string_lossy()
+        .into_owned();
+
+    renderer.start_session_in(None);
+    let Some(session) = renderer.session.as_mut() else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    session.write(b"/bin/pwd\r");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let screen = |session: &mt_core::Session| {
+        (0..session.rows())
+            .flat_map(|row| (0..session.cols()).map(move |col| (col, row)))
+            .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
+            .collect::<String>()
+    };
+    let mut found = false;
+    while std::time::Instant::now() < deadline && !found {
+        session.pump(0);
+        found = screen(session).contains(&want);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shown = screen(session);
+    renderer.close_session();
+    assert!(
+        found,
+        "the shell started somewhere other than $HOME ({want}); the screen read:\n{shown}"
+    );
+}

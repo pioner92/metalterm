@@ -48,6 +48,9 @@ already says. Length is earned by rationale, never by narration.
 Rust source files in `crates/` and `xtask/` should stay under **900 lines of non-test code**
 (warn) and must not exceed **1,800 lines of non-test code** (hard cap) — `#[cfg(test)]`
 sub-modules are excluded from the count and get their own 1,500-line budget per topic file.
+The hard cap applies immediately to new files and to files changed as part of a size split.
+Older files already above a cap are baseline debt: they are listed in the file-size plan,
+must not grow, and must be split when work materially touches their oversized area.
 This is this repo's own convention, not a Rust or clippy default: there is no `rustfmt.toml`
 or `clippy.toml` at the root, and clippy's `too_many_lines` lints functions, not files. The
 cap exists so an agent session can load and edit one file's worth of a change instead of a
@@ -56,33 +59,15 @@ initial 600/1,200 once Stage 1 of `docs/superpowers/plans/2026-08-21-file-size-s
 landed and showed what a post-split file actually looks like: with tests already extracted
 into sibling files, most legitimate implementation files still sit 700–1,800 lines, so 600
 was warning on nearly everything and 1,200 was failing files with no more test weight left
-to shed.
+to shed. The split has no permanent exceptions: `renderer.rs` keeps the `Renderer` fields and
+free functions while its inherent methods live in sibling modules, and `term.rs` keeps the
+single coherent `impl Perform` while protocol types and helpers live in `term/model.rs`.
 
-Two files are **documented exceptions**, not violations to chase down:
+See `docs/superpowers/plans/2026-08-21-file-size-split.md` for the completed split,
+evidence-anchor remap, legacy baseline, and proposed gate.
 
-- `crates/mt-gpu/src/renderer.rs` — even after every method of `impl Renderer` is relocated,
-  ~1,600 lines remain from the `Renderer` struct's own fields plus the free functions and
-  constants that precede the impl block, a floor no amount of *moving* methods can cross
-  without restructuring what the type itself holds.
-- `crates/mt-core/src/term.rs` — the escape-sequence dispatcher, `impl Perform for
-  Performer<'_>`, is 1,327 lines on its own and cannot be split: Rust's coherence rule allows
-  exactly one `impl Trait for Type` per crate, so unlike an inherent `impl Type` block (freely
-  splittable across sibling files — see `term/state.rs` and `term/api.rs`, both inherent), a
-  trait impl's methods must stay in one block, one file. Add the type definitions and parsing
-  helpers that belong beside it and the floor lands at ~2,500 lines, over the cap even after
-  every inherent impl in the file has already moved out.
-
-Both floors are a *kind* of content — struct-field bulk, trait-impl coherence — that moving
-methods cannot cross. Getting either file under the cap for real needs restructuring what the
-type holds or how the dispatch logic is built, not just relocating existing units; that is
-future work, not a rule to bend today.
-
-See `docs/superpowers/plans/2026-08-21-file-size-split.md` for the audited candidate list,
-the split-tests-first / split-impl-second staging, and the per-file status.
-
-Not enforced by a gate yet — that plan proposes landing it as a `Step` in `xtask/src/gate.rs`
-that fails only on regressions and new files, silent on today's existing files until each
-clears its own split.
+Not enforced by a gate yet — the plan records the exact legacy baseline a future
+`xtask gate` step must hold without hiding regressions in new or newly split files.
 
 # Release notes
 

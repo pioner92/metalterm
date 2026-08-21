@@ -1,0 +1,513 @@
+#![cfg(test)]
+
+use super::*;
+
+/// C2: the staleness measure must be able to say "stale", or it gates nothing.
+///
+/// The instrument's own positive control. A measure that always answers "fine" is
+/// indistinguishable from a codebase with no defect, which is the failure this plan
+/// keeps meeting — a reader returning `Default`, a probe skipping without a device, a
+/// corpus that cannot go red. So this drives the buffer into the stale state on
+/// purpose, checks it is reported, and checks a rebuild clears it.
+#[test]
+fn the_row_buffer_reports_itself_stale_when_dock_ownership_moves_under_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    eprintln!("mt-gpu: staleness probe running for real");
+
+    session.term_mut().advance(
+        b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]7784;buf;7;echo hi\x07echo hi",
+        0,
+    );
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+    let built = renderer.row_info_rebuilds_for_test();
+    assert!(
+        renderer.dock_is_input(),
+        "the reported buffer should have made the dock the input surface"
+    );
+    assert!(!renderer.rows_are_stale(), "freshly built rows cannot be stale");
+
+    // `7784;off` retires the report, so the dock stops owning input — and nothing has
+    // rebuilt the rows, which is exactly the window af4e1af lived in.
+    renderer
+        .session
+        .as_mut()
+        .expect("no session")
+        .term_mut()
+        .advance(b"\x1b]7784;off\x07", 0);
+    assert!(
+        !renderer.dock_is_input(),
+        "retiring the report should have taken input away from the dock"
+    );
+    assert!(
+        renderer.rows_are_stale(),
+        "ownership moved under the row buffer and the measure did not notice — it \
+         cannot gate anything it cannot detect"
+    );
+
+    renderer.refresh_row_infos();
+    assert!(!renderer.rows_are_stale(), "a rebuild must clear it");
+    assert_eq!(
+        renderer.row_info_rebuilds_for_test(),
+        built + 1,
+        "one rebuild, counted"
+    );
+}
+
+/// `pin_input_card` must hide the live row's grid glyphs, not reposition them —
+/// `draw_input_dock` is what draws the chrome copy now. Drives a real `Renderer` +
+/// `Session` (the crate's own convention: `Session` has no mock mode), but advances the
+/// `Term` directly rather than through the real pty — deterministic, and consistent
+/// with how `mt-core`'s own OSC 133 tests work, instead of depending on the test
+/// environment's default shell emitting semantic markers.
+#[test]
+fn pin_input_card_hides_the_live_row_instead_of_moving_it() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+        eprintln!("no shell; skipping");
+        return;
+    };
+    // The reported buffer is what makes the dock the input surface, so it is what
+    // makes hiding the shell's own echo of it correct.
+    session.term_mut().advance(
+        b"\x1b]133;A\x07\xe2\x9d\xaf \x1b]7784;buf;7;echo hi\x07echo hi",
+        0,
+    );
+    renderer.session = Some(session);
+    renderer.refresh_row_infos();
+
+    let session = renderer.session.as_ref().expect("no session");
+    let (first, last) =
+        live_prompt_rows(session, session.semantic_phase()).expect("no live prompt found");
+    for row in first..=last {
+        assert_eq!(
+            renderer.rows[usize::from(row)].packed & row_flags::FOLD_ALPHA_MASK,
+            0,
+            "row {row} of the live prompt still draws its grid glyphs"
+        );
+    }
+}
+
+/// The rows the shell's own echo occupies are pinned into the row buffer, and a
+/// completion list moves them behind every trigger `poll_session` used to watch: ZLE
+/// prints its candidates, the screen scrolls, and it redraws the editor some rows
+/// higher — no semantic marker, no committed block, and scrollback has already turned
+/// sparse anchoring off. The stale index then hid a candidate row while the shell's
+/// redrawn input drew into the feed above the list, mirroring every keystroke until
+/// the next command.
+///
+/// Drives a real zsh, because this is about what ZLE does to the screen: the whole
+/// defect is that the terminal's own model never sees an event.
+#[test]
+fn a_completion_list_that_scrolls_repins_the_hidden_input_row() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| std::path::Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+
+    let mut now = 0.0;
+    // Polls until the shell has done what the step is waiting for, rather than for a
+    // fixed time: the same wall clock covers a warm and a cold `compinit`.
+    let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+        for _ in 0..500 {
+            *now += 0.01;
+            renderer.poll_session(*now);
+            if until(renderer) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    let live = |renderer: &Renderer| {
+        let session = renderer.session.as_ref()?;
+        live_prompt_rows(session, session.semantic_phase())
+    };
+    let buffer = |renderer: &Renderer| {
+        renderer
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+            .map_or(String::new(), |line| line.text().to_string())
+    };
+
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        live(renderer).is_some()
+    }) {
+        eprintln!("the shell never reported a prompt; skipping");
+        return;
+    }
+    // `git` alone fills the screen, so the candidate list has to scroll it.
+    renderer.send_input(b"git\r", now, false);
+    settle(&mut renderer, &mut now, &|renderer| {
+        live(renderer).is_some_and(|(_, last)| last + 1 == renderer.layout.rows)
+    });
+    renderer.send_input(b"git st", now, false);
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        buffer(renderer) == "git st"
+    }) {
+        eprintln!("the shell never reported the typed prefix; skipping");
+        return;
+    }
+    let Some(before) = live(&renderer) else {
+        eprintln!("no live prompt to move; skipping");
+        return;
+    };
+
+    renderer.send_input(b"\t", now, false);
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        live(renderer).is_some_and(|span| span != before)
+    }) {
+        eprintln!("Tab produced no scrolling candidate list here; skipping");
+        return;
+    }
+
+    // Backspace with the list open. The dock owns this deletion and draws its own
+    // decay inside the card; the grid must draw none, because the character the shell
+    // erased is under the dock and never had a glyph on screen.
+    //
+    // A deletion is stamped with the row it happened on, and ZLE rewrites the editor
+    // and then scrolls the screen inside the same batch — so before `Screen` learned to
+    // carry pending deletions through a scroll, this landed a burst of fragments some
+    // rows above the dock, over the candidate list, on every keystroke until the list
+    // closed. Asserted on where the particles *are*, which is what the report was.
+    // Backspace with the list open. Whatever ZLE does with the key — here it leaves
+    // menu selection and the buffer keeps every character — the *grid* must animate
+    // nothing: the shell's echo of the line is hidden under the dock, and the list
+    // rows it reflows are a redraw, not something the user deleted.
+    //
+    // Before this was fixed, exactly this sequence put **11 fragments 119 px above
+    // the card**, over the candidate list, and did it again on every keystroke. Two
+    // separate causes: a deletion still carrying the row it was recorded on before
+    // the list scrolled the screen, and a permit — one per physical Backspace —
+    // being spent by a list row that outlived the row filter.
+    //
+    // That the dock still animates its own deletions is checked by
+    // `a_backspace_at_the_prompt_decays_inside_the_card`, which is the scenario where
+    // a character really does leave the buffer.
+    let (card_top, _) = renderer.layout.card_band();
+    renderer.decay.clear();
+    let before_buffer = buffer(&renderer);
+    renderer.send_input(b"\x7f", now, true);
+    for _ in 0..120 {
+        now += 0.01;
+        renderer.poll_session(now);
+        renderer.prepare_frame_unpaced(now, 0.01);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let stray: Vec<f64> = renderer
+        .decay
+        .particles()
+        .iter()
+        .map(|particle| f64::from(particle.origin[1]))
+        .filter(|&y| y < card_top)
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "{} decay fragments spawned above the input card (card top {card_top:.0} px, \
+         first at y {:.0}) after Backspace took the buffer from {before_buffer:?} to \
+         {:?}: the grid is animating a deletion the dock owns",
+        stray.len(),
+        stray[0],
+        buffer(&renderer)
+    );
+
+    let (first, last) = live(&renderer).expect("the live prompt went away");
+    let hidden: Vec<u16> = (0..renderer.layout.rows)
+        .filter(|&row| renderer.row_is_hidden(row))
+        .collect();
+    assert_eq!(
+        hidden,
+        (first..=last).collect::<Vec<_>>(),
+        "the row buffer still hides the input's old rows: the redrawn input draws \
+         over the feed and a candidate row went blank"
+    );
+}
+
+/// The shell's own `clear` erases the screen and leaves history alone, so the prompt
+/// and everything after it re-use lines the terminal has already reached — the
+/// high-water line does not move for a whole screenful. The bottom anchor still gives
+/// up a row for each row that arrives, so the feed genuinely lifts, and §2's animation
+/// has to cover that or the rows already on screen step up with nothing in between.
+/// ⌘K hid this by dropping the history, which put the high-water line back in play.
+/// §7.1's burst governor is latched for the batch it measured, not eased back toward
+/// 1.0 underneath the animation it is governing.
+///
+/// Every entrance that scales by it divides by it —
+/// `alpha = (age − col·step·reveal) / (d·reveal)` — so a reveal that grows while `age`
+/// grows drags the cell's own delay along with it. The recovery this replaced moved at
+/// up to 3.42 per second against age's 1: enough to run a cell's alpha backwards,
+/// which reads as a flicker rather than as compression.
+///
+/// The golden test that checks the sweep holds the reveal fixed across its sweep, so
+/// it cannot see this; the value has to be watched across frames instead.
+#[test]
+fn the_burst_governor_holds_its_value_between_batches() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_clock(0.0);
+
+    // What a screen-filling batch leaves behind: the clamp's floor.
+    renderer.reveal_scale = 0.24;
+    let mut now = 0.0;
+    for _ in 0..60 {
+        now += 1.0 / 60.0;
+        renderer.prepare_frame_unpaced(now, 1.0 / 60.0);
+    }
+    assert!(
+        (renderer.reveal_scale - 0.24).abs() < 1e-6,
+        "the governor drifted to {} over a second of frames with no new batch",
+        renderer.reveal_scale
+    );
+}
+
+/// The other side of the ledger: Backspace at a plain prompt still comes apart, and
+/// it comes apart **in the card**.
+///
+/// `poll_session` refuses a permit to every grid deletion while the dock is the input
+/// surface, which is deliberately broader than the row filter it replaced — broad
+/// enough that a later change could take the dock's own effect with it and leave the
+/// completion-list test above perfectly green, since "no fragments above the card" is
+/// satisfied by a build that spawns none anywhere. This is the test that would fail.
+#[test]
+fn a_backspace_at_the_prompt_decays_inside_the_card() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| std::path::Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    renderer.motion_enabled = true;
+    renderer.motion.scale = 1.0;
+
+    let mut now = 0.0;
+    // Frames, not just pumps: the dock's burst is spawned by the chrome pass, so a
+    // driver that only pumps sees the grid's and never the dock's.
+    let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+        for _ in 0..300 {
+            *now += 0.01;
+            renderer.poll_session(*now);
+            renderer.prepare_frame_unpaced(*now, 0.01);
+            if until(renderer) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    let buffer = |renderer: &Renderer| {
+        renderer
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+            .map_or(String::new(), |line| line.text().to_string())
+    };
+
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        renderer.dock_is_input()
+    }) {
+        eprintln!("the shell never reported a prompt; skipping");
+        return;
+    }
+    renderer.send_input(b"abc", now, false);
+    if !settle(&mut renderer, &mut now, &|renderer| buffer(renderer) == "abc") {
+        eprintln!("the shell never reported the typed line; skipping");
+        return;
+    }
+
+    let (card_top, card_height) = renderer.layout.card_band();
+    renderer.decay.clear();
+    renderer.send_input(b"\x7f", now, true);
+    assert!(
+        settle(&mut renderer, &mut now, &|renderer| {
+            !renderer.decay.particles().is_empty()
+        }),
+        "Backspace took the line from {:?} to {:?} and nothing came apart",
+        "abc",
+        buffer(&renderer)
+    );
+    let ys: Vec<f64> = renderer
+        .decay
+        .particles()
+        .iter()
+        .map(|particle| f64::from(particle.origin[1]))
+        .collect();
+    assert!(
+        ys.iter().all(|&y| y >= card_top && y <= card_top + card_height),
+        "{} fragments spawned outside the card band ({card_top:.0}..{:.0} px); the \
+         first is at y {:.0}",
+        ys.len(),
+        card_top + card_height,
+        ys[0]
+    );
+}
+
+#[test]
+fn output_after_a_shell_clear_still_animates_the_feed_lift() {
+    if std::env::var_os("SHELL")
+        .as_deref()
+        .and_then(|shell| std::path::Path::new(shell).file_name())
+        != Some(std::ffi::OsStr::new("zsh"))
+    {
+        return;
+    }
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    let mut now = 0.0;
+    // Real frames, not just pumps: §2's lift is armed once per frame, from how far the
+    // content moved since the last one, because output is not the only thing that
+    // displaces the buffer. A driver that only pumps never arms it.
+    let settle = |renderer: &mut Renderer, now: &mut f64, until: &dyn Fn(&Renderer) -> bool| {
+        for _ in 0..400 {
+            *now += 0.01;
+            renderer.poll_session(*now);
+            renderer.prepare_frame_unpaced(*now, 0.01);
+            if until(renderer) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    };
+    let content_rows = |renderer: &Renderer| {
+        renderer
+            .session
+            .as_ref()
+            .map_or(0, |session| session.content_rows())
+    };
+    let high_line = |renderer: &Renderer| {
+        renderer
+            .session
+            .as_ref()
+            .map_or(0, |session| session.high_line())
+    };
+
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        content_rows(renderer) > 0
+    }) {
+        eprintln!("the shell never reached a prompt; skipping");
+        return;
+    }
+    renderer.send_input(b"seq 1 200\r", now, false);
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        renderer.scrollback_lines() > 20.0
+    }) {
+        eprintln!("the shell produced no scrollback in time; skipping");
+        return;
+    }
+    renderer.send_input(b"clear\r", now, false);
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        content_rows(renderer) == 1
+    }) {
+        eprintln!("`clear` did not leave a one-line screen; skipping");
+        return;
+    }
+
+    // The frame path is what normally retires a feed; there are no frames here, so
+    // finish it by hand and the reading below is this command's own lift.
+    renderer.scroll.advance(10.0);
+    assert_eq!(
+        renderer.scroll.feed_offset(),
+        0.0,
+        "the feed did not settle"
+    );
+    let gap_before = renderer.feed_anchor_shift();
+    let high_before = high_line(&renderer);
+
+    renderer.send_input(b"echo one\r", now, false);
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        content_rows(renderer) > 1
+    }) {
+        eprintln!("the shell printed nothing in time; skipping");
+        return;
+    }
+    assert_eq!(
+        high_line(&renderer),
+        high_before,
+        "the setup no longer re-uses lines below the high-water mark, so this test \
+         is not exercising what it is about"
+    );
+    // Deliberately not asserted on the anchor giving rows up. It used to be the only
+    // thing that moved the feed here, and the assertion stood in for the lift — but
+    // the anchor is now bounded by the history behind it, so after a `clear` over a
+    // real scrollback there is no gap to give up and the displacement comes from the
+    // lines themselves. What has to hold either way is the last line: the feed moved,
+    // and something animated it.
+    let _ = gap_before;
+    assert!(
+        renderer.scroll.feed_offset() > 0.0,
+        "the feed moved with no animation under it: the rows already on screen stepped"
+    );
+}
+

@@ -1,0 +1,822 @@
+use super::*;
+
+impl Renderer {
+    /// The Metal device and queue this terminal draws with.
+    pub fn gpu(&self) -> &crate::gpu::Gpu {
+        &self.ctx.gpu
+    }
+
+    /// The shared context, for opening another terminal against it.
+    pub fn context(&self) -> &Rc<GpuContext> {
+        &self.ctx
+    }
+
+    /// The glyph atlas. Borrowed rather than owned: other terminals draw from it too.
+    pub fn atlas(&self) -> std::cell::Ref<'_, Atlas> {
+        self.atlas_handle.atlas.borrow()
+    }
+
+    pub(super) fn atlas_mut(&self) -> std::cell::RefMut<'_, Atlas> {
+        self.atlas_handle.atlas.borrow_mut()
+    }
+
+    pub fn gpu_timing_available(&self) -> bool {
+        self.timers.iter().any(GpuTimer::is_available)
+    }
+
+    pub fn layout(&self) -> &GridLayout {
+        &self.layout
+    }
+
+    /// Grid state at the renderer/session boundary.
+    ///
+    /// The AppKit resize E2E suite reads this after every window geometry change.  A
+    /// `GridLayout` changing is only half of a resize: the PTY-backed model must have
+    /// consumed the same `(cols, rows)`, and alternate-screen programs must remain on
+    /// their own canvas while that happens. Keeping the observation here avoids giving
+    /// the window layer access to the session itself.
+    pub fn resize_state(&self) -> ResizeState {
+        ResizeState {
+            grid: (self.layout.cols, self.layout.rows),
+            session_grid: self.session.as_ref().map(|session| (session.cols(), session.rows())),
+            alternate: self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_alternate_screen()),
+            scrollback: self.session.as_ref().map_or(0, Session::scrollback_len),
+            view_offset: self.session.as_ref().map_or(0, Session::view_offset),
+            cursor: self.session.as_ref().map(Session::cursor),
+        }
+    }
+
+    /// Fractional scroll state used by the AppKit resize E2E.
+    ///
+    /// The pair deliberately observes both halves of the visual contract: the animator
+    /// says how far the gesture travelled, while `content_origin` says how far the
+    /// picture travelled. A broken scroll can advance the first while leaving the second
+    /// stationary and merely clipping rows at the viewport edge.
+    #[doc(hidden)]
+    pub fn scroll_probe_for_test(&self) -> (f64, f64, f64) {
+        let dead_zone = self.anchor_gap().0;
+        (
+            self.scroll.visible_position(dead_zone),
+            self.content_origin(),
+            f64::from(self.feed_anchor_shift()),
+        )
+    }
+
+    /// Takes the layout the rewrap moved away from and starts the settle.
+    ///
+    /// **Not armed during a drag.** A drag rewraps at every column count, so the stamp
+    /// would reset twenty times a second and the grid would sit at the animation's start
+    /// — offset and dim — for as long as the mouse was down, snapping into place only on
+    /// release. The effect wants a discrete resize: mouse-up, an interface-zoom step, a
+    /// font-size change, the window's zoom button.
+    pub(super) fn arm_settle(&mut self, live_resizing: bool) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let alternate = session.is_alternate_screen();
+        let settle = session.take_settle();
+        if live_resizing || !self.motion_enabled || alternate {
+            // Under Reduce Motion the grid is simply in its new shape.
+            // The table is still drained, or the next discrete resize would animate
+            // against a layout from several resizes ago.
+            return;
+        }
+        let Some(settle) = settle else { return };
+        self.settle = settle;
+        self.settle_start = Some(self.clock.now());
+        self.pacer.note_animation(self.clock.now(), SETTLE_SECONDS);
+        // The row buffer is what carries `prev_y`, and it is built from state that only
+        // now says a settle is running — so it has to be rebuilt here rather than left
+        // for whatever would have rebuilt it later in the frame.
+        self.refresh_row_infos();
+        self.slot_dirty.mark_row_info();
+    }
+
+    /// Recomputes the grid for a new drawable size.
+    pub fn resize(&mut self, width_px: f64, height_px: f64, scale: f64) {
+        // A window dragged to a display with a different backing scale needs glyphs
+        // rasterized for that scale. The context keys its atlases on scale, so this is
+        // a lookup that usually finds an existing one rather than a rebuild.
+        let font_size = self.atlas().font().size();
+        if (self.atlas().font().scale() - scale).abs() > f64::EPSILON {
+            match self.ctx.atlas(&self.font_family.clone(), font_size, scale) {
+                Ok(handle) => {
+                    self.text.set_atlas_texture(handle.texture.clone());
+                    self.text.set_colour_texture(handle.colour());
+                    self.atlas_handle = handle;
+                    self.text.reset_glyph_tables();
+                    self.needs_warm = true;
+                    self.scramble_built_for = None;
+                    self.decay.clear();
+                    self.input_decay.clear();
+                    self.input_typed.clear();
+                    self.mark_dirty();
+                }
+                Err(error) => {
+                    eprintln!("mt-gpu: could not rebuild font for {scale}x scale: {error}")
+                }
+            }
+        }
+        let chrome = self.chrome_wanted();
+        let layout = GridLayout::session(&self.atlas(), width_px, height_px, chrome, self.ui_zoom);
+        if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
+            || layout.viewport != self.layout.viewport
+        {
+            write_column_buckets(&layout, &mut self.column_buckets);
+            self.layout = layout;
+            self.mark_dirty();
+            self.chrome_dirty = true;
+            // The selection is *not* dropped here any more. The anchors are absolute
+            // lines, so what happens to them is decided by the rewrap itself — in
+            // `resize_session`, which is where the rewrap actually is. Dropping them here
+            // also missed two of the three ways to rewrap: `⌘±` and the interface scale
+            // both resize the session without ever reaching this function.
+        }
+        self.flush_pty_resize();
+    }
+
+    /// Reshapes the session, and decides what the rewrap leaves the selection pointing at.
+    ///
+    /// Every rewrap in the app goes through here — the window drag, `⌘±`, the interface
+    /// scale, and the chrome flip a full-screen program causes — because a rewrap
+    /// renumbers absolute lines and the anchors are absolute lines. There were four call
+    /// sites and only one of them dropped the selection, which is why a font-size change
+    /// used to leave the wash on text nobody had chosen.
+    ///
+    /// [`selection_after_reflow`] owns the decision and is tested on its own.
+    pub(super) fn resize_session(&mut self, size: WinSize, bounded: bool, notify_child: bool) {
+        let cell_px = (self.layout.cell_w as u16, self.layout.cell_h as u16);
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let describe = |session: &Session| ReflowBase {
+            top_line: session.line_at_row(0),
+            cols: session.cols(),
+            rows: session.rows(),
+            alternate: session.is_alternate_screen(),
+            // `line_at_row(0) + view_offset` is live row 0 whatever the view is doing, and
+            // `feed_used_rows` is the live rows that hold anything — `O(1)`, the same
+            // counter the feed anchor reads. History is above the live screen by
+            // definition, so this is the last content line of the whole buffer.
+            content_end: session.line_at_row(0)
+                + session.view_offset() as u64
+                + u64::from(feed_used_rows(session).saturating_sub(1)),
+        };
+        let before = describe(session);
+        // The cell metrics travel with every reshape, which is what makes `CSI 16 t` and
+        // the pixel half of `CSI 14 t` / `?2048` answer real state: this is the only
+        // function that runs for a window drag, a font-size change, the interface scale
+        // *and* the chrome flip, so nothing can move the cell size without passing here.
+        // Two stores; not a per-frame path.
+        session.set_cell_size(cell_px.0, cell_px.1);
+        session.resize_model(size, bounded);
+        if notify_child {
+            session.notify_resize(size);
+            // `?2048`: the child asked to be told in band as well as by `SIGWINCH`, which
+            // carries no pixel geometry. Sent on the same edge the signal is — mouse-up
+            // for a primary drag, every grid for an alternate-screen TUI — so a program
+            // never sees a report for a size the pty does not have. `None` while no
+            // program has asked is the overwhelmingly common case and nothing goes out
+            // then: a shell at a prompt would print the report at the user.
+            let geometry = session.in_band_size();
+            if self.reported_in_band_size != Some(geometry) {
+                let mut out = std::mem::take(&mut self.mouse_scratch);
+                out.clear();
+                if session.in_band_size_report(&mut out) && session.write(&out) {
+                    self.reported_in_band_size = Some(geometry);
+                }
+                self.mouse_scratch = out;
+            }
+        }
+        let after = describe(session);
+        // Claimed here and nowhere else, and before the early return below: it is
+        // drain-once (`Term::take_reflow_map`), so a second reader would move the anchors
+        // by a map of a different rewrap — and a map left parked would outlive the
+        // transition it describes. The search does not compete for it; it is restarted
+        // outright below.
+        let map = session.take_reflow_map();
+        if before == after {
+            return;
+        }
+        // The search caches matches by absolute line, and a rewrap renumbers them. Its own
+        // guard is a column change, which is not enough: a window *drag* rewraps at
+        // unchanged columns, because the mid-drag passes are bounded and the unbounded one
+        // lands on mouse-up with the size it already had. A review reproduced the result —
+        // a settled `n/N` naming lines that no longer hold the query, and ⌘G gliding to
+        // text without it. Restarting is cheap next to being confidently wrong: the sweep
+        // is 283 µs per frame-slice and the panel says so while it runs.
+        self.arm_scan();
+        let kept = self
+            .selection_anchor
+            .zip(self.selection_head)
+            .and_then(|(anchor, head)| {
+                selection_after_reflow(anchor, head, before, after, map.as_ref())
+            });
+        match kept {
+            Some((anchor, head)) => {
+                self.selection_anchor = Some(anchor);
+                self.selection_head = Some(head);
+            }
+            None => {
+                self.selection_anchor = None;
+                self.selection_head = None;
+            }
+        }
+    }
+
+    /// Reshapes the session to the layout when the two have drifted apart.
+    ///
+    /// Called by resize events and by frame rebuilds. Mouse-up also calls it directly:
+    /// the foreground process must receive the final `TIOCSWINSZ` even when no later
+    /// frame or size callback happens to arrive.
+    pub(super) fn flush_pty_resize(&mut self) {
+        let size = self.win_size();
+        // Compared on `(cols, rows)`, not pixels: `setFrameSize:` arrives far more often
+        // than the column count moves, and each change here is an ioctl and a redraw.
+        let stale = self
+            .session
+            .as_ref()
+            .is_some_and(|s| (s.cols(), s.rows()) != (size.cols, size.rows));
+        let live = self.live_resizing;
+        let alternate = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.is_alternate_screen());
+        let reshape = should_resize_pty(live, self.pty_resize_pending, stale);
+        let notify_child =
+            should_notify_child(live, self.pty_resize_pending, stale, alternate);
+        if (reshape || notify_child) && self.session.is_some() {
+            // Mid-drag the history rewrap is bounded to what fills the screen; the
+            // pass on mouse-up takes the rest.
+            self.resize_session(size, live, notify_child);
+            // Keep the final unbounded pass armed until `viewDidEndLiveResize`, no
+            // matter how many intermediate grids AppKit reports. Primary children are
+            // notified there too; an alternate-screen child may already have received
+            // each live grid, but its parked primary still needs this final full reflow.
+            self.pty_resize_pending = live;
+            // The rewrap moved `view_offset` on its own. Before the settle:
+            // `arm_settle` rebuilds the row buffer, and that buffer carries the sub-line
+            // shift this may have changed.
+            self.sync_scroll_to_view();
+            // The rewrap is the settle to animate, not the New line lift — and unlike
+            // the chrome's, this one happens outside the pump entirely.
+            self.rewrapped = true;
+            self.arm_settle(live);
+        }
+
+        // A taller window widens §5's gap, the anchor fills more of it from history, and
+        // the ceiling comes *down* — under a viewport that may already be above it.
+        // `poll_session` clamps too and the app polls every frame, but this must not
+        // depend on the order of two calls the window server drives: left above the
+        // ceiling, `apply_scroll` asks for more history than exists, the model gives what
+        // it has, and the content stops responding to the wheel. Measured: a viewport left
+        // at 13.00 against a ceiling that had fallen to 9.00.
+        let max = self.max_scroll();
+        if self.scroll.position() > max {
+            self.scroll.clamp(max);
+        }
+    }
+
+    /// Starts the animation clock. Called once the first real frame arrives, so the
+    /// epoch is not the process start.
+    pub fn start_clock(&mut self, now: f64) {
+        self.clock = Clock::new(now);
+        self.cursor.set_epoch(now);
+    }
+
+    /// Spawns the shell. Called once the grid has a real size, so the child is told the
+    /// truth in its first `TIOCGWINSZ`.
+    ///
+    /// The first pane of a window has no pane to inherit a directory from; a split does,
+    /// and reaches [`Self::start_session_in`] instead.
+    pub fn start_session(&mut self) {
+        self.start_session_in(None);
+    }
+
+    /// Where a new session actually starts: `shell.working_directory` applied to the
+    /// directory the caller inherited.
+    ///
+    /// - `home` — always `$HOME`, whatever the pane that spawned this one was showing.
+    /// - `same` — the inherited directory, falling back to `$HOME`. **The default, and
+    ///   what the build did before there was a row**: a split opens where the pane it came
+    ///   from was.
+    /// - `repo` — the nearest ancestor of the inherited directory that contains `.git`,
+    ///   falling back to `same` when there is none. A `.git` **file** counts as well as a
+    ///   directory: that is what a worktree and a submodule have, and this repository is
+    ///   itself checked out through worktrees.
+    ///
+    /// An unknown chip reads as the row's own default, `same`.
+    ///
+    /// Read at the spawn rather than applied by `apply_setting`, for the same reason
+    /// `shell.command` is: the field is `Apply::Respawn`, so the answer is only ever needed
+    /// at a fork, and reading it there means a change made in `$EDITOR` reaches the next
+    /// `⌘T` with no reload machinery.
+    pub(crate) fn session_start_dir(
+        &self,
+        inherited: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        let policy = self
+            .settings
+            .borrow()
+            .get(mt_core::Field::ShellWorkingDirectory)
+            .as_text()
+            .unwrap_or_default()
+            .to_string();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if policy == "home" {
+            return home;
+        }
+        let same = inherited.map(std::path::Path::to_path_buf).or(home);
+        if policy != "repo" {
+            return same;
+        }
+        let from = same.clone()?;
+        let mut dir = Some(from.as_path());
+        while let Some(candidate) = dir {
+            if candidate.join(".git").exists() {
+                return Some(candidate.to_path_buf());
+            }
+            dir = candidate.parent();
+        }
+        // No repository above it. `same` rather than `None`: a pane that opens in the
+        // wrong directory is a papercut, and one that opens in `/` because the walk
+        // reached the root is worse than one that opens where you were.
+        same
+    }
+
+    /// As [`Self::start_session`], starting the shell in `cwd`.
+    ///
+    /// This is what makes a split, a tab or a window open where the pane it came from
+    /// was: the splitting pane's own [`Self::session_cwd`], which OSC 7 reported.
+    ///
+    /// `None` — a fresh window with nothing to inherit from, or an inherit that came up
+    /// empty — falls back to `$HOME`, same as every other terminal's new-window default.
+    /// Without that fallback the shell starts in the *app process's* directory, `/` for a
+    /// bundle launched from Finder.
+    ///
+    /// A directory that has since gone is not checked for here on purpose: `Pty::spawn_in`
+    /// already treats a failed `chdir` as non-fatal — the child keeps the app's directory
+    /// and the shell still starts — and a `Path::exists` ahead of the fork would only add
+    /// a race between the two.
+    ///
+    /// Which of the three `shell.working_directory` policies applies is
+    /// [`Self::session_start_dir`]'s answer; this method only hands the result to the
+    /// spawn.
+    pub fn start_session_in(&mut self, cwd: Option<&std::path::Path>) {
+        if self.session.is_some() {
+            return;
+        }
+        let cwd = self.session_start_dir(cwd);
+        match Session::spawn_in(self.win_size(), self.theme, cwd.as_deref()) {
+            Ok(session) => {
+                self.cursor_source_ready = false;
+                // `MT_INPUT` types a command at startup. Bring-up only: it is how the
+                // input → shell → grid → pixels loop gets verified without driving the
+                // GUI. `\n` in the value becomes a newline.
+                if let Ok(script) = std::env::var("MT_INPUT") {
+                    if !session.write(script.replace("\\n", "\r").as_bytes()) {
+                        eprintln!("mt-gpu: MT_INPUT exceeded the session input capacity");
+                    }
+                }
+                self.session = Some(session);
+                self.session_started = Some(std::time::Instant::now());
+                // Started with the session it watches, not in `new`: a terminal whose pty
+                // never came up has no `cwd` to report, and a `close_session` that ended
+                // the watcher would have nothing to restart it from.
+                self.git_watcher
+                    .get_or_insert_with(mt_core::GitStatusWatcher::new);
+                // The file was read in `new`, before there was a child to give half of it
+                // to. Everything that lives in the model has to be handed over now.
+                self.adopt_session_settings();
+                // `MT_SEARCH` arms the find bar at startup, the same bring-up path as
+                // `MT_INPUT`: the highlight is geometry under the glyphs and a recolour
+                // of the matched cells, and neither is reachable from a headless run
+                // otherwise. Matches are re-found as output arrives, so the query can be
+                // set before the text it will match exists.
+                if let Ok(query) = std::env::var("MT_SEARCH") {
+                    self.set_search_query(&query, 0.0);
+                }
+                // The design's substitution allow-list, until there is a config surface for
+                // it. Gating by program name is the spec's other route and is not open to
+                // us: our OSC 133 emits bare `A`/`B`/`C`/`D;status`, so the command record
+                // carries timings and an exit code but no command line.
+                if let Ok(list) = std::env::var("MT_SUBSTITUTE") {
+                    self.allowed = detect::Allowed::from_list(&list);
+                }
+                // `MT_OVERLAY=palette|find` opens a panel at startup, the same bring-up
+                // path as `MT_INPUT`: the overlay is keyboard-driven, and there is
+                // otherwise no way to see one from a headless run. Settings left this
+                // list when it became a window — `MT_SETTINGS_WINDOW=1` opens that.
+                match std::env::var("MT_OVERLAY").as_deref() {
+                    Ok("palette") => self.overlay.toggle(overlay::Kind::Palette),
+                    Ok("find") => self.overlay.toggle(overlay::Kind::Find),
+                    Ok(other) => eprintln!("metalterm: no overlay named `{other}`"),
+                    Err(_) => {}
+                }
+            }
+            Err(e) => {
+                let msg = format!("could not start {}: {e}", shell_name());
+                eprintln!("metalterm: {msg}");
+                self.startup_error = Some(msg);
+            }
+        }
+    }
+
+    /// The directory this pane's shell last reported through OSC 7, for a split to open
+    /// in. `None` before the first report, and from a pane with no session at all.
+    ///
+    /// A borrow rather than a `PathBuf`: the caller turns it into a `Path` and hands it
+    /// straight to [`Self::start_session_in`], so nothing needs to own it.
+    #[must_use]
+    pub fn session_cwd(&self) -> Option<&str> {
+        self.session.as_ref()?.cwd()
+    }
+
+    /// Ends this terminal's session, for a close the user asked for.
+    ///
+    /// Two things this does that letting `Drop` run does not.
+    ///
+    /// It is **reachable**. `Session::drop` needs the `Renderer` to be dropped, which needs
+    /// the view to deallocate, which on the window path never happens: the window is built
+    /// `releasedWhenClosed = false` (`app::make_window`) and Rust holds a `Retained` of it —
+    /// the first window's for the life of the process. A closed window keeps its content
+    /// view, which keeps this renderer, which kept this session: a shell, a pty and an
+    /// undrained reader, per window the user ever closed.
+    ///
+    /// And it does not **stall the close**. `Session::close` moves the SIGHUP→SIGKILL
+    /// escalation onto a detached thread; `Drop` runs the same shutdown synchronously, so
+    /// up to 200 ms of it would land on the main thread inside the very gesture that asked
+    /// for the window to go away.
+    ///
+    /// Nothing else here is reset, and nothing else needs to be. A close is not a restart:
+    /// the caller (`teardown_window_runtime`) has already invalidated the display link and
+    /// stopped the model pump, so no frame follows, and every reader of `session` is
+    /// already `Option`-shaped rather than assuming one is there. The git watcher goes only
+    /// because it is the session's, not the window's — it polls the shell's `cwd`.
+    ///
+    /// Idempotent, and it has to be: a pane can be closed and its window closed after it.
+    /// The second call takes `None` and does nothing at all.
+    pub fn close_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.close();
+        }
+        self.inline_agent_dock = InlineAgentDock::Held;
+        self.inline_agent_executable = None;
+        self.inline_agent_raw_streak = 0;
+        self.inline_agent_confirmed = false;
+        self.session_started = None;
+        // Dropping the watcher drops the `Sender` its thread is parked on, which is the
+        // only thing that ends it (`gitstatus.rs`: `Disconnected` breaks the loop).
+        self.git_watcher = None;
+    }
+
+    pub(super) fn win_size(&self) -> WinSize {
+        WinSize {
+            cols: self.layout.cols,
+            rows: self.layout.rows,
+            width_px: self.layout.viewport[0] as u16,
+            height_px: self.layout.viewport[1] as u16,
+        }
+    }
+
+    /// Sends bytes to the child. Called straight from the key handler, never coalesced
+    /// into the frame loop, which is where the design spends its latency budget.
+    pub fn send_input(&mut self, bytes: &[u8], now: f64, text_deletion: bool) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        // The prediction half of the agent handoff: a learned name gets the dock's rows
+        // before the shell can even start it, so the child is born at its final
+        // geometry. The observation half — which teaches the names — lives in
+        // `poll_session`. Releasing on generic Output instead would be too broad and
+        // make every ordinary command resize. An empty Return starts no child and
+        // captures nothing; an unlearned word is captured but releases nothing.
+        let mut predicted = false;
+        if bytes.iter().any(|byte| matches!(*byte, b'\r' | b'\n')) {
+            let submitted = self.session.as_ref().and_then(|session| {
+                if dock_owns_input(session, session.semantic_phase()) {
+                    submitted_executable(dock_command(session).0).map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            if let Some(executable) = submitted {
+                predicted = agent_is_learned(&executable);
+                self.inline_agent_executable = Some(executable);
+                self.inline_agent_raw_streak = 0;
+                self.inline_agent_confirmed = false;
+                if predicted {
+                    self.inline_agent_dock = InlineAgentDock::Submitted;
+                    self.rewrapped |= self.sync_chrome();
+                }
+            }
+        }
+        let cancelling_submission = self.inline_agent_dock == InlineAgentDock::Submitted
+            && bytes.contains(&b'\x03');
+        if cancelling_submission {
+            self.inline_agent_dock = InlineAgentDock::Held;
+            self.inline_agent_executable = None;
+            self.rewrapped |= self.sync_chrome();
+        }
+        let accepted = self.session.as_ref().is_some_and(|s| s.write(bytes));
+        if !accepted {
+            if predicted {
+                self.inline_agent_dock = InlineAgentDock::Held;
+                self.inline_agent_executable = None;
+                self.rewrapped |= self.sync_chrome();
+            }
+            return false;
+        }
+        if self.focused_block.take().is_some() {
+            self.refresh_row_infos();
+            self.slot_dirty.mark_row_info();
+        }
+        // Typing means you want to see what you are typing. Every terminal snaps back
+        // to the live screen here, and a shell that echoed into a viewport you were not
+        // looking at would be unusable.
+        self.scroll_to_bottom(now);
+        if text_deletion {
+            self.input_decay.arm(now);
+        } else if is_printable_keystroke(bytes) {
+            // The other half of the typed-input rule. A program that draws its own prompt echoes
+            // the character back as output, so the only evidence it was *typed* is this key —
+            // the same evidence the design requires before a removal may come apart.
+            self.input_typed.arm(now);
+        }
+        self.cursor.note_keystroke(now);
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Reports a pointer event to the child, if it asked to see them.
+    ///
+    /// Returns true when the report was sent, which is the caller's signal to leave the
+    /// gesture alone: a program running the mouse owns selection and scrolling too, and
+    /// the terminal doing both would fight it.
+    pub fn report_mouse(
+        &mut self,
+        kind: MouseEvent,
+        button: Button,
+        cell: (u16, u16),
+        modifiers: MouseModifiers,
+        now: f64,
+    ) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let tracking = session.mouse_tracking();
+        if !tracking.wants(kind) {
+            return false;
+        }
+        let mut out = std::mem::take(&mut self.mouse_scratch);
+        out.clear();
+        let sent = mouse::encode(tracking, kind, button, cell.0, cell.1, modifiers, &mut out);
+        let accepted = !sent || session.write(&out);
+        if sent {
+            if accepted {
+                self.pacer.note_input_activity(now);
+            } else {
+                eprintln!("mt-gpu: input queue rejected a mouse report");
+            }
+        }
+        self.mouse_scratch = out;
+        sent
+    }
+
+    /// Whether DECSET 1003 currently requires ordinary pointer-motion events.
+    pub fn tracks_mouse_motion(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.mouse_tracking().wants(MouseEvent::Motion))
+    }
+
+    /// Sends the DECSET 1004 focus edge, if requested and not already acknowledged.
+    pub fn report_focus(&mut self, focused: bool, now: f64) -> bool {
+        let Some(session) = &self.session else {
+            self.reported_focus = None;
+            return false;
+        };
+        let Some(bytes) = session.focus_report(focused) else {
+            self.reported_focus = None;
+            return false;
+        };
+        if self.reported_focus == Some(focused) {
+            return false;
+        }
+        if session.write(bytes) {
+            self.reported_focus = Some(focused);
+            self.pacer.note_activity(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolves the palette to light or dark and tells the child — `R7-02b-01`, the half
+    /// of H13 the model already had and nothing called.
+    ///
+    /// Two things, and they are deliberately not one. **The value is always recorded**, so
+    /// `?996n` answers the palette actually in force rather than the model's default of
+    /// dark; a query is a question the child asked and it must be told the truth whether
+    /// or not it subscribed to reports. **The report only goes out on a real flip**, and
+    /// only to a program that asked with `?2031` — `color_scheme_report` returns `None`
+    /// otherwise, and nothing may go out unasked: a shell sitting at a prompt would print
+    /// the report at the user, which is `focus_report`'s rule one seam over.
+    ///
+    /// The dedup is on the **bit**, not on the theme: twenty-two palettes resolve to two
+    /// answers, and switching between two dark ones is not news to the child. At session
+    /// start the mode is off by construction, so this records the value and emits nothing.
+    /// Returns whether bytes actually went to the child, which is `report_focus`'s
+    /// signature and is what makes the dedup measurable: the recorded bit is set either
+    /// way, so a test that reads it cannot tell a suppressed report from a sent one.
+    pub(super) fn report_color_scheme(&mut self, dark: bool) -> bool {
+        let Some(session) = &mut self.session else {
+            self.reported_color_scheme = None;
+            return false;
+        };
+        session.set_color_scheme(dark);
+        let Some(bytes) = session.color_scheme_report() else {
+            self.reported_color_scheme = None;
+            return false;
+        };
+        if self.reported_color_scheme == Some(dark) {
+            return false;
+        }
+        if session.write(bytes) {
+            self.reported_color_scheme = Some(dark);
+            return true;
+        }
+        false
+    }
+
+    /// Converts wheel lines to cursor keys under DECSET 1007. `None` means the mode did
+    /// not claim the wheel; `Some` says it did and whether all bytes entered the queue.
+    pub fn alternate_scroll(&mut self, up: bool, lines: usize, now: f64) -> Option<bool> {
+        let session = self.session.as_ref()?;
+        let keys = session.alternate_scroll_keys(up)?;
+        let mut out = std::mem::take(&mut self.mouse_scratch);
+        out.clear();
+        out.reserve(keys.len().saturating_mul(lines));
+        for _ in 0..lines {
+            out.extend_from_slice(keys);
+        }
+        let accepted = session.write(&out);
+        if accepted {
+            self.pacer.note_input_activity(now);
+        }
+        self.mouse_scratch = out;
+        Some(accepted)
+    }
+
+    pub fn alternate_scroll_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.alternate_scroll_keys(true).is_some())
+    }
+
+    /// The terminal model's grid cursor. UI that needs the caret's visual position must
+    /// use [`Self::input_method_rect`]: while the dock owns input these coordinates point
+    /// at the hidden shell echo, not at the caret the user can see.
+    pub fn cursor_cell(&self) -> (u16, u16) {
+        self.session.as_ref().map_or((0, 0), Session::cursor)
+    }
+
+    /// The active input caret's rectangle in drawable pixels, with a top-left origin.
+    ///
+    /// AppKit uses this to place the input-source and composition candidate windows. The
+    /// terminal's model cursor is not sufficient: at a prompt its row is hidden and the
+    /// visible caret lives in the custom dock. Returning the model cell was why macOS put
+    /// its language badge beside the first feed row instead of beside the input.
+    pub fn input_method_rect(&self) -> [f64; 4] {
+        let layout = &self.layout;
+        if self.dock_is_input() {
+            if let Some(geometry) = self.dock_geometry {
+                return [
+                    geometry.text_x + geometry.caret_cells * geometry.cell,
+                    geometry.row_top,
+                    geometry.cell,
+                    geometry.row_h,
+                ];
+            }
+
+            // The prompt can become input between the parser pump and the chrome rebuild.
+            // Keep the system UI by the dock for that one frame instead of falling back
+            // to the hidden grid cursor. The next prepared frame supplies exact geometry.
+            return [
+                layout.pad_x,
+                layout.card_row_y(),
+                layout.cell_w,
+                layout.cell_h,
+            ];
+        }
+
+        let (col, live_row) = self.cursor_cell();
+        let view_row = cursor_view_row(f64::from(live_row), self.applied_scroll_lines, layout.rows)
+            // A program can request composition while its live cursor is below a scrolled-back
+            // viewport. AppKit still needs a valid on-screen anchor, so use the bottom row.
+            .unwrap_or_else(|| f64::from(layout.rows.saturating_sub(1)));
+        let row_index = view_row.floor().max(0.0) as usize;
+        let y = self.rows.get(row_index).map_or_else(
+            || layout.row_y(row_index.min(usize::from(u16::MAX)) as u16),
+            |row| f64::from(row.y),
+        );
+        [layout.column_x(col), y, layout.cell_w, layout.cell_h]
+    }
+
+    /// Updates the uncommitted input-method composition shown at the active caret.
+    pub fn set_preedit(&mut self, text: &str, now: f64) {
+        if self.preedit == text {
+            return;
+        }
+        self.preedit.clear();
+        self.preedit.push_str(text);
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
+    }
+
+    /// Whether the child is currently running the mouse.
+    pub fn mouse_tracking_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.mouse_tracking().active())
+    }
+
+    /// Takes a pending OSC 52 clipboard write for the shell to put on the pasteboard.
+    ///
+    /// `clipboard.osc52 = off` drops it here rather than earlier. The request is still
+    /// **taken**, so the pending slot cannot fill up with writes nobody will collect; what
+    /// `off` removes is the answer, and with it every route to `NSPasteboard`.
+    pub fn take_clipboard_request(&mut self) -> Option<String> {
+        let taken = self.session.as_mut()?.take_clipboard_request();
+        if self.clipboard_write { taken } else { None }
+    }
+
+    /// Takes a pending desktop notification (`OSC 9`, `OSC 777`) for the shell to post.
+    ///
+    /// No setting gates this the way `clipboard.osc52` gates a paste: the notification a
+    /// program raises is text the user is already looking at a terminal for, and macOS
+    /// owns the real switch — Notification Centre's own permission, which the user grants
+    /// or refuses per app.
+    pub fn take_notification(&mut self) -> Option<mt_core::Notification> {
+        self.session.as_mut()?.take_notification()
+    }
+
+    /// Whether OSC 52 writes reach the pasteboard, for the test that measures it.
+    #[must_use]
+    pub fn clipboard_write_allowed(&self) -> bool {
+        self.clipboard_write
+    }
+
+    /// `window.close_on_exit`, for the pane deciding what to do about a dead child.
+    #[must_use]
+    pub fn close_on_exit(&self) -> bool {
+        self.close_on_exit
+    }
+
+    /// Takes a ring the shell has not performed yet, and what to do about it.
+    ///
+    /// `None` almost always: this is asked on every pump and a `BEL` is rare. The mode
+    /// comes back with it so `mt-shell` needs no second read, and it is **this** mode —
+    /// the one in force now, not the one in force when the byte arrived.
+    pub fn take_bell(&mut self) -> Option<mt_core::settings::BellMode> {
+        if !std::mem::take(&mut self.bell_pending) {
+            return None;
+        }
+        match self.bell {
+            mt_core::settings::BellMode::Off => None,
+            mode => Some(mode),
+        }
+    }
+
+    /// `window.bell`, for the test that measures the row reaching it.
+    #[must_use]
+    pub fn bell_mode(&self) -> mt_core::settings::BellMode {
+        self.bell
+    }
+
+    /// `window.opacity`, for the view that owns the `NSWindow` and its layer.
+    #[must_use]
+    pub fn window_opacity(&self) -> f64 {
+        self.window_opacity
+    }
+
+    /// The clear colour as the drawable actually takes it: sRGB linearised, and
+    /// **premultiplied** by [`Self::window_opacity`], which is what a `CAMetalLayer`
+    /// composites with. Split out of `encode_frame` so a test can read the number without
+    /// a drawable.
+    #[must_use]
+    pub fn clear_color_rgba(&self) -> [f64; 4] {
+        let bg = self.clear_srgb;
+        let a = self.window_opacity;
+        [
+            srgb_to_linear(bg[0]) * a,
+            srgb_to_linear(bg[1]) * a,
+            srgb_to_linear(bg[2]) * a,
+            a,
+        ]
+    }
+
+}

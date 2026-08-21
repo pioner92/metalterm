@@ -1,0 +1,264 @@
+#![cfg(test)]
+
+use super::*;
+
+/// `⌘]` and `⌘[` cycle rather than stopping at the ends, which is what makes two
+/// panes reachable from each other with one chord.
+#[test]
+fn pane_navigation_wraps_in_both_directions() {
+    assert_eq!(neighbour_pane(3, 0, 1), Some(1));
+    assert_eq!(neighbour_pane(3, 2, 1), Some(0));
+    assert_eq!(neighbour_pane(3, 0, -1), Some(2));
+    assert_eq!(neighbour_pane(2, 1, 1), Some(0));
+    assert_eq!(
+        neighbour_pane(1, 0, 1),
+        None,
+        "an unsplit window has nowhere to go"
+    );
+    assert_eq!(neighbour_pane(3, 5, 1), None);
+}
+
+/// One `⌘D`: two panes side by side in an 800×600 window, with the divider AppKit
+/// draws between them. The fractional widths are what `adjustSubviews` really leaves.
+fn side_by_side() -> Vec<PaneRect> {
+    vec![[0.0, 0.0, 399.5, 600.0], [400.5, 0.0, 399.5, 600.0]]
+}
+
+/// The chord itself. `⌥←` alone must stay with the shell — it is `ESC b`, readline's
+/// word motion — and bare `⌘←` is macOS's beginning-of-line.
+#[test]
+fn only_command_option_arrows_move_the_focus() {
+    let cmd_option = Modifiers {
+        command: true,
+        option: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        focus_direction(vk::LEFT, cmd_option),
+        Some(FocusDirection::Left)
+    );
+    assert_eq!(
+        focus_direction(vk::DOWN, cmd_option),
+        Some(FocusDirection::Down)
+    );
+    let option_only = Modifiers {
+        option: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        focus_direction(vk::LEFT, option_only),
+        None,
+        "⌥← is the shell's word motion"
+    );
+    let command_only = Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        focus_direction(vk::LEFT, command_only),
+        None,
+        "⌘← is beginning-of-line"
+    );
+    assert_eq!(focus_direction(vk::RETURN, cmd_option), None);
+}
+
+/// The pair a single split makes, in both directions.
+#[test]
+fn an_arrow_crosses_the_divider_to_the_pane_beside_it() {
+    let panes = side_by_side();
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
+    assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Left), Some(0));
+}
+
+/// No wrap-around: an arrow at the edge of the window does nothing, which is what
+/// every tiling terminal does. `⌘[`/`⌘]` are what cycle.
+#[test]
+fn an_arrow_at_the_edge_of_the_window_finds_nothing() {
+    let panes = side_by_side();
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Left), None);
+    assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Right), None);
+    assert_eq!(
+        pane_in_direction(&[[0.0, 0.0, 800.0, 600.0]], 0, FocusDirection::Right),
+        None,
+        "an unsplit window has nowhere to go"
+    );
+    assert_eq!(
+        pane_in_direction(&panes, 7, FocusDirection::Left),
+        None,
+        "a focused index that is not in the list"
+    );
+}
+
+/// Splits are vertical-only today, so up and down have nothing to find. A clean
+/// no-op rather than a panic or a jump sideways is the whole requirement.
+#[test]
+fn vertical_splits_have_no_pane_above_or_below() {
+    let panes = side_by_side();
+    for index in 0..panes.len() {
+        assert_eq!(pane_in_direction(&panes, index, FocusDirection::Up), None);
+        assert_eq!(pane_in_direction(&panes, index, FocusDirection::Down), None);
+    }
+}
+
+/// Nearest edge first. The far pane shares the whole of the focused pane's height and
+/// still loses to the near one, or an arrow would skip the pane it is pointing at.
+#[test]
+fn the_nearer_pane_wins_even_when_a_farther_one_overlaps_more() {
+    let panes = vec![
+        [0.0, 0.0, 300.0, 200.0],
+        // Ten points away, sharing only the top 50 of the focused pane.
+        [310.0, 150.0, 100.0, 200.0],
+        // A hundred away, sharing all 200.
+        [400.0, 0.0, 100.0, 200.0],
+    ];
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
+}
+
+/// Two panes stacked beyond one divider: the edges are equidistant, so the tie goes to
+/// the one sharing most of the perpendicular axis — the pane the caret is beside.
+#[test]
+fn equidistant_panes_go_to_the_one_the_caret_is_beside() {
+    let panes = vec![
+        [0.0, 0.0, 300.0, 400.0],
+        // The upper quarter.
+        [301.0, 300.0, 200.0, 100.0],
+        // The lower three quarters, which is what the caret is next to.
+        [301.0, 0.0, 200.0, 300.0],
+    ];
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(2));
+    // And from either of them, back to the one wide pane.
+    assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Left), Some(0));
+    assert_eq!(pane_in_direction(&panes, 2, FocusDirection::Left), Some(0));
+    // Up and down work between the two that are actually stacked.
+    assert_eq!(pane_in_direction(&panes, 2, FocusDirection::Up), Some(1));
+    assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Down), Some(2));
+}
+
+/// A pane offset diagonally shares no edge with the focused one. Moving to it would
+/// send the keyboard somewhere the arrow was not pointing.
+#[test]
+fn a_pane_touching_only_at_a_corner_is_not_a_neighbour() {
+    let panes = vec![[0.0, 0.0, 300.0, 200.0], [301.0, 200.0, 300.0, 200.0]];
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), None);
+}
+
+#[test]
+fn only_the_top_titlebar_band_starts_a_window_drag() {
+    // Derived from the constant rather than restated: this asserts *where the band
+    // ends*, which is a relationship, and the number that expresses it changes every
+    // time the design of the titlebar does.
+    let height = 772.0;
+    let top_of_band = height - TITLEBAR_POINTS;
+    assert!(!titlebar_contains_y(height, top_of_band - 0.1));
+    assert!(titlebar_contains_y(height, top_of_band));
+    assert!(titlebar_contains_y(height, height));
+    assert!(!titlebar_contains_y(height, height + 0.1));
+}
+
+#[test]
+fn shift_page_up_and_down_are_the_terminals_own_chord() {
+    let mods = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        scroll_history_key(vk::PAGE_UP, mods),
+        Some(ScrollHistoryKey::PageUp)
+    );
+    assert_eq!(
+        scroll_history_key(vk::PAGE_DOWN, mods),
+        Some(ScrollHistoryKey::PageDown)
+    );
+}
+
+/// `less`, `vim` and `htop` page themselves with a bare PageUp/PageDown, so the
+/// unshifted chord must not be claimed here — it has to reach `encode_with_cursor_mode`
+/// and, from there, the child.
+#[test]
+fn plain_page_up_and_down_are_left_for_the_child() {
+    assert_eq!(scroll_history_key(vk::PAGE_UP, Modifiers::default()), None);
+    assert_eq!(
+        scroll_history_key(vk::PAGE_DOWN, Modifiers::default()),
+        None
+    );
+}
+
+#[test]
+fn command_home_and_end_jump_to_an_edge() {
+    let mods = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        scroll_history_key(vk::HOME, mods),
+        Some(ScrollHistoryKey::Top)
+    );
+    assert_eq!(
+        scroll_history_key(vk::END, mods),
+        Some(ScrollHistoryKey::Bottom)
+    );
+}
+
+#[test]
+fn plain_home_and_end_are_left_for_the_child() {
+    assert_eq!(scroll_history_key(vk::HOME, Modifiers::default()), None);
+    assert_eq!(scroll_history_key(vk::END, Modifiers::default()), None);
+}
+
+/// Control belongs to a program's own bindings and Option is Meta — neither turns a
+/// PageUp or a Home into this terminal's scrollback chord, whatever else is held.
+#[test]
+fn control_or_option_is_never_the_terminals_own_chord() {
+    for mods in [
+        Modifiers {
+            shift: true,
+            control: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            shift: true,
+            option: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            command: true,
+            control: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            command: true,
+            option: true,
+            ..Modifiers::default()
+        },
+    ] {
+        assert_eq!(scroll_history_key(vk::PAGE_UP, mods), None);
+        assert_eq!(scroll_history_key(vk::HOME, mods), None);
+    }
+}
+
+/// Shift and Command together are neither chord cleanly — each half already means
+/// something on its own — so the combination is left alone rather than guessed at.
+#[test]
+fn shift_and_command_together_claim_neither_chord() {
+    let mods = Modifiers {
+        shift: true,
+        command: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(scroll_history_key(vk::PAGE_UP, mods), None);
+    assert_eq!(scroll_history_key(vk::HOME, mods), None);
+}
+
+#[test]
+fn a_page_leaves_one_line_in_common_with_the_page_before_it() {
+    assert_eq!(scroll_page_lines(24), 23.0);
+}
+
+/// The floor a real window never reaches — this app's smallest grid is well above
+/// one row — but a test can still construct it, and paging must not divide by zero
+/// or go negative when it does.
+#[test]
+fn a_one_row_grid_still_pages_by_something() {
+    assert_eq!(scroll_page_lines(1), 1.0);
+    assert_eq!(scroll_page_lines(0), 1.0);
+}
