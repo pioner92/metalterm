@@ -66,20 +66,6 @@ impl Renderer {
                 self.pacer.note_content_activity(now);
                 content_changed = true;
             }
-            // `self.flags_mask` can never carry `fx::MORPH` or `fx::FLASH` any more
-            // (`MorphFx`/`FlashFx` are gone), so neither of `animation_duration`'s two
-            // duration branches — the `max_morph_col`/`short_morph` window and the flash
-            // window — can fire from this call. The formulas themselves stay: both are
-            // still real and still exercised directly by their own tests below.
-            let animation = animation_duration(
-                update.animations,
-                self.flags_mask,
-                self.motion_enabled,
-                self.motion,
-            );
-            if animation > 0.0 {
-                self.pacer.note_animation(now, animation);
-            }
             // Only while the row is on, so nothing is queued under `off` (`R9e-05`).
             if update.bell && self.bell != mt_core::settings::BellMode::Off {
                 self.bell_pending = true;

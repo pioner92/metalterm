@@ -8,17 +8,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::inline::{ElementId, InlineObject};
 use crate::pty::{Pty, WinSize};
-use crate::screen::{BatchAnimations, Deletion};
+use crate::screen::Deletion;
 use crate::semantic::{CommandBlock, SemanticPhase};
 use crate::source::{GridSource, RowSemantic, SourceCell};
-use crate::inline::{ElementId, InlineObject};
 use crate::term::Term;
 use crate::theme::{Theme, default_theme};
 
 /// Main-thread budget for one parser pump. A byte cap does not bound work: UTF-8 and
 /// escape-heavy streams can cost very different amounts per byte.
+/// This remains the floor for interactive and shallow-queue work.
 const PARSE_BUDGET: Duration = Duration::from_millis(2);
+
+/// Backlogged pumps may use more of an 8.3 ms frame, but still leave time to draw.
+const PARSE_BUDGET_MAX: Duration = Duration::from_millis(6);
 
 /// Read buffer. Large enough that a flood costs few syscalls.
 const READ_CHUNK: usize = 64 * 1024;
@@ -31,6 +35,21 @@ const PARSE_CHUNK: usize = 16 * 1024;
 /// until someone noticed. Blocking the reader pushes back through the pty buffer and
 /// then onto the writing process, which is what a terminal is supposed to do.
 const QUEUE_CAP: usize = 8 * 1024 * 1024;
+
+/// Below eight full reads a queue is ordinary burst jitter, not a sustained flood.
+const BACKLOG_FLOOR: usize = READ_CHUNK * 8;
+
+/// Keeps latency at the original 2 ms while scaling a genuine backlog linearly to 6 ms.
+fn parse_budget(queued: usize) -> Duration {
+    if queued <= BACKLOG_FLOOR {
+        return PARSE_BUDGET;
+    }
+    let over = (queued - BACKLOG_FLOOR) as u64;
+    let span = (QUEUE_CAP - BACKLOG_FLOOR) as u64;
+    let extra = PARSE_BUDGET_MAX.as_micros() as u64 - PARSE_BUDGET.as_micros() as u64;
+    let scaled = extra.saturating_mul(over.min(span)) / span;
+    PARSE_BUDGET + Duration::from_micros(scaled)
+}
 
 /// How much *input* may wait for a child that is not reading it.
 ///
@@ -102,15 +121,13 @@ impl ChildExit {
 /// What one `pump` actually did.
 ///
 /// A bare `bool` reported "something arrived" for a title change, a no-op escape
-/// sequence, or a repaint whose animations were revoked — and the renderer answered
-/// every one with 620 ms of scheduled animation, holding the display at full rate for
-/// output that changed nothing visible.
+/// sequence, or a repaint, holding the display at full rate for output that changed
+/// nothing visible.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Update {
     /// Rows changed and need rebuilding.
     pub changed: bool,
-    pub animations: BatchAnimations,
-    /// The update was judged a full repaint and its animations revoked.
+    /// The update was judged a full repaint.
     pub repainted: bool,
     pub title_changed: bool,
     /// Shell semantic state (OSC 133 command boundaries) changed.
@@ -125,7 +142,6 @@ impl Update {
     /// Whether the renderer needs to do anything at all.
     pub fn is_noop(&self) -> bool {
         !self.changed
-            && self.animations.is_empty()
             && !self.title_changed
             && !self.semantic_changed
             && self.committed_blocks.is_empty()
@@ -367,6 +383,9 @@ impl Session {
         let cursor_visible_before = self.term.state.cursor_visible;
         let started = Instant::now();
         let mut parsed = false;
+        // Fixed from the first observed depth. Re-reading as we drain would shrink the
+        // granted budget underneath a full queue and restore the old 2 ms behaviour.
+        let mut budget = PARSE_BUDGET;
         loop {
             self.parse_buf.clear();
             {
@@ -381,6 +400,9 @@ impl Session {
                     self.pending.store(false, Ordering::Release);
                     break;
                 }
+                if !parsed {
+                    budget = parse_budget(q.bytes.len());
+                }
                 let take = q.bytes.len().min(PARSE_CHUNK);
                 self.parse_buf.extend(q.bytes.drain(..take));
                 self.pending.store(!q.bytes.is_empty(), Ordering::Release);
@@ -392,7 +414,7 @@ impl Session {
                 parsed = true;
             }
             self.term.advance(&self.parse_buf, now_ms);
-            if started.elapsed() >= PARSE_BUDGET {
+            if started.elapsed() >= budget {
                 break;
             }
         }
@@ -421,7 +443,6 @@ impl Session {
         self.max_batch_rewrites = self.max_batch_rewrites.max(self.last_batch_rewrites);
         self.batches += 1;
         let repainted = self.term.state.screen.finish_batch();
-        let animations = self.term.state.screen.batch_animations();
         if repainted {
             self.repaints += 1;
         }
@@ -441,7 +462,6 @@ impl Session {
                 || self.term.state.screen.has_dirty_rows()
                 || self.term.cursor() != cursor_before
                 || self.term.state.cursor_visible != cursor_visible_before,
-            animations,
             repainted,
             title_changed,
             semantic_changed,

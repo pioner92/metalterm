@@ -119,38 +119,6 @@ pub struct GlyphEntry {
     pub uv_size: [f32; 2],
 }
 
-/// The morph alphabet, in exactly this order.
-///
-/// The handoff calls this "36 glyphs" in three places and then gives a string of **39**.
-/// Hardcoding 36 as `scrambleCount` would make `hash % count` silently unable to ever
-/// select the last three (`F`, `X`, `Z`), so the count is derived from the string.
-pub const SCRAMBLE_ALPHABET: &str = r"#%&@$*/\|<>[]{}?!=+~^0123456789ABCDEFXZ";
-
-/// Clear texels between strip cells, so sampling a cell edge never reaches its
-/// neighbour.
-const STRIP_GUTTER: u32 = 2;
-
-/// Where the contiguous scramble strip lives in the atlas, and how to index it.
-///
-/// The strip is packed as fixed-size cells in a single run so the shader can pick a
-/// glyph by arithmetic instead of a lookup table — that is what makes glyph morph free
-/// free.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ScrambleStrip {
-    /// Normalized atlas coordinates of the first cell.
-    pub origin: [f32; 2],
-    /// Normalized size of one cell.
-    pub cell_uv: [f32; 2],
-    /// Normalized horizontal stride between cells. Larger than `cell_uv[0]` by the
-    /// gutter, so linear sampling at a cell edge pulls clear texels rather than the
-    /// neighbouring glyph.
-    pub stride: f32,
-    pub count: u32,
-    /// Quad geometry for a strip cell, device pixels relative to the pen origin.
-    pub quad_offset: [f32; 2],
-    pub quad_size: [f32; 2],
-}
-
 /// A region of the atlas texture waiting to be blitted.
 pub struct Upload {
     pub x: u32,
@@ -233,7 +201,6 @@ pub struct Atlas {
     /// Bumped on every reset. `mt-gpu` watches it to know its texture and glyph tables
     /// describe an atlas that no longer exists.
     generation: u32,
-    scramble: ScrambleStrip,
     /// `None` until the first colour glyph is asked for. See [`ColourPage`].
     colour: Option<ColourPage>,
     /// Edge of the colour page when one is opened. Injectable for the same reason
@@ -262,7 +229,6 @@ impl Atlas {
             rasterized: 0,
             pack_failures: 0,
             generation: 0,
-            scramble: ScrambleStrip::default(),
             colour: None,
             colour_size: COLOUR_PAGE_SIZE,
         }
@@ -313,7 +279,6 @@ impl Atlas {
         self.pending.clear();
         self.pack_failures = 0;
         self.rasterized = 0;
-        self.scramble = ScrambleStrip::default();
         // The page is emptied, not dropped: a session that has shown one emoji will show
         // another, and the texture behind it is already allocated. A session that has
         // shown none still holds `None` here and a reset does not change that.
@@ -321,85 +286,6 @@ impl Atlas {
             *page = ColourPage::new(self.colour_size);
         }
         self.generation = self.generation.wrapping_add(1);
-    }
-
-    pub fn scramble(&self) -> ScrambleStrip {
-        self.scramble
-    }
-
-    /// Packs the morph alphabet as a contiguous run of fixed-size cells.
-    ///
-    /// Fixed-size matters: the shader indexes by multiplying the stride, so the cells
-    /// cannot be tightly fitted to each glyph the way ordinary atlas entries are. Each
-    /// scramble glyph is drawn into a full cell box at the same pen offset it would have
-    /// in the grid, so swapping a real glyph for a scramble one does not move the quad.
-    pub fn build_scramble_strip(&mut self, cell_w_px: f64, cell_h_px: f64) -> ScrambleStrip {
-        let chars: Vec<char> = SCRAMBLE_ALPHABET.chars().collect();
-        let cw = cell_w_px.ceil().max(1.0) as u32;
-        let ch = cell_h_px.ceil().max(1.0) as u32;
-        let baseline = (self.grid_set().primary().baseline() * self.grid_set().primary().scale()).round();
-
-        // A wide glyph like '%' fills its whole advance, so cells cannot simply abut:
-        // linear sampling at the shared edge would pull in the neighbour. The gutter is
-        // never sampled, so a bleed reads as transparent instead.
-        let stride = cw + STRIP_GUTTER;
-        let total_w = stride * chars.len() as u32;
-        let Some(slot) = self.packer.insert(total_w, ch) else {
-            self.pack_failures += 1;
-            return ScrambleStrip::default();
-        };
-
-        // One buffer for the whole strip, so it goes up as a single blit.
-        let mut coverage = vec![0u8; (total_w * ch) as usize];
-        for (i, &c) in chars.iter().enumerate() {
-            let Some(glyph) = self.grid_set().primary().glyph(c) else {
-                continue;
-            };
-            let Some(raster) = self.rasterizer.rasterize(self.grid_set().primary(), glyph, 0) else {
-                continue;
-            };
-            // Place the glyph where it would sit in a real cell: pen at x = 0, baseline
-            // at y = baseline.
-            let dx = raster.left;
-            let dy = baseline as i32 + raster.top;
-            for y in 0..raster.height as i32 {
-                let ty = dy + y;
-                if ty < 0 || ty >= ch as i32 {
-                    continue;
-                }
-                for x in 0..raster.width as i32 {
-                    let cell_left = i as i32 * stride as i32;
-                    let tx = cell_left + dx + x;
-                    // Clip to the cell's sampled region, never into the gutter.
-                    if tx < cell_left || tx >= cell_left + cw as i32 {
-                        continue;
-                    }
-                    let src = raster.coverage[(y as u32 * raster.width + x as u32) as usize];
-                    let dst = &mut coverage[(ty as u32 * total_w + tx as u32) as usize];
-                    *dst = (*dst).max(src);
-                }
-            }
-        }
-
-        self.pending.push(Upload {
-            x: slot.x,
-            y: slot.y,
-            width: total_w,
-            height: ch,
-            coverage,
-        });
-
-        let size = self.size as f32;
-        let strip = ScrambleStrip {
-            origin: [slot.x as f32 / size, slot.y as f32 / size],
-            cell_uv: [cw as f32 / size, ch as f32 / size],
-            stride: stride as f32 / size,
-            count: chars.len() as u32,
-            quad_offset: [0.0, -baseline as f32],
-            quad_size: [cw as f32, ch as f32],
-        };
-        self.scramble = strip;
-        strip
     }
 
     /// The face the grid takes its metrics from.
@@ -1038,10 +924,6 @@ mod family_fallback;
 #[path = "atlas/tests/subpixel_question.rs"]
 mod subpixel_question;
 
-#[cfg(test)]
-#[path = "atlas/tests/scramble_tests.rs"]
-mod scramble_tests;
-
 /// Settles W6: is the failure mode this file names at `:206` — *"the atlas is full and
 /// characters are drawing blank"* — reachable by a session, or only by a flood?
 ///
@@ -1079,4 +961,3 @@ mod colour_glyphs;
 #[cfg(test)]
 #[path = "atlas/tests/colour_capacity_question.rs"]
 mod colour_capacity_question;
-

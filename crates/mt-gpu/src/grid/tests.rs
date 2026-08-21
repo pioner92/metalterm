@@ -615,14 +615,8 @@ fn uniform_offsets_match_metal_alignment_rules() {
     use std::mem::offset_of;
     // Must be a multiple of 8: MSL rounds the struct up to its float2 alignment,
     // and a shorter Rust struct would leave the shader reading past the binding.
-    // 144 before the Motion rows, 160 once they landed, 176 with §3's commit fields,
-    // 184 with the echo divider, 192 once §2's New line got the run of rows that
-    // actually arrived, 200 with §9's settle progress, 216 once §4's Keypress reached
-    // the cells a TUI echoes into. Still inside the ≤ 256 byte budget the doc claims,
-    // and still 216 with SGR 5's alpha: it took the padding the struct's `float2`
-    // alignment was already spending. 224 once the alternate screen's right-hand
-    // bleed became a number the layout hands over rather than one the shader infers.
-    assert_eq!(size_of::<Uniforms>(), 224);
+    // Removing the disabled glyph-morph strip cut the upload from 224 to 184 bytes.
+    assert_eq!(size_of::<Uniforms>(), 184);
     assert!(size_of::<Uniforms>() <= 256, "the per-frame upload outgrew its budget");
     assert_eq!(align_of::<Uniforms>(), 8);
     assert_eq!(size_of::<Uniforms>() % 8, 0);
@@ -630,10 +624,6 @@ fn uniform_offsets_match_metal_alignment_rules() {
     // Every float2 must sit on a multiple of 8.
     for (name, off) in [
         ("viewport", offset_of!(Uniforms, viewport)),
-        ("scramble_origin", offset_of!(Uniforms, scramble_origin)),
-        ("scramble_cell", offset_of!(Uniforms, scramble_cell)),
-        ("scramble_offset", offset_of!(Uniforms, scramble_offset)),
-        ("scramble_size", offset_of!(Uniforms, scramble_size)),
         ("commit_from", offset_of!(Uniforms, commit_from)),
     ] {
         assert_eq!(off % 8, 0, "{name} at offset {off} is not float2-aligned");
@@ -643,38 +633,36 @@ fn uniform_offsets_match_metal_alignment_rules() {
     assert_eq!(offset_of!(Uniforms, pad_x), 8);
     assert_eq!(offset_of!(Uniforms, cols), 28);
     assert_eq!(offset_of!(Uniforms, time_ms), 32);
-    assert_eq!(offset_of!(Uniforms, flags_mask), 44);
-    assert_eq!(offset_of!(Uniforms, scramble_stride), 64);
-    assert_eq!(offset_of!(Uniforms, scramble_count), 68);
+    assert_eq!(offset_of!(Uniforms, flags_mask), 40);
     // The Motion rows sit between the semantic block and the decoration rules, in the
     // same order as `cell.metal`'s struct.
-    assert_eq!(offset_of!(Uniforms, new_line_variant), 132);
-    assert_eq!(offset_of!(Uniforms, keypress_variant), 136);
-    assert_eq!(offset_of!(Uniforms, duration_scale), 140);
-    assert_eq!(offset_of!(Uniforms, newest_birth_ms), 144);
+    assert_eq!(offset_of!(Uniforms, new_line_variant), 88);
+    assert_eq!(offset_of!(Uniforms, keypress_variant), 92);
+    assert_eq!(offset_of!(Uniforms, duration_scale), 96);
+    assert_eq!(offset_of!(Uniforms, newest_birth_ms), 100);
     // The decoration rules were appended, so they sit past everything above.
-    assert_eq!(offset_of!(Uniforms, underline_y), 148);
-    assert_eq!(offset_of!(Uniforms, strike_y), 152);
-    assert_eq!(offset_of!(Uniforms, rule_thickness), 156);
+    assert_eq!(offset_of!(Uniforms, underline_y), 104);
+    assert_eq!(offset_of!(Uniforms, strike_y), 108);
+    assert_eq!(offset_of!(Uniforms, rule_thickness), 112);
     // §3's commit fields were appended, so nothing above them moved.
-    assert_eq!(offset_of!(Uniforms, commit_from), 160);
-    assert_eq!(offset_of!(Uniforms, commit_variant), 168);
-    assert_eq!(offset_of!(Uniforms, cell_count), 172);
-    assert_eq!(offset_of!(Uniforms, commit_ms), 176);
-    assert_eq!(offset_of!(Uniforms, new_rows_from), 180);
-    assert_eq!(offset_of!(Uniforms, new_rows_ms), 184);
-    assert_eq!(offset_of!(Uniforms, commit_block), 188);
+    assert_eq!(offset_of!(Uniforms, commit_from), 120);
+    assert_eq!(offset_of!(Uniforms, commit_variant), 128);
+    assert_eq!(offset_of!(Uniforms, cell_count), 132);
+    assert_eq!(offset_of!(Uniforms, commit_ms), 136);
+    assert_eq!(offset_of!(Uniforms, new_rows_from), 140);
+    assert_eq!(offset_of!(Uniforms, new_rows_ms), 144);
+    assert_eq!(offset_of!(Uniforms, commit_block), 148);
     // §4's Keypress pair, appended after the reflow settle for the same reason.
-    assert_eq!(offset_of!(Uniforms, reflow_p), 192);
-    assert_eq!(offset_of!(Uniforms, typed_row), 196);
-    assert_eq!(offset_of!(Uniforms, typed_col_from), 200);
-    assert_eq!(offset_of!(Uniforms, typed_col_to), 204);
-    assert_eq!(offset_of!(Uniforms, typed_ms), 208);
+    assert_eq!(offset_of!(Uniforms, reflow_p), 152);
+    assert_eq!(offset_of!(Uniforms, typed_row), 156);
+    assert_eq!(offset_of!(Uniforms, typed_col_from), 160);
+    assert_eq!(offset_of!(Uniforms, typed_col_to), 164);
+    assert_eq!(offset_of!(Uniforms, typed_ms), 168);
     // SGR 5's ink, appended into the tail padding.
-    assert_eq!(offset_of!(Uniforms, blink_alpha), 212);
+    assert_eq!(offset_of!(Uniforms, blink_alpha), 172);
     // SGR 58's gate, appended after the bleed for the same reason everything above it
     // was appended: nothing the shader already reads moves.
-    assert_eq!(offset_of!(Uniforms, ul_colours), 220);
+    assert_eq!(offset_of!(Uniforms, ul_colours), 180);
     assert!(size_of::<Uniforms>() <= 256, "§4's budget for the per-frame upload");
 }
 

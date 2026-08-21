@@ -96,7 +96,6 @@ impl Renderer {
         self.grid_dirty = false;
     }
 
-    /// Builds the scramble strip for the current cell size, once per size.
     /// Repacks the atlas when it has run out of room.
     ///
     /// A pack failure means some character on screen is drawing blank, and — because
@@ -136,35 +135,14 @@ impl Renderer {
         }
         self.seen_atlas_generation = generation;
         self.text.reset_glyph_tables();
-        self.scramble_built_for = None;
         self.needs_warm = true;
         self.mark_dirty();
     }
 
-    pub(super) fn ensure_scramble_strip(&mut self) {
-        let key = (
-            self.layout.cell_w.ceil() as u32,
-            self.layout.cell_h.ceil() as u32,
-        );
-        if self.scramble_built_for == Some(key) {
-            return;
-        }
-        self.atlas_mut()
-            .build_scramble_strip(self.layout.cell_w, self.layout.cell_h);
-        self.scramble_built_for = Some(key);
-    }
-
     pub(super) fn uniforms(&self) -> crate::grid::Uniforms {
         let mut u = self.layout.uniforms();
-        let strip = self.atlas().scramble();
         u.time_ms = self.clock.time_ms();
-        u.scramble_time = self.clock.scramble_time();
         u.intensity = self.intensity;
-        // Reduce Motion used to keep one pass — `fx::FLASH` — because the design calls
-        // it the one that carries information rather than decoration. `FlashFx`'s removal
-        // took away every way to ever set that bit, so `self.flags_mask & fx::FLASH` was
-        // provably always 0; masking down to it and masking down to nothing are now the
-        // same outcome, so this says the real one.
         u.flags_mask = if self.motion_enabled { self.flags_mask } else { 0 };
         // The gutter sits 4 pt from the window edge, which is inside column zero once the
         // padding has stood down. A mask rather than a settings change: the user's chip
@@ -172,12 +150,6 @@ impl Renderer {
         if self.layout.chrome.alt {
             u.flags_mask &= !fx::BLOCKS;
         }
-        u.scramble_origin = strip.origin;
-        u.scramble_cell = strip.cell_uv;
-        u.scramble_stride = strip.stride;
-        u.scramble_count = strip.count.max(1);
-        u.scramble_offset = strip.quad_offset;
-        u.scramble_size = strip.quad_size;
         let bg = self.clear_srgb;
         u.theme_bg = rgba8(bg[0], bg[1], bg[2], 0xff);
         u.theme_dim = self.theme.dim;
@@ -196,7 +168,7 @@ impl Renderer {
         u.reveal_scale = self.reveal_scale;
         u.new_line_variant = self.motion.new_line.code();
         // §4's Keypress reaches this pass only for cells a keystroke echoed into a screen
-        // the program draws itself — never for program output, which is `morph`'s (§2.3).
+        // the program draws itself — never for ordinary program output.
         // `note_typed_cells` is the whole classification; the shader matches the pair.
         u.keypress_variant = self.motion.keypress.code();
         // Scrollback moves the cells but not the event: the run is recorded in live rows and
@@ -474,7 +446,6 @@ impl Renderer {
         // Before anything reads a glyph index this frame: a repack renumbers them all.
         self.recover_full_atlas(now);
         self.adopt_atlas_generation();
-        self.ensure_scramble_strip();
 
 
         if self.advance_overlay(dt, now) {

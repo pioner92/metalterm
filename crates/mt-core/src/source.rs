@@ -23,7 +23,7 @@ pub struct SourceCell {
     /// parses SGR 5 and SGR 8 and carries them, and the renderer has still to mirror
     /// them into its own flag word.
     pub ext: u8,
-    /// Milliseconds since the renderer epoch. Drives morph and line-in at S3.
+    /// Milliseconds since the renderer epoch. Drives event-based line and input motion.
     pub birth_ms: u32,
     /// Combining marks stacked on `ch`. `'\0'` in the first slot means none, which is
     /// the overwhelmingly common case and the one the atlas fast path checks for.

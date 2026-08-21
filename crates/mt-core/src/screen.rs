@@ -1,9 +1,7 @@
 //! A writable screen with character-level damage tracking.
 //!
-//! This is where the morph and flash effects are actually decided. The renderer cannot know
-//! which cells *changed* — only the thing doing the writing can, and it only knows while
-//! it still holds the old value. So the diff happens here, at write time, and the
-//! renderer just reads `birth_ms` and `flags`.
+//! This is where cell damage and rewrite density are decided. Only the writer still has
+//! the old value cheaply available, so the diff happens here at write time.
 //!
 //! At S3 the writer is a scripted demo. At S4 it is the VT parser, calling the same
 //! `write_row`.
@@ -81,7 +79,7 @@ pub const NO_LINK: LinkId = 0;
 /// An index rather than the scalars, and the arithmetic is [`LinkId`]'s exactly: a family
 /// emoji is seven scalars and the cells that show it are one per occurrence, so two bytes
 /// in a lazily-allocated parallel array buys what an inline `[char; 8]` would charge every
-/// cell in the grid. `Cell` never moves off its twenty bytes for this.
+/// cell in the grid. `Cell` stays in its three packed words for this.
 pub type ClusterId = u16;
 
 /// The id carried by a cell whose character is the whole of its own grapheme cluster —
@@ -106,12 +104,6 @@ pub const NO_UL_COLOUR: u32 = 0;
 const NO_WRAP: u16 = u16::MAX;
 
 pub mod flags {
-    /// Newly written: the design's 150 ms resolve with a per-column stagger.
-    pub const MORPH: u16 = 1 << 0;
-    /// Rewritten in place — "Typed input": the design's 130 ms resolve, no stagger.
-    pub const MORPH_SHORT: u16 = 1 << 1;
-    /// Changed in place: background pulse.
-    pub const FLASH: u16 = 1 << 2;
     pub const BOLD: u16 = 1 << 3;
     pub const ITALIC: u16 = 1 << 4;
     pub const UNDERLINE: u16 = 1 << 5;
@@ -143,13 +135,11 @@ pub mod flags {
     pub const DEFAULT_FG: u16 = 1 << 15;
 }
 
-/// Cell attributes that did not fit in [`flags`], which spent its last bit on
-/// [`flags::DEFAULT_FG`].
+/// Cell attributes that do not belong in the renderer's packed [`flags`] word.
 ///
-/// They live in [`Cell`]'s one spare padding byte rather than in a wider `flags`, so the
-/// cell stays 20 bytes — a number the whole scrollback is multiplied by, and one
-/// `the_cell_stays_twenty_bytes` pins. Not mirrored into `mt_gpu::grid::flags` yet:
-/// nothing draws either of these, and the renderer's own flag word is full too.
+/// They occupy three bits beside the Unicode scalar in [`Cell`]. Not mirrored into
+/// `mt_gpu::grid::flags` yet: nothing draws either of these, and the renderer's own flag
+/// word is full too.
 pub mod ext_flags {
     /// SGR 5 (and SGR 6, "rapid"). Cleared by SGR 25.
     pub const BLINK: u8 = 1 << 0;
@@ -221,22 +211,6 @@ impl UnderlineStyle {
     }
 }
 
-/// Animation kinds produced by one terminal update. Durations belong to the renderer,
-/// because feature toggles and Reduce Motion decide which of these are actually drawn.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BatchAnimations {
-    /// Rightmost column using the staggered first-write morph.
-    pub max_morph_col: Option<u16>,
-    pub short_morph: bool,
-    pub flash: bool,
-}
-
-impl BatchAnimations {
-    pub fn is_empty(self) -> bool {
-        self.max_morph_col.is_none() && !self.short_morph && !self.flash
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Deletion {
     pub col: u16,
@@ -275,6 +249,9 @@ pub struct Counters {
     /// added the whole-row `cell_writes += u64::from(self.cols)` in `erase_cells_inner`;
     /// counted there too, so there is no hole — the number in this sentence was the stale
     /// thing (GPU-20, backlog R0x-04).
+    ///
+    /// Whole-row erases count the tracked occupied extent rather than always counting
+    /// `self.cols`; this remains the number of cells actually written by this build.
     pub cell_writes: u64,
     /// Transitions of a row from clean to dirty. Not the number of dirty rows — a row
     /// already dirty does not count again, so this is damage *events*.
@@ -351,31 +328,55 @@ impl Blank {
     }
 }
 
+/// One losslessly packed live/history cell.
+///
+/// Three native words rather than a bitfield style table: RGB drops the invariant opaque
+/// alpha byte, the Unicode scalar uses its actual 21 bits, and the remaining metadata fills
+/// the holes. This keeps arbitrary truecolour O(1), has no interner to grow under hostile
+/// input, and takes 12 bytes instead of 16 — 25% less scrollback and cache traffic.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Cell {
-    pub(crate) ch: char,
-    pub(crate) fg: u32,
-    pub(crate) bg: u32,
-    pub(crate) flags: u16,
-    /// [`ext_flags`]: the attributes `flags` had no bit left for. Free — it sits in the
-    /// padding byte the struct was already carrying.
-    pub(crate) ext: u8,
-    /// True once anything has been written here. Distinguishes "first appearance" from
-    /// "rewritten", which is the difference between MORPH and MORPH_SHORT.
-    pub(crate) written: bool,
+    // scalar:21, ext:3, written:1, background-present:1, spare:6.
+    scalar_meta: u32,
+    // RGB:24, low flags byte:8.
+    fg_flags: u32,
+    // RGB:24, high flags byte:8.
+    bg_flags: u32,
 }
 
 impl Cell {
+    const SCALAR_MASK: u32 = 0x001f_ffff;
+    const EXT_SHIFT: u32 = 21;
+    const WRITTEN: u32 = 1 << 24;
+    const BG_PRESENT: u32 = 1 << 25;
+    const RGB_MASK: u32 = 0x00ff_ffff;
+
+    #[inline]
+    pub(crate) const fn new(
+        ch: char,
+        fg: u32,
+        bg: u32,
+        flags: u16,
+        ext: u8,
+        written: bool,
+    ) -> Self {
+        debug_assert!(fg & 0xff == 0xff);
+        debug_assert!(bg == 0 || bg & 0xff == 0xff);
+        debug_assert!(ext < 8);
+        Self {
+            scalar_meta: ch as u32
+                | (ext as u32) << Self::EXT_SHIFT
+                | if written { Self::WRITTEN } else { 0 }
+                | if bg != 0 { Self::BG_PRESENT } else { 0 },
+            fg_flags: (fg >> 8) | ((flags as u8 as u32) << 24),
+            bg_flags: (bg >> 8) | (((flags >> 8) as u8 as u32) << 24),
+        }
+    }
+
     /// A never-used cell.
     pub(crate) const fn blank(fg: u32) -> Self {
-        Self {
-            ch: ' ',
-            fg,
-            bg: 0,
-            flags: 0,
-            ext: 0,
-            written: false,
-        }
+        Self::new(' ', fg, 0, 0, 0, false)
     }
 
     /// A cell blanked by an erase or a scroll.
@@ -383,24 +384,112 @@ impl Cell {
     /// `written` survives: the position has held content in this session, so the next
     /// write to it is a rewrite, not a first appearance. Resetting it here is what made
     /// the repaint gate useless against `top`, which erases each line before redrawing
-    /// it — every write then looked like text appearing for the first time, took the
-    /// 150 ms staggered morph, and was exempt from the gate. Measured: the largest
+    /// it — every write then looked like text appearing for the first time and was
+    /// exempt from the gate. Measured: the largest
     /// update classified 1 cell out of 3406 as a rewrite.
     const fn erased(fg: u32, blank: Blank) -> Self {
-        Self {
-            ch: ' ',
-            fg,
-            bg: blank.bg,
-            flags: blank.flags,
-            ext: blank.ext,
-            written: true,
+        Self::new(' ', fg, blank.bg, blank.flags, blank.ext, true)
+    }
+
+    #[inline]
+    pub(crate) const fn ch(self) -> char {
+        // SAFETY: only `new` and `set_ch` write these 21 bits, both from a valid `char`.
+        unsafe { char::from_u32_unchecked(self.scalar_meta & Self::SCALAR_MASK) }
+    }
+
+    #[inline]
+    pub(crate) const fn fg(self) -> u32 {
+        ((self.fg_flags & Self::RGB_MASK) << 8) | 0xff
+    }
+
+    #[inline]
+    pub(crate) const fn bg(self) -> u32 {
+        if self.scalar_meta & Self::BG_PRESENT == 0 {
+            0
+        } else {
+            ((self.bg_flags & Self::RGB_MASK) << 8) | 0xff
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn flags(self) -> u16 {
+        ((self.fg_flags >> 24) as u16) | (((self.bg_flags >> 24) as u16) << 8)
+    }
+
+    #[inline]
+    pub(crate) const fn ext(self) -> u8 {
+        ((self.scalar_meta >> Self::EXT_SHIFT) & 0b111) as u8
+    }
+
+    #[inline]
+    pub(crate) const fn written(self) -> bool {
+        self.scalar_meta & Self::WRITTEN != 0
+    }
+
+    /// Compare the fields a VT write controls.
+    ///
+    /// Keeping this as three masked word comparisons lets the hot printable loop use the
+    /// packed representation directly instead of unpacking six logical fields per cell.
+    #[inline]
+    pub(crate) const fn matches_write(
+        self,
+        ch: char,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+    ) -> bool {
+        let attrs = attrs & ATTR_MASK;
+        let scalar_mask =
+            Self::SCALAR_MASK | (0b111 << Self::EXT_SHIFT) | Self::WRITTEN | Self::BG_PRESENT;
+        let scalar = ch as u32
+            | (ext as u32) << Self::EXT_SHIFT
+            | Self::WRITTEN
+            | if bg != 0 { Self::BG_PRESENT } else { 0 };
+        let fg_mask = Self::RGB_MASK | (((ATTR_MASK & 0xff) as u32) << 24);
+        let bg_mask = Self::RGB_MASK | (((ATTR_MASK >> 8) as u32) << 24);
+        let fg_word = (fg >> 8) | (((attrs & 0xff) as u32) << 24);
+        let bg_word = (bg >> 8) | (((attrs >> 8) as u32) << 24);
+
+        self.scalar_meta & scalar_mask == scalar
+            && self.fg_flags & fg_mask == fg_word
+            && self.bg_flags & bg_mask == bg_word
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn set_ch(&mut self, ch: char) {
+        self.scalar_meta = (self.scalar_meta & !Self::SCALAR_MASK) | ch as u32;
+    }
+
+    #[inline]
+    pub(crate) fn set_fg(&mut self, fg: u32) {
+        debug_assert!(fg & 0xff == 0xff);
+        self.fg_flags = (self.fg_flags & !Self::RGB_MASK) | (fg >> 8);
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn set_flags(&mut self, flags: u16) {
+        self.fg_flags = (self.fg_flags & Self::RGB_MASK) | ((flags as u8 as u32) << 24);
+        self.bg_flags = (self.bg_flags & Self::RGB_MASK) | (((flags >> 8) as u8 as u32) << 24);
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn set_written(&mut self, written: bool) {
+        if written {
+            self.scalar_meta |= Self::WRITTEN;
+        } else {
+            self.scalar_meta &= !Self::WRITTEN;
         }
     }
 
     /// Whether this cell contributes visible content to its row.
     ///
     /// `written` is deliberately absent: an erased cell remembers that it was written
-    /// for morph classification, but it must not keep an otherwise empty row occupied.
+    /// for rewrite-density classification, but it must not keep an otherwise empty row
+    /// occupied.
     ///
     /// **Combining marks are absent for a different reason: this type cannot see them.**
     /// They live in a side table beside the cells (`Screen::marks`), so a caller deciding
@@ -417,15 +506,15 @@ impl Cell {
             | flags::STRIKE
             | flags::CURSOR_CELL
             | flags::WIDE_TRAIL;
-        self.ch != ' ' || self.bg != 0 || self.flags & VISIBLE_SPACE_ATTRS != 0
+        self.ch() != ' ' || self.bg() != 0 || self.flags() & VISIBLE_SPACE_ATTRS != 0
     }
 }
 
-/// How the alternate screen buffer changes morph behaviour (spec §9.7).
+/// How the alternate screen buffer changes rewrite-density behaviour.
 ///
 /// The handoff states no rule here, and without one a full redraw in `vim` or `tmux`
-/// re-births every cell and scrambles the whole screen. Alternate-screen applications
-/// own presentation, so application-specific morphing is disabled there entirely.
+/// redraws every cell. Alternate-screen applications own presentation, so their redraws
+/// are not classified as primary-screen output rewrites.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenMode {
     Primary,
@@ -435,14 +524,12 @@ pub enum ScreenMode {
 /// Fraction of the grid which, rewritten inside a single update, marks that update a
 /// **repaint** rather than a change.
 ///
-/// The design's premise is that only the changed cells animate, so the eye finds the
-/// delta. That premise fails when almost everything changes at once: `top` redraws its
-/// whole table each sample and does not use the alternate screen, so the alternate-screen
-/// gate does not apply and most of the visible characters end up mid-scramble.
+/// The renderer uses this density to shorten event-based entrances under sustained
+/// output pressure. `top` redraws its whole table each sample and does not use the
+/// alternate screen, so it must be distinguished from a sparse change.
 ///
 /// 0.25 is chosen against the two workloads that matter. A `watch`-style row update or
-/// htop's percentages touch well under a tenth of the grid and must keep animating —
-/// that behaviour is the design's whole argument. A full-table repaint touches nearly
+/// htop's percentages touch well under a tenth of the grid. A full-table repaint touches nearly
 /// all of it. Nothing observed lands between the two.
 const REPAINT_FRACTION: f64 = 0.25;
 
@@ -569,7 +656,7 @@ impl LineRef<'_> {
         let to = usize::from(to_col).min(self.cells.len());
         for i in usize::from(from_col)..to {
             let cell = self.cells[i];
-            if cell.flags & flags::WIDE_TRAIL != 0 {
+            if cell.flags() & flags::WIDE_TRAIL != 0 {
                 continue;
             }
             // A cluster cell writes **its whole sequence**, not its base character.
@@ -589,7 +676,7 @@ impl LineRef<'_> {
                 out.extend(text);
                 continue;
             }
-            out.push(cell.ch);
+            out.push(cell.ch());
             if let Some(marks) = self.marks.and_then(|m| m.get(i)) {
                 out.extend(marks.iter().take_while(|c| **c != '\0'));
             }
@@ -607,10 +694,11 @@ impl LineRef<'_> {
     /// answer that — it drops continuation columns and folds combining marks in, so its
     /// offsets are text offsets.
     pub fn write_chars(&self, from_col: u16, to_col: u16, out: &mut Vec<char>) {
-        out.extend(
-            (from_col..to_col)
-                .map(|col| self.cells.get(usize::from(col)).map_or(' ', |cell| cell.ch)),
-        );
+        out.extend((from_col..to_col).map(|col| {
+            self.cells
+                .get(usize::from(col))
+                .map_or(' ', |cell| cell.ch())
+        }));
     }
 }
 
@@ -762,6 +850,15 @@ pub struct Screen {
     /// the 120 FPS render path, and costs two bytes per terminal row.
     row_content: Vec<u16>,
     last_content_row: Option<u16>,
+    /// Upper bound on the non-tail content of each logical row.
+    ///
+    /// Every cell from `row_extent[row]` to `cols` equals `tail_cell`, has no birth stamp,
+    /// and has no side-table entry. A conservative value of `cols` is always correct; the
+    /// common narrow-text case lets scrolling avoid clearing and scanning blank tails.
+    /// This costs two bytes per live row, independent of scrollback depth.
+    row_extent: Vec<u16>,
+    /// Cell value shared by every position past a row's tracked extent.
+    tail_cell: Cell,
     /// Combining marks, indexed exactly like `cells`.
     ///
     /// Parallel rather than inline: it stays empty for the whole life of an ASCII or
@@ -842,9 +939,15 @@ pub struct Screen {
     /// reads "not wrapped" on both *even though the last column is full* — three answers no
     /// single bit can give. `is_wrapped` is therefore "the fact is still in the last column".
     wrap_col: Vec<u16>,
-    /// Cells given a rewrite animation during the current update, so a repaint can take
-    /// it back at the batch boundary. Deduplicated via `batch_mark`.
+    /// Cells rewritten during the current update. The renderer uses their density to
+    /// shorten line entrances under output pressure. Deduplicated via `batch_mark`.
     batch_rewrites: Vec<u32>,
+    /// The rewrite threshold has already been crossed in this batch.
+    ///
+    /// Once true, the final repaint verdict cannot change. Revoking immediately keeps the
+    /// same end-of-batch result while avoiding animation bookkeeping for the rest of a
+    /// flood, which is usually almost the entire stream.
+    batch_repaint: bool,
     /// Batch number in which each cell was last counted, so a cell rewritten many times
     /// inside one update counts once. Without this a program that redraws a small region
     /// repeatedly inflates the count and trips the gate — measured at 4819 % of the grid
@@ -855,7 +958,6 @@ pub struct Screen {
     deletions: Vec<Deletion>,
     deletion_candidates: Vec<DeletionCandidate>,
     deletion_mark: Vec<u32>,
-    batch_animations: BatchAnimations,
     /// Lines that have scrolled off the top, oldest first. Primary screen only: the
     /// alternate screen's scrolling is an application redrawing its own canvas, not
     /// history being made.
@@ -918,6 +1020,8 @@ impl Screen {
             cells: vec![Cell::blank(default_fg); count],
             row_content: vec![0; usize::from(rows)],
             last_content_row: None,
+            row_extent: vec![0; usize::from(rows)],
+            tail_cell: Cell::blank(default_fg),
             marks: Vec::new(),
             links: Vec::new(),
             clusters: Vec::new(),
@@ -931,6 +1035,7 @@ impl Screen {
             counters: Counters::default(),
             wrap_col: vec![NO_WRAP; usize::from(rows)],
             batch_rewrites: Vec::new(),
+            batch_repaint: false,
             batch_mark: vec![0; count],
             batch_id: 1,
             deletions: Vec::new(),
@@ -940,7 +1045,6 @@ impl Screen {
             history_limit: DEFAULT_SCROLLBACK_LIMIT,
             view_offset: 0,
             history_joins_screen: true,
-            batch_animations: BatchAnimations::default(),
             row_map: (0..rows).collect(),
             birth: vec![0; count],
         }
@@ -980,10 +1084,21 @@ impl Screen {
         let rows = usize::from(self.rows);
 
         let mut cells = vec![Cell::blank(self.default_fg); self.cells.len()];
-        let mut marks = if self.marks.is_empty() { Vec::new() } else { vec![NO_MARKS; self.marks.len()] };
-        let mut links = if self.links.is_empty() { Vec::new() } else { vec![NO_LINK; self.links.len()] };
-        let mut clusters =
-            if self.clusters.is_empty() { Vec::new() } else { vec![NO_CLUSTER; self.clusters.len()] };
+        let mut marks = if self.marks.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_MARKS; self.marks.len()]
+        };
+        let mut links = if self.links.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_LINK; self.links.len()]
+        };
+        let mut clusters = if self.clusters.is_empty() {
+            Vec::new()
+        } else {
+            vec![NO_CLUSTER; self.clusters.len()]
+        };
         let mut ul_colours = if self.ul_colours.is_empty() {
             Vec::new()
         } else {
@@ -1041,8 +1156,8 @@ impl Screen {
         }
 
         // The two things that hold a cell index; everything else is either a parallel array
-        // permuted above or logical (row, col). Both follow their content — an animation and
-        // a pending deletion belong to the cell, not to the address it happened to have.
+        // permuted above or logical (row, col). Both follow their content — a rewrite and a
+        // pending deletion belong to the cell, not to the address it happened to have.
         //
         // **Neither may be indexed into `moved_to` unchecked, and the fuzzer said so.** A
         // batch is not bounded by a resize: candidates recorded against a 200x50 grid are
@@ -1062,15 +1177,14 @@ impl Screen {
                 usize::from(candidate.deletion.row) * cols + usize::from(candidate.deletion.col);
             true
         });
-        self.batch_rewrites.retain_mut(|rewrite| {
-            match moved_to.get(*rewrite as usize) {
+        self.batch_rewrites
+            .retain_mut(|rewrite| match moved_to.get(*rewrite as usize) {
                 Some(&moved) => {
                     *rewrite = moved as u32;
                     true
                 }
                 None => false,
-            }
-        });
+            });
     }
 
     /// Opens an update. Everything between here and [`Screen::finish_batch`] is one
@@ -1078,9 +1192,9 @@ impl Screen {
     pub fn begin_batch(&mut self) {
         self.counters.batches += 1;
         self.batch_rewrites.clear();
+        self.batch_repaint = false;
         self.deletions.clear();
         self.deletion_candidates.clear();
-        self.batch_animations = BatchAnimations::default();
         self.batch_id = self.batch_id.wrapping_add(1);
         if self.batch_id == 0 {
             // Wrapped: every mark is now ambiguous, so clear them.
@@ -1090,46 +1204,27 @@ impl Screen {
         }
     }
 
-    /// Closes an update, revoking the rewrite animations if it turned out to be a
-    /// repaint. Returns true when it did.
-    ///
-    /// Only *rewrites* are revoked. First appearances keep their morph: a screenful of
-    /// `ls` output arriving at once is exactly the reveal the design wants, however much
-    /// of the grid it covers.
+    /// Closes an update. Returns true when rewrite density classified it as a repaint.
     pub fn finish_batch(&mut self) -> bool {
         self.finalize_deletions();
+        if self.batch_repaint {
+            self.batch_repaint = false;
+            return true;
+        }
         let limit = (self.cells.len() as f64 * REPAINT_FRACTION) as usize;
         if self.batch_rewrites.len() <= limit {
             self.batch_rewrites.clear();
             return false;
         }
-        for &i in &self.batch_rewrites {
-            let cell = &mut self.cells[i as usize];
-            cell.flags &= !(flags::MORPH | flags::MORPH_SHORT | flags::FLASH);
-        }
         self.batch_rewrites.clear();
-        // Repaint suppression revokes in-place effects. First appearances are not in
-        // `batch_rewrites` and deliberately retain their staggered morph.
-        self.batch_animations.short_morph = false;
-        self.batch_animations.flash = false;
         // A repaint clears hundreds of cells; spawning a decay burst for each would
         // bury the screen in falling debris.
         self.deletions.clear();
         true
     }
 
-    fn note_rewrite(&mut self, index: usize, morph: u16) {
-        if morph & flags::MORPH != 0 {
-            let col = (index % usize::from(self.cols)) as u16;
-            self.batch_animations.max_morph_col = Some(
-                self.batch_animations
-                    .max_morph_col
-                    .map_or(col, |current| current.max(col)),
-            );
-        }
-        self.batch_animations.short_morph |= morph & flags::MORPH_SHORT != 0;
-        self.batch_animations.flash |= morph & flags::FLASH != 0;
-        if morph & (flags::MORPH_SHORT | flags::FLASH) == 0 {
+    fn note_rewrite(&mut self, index: usize, rewrite: bool) {
+        if self.batch_repaint || !rewrite {
             return;
         }
         if self.batch_mark[index] == self.batch_id {
@@ -1137,6 +1232,22 @@ impl Screen {
         }
         self.batch_mark[index] = self.batch_id;
         self.batch_rewrites.push(index as u32);
+        if self.batch_rewrites.len() > self.repaint_limit() {
+            self.promote_repaint();
+        }
+    }
+
+    #[inline]
+    fn repaint_limit(&self) -> usize {
+        (self.cells.len() as f64 * REPAINT_FRACTION) as usize
+    }
+
+    /// Makes an irreversible repaint verdict as soon as the threshold is crossed.
+    fn promote_repaint(&mut self) {
+        self.batch_rewrites.clear();
+        self.deletions.clear();
+        self.deletion_candidates.clear();
+        self.batch_repaint = true;
     }
 
     /// A character that just disappeared earns a decay burst.
@@ -1145,14 +1256,14 @@ impl Screen {
     /// full-screen TUI" and should be behind a setting, and the alternate screen is
     /// where that happens.
     fn note_deletion(&mut self, col: u16, row: u16, force: bool) {
-        if self.mode == ScreenMode::Alternate {
+        if self.mode == ScreenMode::Alternate || self.batch_repaint {
             return;
         }
         let Some(index) = self.index(col, row) else {
             return;
         };
         let old = self.cells[index];
-        if old.ch == ' ' || self.deletion_mark[index] == self.batch_id {
+        if old.ch() == ' ' || self.deletion_mark[index] == self.batch_id {
             return;
         }
         self.deletion_mark[index] = self.batch_id;
@@ -1160,8 +1271,8 @@ impl Screen {
             deletion: Deletion {
                 col,
                 row,
-                ch: old.ch,
-                fg: old.fg,
+                ch: old.ch(),
+                fg: old.fg(),
             },
             index,
             force,
@@ -1224,14 +1335,10 @@ impl Screen {
     fn finalize_deletions(&mut self) {
         let candidates = std::mem::take(&mut self.deletion_candidates);
         for candidate in candidates {
-            if candidate.force || self.cells[candidate.index].ch == ' ' {
+            if candidate.force || self.cells[candidate.index].ch() == ' ' {
                 self.deletions.push(candidate.deletion);
             }
         }
-    }
-
-    pub fn batch_animations(&self) -> BatchAnimations {
-        self.batch_animations
     }
 
     /// Characters deleted in the current update.
@@ -1253,11 +1360,14 @@ impl Screen {
         out.append(&mut self.deletions);
     }
 
-    /// Cells given a rewrite animation in the current, still-open update.
+    /// Unique rewritten cells in the current, still-open update.
     pub fn batch_rewrite_count(&self) -> usize {
-        self.batch_rewrites.len()
+        if self.batch_repaint {
+            self.cells.len()
+        } else {
+            self.batch_rewrites.len()
+        }
     }
-
 }
 
 #[path = "screen/reflow.rs"]
@@ -1302,11 +1412,11 @@ impl GridSource for Screen {
             return None;
         }
         Some(SourceCell {
-            ch: cell.ch,
-            fg: cell.fg,
-            bg: cell.bg,
-            flags: cell.flags,
-            ext: cell.ext,
+            ch: cell.ch(),
+            fg: cell.fg(),
+            bg: cell.bg(),
+            flags: cell.flags(),
+            ext: cell.ext(),
             birth_ms: birth,
             marks,
             cluster,

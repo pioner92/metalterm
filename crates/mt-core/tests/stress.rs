@@ -128,7 +128,10 @@ fn generate(kind: Corpus, bytes: usize, seed: u32) -> Vec<u8> {
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 // --------------------------------------------------------------- invariants ---
@@ -147,7 +150,10 @@ fn check(term: &Term, limit: usize, cols: u16, rows: u16, at: &str) {
         "{at}: cursor at ({cx},{cy}) is outside a {cols}x{rows} grid"
     );
     let held = term.screen().scrollback_len();
-    assert!(held <= limit, "{at}: scrollback grew to {held} lines past a limit of {limit}");
+    assert!(
+        held <= limit,
+        "{at}: scrollback grew to {held} lines past a limit of {limit}"
+    );
     assert!(
         term.screen().scrollback_cells() <= limit * usize::from(cols),
         "{at}: history holds {} cells, past the {} a {limit}-line limit allows",
@@ -210,20 +216,46 @@ fn the_combined_stress_matrix_leaves_the_model_consistent() {
         for (name, kind) in CORPORA {
             let data = generate(*kind, per_corpus / 3, (lap * 7 + 1) as u32);
             fed += data.len();
-            feed(&mut term, &data, LIMIT, cols, rows, &format!("lap {lap} {name}"), &mut now);
+            feed(
+                &mut term,
+                &data,
+                LIMIT,
+                cols,
+                rows,
+                &format!("lap {lap} {name}"),
+                &mut now,
+            );
 
             // Into the alt screen and back out: the primary's history must survive it.
             term.advance(b"\x1b[?1049h", now);
-            check(&term, LIMIT, cols, rows, &format!("lap {lap} {name} alt-on"));
+            check(
+                &term,
+                LIMIT,
+                cols,
+                rows,
+                &format!("lap {lap} {name} alt-on"),
+            );
             term.advance(b"\x1b[?1049l", now);
-            check(&term, LIMIT, cols, rows, &format!("lap {lap} {name} alt-off"));
+            check(
+                &term,
+                LIMIT,
+                cols,
+                rows,
+                &format!("lap {lap} {name} alt-off"),
+            );
         }
         // A reshape between laps, both narrower and shorter, then back — reflow is where
         // the row/line mapping and the scrollback limit meet.
         cols = if lap % 2 == 0 { 80 } else { 200 };
         rows = if lap % 2 == 0 { 24 } else { 50 };
         term.resize(cols, rows);
-        check(&term, LIMIT, cols, rows, &format!("lap {lap} resize {cols}x{rows}"));
+        check(
+            &term,
+            LIMIT,
+            cols,
+            rows,
+            &format!("lap {lap} resize {cols}x{rows}"),
+        );
     }
 
     let elapsed = started.elapsed();
@@ -237,7 +269,10 @@ fn the_combined_stress_matrix_leaves_the_model_consistent() {
         term.screen().scrollback_len(),
         term.screen().scrollback_cells(),
     );
-    assert!(fed > 0, "the matrix fed nothing — MT_STRESS_MB={mb} is not a run");
+    assert!(
+        fed > 0,
+        "the matrix fed nothing — MT_STRESS_MB={mb} is not a run"
+    );
 }
 
 // ------------------------------------------------- W9.2: memory over time ---
@@ -250,7 +285,11 @@ fn max_rss_bytes() -> u64 {
         return 0;
     }
     let raw = usage.ru_maxrss as u64;
-    if cfg!(target_os = "macos") { raw } else { raw * 1024 }
+    if cfg!(target_os = "macos") {
+        raw
+    } else {
+        raw * 1024
+    }
 }
 
 /// **Current** resident size, from `ps` — not the high-water mark.
@@ -294,10 +333,10 @@ const SOAK_TOLERANCE_BYTES: u64 = 8 * 1024 * 1024;
 /// # It runs through a `Session`, and that is the measurement, not a convenience
 ///
 /// Driving `Term::advance` in a loop — what every other stand in this repository does —
-/// measures a terminal nobody is drawing. `Screen::batch_rewrites` is cleared by
-/// `begin_batch`/`finish_batch`, and the only callers are `Session::pump`
-/// (`session.rs:391, 423`) and the renderer (`renderer.rs:11054`); a bare `Term` never
-/// reaches either. Measured here before the harness was changed, release,
+/// still skips the product's update lifecycle. Rewrite bookkeeping is now independently
+/// bounded as soon as the repaint threshold is irreversible, but `Session::pump` remains
+/// the shape that exercises the real begin/finish boundary. Measured here before both the
+/// harness and the early verdict were changed, release,
 /// `--test-threads=1`, history limit **zero** so nothing at all is retained by design:
 /// 10.4 M printed lines took resident memory to **612 MB, +406 MB across the measured
 /// phase**, at ~4 bytes per rewritten cell — exactly `size_of::<u32>()` — while the same
@@ -317,7 +356,12 @@ fn sustained_output_does_not_grow_memory_after_warm_up() {
     let warm = Duration::from_secs_f64(seconds / 3.0);
     let measured = Duration::from_secs_f64(seconds * 2.0 / 3.0);
 
-    let size = WinSize { cols: 200, rows: 50, width_px: 1600, height_px: 800 };
+    let size = WinSize {
+        cols: 200,
+        rows: 50,
+        width_px: 1600,
+        height_px: 800,
+    };
     let Ok(mut session) = Session::spawn(size) else {
         eprintln!("no shell; skipping");
         return;
@@ -335,7 +379,8 @@ fn sustained_output_does_not_grow_memory_after_warm_up() {
         while Instant::now() < until {
             for _ in 0..256 {
                 if *line % 40 == 0 {
-                    session.feed_bytes(b"\x1b]133;A\x07$ cargo build\x1b]133;B\x07\r\n\x1b]133;C\x07");
+                    session
+                        .feed_bytes(b"\x1b]133;A\x07$ cargo build\x1b]133;B\x07\r\n\x1b]133;C\x07");
                 }
                 session.feed_bytes(
                     b"   Compiling crate v0.1.0 with a line of ordinary build output\r\n",

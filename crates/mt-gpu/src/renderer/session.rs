@@ -109,7 +109,6 @@ impl Renderer {
                     self.atlas_handle = handle;
                     self.text.reset_glyph_tables();
                     self.needs_warm = true;
-                    self.scramble_built_for = None;
                     self.decay.clear();
                     self.input_decay.clear();
                     self.input_typed.clear();

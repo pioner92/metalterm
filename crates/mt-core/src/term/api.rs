@@ -41,11 +41,8 @@ impl Term {
     /// repainting a list, a clock ticking in `top`, or `less` redrawing its page all
     /// write over lines that are already there, and none of them is a line arriving.
     ///
-    /// Per-cell flags cannot answer this. `MORPH_SHORT` says a cell position held
-    /// content before, which on any screen that has scrolled once is true of *every*
-    /// cell — including the first line of a command's output. Measured: a plain
-    /// `hello world` printed after one screenful comes out ten cells of `MORPH_SHORT`
-    /// and none of `MORPH`.
+    /// Per-cell rewrite state cannot answer this: on any screen that has scrolled once,
+    /// every reused position looks old, including the first line of a command's output.
     ///
     /// The alternate screen is excluded because it has no history: a full-screen program
     /// owns its canvas and repaints it, and nothing there ever "arrives".

@@ -117,11 +117,8 @@ const fn group(title: &'static str, note: &'static str, rows: &'static [Row]) ->
 /// as `invalid in file`. Both `AgentLight` (2026-08-17: the field, `variants::AgentLight`
 /// and `elements::agent` are gone, `agent_light` is now unknown) and `FlashFx`
 /// (2026-08-17: the field and its `apply_setting` arm are gone, `diff_flash` is now
-/// unknown) took that second exit — and in both cases the surrounding machinery they
-/// merely *switched* stayed: `fx::FLASH`'s shader pass, `animation_duration`'s
-/// flash-duration formula and Reduce Motion's masking are none of them
-/// owned by the setting that used to turn them on, so deleting the setting left them in
-/// place with no way left to reach them.
+/// unknown) took that second exit. The unreachable diff-flash renderer machinery was
+/// later removed with the disabled glyph-morph path as well.
 ///
 /// Listing an entry here is what keeps [`every_field_appears_once`] meaningful: it still
 /// fails for a field nobody wired up, so parking one has to be written down to be

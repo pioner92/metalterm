@@ -129,10 +129,7 @@ impl Renderer {
             clock: Clock::new(0.0),
             cursor: Cursor::new(),
             cursor_source_ready: false,
-            // `MorphFx` and `FlashFx` were deleted, so nothing in `apply_all_settings` ever
-            // corrects these bits down from `ALL` the way it used to. Starting without them
-            // keeps both off by default, same as before the fields existed to say so.
-            flags_mask: fx::ALL & !fx::MORPH & !fx::FLASH,
+            flags_mask: fx::ALL,
             intensity: crate::grid::DEFAULT_INTENSITY,
             motion_enabled: true,
             cursor_shape: std::env::var("MT_CURSOR")
@@ -141,7 +138,6 @@ impl Renderer {
                 .unwrap_or_default(),
             decay: DecayPool::new(),
             input_decay: InputDecayGate::default(),
-            scramble_built_for: None,
             last_atlas_reset: f64::NEG_INFINITY,
             scroll: ScrollAnimator::new(),
             scroll_shift: 0.0,
@@ -809,7 +805,6 @@ impl Renderer {
                 self.atlas_handle = handle;
                 self.text.reset_glyph_tables();
                 self.needs_warm = true;
-                self.scramble_built_for = None;
                 self.decay.clear();
                 self.input_decay.clear();
                 self.input_typed.clear();

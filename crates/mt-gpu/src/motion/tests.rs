@@ -19,24 +19,6 @@ fn time_ms_wraps_instead_of_freezing_after_49_days() {
 }
 
 #[test]
-fn scramble_time_stays_small_forever() {
-    let mut c = Clock::new(0.0);
-    // Two days of uptime.
-    c.tick(172_800.0);
-    let t = c.scramble_time();
-    assert!(
-        (0.0..1024.0).contains(&t),
-        "scramble time {t} escaped the reduction window"
-    );
-    // And it must still have sub-40ms resolution, which a raw f32 of 172800 would
-    // not: f32 ULP at 172800 is ~0.015625 s.
-    assert!(
-        t.to_bits() != (t + 0.001).to_bits(),
-        "lost millisecond resolution"
-    );
-}
-
-#[test]
 fn phases_stay_in_range_across_long_uptime() {
     let mut c = Clock::new(0.0);
     for t in [0.0, 1.0, 3600.0, 86_400.0, 172_800.0] {

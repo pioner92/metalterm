@@ -5,7 +5,9 @@
 //! line — are properties of the rewrap itself, and testing them through a screen would
 //! only add ways to be wrong.
 
-use crate::screen::{Cell, ClusterId, LinkId, Marks, NO_CLUSTER, NO_LINK, NO_MARKS, ext_flags, flags};
+use crate::screen::{
+    Cell, ClusterId, LinkId, Marks, NO_CLUSTER, NO_LINK, NO_MARKS, ext_flags, flags,
+};
 
 /// One row going in.
 ///
@@ -166,7 +168,7 @@ pub(crate) fn rewrap(
 
     let default_fg = rows
         .iter()
-        .find_map(|row| row.cells.first().map(|cell| cell.fg))
+        .find_map(|row| row.cells.first().map(|cell| cell.fg()))
         .unwrap_or(0xffff_ffff);
     let any_marks = rows.iter().any(|row| row.marks.is_some());
     // Same lazy rule as the marks: a rewrap of link-free content allocates no id array.
@@ -230,7 +232,9 @@ pub(crate) fn rewrap(
         let by_cell = last
             .cells
             .iter()
-            .rposition(|cell| cell.ch != ' ' || cell.bg != 0 || cell.flags & INK_ON_A_BLANK != 0)
+            .rposition(|cell| {
+                cell.ch() != ' ' || cell.bg() != 0 || cell.flags() & INK_ON_A_BLANK != 0
+            })
             .map_or(0, |i| i + 1);
         // Bounded by `cells` for the same reason `content_len` is, and the shape is routine
         // rather than hypothetical: a history line comes back in trimmed of its blank tail
@@ -294,7 +298,7 @@ pub(crate) fn rewrap(
             } else if source
                 .cells
                 .last()
-                .is_some_and(|cell| cell.ext & ext_flags::WIDE_SPACER != 0)
+                .is_some_and(|cell| cell.ext() & ext_flags::WIDE_SPACER != 0)
             {
                 source.cells.len() - 1
             } else {
@@ -307,7 +311,7 @@ pub(crate) fn rewrap(
             let mut i = 0;
             while i < len {
                 let cell = source.cells[i];
-                let wide = cell.flags & flags::WIDE != 0;
+                let wide = cell.flags() & flags::WIDE != 0;
                 let need = if wide { 2 } else { 1 };
                 if need > width {
                     // need > width only when need == 2, i.e. only for a wide cell (a
@@ -382,8 +386,7 @@ pub(crate) fn rewrap(
                     if let (Some(dst), Some(src)) = (target.clusters.as_mut(), source.clusters) {
                         dst[col] = src.get(i).copied().unwrap_or(NO_CLUSTER);
                     }
-                    if let (Some(dst), Some(src)) =
-                        (target.ul_colours.as_mut(), source.ul_colours)
+                    if let (Some(dst), Some(src)) = (target.ul_colours.as_mut(), source.ul_colours)
                     {
                         dst[col] = src.get(i).copied().unwrap_or(crate::screen::NO_UL_COLOUR);
                     }
@@ -419,10 +422,14 @@ mod tests {
     fn row(text: &str, cols: u16) -> Vec<Cell> {
         let mut cells = vec![Cell::blank(FG); usize::from(cols)];
         for (i, ch) in text.chars().take(usize::from(cols)).enumerate() {
-            cells[i].ch = ch;
-            cells[i].written = true;
+            cells[i].set_ch(ch);
+            cells[i].set_written(true);
         }
         cells
+    }
+
+    fn add_flags(cell: &mut Cell, add: u16) {
+        cell.set_flags(cell.flags() | add);
     }
 
     fn src(cells: &[Cell], wrapped: bool) -> SourceRow<'_> {
@@ -452,16 +459,24 @@ mod tests {
         // Columns of the source row the rewrap actually laid down.
         let emitted = |attrs: u16| -> usize {
             let mut cells = row("a", 10);
-            cells[1].ch = ' ';
-            cells[1].flags = attrs;
-            cells[1].written = true;
+            cells[1].set_ch(' ');
+            cells[1].set_flags(attrs);
+            cells[1].set_written(true);
             let (out, _) = rewrap(&[src(&cells, false)], 10, 0, 0, None);
-            out[0].from.iter().rposition(|&f| f != NO_SOURCE).map_or(0, |i| i + 1)
+            out[0]
+                .from
+                .iter()
+                .rposition(|&f| f != NO_SOURCE)
+                .map_or(0, |i| i + 1)
         };
 
         // The instrument's own control: with nothing on the blank the extent is one column,
         // so a `2` below is this predicate answering and not the reader stuck at yes.
-        assert_eq!(emitted(0), 1, "a bare trailing blank was counted as content");
+        assert_eq!(
+            emitted(0),
+            1,
+            "a bare trailing blank was counted as content"
+        );
 
         for (name, flag) in [
             ("UNDERLINE", flags::UNDERLINE),
@@ -478,7 +493,10 @@ mod tests {
             );
         }
 
-        for (name, flag) in [("CURSOR_CELL", flags::CURSOR_CELL), ("ITALIC", flags::ITALIC)] {
+        for (name, flag) in [
+            ("CURSOR_CELL", flags::CURSOR_CELL),
+            ("ITALIC", flags::ITALIC),
+        ] {
             assert_eq!(
                 emitted(flag),
                 1,
@@ -512,7 +530,7 @@ mod tests {
     fn text_of(out: &OutRow) -> String {
         out.cells
             .iter()
-            .map(|c| c.ch)
+            .map(|c| c.ch())
             .collect::<String>()
             .trim_end()
             .to_string()
@@ -560,17 +578,17 @@ mod tests {
     fn a_wide_pair_moves_down_rather_than_splitting() {
         let mut cells = row("abc", 4);
         // A double-width character occupying the last two columns of a 4-wide row.
-        cells[2].ch = '漢';
-        cells[2].flags |= flags::WIDE;
-        cells[3].ch = ' ';
-        cells[3].flags |= flags::WIDE_TRAIL;
+        cells[2].set_ch('漢');
+        add_flags(&mut cells[2], flags::WIDE);
+        cells[3].set_ch(' ');
+        add_flags(&mut cells[3], flags::WIDE_TRAIL);
         let (out, _) = rewrap(&[src(&cells, false)], 3, 0, 0, None);
         assert_eq!(out.len(), 2, "the pair could not fit beside 'ab'");
-        assert_eq!(out[0].cells[2].ch, ' ', "column vacated for the pair");
-        assert_eq!(out[0].cells[2].flags & flags::WIDE, 0);
-        assert_eq!(out[1].cells[0].ch, '漢');
+        assert_eq!(out[0].cells[2].ch(), ' ', "column vacated for the pair");
+        assert_eq!(out[0].cells[2].flags() & flags::WIDE, 0);
+        assert_eq!(out[1].cells[0].ch(), '漢');
         assert_eq!(
-            out[1].cells[1].flags & flags::WIDE_TRAIL,
+            out[1].cells[1].flags() & flags::WIDE_TRAIL,
             flags::WIDE_TRAIL
         );
     }
@@ -685,15 +703,8 @@ mod tests {
 
     #[test]
     fn rewrap_to_one_column_does_not_panic_on_a_wide_cell() {
-        let wide_cell = Cell {
-            ch: '\u{4e2d}',
-            flags: flags::WIDE,
-            ..Cell::blank(0)
-        }; // 中
-        let trail = Cell {
-            flags: flags::WIDE_TRAIL,
-            ..Cell::blank(0)
-        };
+        let wide_cell = Cell::new('\u{4e2d}', 0xff, 0, flags::WIDE, 0, false); // 中
+        let trail = Cell::new(' ', 0xff, 0, flags::WIDE_TRAIL, 0, false);
         let row = SourceRow {
             cells: &[wide_cell, trail],
             marks: None,
@@ -708,7 +719,8 @@ mod tests {
         assert_eq!(out.len(), 1, "no extra blank row from the guard");
         assert_eq!(out[0].cells.len(), 1);
         assert_eq!(
-            out[0].cells[0].ch, ' ',
+            out[0].cells[0].ch(),
+            ' ',
             "the unfittable pair was dropped, not written"
         );
         assert_eq!(
@@ -722,14 +734,14 @@ mod tests {
         // The Global Constraints worry: does dropping a mid-row wide pair silently
         // misplace the cells around it? Assert exact positions, not just "no panic".
         let mut cells = row("a", 4);
-        cells[1].ch = '漢';
-        cells[1].flags |= flags::WIDE;
-        cells[2].flags |= flags::WIDE_TRAIL;
-        cells[3].ch = 'b';
+        cells[1].set_ch('漢');
+        add_flags(&mut cells[1], flags::WIDE);
+        add_flags(&mut cells[2], flags::WIDE_TRAIL);
+        cells[3].set_ch('b');
         let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0, None);
         assert_eq!(out.len(), 2, "'a' and 'b' survive, one per row");
-        assert_eq!(out[0].cells[0].ch, 'a');
-        assert_eq!(out[1].cells[0].ch, 'b');
+        assert_eq!(out[0].cells[0].ch(), 'a');
+        assert_eq!(out[1].cells[0].ch(), 'b');
         assert_eq!(out[0].from[0], pack_source(0, 0));
         assert_eq!(out[1].from[0], pack_source(0, 3));
         assert!(
@@ -749,10 +761,10 @@ mod tests {
         // next. Both sit before the queried columns, so one anchor per source row
         // under-counts twice and the error leaves the documented ±1 behind.
         let mut cells = row("ab中 文 de", 8);
-        cells[2].flags |= flags::WIDE;
-        cells[3].flags |= flags::WIDE_TRAIL;
-        cells[4].flags |= flags::WIDE;
-        cells[5].flags |= flags::WIDE_TRAIL;
+        add_flags(&mut cells[2], flags::WIDE);
+        add_flags(&mut cells[3], flags::WIDE_TRAIL);
+        add_flags(&mut cells[4], flags::WIDE);
+        add_flags(&mut cells[5], flags::WIDE_TRAIL);
         let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0, None);
         assert_eq!(out.len(), 4);
         assert_eq!(text_of(&out[0]), "ab", "the pair could not fit beside 'ab'");
@@ -774,13 +786,17 @@ mod tests {
         // ±1 was documented, so nothing before the waste may move and the column after
         // it may only get *closer* to where the cell actually landed.
         let mut cells = row("ab中 c", 5);
-        cells[2].flags |= flags::WIDE;
-        cells[3].flags |= flags::WIDE_TRAIL;
+        add_flags(&mut cells[2], flags::WIDE);
+        add_flags(&mut cells[3], flags::WIDE_TRAIL);
         let (out, map) = rewrap(&[src(&cells, false)], 3, 0, 0, None);
         // Before the waste: identical to the old linear answer, to the column.
         assert_eq!(map.point(0, 0), (0, 0));
         assert_eq!(map.point(0, 1), (0, 1));
-        assert_eq!(map.point(0, 2), landed_at(&out, 0, 2), "the pair's own lead");
+        assert_eq!(
+            map.point(0, 2),
+            landed_at(&out, 0, 2),
+            "the pair's own lead"
+        );
         // After it: the old formula answered (1, 1), the cosmetic ±1. The anchor taken
         // at the waste makes it exact — the bound tightened rather than moving.
         assert_eq!(map.point(0, 4), landed_at(&out, 0, 4));
@@ -792,8 +808,8 @@ mod tests {
         // The way this fix could misplace content: a mid-row anchor answering for a row
         // that never had one. Row 1 is its own logical line and must use its own start.
         let mut cells = row("ab中 c", 5);
-        cells[2].flags |= flags::WIDE;
-        cells[3].flags |= flags::WIDE_TRAIL;
+        add_flags(&mut cells[2], flags::WIDE);
+        add_flags(&mut cells[3], flags::WIDE_TRAIL);
         let next = row("xyz", 3);
         let (out, map) = rewrap(&[src(&cells, false), src(&next, false)], 3, 0, 0, None);
         assert_eq!(map.point(1, 2), landed_at(&out, 1, 2));
@@ -808,11 +824,15 @@ mod tests {
         // width-1 drop, which makes it the most production-likely case of the lot.
         let head = row("abc", 3);
         let mut tail = row("中 x", 3);
-        tail[0].flags |= flags::WIDE;
-        tail[1].flags |= flags::WIDE_TRAIL;
+        add_flags(&mut tail[0], flags::WIDE);
+        add_flags(&mut tail[1], flags::WIDE_TRAIL);
         let (out, map) = rewrap(&[src(&head, true), src(&tail, false)], 4, 0, 0, None);
         assert_eq!(out.len(), 2);
-        assert_eq!(text_of(&out[0]), "abc", "the pair could not fit beside 'abc'");
+        assert_eq!(
+            text_of(&out[0]),
+            "abc",
+            "the pair could not fit beside 'abc'"
+        );
 
         // Row 1's own anchor is (row 0, column 3) — where its walk resumed — so the old
         // formula put its column 0 at (0, 3): the very column the pair vacated.
@@ -829,11 +849,11 @@ mod tests {
         // columns and no output column, so a walk from the row's own anchor over-counts
         // by two. Here the drop is at column 0, so no wrap follows to absorb it.
         let mut cells = row("漢 b", 3);
-        cells[0].flags |= flags::WIDE;
-        cells[1].flags |= flags::WIDE_TRAIL;
+        add_flags(&mut cells[0], flags::WIDE);
+        add_flags(&mut cells[1], flags::WIDE_TRAIL);
         let (out, map) = rewrap(&[src(&cells, false)], 1, 0, 0, None);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].cells[0].ch, 'b');
+        assert_eq!(out[0].cells[0].ch(), 'b');
         // The old formula answered (2, 0): two rows below the one row that exists.
         assert_eq!(map.point(0, 2), landed_at(&out, 0, 2));
         assert_eq!(map.point(0, 2), (0, 0));
@@ -844,14 +864,17 @@ mod tests {
         // The narrowest width a wide pair *can* still occupy — guards against the
         // `need > width` check above accidentally swallowing the width == need case.
         let mut cells = row("a", 3);
-        cells[1].ch = '漢';
-        cells[1].flags |= flags::WIDE;
-        cells[2].ch = ' ';
-        cells[2].flags |= flags::WIDE_TRAIL;
+        cells[1].set_ch('漢');
+        add_flags(&mut cells[1], flags::WIDE);
+        cells[2].set_ch(' ');
+        add_flags(&mut cells[2], flags::WIDE_TRAIL);
         let (out, _) = rewrap(&[src(&cells, false)], 2, 0, 0, None);
         assert_eq!(out.len(), 2, "'a' alone, then the pair on its own row");
-        assert_eq!(out[0].cells[0].ch, 'a');
-        assert_eq!(out[1].cells[0].ch, '漢');
-        assert_eq!(out[1].cells[1].flags & flags::WIDE_TRAIL, flags::WIDE_TRAIL);
+        assert_eq!(out[0].cells[0].ch(), 'a');
+        assert_eq!(out[1].cells[0].ch(), '漢');
+        assert_eq!(
+            out[1].cells[1].flags() & flags::WIDE_TRAIL,
+            flags::WIDE_TRAIL
+        );
     }
 }

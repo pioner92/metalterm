@@ -1,14 +1,13 @@
 //! The instrument that keeps the measurement stands honest about their own shape (R9d-03).
 //!
 //! Every RAM figure this repository ever mismeasured was mismeasured the same way: a stand
-//! drove `Term::advance` in a loop, and a bare `Term` never clears `Screen::batch_rewrites`
-//! — only `Session::pump` and the renderer reach the batch boundary — so the stand accrued
-//! one `u32` per rewritten cell for the life of the process and reported the harness as the
-//! engine. `fuzz.rs`'s RAM stand read **+68 496 KB** of which **65 288 KB** was this vector.
+//! drove `Term::advance` in a loop, and a bare `Term` used to retain one rewrite index per
+//! recycled cell for the life of the process. The early repaint verdict now bounds that
+//! vector at one live grid, while product-shaped batches still clear it at their boundary.
 //!
-//! `artifact_counts` is the permanent positive control: it asserts the bare shape *does*
-//! accrue (the counter can say "growing") and the batched shape ends at zero (it can say
-//! "clean") — a reader stuck at either answer goes red, METHOD §6. The two `#[ignore]`d
+//! `artifact_counts` is the permanent positive control: it asserts the bare shape reports
+//! a bounded repaint and the batched shape ends at zero — a reader stuck at either answer
+//! goes red, METHOD §6. The two `#[ignore]`d
 //! tests are measurement stands: the bare-vs-batched parse timing (the evidence that the
 //! bare timing stands remain valid), and the CJK aligned-vs-straddling print cost (R3i's
 //! straddle-spacer path, which no other stand reaches).
@@ -99,8 +98,14 @@ fn parse_timing_bare_vs_batched() {
     let mbs = |s: f64| stream.len() as f64 / s / (1024.0 * 1024.0);
     println!("whole stream, bare    : {:6.1} MB/s", mbs(best_bare));
     println!("whole stream, batched : {:6.1} MB/s", mbs(best_batched));
-    println!("64 KB chunks, bare    : {:6.1} MB/s", mbs(best_bare_chunked));
-    println!("64 KB chunks, batched : {:6.1} MB/s", mbs(best_batched_chunked));
+    println!(
+        "64 KB chunks, bare    : {:6.1} MB/s",
+        mbs(best_bare_chunked)
+    );
+    println!(
+        "64 KB chunks, batched : {:6.1} MB/s",
+        mbs(best_batched_chunked)
+    );
 }
 
 /// R3i's deferred target: `put_ext` at the straddle spacer. Aligned CJK never straddles;
@@ -148,9 +153,21 @@ fn cjk_print_cost_aligned_vs_straddling() {
         term.finish_batch();
         best_s = best_s.min(t.elapsed().as_secs_f64());
     }
-    println!("aligned    : {:6.1} ms = {:5.1} ns per wide char", best_a * 1e3, best_a / wide_chars * 1e9);
-    println!("straddling : {:6.1} ms = {:5.1} ns per wide char ({} straddles)", best_s * 1e3, best_s / wide_chars * 1e9, N_LINES);
-    println!("delta      : {:6.1} ns per straddled line", (best_s - best_a) / N_LINES as f64 * 1e9);
+    println!(
+        "aligned    : {:6.1} ms = {:5.1} ns per wide char",
+        best_a * 1e3,
+        best_a / wide_chars * 1e9
+    );
+    println!(
+        "straddling : {:6.1} ms = {:5.1} ns per wide char ({} straddles)",
+        best_s * 1e3,
+        best_s / wide_chars * 1e9,
+        N_LINES
+    );
+    println!(
+        "delta      : {:6.1} ns per straddled line",
+        (best_s - best_a) / N_LINES as f64 * 1e9
+    );
 }
 
 #[test]
@@ -159,7 +176,10 @@ fn artifact_counts() {
     let stream = build_output();
     let mut term = Term::new(COLS, ROWS);
     term.advance(&stream, 0);
-    println!("parse corpus, bare        : {} rewrites held", term.screen().batch_rewrite_count());
+    println!(
+        "parse corpus, bare        : {} rewrites held",
+        term.screen().batch_rewrite_count()
+    );
 
     // parse corpus, product boundary per 64 KB chunk
     let mut term = Term::new(COLS, ROWS);
@@ -170,8 +190,11 @@ fn artifact_counts() {
         peak = peak.max(term.screen().batch_rewrite_count());
         term.finish_batch();
     }
-    println!("parse corpus, batched     : {} held at end, peak {} per batch",
-        term.screen().batch_rewrite_count(), peak);
+    println!(
+        "parse corpus, batched     : {} held at end, peak {} per batch",
+        term.screen().batch_rewrite_count(),
+        peak
+    );
 
     // fuzz corpus, bare — the fuzz.rs sustained_output shape (16 MB)
     let line = fuzz_line();
@@ -185,13 +208,13 @@ fn artifact_counts() {
         written += line.len();
     }
     let held = term.screen().batch_rewrite_count();
-    println!("fuzz corpus, bare         : {held} rewrites held = {} KB (u32) at least", held * 4 / 1024);
+    println!(
+        "fuzz corpus, bare         : {held} logical rewrites, backing vector bounded at the repaint threshold"
+    );
     assert!(
-        held > 1_000_000,
-        "a bare Term fed 16 MB of prints held only {held} rewrite indices — either the \
-         boundary is now reached without a Session (update the RAM stands' shape notes) or \
-         batch_rewrite_count stopped reading the vector (METHOD §6: a reader stuck at one \
-         answer)"
+        held > 0 && held <= 120 * 40,
+        "a bare Term fed 16 MB reported {held} rewrites — the early repaint verdict must \
+         remain observable without retaining more indices than the live grid"
     );
 
     // fuzz corpus, product boundary per advance
@@ -208,13 +231,19 @@ fn artifact_counts() {
         term.finish_batch();
         written += line.len();
     }
-    println!("fuzz corpus, batched      : {} held at end, peak {} per batch",
-        term.screen().batch_rewrite_count(), peak);
+    println!(
+        "fuzz corpus, batched      : {} held at end, peak {} per batch",
+        term.screen().batch_rewrite_count(),
+        peak
+    );
     assert_eq!(
         term.screen().batch_rewrite_count(),
         0,
         "the product's batch boundary no longer clears batch_rewrites — every Session-shaped \
          RAM figure is measuring growth again"
     );
-    assert!(peak > 0, "the batched drive recorded no rewrites at all — the counter is blind");
+    assert!(
+        peak > 0,
+        "the batched drive recorded no rewrites at all — the counter is blind"
+    );
 }

@@ -6,5 +6,7 @@
 ## Changed
 
 - Homebrew installs now support both Apple silicon and Intel Macs from the same cask.
+- High-volume command output now parses and drains substantially faster with 25% smaller
+  screen and scrollback cells, tightly bounded line-storage reuse, and no dormant glyph-animation state.
 
 ## Fixed

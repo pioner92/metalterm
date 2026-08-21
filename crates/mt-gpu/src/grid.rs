@@ -17,7 +17,7 @@ pub struct CellInstance {
     pub fg: u32,
     /// RGBA8, sRGB. Alpha 0 means "no background quad".
     pub bg: u32,
-    /// Milliseconds since the renderer epoch. Drives morph and line-in at S3.
+    /// Milliseconds since the renderer epoch. Drives event-based line and input motion.
     pub birth_ms: u32,
     pub flags: u16,
     /// Pre-reflow column; `NO_PREV_COL` when the cell did not move.
@@ -50,9 +50,6 @@ impl CellInstance {
 }
 
 pub mod flags {
-    pub const MORPH: u16 = 1 << 0;
-    pub const MORPH_SHORT: u16 = 1 << 1;
-    pub const FLASH: u16 = 1 << 2;
     pub const BOLD: u16 = 1 << 3;
     pub const ITALIC: u16 = 1 << 4;
     pub const UNDERLINE: u16 = 1 << 5;
@@ -274,18 +271,10 @@ pub struct Uniforms {
     pub cols: u32,
 
     pub time_ms: u32,
-    pub scramble_time: f32,
     pub intensity: f32,
     pub flags_mask: u32,
 
-    pub scramble_origin: [f32; 2],
-    pub scramble_cell: [f32; 2],
-    pub scramble_stride: f32,
-    pub scramble_count: u32,
-    pub scramble_offset: [f32; 2],
-    pub scramble_size: [f32; 2],
-
-    /// RGBA8 sRGB of the grid clear, so the flash can composite in gamma space.
+    /// RGBA8 sRGB of the grid clear.
     pub theme_bg: u32,
     pub theme_dim: u32,
     pub theme_accent: u32,
@@ -312,6 +301,8 @@ pub struct Uniforms {
     pub underline_y: f32,
     pub strike_y: f32,
     pub rule_thickness: f32,
+    /// Explicit padding for MSL's 8-byte `float2` alignment.
+    pub _motion_pad: u32,
 
     /// The commit variant. Appended rather than inserted so every offset above
     /// stays where the shader's struct already puts it.
@@ -331,10 +322,9 @@ pub struct Uniforms {
     /// `new_rows_ms`, or `u32::MAX` when nothing arrived.
     ///
     /// The New line variant is an event — the output gained a line — and
-    /// this is the only place that event is expressed. The per-cell flags cannot: a
-    /// `MORPH_SHORT` cell is one whose position held content before, which on any screen
-    /// that has scrolled once is every cell, output included. Rows below this one had
-    /// their content replaced, and a repaint is not an arrival.
+    /// this is the only place that event is expressed. Per-cell rewrite state cannot
+    /// distinguish an arrival from a reused position after scrolling. Rows below this
+    /// one had their content replaced, and a repaint is not an arrival.
     pub new_rows_from: u32,
     /// The batch that brought them, matched against the cells' own `birth_ms` so a row
     /// that arrived earlier and has since scrolled up cannot re-enter.
@@ -398,22 +388,13 @@ pub struct Uniforms {
     pub ul_colours: u32,
 }
 
-/// Inspector pass toggles — by design each pass has one, default on.
-///
-/// `ALL` is not "what a fresh `Renderer` starts with" — it is the sensible-everything
-/// default for a caller that never touches settings at all, `GridLayout::uniforms()`
-/// among them, so `MORPH` stays in it even though no `Field` sets it any more (`MorphFx`
-/// was deleted 2026-08-17). `Renderer::new` masks `MORPH` back out of its own starting
-/// value instead, which is the one place that used to rely on `apply_all_settings`
-/// correcting it down from `ALL` to the field's off-by-default value.
+/// Inspector pass toggles — by design each live pass has one, default on.
 pub mod fx {
-    pub const MORPH: u32 = 1 << 0;
-    pub const FLASH: u32 = 1 << 1;
     pub const CURSOR: u32 = 1 << 2;
     pub const DECAY: u32 = 1 << 3;
     pub const BLOCKS: u32 = 1 << 4;
     pub const DEPTH: u32 = 1 << 5;
-    pub const ALL: u32 = MORPH | FLASH | CURSOR | DECAY | BLOCKS | DEPTH;
+    pub const ALL: u32 = CURSOR | DECAY | BLOCKS | DEPTH;
 }
 
 /// Default INTENSITY (the design's range 0…1.8, default 1.0).

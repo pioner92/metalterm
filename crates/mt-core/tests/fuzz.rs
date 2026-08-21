@@ -265,8 +265,26 @@ fn gen_utf8(rng: &mut Rng, out: &mut Vec<u8>) {
 }
 
 const OSC_NUMBERS: &[&str] = &[
-    "0", "1", "2", "4", "7", "8", "9", "10", "11", "52", "104", "110", "133", "633", "777", "1337",
-    "", "-1", "99999999999999999999", "abc",
+    "0",
+    "1",
+    "2",
+    "4",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "52",
+    "104",
+    "110",
+    "133",
+    "633",
+    "777",
+    "1337",
+    "",
+    "-1",
+    "99999999999999999999",
+    "abc",
 ];
 
 fn gen_osc(rng: &mut Rng, out: &mut Vec<u8>) {
@@ -482,7 +500,9 @@ fn check(term: &Term, limit: usize, max_cols: u16) -> Result<(), Failure> {
     // A wide character's trailing cell is immediately after its lead, and never orphaned.
     for r in 0..rows {
         for c in 0..cols {
-            let Some(cell) = term.cell(c, r) else { continue };
+            let Some(cell) = term.cell(c, r) else {
+                continue;
+            };
             if cell.flags & flags::WIDE != 0 {
                 let trail = c
                     .checked_add(1)
@@ -685,7 +705,9 @@ fn shrink(steps: &[Step], signature: &str) -> Vec<Step> {
     }
 
     for i in 0..best.len() {
-        let Step::Feed(bytes) = &best[i] else { continue };
+        let Step::Feed(bytes) = &best[i] else {
+            continue;
+        };
         let mut current = bytes.clone();
         let mut chunk = current.len().div_ceil(2).max(1);
         while chunk > 0 && budget > 0 {
@@ -747,7 +769,9 @@ fn fuzz(seeds: impl Iterator<Item = u64>, groups: usize) {
 
     for seed in seeds {
         let steps = script(seed, groups);
-        let Err(failure) = replay(&steps) else { continue };
+        let Err(failure) = replay(&steps) else {
+            continue;
+        };
         if !survey {
             panic!("{}", report(seed, &steps, &failure));
         }
@@ -797,17 +821,18 @@ fn max_rss_bytes() -> u64 {
         return 0;
     }
     let raw = usage.ru_maxrss as u64;
-    if cfg!(target_os = "macos") { raw } else { raw * 1024 }
+    if cfg!(target_os = "macos") {
+        raw
+    } else {
+        raw * 1024
+    }
 }
 
 /// A ceiling, not the exact figure: `Cell` is crate-private, so this cannot be
 /// `size_of::<Cell>()` and has to be kept in step by hand.
 ///
-/// **20 since D3 took `birth_ms` out of the cell**, which left it at 16 bytes. It was 24
-/// against a 20-byte cell; leaving it there would have had this file reporting half again
-/// as much memory as the scrollback actually holds, and the whole point of the figure it
-/// prints is to be comparable across a change that moves it.
-const CELL_BYTES: usize = 20;
+/// Twelve bytes: three packed words preserve exact scalar, RGB, flags and write state.
+const CELL_BYTES: usize = 12;
 
 fn history_bytes(term: &Term) -> usize {
     term.screen().scrollback_cells() * CELL_BYTES + term.screen().mark_storage_bytes()
@@ -832,9 +857,9 @@ fn sustained_output_stays_inside_the_scrollback_limit() {
 
     let mut written = 0usize;
     let mut now = 0u32;
-    // Through the batch boundary `Session::pump` uses, not bare `advance` (R9d-03): a bare
-    // `Term` never clears `batch_rewrites`, and 16 MB of prints accrues ~16.7 M u32 indices
-    // — 65 288 KB, which was ~95% of the RSS figure this test used to print.
+    // Through the batch boundary `Session::pump` uses. The model now bounds a bare term's
+    // rewrite vector at the repaint threshold too, but the RAM stand must still reproduce
+    // the shipped lifecycle rather than rely on that second line of defence.
     while written < 16 * 1024 * 1024 {
         now = now.wrapping_add(8);
         term.begin_batch();

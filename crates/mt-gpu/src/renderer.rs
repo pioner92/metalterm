@@ -21,8 +21,8 @@ use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, FontError, Style};
 use mt_core::{
-    BatchAnimations, Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase,
-    Session, Theme, WinSize, default_theme, mouse,
+    Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase, Session, Theme, WinSize,
+    default_theme, mouse,
     screen::Settle,
 };
 
@@ -682,10 +682,6 @@ struct TypedRun {
     until_ms: u32,
 }
 
-const MORPH_DURATION: f64 = 0.150;
-const MORPH_STAGGER: f64 = 0.008;
-const MORPH_SHORT_DURATION: f64 = 0.130;
-const FLASH_DURATION: f64 = 0.620;
 /// The fold container animates height over **260 ms** at `s = 1`, in every variant.
 /// This was 180 ms before the Motion rows landed; the spec's figure wins, because the
 /// design makes 260 ms the base every other number is stated against.
@@ -968,32 +964,6 @@ impl Default for MotionVariants {
             scale: 1.0,
         }
     }
-}
-
-fn animation_duration(
-    animations: BatchAnimations,
-    flags_mask: u32,
-    motion_enabled: bool,
-    motion: MotionVariants,
-) -> f64 {
-    let mut duration: f64 = 0.0;
-    let s = f64::from(motion.scale);
-    if motion_enabled && flags_mask & fx::MORPH != 0 {
-        if let Some(col) = animations.max_morph_col {
-            duration = duration.max((MORPH_DURATION + f64::from(col) * MORPH_STAGGER) * s);
-        }
-        if animations.short_morph {
-            duration = duration.max(MORPH_SHORT_DURATION * s);
-        }
-    }
-    // New line and Keypress are event-driven elsewhere. `max_morph_col` and
-    // `short_morph` describe glyph substitution, not line arrival or typed input;
-    // borrowing their clocks made a grid repaint keep the Keypress row alive while an
-    // actual sparse New line could receive no frames at all.
-    if flags_mask & fx::FLASH != 0 && animations.flash {
-        duration = duration.max(FLASH_DURATION);
-    }
-    duration
 }
 
 fn keypress_animation_duration(motion_enabled: bool, motion: MotionVariants) -> f64 {
@@ -1305,7 +1275,6 @@ pub struct Renderer {
     pub cursor_shape: CursorShape,
     decay: DecayPool,
     input_decay: InputDecayGate,
-    scramble_built_for: Option<(u32, u32)>,
     /// When the atlas was last repacked, so a texture that cannot hold the working set
     /// degrades to a periodic blink rather than a per-frame one.
     last_atlas_reset: f64,
@@ -1527,8 +1496,8 @@ pub struct Renderer {
     /// **The background only.** Every glyph, wash and explicitly-coloured cell background
     /// is drawn over it at its own alpha through `One / OneMinusSourceAlpha`
     /// (`gpu.rs:119`), so text stays opaque and only the cells nothing painted let the
-    /// desktop through — `cell.metal:761`, "a transparent background with no flash and no
-    /// wash emits nothing: the grid clear already painted it". That is what opacity means
+    /// desktop through — a transparent background with no wash emits no quad because the
+    /// grid clear already painted it. That is what opacity means
     /// in a terminal.
     ///
     /// `1.0` is the shipped value and leaves both paths byte-identical to what they were

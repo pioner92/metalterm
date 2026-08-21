@@ -42,10 +42,9 @@
 //! perfectly plausible-looking; and `--release` is refused loudly, as `mt-core`'s stand does.
 //!
 //! **`ours` drives a bare `Term`, and that is the comparable shape, not an oversight**
-//! (R9d-03): a bare `Term` accrues `batch_rewrites` indices for the life of the process
-//! (~996 K u32 on this corpus, ~3.9 MB) because only `Session::pump` and the renderer clear
-//! them — which is why the RAM stands in `mt-core` must use the batch boundary. This stand
-//! reports time only, and R9i measured the boundary's effect on this exact corpus at 0–4%
+//! (R9d-03). The model now bounds rewrite bookkeeping as soon as a batch irreversibly
+//! crosses the repaint threshold; product RAM stands still use the real batch boundary.
+//! This stand reports time only, and R9i measured the boundary's effect on this exact corpus at 0–4%
 //! with no stable sign across three invocations — under the 14–20% the machine drifts on
 //! identical code — while every foreign engine here is driven equally bare through its own
 //! parser-to-model API. See `parse_throughput.rs`'s header for the numbers.

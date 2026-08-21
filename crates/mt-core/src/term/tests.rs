@@ -155,7 +155,10 @@ fn erase_to_end_of_line_spares_the_deferred_wrap_column() {
 fn erase_to_end_of_line_still_takes_the_cursor_column_mid_row() {
     let mut t = Term::new(5, 3);
     feed(&mut t, "abcde\x1b[1;3H");
-    assert!(!t.state.wrap_pending, "cursor was addressed, so no wrap is pending");
+    assert!(
+        !t.state.wrap_pending,
+        "cursor was addressed, so no wrap is pending"
+    );
 
     feed(&mut t, "\x1b[K");
     let row: String = (0..5).map(|c| t.cell(c, 0).map_or(' ', |x| x.ch)).collect();
@@ -428,17 +431,29 @@ fn a_surplus_parameter_on_a_fixed_arity_final_drops_the_sequence() {
         feed(&mut t, "\x1b[3;3H");
         let before = t.cursor();
         feed(&mut t, bytes);
-        assert_eq!(t.cursor(), before, "{name}: a surplus parameter still moved the caret");
+        assert_eq!(
+            t.cursor(),
+            before,
+            "{name}: a surplus parameter still moved the caret"
+        );
     }
 
     // The two that change content, which is why the row carried a severity.
     let mut t = term(10, 5);
     feed(&mut t, "abcde\x1b[1;1H\x1b[2;1@");
-    assert_eq!(line(&t, 0), "abcde", "a surplus parameter on ICH still shifted the row");
+    assert_eq!(
+        line(&t, 0),
+        "abcde",
+        "a surplus parameter on ICH still shifted the row"
+    );
 
     let mut t = term(10, 5);
     feed(&mut t, "abcde\x1b[1;3H\x1b[0;1K");
-    assert_eq!(line(&t, 0), "abcde", "a surplus parameter on EL still erased");
+    assert_eq!(
+        line(&t, 0),
+        "abcde",
+        "a surplus parameter on EL still erased"
+    );
 
     // **The negative half.** A variadic final is untouched — three parameters on `SGR` are
     // a parameter *list*, and every lineage takes them.
@@ -446,7 +461,11 @@ fn a_surplus_parameter_on_a_fixed_arity_final_drops_the_sequence() {
     feed(&mut plain, "X");
     let mut styled = term(10, 5);
     feed(&mut styled, "\x1b[1;4;31mX");
-    assert_eq!(line(&styled, 0), "X", "SGR with three parameters was rejected; it is variadic");
+    assert_eq!(
+        line(&styled, 0),
+        "X",
+        "SGR with three parameters was rejected; it is variadic"
+    );
     assert_ne!(
         styled.cell(0, 0).map(|c| c.fg),
         plain.cell(0, 0).map(|c| c.fg),
@@ -466,7 +485,11 @@ fn a_surplus_parameter_on_a_fixed_arity_final_drops_the_sequence() {
     feed(&mut t, "abcdefg");
     assert_eq!(line(&t, 1), "", "the control failed: autowrap was still on");
     feed(&mut t, "\x1b[?1;7;25h\x1b[2J\x1b[1;1Habcdefg");
-    assert_eq!(line(&t, 1), "fg", "a private mode list was rejected as surplus parameters");
+    assert_eq!(
+        line(&t, 1),
+        "fg",
+        "a private mode list was rejected as surplus parameters"
+    );
 }
 
 /// `⌘K` keeps the prompt row and takes everything else — screen and history both.
@@ -516,7 +539,11 @@ fn clear_sequence_drops_saved_lines_and_clears_the_display() {
 
     // The whole of what `clear(1)` sends.
     feed(&mut t, "\x1b[3J\x1b[H\x1b[2J");
-    assert_eq!(t.state.screen.scrollback_len(), 0, "`clear` kept saved lines");
+    assert_eq!(
+        t.state.screen.scrollback_len(),
+        0,
+        "`clear` kept saved lines"
+    );
     assert_eq!(line(&t, 0), "", "`clear` left the viewport behind");
     assert_eq!(t.cursor(), (0, 0));
 }
@@ -726,7 +753,7 @@ fn the_alternate_screen_is_separate_and_restores() {
     assert_eq!(line(&t, 0), "primary content", "primary was not restored");
 }
 
-/// Spec §9.7: a redraw in the alternate screen must not scramble the whole screen.
+/// An unchanged alternate-screen redraw must keep the original cell timestamp.
 #[test]
 fn a_redraw_in_the_alternate_screen_does_not_re_animate_unchanged_cells() {
     let mut t = term(20, 3);
@@ -735,8 +762,6 @@ fn a_redraw_in_the_alternate_screen_does_not_re_animate_unchanged_cells() {
     t.advance(b"\x1b[1;1H-- INSERT --", 5000);
     let c = t.cell(0, 0).unwrap();
     assert_eq!(c.birth_ms, 1000, "an identical redraw re-birthed the cell");
-    assert_eq!(c.flags & flags::MORPH, 0);
-    assert_eq!(c.flags & flags::MORPH_SHORT, 0);
 }
 
 #[test]
@@ -890,8 +915,7 @@ fn tabs_advance_to_eight_column_stops() {
 
 #[test]
 fn a_scroll_keeps_moved_cells_from_re_animating() {
-    // Scrolling moves content; it does not change it. Re-birthing on scroll would
-    // make every screenful of output morph twice.
+    // Scrolling moves content; it does not change it, so it must preserve timestamps.
     let mut t = term(10, 3);
     t.advance(b"one\r\ntwo\r\nthree", 1000);
     let before = t.cell(0, 1).unwrap().birth_ms;
@@ -960,7 +984,11 @@ fn ris_clears_the_saved_dec_cursor_too() {
     feed(&mut t, "\x1b[5;5H\x1b7"); // move, then DECSC-save that position
     feed(&mut t, "\x1bc"); // RIS
     feed(&mut t, "\x1b8"); // DECRC: must land on the post-reset home, not (4, 4)
-    assert_eq!(t.cursor(), (0, 0), "ESC 8 after RIS restored a pre-reset cursor");
+    assert_eq!(
+        t.cursor(),
+        (0, 0),
+        "ESC 8 after RIS restored a pre-reset cursor"
+    );
 }
 
 #[test]
@@ -1021,7 +1049,10 @@ fn a_default_stop_in_front_outranks_a_custom_one_behind_it() {
     feed(&mut t, "\x1b[5G\x1b[I"); // move to 0-based 4, CHT (forward tab) once
     assert_eq!(t.state.col, 8, "the default stop at 0-based 8 comes first");
     feed(&mut t, "\x1b[I"); // one more, from the default stop
-    assert_eq!(t.state.col, 9, "and the custom stop at 0-based 9 is the next one");
+    assert_eq!(
+        t.state.col, 9,
+        "and the custom stop at 0-based 9 is the next one"
+    );
 }
 
 /// A single `HTS` adds one stop; it must not disturb the every-8 grid everywhere
@@ -1032,7 +1063,10 @@ fn hts_does_not_erase_the_default_grid_elsewhere() {
     let mut t = term(40, 5);
     feed(&mut t, "\x1b[5G\x1bH"); // HTS at col 5 (1-based) = 0-based index 4
     feed(&mut t, "\x1b[11G\t"); // col 11 (1-based) = index 10, plain Tab
-    assert_eq!(t.state.col, 16, "the default grid must still apply past the HTS stop");
+    assert_eq!(
+        t.state.col, 16,
+        "the default grid must still apply past the HTS stop"
+    );
 }
 
 /// `TBC 0` clears the stop under the cursor whoever put it there. Both halves matter:
@@ -1044,12 +1078,18 @@ fn tbc_clears_the_stop_at_the_cursor_custom_or_default() {
     let mut t = term(40, 5);
     feed(&mut t, "\x1b[10G\x1bH\x1b[0g"); // set a stop at 0-based 9, then clear it
     feed(&mut t, "\x1b[5G\x1b[I");
-    assert_eq!(t.state.col, 8, "the cleared custom stop is gone; the default at 8 stands");
+    assert_eq!(
+        t.state.col, 8,
+        "the cleared custom stop is gone; the default at 8 stands"
+    );
 
     let mut t = term(40, 5);
     feed(&mut t, "\x1b[9G\x1b[0g"); // sit on the *default* stop at 0-based 8 and clear it
     feed(&mut t, "\x1b[1G\x1b[I");
-    assert_eq!(t.state.col, 16, "a cleared default stop is gone too — tab on to 16");
+    assert_eq!(
+        t.state.col, 16,
+        "a cleared default stop is gone too — tab on to 16"
+    );
 }
 
 /// `TBC 3` — unlike `TBC 0` above — clears every column at once, the power-on grid
@@ -1059,14 +1099,20 @@ fn tbc_3_clears_every_stop_including_the_default_grid() {
     let mut t = term(40, 5);
     feed(&mut t, "\x1b[3g"); // TBC Ps=3: clear every stop, no HTS ever run
     feed(&mut t, "\x1b[5G\x1b[I"); // col 5 (1-based) = index 4, CHT once
-    assert_eq!(t.state.col, 39, "TBC 3 must leave no stops — straight to the right margin");
+    assert_eq!(
+        t.state.col, 39,
+        "TBC 3 must leave no stops — straight to the right margin"
+    );
 }
 
 #[test]
 fn cbt_without_a_custom_stop_uses_the_default_grid_backwards() {
     let mut t = term(40, 5);
     feed(&mut t, "\x1b[20G\x1b[Z"); // col 20 (1-based) = 0-based 19; back-tab once
-    assert_eq!(t.state.col, 16, "0-based col 16 is the default stop below 19");
+    assert_eq!(
+        t.state.col, 16,
+        "0-based col 16 is the default stop below 19"
+    );
 }
 
 /// The stop table is per-column, so a resize has to reshape it — and this pins *how*,
@@ -1081,7 +1127,10 @@ fn a_resize_keeps_the_custom_stops_inside_the_surviving_columns() {
     feed(&mut t, "\x1b[1G\t");
     assert_eq!(t.state.col, 3, "the custom stop survived the widening");
     feed(&mut t, "\x1b[17G\t"); // 0-based 16, tabbing into columns that did not exist before
-    assert_eq!(t.state.col, 24, "the grown region arrived carrying the default grid");
+    assert_eq!(
+        t.state.col, 24,
+        "the grown region arrived carrying the default grid"
+    );
     t.resize(20, 5);
     feed(&mut t, "\x1b[1G\t");
     assert_eq!(t.state.col, 3, "and it is still there after shrinking back");
@@ -1105,7 +1154,11 @@ fn g0_dec_graphics_translates_immediately_with_no_shift_out() {
     );
     feed(&mut t, "\x1b(B"); // SCS G0 back to ASCII
     feed(&mut t, "q");
-    assert_eq!(t.cell(1, 0).unwrap().ch, 'q', "ESC(B must restore literal ASCII");
+    assert_eq!(
+        t.cell(1, 0).unwrap().ch,
+        'q',
+        "ESC(B must restore literal ASCII"
+    );
 }
 
 /// The `screen`/`tmux` idiom (`enacs=\E(B\E)0`, `smacs=^N`, `rmacs=^O`): G0 stays
@@ -1124,7 +1177,11 @@ fn so_si_switch_between_g0_and_a_separately_designated_g1() {
         '\u{2500}',
         "SO must invoke G1, which enacs designated DEC special graphics"
     );
-    assert_eq!(t.cell(1, 0).unwrap().ch, 'q', "SI must invoke G0, which is still ASCII");
+    assert_eq!(
+        t.cell(1, 0).unwrap().ch,
+        'q',
+        "SI must invoke G0, which is still ASCII"
+    );
 }
 
 /// Beyond the horizontal line: the corner and tee glyphs tmux/vim box-drawing
@@ -1139,12 +1196,11 @@ fn dec_special_graphics_covers_the_box_drawing_set() {
     }
 }
 
-
-#[path = "tests/osc.rs"]
-mod osc;
 #[path = "tests/alternate_dcs.rs"]
 mod alternate_dcs;
-#[path = "tests/modes.rs"]
-mod modes;
 #[path = "tests/cursor_keyboard.rs"]
 mod cursor_keyboard;
+#[path = "tests/modes.rs"]
+mod modes;
+#[path = "tests/osc.rs"]
+mod osc;

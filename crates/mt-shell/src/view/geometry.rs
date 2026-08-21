@@ -48,8 +48,7 @@ pub(super) fn is_window_visible(window: &NSWindow) -> bool {
 
 /// The system's Reduce Motion setting.
 ///
-/// Under it, morph and the cursor ease are dropped and the flash is kept: the flash
-/// carries information about what changed, the others are motion for its own sake.
+/// The renderer uses this to suppress decorative motion while retaining static state.
 pub(super) fn reduce_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }

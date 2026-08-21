@@ -65,8 +65,7 @@ fn a_shell_at_its_prompt_is_not_a_running_command() {
     let mut idle = false;
     while Instant::now() < deadline && !idle {
         session.pump(1000);
-        idle = !session.has_foreground_command()
-            && session.foreground_process_name().is_some();
+        idle = !session.has_foreground_command() && session.foreground_process_name().is_some();
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -151,7 +150,10 @@ fn only_a_raw_mode_foreground_command_reads_raw_input() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(session.has_foreground_command(), "`sleep` never took the foreground");
+    assert!(
+        session.has_foreground_command(),
+        "`sleep` never took the foreground"
+    );
     assert!(
         !session.foreground_reads_raw_input(),
         "a canonical command was mistaken for a raw-input TUI"
@@ -366,7 +368,12 @@ fn a_stopped_child_cannot_grow_the_write_queue_past_its_cap() {
         rejected += usize::from(!s.write(&chunk));
     }
     let elapsed = started.elapsed();
-    let queued = s.write_queue.0.lock().map(|q| q.len()).unwrap_or(usize::MAX);
+    let queued = s
+        .write_queue
+        .0
+        .lock()
+        .map(|q| q.len())
+        .unwrap_or(usize::MAX);
     unsafe { libc::kill(pid, libc::SIGCONT) };
 
     assert!(
@@ -374,7 +381,10 @@ fn a_stopped_child_cannot_grow_the_write_queue_past_its_cap() {
         "2.5 MB into a stopped child left {queued} bytes queued, past the \
          {WRITE_QUEUE_CAP}-byte cap"
     );
-    assert!(rejected > 0, "a saturated queue never reported backpressure");
+    assert!(
+        rejected > 0,
+        "a saturated queue never reported backpressure"
+    );
     // Rejection is immediate and explicit; AppKit can signal it without freezing.
     assert!(
         elapsed < Duration::from_millis(200),
@@ -401,7 +411,12 @@ fn typing_into_a_dead_session_queues_nothing() {
         s.write(b"hello there\r");
     }
     let elapsed = started.elapsed();
-    let queued = s.write_queue.0.lock().map(|q| q.len()).unwrap_or(usize::MAX);
+    let queued = s
+        .write_queue
+        .0
+        .lock()
+        .map(|q| q.len())
+        .unwrap_or(usize::MAX);
     assert_eq!(queued, 0, "keystrokes piled up behind a child that is gone");
     assert!(
         elapsed < Duration::from_millis(100),
@@ -476,13 +491,7 @@ fn wait_until_stopped(pid: libc::pid_t, timeout: Duration) -> bool {
     while Instant::now() < deadline {
         let mut status = 0;
         // SAFETY: `pid` is this test's child and `status` is a valid out-pointer.
-        let rc = unsafe {
-            libc::waitpid(
-                pid,
-                &mut status,
-                libc::WNOHANG | libc::WUNTRACED,
-            )
-        };
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
         if rc == pid {
             return libc::WIFSTOPPED(status);
         }
@@ -763,7 +772,7 @@ fn dropping_a_session_takes_the_shell_with_it() {
     );
 }
 
-/// §5: bytes that change nothing visible must not schedule animation.
+/// Bytes that change nothing visible must report no work.
 #[test]
 fn an_idle_session_reports_nothing_to_do() {
     let mut s = Session::spawn(size()).expect("could not spawn a session");
@@ -774,7 +783,6 @@ fn an_idle_session_reports_nothing_to_do() {
     }
     let u = s.pump(2000);
     assert!(u.is_noop(), "an idle session reported work: {u:?}");
-    assert!(u.animations.is_empty());
 }
 
 #[test]
@@ -807,21 +815,6 @@ fn a_semantic_commit_event_survives_a_coalesced_fast_command() {
     let update = s.pump(1100);
     assert_eq!(s.semantic_phase(), SemanticPhase::Input);
     assert_eq!(update.committed_blocks, vec![input_block]);
-}
-
-#[test]
-fn real_output_does_schedule_animation() {
-    let mut s = Session::spawn(size()).expect("could not spawn a session");
-    s.write(b"echo animate-me\n");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        let u = s.pump(1000);
-        if u.changed && !u.animations.is_empty() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("real output never scheduled animation");
 }
 
 #[test]
@@ -951,7 +944,11 @@ fn session_answers_model_queries_without_the_term() {
     // they are not the same getter.
     assert_eq!(session.cursor_line(), 5);
     assert_eq!(session.high_line(), high_before.max(5));
-    assert_eq!(session.line_at_row(0), 0, "five lines in a 24-row screen never scrolls");
+    assert_eq!(
+        session.line_at_row(0),
+        0,
+        "five lines in a 24-row screen never scrolls"
+    );
 
     // Fed as a separate batch so `cursor_line` moves without `high_line` following:
     // three distinct values now stand at once, so a swap between any two of
@@ -1024,7 +1021,11 @@ fn session_owns_model_mutations() {
     // the delegation reaches the real `Term::set_theme` rather than a stub.
     session.feed_bytes(b"\x1b[2J\x1b[H\x1b[0mX");
     session.pump(1000);
-    let ember = crate::THEMES.iter().find(|t| t.key == "ember").copied().unwrap();
+    let ember = crate::THEMES
+        .iter()
+        .find(|t| t.key == "ember")
+        .copied()
+        .unwrap();
     session.set_theme(ember);
     assert_eq!(session.cell(0, 0).unwrap().fg, ember.fg);
 
@@ -1038,7 +1039,15 @@ fn session_owns_model_mutations() {
 
     // Drained, not read: a second reader would restart an animation, or move
     // anchors by, a rewrap already half-consumed.
-    session.resize(WinSize { cols: 10, rows: 6, width_px: 800, height_px: 480 }, false);
+    session.resize(
+        WinSize {
+            cols: 10,
+            rows: 6,
+            width_px: 800,
+            height_px: 480,
+        },
+        false,
+    );
     assert!(session.take_settle().is_some());
     assert!(session.take_settle().is_none());
     assert!(session.take_reflow_map().is_some());
@@ -1046,4 +1055,21 @@ fn session_owns_model_mutations() {
 
     session.clear_screen_and_history();
     assert_eq!(session.scrollback_len(), 0);
+}
+
+#[test]
+fn parse_budget_only_grows_for_a_real_backlog() {
+    assert_eq!(parse_budget(0), PARSE_BUDGET);
+    assert_eq!(parse_budget(READ_CHUNK), PARSE_BUDGET);
+    assert_eq!(parse_budget(BACKLOG_FLOOR), PARSE_BUDGET);
+
+    let mid = parse_budget(BACKLOG_FLOOR + (QUEUE_CAP - BACKLOG_FLOOR) / 2);
+    assert!(mid > PARSE_BUDGET && mid < PARSE_BUDGET_MAX);
+    assert_eq!(parse_budget(QUEUE_CAP), PARSE_BUDGET_MAX);
+    assert_eq!(parse_budget(QUEUE_CAP + READ_CHUNK), PARSE_BUDGET_MAX);
+}
+
+#[test]
+fn backlogged_parse_budget_leaves_room_in_a_120_hz_frame() {
+    assert!(PARSE_BUDGET_MAX < Duration::from_micros(8_333));
 }

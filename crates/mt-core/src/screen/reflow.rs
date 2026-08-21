@@ -28,7 +28,11 @@ impl Screen {
     /// Sets or clears the row's continuation. `true` puts it back on the last column, which is
     /// where a wrap always puts it: the row filled, so the fact is about that column.
     pub fn set_wrapped(&mut self, row: u16, wrapped: bool) {
-        let col = if wrapped { self.cols.saturating_sub(1) } else { NO_WRAP };
+        let col = if wrapped {
+            self.cols.saturating_sub(1)
+        } else {
+            NO_WRAP
+        };
         if let Some(slot) = self.wrap_col.get_mut(usize::from(row)) {
             *slot = col;
         }
@@ -118,9 +122,9 @@ impl Screen {
                 // and half a character is not one. (The rewrap `reflow` does for the
                 // primary screen drops such a pair outright; this is that rule for the
                 // alternate screen, which is truncated rather than rewrapped.)
-                let trail_cut = col + 1 == cols && cell.flags & flags::WIDE != 0;
+                let trail_cut = col + 1 == cols && cell.flags() & flags::WIDE != 0;
                 if trail_cut {
-                    cell = Cell::erased(self.default_fg, Blank::bg(cell.bg));
+                    cell = Cell::erased(self.default_fg, Blank::bg(cell.bg()));
                 }
                 next[dst] = cell;
                 next_row_content[usize::from(row)] += u16::from(next[dst].occupies_row());
@@ -131,11 +135,18 @@ impl Screen {
                     next_links[dst] = if trail_cut { NO_LINK } else { self.links[src] };
                 }
                 if !next_ul_colours.is_empty() {
-                    next_ul_colours[dst] =
-                        if trail_cut { NO_UL_COLOUR } else { self.ul_colours[src] };
+                    next_ul_colours[dst] = if trail_cut {
+                        NO_UL_COLOUR
+                    } else {
+                        self.ul_colours[src]
+                    };
                 }
                 if !next_clusters.is_empty() {
-                    next_clusters[dst] = if trail_cut { NO_CLUSTER } else { self.clusters[src] };
+                    next_clusters[dst] = if trail_cut {
+                        NO_CLUSTER
+                    } else {
+                        self.clusters[src]
+                    };
                 }
                 // The timing travels with the cell it describes, exactly as the marks and
                 // the links above do. Before D3 this was free — it rode inside `Cell` — and
@@ -165,6 +176,9 @@ impl Screen {
         // of a new height. `normalize` above put the rows in order, so identity is right.
         self.row_map = (0..rows).collect();
         self.dirty = vec![true; usize::from(rows)];
+        // The resized rows were copied wholesale. Conservatively mark their full width;
+        // subsequent whole-row erases narrow this bound again.
+        self.row_extent = vec![cols; usize::from(rows)];
         self.wrap_col = vec![NO_WRAP; usize::from(rows)];
         self.clamp_view();
     }
@@ -203,7 +217,11 @@ impl Screen {
             // holds nothing behind it — that is a caret on a fresh line after a wrapped
             // one, which is below the content and must keep being treated as such.
             let continues = cursor.0 > 0 && cursor.1 > 0 && self.is_wrapped(cursor.1 - 1);
-            if continues { used.max(cursor.1 + 1) } else { used }
+            if continues {
+                used.max(cursor.1 + 1)
+            } else {
+                used
+            }
         };
         let history_len = self.history.len();
 
@@ -261,8 +279,8 @@ impl Screen {
         // The cursor's own source row, so the rewrap knows which trailing blanks are not
         // trailing at all. History rows come first, so the live row `cursor.1` sits that
         // many entries in.
-        let cursor_source = (!cursor_below)
-            .then(|| (history_len - head + usize::from(cursor.1), cursor.0));
+        let cursor_source =
+            (!cursor_below).then(|| (history_len - head + usize::from(cursor.1), cursor.0));
         let (out, map) = rewrap(&sources, cols, base, base, cursor_source);
         drop(sources);
 
@@ -335,13 +353,14 @@ impl Screen {
         self.clusters = Vec::new();
         self.ul_colours = Vec::new();
         self.row_content = vec![0; usize::from(rows)];
+        self.tail_cell = Cell::blank(self.default_fg);
+        self.row_extent = vec![0; usize::from(rows)];
         self.wrap_col = vec![NO_WRAP; usize::from(rows)];
 
         // **A rewrap resets the timing, and that is a behaviour change worth naming.**
-        // Before D3 `birth_ms` rode inside the cell, so it crossed a rewrap with it and a
-        // morph already in flight carried on from its original birth. Now every cell reads
-        // as settled the moment the buffer is rewrapped, which cuts an in-flight animation
-        // short.
+        // Before D3 `birth_ms` rode inside the cell, so it crossed a rewrap with it. Now
+        // every cell reads as settled the moment the buffer is rewrapped, which cuts any
+        // in-flight event-based entrance short.
         //
         // Left this way on purpose rather than for want of a mechanism: `OutRow::from`
         // already records where each cell came from — `record_settle` below reads it — so
@@ -424,6 +443,9 @@ impl Screen {
 
     /// Lays one rewrapped row into the live grid.
     fn write_reflowed_row(&mut self, row: u16, source: &OutRow) {
+        // This path lays side tables and cells down wholesale; a conservative full-row
+        // bound keeps the tail invariant without duplicating its content analysis.
+        self.reach_all(row);
         let stride = usize::from(self.cols);
         let at = self.row_start(row);
         let count = source.cells.len().min(stride);
@@ -503,7 +525,7 @@ impl Screen {
         self.counters
     }
 
-    pub(super) fn replace_cell(&mut self, index: usize, row: u16, cell: Cell) {
+    pub(super) fn replace_cell(&mut self, index: usize, row: u16, col: u16, cell: Cell) {
         let old_occupied = self.cells[index].occupies_row();
         let new_occupied = cell.occupies_row();
         if old_occupied != new_occupied {
@@ -525,8 +547,68 @@ impl Screen {
             }
         }
         self.cells[index] = cell;
+        self.reach(row, col);
         self.counters.cell_writes += 1;
     }
+
+    /// Widens a row's tail bound to include one column.
+    #[inline]
+    pub(super) fn reach(&mut self, row: u16, col: u16) {
+        if let Some(slot) = self.row_extent.get_mut(usize::from(row)) {
+            let want = col.saturating_add(1).min(self.cols);
+            if *slot < want {
+                *slot = want;
+            }
+        }
+    }
+
+    /// Conservatively gives up tracking one row's narrow tail.
+    #[inline]
+    pub(super) fn reach_all(&mut self, row: u16) {
+        if let Some(slot) = self.row_extent.get_mut(usize::from(row)) {
+            *slot = self.cols;
+        }
+    }
+
+    /// Conservatively gives up tracking every row, used after changing the shared tail.
+    pub(super) fn reach_all_rows(&mut self) {
+        let cols = self.cols;
+        self.row_extent.clear();
+        self.row_extent.resize(usize::from(self.rows), cols);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_extents_hold(&self, row: u16) {
+        let extent = usize::from(self.row_extent[usize::from(row)]);
+        let base = self.row_start(row);
+        for col in extent..usize::from(self.cols) {
+            let i = base + col;
+            assert_eq!(
+                self.cells[i], self.tail_cell,
+                "row {row} col {col} is past extent {extent} but differs from the tail"
+            );
+            assert_eq!(
+                self.birth[i], 0,
+                "row {row} col {col} past extent carries a birth"
+            );
+            if !self.marks.is_empty() {
+                assert_eq!(self.marks[i], NO_MARKS);
+            }
+            if !self.links.is_empty() {
+                assert_eq!(self.links[i], NO_LINK);
+            }
+            if !self.clusters.is_empty() {
+                assert_eq!(self.clusters[i], NO_CLUSTER);
+            }
+            if !self.ul_colours.is_empty() {
+                assert_eq!(self.ul_colours[i], NO_UL_COLOUR);
+            }
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    pub(super) fn debug_extents_hold(&self, _row: u16) {}
 
     pub(super) fn recount_row(&mut self, row: u16) {
         if row >= self.rows {
@@ -540,8 +622,7 @@ impl Screen {
             .count() as u16;
         self.row_content[usize::from(row)] = count;
         if count != 0 {
-            self.last_content_row =
-                Some(self.last_content_row.map_or(row, |last| last.max(row)));
+            self.last_content_row = Some(self.last_content_row.map_or(row, |last| last.max(row)));
         } else if self.last_content_row == Some(row) {
             self.last_content_row = self.row_content[..usize::from(row)]
                 .iter()
@@ -642,15 +723,16 @@ impl Screen {
     /// nowhere near a frame path.
     pub fn retint_default_fg(&mut self, fg: u32) {
         self.default_fg = fg;
+        self.reach_all_rows();
         for cell in &mut self.cells {
-            if cell.flags & flags::DEFAULT_FG != 0 {
-                cell.fg = fg;
+            if cell.flags() & flags::DEFAULT_FG != 0 {
+                cell.set_fg(fg);
             }
         }
         for line in &mut self.history {
             for cell in line.cells.iter_mut() {
-                if cell.flags & flags::DEFAULT_FG != 0 {
-                    cell.fg = fg;
+                if cell.flags() & flags::DEFAULT_FG != 0 {
+                    cell.set_fg(fg);
                 }
             }
         }
@@ -712,43 +794,70 @@ impl Screen {
             return;
         }
         let base = self.row_start(row);
-        let full = &self.cells[base..base + usize::from(self.cols)];
+        self.debug_extents_hold(row);
+        let visible = if self.tail_cell.occupies_row() {
+            usize::from(self.cols)
+        } else {
+            usize::from(self.row_extent[usize::from(row)])
+        };
+        let full = &self.cells[base..base + visible];
         // A cell is worth keeping if it draws anything: a character, a background, or a
         // decoration. `written` is not enough — an erased cell is written but blank. A blank
         // carrying a combining mark is kept too, which is why the marks are read first.
-        let row_marks = (!self.marks.is_empty())
-            .then(|| &self.marks[base..base + usize::from(self.cols)]);
+        let row_marks = (!self.marks.is_empty()).then(|| &self.marks[base..base + visible]);
         let keep = content_len(full, row_marks);
 
-        let marks = (!self.marks.is_empty() && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
-            .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
+        let marks = (!self.marks.is_empty()
+            && self.marks[base..base + keep].iter().any(|m| *m != NO_MARKS))
+        .then(|| self.marks[base..base + keep].to_vec().into_boxed_slice());
         // Same test for the same reason: a line that scrolls off with no link in it must
         // not carry an array of zeroes down the whole scrollback.
         let links = (!self.links.is_empty()
-            && self.links[base..base + keep].iter().any(|id| *id != NO_LINK))
+            && self.links[base..base + keep]
+                .iter()
+                .any(|id| *id != NO_LINK))
         .then(|| self.links[base..base + keep].to_vec().into_boxed_slice());
         // And again for the cluster ids. A cluster's base character is a pictograph, never
         // a blank, so `content_len` above already counts the column it sits on and the
         // extent needs no third dimension — what would be lost without this is the *id*,
         // and a family emoji that scrolls into history would come back as its first scalar.
         let clusters = (!self.clusters.is_empty()
-            && self.clusters[base..base + keep].iter().any(|id| *id != NO_CLUSTER))
+            && self.clusters[base..base + keep]
+                .iter()
+                .any(|id| *id != NO_CLUSTER))
         .then(|| self.clusters[base..base + keep].to_vec().into_boxed_slice());
         // And a fourth time for the underline colours. Same shape, same reason, and the same
         // guard against the array of zeroes: a session that ran one `SGR 58` on one line must
         // not spend four bytes a cell on the ten thousand lines that follow it.
         let ul_colours = (!self.ul_colours.is_empty()
-            && self.ul_colours[base..base + keep].iter().any(|c| *c != NO_UL_COLOUR))
-        .then(|| self.ul_colours[base..base + keep].to_vec().into_boxed_slice());
+            && self.ul_colours[base..base + keep]
+                .iter()
+                .any(|c| *c != NO_UL_COLOUR))
+        .then(|| {
+            self.ul_colours[base..base + keep]
+                .to_vec()
+                .into_boxed_slice()
+        });
 
         // A line leaving the top for history makes the two contiguous again: the screen
         // now continues exactly what was just pushed.
         self.history_joins_screen = true;
-        if self.history.len() == self.history_limit {
-            self.history.pop_front();
-        }
+        let recycled = (self.history.len() == self.history_limit)
+            .then(|| self.history.pop_front())
+            .flatten();
+        // Once the bounded history is full, an evicted line of the same trimmed length is
+        // already the exact allocation its replacement needs. Reusing it avoids allocator
+        // traffic without retaining a single extra byte; unequal shapes still allocate an
+        // exact-sized box, preserving the scrollback's tight RAM contract.
+        let cells = match recycled {
+            Some(mut old) if old.cells.len() == keep => {
+                old.cells.copy_from_slice(&full[..keep]);
+                old.cells
+            }
+            _ => full[..keep].to_vec().into_boxed_slice(),
+        };
         self.history.push_back(HistoryLine {
-            cells: full[..keep].to_vec().into_boxed_slice(),
+            cells,
             extras: LineExtras::pack(marks, links, clusters, ul_colours),
             // Read through `is_wrapped`, not off the array: the line is about to lose its blank
             // tail, so after this push nothing can ask its last column again.
@@ -785,7 +894,11 @@ impl Screen {
     ///
     /// A history line answers `0` — see [`Self::birth`]: settled by definition, and `0` is
     /// what stops a scrolled-off row re-animating.
-    pub(super) fn view_cell_with_birth(&self, col: u16, row: u16) -> Option<(Cell, Marks, ClusterId, u32, u32)> {
+    pub(super) fn view_cell_with_birth(
+        &self,
+        col: u16,
+        row: u16,
+    ) -> Option<(Cell, Marks, ClusterId, u32, u32)> {
         // One row past the bottom is addressable: a sub-line scroll offset slides the grid
         // up by part of a cell and needs the row that comes into view underneath. With the
         // view at the bottom it resolves to nothing, as it should.
@@ -801,7 +914,7 @@ impl Screen {
             // the live branch below: an `Option<Box<[u32]>>` deref and an index, behind a
             // flag test that is false for every cell of every ordinary line. A plain glyph
             // pays the bit test it was already paying to decide whether it has a rule.
-            let ul = if cell.flags & flags::UNDERLINE != 0 {
+            let ul = if cell.flags() & flags::UNDERLINE != 0 {
                 line.ul_colour(col)
             } else {
                 NO_UL_COLOUR
@@ -811,7 +924,7 @@ impl Screen {
         let live_row = row.checked_sub(offset as u16)?;
         let index = self.index(col, live_row)?;
         let cell = self.cells[index];
-        let ul = if cell.flags & flags::UNDERLINE != 0 {
+        let ul = if cell.flags() & flags::UNDERLINE != 0 {
             self.ul_colours.get(index).copied().unwrap_or(NO_UL_COLOUR)
         } else {
             NO_UL_COLOUR
@@ -824,5 +937,4 @@ impl Screen {
             ul,
         ))
     }
-
 }

@@ -3,7 +3,7 @@
 // The handoff specifies a compute kernel integrating the pool each frame with atomic
 // compaction. It does not need one: under constant gravity the trajectory is closed
 // form, so a particle's position at time t follows from its birth, start position and
-// start velocity — exactly the way glyph morph works. No compute pass, and the pool is
+// start velocity. No compute pass, and the pool is
 // written once per deletion rather than every frame.
 
 #include <metal_stdlib>

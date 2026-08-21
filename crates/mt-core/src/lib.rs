@@ -31,8 +31,8 @@ pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, ShellSettings, WinSize, set_shell_settings, shell_settings_declared};
 pub use reflow::ReflowMap;
 pub use screen::{
-    BatchAnimations, ClusterId, Deletion, LinkId, NO_CLUSTER, NO_LINK, Reflowed, Screen, ScreenMode,
-    ext_flags, flags,
+    ClusterId, Deletion, LinkId, NO_CLUSTER, NO_LINK, Reflowed, Screen, ScreenMode, ext_flags,
+    flags,
 };
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::{ChildExit, Session};

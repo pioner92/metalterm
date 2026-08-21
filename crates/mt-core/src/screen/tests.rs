@@ -22,7 +22,10 @@ fn erasing_a_cell_clears_its_birth() {
 
     s.erase_cells(0, 0, 1, Blank::NONE);
     // An erased cell holds a space and reports nothing to draw, so read the array directly.
-    assert_eq!(s.birth[0], 0, "the erase left a stale birth on the cell it wiped");
+    assert_eq!(
+        s.birth[0], 0,
+        "the erase left a stale birth on the cell it wiped"
+    );
 
     // The whole-row fast path is a separate site, and the public `erase_cells` cannot
     // reach it — it passes `decay: true`, which the fast path excludes. Only a scroll's
@@ -85,7 +88,11 @@ fn a_shifted_cell_keeps_its_birth() {
     s.put(1, 0, 'b', FG, 0, 0, 1000);
 
     s.insert_cells(0, 0, 2, Blank::NONE);
-    assert_eq!(s.cell(2, 0).expect("shifted").ch, 'a', "the setup did not shift");
+    assert_eq!(
+        s.cell(2, 0).expect("shifted").ch,
+        'a',
+        "the setup did not shift"
+    );
     assert_eq!(
         s.cell(2, 0).expect("shifted").birth_ms,
         1000,
@@ -118,23 +125,37 @@ fn a_shifted_cell_keeps_its_birth() {
         "the delete re-birthed the cell it moved"
     );
     let tail = s.row_start(0) + usize::from(last);
-    assert_eq!(s.birth[tail], 0, "the tail the delete vacated kept a stale birth");
+    assert_eq!(
+        s.birth[tail], 0,
+        "the tail the delete vacated kept a stale birth"
+    );
 }
 
-/// The scrollback is 10 000 lines wide multiplied by this number — a 17th byte is 20
-/// after alignment, a quarter more memory. `ext` is deliberately in the padding the
-/// struct already had; anything that pushes past it has to go somewhere else instead.
+/// The scrollback is 10 000 lines wide multiplied by this number. The three-word layout
+/// keeps exact Unicode, RGB, flags and write state while dropping the invariant alpha
+/// bytes; a fourth word would add a third to both scrollback storage and cache traffic.
 ///
-/// **Sixteen since D3, and the four bytes that left were `birth_ms`.** It is a property
+/// `birth_ms` remains a property
 /// of a *live* cell — when it was last written — and a history line has no use for it:
 /// settled by definition, and the renderer needs `0` there anyway so a scrolled-off row
-/// cannot re-animate. It lives in `Screen::birth` now, indexed like `cells`, which costs
-/// the live grid nothing (the array is exactly the space the field left) and takes 20%
-/// off the scrollback, which is 10 000 lines against one screen.
+/// cannot re-animate. It lives in `Screen::birth`, indexed like `cells`, so history does
+/// not pay for it.
 #[test]
-fn the_cell_stays_sixteen_bytes() {
-    assert_eq!(size_of::<Cell>(), 16);
+fn the_cell_stays_twelve_bytes() {
+    assert_eq!(size_of::<Cell>(), 12);
     assert_eq!(align_of::<Cell>(), 4);
+}
+
+#[test]
+fn the_packed_cell_round_trips_every_logical_field() {
+    let cell = Cell::new('\u{10ffff}', 0x1234_56ff, 0xabcd_efff, u16::MAX, 7, true);
+    assert_eq!(cell.ch(), '\u{10ffff}');
+    assert_eq!(cell.fg(), 0x1234_56ff);
+    assert_eq!(cell.bg(), 0xabcd_efff);
+    assert_eq!(cell.flags(), u16::MAX);
+    assert_eq!(cell.ext(), 7);
+    assert!(cell.written());
+    assert!(cell.matches_write('\u{10ffff}', 0x1234_56ff, 0xabcd_efff, ATTR_MASK, 7));
 }
 
 /// The second number the scrollback multiplies, and the one nothing pinned until now.
@@ -167,13 +188,12 @@ fn concealing_text_that_is_already_there_still_writes() {
 }
 
 #[test]
-fn a_first_write_morphs_with_the_long_curve() {
+fn a_first_write_records_its_birth() {
     let mut s = screen();
     s.write_row(0, "abc", 1000);
     let c = s.cell(0, 0).unwrap();
     assert_eq!(c.ch, 'a');
-    assert_eq!(c.flags & flags::MORPH, flags::MORPH);
-    assert_eq!(c.flags & flags::FLASH, 0, "a first write is not a change");
+    assert_eq!(c.flags, 0);
     assert_eq!(c.birth_ms, 1000);
 }
 
@@ -189,20 +209,19 @@ fn rewriting_the_same_text_changes_nothing() {
     assert!(!s.has_dirty_rows(), "an identical rewrite dirtied the row");
 }
 
-/// The highest-value behaviour in the whole design: only the cells that
-/// actually changed re-animate.
+/// Only cells that actually changed receive a fresh birth timestamp.
 #[test]
 fn only_changed_cells_get_a_fresh_birth() {
     let mut s = screen();
     s.write_row(0, "cpu  12%", 1000);
     s.write_row(0, "cpu  97%", 5000);
 
-    // "cpu  " is unchanged and must not re-animate.
+    // "cpu  " is unchanged and must retain its timestamp.
     for col in 0..5 {
         if let Some(c) = s.cell(col, 0) {
             assert_eq!(
                 c.birth_ms, 1000,
-                "column {col} re-animated but did not change"
+                "column {col} was re-born but did not change"
             );
         }
     }
@@ -214,46 +233,14 @@ fn only_changed_cells_get_a_fresh_birth() {
 }
 
 #[test]
-fn an_in_place_change_uses_the_short_curve_without_a_block_flash() {
+fn an_in_place_change_counts_unique_rewrites() {
     let mut s = screen();
     s.write_row(0, "12", 1000);
-    s.write_row(0, "97", 5000);
-    let c = s.cell(0, 0).unwrap();
-    assert_eq!(c.flags & flags::MORPH_SHORT, flags::MORPH_SHORT);
-    assert_eq!(
-        c.flags & flags::FLASH,
-        0,
-        "morph should not highlight the cell"
-    );
-    assert_eq!(
-        c.flags & flags::MORPH,
-        0,
-        "should not use the staggered curve"
-    );
-}
-
-#[test]
-fn batch_animation_tracks_morph_without_scheduling_a_flash() {
-    let mut s = screen();
-    s.begin_batch();
-    s.put(7, 0, 'x', FG, 0, 0, 1000);
-    assert_eq!(s.batch_animations().max_morph_col, Some(7));
-
     s.finish_batch();
     s.begin_batch();
-    s.put(7, 0, 'y', FG, 0, 0, 2000);
-    let animations = s.batch_animations();
-    assert!(animations.short_morph);
-    assert!(!animations.flash);
-    assert_eq!(animations.max_morph_col, None);
-}
-
-#[test]
-fn unwritten_blank_tail_does_not_extend_the_morph_stagger() {
-    let mut s = screen();
-    s.begin_batch();
-    s.write_row(0, "x", 1000);
-    assert_eq!(s.batch_animations().max_morph_col, Some(0));
+    s.write_row(0, "97", 5000);
+    assert_eq!(s.batch_rewrite_count(), 2);
+    assert_eq!(s.cell(0, 0).unwrap().flags, 0);
 }
 
 #[test]
@@ -274,37 +261,33 @@ fn text_longer_than_the_row_is_clipped() {
     assert_eq!(s.cell(20, 0), None);
 }
 
-/// Spec §9.7. Without this, a full-screen redraw in vim scrambles the whole screen.
+/// Alternate-screen applications own their presentation, so their changes do not feed
+/// primary-screen rewrite-density heuristics.
 #[test]
-fn the_alternate_screen_does_not_morph_on_a_full_redraw() {
+fn the_alternate_screen_does_not_count_rewrites() {
     let mut s = screen();
     s.set_mode(ScreenMode::Alternate);
 
-    // First paint of an alt-screen app: no morph at all.
+    s.begin_batch();
     s.write_row(0, "NORMAL", 1000);
-    assert_eq!(
-        s.cell(0, 0).unwrap().flags,
-        0,
-        "alt-screen first paint should not animate"
-    );
+    assert_eq!(s.batch_rewrite_count(), 0);
 
-    // A redraw that changes nothing: still nothing.
     s.write_row(0, "NORMAL", 2000);
-    assert_eq!(s.cell(0, 0).unwrap().flags, 0);
+    assert_eq!(s.batch_rewrite_count(), 0);
 
-    // A genuine content change is still owned by the TUI and does not animate.
     s.write_row(0, "INSERT", 3000);
     let c = s.cell(0, 0).unwrap();
-    assert_eq!(c.flags & (flags::MORPH | flags::MORPH_SHORT), 0);
+    assert_eq!(s.batch_rewrite_count(), 0);
+    assert_eq!(c.flags, 0);
     assert_eq!(c.birth_ms, 3000);
 }
 
 #[test]
-fn the_primary_screen_still_morphs_on_first_write() {
+fn the_primary_screen_only_counts_written_padding_as_rewrites() {
     let mut s = screen();
     s.set_mode(ScreenMode::Primary);
     s.write_row(0, "hello", 1000);
-    assert_eq!(s.cell(0, 0).unwrap().flags & flags::MORPH, flags::MORPH);
+    assert_eq!(s.batch_rewrite_count(), 15);
 }
 
 #[test]
@@ -387,7 +370,11 @@ fn a_shrink_unwinds_the_row_ring_before_it_reads_the_grid() {
     s.resize(10, 3);
 
     let rows: Vec<String> = (0..3)
-        .map(|row| (0..3).map(|col| s.cell(col, row).map_or(' ', |c| c.ch)).collect())
+        .map(|row| {
+            (0..3)
+                .map(|col| s.cell(col, row).map_or(' ', |c| c.ch))
+                .collect()
+        })
         .collect();
     assert_eq!(
         rows,
@@ -395,4 +382,3 @@ fn a_shrink_unwinds_the_row_ring_before_it_reads_the_grid() {
         "the shrink read the grid in storage order with the ring still turned"
     );
 }
-

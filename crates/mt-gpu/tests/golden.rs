@@ -577,8 +577,6 @@ impl TextHarness {
         if let Some(reveal) = self.reveal {
             uniforms.reveal_scale = reveal;
         }
-        let strip = self.atlas.scramble();
-        uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
         // The renderer's own span, not "the whole grid": the decoration pass is dispatched
         // with a `baseInstance`, and only a real span exercises that. Every golden test
@@ -714,8 +712,6 @@ impl TextHarness {
         uniforms.time_ms = time_ms;
         uniforms.cell_count = cells.len() as u32;
         uniforms.ul_colours = u32::from(!ul.is_empty());
-        let strip = self.atlas.scramble();
-        uniforms.scramble_count = strip.count.max(1);
         let count = cells.len();
         let mut flag_rows = FlagRows::default();
         flag_rows.update_all(&cells, self.layout.cols, self.layout.render_rows());
@@ -1308,8 +1304,7 @@ fn text_after_a_double_width_character_keeps_its_column() {
         return;
     };
 
-    // Born at t=0 and drawn at SETTLED_MS, so the morph has finished and the pixels
-    // are the steady state rather than a scramble frame.
+    // Born at t=0 and drawn at SETTLED_MS, so event-based motion has settled.
     let mut term = Term::new(h.layout.cols, h.layout.rows);
     term.advance("a中b".as_bytes(), 0);
     let pixels = h.draw_source(&term, SETTLED_MS);
@@ -2029,11 +2024,8 @@ fn a_keystroke_a_program_echoed_animates_in_the_grid() {
 /// §2's New line is an event — the output gained a line — and a program repainting rows
 /// that are already there is not that event.
 ///
-/// This is the bug the whole signal was rebuilt for. The shader used to decide from a
-/// per-cell flag: `MORPH_SHORT` meant "this position held content before", which was read
-/// as *typed input* and given §4's Keypress row. On any screen that has scrolled once
-/// that is true of every cell, so a command's output animated as if it had been typed,
-/// echo ghost and all — while New line, which owned the other branch, ran almost nowhere.
+/// A reused cell position cannot identify a newly arrived line after scrolling, so the
+/// renderer consumes the explicit row event instead of inferring it from cell state.
 ///
 /// Now a repaint takes no entrance at all: `top`'s clock, `less` turning a page, a list
 /// redrawing under an arrow key. Nothing arrived, so nothing enters.
@@ -2046,12 +2038,17 @@ fn a_repaint_takes_no_entrance_however_much_it_changes() {
     let fg = rgba8(0xff, 0xff, 0xff, 0xff);
 
     // Compared against the same cells repainted with the variant *off*, at the same
-    // instant. The glyph morph runs either way and is identical in both, so the only
-    // thing that can differ is the entrance — which is the claim being made.
+    // instant, so the only thing that can differ is the entrance.
     let px = h.draw_repaint(&["MMMM"], fg, 40, NewLine::Off);
     let baseline = h.total_ink(&px);
 
-    for variant in [NewLine::Slide, NewLine::Stagger, NewLine::Snap, NewLine::Focus] {
+    for variant in [
+        NewLine::Slide,
+        NewLine::Stagger,
+        NewLine::Snap,
+        NewLine::Focus,
+        NewLine::Glow,
+    ] {
         // The same variant on a line that really arrived is still entering at 40 ms —
         // otherwise this test would pass against a variant that does nothing at all.
         let px = h.draw_new_line(&["MMMM"], fg, 40, variant);
@@ -2344,197 +2341,6 @@ fn duration_zero_is_indistinguishable_from_off() {
     let off = h.draw_new_line(&["MMMM"], fg, 0, NewLine::Off);
     let zero = h.draw_motion(&["MMMM"], fg, 0, NewLine::Stagger, 0.0);
     assert_eq!(off, zero, "Duration 0 did not match the `off` chip");
-}
-
-/// The morph. A morphing cell shows a scramble glyph below phase 0.55 and the real
-/// glyph above it. The two must differ — if the strip were mis-indexed or empty, the
-/// early frame would look identical to the late one, or be blank.
-#[test]
-fn morph_shows_a_scramble_glyph_before_it_resolves() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    h.atlas
-        .build_scramble_strip(h.layout.cell_w, h.layout.cell_h);
-
-    let fg = rgba8(0xff, 0xff, 0xff, 0xff);
-    // A single '.' — a glyph with very little ink, so substituting any scramble glyph
-    // changes the total substantially.
-    let mut cells = Vec::new();
-    let owned = vec![".".to_string()];
-    let source = StaticGrid::new(&owned, h.layout.cols, h.layout.rows, fg);
-    build_instances(&mut h.atlas, &h.layout, &source, &mut cells);
-    // Mark it morphing, born at t=0.
-    cells[0].flags = 1; // MORPH
-    cells[0].birth_ms = 0;
-
-    let ink_at = |h: &mut TextHarness, cells: &[mt_gpu::CellInstance], ms: u32| -> u64 {
-        h.flush_atlas();
-        h.text.begin_frame();
-        h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
-        h.text.write_rows(&h.gpu, &h.layout.row_infos()).unwrap();
-        h.text.write_instances(&h.gpu, 0, cells).unwrap();
-
-        let mut u = h.layout.uniforms();
-        u.time_ms = ms;
-        u.scramble_time = ms as f32 / 1000.0;
-        let strip = h.atlas.scramble();
-        u.scramble_origin = strip.origin;
-        u.scramble_cell = strip.cell_uv;
-        u.scramble_stride = strip.stride;
-        u.scramble_count = strip.count.max(1);
-        u.scramble_offset = strip.quad_offset;
-        u.scramble_size = strip.quad_size;
-        let count = cells.len();
-        h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode_below_text(enc, 0, count, &u);
-            h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
-        });
-        let px = h.target.read_bgra8();
-        h.total_ink(&px)
-    };
-
-    // Phase 0.33 of a 150 ms curve at column 0: scrambling.
-    let scrambling = ink_at(&mut h, &cells, 50);
-    // Past the curve: the real '.'.
-    let resolved = ink_at(&mut h, &cells, 5000);
-
-    assert!(scrambling > 0, "morph drew nothing while scrambling");
-    assert!(resolved > 0, "morph drew nothing once resolved");
-    assert!(
-        scrambling > resolved * 2,
-        "a scramble glyph should carry far more ink than a period: {scrambling} vs {resolved}"
-    );
-}
-
-/// The flash. A cell flagged FLASH gets a background pulse that decays over 620 ms,
-/// even with no background colour of its own.
-#[test]
-fn diff_flash_pulses_and_decays() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let mut cells = vec![mt_gpu::CellInstance::blank(); h.layout.cell_count()];
-    // A cell with no glyph and no background, flagged for flash only.
-    cells[0].flags = 4; // FLASH
-    cells[0].birth_ms = 0;
-
-    let ink = |h: &mut TextHarness, cells: &[mt_gpu::CellInstance], ms: u32| -> u64 {
-        h.text.begin_frame();
-        h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
-        h.text.write_rows(&h.gpu, &h.layout.row_infos()).unwrap();
-        h.text.write_instances(&h.gpu, 0, cells).unwrap();
-        let mut u = h.layout.uniforms();
-        u.time_ms = ms;
-        let count = cells.len();
-        h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode_below_text(enc, 0, count, &u);
-            h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
-        });
-        let px = h.target.read_bgra8();
-        h.total_ink(&px)
-    };
-
-    let peak = ink(&mut h, &cells, 0);
-    let mid = ink(&mut h, &cells, 300);
-    let gone = ink(&mut h, &cells, 900);
-
-    assert!(peak > 0, "flash drew nothing at its peak");
-    assert!(mid < peak, "flash did not decay: {peak} → {mid}");
-    assert_eq!(gone, 0, "flash still visible past 620 ms");
-}
-
-/// The design puts the flash peak at alpha 0.13 and calls it "barely a wash. Resist making it
-/// brighter." That figure is a *gamma-space* alpha, from the Canvas 2D prototype.
-///
-/// Applied as a linear alpha it comes out around three times too bright, which is what
-/// the first S3 build did — visible as solid grey blocks rather than a hint. This pins
-/// the composited result so it cannot drift back.
-#[test]
-fn the_flash_peak_matches_the_designed_wash() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let mut cells = vec![mt_gpu::CellInstance::blank(); h.layout.cell_count()];
-    cells[0].flags = 4; // FLASH
-    cells[0].birth_ms = 0;
-
-    h.text.begin_frame();
-    h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
-    h.text.write_rows(&h.gpu, &h.layout.row_infos()).unwrap();
-    h.text.write_instances(&h.gpu, 0, &cells).unwrap();
-
-    let bg = mt_gpu::theme_bg_srgb();
-    let mut u = h.layout.uniforms();
-    u.time_ms = 0;
-    u.theme_bg = rgba8(bg[0], bg[1], bg[2], 0xff);
-
-    let count = cells.len();
-    // Clear to the theme background, as the real frame does.
-    let clear = MTLClearColor {
-        red: mt_gpu::srgb_to_linear(bg[0]),
-        green: mt_gpu::srgb_to_linear(bg[1]),
-        blue: mt_gpu::srgb_to_linear(bg[2]),
-        alpha: 1.0,
-    };
-    h.target.render(&h.gpu, clear, |enc| {
-        h.text.encode_below_text(enc, 0, count, &u);
-        h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
-    });
-    let pixels = h.target.read_bgra8();
-
-    // Inside cell (0, 0), away from the edges.
-    let x = (h.layout.column_x(0) + h.layout.cell_w / 2.0) as usize;
-    let y = (h.layout.row_y(0) + h.layout.cell_h / 2.0) as usize;
-    let got = h.target.pixel(&pixels, x, y);
-
-    // mix(bg, white, 0.13) in sRGB: 8 + 0.13 * (255 - 8) ≈ 40.
-    let expected = (f64::from(bg[0]) + 0.13 * (255.0 - f64::from(bg[0]))) as u8;
-    assert!(
-        got.0.abs_diff(expected) <= 3,
-        "flash peak is {} but the design wants ~{expected}; \
-         a linear-space alpha would land near 102",
-        got.0
-    );
-}
-
-/// Turning a pass off in the inspector must actually turn it off.
-#[test]
-fn clearing_the_flash_bit_disables_the_pass() {
-    let Some(mut h) = text_harness() else {
-        eprintln!("no Metal device; skipping");
-        return;
-    };
-    let mut cells = vec![mt_gpu::CellInstance::blank(); h.layout.cell_count()];
-    cells[0].flags = 4; // FLASH
-    cells[0].birth_ms = 0;
-
-    let ink = |h: &mut TextHarness, mask: u32| -> u64 {
-        h.text.begin_frame();
-        h.text.sync_glyph_table(&h.gpu, &h.atlas).unwrap();
-        h.text.write_rows(&h.gpu, &h.layout.row_infos()).unwrap();
-        h.text.write_instances(&h.gpu, 0, &cells).unwrap();
-        let mut u = h.layout.uniforms();
-        u.time_ms = 0;
-        u.flags_mask = mask;
-        let count = cells.len();
-        h.target.render(&h.gpu, black(), |enc| {
-            h.text.encode_below_text(enc, 0, count, &u);
-            h.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
-        });
-        let px = h.target.read_bgra8();
-        h.total_ink(&px)
-    };
-
-    assert!(ink(&mut h, mt_gpu::fx::ALL) > 0, "flash should be on");
-    assert_eq!(
-        ink(&mut h, mt_gpu::fx::ALL & !mt_gpu::fx::FLASH),
-        0,
-        "clearing the FLASH bit did not disable the pass"
-    );
 }
 
 /// Block depth must create a visible text hierarchy without painting block backgrounds.
@@ -3188,7 +2994,6 @@ impl TextHarness {
 
         let mut uniforms = self.layout.uniforms();
         uniforms.time_ms = SETTLED_MS;
-        uniforms.scramble_count = self.atlas.scramble().count.max(1);
         let count = cells.len();
         let viewport = uniforms.viewport;
         self.target.render(&self.gpu, black(), |enc| {
@@ -3267,7 +3072,6 @@ impl TextHarness {
 
         let mut uniforms = self.layout.uniforms();
         uniforms.time_ms = SETTLED_MS;
-        uniforms.scramble_count = self.atlas.scramble().count.max(1);
         let count = cells.len();
         let viewport = uniforms.viewport;
         self.target.render(&self.gpu, black(), |enc| {
@@ -4139,7 +3943,6 @@ fn dump_boxdraw() {
 
     let mut uniforms = layout.uniforms();
     uniforms.time_ms = SETTLED_MS;
-    uniforms.scramble_count = atlas.scramble().count.max(1);
     let count = cells.len();
     target.render(&gpu, black(), |enc| {
         text.encode_below_text(enc, 0, count, &uniforms);
@@ -4252,7 +4055,6 @@ fn dump_frames() {
 
     let mut uniforms = layout.uniforms();
     uniforms.time_ms = SETTLED_MS;
-    uniforms.scramble_count = atlas.scramble().count.max(1);
     let count = cells.len();
     target.render(&gpu, black(), |enc| {
         let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, SETTLED_MS);
@@ -4348,7 +4150,6 @@ fn dump_rules() {
 
     let mut uniforms = layout.uniforms();
     uniforms.time_ms = SETTLED_MS;
-    uniforms.scramble_count = atlas.scramble().count.max(1);
     let count = cells.len();
     target.render(&gpu, black(), |enc| {
         let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, SETTLED_MS);

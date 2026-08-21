@@ -3,7 +3,7 @@
 //! **Deviation from the handoff.** The design calls for a compute kernel that
 //! integrates the pool every frame and compacts the dead with an atomic counter. Under
 //! constant gravity the trajectory is closed form, so a particle's position follows from
-//! its birth, start position and start velocity — the same trick glyph morph uses. That
+//! its birth, start position and start velocity. That
 //! removes the compute pass entirely and, more importantly, keeps the architecture's
 //! central property: the pool is written once per deletion, never per frame.
 //!

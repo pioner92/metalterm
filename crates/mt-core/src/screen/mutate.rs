@@ -37,6 +37,7 @@ impl Screen {
         let Some(index) = self.index(col, row) else {
             return;
         };
+        self.reach(row, col);
         if self.ul_colours.is_empty() {
             self.ul_colours = vec![NO_UL_COLOUR; self.cells.len()];
         }
@@ -65,6 +66,7 @@ impl Screen {
         let Some(index) = self.index(col, row) else {
             return;
         };
+        self.reach(row, col);
         if self.links.is_empty() {
             self.links = vec![NO_LINK; self.cells.len()];
         }
@@ -117,6 +119,7 @@ impl Screen {
         let Some(index) = self.index(col, row) else {
             return;
         };
+        self.reach(row, col);
         if self.clusters.is_empty() {
             self.clusters = vec![NO_CLUSTER; self.cells.len()];
         }
@@ -146,7 +149,10 @@ impl Screen {
         if id == NO_LINK {
             return None;
         }
-        let first = ids[..at].iter().rposition(|&other| other != id).map_or(0, |i| i + 1);
+        let first = ids[..at]
+            .iter()
+            .rposition(|&other| other != id)
+            .map_or(0, |i| i + 1);
         let last = ids[at..]
             .iter()
             .position(|&other| other != id)
@@ -291,9 +297,10 @@ impl Screen {
             return;
         };
         // Nothing to combine with: a mark that opens a line has no base.
-        if !self.cells[index].written {
+        if !self.cells[index].written() {
             return;
         }
+        self.reach(row, col);
         if self.marks.is_empty() {
             self.marks = vec![NO_MARKS; self.cells.len()];
         }
@@ -364,13 +371,13 @@ impl Screen {
     fn break_straddled_pairs(&mut self, col: u16, row: u16) {
         let trail_at_left = self
             .index(col, row)
-            .is_some_and(|i| self.cells[i].flags & flags::WIDE_TRAIL != 0);
+            .is_some_and(|i| self.cells[i].flags() & flags::WIDE_TRAIL != 0);
         if trail_at_left {
             self.break_pair(col, row);
         }
         let lead_at_right = self
             .index(col + 1, row)
-            .is_some_and(|i| self.cells[i].flags & flags::WIDE != 0);
+            .is_some_and(|i| self.cells[i].flags() & flags::WIDE != 0);
         if lead_at_right {
             self.break_pair(col + 1, row);
         }
@@ -382,7 +389,7 @@ impl Screen {
         let Some(index) = self.index(col, row) else {
             return;
         };
-        let flags = self.cells[index].flags;
+        let flags = self.cells[index].flags();
         let partner = if flags & flags::WIDE != 0 {
             col.checked_add(1)
         } else if flags & flags::WIDE_TRAIL != 0 {
@@ -394,8 +401,13 @@ impl Screen {
         let Some(partner_index) = self.index(partner, row) else {
             return;
         };
-        let bg = self.cells[partner_index].bg;
-        self.replace_cell(partner_index, row, Cell::erased(self.default_fg, Blank::bg(bg)));
+        let bg = self.cells[partner_index].bg();
+        self.replace_cell(
+            partner_index,
+            row,
+            partner,
+            Cell::erased(self.default_fg, Blank::bg(bg)),
+        );
         self.birth[partner_index] = 0;
         self.clear_side(partner_index);
     }
@@ -423,27 +435,20 @@ impl Screen {
             };
             let old = self.cells[i];
 
-            if old.written && old.ch == ch && old.fg == fg && old.bg == bg {
+            if old.written() && old.ch() == ch && old.fg() == fg && old.bg() == bg {
                 // Unchanged: keep its birth so it does not re-animate.
                 continue;
             }
             changed_any = true;
 
-            let morph = self.morph_flags(&old, ch);
+            let rewrite = self.mode != ScreenMode::Alternate && (old.written() || ch == ' ');
             if ch == ' ' {
                 self.note_deletion(col, row, false);
             }
 
-            self.replace_cell(i, row, Cell {
-                ch,
-                fg,
-                bg,
-                flags: morph,
-                ext: 0,
-                written: true,
-            });
+            self.replace_cell(i, row, col, Cell::new(ch, fg, bg, 0, 0, true));
             self.birth[i] = now_ms;
-            self.note_rewrite(i, morph);
+            self.note_rewrite(i, rewrite);
         }
 
         if changed_any {
@@ -452,7 +457,7 @@ impl Screen {
     }
 
     /// Writes one cell, preserving the diff semantics: an unchanged cell keeps its
-    /// birth and does not re-animate.
+    /// birth and does not create redundant damage.
     ///
     /// This is the primitive the VT parser uses. `write_row` is the same logic applied
     /// to a whole row.
@@ -486,46 +491,34 @@ impl Screen {
         // `ext` belongs in this test as much as `attrs` do: concealing a character that
         // is already there changes nothing else about the cell, and without it SGR 8 over
         // identical text would be dropped as a write that changed nothing.
-        if old.written
-            && old.ch == ch
-            && old.fg == fg
-            && old.bg == bg
-            && (old.flags & ATTR_MASK) == attrs
-            && old.ext == ext
+        if old.matches_write(ch, fg, bg, attrs, ext)
             && (self.marks.is_empty() || self.marks[i] == NO_MARKS)
         {
             return;
         }
 
         // Writing into either column of a double-width pair destroys the pair.
-        if old.flags & (flags::WIDE | flags::WIDE_TRAIL) != 0
+        if old.flags() & (flags::WIDE | flags::WIDE_TRAIL) != 0
             && attrs & (flags::WIDE | flags::WIDE_TRAIL) == 0
         {
             self.break_pair(col, row);
         }
 
-        let morph = self.morph_flags(&old, ch);
+        let rewrite = self.mode != ScreenMode::Alternate && (old.written() || ch == ' ');
         if ch == ' ' && attrs & flags::WIDE_TRAIL == 0 {
             self.note_deletion(col, row, false);
         }
-        self.replace_cell(i, row, Cell {
-            ch,
-            fg,
-            bg,
-            flags: morph | attrs,
-            ext,
-            written: true,
-        });
+        self.replace_cell(i, row, col, Cell::new(ch, fg, bg, attrs, ext, true));
         self.birth[i] = now_ms;
         self.clear_side(i);
-        self.note_rewrite(i, morph);
+        self.note_rewrite(i, rewrite);
         self.touch_row(row);
     }
 
     /// Writes a run of narrow characters into consecutive columns of one row.
     ///
     /// Cell for cell this is exactly [`Self::put_ext`] — the same skip for an unchanged
-    /// cell, the same morph decision, the same deletion note for a blanked character, the
+    /// cell, the same rewrite decision, the same deletion note for a blanked character, the
     /// same side-array clear. What it does not do is ask the same questions once per
     /// column: the row's base address, whether the side arrays exist, and the row's damage
     /// flag are settled once for the whole run.
@@ -546,26 +539,77 @@ impl Screen {
         ext: u8,
         now_ms: u32,
     ) {
-        debug_assert!(usize::from(col) + chars.len() <= usize::from(self.cols));
-        if row >= self.rows || chars.is_empty() {
+        self.put_run_inner(
+            col,
+            row,
+            chars.len(),
+            chars.iter().copied(),
+            fg,
+            bg,
+            attrs,
+            ext,
+            now_ms,
+        );
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn put_run_inner<I>(
+        &mut self,
+        col: u16,
+        row: u16,
+        len: usize,
+        chars: I,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        now_ms: u32,
+    ) where
+        I: Iterator<Item = char>,
+    {
+        debug_assert!(usize::from(col) + len <= usize::from(self.cols));
+        if row >= self.rows || len == 0 {
             return;
         }
         let attrs = attrs & ATTR_MASK;
         let base = self.row_start(row) + usize::from(col);
+        debug_assert!(base + len <= self.cells.len());
         let marked = !self.marks.is_empty();
+        let alt = self.mode == ScreenMode::Alternate;
+        let any_side = marked
+            || !self.links.is_empty()
+            || !self.clusters.is_empty()
+            || !self.ul_colours.is_empty();
+        if self.batch_repaint
+            && !any_side
+            && !self.cells[base..base + len]
+                .iter()
+                .fold(false, |any, cell| {
+                    any | !cell.written() | (cell.flags() & (flags::WIDE | flags::WIDE_TRAIL) != 0)
+                })
+        {
+            self.put_repaint_run_inner(col, row, chars, fg, bg, attrs, ext, now_ms);
+            return;
+        }
+        // `replace_cell` maintains these one write at a time for the general paths. A run
+        // can accumulate the same result and touch the row metadata once, removing two
+        // occupancy branches and an extent update from every printable character.
+        let mut content_delta = 0i32;
+        let mut writes = 0usize;
+        let mut last_changed_col = None;
+        let repaint_limit = self.repaint_limit();
 
-        for (offset, &ch) in chars.iter().enumerate() {
+        for (offset, ch) in chars.enumerate() {
             let i = base + offset;
-            let old = self.cells[i];
+            // SAFETY: `row < rows` and `col + len <= cols` establish the complete target
+            // range above. Keeping that proof at the run boundary removes repeated bounds
+            // checks from every parallel array in the hottest loop of the parser.
+            let old = unsafe { *self.cells.get_unchecked(i) };
             // Same test as `put_ext`, and for the same reasons — marks count as content,
             // and `ext` belongs in it as much as `attrs` do.
-            if old.written
-                && old.ch == ch
-                && old.fg == fg
-                && old.bg == bg
-                && (old.flags & ATTR_MASK) == attrs
-                && old.ext == ext
-                && (!marked || self.marks[i] == NO_MARKS)
+            if old.matches_write(ch, fg, bg, attrs, ext)
+                && (!marked || unsafe { *self.marks.get_unchecked(i) == NO_MARKS })
             {
                 continue;
             }
@@ -574,47 +618,129 @@ impl Screen {
             // A narrow character landing on either half of a pair destroys the pair, and
             // the partner can sit outside this run — so this is the one thing here that
             // cannot be hoisted or skipped.
-            if old.flags & (flags::WIDE | flags::WIDE_TRAIL) != 0 {
+            if old.flags() & (flags::WIDE | flags::WIDE_TRAIL) != 0 {
                 self.break_pair(column, row);
             }
 
-            let morph = self.morph_flags(&old, ch);
-            if ch == ' ' {
-                self.note_deletion(column, row, false);
+            let rewrite = !alt && (old.written() || ch == ' ');
+            if ch == ' '
+                && !alt
+                && !self.batch_repaint
+                && old.ch() != ' '
+                && unsafe { *self.deletion_mark.get_unchecked(i) != self.batch_id }
+            {
+                unsafe { *self.deletion_mark.get_unchecked_mut(i) = self.batch_id };
+                self.deletion_candidates.push(DeletionCandidate {
+                    deletion: Deletion {
+                        col: column,
+                        row,
+                        ch: old.ch(),
+                        fg: old.fg(),
+                    },
+                    index: i,
+                    force: false,
+                });
             }
-            self.replace_cell(i, row, Cell {
-                ch,
-                fg,
-                bg,
-                flags: morph | attrs,
-                ext,
-                written: true,
-            });
-            self.birth[i] = now_ms;
+            let cell = Cell::new(ch, fg, bg, attrs, ext, true);
+            content_delta += i32::from(cell.occupies_row()) - i32::from(old.occupies_row());
+            unsafe { *self.cells.get_unchecked_mut(i) = cell };
+            writes += 1;
+            last_changed_col = Some(column);
+            unsafe { *self.birth.get_unchecked_mut(i) = now_ms };
             // `clear_side`, not the two stores open-coded: this function's whole contract
             // is that it is `put_ext` cell for cell, and a second copy of that logic is
             // how the two drift apart. It is two branches and it is not what the run
             // saved — the per-column questions this hoists are the row's base address, the
             // side arrays' existence and the damage flag.
-            self.clear_side(i);
-            self.note_rewrite(i, morph);
+            if any_side {
+                self.clear_side(i);
+            }
+            if rewrite && !self.batch_repaint {
+                if unsafe { *self.batch_mark.get_unchecked(i) != self.batch_id } {
+                    unsafe { *self.batch_mark.get_unchecked_mut(i) = self.batch_id };
+                    self.batch_rewrites.push(i as u32);
+                    if self.batch_rewrites.len() > repaint_limit {
+                        self.promote_repaint();
+                    }
+                }
+            }
         }
+        self.finish_run_metadata(row, last_changed_col, writes, content_delta);
         self.touch_row(row);
     }
 
-    /// Which animation a write earns, given what was there before.
-    fn morph_flags(&self, old: &Cell, ch: char) -> u16 {
-        if self.mode == ScreenMode::Alternate {
-            0
-        } else if !old.written && ch != ' ' {
-            // First appearance only means *never written*. A cell holding a space that
-            // was written before is still a rewrite: in a space-padded table redraw the
-            // majority of changes are space↔character, and counting those as first
-            // appearances made them exempt from the repaint gate — which is why `top`
-            // kept scrambling after the gate went in.
-            flags::MORPH
-        } else {
-            flags::MORPH_SHORT
+    /// Printable stores after a batch has irreversibly become a repaint. The final batch
+    /// result has no deletion effects, side tables are absent, and the target was
+    /// pre-scanned for wide pairs, so the general loop's bookkeeping and cleanup branches are
+    /// all provably dead.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn put_repaint_run_inner<I>(
+        &mut self,
+        col: u16,
+        row: u16,
+        chars: I,
+        fg: u32,
+        bg: u32,
+        attrs: u16,
+        ext: u8,
+        now_ms: u32,
+    ) where
+        I: Iterator<Item = char>,
+    {
+        let base = self.row_start(row) + usize::from(col);
+        let mut content_delta = 0i32;
+        let mut writes = 0usize;
+        let mut last_changed_col = None;
+
+        for (offset, ch) in chars.enumerate() {
+            let i = base + offset;
+            // SAFETY: the caller established the complete run range before dispatching
+            // here, and every parallel live-grid array has exactly `cells.len()` entries.
+            let old = unsafe { *self.cells.get_unchecked(i) };
+            if old.matches_write(ch, fg, bg, attrs, ext) {
+                continue;
+            }
+            let cell = Cell::new(ch, fg, bg, attrs, ext, true);
+            content_delta += i32::from(cell.occupies_row()) - i32::from(old.occupies_row());
+            unsafe {
+                *self.cells.get_unchecked_mut(i) = cell;
+                *self.birth.get_unchecked_mut(i) = now_ms;
+            }
+            writes += 1;
+            last_changed_col = Some(col + offset as u16);
+        }
+
+        self.finish_run_metadata(row, last_changed_col, writes, content_delta);
+        self.touch_row(row);
+    }
+
+    #[inline]
+    fn finish_run_metadata(
+        &mut self,
+        row: u16,
+        last_changed_col: Option<u16>,
+        writes: usize,
+        content_delta: i32,
+    ) {
+        if let Some(last) = last_changed_col {
+            self.reach(row, last);
+        }
+        self.counters.cell_writes += writes as u64;
+        if content_delta == 0 {
+            return;
+        }
+        let slot = &mut self.row_content[usize::from(row)];
+        let next = i32::from(*slot) + content_delta;
+        debug_assert!((0..=i32::from(self.cols)).contains(&next));
+        *slot = next as u16;
+        if *slot != 0 {
+            self.last_content_row = Some(self.last_content_row.map_or(row, |last| last.max(row)));
+        } else if self.last_content_row == Some(row) {
+            self.last_content_row = self.row_content[..usize::from(row)]
+                .iter()
+                .rposition(|&count| count != 0)
+                .map(|row| row as u16);
         }
     }
 
@@ -646,7 +772,14 @@ impl Screen {
         self.erase_cells(row, from_col, to_col, blank);
     }
 
-    fn erase_cells_inner(&mut self, row: u16, from_col: u16, to_col: u16, blank: Blank, decay: bool) {
+    fn erase_cells_inner(
+        &mut self,
+        row: u16,
+        from_col: u16,
+        to_col: u16,
+        blank: Blank,
+        decay: bool,
+    ) {
         if row >= self.rows {
             return;
         }
@@ -695,11 +828,22 @@ impl Screen {
         if from_col == 0 && to == self.cols && !decay {
             let erased = Cell::erased(self.default_fg, blank);
             let at = self.row_start(row);
-            let end = at + usize::from(self.cols);
+            self.debug_extents_hold(row);
+            let width = if erased == self.tail_cell {
+                usize::from(self.row_extent[usize::from(row)])
+            } else {
+                usize::from(self.cols)
+            };
+            let end = at + width;
             self.cells[at..end].fill(erased);
             self.birth[at..end].fill(0);
             self.clear_side_range(at..end);
-            self.counters.cell_writes += u64::from(self.cols);
+            self.counters.cell_writes += width as u64;
+            if erased != self.tail_cell {
+                self.tail_cell = erased;
+                self.reach_all_rows();
+            }
+            self.row_extent[usize::from(row)] = 0;
             // **A blank is not always empty**, and assuming it was is what the oracle
             // caught where 514 unit tests did not: erased with a background — a scroll
             // under a coloured pen — still occupies its row, and zeroing the count there
@@ -734,7 +878,7 @@ impl Screen {
             let Some(i) = self.index(col, row) else {
                 continue;
             };
-            self.replace_cell(i, row, Cell::erased(self.default_fg, blank));
+            self.replace_cell(i, row, col, Cell::erased(self.default_fg, blank));
             self.birth[i] = 0;
             self.clear_side(i);
         }
@@ -786,6 +930,7 @@ impl Screen {
         let span = usize::from(top)..usize::from(bottom) + 1;
         self.row_map[span.clone()].rotate_left(usize::from(n));
         self.row_content[span.clone()].rotate_left(usize::from(n));
+        self.row_extent[span.clone()].rotate_left(usize::from(n));
         self.wrap_col[span].rotate_left(usize::from(n));
         // After the rotation, so the physical index it recomputes is the one the content
         // has now — which for a rotation is the one it had before, since nothing moved.
@@ -816,6 +961,7 @@ impl Screen {
         let span = usize::from(top)..usize::from(bottom) + 1;
         self.row_map[span.clone()].rotate_right(usize::from(n));
         self.row_content[span.clone()].rotate_right(usize::from(n));
+        self.row_extent[span.clone()].rotate_right(usize::from(n));
         self.wrap_col[span].rotate_right(usize::from(n));
         self.shift_deletion_candidates(top, bottom, n, false);
         self.touch_rows(top + n, bottom + 1);
@@ -834,6 +980,7 @@ impl Screen {
             return;
         }
         let n = n.min(self.cols - col);
+        self.reach_all(row);
         let base = self.row_start(row);
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
@@ -844,11 +991,11 @@ impl Screen {
         // two halves are still adjacent — afterwards `break_pair`'s partner sits a column
         // away from where it looks. A pair whose *lead* is at `col` moves as a unit and
         // must be left alone, which is what the `WIDE_TRAIL` test buys.
-        if self.cells[start].flags & flags::WIDE_TRAIL != 0 {
+        if self.cells[start].flags() & flags::WIDE_TRAIL != 0 {
             self.break_pair(col, row);
             // This half survives the shift, so retire it before the copy carries it —
             // and its marks with it, which `clear_marks_range` below would then miss.
-            let kept_bg = self.cells[start].bg;
+            let kept_bg = self.cells[start].bg();
             self.cells[start] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
             self.birth[start] = 0;
             self.counters.cell_writes += 1;
@@ -858,7 +1005,7 @@ impl Screen {
         // alone; the continuation anchoring the call is discarded by the shift, exactly
         // as `put` discards the cell it is about to overwrite.
         let edge = self.cols - n;
-        if self.cells[base + usize::from(edge)].flags & flags::WIDE_TRAIL != 0 {
+        if self.cells[base + usize::from(edge)].flags() & flags::WIDE_TRAIL != 0 {
             self.break_pair(edge, row);
         }
         // Before `n` is shadowed by its `usize` form below.
@@ -887,13 +1034,14 @@ impl Screen {
             return;
         }
         let n = n.min(self.cols - col);
+        self.reach_all(row);
         let base = self.row_start(row);
         let start = base + usize::from(col);
         let end = base + usize::from(self.cols);
         // The same two splits as `insert_cells`, mirrored. The pair straddling `col`
         // loses its continuation to the deletion, so break it from that continuation
         // while they are still adjacent.
-        if self.cells[start].flags & flags::WIDE_TRAIL != 0 {
+        if self.cells[start].flags() & flags::WIDE_TRAIL != 0 {
             self.break_pair(col, row);
         }
         // The pair straddling `col + n` loses its lead instead — always, since the lead
@@ -902,9 +1050,9 @@ impl Screen {
         // leave continuing nothing. `col + n` is one past the row when `n` clamps.
         if let Some(tail) = self
             .index(col + n, row)
-            .filter(|&i| self.cells[i].flags & flags::WIDE_TRAIL != 0)
+            .filter(|&i| self.cells[i].flags() & flags::WIDE_TRAIL != 0)
         {
-            let kept_bg = self.cells[tail].bg;
+            let kept_bg = self.cells[tail].bg();
             self.cells[tail] = Cell::erased(self.default_fg, Blank::bg(kept_bg));
             self.birth[tail] = 0;
             self.counters.cell_writes += 1;
@@ -945,6 +1093,8 @@ impl Screen {
         self.cells.fill(Cell::blank(self.default_fg));
         self.birth.fill(0);
         self.row_content.fill(0);
+        self.tail_cell = Cell::blank(self.default_fg);
+        self.row_extent.fill(0);
         self.last_content_row = None;
         self.marks.clear();
         self.marks.shrink_to_fit();

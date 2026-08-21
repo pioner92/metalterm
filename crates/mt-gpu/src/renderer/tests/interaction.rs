@@ -107,23 +107,6 @@ fn transfer_is_monotonic() {
     }
 }
 
-#[test]
-fn staggered_animation_duration_reaches_the_rightmost_column() {
-    let animations = BatchAnimations {
-        max_morph_col: Some(119),
-        ..Default::default()
-    };
-    // With the New line row `off`, the scramble's own stagger is the only clock, so
-    // this stays the figure the pass was written against.
-    let motion = MotionVariants {
-        new_line: variants::NewLine::Off,
-        keypress: variants::Keypress::Off,
-        ..MotionVariants::default()
-    };
-    let duration = animation_duration(animations, fx::ALL, true, motion);
-    assert!((duration - 1.102).abs() < 1e-9, "got {duration}");
-}
-
 /// §0.5: the dock's pacer window follows the selected Keypress chip. Grid rewrite
 /// flags must never borrow this clock now that typed input lives outside the grid.
 #[test]
@@ -147,15 +130,6 @@ fn the_pacer_window_follows_the_chosen_variant() {
     assert_eq!(with(variants::Keypress::Heat, 0.0), 0.0);
     assert_eq!(with(variants::Keypress::Off, 1.0), 0.0);
 
-    let rewrite = BatchAnimations {
-        short_morph: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        animation_duration(rewrite, 0, true, MotionVariants::default()),
-        0.0,
-        "a grid rewrite borrowed the dock's Keypress clock"
-    );
 }
 
 /// The caret belongs to a cell. Scrolled back, it must travel down with its line
@@ -189,24 +163,6 @@ fn a_mid_animation_caret_keeps_its_fraction_through_the_offset() {
 #[test]
 fn a_caret_deep_in_history_is_not_drawn_at_all() {
     assert_eq!(cursor_view_row(12.0, 5_000, 24), None);
-}
-
-#[test]
-fn reduce_motion_keeps_flash_but_drops_morph() {
-    let animations = BatchAnimations {
-        max_morph_col: Some(119),
-        short_morph: true,
-        flash: true,
-    };
-    let motion = MotionVariants::default();
-    assert_eq!(
-        animation_duration(animations, fx::ALL, false, motion),
-        FLASH_DURATION
-    );
-    assert_eq!(
-        animation_duration(animations, fx::MORPH, false, motion),
-        0.0
-    );
 }
 
 /// DECSCUSR's blink bit reaching the caret the same way its shape already does —

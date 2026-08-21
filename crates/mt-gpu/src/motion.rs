@@ -112,15 +112,6 @@ impl Clock {
         (((self.now - self.epoch) * 1000.0).max(0.0) as u64) as u32
     }
 
-    /// Seconds since the epoch reduced mod 1024, for the 25 Hz scramble pick.
-    ///
-    /// A discontinuity every 17 minutes is invisible here by construction: the pick is
-    /// a hash of the step index, so a jump just selects a different random glyph during
-    /// a 40 ms window.
-    pub fn scramble_time(&self) -> f32 {
-        ((self.now - self.epoch) % 1024.0) as f32
-    }
-
     pub fn breath_phase(&self) -> f32 {
         (((self.now - self.epoch) / BREATH_PERIOD).fract()) as f32
     }

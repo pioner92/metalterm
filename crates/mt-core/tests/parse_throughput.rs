@@ -11,6 +11,15 @@
 //! | whole stream | 16 MB/s | 60 | **337** | 202 | 197 |
 //! | 64 KB chunks | 17 MB/s | 60 | **314** | 170–197 | 218 |
 //!
+//! That table is the historical starting point. Re-measured on 2026-08-21 after the
+//! bounded-row, early-repaint, run-store and exact-history-reuse work, the shared oracle
+//! corpus reported `mt-core` at **123.6 / 141.1 MB/s** (whole / 64 KB), versus Alacritty
+//! at **107.0 / 109.6**, qwertty at **340.6 / 357.7**, and Rio at **465.7 / 442.6**.
+//! The standalone stand varies with laptop load but reached **152.4 / 150.7 MB/s**, while
+//! per-pass allocations fell from **22 505 to 9 041** (**7.4 MB requested**) without
+//! retaining spare history capacity. These are a dated measurement record, not thresholds
+//! asserted by the test.
+//!
 //! ```text
 //! cargo test --release -p mt-core --test parse_throughput -- --ignored --nocapture
 //! ```
@@ -75,10 +84,12 @@
 //! pass (`TermState::print_run` → `Screen::put_run`) rather than a character at a time,
 //! 11.4 → 8.1 ns a character.
 //!
-//! 8.1 ns is not an arbitrary stopping point — it is the floor an ablation measured before
-//! the change, by cutting `put_ext` down to a bare cell store and finding printing still cost
-//! 8.1 ns. What is left per character is reading the old cell, comparing it, and writing the
-//! new one. Going below it means changing what a cell costs, not how it is reached.
+//! The earlier 8.1 ns ablation was the floor of the per-cell path at that point. Hoisting
+//! occupancy/extent/damage bookkeeping to the run, making the repaint verdict irreversible
+//! as soon as its threshold is crossed, and stripping dead animation work after that verdict
+//! lowered the 2026-08-21 reading to **4.5 ns per printable character**. The same run measured
+//! line feeds at **80 ns** and the parser automaton at **4.6%** by subtraction, which is why
+//! further work targets cell/row layout before replacing the already-bulk-scanning parser.
 //!
 //! # best-of-5 against best-of-6, and which figures are which (`R1d-01`)
 //!
@@ -110,24 +121,22 @@
 //!
 //! # Why this stand may drive a bare `Term`, when `fuzz.rs`'s RAM stand may not (R9d-03)
 //!
-//! A bare `Term` never clears `Screen::batch_rewrites` — only `Session::pump` and the
-//! renderer reach the batch boundary — so a stand that skips the boundary accrues one `u32`
-//! per rewritten cell for the life of the process. On this corpus that is **996 005 held
-//! indices (~3.9 MB)**, which is why the RAM stands must use `Term::begin_batch`/
-//! `finish_batch` (`fuzz.rs` does, since R9i). This stand reports **time** and an
+//! A bare `Term` now makes the irreversible repaint decision as soon as the threshold is
+//! crossed, so its rewrite-index vector stays bounded by the live grid even without the
+//! product's batch boundary. RAM stands still use `Term::begin_batch`/`finish_batch` to
+//! reproduce the shipped lifecycle. This stand reports **time** and an
 //! **allocation count**, and R9i measured both channels against the boundary, interleaved
 //! best-of-6 in one process, release, load < 2.0, three invocations: bare 58.9/59.8/61.1
 //! against batched 57.8/59.6/58.6 MB/s whole-stream (chunked 58.5/58.9/58.8 vs
 //! 57.9/58.9/58.0) — 0–4% apart with no stable sign, under the 14–20% this machine drifts
-//! between runs of identical code. The artifact's share of the allocation count is the
-//! vector's ~21 doublings in 22 504 — 0.09%. So the bare shape stands **here**, because it
-//! keeps every figure in this header comparable to the recorded conditions and to the
-//! four-engine stand in `mt-oracle`, which drives every foreign engine equally bare.
+//! between runs of identical code. So the bare shape stands **here**, because it keeps
+//! every figure comparable to the four-engine stand in `mt-oracle`, which drives every
+//! foreign engine equally bare.
 
 use mt_core::Term;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The recorded stand: viewport 200×50, 10 000 lines of history.
@@ -146,7 +155,7 @@ const RUNS: u32 = 6;
 /// `size_of::<screen::Cell>()`. Named because it is read in two places — the control's own
 /// shape assert and the bandwidth line — and it was the second of those that let the
 /// control drift a whole field away from the cell without anything going red (R2y-02).
-const CELL_BYTES: usize = 16;
+const CELL_BYTES: usize = 12;
 
 /// Cargo runs the tests in one binary in parallel, and two benchmarks sharing the cores
 /// report each other's contention as their own cost. Held for the whole of each test.
@@ -158,12 +167,17 @@ static STAND: Mutex<()> = Mutex::new(());
 /// Global to the process, so it is only read under `STAND` and only around a section that
 /// allocates on one thread.
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+/// Requested allocation bytes beside the call count. This is allocator churn, not retained
+/// RAM: it answers whether an arena could remove meaningful traffic before we accept the
+/// capacity it would retain.
+static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
+        ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -171,6 +185,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
+        ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -227,16 +242,148 @@ fn best_of<F: FnMut()>(mut run: F) -> f64 {
 
 /// Allocations made by one pass, not by the best of N — the count is deterministic where the
 /// timing is not, so averaging it would only hide a change that happens on some runs.
-fn allocations_of<F: FnMut()>(mut run: F) -> usize {
-    let before = ALLOCS.load(Ordering::Relaxed);
+fn allocations_of<F: FnMut()>(mut run: F) -> (usize, usize) {
+    let before_calls = ALLOCS.load(Ordering::Relaxed);
+    let before_bytes = ALLOCATED_BYTES.load(Ordering::Relaxed);
     run();
-    ALLOCS.load(Ordering::Relaxed) - before
+    (
+        ALLOCS.load(Ordering::Relaxed) - before_calls,
+        ALLOCATED_BYTES.load(Ordering::Relaxed) - before_bytes,
+    )
 }
 
 fn require_release() {
     assert!(
         !cfg!(debug_assertions),
         "this is a debug build and the number would be meaningless — rerun with --release"
+    );
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct LayoutCell16 {
+    ch: u32,
+    fg: u32,
+    bg: u32,
+    flags: u16,
+    ext: u8,
+    written: u8,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct LayoutCell12 {
+    scalar_meta: u32,
+    fg_flags: u32,
+    bg_flags: u32,
+}
+
+impl LayoutCell12 {
+    #[inline]
+    fn new(ch: u32, fg: u32, bg: u32, flags: u16, ext: u8, written: bool) -> Self {
+        debug_assert!(ch <= 0x10_ffff && ext < 8);
+        debug_assert!(fg & 0xff == 0xff);
+        debug_assert!(bg == 0 || bg & 0xff == 0xff);
+        Self {
+            scalar_meta: ch
+                | (u32::from(ext) << 21)
+                | (u32::from(written) << 24)
+                | (u32::from(bg != 0) << 25),
+            fg_flags: (fg >> 8) | (u32::from(flags as u8) << 24),
+            bg_flags: (bg >> 8) | (u32::from((flags >> 8) as u8) << 24),
+        }
+    }
+
+    #[inline]
+    fn matches(self, ch: u32, fg: u32, bg: u32, flags: u16, ext: u8) -> bool {
+        self.scalar_meta & 0x03ff_ffff
+            == ch | (u32::from(ext) << 21) | (1 << 24) | (u32::from(bg != 0) << 25)
+            && self.fg_flags == (fg >> 8) | (u32::from(flags as u8) << 24)
+            && self.bg_flags == (bg >> 8) | (u32::from((flags >> 8) as u8) << 24)
+    }
+}
+
+/// Cache-layout ablation for the next parser step. This deliberately measures only the
+/// compare/store kernel; a full model refactor is accepted only if this lower bound wins.
+#[test]
+#[ignore = "measurement: run with --release, see this file's header"]
+fn cell_layout_ablation() {
+    require_release();
+    let _stand = STAND.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(std::mem::size_of::<LayoutCell16>(), 16);
+    assert_eq!(std::mem::size_of::<LayoutCell12>(), 12);
+
+    const CELLS: usize = 200 * 50;
+    const WRITES: usize = 1_045_000;
+    const FG: u32 = 0xefec_e7ff;
+    const BG: u32 = 0x1717_1cff;
+    const FLAGS: u16 = 0x4838;
+    const EXT: u8 = 3;
+
+    let mut wide = vec![
+        LayoutCell16 {
+            ch: 32,
+            fg: FG,
+            bg: BG,
+            flags: FLAGS,
+            ext: EXT,
+            written: 1,
+        };
+        CELLS
+    ];
+    let mut packed = vec![LayoutCell12::new(32, FG, BG, FLAGS, EXT, true); CELLS];
+
+    let wide_time = best_of(|| {
+        let mut changed = 0usize;
+        for n in 0..WRITES {
+            let i = n % CELLS;
+            let ch = 33 + (n as u32 & 63);
+            let old = wide[i];
+            if old.written != 0
+                && old.ch == ch
+                && old.fg == FG
+                && old.bg == BG
+                && old.flags == FLAGS
+                && old.ext == EXT
+            {
+                continue;
+            }
+            wide[i] = LayoutCell16 {
+                ch,
+                fg: FG,
+                bg: BG,
+                flags: FLAGS,
+                ext: EXT,
+                written: 1,
+            };
+            changed += 1;
+        }
+        std::hint::black_box(changed);
+        std::hint::black_box(&wide);
+    });
+    let packed_time = best_of(|| {
+        let mut changed = 0usize;
+        for n in 0..WRITES {
+            let i = n % CELLS;
+            let ch = 33 + (n as u32 & 63);
+            let old = packed[i];
+            if old.matches(ch, FG, BG, FLAGS, EXT) {
+                continue;
+            }
+            packed[i] = LayoutCell12::new(ch, FG, BG, FLAGS, EXT, true);
+            changed += 1;
+        }
+        std::hint::black_box(changed);
+        std::hint::black_box(&packed);
+    });
+
+    println!(
+        "cell layout kernel: 16 B {:6.2} ns/write, 12 B {:6.2} ns/write ({:+.1}%), grid {} -> {} KB",
+        wide_time * 1e9 / WRITES as f64,
+        packed_time * 1e9 / WRITES as f64,
+        (wide_time / packed_time - 1.0) * 100.0,
+        CELLS * 16 / 1024,
+        CELLS * 12 / 1024,
     );
 }
 
@@ -265,8 +412,7 @@ fn the_stand_keeps_the_conditions_the_recorded_numbers_were_taken_under() {
     );
     let lines = stream.iter().filter(|&&b| b == b'\n').count();
     assert_eq!(
-        lines,
-        25_000,
+        lines, 25_000,
         "20 000 LINES (records) is 25 000 line feeds, not 20 000 lines: `build_output` \
          emits one \\r\\n for seven of its eight per-record shapes and THREE for case 3 \
          (the ' | ' / source line / caret triplet) — 20000 * (7*1 + 1*3) / 8 = 25000"
@@ -284,19 +430,23 @@ fn parser_throughput() {
     // one shape in eight — 20 000 records is 25 000 lines, and the banner said 20 000 for
     // long enough that THR-01 found no assertion anywhere catching the gap (25% under).
     let lines = stream.iter().filter(|&&b| b == b'\n').count();
-    println!("corpus {} bytes over {lines} lines, grid {COLS}x{ROWS}", stream.len());
+    println!(
+        "corpus {} bytes over {lines} lines, grid {COLS}x{ROWS}",
+        stream.len()
+    );
 
     let whole = best_of(|| {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&stream, 0);
     });
-    let allocations = allocations_of(|| {
+    let (allocations, allocated_bytes) = allocations_of(|| {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&stream, 0);
     });
     println!(
-        "whole stream : {:6.1} MB/s   (recorded 2026-08-14: 16 MB/s)   {allocations} allocations",
-        megabytes_per_second(stream.len(), whole)
+        "whole stream : {:6.1} MB/s   (recorded 2026-08-14: 16 MB/s)   {allocations} allocations, {:.1} MB requested",
+        megabytes_per_second(stream.len(), whole),
+        allocated_bytes as f64 / (1024.0 * 1024.0),
     );
 
     let chunked = best_of(|| {
@@ -339,7 +489,7 @@ fn where_the_time_goes() {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&feeds, 0);
     });
-    let feed_allocations = allocations_of(|| {
+    let (feed_allocations, _) = allocations_of(|| {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&feeds, 0);
     });
@@ -359,7 +509,7 @@ fn where_the_time_goes() {
     // default thread count (the file's own header names that as the normal invocation); it
     // is blind under `--test-threads=1`, which serialises the binary by construction and
     // proves nothing about `STAND`.
-    let feed_allocations_repeat = allocations_of(|| {
+    let (feed_allocations_repeat, _) = allocations_of(|| {
         let mut term = Term::new(COLS, ROWS);
         term.advance(&feeds, 0);
     });
@@ -390,7 +540,11 @@ fn where_the_time_goes() {
 
     let bare = bare_scroll_cost(feed_count);
 
-    println!("corpus {} bytes, {} printable, {feed_count} line feeds", stream.len(), printable.len());
+    println!(
+        "corpus {} bytes, {} printable, {feed_count} line feeds",
+        stream.len(),
+        printable.len()
+    );
     println!("whole corpus          : {:7.1} ms", whole * 1e3);
     println!(
         "  {feed_count} line feeds   : {:7.1} ms  {:5.1}%  = {:6.0} ns each   ({feed_allocations} allocations)",
@@ -488,7 +642,10 @@ fn what_a_real_stream_is_made_of() {
         streams.push((name.to_string(), joined));
     }
 
-    println!("{:<20} {:>8} {:>10} {:>10}", "stream", "bytes", "in escapes", "printable");
+    println!(
+        "{:<20} {:>8} {:>10} {:>10}",
+        "stream", "bytes", "in escapes", "printable"
+    );
     let (mut all_bytes, mut all_escaped) = (0usize, 0usize);
     for (name, bytes) in &streams {
         let escaped = bytes_inside_escapes(bytes);
@@ -506,7 +663,8 @@ fn what_a_real_stream_is_made_of() {
     let synthetic_escaped = bytes_inside_escapes(&synthetic);
     println!(
         "\n{:<20} {:>8} {:>9.1}%",
-        "recorded streams", all_bytes,
+        "recorded streams",
+        all_bytes,
         all_escaped as f64 / all_bytes as f64 * 100.0
     );
     println!(
@@ -556,7 +714,10 @@ fn bytes_inside_escapes(stream: &[u8]) -> usize {
         }
         let start = i;
         i += 1;
-        let osc = matches!(stream.get(i), Some(b']') | Some(b'P') | Some(b'^') | Some(b'_'));
+        let osc = matches!(
+            stream.get(i),
+            Some(b']') | Some(b'P') | Some(b'^') | Some(b'_')
+        );
         if osc {
             while i < stream.len() && stream[i] != 0x07 && stream[i] != 0x1b {
                 i += 1;
@@ -612,20 +773,17 @@ fn bare_scroll_cost(feed_count: usize) -> f64 {
     #[derive(Clone, Copy)]
     #[allow(dead_code)]
     struct CellShape {
-        ch: char,
-        fg: u32,
-        bg: u32,
-        flags: u16,
-        ext: u8,
-        written: bool,
+        scalar_meta: u32,
+        fg_flags: u32,
+        bg_flags: u32,
     }
     // Field-for-field `screen::Cell` (`screen.rs:315`). It carried a sixth field,
     // `birth_ms: u32`, for as long as the cell did; D3 moved that out to `Screen::birth`
     // and the control was not followed across, so it spent that time measuring a 20-byte
     // move against a 16-byte cell — **wider** than what it claims to bound, having been
     // recorded as 40% narrow before the field left (`REPAIR.md` §8.3, SCR-07). Both widths
-    // measured on today's tree by R1d, not inferred: `size_of::<Cell>() == 16` is
-    // `screen::tests::the_cell_stays_sixteen_bytes`, and the assert below is this one.
+    // The real cell is now three packed words; the size assertion below keeps this
+    // bandwidth control tied to that representation.
     assert_eq!(
         std::mem::size_of::<CellShape>(),
         CELL_BYTES,
@@ -634,8 +792,16 @@ fn bare_scroll_cost(feed_count: usize) -> f64 {
 
     let cols = usize::from(COLS);
     let rows = usize::from(ROWS);
-    let filled = CellShape { ch: 'x', fg: 1, bg: 2, flags: 3, ext: 5, written: true };
-    let blanked = CellShape { ch: ' ', fg: 1, bg: 0, flags: 0, ext: 0, written: true };
+    let filled = CellShape {
+        scalar_meta: 1,
+        fg_flags: 2,
+        bg_flags: 3,
+    };
+    let blanked = CellShape {
+        scalar_meta: 4,
+        fg_flags: 5,
+        bg_flags: 6,
+    };
     let mut grid = vec![filled; cols * rows];
     let moved = (rows - 1) * cols;
 

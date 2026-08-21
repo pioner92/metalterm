@@ -21,19 +21,11 @@ struct Uniforms {
     float  gammaBoost;   // coverage correction, ~0.714 for light-on-dark
     uint   cols;
 
-    // ---- motion (S3). All of it derives from these plus per-cell birthMs, which is
+    // ---- motion. All of it derives from these plus per-cell birthMs, which is
     // why an animating terminal uploads nothing per frame.
     uint   timeMs;         // ms since the renderer epoch; wrapping u32 arithmetic
-    float  scrambleTime;   // seconds, reduced mod 1024, for the 25 Hz glyph pick
     float  intensity;      // the INTENSITY slider, 0…1.8
     uint   flagsMask;      // which passes are enabled (inspector toggles)
-
-    float2 scrambleOrigin; // normalized atlas coords of the strip's first cell
-    float2 scrambleCell;   // normalized size of one strip cell
-    float  scrambleStride; // normalized distance between cells
-    uint   scrambleCount;  // derived from the alphabet, not the handoff's "36"
-    float2 scrambleOffset; // strip quad offset from the pen, device px
-    float2 scrambleSize;   // strip quad size, device px
 
     uint   themeBg;        // RGBA8 sRGB, what the grid was cleared to
     uint   themeDim;
@@ -61,6 +53,7 @@ struct Uniforms {
     float  underlineY;
     float  strikeY;
     float  ruleThickness;
+    uint   motionPad;
 
     // The commit variant. Appended, so every offset above keeps its place.
     float2 commitFrom;      // measured card → committed row displacement, device px
@@ -97,9 +90,6 @@ struct Uniforms {
 };
 
 // Cell flags. Must match `mt_gpu::grid::flags` and `mt_core::screen::flags`.
-constant ushort CF_MORPH       = 1 << 0;
-constant ushort CF_MORPH_SHORT = 1 << 1;
-constant ushort CF_FLASH       = 1 << 2;
 constant ushort CF_UNDERLINE   = 1 << 5;
 constant ushort CF_STRIKE      = 1 << 6;
 constant ushort CF_DIM         = 1 << 10;
@@ -126,8 +116,6 @@ constant float UL_BAND = 3.0;
 constant float DIM_ALPHA = 0.55;
 
 // Inspector toggles.
-constant uint FX_MORPH = 1u << 0;
-constant uint FX_FLASH = 1u << 1;
 constant uint FX_BLOCKS = 1u << 4;
 constant uint FX_DEPTH  = 1u << 5;
 
@@ -140,18 +128,6 @@ constant uint RF_FOCUSED  = 1u << 6;
 constant uint RF_DIMMED   = 1u << 7;
 constant uint ROW_META_SHIFT = 16u;
 
-// The design's morph: 150 ms resolve, columns staggered 8 ms apart.
-constant float MORPH_DURATION = 0.150;
-constant float MORPH_STAGGER  = 0.008;
-// "Typed input": the design's 130 ms, no stagger.
-constant float MORPH_SHORT_DURATION = 0.130;
-// Scramble and real glyph overlap through this interval instead of switching abruptly.
-constant float SCRAMBLE_FADE_START = 0.28;
-constant float SCRAMBLE_FADE_END   = 0.78;
-constant float SCRAMBLE_HZ         = 18.0;
-// The diff flash.
-constant float FLASH_DURATION = 0.620;
-constant float FLASH_PEAK = 0.13;
 
 // New line. Order is the wire format — matches `variants::NewLine`.
 constant uint NL_OFF     = 0u;
@@ -280,11 +256,7 @@ struct RuleOut {
 
 struct CellOut {
     float4 position [[position]];
-    float2 uv;         // real glyph
-    float2 scrambleUvA;
-    float2 scrambleUvB;
-    float  scrambleFrameMix;
-    float  scrambleMix;
+    float2 uv;
     float  glow;
     /// New line `Focus`: a fragment-side widening of the coverage tap. The design
     /// requires this to stay a mip-style bias on the existing sample rather than a
@@ -356,16 +328,9 @@ static inline float4 offscreen() {
     return float4(0.0, 0.0, 2.0, 1.0);
 }
 
-// Cheap integer hash, used to pick a scramble glyph per (cell, time step).
-static inline uint hashU(uint x) {
-    x ^= x >> 16; x *= 0x7feb352du;
-    x ^= x >> 15; x *= 0x846ca68bu;
-    x ^= x >> 16; return x;
-}
-
 // Age in seconds. `birthMs` and `timeMs` are u32 milliseconds rather than f32 seconds
-// because f32 loses ~12 ms of resolution after a day of uptime, against an 8 ms
-// per-column stagger (spec §4.5). Wrapping subtraction keeps it exact for 49 days.
+// because f32 loses millisecond resolution after long uptimes. Wrapping subtraction
+// keeps it exact for 49 days.
 static inline float ageSeconds(constant Uniforms& U, uint birthMs) {
     return float(U.timeMs - birthMs) * 0.001;
 }
@@ -742,24 +707,14 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         entrance = commitEntrance(U, commitAge, col, s, shear);
     }
 
-    // A cell that changed in place gets a brief background pulse. Quadratic
-    // falloff over 620 ms, peaking at 0.13 alpha — deliberately subtle, because at 30
-    // updates a second anything stronger strobes.
-    float flash = 0.0;
     float age = ageSeconds(U, ci.birthMs);
-    if ((ci.flags & CF_FLASH) && (U.flagsMask & FX_FLASH) && age < FLASH_DURATION) {
-        float f = saturate(1.0 - age / FLASH_DURATION);
-        flash = f * f * FLASH_PEAK * intensityClamped(U);
-    }
+    bool arrived = row >= U.newRowsFrom && ci.birthMs == U.newRowsMs;
 
     // New line `Glow`: `accent @ .28 → accent @ .13 (30 %) → transparent` over
     // 540 ms. One quad per row and no glyph work at all, which is why it is the variant
     // that survives being seen out of the corner of the eye.
     float wash = 0.0;
-    if (!committing
-        && U.newLineVariant == NL_GLOW
-        && s > 0.0
-        && !(ci.flags & CF_MORPH_SHORT)) {
+    if (!committing && arrived && U.newLineVariant == NL_GLOW && s > 0.0) {
         float p = saturate(age / (NL_GLOW_DURATION * s));
         if (p < 1.0) {
             // Two segments, so the 30 % hold in the middle is where the design puts it.
@@ -768,9 +723,8 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
         }
     }
 
-    // A transparent background with no flash and no wash emits nothing: the grid clear
-    // already painted it.
-    if ((ci.bg & 0xFFu) == 0u && flash <= 0.0 && wash <= 0.0) {
+    // A transparent background with no wash emits nothing: the grid clear painted it.
+    if ((ci.bg & 0xFFu) == 0u && wash <= 0.0) {
         out.position = offscreen();
         out.uv = 0.0;
         out.color = 0.0;
@@ -778,10 +732,6 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
     }
 
     float foldAlpha = float((ri.packed >> 8) & 0xFFu) / 255.0;
-    if (ri.packed & RF_DIMMED) {
-        flash *= 0.28;
-    }
-
     if (wipedAway(ri, col, U.cols)) {
         out.position = offscreen();
         out.uv = 0.0;
@@ -811,22 +761,10 @@ vertex BackgroundOut cell_bg_vertex(uint vid                          [[vertex_i
 
     float4 bg = unpackSrgb(ci.bg);
     if (wash > 0.0) {
-        // Composited in sRGB for the same reason the flash is, just below.
+        // Composited in sRGB to preserve the prototype's subtle alpha curve.
         float4 base = (ci.bg & 0xFFu) != 0u ? unpackRaw(ci.bg) : unpackRaw(U.themeBg);
         float4 accent = unpackRaw(U.themeAccent);
         bg = float4(srgbToLinear(mix(base.rgb, accent.rgb, wash)), 1.0);
-    }
-    if (flash > 0.0) {
-        // Composite the flash in **sRGB**, not linear.
-        //
-        // The design specifies alpha 0.13 and calls it "barely a wash". That figure
-        // comes from the Canvas 2D prototype, which composites in gamma space. Applying
-        // 0.13 as a linear alpha instead makes the pulse roughly three times brighter
-        // than designed — it reads as a solid grey block rather than a hint. So the mix
-        // happens on sRGB values and only the result is converted.
-        float4 base = (ci.bg & 0xFFu) != 0u ? unpackRaw(ci.bg) : unpackRaw(U.themeBg);
-        float3 mixedSrgb = mix(base.rgb, float3(1.0), flash);
-        bg = float4(srgbToLinear(mixedSrgb), 1.0);
     }
     out.color = float4(bg.rgb, bg.a * foldAlpha * entrance.alpha);
     return out;
@@ -1023,10 +961,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     if (g.size.x <= 0.0) {
         out.position = offscreen();
         out.uv = 0.0;
-        out.scrambleUvA = 0.0;
-        out.scrambleUvB = 0.0;
-        out.scrambleFrameMix = 0.0;
-        out.scrambleMix = 0.0;
         out.glow = 0.0;
         out.soften = 0.0;
         out.colour = 0.0;
@@ -1044,10 +978,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     float2 quadSize   = g.size;
     float  alpha = 1.0;
     float  dy = 0.0;
-    float2 scrambleUvA = 0.0;
-    float2 scrambleUvB = 0.0;
-    float scrambleFrameMix = 0.0;
-    float scrambleMix = 0.0;
 
     float revealScale = (ri.packed & RF_OUTPUT) ? clamp(U.revealScale, 0.24, 1.0) : 1.0;
 
@@ -1056,12 +986,8 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
     // *program* is drawing — a TUI's own prompt is PTY bytes, so its input has no cells
     // but these. Which is which is decided on the CPU and arrives as a matched pair.
     //
-    // `arrived` is an *event*, not a diff. It used to be `MORPH_SHORT` — "this cell
-    // position held content before" — which reads as typed input only by accident: on
-    // any screen that has scrolled once it is true of every cell, so the whole of a
-    // command's output took the Keypress row, echo ghost included, and New line ran
-    // almost nowhere. Measured on a plain `hello world` after one screenful: ten cells
-    // of `MORPH_SHORT`, none of `MORPH`.
+    // `arrived` is an event, not a diff. A reused cell position cannot tell whether a
+    // line is new after scrolling, so the CPU supplies the exact row event instead.
     //
     // A line arrives when it takes a place the output has never occupied. The renderer
     // works that out from the terminal's high-water line and hands over the run of rows
@@ -1126,77 +1052,12 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
         alpha *= recedeDip(U, age, s);
     }
 
-    float morphEnd = (ci.flags & CF_MORPH_SHORT)
-        ? MORPH_SHORT_DURATION
-        : (MORPH_DURATION + float(col) * MORPH_STAGGER) * revealScale;
-    // The scramble is the *glyph substitution* half of an entrance, so it runs only when
-    // the row that owns this cell has an entrance at all. §0.6 is the reason: `off` must
-    // be indistinguishable from a terminal that never had motion, and a cell that
-    // scrambles for 130 ms before resolving is plainly distinguishable. `Glyph morph`
-    // stays a separate toggle because it can be turned off *within* a variant — it
-    // subtracts from the entrance, it never adds one back.
-    // The scramble is the glyph-*substitution* half of an entrance. A row that arrived
-    // only scrambles if it has an entrance to compose with; a repaint has none, and its
-    // scramble is `FX_MORPH`'s alone — which is what the toggle has always been named
-    // for, and what makes a digit changing in `top` still resolve the way it does today.
-    bool rowAnimates = arrived ? (U.newLineVariant != NL_OFF) : true;
-    bool morphing = (ci.flags & (CF_MORPH | CF_MORPH_SHORT))
-        && (U.flagsMask & FX_MORPH)
-        && rowAnimates
-        && !committing   // a row in flight is being carried, not re-resolved
-        // §2.3: "Pick one per surface and do not stack them: a typed character that both
-        // scrambles and pops reads as a glitch." `morph` is the *output* arrival; a cell
-        // the user typed has the input one.
-        && !typed
-        && s > 0.0
-        && age < morphEnd * s;
-
-    if (morphing) {
-        // The morph, and it is now only the substitution: the entrance above owns alpha
-        // and geometry, so the scramble composes with whichever variant the Motion rows
-        // are set to instead of replacing it.
-        float p;
-        if (ci.flags & CF_MORPH_SHORT) {
-            p = saturate(age / (MORPH_SHORT_DURATION * s));
-        } else {
-            p = saturate(
-                (age - float(col) * MORPH_STAGGER * revealScale * s)
-                / (MORPH_DURATION * revealScale * s)
-            );
-        }
-
-        // Crossfade scramble → real over half the curve. The old implementation
-        // replaced both UV and quad at p=0.55, producing a visible one-frame snap.
-        scrambleMix = 1.0 - smoothstep(SCRAMBLE_FADE_START, SCRAMBLE_FADE_END, p);
-        float shapeMix = smoother(smoothstep(0.12, 0.88, p));
-        quadOffset = mix(U.scrambleOffset, g.offset, shapeMix);
-        quadSize = mix(U.scrambleSize, g.size, shapeMix);
-
-        if (scrambleMix > 0.0) {
-            // Crossfade between consecutive scramble choices too. Re-picking a hard
-            // glyph at 25 Hz looked like flicker; 18 Hz with eased interpolation reads
-            // as a coherent transform while remaining lively.
-            float scrambleFrame = U.scrambleTime * SCRAMBLE_HZ;
-            uint step = uint(floor(scrambleFrame));
-            scrambleFrameMix = smoother(fract(scrambleFrame));
-            uint seed = col * 7u + iid;
-            uint kA = hashU(step * 2654435761u + seed) % U.scrambleCount;
-            uint kB = hashU((step + 1u) * 2654435761u + seed) % U.scrambleCount;
-            scrambleUvA = U.scrambleOrigin + float2(U.scrambleStride * float(kA), 0.0);
-            scrambleUvB = U.scrambleOrigin + float2(U.scrambleStride * float(kB), 0.0);
-        }
-    }
-
     // A cell whose entrance has not started yet is not drawn at all: `Stagger` holds the
     // tail of a line back, `Wipe` holds the right of a folding row back, and a zero-alpha
     // quad still costs a raster.
     if (alpha <= 0.0 || wipedAway(ri, col, U.cols)) {
         out.position = offscreen();
         out.uv = 0.0;
-        out.scrambleUvA = 0.0;
-        out.scrambleUvB = 0.0;
-        out.scrambleFrameMix = 0.0;
-        out.scrambleMix = 0.0;
         out.glow = 0.0;
         out.soften = 0.0;
         out.colour = 0.0;
@@ -1223,10 +1084,6 @@ vertex CellOut cell_vertex(uint vid                          [[vertex_id]],
 
     out.position = toClip(U, p);
     out.uv = g.uv + corner * g.uvSize;
-    out.scrambleUvA = scrambleUvA + corner * U.scrambleCell;
-    out.scrambleUvB = scrambleUvB + corner * U.scrambleCell;
-    out.scrambleFrameMix = scrambleFrameMix;
-    out.scrambleMix = scrambleMix;
     out.glow = e.glow;
     out.soften = e.soften;
 
@@ -1276,12 +1133,9 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
     // pass**, not a second sample: sampling both pages unconditionally would charge every
     // Latin letter a fetch from a page it never reads.
     //
-    // No `soften`, `glow` or `scramble` tap on this path, and that is deliberate rather
-    // than unfinished. All three widen or blend a *coverage* sample — `atlas.get_width()`
-    // is the coverage sheet's, and the scramble strip is packed into the coverage sheet
-    // too, so a morphing emoji would blend against another page's texels. The alpha the
-    // vertex stage computed still applies, so entrance, fold, dim and blink move an emoji
-    // exactly as they move a letter.
+    // No `soften` or `glow` tap on this path: both widen a coverage sample, while a
+    // colour glyph carries premultiplied pixels on a different atlas page. The vertex
+    // alpha still applies, so entrance, fold, dim and blink move it like a letter.
     if (in.colour > 0.5) {
         // Already premultiplied, and `_srgb` decoded it to linear on the way in, so the
         // one multiply keeps it premultiplied and in the drawable's space.
@@ -1305,13 +1159,6 @@ fragment float4 cell_fragment(CellOut in                 [[stage_in]],
     }
 
     float cov = pow(raw, U.gammaBoost);
-
-    if (in.scrambleMix > 0.001) {
-        float covA = pow(atlas.sample(s, in.scrambleUvA).r, U.gammaBoost);
-        float covB = pow(atlas.sample(s, in.scrambleUvB).r, U.gammaBoost);
-        float scrambleCov = mix(covA, covB, in.scrambleFrameMix);
-        cov = mix(cov, scrambleCov, in.scrambleMix);
-    }
 
     if (in.glow > 0.0) {
         float2 texel = 1.0 / float2(atlas.get_width(), atlas.get_height());
