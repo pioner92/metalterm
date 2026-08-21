@@ -37,7 +37,10 @@ fn the_row_buffer_reports_itself_stale_when_dock_ownership_moves_under_it() {
         renderer.dock_is_input(),
         "the reported buffer should have made the dock the input surface"
     );
-    assert!(!renderer.rows_are_stale(), "freshly built rows cannot be stale");
+    assert!(
+        !renderer.rows_are_stale(),
+        "freshly built rows cannot be stale"
+    );
 
     // `7784;off` retires the report, so the dock stops owning input — and nothing has
     // rebuilt the rows, which is exactly the window af4e1af lived in.
@@ -369,7 +372,9 @@ fn a_backspace_at_the_prompt_decays_inside_the_card() {
         return;
     }
     renderer.send_input(b"abc", now, false);
-    if !settle(&mut renderer, &mut now, &|renderer| buffer(renderer) == "abc") {
+    if !settle(&mut renderer, &mut now, &|renderer| {
+        buffer(renderer) == "abc"
+    }) {
         eprintln!("the shell never reported the typed line; skipping");
         return;
     }
@@ -392,7 +397,8 @@ fn a_backspace_at_the_prompt_decays_inside_the_card() {
         .map(|particle| f64::from(particle.origin[1]))
         .collect();
     assert!(
-        ys.iter().all(|&y| y >= card_top && y <= card_top + card_height),
+        ys.iter()
+            .all(|&y| y >= card_top && y <= card_top + card_height),
         "{} fragments spawned outside the card band ({card_top:.0}..{:.0} px); the \
          first is at y {:.0}",
         ys.len(),
@@ -510,4 +516,3 @@ fn output_after_a_shell_clear_still_animates_the_feed_lift() {
         "the feed moved with no animation under it: the rows already on screen stepped"
     );
 }
-

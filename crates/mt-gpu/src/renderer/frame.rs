@@ -135,7 +135,9 @@ impl Renderer {
         // every animator on screen is phase-coherent (§7.3).
         let shape_uniforms = ShapeUniforms::new(uniforms.viewport, uniforms.time_ms);
         let blue_noise = self.ctx.tiles.blue_noise();
-        draw_calls += self.text.encode_shapes(&enc, slot, &shape_uniforms, blue_noise);
+        draw_calls += self
+            .text
+            .encode_shapes(&enc, slot, &shape_uniforms, blue_noise);
         draw_calls += self
             .text
             .encode_text(&enc, slot, cells, &uniforms, self.flag_rows.span());
@@ -186,7 +188,9 @@ impl Renderer {
         // sitting inside it, and encode order is the only z-order this renderer has.
         // Two draw calls while open, none while closed.
         if !self.top.is_empty() {
-            draw_calls += self.text.encode_top_shapes(&enc, slot, &shape_uniforms, blue_noise);
+            draw_calls += self
+                .text
+                .encode_top_shapes(&enc, slot, &shape_uniforms, blue_noise);
             // §4's chip reaches the chrome layer, because the input dock is drawn there
             // and the input is what Keypress is about. §9's Reduce Motion collapses the
             // scale to zero, which is what makes `off` really off.
@@ -195,9 +199,7 @@ impl Renderer {
             } else {
                 0.0
             };
-            let (cell_w, row_h) = self
-                .dock_geometry
-                .map_or((0.0, 0.0), |g| (g.cell, g.row_h));
+            let (cell_w, row_h) = self.dock_geometry.map_or((0.0, 0.0), |g| (g.cell, g.row_h));
             let ui = UiTextUniforms::new(
                 self.layout.viewport,
                 uniforms.gamma_boost,
@@ -569,7 +571,8 @@ impl Renderer {
         //
         // A row the offset has pushed off the bottom is still withheld: it is not on screen,
         // and `cursor_view_row` is the one place that decides so.
-        let Some(view_row) = cursor_view_row(f64::from(row), self.applied_scroll_lines, self.layout.rows)
+        let Some(view_row) =
+            cursor_view_row(f64::from(row), self.applied_scroll_lines, self.layout.rows)
         else {
             return;
         };
@@ -586,9 +589,9 @@ impl Renderer {
         // Consecutive keystrokes extend the run rather than replacing it: at typing speed
         // several entrances are live at once, which is the whole of §1.2's cap of eight
         // and the only way `Heat`'s gradient and `Extrude`'s stacking exist.
-        let extend = self.typed_run.filter(|run| {
-            run.row == row && col + 1 >= run.from && col <= run.to + 1
-        });
+        let extend = self
+            .typed_run
+            .filter(|run| run.row == row && col + 1 >= run.from && col <= run.to + 1);
         self.typed_run = Some(match extend {
             Some(run) => {
                 let mut from = run.from.min(col);
@@ -598,7 +601,12 @@ impl Renderer {
                 if usize::from(to - from) >= MAX_LIVE_KEYPRESS {
                     from = to + 1 - MAX_LIVE_KEYPRESS as u16;
                 }
-                TypedRun { from, to, until_ms: now_ms, ..run }
+                TypedRun {
+                    from,
+                    to,
+                    until_ms: now_ms,
+                    ..run
+                }
             }
             None => TypedRun {
                 row,
@@ -628,7 +636,11 @@ impl Renderer {
     /// The row, not the cell: a delete in the middle of a line leaves the *trailing* cell
     /// blank while the caret sits where the text closed up, and the trailing cell is where a
     /// character visibly went away.
-    pub(super) fn retain_input_deletions(&self, deletions: &mut Vec<Deletion>, caret_row: Option<u16>) {
+    pub(super) fn retain_input_deletions(
+        &self,
+        deletions: &mut Vec<Deletion>,
+        caret_row: Option<u16>,
+    ) {
         deletions.retain(|deletion| {
             // Both rows come from the model, so they are compared in the model's own space.
             // The fold test is the one that needs the viewport's.

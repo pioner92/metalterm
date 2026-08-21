@@ -91,7 +91,9 @@ impl LinkTable {
     /// The URI behind an id, or `None` for `NO_LINK` and for anything never interned.
     #[must_use]
     pub fn uri(&self, id: u16) -> Option<&str> {
-        self.uris.get(usize::from(id).checked_sub(1)?).map(AsRef::as_ref)
+        self.uris
+            .get(usize::from(id).checked_sub(1)?)
+            .map(AsRef::as_ref)
     }
 
     /// Distinct URIs held. Zero for any session that never met an OSC 8.
@@ -164,7 +166,9 @@ impl ClusterTable {
     /// interned.
     #[must_use]
     pub fn text(&self, id: u16) -> Option<&[char]> {
-        self.texts.get(usize::from(id).checked_sub(1)?).map(AsRef::as_ref)
+        self.texts
+            .get(usize::from(id).checked_sub(1)?)
+            .map(AsRef::as_ref)
     }
 
     /// Distinct clusters held. Zero for any session that never printed one — the number
@@ -196,7 +200,10 @@ impl ObjectTable {
         // the index arithmetic that followed then underflowed on an anchor older than
         // everything already there.
         if self.entries.len() >= MAX_OBJECTS
-            && self.entries.binary_search_by_key(&line, |&(at, _)| at).is_err()
+            && self
+                .entries
+                .binary_search_by_key(&line, |&(at, _)| at)
+                .is_err()
         {
             self.entries.remove(0);
         }
@@ -229,7 +236,9 @@ impl ObjectTable {
     }
 
     pub fn get(&self, index: u16) -> Option<&InlineObject> {
-        self.entries.get(usize::from(index)).map(|(_, object)| object)
+        self.entries
+            .get(usize::from(index))
+            .map(|(_, object)| object)
     }
 
     pub fn len(&self) -> usize {
@@ -308,9 +317,18 @@ mod tests {
         table.insert(100, obj(2, 1));
         table.insert(200, obj(3, 1));
 
-        assert_eq!(table.at(100).map(|(i, _)| table.get(i).unwrap().kind), Some(2));
-        assert_eq!(table.at(200).map(|(i, _)| table.get(i).unwrap().kind), Some(3));
-        assert_eq!(table.at(300).map(|(i, _)| table.get(i).unwrap().kind), Some(1));
+        assert_eq!(
+            table.at(100).map(|(i, _)| table.get(i).unwrap().kind),
+            Some(2)
+        );
+        assert_eq!(
+            table.at(200).map(|(i, _)| table.get(i).unwrap().kind),
+            Some(3)
+        );
+        assert_eq!(
+            table.at(300).map(|(i, _)| table.get(i).unwrap().kind),
+            Some(1)
+        );
     }
 
     /// Re-anchoring at a line that already has an object replaces it rather than
@@ -370,11 +388,14 @@ mod tests {
         table.insert(50, obj(2, 1));
 
         table.trim_before(13);
-        assert_eq!(table.len(), 2, "its last row is still at or past the boundary");
+        assert_eq!(
+            table.len(),
+            2,
+            "its last row is still at or past the boundary"
+        );
 
         table.trim_before(14);
         assert_eq!(table.len(), 1);
         assert!(table.at(50).is_some());
     }
-
 }

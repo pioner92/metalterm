@@ -376,7 +376,11 @@ mod tests {
         // Mouse-down: caret, no selection. Exactly what a plain click has always done.
         line.caret_to(5);
         assert_eq!(line.caret(), 5);
-        assert_eq!(line.selection(), None, "a press with no motion selected something");
+        assert_eq!(
+            line.selection(),
+            None,
+            "a press with no motion selected something"
+        );
 
         // Dragging right, one motion at a time. The anchor is the press.
         for (index, expected) in [(9usize, (5usize, 9usize)), (14, (5, 14)), (19, (5, 19))] {
@@ -385,8 +389,16 @@ mod tests {
         }
         // And back past the press: the range flips, the anchor does not move.
         line.select_to(1);
-        assert_eq!(line.selection(), Some((1, 5)), "the drag went back over its start");
-        assert_eq!(line.caret(), 1, "the caret is the moving end, not the anchor");
+        assert_eq!(
+            line.selection(),
+            Some((1, 5)),
+            "the drag went back over its start"
+        );
+        assert_eq!(
+            line.caret(),
+            1,
+            "the caret is the moving end, not the anchor"
+        );
 
         // Back onto the press itself is not a selection — the same rule shift-arrow has.
         line.select_to(5);
@@ -438,13 +450,19 @@ mod tests {
         assert_eq!(line.text().len(), 6);
         for index in [1usize, 3, 4] {
             line.caret_to(index);
-            assert!(line.text().is_char_boundary(line.caret()), "caret_to({index})");
+            assert!(
+                line.text().is_char_boundary(line.caret()),
+                "caret_to({index})"
+            );
         }
         line.caret_to(0);
         for index in [1usize, 3, 4, 99] {
             line.select_to(index);
             let (from, to) = line.selection().unwrap_or((0, 0));
-            assert!(line.text().is_char_boundary(from), "select_to({index}) from");
+            assert!(
+                line.text().is_char_boundary(from),
+                "select_to({index}) from"
+            );
             assert!(line.text().is_char_boundary(to), "select_to({index}) to");
         }
         for index in [0usize, 1, 2, 3, 4, 5, 6, 99] {
@@ -532,13 +550,21 @@ mod tests {
         line.move_caret(false, false);
         assert_eq!(line.caret(), 0);
         line.delete_back();
-        assert_eq!(line.text(), "ab", "backspace at the start deleted something");
+        assert_eq!(
+            line.text(),
+            "ab",
+            "backspace at the start deleted something"
+        );
         line.caret_to(usize::MAX);
         assert_eq!(line.caret(), 2);
         line.move_caret(true, false);
         assert_eq!(line.caret(), 2);
         line.delete_forward();
-        assert_eq!(line.text(), "ab", "forward delete at the end deleted something");
+        assert_eq!(
+            line.text(),
+            "ab",
+            "forward delete at the end deleted something"
+        );
         // And neither of them remembered a change that never happened: an undo stack full
         // of identical snapshots is a `⌘Z` key that does nothing several times over
         // (`R9e-02`).
@@ -573,7 +599,11 @@ mod tests {
         }
         assert_eq!(line.caret(), line.text().len());
         line.move_word(true, false);
-        assert_eq!(line.caret(), line.text().len(), "the motion ran off the end");
+        assert_eq!(
+            line.caret(),
+            line.text().len(),
+            "the motion ran off the end"
+        );
 
         // Multi-byte, because every caret in this file is a byte offset.
         let mut line = Line::new(String::from("/opt/ünïcode/bin"));
@@ -598,7 +628,11 @@ mod tests {
         line.move_caret(true, true);
         line.move_caret(true, true);
         line.move_caret(true, true);
-        assert_eq!(line.selection(), None, "a zero-width selection was reported");
+        assert_eq!(
+            line.selection(),
+            None,
+            "a zero-width selection was reported"
+        );
 
         line.select_all();
         assert_eq!(line.selection(), Some((0, 8)));
@@ -632,7 +666,11 @@ mod tests {
         assert!(line.undo());
         assert_eq!(line.text(), "/usr/local/", "the insert was not one step");
         assert!(line.undo());
-        assert_eq!(line.text(), "/usr/local/bin", "the word delete was not one step");
+        assert_eq!(
+            line.text(),
+            "/usr/local/bin",
+            "the word delete was not one step"
+        );
         assert_eq!(
             line.caret(),
             14,

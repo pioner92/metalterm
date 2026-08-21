@@ -185,12 +185,9 @@ impl SettingsDocument {
             }
         }
         *self.ivars().rows.borrow_mut() = rows;
-        self.ivars().groups_built.set(
-            tab.groups
-                .iter()
-                .filter(|g| self.group_applies(g))
-                .count(),
-        );
+        self.ivars()
+            .groups_built
+            .set(tab.groups.iter().filter(|g| self.group_applies(g)).count());
     }
 
     /// Whether a group belongs on screen at all.

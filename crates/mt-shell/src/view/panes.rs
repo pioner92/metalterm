@@ -516,7 +516,9 @@ impl TerminalView {
     /// error, and Ghostty does nothing with it either.
     pub(super) fn select_tab(&self, target: TabTarget) {
         let Some(window) = self.window() else { return };
-        let Some(group) = window.tabGroup() else { return };
+        let Some(group) = window.tabGroup() else {
+            return;
+        };
         let tabs = group.windows();
         let index = match target {
             TabTarget::Index(index) => index,
@@ -880,6 +882,14 @@ impl TerminalView {
         {
             split.setNeedsDisplay(true);
         }
+    }
+
+    /// Mirrors the process-wide Sparkle availability result into this pane's header.
+    pub(crate) fn set_update_available(&self, available: bool) {
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .set_settings_update_available(available, current_time());
     }
 
     /// Tells the other terminals to re-read, if this one just wrote.

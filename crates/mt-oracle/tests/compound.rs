@@ -31,7 +31,11 @@ const LINES: usize = 12;
 fn twelve_lines() -> Vec<u8> {
     // Deliberately longer than the narrow width, so the narrowing has to reflow rather than
     // merely re-index, and distinct per line so a lost or duplicated line is visible.
-    (0..LINES).flat_map(|i| format!("{}{}\r\n", (b'A' + i as u8) as char, "0123456789".repeat(2)).into_bytes()).collect()
+    (0..LINES)
+        .flat_map(|i| {
+            format!("{}{}\r\n", (b'A' + i as u8) as char, "0123456789".repeat(2)).into_bytes()
+        })
+        .collect()
 }
 
 /// The ink of history and viewport together: every non-blank character, history first. What a
@@ -66,7 +70,11 @@ fn resize_after_scrollback_keeps_every_character_the_same_stream_keeps_without_i
     let mut a = Trio::new(24, 4);
     a.feed(&bytes);
     let (deep_h, ..) = a.history();
-    assert!(deep_h.len() >= 8, "the stream must actually fill scrollback, got {}", deep_h.len());
+    assert!(
+        deep_h.len() >= 8,
+        "the stream must actually fill scrollback, got {}",
+        deep_h.len()
+    );
     a.resize(12, 4);
 
     // Order B: narrow first, then write. The same characters, never held at the wide width.
@@ -75,13 +83,25 @@ fn resize_after_scrollback_keeps_every_character_the_same_stream_keeps_without_i
 
     // The surviving state, per engine and in its own terms — no engine is asked to agree with
     // another about *columns*, only with itself about characters.
-    assert_eq!(all_ink(&mut a), all_ink(&mut b), "mt-core: narrowing after the fact lost or gained ink");
+    assert_eq!(
+        all_ink(&mut a),
+        all_ink(&mut b),
+        "mt-core: narrowing after the fact lost or gained ink"
+    );
     assert_eq!(ink_rio(&mut a), ink_rio(&mut b), "rio");
     assert_eq!(ink_wez(&mut a), ink_wez(&mut b), "wezterm");
 
     // And the three agree with each other on what that ink is, which is the differential half.
-    assert_eq!(all_ink(&mut a), ink_rio(&mut a), "mt vs rio after the narrowing");
-    assert_eq!(all_ink(&mut a), ink_wez(&mut a), "mt vs wezterm after the narrowing");
+    assert_eq!(
+        all_ink(&mut a),
+        ink_rio(&mut a),
+        "mt vs rio after the narrowing"
+    );
+    assert_eq!(
+        all_ink(&mut a),
+        ink_wez(&mut a),
+        "mt vs wezterm after the narrowing"
+    );
 
     // **The control, and it is the whole reason this is a compound test rather than two.**
     // Ink is invariant across the resize, so an ink comparison alone would pass with the
@@ -92,14 +112,22 @@ fn resize_after_scrollback_keeps_every_character_the_same_stream_keeps_without_i
     unresized.feed(&bytes);
     let (uh, ..) = unresized.history();
     let (bh, ..) = b.history();
-    assert_eq!(all_ink(&mut unresized), all_ink(&mut b), "ink really is invariant here");
+    assert_eq!(
+        all_ink(&mut unresized),
+        all_ink(&mut b),
+        "ink really is invariant here"
+    );
     assert_ne!(
         uh, bh,
         "the narrowing changed no row shape, so this test would pass with the resize removed"
     );
     // Measured, not predicted: each line is 21 columns, so 24 wide holds it on one row and 12
     // wide takes two — 9 history rows against 21, with four of the rows always on screen.
-    assert_eq!((uh.len(), bh.len()), (9, 21), "the row counts the two widths produce");
+    assert_eq!(
+        (uh.len(), bh.len()),
+        (9, 21),
+        "the row counts the two widths produce"
+    );
 }
 
 // ---------------------------------------------------------------- 2. alt-screen + resize ---
@@ -181,10 +209,22 @@ fn the_alt_screen_and_a_resize_commute_and_rio_is_the_one_that_puts_it_elsewhere
 
     // The compound reading itself: where the resize falls does not change the answer, in any
     // of the three engines.
-    assert_eq!(mt_before, mt_inside, "mt-core: the resize did not commute across `?1049h`");
-    assert_eq!(mt_before, mt_after, "mt-core: the resize did not commute across `?1049l`");
-    assert_eq!(rio_before, rio_inside, "rio: the resize did not commute across `?1049h`");
-    assert_eq!(wez_before, wez_inside, "wezterm: the resize did not commute across `?1049h`");
+    assert_eq!(
+        mt_before, mt_inside,
+        "mt-core: the resize did not commute across `?1049h`"
+    );
+    assert_eq!(
+        mt_before, mt_after,
+        "mt-core: the resize did not commute across `?1049l`"
+    );
+    assert_eq!(
+        rio_before, rio_inside,
+        "rio: the resize did not commute across `?1049h`"
+    );
+    assert_eq!(
+        wez_before, wez_inside,
+        "wezterm: the resize did not commute across `?1049h`"
+    );
 
     // **The knob, and without it every assertion above is `0 vs 0`.** Delete the resize and the
     // returned primary is a different grid; that is what says these comparisons are reading the
@@ -205,7 +245,10 @@ fn the_alt_screen_and_a_resize_commute_and_rio_is_the_one_that_puts_it_elsewhere
         ("after", &mt_after, &wez_after),
         ("none", &mt_none, &wez_none),
     ] {
-        assert_eq!(mine, wez, "{order}: mt-core and wezterm must agree about the returned primary");
+        assert_eq!(
+            mine, wez,
+            "{order}: mt-core and wezterm must agree about the returned primary"
+        );
     }
     for (order, mine, rio) in [
         ("before", &mt_before, &rio_before),
@@ -272,7 +315,10 @@ fn tab_stops_set_before_a_narrowing_are_still_the_stops_after_it() {
     }
     for (i, (m, r, w)) in narrow_walk.iter().enumerate() {
         assert_eq!(m, r, "10 wide after the narrowing, HT #{i}: mt-core vs rio");
-        assert_eq!(m, w, "10 wide after the narrowing, HT #{i}: mt-core vs wezterm");
+        assert_eq!(
+            m, w,
+            "10 wide after the narrowing, HT #{i}: mt-core vs wezterm"
+        );
     }
 
     // `HT` never wraps, whatever DECAWM says — the state that must survive the pair is the
@@ -280,7 +326,11 @@ fn tab_stops_set_before_a_narrowing_are_still_the_stops_after_it() {
     // width never reaches a stop that has gone off the edge.
     for (i, (m, ..)) in narrow_walk.iter().enumerate() {
         assert_eq!(m.1, 0, "HT #{i} moved the cursor off row 0 — `HT` wrapped");
-        assert!(m.0 < 10, "HT #{i} left the cursor at column {} of a 10-column screen", m.0);
+        assert!(
+            m.0 < 10,
+            "HT #{i} left the cursor at column {} of a 10-column screen",
+            m.0
+        );
     }
 
     // **The knob: the stops have to be the custom ones, not the every-eighth default.** Run the
@@ -314,7 +364,12 @@ fn osc_state(stream: &[u8]) -> (String, String, Vec<String>, Vec<String>) {
     let mut t = Trio::new(20, 4);
     t.feed(stream);
     let (mt_rows, _, wez_rows) = t.text();
-    (t.mt.state.title.clone(), t.wez.get_title().to_string(), mt_rows, wez_rows)
+    (
+        t.mt.state.title.clone(),
+        t.wez.get_title().to_string(),
+        mt_rows,
+        wez_rows,
+    )
 }
 
 #[test]
@@ -323,7 +378,10 @@ fn neither_reset_takes_the_title_down_and_only_one_takes_the_screen() {
     const SET: &[u8] = b"\x1b]0;metalterm oracle\x07visible text";
 
     let (mt_set, wez_set, ..) = osc_state(SET);
-    assert_eq!(mt_set, TITLE, "the title never arrived, so nothing below is read");
+    assert_eq!(
+        mt_set, TITLE,
+        "the title never arrived, so nothing below is read"
+    );
     assert_eq!(wez_set, TITLE, "wezterm's title never arrived");
 
     // `RIS`, a full reset, and `DECSTR`, a soft one — the two resets, on the same OSC state.
@@ -340,22 +398,50 @@ fn neither_reset_takes_the_title_down_and_only_one_takes_the_screen() {
     // **The measured answer, and it is not the one the sequence names suggest: neither reset
     // touches the title, in either engine.** Two unrelated lineages agreeing, and the reading
     // is only worth that much because the knob below shows the resets are being executed.
-    assert_eq!(mt_ris, wez_ris, "`RIS`: mt-core and wezterm must agree about the title");
-    assert_eq!(mt_str, wez_str, "`DECSTR`: mt-core and wezterm must agree about the title");
-    assert_eq!(mt_ris, TITLE, "`RIS` took the title down in mt-core and wezterm keeps it");
+    assert_eq!(
+        mt_ris, wez_ris,
+        "`RIS`: mt-core and wezterm must agree about the title"
+    );
+    assert_eq!(
+        mt_str, wez_str,
+        "`DECSTR`: mt-core and wezterm must agree about the title"
+    );
+    assert_eq!(
+        mt_ris, TITLE,
+        "`RIS` took the title down in mt-core and wezterm keeps it"
+    );
     assert_eq!(mt_str, TITLE, "`DECSTR` took the title down");
-    assert_eq!((mt_then.as_str(), wez_then.as_str()), (TITLE, TITLE), "a title set after `RIS`");
+    assert_eq!(
+        (mt_then.as_str(), wez_then.as_str()),
+        (TITLE, TITLE),
+        "a title set after `RIS`"
+    );
 
     // **The knob, and this axis needed a second piece of state to get one.** The title alone
     // reads the same under both resets, which is indistinguishable from a reset that never ran
     // — METHOD §6's `0 vs 0` exactly. The screen separates them: `RIS` clears it, `DECSTR` does
     // not, in both engines. So both sequences reach the engine, and the title's survival is a
     // reading rather than an absence.
-    assert!(!ris_rows.concat().contains("visible text"), "`RIS` did not clear the screen: {ris_rows:?}");
-    assert!(str_rows.concat().contains("visible text"), "`DECSTR` cleared the screen: {str_rows:?}");
-    assert!(!wez_ris_rows.concat().contains("visible text"), "wezterm: `RIS` did not clear the screen");
-    assert!(wez_str_rows.concat().contains("visible text"), "wezterm: `DECSTR` cleared the screen");
-    assert_ne!(ris_rows, str_rows, "the two resets are the same reading on every axis measured");
+    assert!(
+        !ris_rows.concat().contains("visible text"),
+        "`RIS` did not clear the screen: {ris_rows:?}"
+    );
+    assert!(
+        str_rows.concat().contains("visible text"),
+        "`DECSTR` cleared the screen: {str_rows:?}"
+    );
+    assert!(
+        !wez_ris_rows.concat().contains("visible text"),
+        "wezterm: `RIS` did not clear the screen"
+    );
+    assert!(
+        wez_str_rows.concat().contains("visible text"),
+        "wezterm: `DECSTR` cleared the screen"
+    );
+    assert_ne!(
+        ris_rows, str_rows,
+        "the two resets are the same reading on every axis measured"
+    );
 }
 
 // -------------------------------------------------------- 5. reflow + wide unicode ---
@@ -367,7 +453,12 @@ fn wide_pairs(rows: &[Vec<String>]) -> Vec<(usize, usize, String, String)> {
     for (r, row) in rows.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
             if cell.chars().next().is_some_and(|ch| "日本語".contains(ch)) {
-                out.push((r, c, cell.clone(), row.get(c + 1).cloned().unwrap_or_default()));
+                out.push((
+                    r,
+                    c,
+                    cell.clone(),
+                    row.get(c + 1).cloned().unwrap_or_default(),
+                ));
             }
         }
     }
@@ -431,11 +522,22 @@ fn a_wide_pair_that_wrapped_leaves_mt_core_a_spacer_the_reflow_should_have_dropp
         t.resize(narrow, 4);
         let (mt, rio, wez) = t.text();
         let line = |rows: &[String]| {
-            rows.iter().find(|r| r.contains('日')).cloned().unwrap_or_default().trim_end().to_string()
+            rows.iter()
+                .find(|r| r.contains('日'))
+                .cloned()
+                .unwrap_or_default()
+                .trim_end()
+                .to_string()
         };
         let (m, r, w) = (line(&mt), line(&rio), line(&wez));
-        assert_eq!(r, w, "{narrow} wide: the two witnesses must agree before either convicts us");
-        assert!(r.contains("b日"), "{narrow} wide: the witnesses stopped dropping the spacer: {r:?}");
+        assert_eq!(
+            r, w,
+            "{narrow} wide: the two witnesses must agree before either convicts us"
+        );
+        assert!(
+            r.contains("b日"),
+            "{narrow} wide: the witnesses stopped dropping the spacer: {r:?}"
+        );
         assert_eq!(
             m, r,
             "{narrow} wide: three-engine agreement — mt-core carried the spacer through the \
@@ -472,10 +574,18 @@ fn a_genuine_space_at_the_margin_is_kept_by_all_three() {
         t.resize(narrow, 4);
         let (mt, rio, wez) = t.text();
         let line = |rows: &[String]| {
-            rows.iter().find(|r| r.contains('日')).cloned().unwrap_or_default().trim_end().to_string()
+            rows.iter()
+                .find(|r| r.contains('日'))
+                .cloned()
+                .unwrap_or_default()
+                .trim_end()
+                .to_string()
         };
         let (m, r, w) = (line(&mt), line(&rio), line(&wez));
-        assert_eq!(r, w, "{narrow} wide: the two witnesses must agree before either convicts us");
+        assert_eq!(
+            r, w,
+            "{narrow} wide: the two witnesses must agree before either convicts us"
+        );
         assert!(
             r.contains("b 日"),
             "{narrow} wide: the witnesses stopped keeping a genuine space — the control this \
@@ -504,9 +614,11 @@ fn no_narrowing_splits_a_wide_pair_in_any_of_the_three_engines() {
             t.feed(format!("\x1b[?7h\x1b[1;{start}Hab日cd").as_bytes());
             t.resize(narrow, 4);
             let wez_rows = t.wez_rows();
-            for (name, rows) in
-                [("mt", t.mt_rows()), ("rio", t.rio_rows()), ("wez", wez_rows)]
-            {
+            for (name, rows) in [
+                ("mt", t.mt_rows()),
+                ("rio", t.rio_rows()),
+                ("wez", wez_rows),
+            ] {
                 let pairs = wide_pairs(&rows);
                 // **At most once, not exactly once, and the difference is measured rather than
                 // assumed.** At 4 columns rio has already scrolled the pair out of the viewport
@@ -518,7 +630,9 @@ fn no_narrowing_splits_a_wide_pair_in_any_of_the_three_engines() {
                      {rows:?}",
                     pairs.len()
                 );
-                let Some((r, c, lead, next)) = pairs.first() else { continue };
+                let Some((r, c, lead, next)) = pairs.first() else {
+                    continue;
+                };
                 // **`R2x-05`, reproduced by this sweep and excluded by name, not by weakening
                 // the invariant.** wezterm places a wide character in the last column itself
                 // where mt-core and rio blank it and wrap the pair — so on wezterm alone a lead
@@ -526,12 +640,18 @@ fn no_narrowing_splits_a_wide_pair_in_any_of_the_three_engines() {
                 // exclusion is asserted rather than assumed: it must be wezterm, it must be the
                 // last column, and the other two must have wrapped.
                 if name == "wez" && *c + 1 == usize::from(narrow) {
-                    assert_eq!(next, "", "wez: a last-column lead must have no cell to its right");
+                    assert_eq!(
+                        next, "",
+                        "wez: a last-column lead must have no cell to its right"
+                    );
                     straddles += 1;
                     continue;
                 }
                 seen += 1;
-                assert_eq!(lead, "日", "{name}: start {start} -> {narrow}: lead at ({r},{c})");
+                assert_eq!(
+                    lead, "日",
+                    "{name}: start {start} -> {narrow}: lead at ({r},{c})"
+                );
                 assert_eq!(
                     next, " ",
                     "{name}: start {start} -> {narrow}: the pair at ({r},{c}) lost its \
@@ -547,7 +667,11 @@ fn no_narrowing_splits_a_wide_pair_in_any_of_the_three_engines() {
         }
     }
     // The knob: the sweep really walked every width, so a `0 vs 0` here would be visible.
-    assert_eq!(widths, 5 * 17, "the sweep did not cover the widths it claims");
+    assert_eq!(
+        widths,
+        5 * 17,
+        "the sweep did not cover the widths it claims"
+    );
     // **The knob.** `continue` on an absent pair is exactly how a sweep passes while reading
     // nothing, so the count of cases that actually carried one is asserted, not printed and
     // forgotten. Measured: 236 of 255.
@@ -557,8 +681,15 @@ fn no_narrowing_splits_a_wide_pair_in_any_of_the_three_engines() {
          straddle (R2x-05)",
         5 * 17 * 3
     );
-    assert!(seen > 200, "the sweep saw only {seen} live pairs of a possible {}", 5 * 17 * 3);
-    assert!(straddles > 0, "R2x-05 no longer reproduces here, so the exclusion above is dead");
+    assert!(
+        seen > 200,
+        "the sweep saw only {seen} live pairs of a possible {}",
+        5 * 17 * 3
+    );
+    assert!(
+        straddles > 0,
+        "R2x-05 no longer reproduces here, so the exclusion above is dead"
+    );
 }
 
 // -------------------------------------------------------------- 6. mouse + alt-screen ---
@@ -634,22 +765,46 @@ fn the_alt_screen_does_not_save_and_restore_mouse_tracking() {
     // absent and an encoder stuck at "nothing" would pass all of them.** Both encoders must
     // speak at all, and must vary with the column.
     let (spoke, wez_spoke) = mouse_after(SGR);
-    assert!(!spoke.is_empty(), "our encoder produced nothing with tracking on");
-    assert!(!wez_spoke.is_empty(), "wezterm's encoder produced nothing — the writer is not wired");
+    assert!(
+        !spoke.is_empty(),
+        "our encoder produced nothing with tracking on"
+    );
+    assert!(
+        !wez_spoke.is_empty(),
+        "wezterm's encoder produced nothing — the writer is not wired"
+    );
     let (silent, wez_silent) = mouse_after(b"");
-    assert!(silent.is_empty(), "we sent a report the child never asked for");
-    assert!(wez_silent.is_empty(), "wezterm sent a report the child never asked for");
+    assert!(
+        silent.is_empty(),
+        "we sent a report the child never asked for"
+    );
+    assert!(
+        wez_silent.is_empty(),
+        "wezterm sent a report the child never asked for"
+    );
 
     // The compound reading. Tracking set before the excursion survives it; tracking set inside
     // it survives the return; and tracking turned off inside stays off. All three say the same
     // thing — **`?1049` does not save mouse state** — and both engines agree on every one.
-    assert_eq!(mine_kept, spoke, "mt-core: the excursion dropped tracking set before it");
+    assert_eq!(
+        mine_kept, spoke,
+        "mt-core: the excursion dropped tracking set before it"
+    );
     assert_eq!(wez_kept, wez_spoke, "wezterm: same");
-    assert_eq!(mine_inner, spoke, "mt-core: tracking set inside the alt screen did not survive");
+    assert_eq!(
+        mine_inner, spoke,
+        "mt-core: tracking set inside the alt screen did not survive"
+    );
     assert_eq!(wez_inner, wez_spoke, "wezterm: same");
-    assert!(mine_off.is_empty(), "mt-core: tracking turned off inside came back on");
+    assert!(
+        mine_off.is_empty(),
+        "mt-core: tracking turned off inside came back on"
+    );
     assert!(wez_off.is_empty(), "wezterm: same");
-    assert_eq!(mine_kept, wez_kept, "the two encoders disagree byte for byte after the excursion");
+    assert_eq!(
+        mine_kept, wez_kept,
+        "the two encoders disagree byte for byte after the excursion"
+    );
 
     // **The arm this test did not have until an injection proved it, and the injection is the
     // reason it is here.** Planting *"`RIS` no longer clears mouse tracking"* in `mt-core`
@@ -671,8 +826,17 @@ fn the_alt_screen_does_not_save_and_restore_mouse_tracking() {
     // (its modes never leave the engine through `VoidListener`), so this is 1–1 and convicts
     // nobody on the consensus rule. Filed as a Pass-4 observation for an R7 row to settle;
     // asserted as the measured state so the day it changes, this reddens.
-    assert!(mine_str.is_empty(), "mt-core stopped clearing mouse tracking on `DECSTR` — if that \
-         is the fix, invert this to `assert_eq!(mine_str, spoke)`");
-    assert_eq!(wez_str, wez_spoke, "wezterm started clearing mouse tracking on `DECSTR`");
-    assert_eq!(mine_ris, mine_str, "mt-core's two resets now differ on this axis");
+    assert!(
+        mine_str.is_empty(),
+        "mt-core stopped clearing mouse tracking on `DECSTR` — if that \
+         is the fix, invert this to `assert_eq!(mine_str, spoke)`"
+    );
+    assert_eq!(
+        wez_str, wez_spoke,
+        "wezterm started clearing mouse tracking on `DECSTR`"
+    );
+    assert_eq!(
+        mine_ris, mine_str,
+        "mt-core's two resets now differ on this axis"
+    );
 }

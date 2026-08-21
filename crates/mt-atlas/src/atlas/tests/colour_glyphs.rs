@@ -40,10 +40,15 @@ fn an_atlas_that_draws_no_colour_glyph_allocates_no_colour_store() {
     let mut a = atlas();
     // A Latin day plus box drawing and CJK — everything but emoji.
     a.warm_buckets(
-        (' '..='~').chain("─│┌┐└┘├┤┬┴┼█▀▄".chars()).chain("中文字".chars()),
+        (' '..='~')
+            .chain("─│┌┐└┘├┤┬┴┼█▀▄".chars())
+            .chain("中文字".chars()),
         &[0, 1, 2],
     );
-    assert!(!a.has_colour_page(), "a page was opened without a colour glyph");
+    assert!(
+        !a.has_colour_page(),
+        "a page was opened without a colour glyph"
+    );
     assert_eq!(a.colour_page_bytes(), 0, "the colour store cost bytes");
     assert_eq!(a.colour_pictures(), 0);
     assert!(a.take_colour_uploads().is_empty());
@@ -80,7 +85,10 @@ fn the_first_emoji_opens_the_colour_page_and_nothing_before_it_does() {
     let index = a.index_for('🔥', Style::Regular, 0);
     assert_ne!(index, BLANK_INDEX, "the emoji resolved to nothing");
     assert_ne!(index & COLOUR_BIT, 0, "the index is not flagged as colour");
-    assert!(a.has_colour_page(), "the emoji did not open the colour page");
+    assert!(
+        a.has_colour_page(),
+        "the emoji did not open the colour page"
+    );
     assert_eq!(a.colour_pictures(), 1);
     assert_eq!(
         a.colour_page_bytes(),
@@ -89,8 +97,15 @@ fn the_first_emoji_opens_the_colour_page_and_nothing_before_it_does() {
 
     // The coverage sheet got the table row and none of the pixels.
     let uploads = a.take_colour_uploads();
-    assert_eq!(uploads.len(), 1, "the picture did not reach the colour store");
-    assert_eq!(uploads[0].pixels.len() as u32, uploads[0].width * uploads[0].height * 4);
+    assert_eq!(
+        uploads.len(),
+        1,
+        "the picture did not reach the colour store"
+    );
+    assert_eq!(
+        uploads[0].pixels.len() as u32,
+        uploads[0].width * uploads[0].height * 4
+    );
     assert!(
         a.entries()[(index & !COLOUR_BIT) as usize].size[0] > 0.0,
         "the colour entry has no quad"
@@ -135,7 +150,9 @@ fn the_emoji_picture_carries_chroma_rather_than_luminance() {
          DeviceGray silhouette the row was filed for"
     );
     assert!(
-        picture.chunks_exact(4).all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]),
+        picture
+            .chunks_exact(4)
+            .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]),
         "not premultiplied: a channel exceeds its own alpha"
     );
 }
@@ -164,7 +181,10 @@ fn three_subpixel_buckets_of_one_emoji_cost_one_colour_picture() {
         .map(|b| a.index_for('m', Style::Regular, b))
         .collect();
     assert_eq!(
-        letter.iter().collect::<std::collections::HashSet<_>>().len(),
+        letter
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
         SUBPIXEL_BUCKETS as usize,
         "the coverage atlas lost its subpixel buckets: {letter:?}"
     );
@@ -243,7 +263,10 @@ fn a_text_presentation_character_is_left_to_the_cascade() {
             "{c:?} was promoted to colour; it is text by default"
         );
     }
-    assert!(!a.has_colour_page(), "text-presentation characters opened a colour page");
+    assert!(
+        !a.has_colour_page(),
+        "text-presentation characters opened a colour page"
+    );
 }
 
 /// A variation selector is an explicit request for the colour spelling, and `⚠️` is

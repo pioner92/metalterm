@@ -183,11 +183,7 @@ impl Font {
     ///
     /// One walk, not two: [`Self::new`] is this with no preference, so the fallback a
     /// named family falls through to is the same code the default path already ran.
-    pub fn preferred(
-        preferred: Option<&str>,
-        size: f64,
-        scale: f64,
-    ) -> Result<Self, FontError> {
+    pub fn preferred(preferred: Option<&str>, size: f64, scale: f64) -> Result<Self, FontError> {
         for name in preferred_chain(preferred) {
             if let Ok(font) = Self::with_family(name, size, scale) {
                 return Ok(font);
@@ -255,7 +251,8 @@ impl Font {
     }
 
     pub fn with_family(name: &str, size: f64, scale: f64) -> Result<Self, FontError> {
-        let ct = core_text::font::new_from_name(name, size).map_err(|_| FontError::NoneAvailable)?;
+        let ct =
+            core_text::font::new_from_name(name, size).map_err(|_| FontError::NoneAvailable)?;
 
         // CoreText substitutes silently when a family is missing, so verify we got what
         // we asked for rather than trusting the call to fail.
@@ -646,7 +643,10 @@ mod tests {
     #[test]
     fn a_named_family_leads_the_chain_and_an_empty_one_does_not() {
         assert_eq!(preferred_chain(Some("Iosevka"))[0], "Iosevka");
-        assert_eq!(preferred_chain(Some("Iosevka")).len(), FALLBACK_CHAIN.len() + 1);
+        assert_eq!(
+            preferred_chain(Some("Iosevka")).len(),
+            FALLBACK_CHAIN.len() + 1
+        );
         assert_eq!(preferred_chain(Some("Iosevka"))[1..], FALLBACK_CHAIN[..]);
         // The three spellings of "no preference" a settings file can hold.
         for none in [None, Some(""), Some("   ")] {
@@ -753,7 +753,12 @@ mod tests {
         let cell = face.cell_width();
         let advances: Vec<(char, f64)> = "MWil."
             .chars()
-            .map(|c| (c, advance_of(face.ct(), c).expect("Helvetica cannot measure ASCII")))
+            .map(|c| {
+                (
+                    c,
+                    advance_of(face.ct(), c).expect("Helvetica cannot measure ASCII"),
+                )
+            })
             .collect();
         println!("Helvetica @14pt · cell {cell:.2} pt · advances {advances:.2?}");
         assert!(
@@ -816,7 +821,10 @@ mod tests {
         let mut sorted = families.clone();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(families, sorted, "picker list is not alphabetical or has duplicates");
+        assert_eq!(
+            families, sorted,
+            "picker list is not alphabetical or has duplicates"
+        );
     }
 
     /// METHOD §6's positive control for the filter: a narrowing function witnesses

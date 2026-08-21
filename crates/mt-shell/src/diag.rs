@@ -100,7 +100,10 @@ fn bundle_commit() -> Option<String> {
     // SAFETY: reading an Info.plist value; the key is a plain string and the result is
     // either an `NSString` or nil.
     let value = unsafe { bundle.objectForInfoDictionaryKey(&key) }?;
-    let text = value.downcast::<objc2_foundation::NSString>().ok()?.to_string();
+    let text = value
+        .downcast::<objc2_foundation::NSString>()
+        .ok()?
+        .to_string();
     (!text.is_empty()).then_some(text)
 }
 
@@ -391,7 +394,10 @@ mod tests {
             "shader library not found at /Users/alex/Documents/metal-terminal/target/release/x",
             home,
         );
-        assert!(!shown.contains("alex"), "the builder must not be named: {shown}");
+        assert!(
+            !shown.contains("alex"),
+            "the builder must not be named: {shown}"
+        );
         assert!(
             shown.contains("/Users/…/Documents/metal-terminal"),
             "the rest of the path is still the diagnosis: {shown}"
@@ -425,7 +431,10 @@ mod tests {
     fn timestamps_are_fixed_width_and_sortable() {
         let stamp = timestamp();
         assert_eq!(stamp.len(), 19, "{stamp}");
-        assert!(stamp.is_char_boundary(10) && stamp.as_bytes()[10] == b' ', "{stamp}");
+        assert!(
+            stamp.is_char_boundary(10) && stamp.as_bytes()[10] == b' ',
+            "{stamp}"
+        );
     }
 
     /// The crash file name is derived from the timestamp, so it must survive being used
@@ -479,11 +488,20 @@ mod tests {
             .map(|entry| fs::read_to_string(entry.path()).unwrap_or_default())
             .find(|body| body.contains("a deliberate panic for the report"))
             .unwrap_or_else(|| panic!("no report carries this panic; {} written", reports.len()));
-        assert!(body.contains("deadbee"), "report does not name the build:\n{body}");
-        assert!(body.contains("diag.rs"), "report does not carry the location:\n{body}");
+        assert!(
+            body.contains("deadbee"),
+            "report does not name the build:\n{body}"
+        );
+        assert!(
+            body.contains("diag.rs"),
+            "report does not carry the location:\n{body}"
+        );
 
         let log = fs::read_to_string(dir.join("metalterm.log")).expect("a readable log");
-        assert!(log.contains("PANIC at"), "the rolling log missed the panic:\n{log}");
+        assert!(
+            log.contains("PANIC at"),
+            "the rolling log missed the panic:\n{log}"
+        );
 
         // `init` installs a *process-global* panic hook, and leaving it installed made
         // every later `#[should_panic]` test in this binary write a crash report into the

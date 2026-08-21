@@ -90,12 +90,7 @@ pub enum Scope {
 
 impl Scope {
     /// Fixed order, never re-ranked. Only the rows inside a group move (§4).
-    pub const ORDER: [Self; 4] = [
-        Self::Session,
-        Self::Blocks,
-        Self::Theme,
-        Self::Settings,
-    ];
+    pub const ORDER: [Self; 4] = [Self::Session, Self::Blocks, Self::Theme, Self::Settings];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -345,7 +340,12 @@ impl Palette {
                 .cmp(&a.score)
                 // §5: ties break by scope order, then by title length.
                 .then(commands[a.command].scope.cmp(&commands[b.command].scope))
-                .then(commands[a.command].title.len().cmp(&commands[b.command].title.len()))
+                .then(
+                    commands[a.command]
+                        .title
+                        .len()
+                        .cmp(&commands[b.command].title.len()),
+                )
         });
 
         self.ranked_for = self.query.clone();
@@ -391,8 +391,7 @@ impl Palette {
                 }
             }
         } else {
-            self.lines
-                .extend((0..total).map(Line::Row));
+            self.lines.extend((0..total).map(Line::Row));
         }
 
         self.demote_destructive();
@@ -449,7 +448,9 @@ impl Palette {
     /// It is moved down one row rather than dropped: hiding it would make it
     /// unreachable, and the palette is how a binding is learned.
     fn demote_destructive(&mut self) {
-        let Some(first) = self.first_row() else { return };
+        let Some(first) = self.first_row() else {
+            return;
+        };
         let Line::Row(position) = self.lines[first] else {
             return;
         };
@@ -604,12 +605,7 @@ impl Palette {
 
     // ---- input (§6.2) -------------------------------------------------------
 
-    pub(super) fn key(
-        &mut self,
-        key: Key,
-        mods: Mods,
-        now: f64,
-    ) -> (KeyOutcome, Option<Action>) {
+    pub(super) fn key(&mut self, key: Key, mods: Mods, now: f64) -> (KeyOutcome, Option<Action>) {
         // Chords first: they carry `command`, which the plain-key arm below rejects.
         if mods.command && !mods.control && !mods.option {
             return match key {
@@ -731,7 +727,6 @@ impl Palette {
             save_recency(&self.commands, &self.recency, &self.used_at);
         }
     }
-
 }
 
 #[path = "palette/draw.rs"]
@@ -776,11 +771,7 @@ fn draw_matched(
         );
     }
     if clipped {
-        kit.body(
-            "\u{2026}",
-            [pen[0] + limit as f64 * cell_w, pen[1]],
-            plain,
-        );
+        kit.body("\u{2026}", [pen[0] + limit as f64 * cell_w, pen[1]], plain);
     }
 }
 
@@ -1011,7 +1002,13 @@ fn catalogue() -> Vec<Command> {
         ("settings.fx.blocks", "toggle command gutter", fx::BLOCKS),
         ("settings.fx.depth", "toggle block depth", fx::DEPTH),
     ] {
-        out.push(command(id, Scope::Settings, title, None, Action::Effect(effect)));
+        out.push(command(
+            id,
+            Scope::Settings,
+            title,
+            None,
+            Action::Effect(effect),
+        ));
     }
 
     // A theme is picked as a whole palette, never as a colour: the design's "no

@@ -4,15 +4,15 @@
 //! At S1 there is one pass to test: the clear. The list grows with the pipeline.
 
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLPrimitiveType, MTLRenderCommandEncoder, MTLResourceOptions,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLResourceOptions,
 };
 
+use mt_gpu::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms};
+use mt_gpu::elements::kit::{DrawList, Kit, Metrics, UiFaces};
 use mt_gpu::gpu::{DRAWABLE_FORMAT, Gpu};
 use mt_gpu::offscreen::{Offscreen, Rgba};
 use mt_gpu::renderer::{srgb_to_linear, theme_bg_srgb};
-use mt_gpu::decay::{DecayOrigins, DecayPool, DecaySpawn, DecayUniforms};
-use mt_gpu::elements::kit::{DrawList, Kit, Metrics, UiFaces};
 use mt_gpu::shape::{ShapeInstance, corners, shape_anim};
 use mt_gpu::substrate::MaterialTiles;
 
@@ -118,23 +118,32 @@ fn quad_pipeline_rasterizes_an_instanced_rect() {
     }
     let viewport: [f32; 2] = [W as f32, H as f32];
 
-    target.render(&gpu, MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 }, |enc| {
-        enc.setRenderPipelineState(&pipeline);
-        unsafe {
-            enc.setVertexBuffer_offset_atIndex(Some(&ibuf), 0, 0);
-            enc.setVertexBytes_length_atIndex(
-                std::ptr::NonNull::from(&viewport).cast(),
-                size_of_val(&viewport),
-                1,
-            );
-            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                instances.len(),
-            );
-        }
-    });
+    target.render(
+        &gpu,
+        MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 1.0,
+        },
+        |enc| {
+            enc.setRenderPipelineState(&pipeline);
+            unsafe {
+                enc.setVertexBuffer_offset_atIndex(Some(&ibuf), 0, 0);
+                enc.setVertexBytes_length_atIndex(
+                    std::ptr::NonNull::from(&viewport).cast(),
+                    size_of_val(&viewport),
+                    1,
+                );
+                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    instances.len(),
+                );
+            }
+        },
+    );
 
     let pixels = target.read_bgra8();
     assert_eq!(
@@ -164,7 +173,13 @@ fn quad_edges_are_exact() {
     };
 
     let pipeline = gpu
-        .pipeline("test.quad", "quad_vertex", "quad_fragment", DRAWABLE_FORMAT, false)
+        .pipeline(
+            "test.quad",
+            "quad_vertex",
+            "quad_fragment",
+            DRAWABLE_FORMAT,
+            false,
+        )
         .expect("quad pipeline");
 
     #[repr(C)]
@@ -181,7 +196,10 @@ fn quad_edges_are_exact() {
     }];
     let ibuf = gpu
         .device
-        .newBufferWithLength_options(size_of_val(&instances), MTLResourceOptions::StorageModeShared)
+        .newBufferWithLength_options(
+            size_of_val(&instances),
+            MTLResourceOptions::StorageModeShared,
+        )
         .expect("instance buffer");
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -192,35 +210,68 @@ fn quad_edges_are_exact() {
     }
     let viewport: [f32; 2] = [W as f32, H as f32];
 
-    target.render(&gpu, MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 }, |enc| {
-        enc.setRenderPipelineState(&pipeline);
-        unsafe {
-            enc.setVertexBuffer_offset_atIndex(Some(&ibuf), 0, 0);
-            enc.setVertexBytes_length_atIndex(
-                std::ptr::NonNull::from(&viewport).cast(),
-                size_of_val(&viewport),
-                1,
-            );
-            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                1,
-            );
-        }
-    });
+    target.render(
+        &gpu,
+        MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 1.0,
+        },
+        |enc| {
+            enc.setRenderPipelineState(&pipeline);
+            unsafe {
+                enc.setVertexBuffer_offset_atIndex(Some(&ibuf), 0, 0);
+                enc.setVertexBytes_length_atIndex(
+                    std::ptr::NonNull::from(&viewport).cast(),
+                    size_of_val(&viewport),
+                    1,
+                );
+                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    1,
+                );
+            }
+        },
+    );
 
     let pixels = target.read_bgra8();
     let white = Rgba(255, 255, 255, 255);
     let black = Rgba(0, 0, 0, 255);
 
     // Covered: x in [10, 18), y in [20, 24).
-    assert_eq!(target.pixel(&pixels, 10, 20), white, "top-left corner covered");
-    assert_eq!(target.pixel(&pixels, 17, 23), white, "bottom-right corner covered");
-    assert_eq!(target.pixel(&pixels, 9, 20), black, "one pixel left of the edge");
-    assert_eq!(target.pixel(&pixels, 18, 20), black, "one pixel right of the edge");
-    assert_eq!(target.pixel(&pixels, 10, 19), black, "one pixel above the edge");
-    assert_eq!(target.pixel(&pixels, 10, 24), black, "one pixel below the edge");
+    assert_eq!(
+        target.pixel(&pixels, 10, 20),
+        white,
+        "top-left corner covered"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 17, 23),
+        white,
+        "bottom-right corner covered"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 9, 20),
+        black,
+        "one pixel left of the edge"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 18, 20),
+        black,
+        "one pixel right of the edge"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 10, 19),
+        black,
+        "one pixel above the edge"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 10, 24),
+        black,
+        "one pixel below the edge"
+    );
 }
 
 /// The GPU timer must produce a real measurement from a pass that has fragment work.
@@ -251,7 +302,13 @@ fn gpu_timestamps_resolve_for_a_pass_with_fragment_work() {
 
     // With a draw: a real, positive GPU duration.
     let pipeline = gpu
-        .pipeline("test.quad", "quad_vertex", "quad_fragment", DRAWABLE_FORMAT, false)
+        .pipeline(
+            "test.quad",
+            "quad_vertex",
+            "quad_fragment",
+            DRAWABLE_FORMAT,
+            false,
+        )
         .expect("quad pipeline");
     let (ibuf, viewport) = full_screen_quad(&gpu);
     target.render_timed(&gpu, black(), Some(&timer), |enc| {
@@ -272,7 +329,9 @@ fn gpu_timestamps_resolve_for_a_pass_with_fragment_work() {
         }
     });
 
-    let ns = timer.resolve().expect("a pass with fragment work must resolve");
+    let ns = timer
+        .resolve()
+        .expect("a pass with fragment work must resolve");
     assert!(ns > 0, "GPU duration must be positive, got {ns} ns");
     // A full-screen 64x64 quad on any Metal device is far under a millisecond; a value
     // above that means the timestamps are not nanoseconds and the unit assumption in
@@ -285,7 +344,12 @@ fn gpu_timestamps_resolve_for_a_pass_with_fragment_work() {
 }
 
 fn black() -> MTLClearColor {
-    MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 }
+    MTLClearColor {
+        red: 0.0,
+        green: 0.0,
+        blue: 0.0,
+        alpha: 1.0,
+    }
 }
 
 #[repr(C)]
@@ -503,7 +567,8 @@ impl TextHarness {
         let count = cells.len();
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_below_text(enc, 0, count, &u);
-            self.text.encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
+            self.text
+                .encode_text(enc, 0, count, &u, Some((0, u16::MAX)));
         });
         self.target.read_bgra8()
     }
@@ -611,8 +676,9 @@ impl TextHarness {
         self.text.upload_atlas(&self.gpu, &blit, &uploads);
         if !colour_uploads.is_empty() {
             if self.text.colour_texture.is_none() {
-                let page = mt_gpu::text::make_colour_texture(&self.gpu, self.atlas.colour_page_size())
-                    .expect("colour page");
+                let page =
+                    mt_gpu::text::make_colour_texture(&self.gpu, self.atlas.colour_page_size())
+                        .expect("colour page");
                 mt_gpu::text::clear_colour_page(&blit, &self.gpu, &page);
                 self.text.set_colour_texture(Some(page));
             }
@@ -648,7 +714,8 @@ impl TextHarness {
         let glyphs = list.glyphs.len();
         self.target.render(&self.gpu, black(), |enc| {
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
-            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
+            self.text
+                .encode_shapes(enc, 0, &su, self.materials.blue_noise());
             self.text.encode_ui_text(enc, 0, glyphs, &ui);
         });
         self.target.read_bgra8()
@@ -706,7 +773,9 @@ impl TextHarness {
         self.text.sync_glyph_table(&self.gpu, &self.atlas).unwrap();
         self.text.write_rows(&self.gpu, &rows).unwrap();
         self.text.write_instances(&self.gpu, 0, &cells).unwrap();
-        self.text.write_ul_colours_for_slot(&self.gpu, 0, &ul).unwrap();
+        self.text
+            .write_ul_colours_for_slot(&self.gpu, 0, &ul)
+            .unwrap();
 
         let mut uniforms = self.layout.uniforms();
         uniforms.time_ms = time_ms;
@@ -725,7 +794,14 @@ impl TextHarness {
 
     /// The reddest, greenest and bluest a band under `row` gets — enough to say *which*
     /// colour a rule was drawn in, which ink totals cannot.
-    fn band_peak_rgb(&self, pixels: &[u8], row: u16, cols: u16, top: f64, bottom: f64) -> (u8, u8, u8) {
+    fn band_peak_rgb(
+        &self,
+        pixels: &[u8],
+        row: u16,
+        cols: u16,
+        top: f64,
+        bottom: f64,
+    ) -> (u8, u8, u8) {
         let x0 = self.layout.column_x(0).floor().max(0.0) as usize;
         let x1 = ((self.layout.column_x(cols)).ceil() as usize).min(TEXT_W);
         let y0 = (self.layout.row_y(row) + self.layout.cell_h * top).max(0.0) as usize;
@@ -852,8 +928,10 @@ fn an_emoji_reaches_the_framebuffer_in_colour() {
         return;
     }
 
-    let spread = |peak: [u8; 3]| i32::from(peak.iter().max().copied().unwrap())
-        - i32::from(peak.iter().min().copied().unwrap());
+    let spread = |peak: [u8; 3]| {
+        i32::from(peak.iter().max().copied().unwrap())
+            - i32::from(peak.iter().min().copied().unwrap())
+    };
     let emoji = h.cell_peak(&pixels, 0, 0);
     // The control, in the same frame and the same pass: a monochrome glyph in the white
     // foreground it was given. If this ever goes chromatic the measure is broken, not the
@@ -904,7 +982,10 @@ fn a_family_emoji_draws_as_one_colour_cell_with_the_next_character_beside_it() {
     // this test skipped silently on `has_colour_page()` while reporting `ok`. And a
     // per-pixel chroma reader is sensitive enough to catch an emoji's antialiased edge
     // bleeding into the cell beside it, which the per-channel peak was too coarse to see.
-    term.advance("\x1b[38;2;255;255;255m👨\u{200D}👩\u{200D}👧\u{200D}👦M   M".as_bytes(), 0);
+    term.advance(
+        "\x1b[38;2;255;255;255m👨\u{200D}👩\u{200D}👧\u{200D}👦M   M".as_bytes(),
+        0,
+    );
     let pixels = h.draw_source(&term, SETTLED_MS);
 
     if !h.atlas.has_colour_page() {
@@ -918,7 +999,10 @@ fn a_family_emoji_draws_as_one_colour_cell_with_the_next_character_beside_it() {
     let family = h.cell_chroma(&pixels, 0, 0);
     let letter = h.cell_chroma(&pixels, 6, 0);
 
-    assert!(h.cell_ink(&pixels, 0, 0) > 0, "the family drew nothing at all");
+    assert!(
+        h.cell_ink(&pixels, 0, 0) > 0,
+        "the family drew nothing at all"
+    );
     assert!(
         family > 40,
         "the family came back with chroma {family} — a silhouette in the pen colour is \
@@ -956,7 +1040,11 @@ fn a_family_emoji_draws_as_one_colour_cell_with_the_next_character_beside_it() {
     let lone_pixels = h.draw_source(&lone, SETTLED_MS);
     let lone_block = h.cell_bytes(&lone_pixels, 0, 0);
 
-    assert_eq!(family_block.len(), lone_block.len(), "the two cells must be the same rect");
+    assert_eq!(
+        family_block.len(),
+        lone_block.len(),
+        "the two cells must be the same rect"
+    );
     let differing = family_block
         .chunks_exact(4)
         .zip(lone_block.chunks_exact(4))
@@ -1029,11 +1117,20 @@ fn completed_commands_colour_only_their_prompt_glyph() {
         eprintln!("no Metal device; skipping");
         return;
     };
-    assert!(h.layout.rows >= 2, "the grid is too short for two command blocks");
+    assert!(
+        h.layout.rows >= 2,
+        "the grid is too short for two command blocks"
+    );
 
     let mut term = Term::new(h.layout.cols, h.layout.rows);
-    term.advance(b"\x1b]133;A\x07> \x1b]133;B\x07ok\r\n\x1b]133;C\x07\x1b]133;D;0\x07", 100);
-    term.advance(b"\x1b]133;A\x07> \x1b]133;B\x07bad\x1b]133;C\x07\x1b]133;D;1\x07", 200);
+    term.advance(
+        b"\x1b]133;A\x07> \x1b]133;B\x07ok\r\n\x1b]133;C\x07\x1b]133;D;0\x07",
+        100,
+    );
+    term.advance(
+        b"\x1b]133;A\x07> \x1b]133;B\x07bad\x1b]133;C\x07\x1b]133;D;1\x07",
+        200,
+    );
 
     // Use deliberately orthogonal test colours so channel dominance survives sRGB
     // conversion and glyph antialiasing.
@@ -1064,10 +1161,22 @@ fn completed_commands_colour_only_their_prompt_glyph() {
     let failure = h.cell_peak(&pixels, 0, 1);
     let success_text = h.cell_peak(&pixels, 2, 0);
     let failure_text = h.cell_peak(&pixels, 2, 1);
-    assert!(success[1] > success[0].saturating_mul(2), "success marker is not green: {success:?}");
-    assert!(failure[0] > failure[1].saturating_mul(2), "failed marker is not red: {failure:?}");
-    assert!(success_text[0] > 0 && success_text[1] > 0, "success command vanished");
-    assert!(failure_text[0] > 0 && failure_text[1] > 0, "failure command vanished");
+    assert!(
+        success[1] > success[0].saturating_mul(2),
+        "success marker is not green: {success:?}"
+    );
+    assert!(
+        failure[0] > failure[1].saturating_mul(2),
+        "failed marker is not red: {failure:?}"
+    );
+    assert!(
+        success_text[0] > 0 && success_text[1] > 0,
+        "success command vanished"
+    );
+    assert!(
+        failure_text[0] > 0 && failure_text[1] > 0,
+        "failure command vanished"
+    );
     assert!(
         success_text[1] < success[1] && failure_text[0] < failure[0],
         "status colour leaked from the marker into command text"
@@ -1124,9 +1233,11 @@ fn every_decay_variant_reaches_the_framebuffer() {
             },
             mode,
         );
-        h.text.sync_particles(0, pool.particles(), pool.generation());
+        h.text
+            .sync_particles(0, pool.particles(), pool.generation());
         let uploaded = h.text.bytes_uploaded();
-        h.text.sync_particles(0, pool.particles(), pool.generation());
+        h.text
+            .sync_particles(0, pool.particles(), pool.generation());
         assert_eq!(
             h.text.bytes_uploaded(),
             uploaded,
@@ -1211,7 +1322,8 @@ fn a_feed_slide_moves_the_whole_burst_or_none_of_it() {
                 },
                 mode,
             );
-            h.text.sync_particles(0, pool.particles(), pool.generation());
+            h.text
+                .sync_particles(0, pool.particles(), pool.generation());
             // Early in the burst, so every mode still has ink near its origin: `Gravity`
             // has left the compared band entirely by the halfway point.
             let time = birth + (duration * 120.0) as u32;
@@ -1256,7 +1368,8 @@ fn a_feed_slide_moves_the_whole_burst_or_none_of_it() {
                     let want = h.target.pixel(&still, x, y);
                     let got = h.target.pixel(&slid, x, if pinned { y } else { y + SLIDE });
                     assert_eq!(
-                        want, got,
+                        want,
+                        got,
                         "{mode:?} (pinned {pinned}): pixel ({x}, {y}) did not {} with the \
                          rest of the burst",
                         if pinned { "hold still" } else { "slide" }
@@ -1282,7 +1395,10 @@ fn glyphs_reach_the_framebuffer_in_the_right_cells() {
     let c1 = h.cell_ink(&pixels, 1, 0);
     let c2 = h.cell_ink(&pixels, 2, 0);
 
-    assert!(c0 > 0, "column 0 has no ink — the glyph never reached the framebuffer");
+    assert!(
+        c0 > 0,
+        "column 0 has no ink — the glyph never reached the framebuffer"
+    );
     assert!(c2 > 0, "column 2 has no ink");
     assert!(
         c1 * 8 < c0,
@@ -1364,7 +1480,10 @@ fn the_alternate_screen_covers_the_strip_past_its_last_column() {
     let atlas = Atlas::new(FontSet::new(7.0, 2.0).unwrap());
     // A width the columns cannot divide. The leftover is the whole subject, so a width
     // that happens to have none would make this test assert nothing.
-    let alt = Chrome { dock: false, alt: true };
+    let alt = Chrome {
+        dock: false,
+        alt: true,
+    };
     let width = (TEXT_W..TEXT_W + 32)
         .find(|&w| {
             let l = GridLayout::session(&atlas, w as f64, HEIGHT as f64, alt, 1.0);
@@ -1384,7 +1503,10 @@ fn the_alternate_screen_covers_the_strip_past_its_last_column() {
     // screen is the window's colour except what no cell reaches.
     let paint = |h: &mut TextHarness| {
         let mut term = Term::new(h.layout.cols, h.layout.rows);
-        let row = format!("\x1b[48;2;122;0;0m{}", "X".repeat(usize::from(h.layout.cols)));
+        let row = format!(
+            "\x1b[48;2;122;0;0m{}",
+            "X".repeat(usize::from(h.layout.cols))
+        );
         term.advance(row.as_bytes(), 0);
         h.draw_source(&term, SETTLED_MS)
     };
@@ -1428,7 +1550,10 @@ fn the_alternate_screen_leaves_no_strip_under_the_header() {
     };
     const HEIGHT: usize = 500;
     let atlas = Atlas::new(FontSet::new(11.5, 2.0).unwrap());
-    let alt = Chrome { dock: false, alt: true };
+    let alt = Chrome {
+        dock: false,
+        alt: true,
+    };
     let Some(target) = Offscreen::new(&gpu, TEXT_W, HEIGHT, DRAWABLE_FORMAT) else {
         eprintln!("no offscreen target; skipping");
         return;
@@ -1442,7 +1567,10 @@ fn the_alternate_screen_leaves_no_strip_under_the_header() {
     // A colourscheme's `Normal`: every cell carries its own background, so any row still
     // showing the window's colour is a row the program was not given.
     let mut term = Term::new(h.layout.cols, h.layout.rows);
-    let line = format!("\x1b[48;2;122;0;0m{}", "X".repeat(usize::from(h.layout.cols)));
+    let line = format!(
+        "\x1b[48;2;122;0;0m{}",
+        "X".repeat(usize::from(h.layout.cols))
+    );
     for _ in 0..h.layout.rows {
         term.advance(line.as_bytes(), 0);
         term.advance(b"\r\n", 0);
@@ -1455,7 +1583,8 @@ fn the_alternate_screen_leaves_no_strip_under_the_header() {
         .expect("the program never painted");
     let band = h.layout.chrome_top.round() as usize;
     assert_eq!(
-        first, band,
+        first,
+        band,
         "the program starts {} device pixels below the header band",
         first as i64 - band as i64
     );
@@ -1645,7 +1774,10 @@ fn band_ink_measures_the_underline_at_every_backing_scale_the_harness_supports()
         let lined_lower = h.band_ink(&pixels, 0, 4, 0.75, 1.0);
         let lined_total: u64 = (0..4).map(|c| h.cell_ink(&pixels, c, 0)).sum();
 
-        assert!(plain_total > 0, "scale {scale}: the reference glyphs never rendered");
+        assert!(
+            plain_total > 0,
+            "scale {scale}: the reference glyphs never rendered"
+        );
         assert!(
             lined_total > plain_total,
             "scale {scale}: underline added no ink at all: {lined_total} vs {plain_total}"
@@ -1756,7 +1888,10 @@ fn a_rule_on_a_late_row_is_drawn_on_that_row() {
         eprintln!("no Metal device; skipping");
         return;
     };
-    assert!(h.layout.rows >= 2, "the grid is too short to offset anything");
+    assert!(
+        h.layout.rows >= 2,
+        "the grid is too short to offset anything"
+    );
     let row = h.layout.rows - 1;
 
     let mut term = Term::new(h.layout.cols, h.layout.rows);
@@ -1831,7 +1966,8 @@ fn cell_backgrounds_tile_without_seams() {
     let count = cells.len();
     h.target.render(&h.gpu, black(), |enc| {
         h.text.encode_below_text(enc, 0, count, &uniforms);
-        h.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+        h.text
+            .encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
     });
     let pixels = h.target.read_bgra8();
 
@@ -1913,13 +2049,20 @@ fn every_keypress_variant_animates_the_typed_glyph_and_settles() {
         let done = h.total_ink(&px);
 
         assert_ne!(at_birth, settled, "{variant:?} did not animate at 4 ms");
-        assert_eq!(done, settled, "{variant:?} did not settle on the static render");
+        assert_eq!(
+            done, settled,
+            "{variant:?} did not settle on the static render"
+        );
     }
 
     // `Echo` is the one that leaves the glyph alone — §6 is explicit that the character
     // lands in the same frame as the key, and the duplicate is a separate instance.
     let px = h.draw_ui_keypress(0, "M", pen, fg, Keypress::Echo, 4);
-    assert_eq!(h.total_ink(&px), settled, "`echo` animated the glyph itself");
+    assert_eq!(
+        h.total_ink(&px),
+        settled,
+        "`echo` animated the glyph itself"
+    );
 }
 
 /// §4 also runs on the **grid**, for the one case that is typed input and lives in cells:
@@ -2014,11 +2157,7 @@ fn a_keystroke_a_program_echoed_animates_in_the_grid() {
     // §0.6: `off` is a real path and must be indistinguishable from no motion at all.
     h.keypress = Keypress::Off;
     let px = h.draw_at(&["> hello"], fg, 4);
-    assert_eq!(
-        h.total_ink(&px),
-        settled,
-        "`off` animated a typed cell"
-    );
+    assert_eq!(h.total_ink(&px), settled, "`off` animated a typed cell");
 }
 
 /// §2's New line is an event — the output gained a line — and a program repainting rows
@@ -2057,7 +2196,10 @@ fn a_repaint_takes_no_entrance_however_much_it_changes() {
         let px = h.draw_repaint(&["MMMM"], fg, 40, variant);
         let repainted = h.total_ink(&px);
 
-        assert_ne!(arriving, baseline, "{variant:?} does not animate an arrival at 40 ms");
+        assert_ne!(
+            arriving, baseline,
+            "{variant:?} does not animate an arrival at 40 ms"
+        );
         assert_eq!(
             repainted, baseline,
             "{variant:?}: a repaint animated — nothing arrived, so nothing may enter"
@@ -2114,8 +2256,14 @@ fn every_new_line_variant_ramps_up_and_then_settles() {
             // be stated as "ink only ever increases".
             assert!(midway > off_settled, "the wash never lit the row: {midway}");
         } else {
-            assert!(midway > at_birth, "{variant:?} did not brighten: {at_birth} → {midway}");
-            assert!(settled > midway, "{variant:?} did not reach full: {midway} → {settled}");
+            assert!(
+                midway > at_birth,
+                "{variant:?} did not brighten: {at_birth} → {midway}"
+            );
+            assert!(
+                settled > midway,
+                "{variant:?} did not reach full: {midway} → {settled}"
+            );
         }
 
         // §10: the final frame is *byte-identical* to the static render of the same
@@ -2268,7 +2416,10 @@ fn every_commit_variant_flies_in_and_lands_on_the_static_render() {
     let idle_baseline = h.draw_commit_cells_at(&cells, &rows, 0, 100);
     h.commit = Commit::Carry;
     let active_at_zero = h.draw_commit_cells_at(&cells, &rows, 0, 100);
-    assert_ne!(active_at_zero, idle_baseline, "timestamp zero lost an active commit");
+    assert_ne!(
+        active_at_zero, idle_baseline,
+        "timestamp zero lost an active commit"
+    );
     h.new_line = NewLine::default();
     h.commit = Commit::default();
 }
@@ -2372,7 +2523,8 @@ fn block_depth_dims_only_the_text() {
         let count = cells.len();
         h.target.render(&h.gpu, black(), |enc| {
             h.text.encode_below_text(enc, 0, count, &uniforms);
-            h.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+            h.text
+                .encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
         });
         let pixels = h.target.read_bgra8();
         let ink = (0..4).map(|col| h.cell_ink(&pixels, col, 0)).sum::<u64>();
@@ -2430,7 +2582,12 @@ fn draw_shapes(gpu: &Gpu, target: &Offscreen, shapes: &[ShapeInstance]) -> Vec<u
 
     target.render(
         gpu,
-        MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 },
+        MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 1.0,
+        },
         |enc| {
             enc.setRenderPipelineState(&pipeline);
             unsafe {
@@ -2723,13 +2880,33 @@ fn a_stroke_sits_inside_the_rect_and_leaves_the_interior_empty() {
     let white = Rgba(255, 255, 255, 255);
     let black = Rgba(0, 0, 0, 255);
 
-    assert_eq!(target.pixel(&pixels, 16, 32), white, "outer column of the stroke");
-    assert_eq!(target.pixel(&pixels, 17, 32), white, "inner column of the stroke");
+    assert_eq!(
+        target.pixel(&pixels, 16, 32),
+        white,
+        "outer column of the stroke"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 17, 32),
+        white,
+        "inner column of the stroke"
+    );
     assert_eq!(target.pixel(&pixels, 18, 32), black, "one past the stroke");
-    assert_eq!(target.pixel(&pixels, 15, 32), black, "the stroke does not bleed outside");
-    assert_eq!(target.pixel(&pixels, 32, 32), black, "the interior stays empty");
+    assert_eq!(
+        target.pixel(&pixels, 15, 32),
+        black,
+        "the stroke does not bleed outside"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 32, 32),
+        black,
+        "the interior stays empty"
+    );
     assert_eq!(target.pixel(&pixels, 32, 16), white, "top edge, outer row");
-    assert_eq!(target.pixel(&pixels, 32, 47), white, "bottom edge, inner row");
+    assert_eq!(
+        target.pixel(&pixels, 32, 47),
+        white,
+        "bottom edge, inner row"
+    );
 }
 
 /// `track()` fills and the `progress` bar want a left→right gradient (§3.2, §6). The
@@ -2804,8 +2981,16 @@ fn a_transparent_gradient_stop_leaves_the_fill_flat() {
         }],
     );
 
-    assert_eq!(target.pixel(&pixels, 9, 32), Rgba(255, 255, 255, 255), "left end");
-    assert_eq!(target.pixel(&pixels, 54, 32), Rgba(255, 255, 255, 255), "right end");
+    assert_eq!(
+        target.pixel(&pixels, 9, 32),
+        Rgba(255, 255, 255, 255),
+        "left end"
+    );
+    assert_eq!(
+        target.pixel(&pixels, 54, 32),
+        Rgba(255, 255, 255, 255),
+        "right end"
+    );
 }
 
 // ---------------------------------------------------------------------------------
@@ -2924,7 +3109,13 @@ fn a_ui_run_draws_at_its_pen_and_fits_the_width_it_measured() {
     let inside = h.rect_ink(&pixels, pen_x, top, pen_x + width, bottom);
     assert!(inside > 0, "the run drew nothing at its pen");
 
-    let past_the_end = h.rect_ink(&pixels, pen_x + width, top, f64::from(TEXT_W as u32), bottom);
+    let past_the_end = h.rect_ink(
+        &pixels,
+        pen_x + width,
+        top,
+        f64::from(TEXT_W as u32),
+        bottom,
+    );
     assert_eq!(
         past_the_end, 0,
         "ink past the measured width — a pill sized from `text_width` would overflow"
@@ -2969,12 +3160,7 @@ fn a_ui_run_is_smaller_than_the_same_text_on_the_grid() {
 
 impl TextHarness {
     /// Draws a grid with element shapes encoded between the backgrounds and the glyphs.
-    fn draw_with_shapes(
-        &mut self,
-        lines: &[&str],
-        fg: u32,
-        shapes: &[ShapeInstance],
-    ) -> Vec<u8> {
+    fn draw_with_shapes(&mut self, lines: &[&str], fg: u32, shapes: &[ShapeInstance]) -> Vec<u8> {
         let owned: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
         let source = StaticGrid::new(&owned, self.layout.cols, self.layout.rows, fg);
         let mut cells = Vec::new();
@@ -2999,8 +3185,10 @@ impl TextHarness {
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_below_text(enc, 0, count, &uniforms);
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, uniforms.time_ms);
-            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
-            self.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+            self.text
+                .encode_shapes(enc, 0, &su, self.materials.blue_noise());
+            self.text
+                .encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
         });
         self.target.read_bgra8()
     }
@@ -3076,9 +3264,11 @@ impl TextHarness {
         let viewport = uniforms.viewport;
         self.target.render(&self.gpu, black(), |enc| {
             self.text.encode_below_text(enc, 0, count, &uniforms);
-            self.text.encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
+            self.text
+                .encode_text(enc, 0, count, &uniforms, Some((0, u16::MAX)));
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, uniforms.time_ms);
-            self.text.encode_top_shapes(enc, 0, &su, self.materials.blue_noise());
+            self.text
+                .encode_top_shapes(enc, 0, &su, self.materials.blue_noise());
         });
         self.target.read_bgra8()
     }
@@ -3135,7 +3325,8 @@ impl TextHarness {
         let viewport = self.layout.uniforms().viewport;
         self.target.render(&self.gpu, black(), |enc| {
             let su = mt_gpu::shape::ShapeUniforms::new(viewport, time_ms);
-            self.text.encode_top_shapes(enc, 0, &su, self.materials.blue_noise());
+            self.text
+                .encode_top_shapes(enc, 0, &su, self.materials.blue_noise());
         });
         self.target.read_bgra8()
     }
@@ -3184,8 +3375,14 @@ fn a_sliding_shape_starts_displaced_and_settles_on_its_target() {
     let at_birth = h.draw_top_at(&[band], 1_000);
     let displaced = h.row_ink(&at_birth, (TARGET_Y + TRAVEL_PX + 2.0) as usize);
     let vacated = h.row_ink(&at_birth, (TARGET_Y + 2.0) as usize);
-    assert!(displaced > 0, "the band did not draw at its displaced position");
-    assert_eq!(vacated, 0, "the band drew at its target before it had travelled");
+    assert!(
+        displaced > 0,
+        "the band did not draw at its displaced position"
+    );
+    assert_eq!(
+        vacated, 0,
+        "the band drew at its target before it had travelled"
+    );
 
     // A second later `e^(−11)` is far under the settle threshold: it is home.
     let settled = h.draw_top_at(&[band], 2_000);
@@ -3304,7 +3501,9 @@ fn a_closed_overlay_adds_no_draw_calls() {
     let mut calls = 0;
     h.target.render(&h.gpu, black(), |enc| {
         let su = mt_gpu::shape::ShapeUniforms::new(viewport, 0);
-        calls = h.text.encode_top_shapes(enc, 0, &su, h.materials.blue_noise());
+        calls = h
+            .text
+            .encode_top_shapes(enc, 0, &su, h.materials.blue_noise());
     });
     assert_eq!(calls, 0);
     assert_eq!(
@@ -3313,7 +3512,6 @@ fn a_closed_overlay_adds_no_draw_calls() {
         "an empty overlay ring still uploaded"
     );
 }
-
 
 /// The substitutions reach the framebuffer: detection → `Kit` → both element passes.
 ///
@@ -3339,7 +3537,11 @@ fn a_substitution_reaches_the_framebuffer() {
 
     let mut meters = Vec::new();
     mt_gpu::detect::meters(&source, &mut meters);
-    assert_eq!(meters.len(), 1, "the meter run was not detected: {meters:?}");
+    assert_eq!(
+        meters.len(),
+        1,
+        "the meter run was not detected: {meters:?}"
+    );
     let mut spins = Vec::new();
     mt_gpu::detect::spinners(&source, &mut spins);
     assert_eq!(spins.len(), 1, "the spinner was not detected: {spins:?}");
@@ -3353,7 +3555,13 @@ fn a_substitution_reaches_the_framebuffer() {
         mt_gpu::detect::draw_meters(&mut kit, &meters, &h.layout);
         mt_gpu::detect::draw_spinners(&mut kit, &spins, &h.layout);
         // The glyph half of the same frame, drawn the way the live chrome draws text.
-        kit.text("substituted", [h.layout.column_x(20), h.layout.row_y(1)], 12.0, 400.0, fg);
+        kit.text(
+            "substituted",
+            [h.layout.column_x(20), h.layout.row_y(1)],
+            12.0,
+            400.0,
+            fg,
+        );
     }
     assert!(!list.shapes.is_empty(), "no geometry was produced");
     assert!(!list.glyphs.is_empty(), "no UI glyphs were produced");
@@ -3444,7 +3652,8 @@ impl TextHarness {
         uniforms.time_ms = time_ms;
         let su = mt_gpu::shape::ShapeUniforms::new(uniforms.viewport, time_ms);
         self.target.render(&self.gpu, black(), |enc| {
-            self.text.encode_shapes(enc, 0, &su, self.materials.blue_noise());
+            self.text
+                .encode_shapes(enc, 0, &su, self.materials.blue_noise());
         });
         self.target.read_bgra8()
     }
@@ -3490,7 +3699,10 @@ fn an_indeterminate_segment_traverses_without_uploading() {
 
     let a = leftmost(&start, &h);
     let b = leftmost(&end, &h);
-    assert!(a < TEXT_W && b < TEXT_W, "the segment did not draw ({a}, {b})");
+    assert!(
+        a < TEXT_W && b < TEXT_W,
+        "the segment did not draw ({a}, {b})"
+    );
     assert!(
         b > a + 100,
         "the segment did not traverse: started at {a}, ended at {b}"
@@ -3590,12 +3802,25 @@ fn a_spinning_capsule_turns_without_uploading() {
     let upright = h.draw_shapes_at(155); // a quarter of 620 ms
 
     // Horizontal: ink far to the left and right of centre, none far above or below.
-    assert!(h.target.pixel(&flat, 115, 44).0 > 8, "no ink at the left end");
-    assert!(h.target.pixel(&flat, 165, 44).0 > 8, "no ink at the right end");
-    assert_eq!(h.target.pixel(&flat, 140, 18).0, 0, "ink above a flat capsule");
+    assert!(
+        h.target.pixel(&flat, 115, 44).0 > 8,
+        "no ink at the left end"
+    );
+    assert!(
+        h.target.pixel(&flat, 165, 44).0 > 8,
+        "no ink at the right end"
+    );
+    assert_eq!(
+        h.target.pixel(&flat, 140, 18).0,
+        0,
+        "ink above a flat capsule"
+    );
 
     // Upright: the opposite.
-    assert!(h.target.pixel(&upright, 140, 18).0 > 8, "the capsule did not turn");
+    assert!(
+        h.target.pixel(&upright, 140, 18).0 > 8,
+        "the capsule did not turn"
+    );
     assert_eq!(
         h.target.pixel(&upright, 115, 44).0,
         0,
@@ -3763,13 +3988,20 @@ fn the_diagnostic_span_breathes_without_ever_going_dark() {
     let peak = sample(&mut h, 660);
     let trough = sample(&mut h, 1979); // 3π/2 · 420
 
-    assert!((peak - 0.90).abs() < 0.03, "the peak should be 0.90, got {peak:.3}");
+    assert!(
+        (peak - 0.90).abs() < 0.03,
+        "the peak should be 0.90, got {peak:.3}"
+    );
     assert!(
         (trough - 0.20).abs() < 0.03,
         "the trough should be 0.20, got {trough:.3}"
     );
     assert!(trough > 0.0, "the span went dark");
-    assert_eq!(h.text.bytes_uploaded(), uploaded, "breathing re-uploaded the bar");
+    assert_eq!(
+        h.text.bytes_uploaded(),
+        uploaded,
+        "breathing re-uploaded the bar"
+    );
 }
 
 /// §6 `chart` needs a fill that fades **downward** from its line, and a polyline needs
@@ -3824,7 +4056,10 @@ fn a_vertical_gradient_fades_down_and_a_rotate_holds_its_angle() {
     // The rotated capsule stands upright, and stays there.
     let a = h.draw_shapes_at(0);
     let b = h.draw_shapes_at(310);
-    assert!(h.target.pixel(&a, 180, 18).0 > 8, "the capsule did not turn upright");
+    assert!(
+        h.target.pixel(&a, 180, 18).0 > 8,
+        "the capsule did not turn upright"
+    );
     assert_eq!(
         h.target.pixel(&a, 180, 18),
         h.target.pixel(&b, 180, 18),
@@ -4201,7 +4436,9 @@ fn a_rule_has_no_background_pixel_at_any_cell_seam() {
         return;
     };
     let cols = h.layout.cols;
-    let rule: String = std::iter::repeat('\u{2500}').take(usize::from(cols)).collect();
+    let rule: String = std::iter::repeat('\u{2500}')
+        .take(usize::from(cols))
+        .collect();
     // Row 1 stays empty and is the background reference, so the threshold comes from this
     // frame rather than from a constant that a theme change would silently invalidate.
     let pixels = h.draw(&[rule.as_str(), ""], 0xC8D0E0FF);
@@ -4310,9 +4547,7 @@ fn claude_welcome_replay_has_a_continuous_rounded_frame() {
     }
     let (left, top, right, bottom) = rounded
         .into_iter()
-        .max_by_key(|(left, top, right, bottom)| {
-            u32::from(right - left) * u32::from(bottom - top)
-        })
+        .max_by_key(|(left, top, right, bottom)| u32::from(right - left) * u32::from(bottom - top))
         .expect("the replay produced no four-corner rounded frame");
     assert_eq!(
         (
@@ -4353,8 +4588,7 @@ fn claude_welcome_replay_has_a_continuous_rounded_frame() {
             let x0 = h.layout.column_x(first).ceil() as usize;
             let x1 = (h.layout.column_x(col).floor() as usize).min(h.target.width);
             let y0 = h.layout.row_y(row).max(0.0) as usize;
-            let y1 = ((h.layout.row_y(row) + h.layout.cell_h).ceil() as usize)
-                .min(h.target.height);
+            let y1 = ((h.layout.row_y(row) + h.layout.cell_h).ceil() as usize).min(h.target.height);
             assert!(x0 < x1 && y0 < y1, "a replayed horizontal run is offscreen");
             let rule_y = (y0..y1)
                 .max_by_key(|&y| (x0..x1).map(|x| luminance(x, y)).sum::<u32>())
@@ -4388,8 +4622,7 @@ fn claude_welcome_replay_has_a_continuous_rounded_frame() {
     assert!(vy0 < vy1, "the replayed side rules are offscreen");
     for (name, col) in [("left", left), ("right", right)] {
         let cx0 = h.layout.column_x(col).max(0.0) as usize;
-        let cx1 = ((h.layout.column_x(col) + h.layout.cell_w).ceil() as usize)
-            .min(h.target.width);
+        let cx1 = ((h.layout.column_x(col) + h.layout.cell_w).ceil() as usize).min(h.target.width);
         let rule_x = (cx0..cx1)
             .max_by_key(|&x| (vy0..vy1).map(|y| luminance(x, y)).sum::<u32>())
             .expect("the side has a raster column");
@@ -4447,7 +4680,10 @@ fn text_rows_sit_exactly_one_cell_apart() {
         eprintln!("no Metal device; skipping the row-pitch scan");
         return;
     };
-    let pixels = h.draw(&["MMMMMMMMMMMM", "MMMMMMMMMMMM", "MMMMMMMMMMMM"], 0xC8D0E0FF);
+    let pixels = h.draw(
+        &["MMMMMMMMMMMM", "MMMMMMMMMMMM", "MMMMMMMMMMMM"],
+        0xC8D0E0FF,
+    );
     let x0 = h.layout.column_x(0).ceil() as usize;
     let x1 = (h.layout.column_x(12) as usize).min(TEXT_W);
     let centres = ink_row_centres(&h, &pixels, x0, x1);

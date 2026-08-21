@@ -138,7 +138,10 @@ fn squash_follows_the_design_law_rather_than_pinning_at_the_clamp() {
         c.update(now, dt, false);
         peak = peak.max(c.squash(true).0);
     }
-    assert!(peak > 1.0, "a one-column move did not stretch the caret at all");
+    assert!(
+        peak > 1.0,
+        "a one-column move did not stretch the caret at all"
+    );
     assert!(
         peak < SQUASH_MAX_THIN,
         "an ordinary keystroke pinned the caret at its {SQUASH_MAX_THIN} clamp ({peak})"
@@ -160,7 +163,11 @@ fn duration_zero_snaps_every_variant() {
         c.set_variant(variant, 0.0);
         c.move_to(10, 5);
         c.update(0.0, 1.0 / 60.0, false);
-        assert_eq!(c.position(), [10.0, 5.0], "{variant:?} did not honour Duration 0");
+        assert_eq!(
+            c.position(),
+            [10.0, 5.0],
+            "{variant:?} did not honour Duration 0"
+        );
     }
 }
 
@@ -191,9 +198,15 @@ fn trail_span(c: &Cursor) -> f64 {
 #[test]
 fn duration_zero_clears_cursor_body_and_trail_effects() {
     let mut phosphor = sweep(CursorMotion::Phosphor, 1.0 / 60.0, 0.2);
-    assert!(!phosphor.trail().is_empty(), "the test did not create a trail");
+    assert!(
+        !phosphor.trail().is_empty(),
+        "the test did not create a trail"
+    );
     phosphor.set_variant(CursorMotion::Phosphor, 0.0);
-    assert!(phosphor.trail().is_empty(), "Duration 0 left phosphor ghosts");
+    assert!(
+        phosphor.trail().is_empty(),
+        "Duration 0 left phosphor ghosts"
+    );
     assert!(!phosphor.is_animating());
 
     let mut squash = Cursor::new();
@@ -247,7 +260,10 @@ fn spring_honours_the_duration_multiplier() {
     };
     let normal = after(1.0);
     let slow = after(2.0);
-    assert!(slow < normal, "2x Duration did not slow Spring: {slow} vs {normal}");
+    assert!(
+        slow < normal,
+        "2x Duration did not slow Spring: {slow} vs {normal}"
+    );
 }
 
 /// §5: below the six-column threshold `Arc` *is* `Ease`; above it the caret bows, and
@@ -264,7 +280,11 @@ fn arc_bows_only_past_its_threshold_and_still_lands_flat() {
         short.update(0.0, 1.0 / 60.0, false);
         ease.update(0.0, 1.0 / 60.0, false);
     }
-    assert_eq!(short.position(), ease.position(), "short Arc diverged from Ease");
+    assert_eq!(
+        short.position(),
+        ease.position(),
+        "short Arc diverged from Ease"
+    );
 
     let mut long = Cursor::new();
     long.set_variant(CursorMotion::Arc, 1.0);
@@ -275,7 +295,11 @@ fn arc_bows_only_past_its_threshold_and_still_lands_flat() {
         bowed |= long.position()[1] < 3.0 - 0.05;
     }
     assert!(bowed, "a sixty-column Arc never left the straight line");
-    assert_eq!(long.position(), [60.0, 3.0], "Arc did not land on the lattice");
+    assert_eq!(
+        long.position(),
+        [60.0, 3.0],
+        "Arc did not land on the lattice"
+    );
 }
 
 #[test]
@@ -356,9 +380,15 @@ fn squash_clamps_lower_for_thin_carets_and_preserves_area() {
     let (along_thin, across_thin) = c.squash(true);
     assert!(along_block > 1.0, "a fast move did not stretch the caret");
     assert!(along_block <= SQUASH_MAX + 1e-9);
-    assert!(along_thin <= SQUASH_MAX_THIN + 1e-9, "a bar caret stretched to {along_thin}");
+    assert!(
+        along_thin <= SQUASH_MAX_THIN + 1e-9,
+        "a bar caret stretched to {along_thin}"
+    );
     for (along, across) in [(along_block, across_block), (along_thin, across_thin)] {
-        assert!((along * across - 1.0).abs() < 1e-9, "area was not preserved");
+        assert!(
+            (along * across - 1.0).abs() < 1e-9,
+            "area was not preserved"
+        );
     }
 
     // Every other variant leaves the caret its own shape.
@@ -385,9 +415,16 @@ fn warp_stretches_between_its_two_edges_and_closes_up() {
             assert!(left >= -1e-9 && left <= 20.0 + 1e-9, "span left at {left}");
         }
     }
-    assert!(widest > 1.0, "the edges never separated; widest span was {widest}");
+    assert!(
+        widest > 1.0,
+        "the edges never separated; widest span was {widest}"
+    );
     assert_eq!(c.warp_span(), None, "the warp never closed up");
-    assert_eq!(c.position(), [20.0, 0.0], "Warp did not land on the lattice");
+    assert_eq!(
+        c.position(),
+        [20.0, 0.0],
+        "Warp did not land on the lattice"
+    );
 
     // Every other variant leaves the caret its own width.
     let mut ease = Cursor::new();
@@ -412,8 +449,14 @@ fn beam_cuts_the_caret_and_spans_the_travel() {
         c.update(0.0, 1.0 / 60.0, false);
         if let Some((left, width, alpha)) = c.beam() {
             peak = peak.max(alpha);
-            assert!((left - 0.0).abs() < 1e-9, "the beam did not start at the origin");
-            assert!((width - 30.0).abs() < 1e-9, "the beam spanned {width}, not the travel");
+            assert!(
+                (left - 0.0).abs() < 1e-9,
+                "the beam did not start at the origin"
+            );
+            assert!(
+                (width - 30.0).abs() < 1e-9,
+                "the beam spanned {width}, not the travel"
+            );
         }
         // The caret is only ever at one end or the other — it never interpolates.
         let x = c.position()[0];
@@ -484,7 +527,10 @@ fn a_keystroke_restarts_the_blink_waveform() {
     // Just past suppression: the waveform restarted at the keystroke, so this is the
     // on-phase however far into the old cycle the keystroke landed.
     c.update(hidden + BLINK_SUPPRESS + 0.01, 0.016, true);
-    assert!(c.visible(), "the blink phase did not restart on the keystroke");
+    assert!(
+        c.visible(),
+        "the blink phase did not restart on the keystroke"
+    );
 }
 
 /// §5.4: "Stop the blink entirely … after ~10 s idle." Until it does, the pacer has

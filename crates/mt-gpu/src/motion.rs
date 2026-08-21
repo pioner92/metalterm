@@ -437,7 +437,11 @@ impl Cursor {
             return (1.0, 1.0);
         }
         let speed = self.velocity[0].abs().max(self.velocity[1].abs());
-        let cap = if thin_caret { SQUASH_MAX_THIN } else { SQUASH_MAX };
+        let cap = if thin_caret {
+            SQUASH_MAX_THIN
+        } else {
+            SQUASH_MAX
+        };
         let along = (1.0 + speed * SQUASH_PER_CELL).clamp(1.0, cap);
         (along, 1.0 / along)
     }
@@ -551,7 +555,9 @@ impl Cursor {
         // new at 35 % of the window, and the beam covers the distance instead.
         if self.variant == CursorMotion::Beam {
             let p = (self.elapsed / (Self::BEAM_WINDOW * self.scale)).clamp(0.0, 1.0);
-            let at = if p < Self::BEAM_CUT { self.origin } else {
+            let at = if p < Self::BEAM_CUT {
+                self.origin
+            } else {
                 [f64::from(self.target[0]), f64::from(self.target[1])]
             };
             self.pos = at;
@@ -627,7 +633,8 @@ impl Cursor {
     /// at any refresh rate — §4.6 requires that of `Phosphor` explicitly, and `Smear` has
     /// exactly the same failure mode.
     fn advance_trail(&mut self, now: f64) {
-        if self.scale <= 0.0 || !matches!(self.variant, CursorMotion::Smear | CursorMotion::Phosphor)
+        if self.scale <= 0.0
+            || !matches!(self.variant, CursorMotion::Smear | CursorMotion::Phosphor)
         {
             self.trail.clear();
             self.history.clear();
@@ -657,8 +664,7 @@ impl Cursor {
                 }
                 for i in 0..SMEAR_GHOSTS {
                     let lag = SMEAR_LAG_STEP * (i + 1) as f64 * self.scale;
-                    let alpha =
-                        gate * (1.0 - i as f32 / SMEAR_GHOSTS as f32) * SMEAR_ALPHA;
+                    let alpha = gate * (1.0 - i as f32 / SMEAR_GHOSTS as f32) * SMEAR_ALPHA;
                     if alpha <= 0.01 {
                         continue;
                     }

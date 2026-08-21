@@ -12,11 +12,12 @@
 //! panic — it aborts the process. Sparkle is the one dependency here whose binary can be
 //! swapped underneath the code by a version bump, so it is the one that most needs this.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
+use objc2::{MainThreadOnly, define_class};
 use objc2_foundation::{MainThreadMarker, NSBundle, NSString};
 
 use crate::view::{guard, guard_with};
@@ -25,6 +26,95 @@ thread_local! {
     /// The live `SPUStandardUpdaterController`. It owns the timer for background checks,
     /// so dropping it stops them — it is kept for the life of the process on purpose.
     static CONTROLLER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    /// Sparkle's delegate is weakly held by the controller, so the application owns it.
+    static DELEGATE: RefCell<Option<Retained<UpdateDelegate>>> = const { RefCell::new(None) };
+    /// Last successful Sparkle discovery result. New panes read this when they register.
+    static UPDATE_AVAILABLE: Cell<bool> = const { Cell::new(false) };
+    /// Display version of the update Sparkle last accepted, for Settings' update action.
+    static UPDATE_VERSION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MTUpdateDelegate"]
+    struct UpdateDelegate;
+
+    unsafe impl NSObjectProtocol for UpdateDelegate {}
+
+    impl UpdateDelegate {
+        #[unsafe(method(updater:didFindValidUpdate:))]
+        fn did_find_valid_update(&self, _updater: &AnyObject, item: &AnyObject) {
+            set_update_available_with_version(true, appcast_display_version(item));
+        }
+
+        #[unsafe(method(updaterDidNotFindUpdate:))]
+        fn did_not_find_update(&self, _updater: &AnyObject) {
+            set_update_available(false);
+        }
+
+        #[unsafe(method(updaterDidNotFindUpdate:error:))]
+        fn did_not_find_update_with_error(&self, _updater: &AnyObject, _error: Option<&AnyObject>) {
+            set_update_available(false);
+        }
+
+        #[unsafe(method(updater:willInstallUpdate:))]
+        fn will_install_update(&self, _updater: &AnyObject, _item: &AnyObject) {
+            set_update_available(false);
+        }
+    }
+);
+
+fn delegate(mtm: MainThreadMarker) -> Retained<UpdateDelegate> {
+    DELEGATE.with_borrow_mut(|slot| {
+        slot.get_or_insert_with(|| unsafe { msg_send![UpdateDelegate::alloc(mtm), init] })
+            .clone()
+    })
+}
+
+/// Current availability result, shared with panes created after Sparkle's check completes.
+pub fn update_available() -> bool {
+    UPDATE_AVAILABLE.with(Cell::get)
+}
+
+/// Version of the available update, when Sparkle's appcast supplied one.
+pub fn update_version() -> Option<String> {
+    UPDATE_VERSION.with(|version| version.borrow().clone())
+}
+
+fn set_update_available(available: bool) {
+    set_update_available_with_version(available, None);
+}
+
+/// Keeps availability and its label together: a new appcast item can replace the version
+/// while availability remains true, and the already-open Settings window must still redraw.
+fn set_update_available_with_version(available: bool, version: Option<String>) {
+    let changed = UPDATE_AVAILABLE.with(|state| state.replace(available) != available);
+    let version = available.then_some(version).flatten();
+    let version_changed = UPDATE_VERSION.with(|state| {
+        let mut state = state.borrow_mut();
+        if *state == version {
+            false
+        } else {
+            *state = version;
+            true
+        }
+    });
+    if changed || version_changed {
+        crate::app::broadcast_update_available(available);
+    }
+}
+
+/// Sparkle's public `displayVersionString`; queried dynamically because this crate does
+/// not link Sparkle. The appcast item stays alive throughout the delegate call, so the
+/// borrowed Objective-C string is copied into Rust before returning.
+fn appcast_display_version(item: &AnyObject) -> Option<String> {
+    guard_with("SUAppcastItem displayVersionString", None, || {
+        let raw: *const NSString = unsafe { msg_send![item, displayVersionString] };
+        unsafe { raw.as_ref() }
+            .map(NSString::to_string)
+            .filter(|version| !version.is_empty())
+    })
 }
 
 /// An `Info.plist` string, empty when absent.
@@ -83,6 +173,7 @@ fn controller(_mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
             return None;
         }
         let class = updater_class()?;
+        let delegate = delegate(_mtm);
         // `startingUpdater: true` hands Sparkle the schedule as well as the manual check,
         // so background checks need no separate call. Both delegates are nil: the defaults
         // present the standard UI, and there is nothing here that wants to override it.
@@ -97,14 +188,17 @@ fn controller(_mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
                 msg_send![
                     allocated,
                     initWithStartingUpdater: Bool::YES,
-                    updaterDelegate: std::ptr::null_mut::<AnyObject>(),
+                    updaterDelegate: Retained::as_ptr(&delegate).cast_mut().cast::<AnyObject>(),
                     userDriverDelegate: std::ptr::null_mut::<AnyObject>(),
                 ]
             };
             unsafe { Retained::from_raw(raw) }
         });
         if built.is_some() {
-            crate::diag::log(format_args!("updater: Sparkle started, feed {}", info_string("SUFeedURL")));
+            crate::diag::log(format_args!(
+                "updater: Sparkle started, feed {}",
+                info_string("SUFeedURL")
+            ));
         }
         slot.clone_from(&built);
         built
@@ -125,7 +219,8 @@ pub fn check_for_updates(mtm: MainThreadMarker) {
         return;
     };
     guard("checkForUpdates:", || {
-        let _: () = unsafe { msg_send![&*controller, checkForUpdates: std::ptr::null::<AnyObject>()] };
+        let _: () =
+            unsafe { msg_send![&*controller, checkForUpdates: std::ptr::null::<AnyObject>()] };
     });
 }
 
@@ -152,7 +247,10 @@ mod tests {
     /// framework that is not there on every run of the suite.
     #[test]
     fn an_unbundled_binary_is_never_configured_to_update() {
-        assert!(info_string("SUFeedURL").is_empty(), "a test binary has no Info.plist feed");
+        assert!(
+            info_string("SUFeedURL").is_empty(),
+            "a test binary has no Info.plist feed"
+        );
         assert!(!configured());
     }
 
@@ -163,5 +261,24 @@ mod tests {
         let feed = "https://metalterm.dev/appcast.xml";
         let key = "";
         assert!(!(!feed.is_empty() && !key.is_empty()));
+    }
+
+    #[test]
+    fn an_update_result_is_retained_until_the_next_check_or_install() {
+        let before = update_available();
+        set_update_available(true);
+        assert!(update_available());
+        set_update_available(false);
+        assert!(!update_available());
+        set_update_available(before);
+    }
+
+    #[test]
+    fn an_available_update_keeps_its_display_version() {
+        let before_available = update_available();
+        let before_version = update_version();
+        set_update_available_with_version(true, Some("0.1.4".to_string()));
+        assert_eq!(update_version().as_deref(), Some("0.1.4"));
+        set_update_available_with_version(before_available, before_version);
     }
 }

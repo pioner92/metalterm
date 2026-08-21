@@ -103,9 +103,8 @@ impl EditLine {
             .unwrap_or(0)
             .min(decoded.chars().count());
 
-        let changed = cursor != self.cursor
-            || decoded != self.text
-            || decoded_suggestion != self.suggestion;
+        let changed =
+            cursor != self.cursor || decoded != self.text || decoded_suggestion != self.suggestion;
         if changed {
             std::mem::swap(&mut self.text, &mut decoded);
             std::mem::swap(&mut self.suggestion, &mut decoded_suggestion);
@@ -137,7 +136,10 @@ fn unescape(raw: &[u8], out: &mut String) {
             Some('t') => out.push('\t'),
             Some('x') => {
                 let mut hex = chars.clone();
-                match (hex.next().and_then(hex_digit), hex.next().and_then(hex_digit)) {
+                match (
+                    hex.next().and_then(hex_digit),
+                    hex.next().and_then(hex_digit),
+                ) {
                     (Some(high), Some(low)) => {
                         out.push(char::from(high << 4 | low));
                         chars = hex;

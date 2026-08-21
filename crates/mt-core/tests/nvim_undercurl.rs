@@ -29,9 +29,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mt_core::{
-    GridSource, Pty, ShellSettings, Term, WinSize, default_theme, set_shell_settings,
-};
+use mt_core::{GridSource, Pty, ShellSettings, Term, WinSize, default_theme, set_shell_settings};
 
 const COLS: u16 = 80;
 const ROWS: u16 = 24;
@@ -102,8 +100,7 @@ fn found_colour(term: &Term) -> Option<(u16, u16, u32)> {
     (0..ROWS).find_map(|row| {
         (0..COLS).find_map(|col| {
             let cell = term.cell(col, row)?;
-            (cell.ul_colour != mt_core::screen::NO_UL_COLOUR)
-                .then_some((col, row, cell.ul_colour))
+            (cell.ul_colour != mt_core::screen::NO_UL_COLOUR).then_some((col, row, cell.ul_colour))
         })
     })
 }

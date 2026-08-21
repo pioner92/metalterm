@@ -23,7 +23,10 @@ fn a_rewrap_settles_every_cell_and_keeps_the_arrays_in_step() {
     s.write_row(0, "abcdefghij", 1000);
     s.set_wrapped(0, true);
     s.write_row(1, "klm", 1000);
-    assert!(s.birth.iter().any(|&b| b != 0), "the setup wrote no birth to lose");
+    assert!(
+        s.birth.iter().any(|&b| b != 0),
+        "the setup wrote no birth to lose"
+    );
 
     // Narrower, so the grid it rebuilds is a different size from the one it left.
     s.reflow(5, 4, (0, 1), None, 0);
@@ -66,7 +69,11 @@ fn narrowing_splits_a_line_instead_of_cutting_it() {
     s.write_row(1, "klm", 100);
     s.reflow(5, 4, (0, 1), None, 0);
     assert_eq!(line(&s, 0), "abcde");
-    assert_eq!(line(&s, 1), "fghij", "the tail must survive, not be truncated");
+    assert_eq!(
+        line(&s, 1),
+        "fghij",
+        "the tail must survive, not be truncated"
+    );
     assert_eq!(line(&s, 2), "klm");
 }
 
@@ -176,7 +183,10 @@ fn the_settle_says_where_a_split_line_came_from() {
     assert_eq!(out.settle.prev_row[0], 0);
     // 'f' was column 5 of old row 0, and is now column 0 of new row 1.
     assert_eq!(out.settle.prev_col[5], 5);
-    assert_eq!(out.settle.prev_row[1], 0, "the second row came from the first");
+    assert_eq!(
+        out.settle.prev_row[1], 0,
+        "the second row came from the first"
+    );
     // 'j' was column 9, now column 4 of row 1.
     assert_eq!(out.settle.prev_col[5 + 4], 9);
 }

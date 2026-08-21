@@ -143,7 +143,16 @@ impl Renderer {
         let mut u = self.layout.uniforms();
         u.time_ms = self.clock.time_ms();
         u.intensity = self.intensity;
-        u.flags_mask = if self.motion_enabled { self.flags_mask } else { 0 };
+        // Reduce Motion used to keep one pass — `fx::FLASH` — because the design calls
+        // it the one that carries information rather than decoration. `FlashFx`'s removal
+        // took away every way to ever set that bit, so `self.flags_mask & fx::FLASH` was
+        // provably always 0; masking down to it and masking down to nothing are now the
+        // same outcome, so this says the real one.
+        u.flags_mask = if self.motion_enabled {
+            self.flags_mask
+        } else {
+            0
+        };
         // The gutter sits 4 pt from the window edge, which is inside column zero once the
         // padding has stood down. A mask rather than a settings change: the user's chip
         // comes back when the program exits.
@@ -177,8 +186,11 @@ impl Renderer {
         // entrance on its own text while the view offset changes underneath it — the sparse
         // anchor's fill moves by a row without anything else on screen moving at all.
         if let Some(run) = self.typed_run
-            && let Some(view_row) =
-                cursor_view_row(f64::from(run.row), self.applied_scroll_lines, self.layout.rows)
+            && let Some(view_row) = cursor_view_row(
+                f64::from(run.row),
+                self.applied_scroll_lines,
+                self.layout.rows,
+            )
         {
             u.typed_row = view_row as u32;
             u.typed_col_from = u32::from(run.from);
@@ -373,15 +385,13 @@ impl Renderer {
         if self.dock_echo.is_some() || !self.dock_typed.is_empty() {
             let now_ms = self.clock.time_ms();
             let span = keypress_animation_duration(self.motion_enabled, self.motion);
-            let elapsed =
-                |birth: u32| f64::from(now_ms.wrapping_sub(birth)) * 0.001;
+            let elapsed = |birth: u32| f64::from(now_ms.wrapping_sub(birth)) * 0.001;
             if elapsed(self.dock_keypress_birth_ms) >= span {
                 self.dock_echo = None;
             }
             // Per glyph: the eight live entrances have eight different ages, and expiring
             // them together would cut the youngest short.
-            self.dock_typed
-                .retain(|(_, birth)| elapsed(*birth) < span);
+            self.dock_typed.retain(|(_, birth)| elapsed(*birth) < span);
         }
         if let Some(run) = self.typed_run {
             // The newest character's clock, so a run is not cut off at the age of its
@@ -446,7 +456,6 @@ impl Renderer {
         // Before anything reads a glyph index this frame: a repack renumbers them all.
         self.recover_full_atlas(now);
         self.adopt_atlas_generation();
-
 
         if self.advance_overlay(dt, now) {
             self.pacer.note_animation(now, 0.016);
@@ -590,11 +599,7 @@ impl Renderer {
     /// DEC synchronized output. Presenting between `?2026h` and `?2026l` exposes the
     /// application's erase and redraw as alternating old/new box borders — exactly the
     /// resize shimmer synchronized output exists to hide.
-    pub fn prepare_frame(
-        &mut self,
-        now: f64,
-        frame_dt: f64,
-    ) -> Option<std::time::Instant> {
+    pub fn prepare_frame(&mut self, now: f64, frame_dt: f64) -> Option<std::time::Instant> {
         if !self.pacer.should_render(now) {
             return None;
         }
@@ -673,5 +678,4 @@ impl Renderer {
             self.settings_changed = true;
         }
     }
-
 }

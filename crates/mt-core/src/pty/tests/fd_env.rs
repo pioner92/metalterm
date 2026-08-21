@@ -100,18 +100,24 @@ fn lang_defaults_to_utf8_when_absent_from_the_environment() {
 fn an_existing_lang_is_left_untouched() {
     let mut env = vec![CString::new("LANG=de_DE.UTF-8").unwrap()];
     ensure_lang(&mut env);
-    assert_eq!(env.len(), 1, "an existing LANG must not gain a duplicate entry");
+    assert_eq!(
+        env.len(),
+        1,
+        "an existing LANG must not gain a duplicate entry"
+    );
     assert_eq!(env[0].as_bytes(), b"LANG=de_DE.UTF-8");
 }
 
 #[test]
 fn the_child_environment_carries_exactly_one_lang_entry() {
-    let exec = ShellExec::for_shell(&default_shell(), default_theme())
-        .expect("shell exec");
+    let exec = ShellExec::for_shell(&default_shell(), default_theme()).expect("shell exec");
     let count = exec
         .env
         .iter()
         .filter(|v| v.as_bytes().starts_with(b"LANG="))
         .count();
-    assert_eq!(count, 1, "expected exactly one LANG in the child's environment");
+    assert_eq!(
+        count, 1,
+        "expected exactly one LANG in the child's environment"
+    );
 }

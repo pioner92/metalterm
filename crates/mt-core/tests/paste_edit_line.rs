@@ -237,7 +237,8 @@ impl Shell {
 }
 
 /// The line every fixture prints, so a failure can name the zsh it ran against.
-const ENV_LINE: &str = "print -r -- \"MT-ENV=zsh=${ZSH_VERSION} widget=${widgets[bracketed-paste]:-builtin}\"\n";
+const ENV_LINE: &str =
+    "print -r -- \"MT-ENV=zsh=${ZSH_VERSION} widget=${widgets[bracketed-paste]:-builtin}\"\n";
 
 fn zdotdir(root: &Path, name: &str, rc: &str) -> PathBuf {
     let dir = root.join(name);

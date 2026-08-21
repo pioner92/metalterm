@@ -168,15 +168,15 @@ impl TerminalView {
             .map_or(true, |source| is_us_input_source_id(&source.to_string()));
         let settings = mt_gpu::settings_store::shared();
         let settings = settings.borrow();
-        let left = mt_core::settings::MacosOptionMode::parse(
-            &settings.get(mt_core::Field::LeftOption),
-        );
-        let right = mt_core::settings::MacosOptionMode::parse(
-            &settings.get(mt_core::Field::RightOption),
-        );
+        let left =
+            mt_core::settings::MacosOptionMode::parse(&settings.get(mt_core::Field::LeftOption));
+        let right =
+            mt_core::settings::MacosOptionMode::parse(&settings.get(mt_core::Field::RightOption));
         let iv = self.ivars();
-        iv.left_option_mode.set(effective_option_mode(left, us_layout));
-        iv.right_option_mode.set(effective_option_mode(right, us_layout));
+        iv.left_option_mode
+            .set(effective_option_mode(left, us_layout));
+        iv.right_option_mode
+            .set(effective_option_mode(right, us_layout));
     }
 
     /// The common case is two cell reads. CoreGraphics is queried only when the user
@@ -207,7 +207,11 @@ impl TerminalView {
     /// Text keys only. Once a composition is open every key belongs to it — including
     /// Return, which commits rather than sending a carriage return — so marked text
     /// overrides the editing-key exclusion.
-    pub(super) fn route_through_input_method(&self, event: &NSEvent, option_mode: EffectiveOptionMode) -> bool {
+    pub(super) fn route_through_input_method(
+        &self,
+        event: &NSEvent,
+        option_mode: EffectiveOptionMode,
+    ) -> bool {
         let composing = !self.ivars().marked_text.borrow().is_empty();
         if !text_input_owns_key(
             composing,
@@ -528,7 +532,10 @@ impl TerminalView {
         let terminal_mods = terminal_modifiers(mods, option_mode, key_code);
         let native_chars;
         let encoded_chars = if mods.option && !terminal_mods.option {
-            native_chars = event.characters().map(|s| s.to_string()).unwrap_or_default();
+            native_chars = event
+                .characters()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
             native_chars.as_str()
         } else {
             chars.as_str()
@@ -642,7 +649,8 @@ impl TerminalView {
         // and doing that with the renderer borrowed is how this file has re-entered itself
         // before.
         let owns_caret = pane_owns_caret(self.is_key_pane(), self.panes_in_window().len());
-        let terminal_focused = owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
+        let terminal_focused =
+            owns_caret && self.window().is_some_and(|window| window.isKeyWindow());
         let rang;
         let opacity;
         let settings_changed;

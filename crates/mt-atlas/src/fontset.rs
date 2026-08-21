@@ -174,11 +174,7 @@ impl FontSet {
     /// falls through [`preferred_chain`](crate::font::preferred_chain) and always comes
     /// back with a usable set, which is what a settings row wants. A grid built from an
     /// uninstalled name is the design face, not a blank screen.
-    pub fn preferred(
-        preferred: Option<&str>,
-        size: f64,
-        scale: f64,
-    ) -> Result<Self, FontError> {
+    pub fn preferred(preferred: Option<&str>, size: f64, scale: f64) -> Result<Self, FontError> {
         Self::from_regular(Font::preferred(preferred, size, scale)?, size, scale)
     }
 
@@ -236,9 +232,9 @@ impl FontSet {
     /// The font behind a [`FontId`]. Panics only on an id this set never issued.
     pub fn font(&self, id: FontId) -> &Font {
         let id = usize::from(id);
-        self.faces.get(id).unwrap_or_else(|| {
-            &self.fallback[id - STYLES]
-        })
+        self.faces
+            .get(id)
+            .unwrap_or_else(|| &self.fallback[id - STYLES])
     }
 
     /// How many fonts this set has opened. Fallback discovery grows it.
@@ -474,10 +470,7 @@ mod tests {
         let mut s = set();
         for style in Style::ALL {
             for c in [' ', 'a', 'M', '~', '0'] {
-                assert!(
-                    s.resolve(c, style).is_some(),
-                    "{c:?} missing in {style:?}"
-                );
+                assert!(s.resolve(c, style).is_some(), "{c:?} missing in {style:?}");
             }
         }
     }
@@ -521,7 +514,9 @@ mod tests {
             return;
         };
         let before = s.len();
-        let b = s.resolve('文', Style::Regular).expect("second CJK character");
+        let b = s
+            .resolve('文', Style::Regular)
+            .expect("second CJK character");
         assert_eq!(a.font, b.font);
         assert_eq!(s.len(), before, "opened a redundant fallback font");
     }

@@ -286,13 +286,7 @@ fn font_size_chord_reads_plus_minus_and_zero() {
     };
     assert_eq!(font_size_chord("=", cmd), Some(FontSizeChord::Grow));
     assert_eq!(
-        font_size_chord(
-            "=",
-            Modifiers {
-                shift: true,
-                ..cmd
-            }
-        ),
+        font_size_chord("=", Modifiers { shift: true, ..cmd }),
         Some(FontSizeChord::Grow),
         "⌘+ arrives as ⌘= with shift set, same base character"
     );
@@ -328,29 +322,36 @@ fn font_size_chord_reads_plus_minus_and_zero() {
 /// the menu bar or to the child instead of running.
 #[test]
 fn every_chord_that_worked_before_this_row_is_still_claimed() {
-    let cmd = Modifiers { command: true, ..Modifiers::default() };
-    let cmd_shift = Modifiers { command: true, shift: true, ..Modifiers::default() };
+    let cmd = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
+    let cmd_shift = Modifiers {
+        command: true,
+        shift: true,
+        ..Modifiers::default()
+    };
     // `(key_code, chars, mods, overlay)` — the shape `performKeyEquivalent:` builds.
     let live: &[(u16, &str, Modifiers, bool)] = &[
-        (0, "k", cmd, false),        // ⌘K   clear screen and scrollback
-        (0, "f", cmd, false),        // ⌘F   find panel
-        (0, "c", cmd, false),        // ⌘C   copy
-        (0, "v", cmd, false),        // ⌘V   paste
-        (0, "d", cmd, false),        // ⌘D   split right
-        (0, "[", cmd, false),        // ⌘[   previous pane
-        (0, "]", cmd, false),        // ⌘]   next pane
-        (0, "[", cmd_shift, false),  // ⌘⇧[  previous tab
-        (0, "]", cmd_shift, false),  // ⌘⇧]  next tab
-        (0, "p", cmd_shift, false),  // ⌘⇧P  command palette
-        (0, "d", cmd_shift, false),  // ⌘⇧D  split (the axis it has)
-        (0, "r", cmd_shift, true),   // ⌘⇧R  reset the settings section on screen
-        (vk::UP, "", cmd, false),    // ⌘↑   previous command block
-        (vk::DOWN, "", cmd, false),  // ⌘↓   next command block
-        (vk::RETURN, "", cmd, false),      // ⌘⏎  fold
+        (0, "k", cmd, false),               // ⌘K   clear screen and scrollback
+        (0, "f", cmd, false),               // ⌘F   find panel
+        (0, "c", cmd, false),               // ⌘C   copy
+        (0, "v", cmd, false),               // ⌘V   paste
+        (0, "d", cmd, false),               // ⌘D   split right
+        (0, "[", cmd, false),               // ⌘[   previous pane
+        (0, "]", cmd, false),               // ⌘]   next pane
+        (0, "[", cmd_shift, false),         // ⌘⇧[  previous tab
+        (0, "]", cmd_shift, false),         // ⌘⇧]  next tab
+        (0, "p", cmd_shift, false),         // ⌘⇧P  command palette
+        (0, "d", cmd_shift, false),         // ⌘⇧D  split (the axis it has)
+        (0, "r", cmd_shift, true),          // ⌘⇧R  reset the settings section on screen
+        (vk::UP, "", cmd, false),           // ⌘↑   previous command block
+        (vk::DOWN, "", cmd, false),         // ⌘↓   next command block
+        (vk::RETURN, "", cmd, false),       // ⌘⏎  fold
         (vk::RETURN, "", cmd_shift, false), // ⌘⇧⏎ maximize pane
-        (vk::LEFT, "", cmd, false),  // ⌘←   Ctrl-A to the shell
-        (vk::RIGHT, "", cmd, false), // ⌘→   Ctrl-E to the shell
-        (vk::DELETE, "", cmd, false), // ⌘⌫  Ctrl-U to the shell
+        (vk::LEFT, "", cmd, false),         // ⌘←   Ctrl-A to the shell
+        (vk::RIGHT, "", cmd, false),        // ⌘→   Ctrl-E to the shell
+        (vk::DELETE, "", cmd, false),       // ⌘⌫  Ctrl-U to the shell
     ];
     for &(key_code, chars, mods, overlay) in live {
         let plain_command = mods.command && !mods.control && !mods.option;
@@ -363,13 +364,26 @@ fn every_chord_that_worked_before_this_row_is_still_claimed() {
     // The three families claimed outside `claims_pane_chord`, each because a modifier
     // other than ⌘ is what makes the chord.
     for key in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN] {
-        let opt_cmd = Modifiers { command: true, option: true, ..Modifiers::default() };
+        let opt_cmd = Modifiers {
+            command: true,
+            option: true,
+            ..Modifiers::default()
+        };
         assert!(focus_direction(key, opt_cmd).is_some(), "⌥⌘ arrow {key}");
     }
-    let ctrl = Modifiers { control: true, ..Modifiers::default() };
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
     assert_eq!(tab_step(vk::TAB, ctrl), Some(1), "⌃⇥");
     assert_eq!(
-        tab_step(vk::TAB, Modifiers { shift: true, ..ctrl }),
+        tab_step(
+            vk::TAB,
+            Modifiers {
+                shift: true,
+                ..ctrl
+            }
+        ),
         Some(-1),
         "⌃⇧⇥"
     );
@@ -387,7 +401,10 @@ fn every_chord_that_worked_before_this_row_is_still_claimed() {
 /// becomes the live path for a chord that has worked from `keyDown:` all along.
 #[test]
 fn the_pane_still_takes_the_font_chords_ahead_of_the_new_menu_items() {
-    let cmd = Modifiers { command: true, ..Modifiers::default() };
+    let cmd = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
     for chord in ["=", "-", "0"] {
         assert!(
             claims_pane_chord(0, cmd, chord, true, false),
@@ -396,7 +413,11 @@ fn the_pane_still_takes_the_font_chords_ahead_of_the_new_menu_items() {
     }
     // `⌘+` is `"="` with shift held: `charactersIgnoringModifiers` reports the base
     // character, which is why `font_size_chord` does not look at shift either.
-    let cmd_shift = Modifiers { command: true, shift: true, ..Modifiers::default() };
+    let cmd_shift = Modifiers {
+        command: true,
+        shift: true,
+        ..Modifiers::default()
+    };
     assert!(claims_pane_chord(0, cmd_shift, "=", true, false), "⌘+");
     // …and shift does not turn the other two into anything.
     assert!(!claims_pane_chord(0, cmd_shift, "-", true, false));
@@ -408,10 +429,17 @@ fn the_pane_still_takes_the_font_chords_ahead_of_the_new_menu_items() {
 /// with a real neighbour — `⌘0` is the font-size reset, one key along from `⌘9`.
 #[test]
 fn the_new_chords_shadow_none_of_the_old_ones() {
-    let cmd = Modifiers { command: true, ..Modifiers::default() };
+    let cmd = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
     for digit in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
         assert!(goto_tab(digit, cmd).is_some(), "⌘{digit} is a tab");
-        assert_eq!(font_size_chord(digit, cmd), None, "⌘{digit} is not the font size");
+        assert_eq!(
+            font_size_chord(digit, cmd),
+            None,
+            "⌘{digit} is not the font size"
+        );
         assert!(
             !claims_pane_chord(0, cmd, digit, true, false),
             "⌘{digit} was not a pane chord before this row and must not become one"
@@ -430,7 +458,12 @@ fn equalize_gives_every_pane_the_same_width() {
     let (total, thickness) = (900.0, 10.0);
     for panes in 2..=5usize {
         let targets = equalize_moves(total, panes, thickness);
-        assert_eq!(targets.len(), panes - 1, "{panes} panes have {} dividers", panes - 1);
+        assert_eq!(
+            targets.len(),
+            panes - 1,
+            "{panes} panes have {} dividers",
+            panes - 1
+        );
         let width = (total - (panes - 1) as f64 * thickness) / panes as f64;
         // The leading edge of pane i is the previous divider plus its thickness.
         let mut edge = 0.0;
@@ -521,9 +554,18 @@ fn a_split_with_no_divider_has_nothing_to_move() {
 fn a_divider_never_travels_past_its_neighbours() {
     let positions = [300.0, 600.0];
     assert_eq!(divider_move(&positions, 0, -1_000.0, 900.0), Some((0, 0.0)));
-    assert_eq!(divider_move(&positions, 0, 1_000.0, 900.0), Some((0, 600.0)));
-    assert_eq!(divider_move(&positions, 1, 1_000.0, 900.0), Some((1, 900.0)));
-    assert_eq!(divider_move(&positions, 1, -1_000.0, 900.0), Some((1, 300.0)));
+    assert_eq!(
+        divider_move(&positions, 0, 1_000.0, 900.0),
+        Some((0, 600.0))
+    );
+    assert_eq!(
+        divider_move(&positions, 1, 1_000.0, 900.0),
+        Some((1, 900.0))
+    );
+    assert_eq!(
+        divider_move(&positions, 1, -1_000.0, 900.0),
+        Some((1, 300.0))
+    );
 }
 
 /// `⌘⇞`/`⌘⇟` are new; `⇧⇞`/`⇧⇟` and `⌘⇱`/`⌘⇲` are not, and the row's rule is that
@@ -531,14 +573,38 @@ fn a_divider_never_travels_past_its_neighbours() {
 /// added by replacing the old one rather than beside it.
 #[test]
 fn both_paging_conventions_scroll_this_terminals_history() {
-    let shift = Modifiers { shift: true, ..Modifiers::default() };
-    let cmd = Modifiers { command: true, ..Modifiers::default() };
-    assert_eq!(scroll_history_key(vk::PAGE_UP, shift), Some(ScrollHistoryKey::PageUp));
-    assert_eq!(scroll_history_key(vk::PAGE_DOWN, shift), Some(ScrollHistoryKey::PageDown));
-    assert_eq!(scroll_history_key(vk::PAGE_UP, cmd), Some(ScrollHistoryKey::PageUp));
-    assert_eq!(scroll_history_key(vk::PAGE_DOWN, cmd), Some(ScrollHistoryKey::PageDown));
-    assert_eq!(scroll_history_key(vk::HOME, cmd), Some(ScrollHistoryKey::Top));
-    assert_eq!(scroll_history_key(vk::END, cmd), Some(ScrollHistoryKey::Bottom));
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let cmd = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        scroll_history_key(vk::PAGE_UP, shift),
+        Some(ScrollHistoryKey::PageUp)
+    );
+    assert_eq!(
+        scroll_history_key(vk::PAGE_DOWN, shift),
+        Some(ScrollHistoryKey::PageDown)
+    );
+    assert_eq!(
+        scroll_history_key(vk::PAGE_UP, cmd),
+        Some(ScrollHistoryKey::PageUp)
+    );
+    assert_eq!(
+        scroll_history_key(vk::PAGE_DOWN, cmd),
+        Some(ScrollHistoryKey::PageDown)
+    );
+    assert_eq!(
+        scroll_history_key(vk::HOME, cmd),
+        Some(ScrollHistoryKey::Top)
+    );
+    assert_eq!(
+        scroll_history_key(vk::END, cmd),
+        Some(ScrollHistoryKey::Bottom)
+    );
 }
 
 /// The combinations neither convention claims. `⇧⌘⇞` is the one the `!=` introduced
@@ -546,13 +612,29 @@ fn both_paging_conventions_scroll_this_terminals_history() {
 /// and it stays the child's.
 #[test]
 fn neither_paging_chord_is_the_two_modifiers_together() {
-    let both = Modifiers { shift: true, command: true, ..Modifiers::default() };
+    let both = Modifiers {
+        shift: true,
+        command: true,
+        ..Modifiers::default()
+    };
     assert_eq!(scroll_history_key(vk::PAGE_UP, both), None);
     assert_eq!(scroll_history_key(vk::PAGE_DOWN, both), None);
-    assert_eq!(scroll_history_key(vk::PAGE_UP, Modifiers::default()), None, "bare ⇞ is the child's");
+    assert_eq!(
+        scroll_history_key(vk::PAGE_UP, Modifiers::default()),
+        None,
+        "bare ⇞ is the child's"
+    );
     for extra in [
-        Modifiers { command: true, control: true, ..Modifiers::default() },
-        Modifiers { command: true, option: true, ..Modifiers::default() },
+        Modifiers {
+            command: true,
+            control: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            command: true,
+            option: true,
+            ..Modifiers::default()
+        },
     ] {
         assert_eq!(scroll_history_key(vk::PAGE_UP, extra), None);
         assert_eq!(scroll_history_key(vk::HOME, extra), None);
@@ -562,29 +644,59 @@ fn neither_paging_chord_is_the_two_modifiers_together() {
 /// `⌘1`…`⌘8` by position, `⌘9` last, and nothing else in the family.
 #[test]
 fn command_and_a_digit_picks_the_tab_by_position() {
-    let cmd = Modifiers { command: true, ..Modifiers::default() };
+    let cmd = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
     for (digit, index) in [("1", 0), ("2", 1), ("5", 4), ("8", 7)] {
         assert_eq!(goto_tab(digit, cmd), Some(TabTarget::Index(index)));
     }
-    assert_eq!(goto_tab("9", cmd), Some(TabTarget::Last), "⌘9 is the last tab");
+    assert_eq!(
+        goto_tab("9", cmd),
+        Some(TabTarget::Last),
+        "⌘9 is the last tab"
+    );
 }
 
 /// The two chords `⌘`-and-a-key already meant. `⌘0` is the font-size reset and must
 /// stay it — this is the shadowing the row exists to prevent, one key over.
 #[test]
 fn the_tab_digits_do_not_reach_for_the_font_reset_or_another_modifier() {
-    let cmd = Modifiers { command: true, ..Modifiers::default() };
+    let cmd = Modifiers {
+        command: true,
+        ..Modifiers::default()
+    };
     assert_eq!(goto_tab("0", cmd), None, "⌘0 resets the font size");
     assert_eq!(goto_tab("=", cmd), None);
     assert_eq!(goto_tab("", cmd), None);
     assert_eq!(goto_tab("12", cmd), None, "one digit, not a string of them");
-    assert_eq!(goto_tab("1", Modifiers::default()), None, "a bare 1 is the child's");
+    assert_eq!(
+        goto_tab("1", Modifiers::default()),
+        None,
+        "a bare 1 is the child's"
+    );
     for extra in [
-        Modifiers { command: true, shift: true, ..Modifiers::default() },
-        Modifiers { command: true, option: true, ..Modifiers::default() },
-        Modifiers { command: true, control: true, ..Modifiers::default() },
+        Modifiers {
+            command: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            command: true,
+            option: true,
+            ..Modifiers::default()
+        },
+        Modifiers {
+            command: true,
+            control: true,
+            ..Modifiers::default()
+        },
     ] {
-        assert_eq!(goto_tab("1", extra), None, "an extra modifier is another chord");
+        assert_eq!(
+            goto_tab("1", extra),
+            None,
+            "an extra modifier is another chord"
+        );
     }
 }
 

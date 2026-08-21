@@ -95,7 +95,14 @@ fn the_gains_reach_the_uniform_block() {
     s.set_gains(0.55, 1.35);
     let theme = mt_core::default_theme();
     for material in Material::ALL {
-        let u = s.uniforms(material, [1240.0, 772.0], 2.0, &theme, ChromeBands::none(), 1.0);
+        let u = s.uniforms(
+            material,
+            [1240.0, 772.0],
+            2.0,
+            &theme,
+            ChromeBands::none(),
+            1.0,
+        );
         assert_eq!(u.gm, 0.55, "{material:?}");
         assert_eq!(u.sh, 1.35, "{material:?}");
         assert_eq!(u.material, material as u32);

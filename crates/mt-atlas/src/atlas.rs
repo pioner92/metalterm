@@ -639,10 +639,11 @@ impl Atlas {
             return index;
         }
 
-        let Some(raster) = self
-            .rasterizer
-            .rasterize(self.face_sets[usize::from(set)].font(font), glyph, key.bucket)
-        else {
+        let Some(raster) = self.rasterizer.rasterize(
+            self.face_sets[usize::from(set)].font(font),
+            glyph,
+            key.bucket,
+        ) else {
             self.map.insert(key, BLANK_INDEX);
             return BLANK_INDEX;
         };

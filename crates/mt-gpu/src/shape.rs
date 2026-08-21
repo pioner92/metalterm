@@ -270,7 +270,11 @@ mod tests {
         for delta in [-2048.0, -26.0, 0.0, 26.0, 2048.0] {
             let anim = shape_anim::slide(delta);
             assert_eq!(shape_anim::kind(anim), shape_anim::SLIDE);
-            assert_eq!(shape_anim::slide_travel(anim), delta, "{delta} did not survive");
+            assert_eq!(
+                shape_anim::slide_travel(anim),
+                delta,
+                "{delta} did not survive"
+            );
         }
     }
 
@@ -281,7 +285,11 @@ mod tests {
         for blur in [0.0, 12.5, 90.0, 180.0, 4096.0] {
             let anim = shape_anim::soft_shadow(blur);
             assert_eq!(shape_anim::kind(anim), shape_anim::SOFT_SHADOW);
-            assert_eq!(shape_anim::soft_shadow_blur(anim), blur, "{blur} did not survive");
+            assert_eq!(
+                shape_anim::soft_shadow_blur(anim),
+                blur,
+                "{blur} did not survive"
+            );
         }
     }
 

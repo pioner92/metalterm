@@ -225,7 +225,14 @@ mod tests {
     fn a_combining_mark_is_drawn_over_its_base() {
         let mut atlas = Atlas::new(FontSet::new(15.0, 2.0).expect("no usable monospace font"));
         let mut out = Vec::new();
-        push_run(&mut atlas, 0, "e\u{0301}", [0.0, 0.0], 0xffff_ffff, &mut out);
+        push_run(
+            &mut atlas,
+            0,
+            "e\u{0301}",
+            [0.0, 0.0],
+            0xffff_ffff,
+            &mut out,
+        );
         assert_eq!(out.len(), 2, "both the letter and the mark should draw");
         assert_eq!(
             out[0].origin[0], out[1].origin[0],
@@ -242,7 +249,14 @@ mod tests {
 
         let plain = push_run(&mut atlas, 0, "e", [0.0, 0.0], 0xffff_ffff, &mut out);
         out.clear();
-        let marked = push_run(&mut atlas, 0, "e\u{0301}", [0.0, 0.0], 0xffff_ffff, &mut out);
+        let marked = push_run(
+            &mut atlas,
+            0,
+            "e\u{0301}",
+            [0.0, 0.0],
+            0xffff_ffff,
+            &mut out,
+        );
 
         assert!((f64::from(plain) - cell).abs() < 0.01);
         assert!(

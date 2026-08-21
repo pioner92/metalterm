@@ -100,6 +100,7 @@ impl Renderer {
             settings_button_hovered: false,
             settings_button_hover_from: crate::renderer::chrome::SETTINGS_BUTTON_INK_ALPHA,
             settings_button_hover_start: None,
+            settings_update_available: false,
             link_chars: Vec::new(),
             link_scan: Vec::new(),
             allowed: detect::Allowed::none(),
@@ -522,9 +523,7 @@ impl Renderer {
                 // it. A settings file naming a palette this build does not have should
                 // fall back to the shipped default, not to whichever card happens to be
                 // top-left.
-                self.set_theme(
-                    mt_core::theme::by_key(key).unwrap_or_else(mt_core::default_theme),
-                );
+                self.set_theme(mt_core::theme::by_key(key).unwrap_or_else(mt_core::default_theme));
             }
             // The material's two knobs. Both are set together: clamping one against
             // a stale copy of the other is how a slider drag silently resets its
@@ -902,5 +901,4 @@ impl Renderer {
         self.resize_session(win, false, true);
         self.sync_scroll_to_view();
     }
-
 }

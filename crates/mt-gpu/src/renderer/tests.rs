@@ -18,7 +18,11 @@ fn the_submitted_executable_is_the_command_word_alone() {
         ("   ", None),
         ("DEBUG=1", None),
     ] {
-        assert_eq!(submitted_executable(command), executable, "parsing: {command:?}");
+        assert_eq!(
+            submitted_executable(command),
+            executable,
+            "parsing: {command:?}"
+        );
     }
 }
 
@@ -104,12 +108,19 @@ fn ime_preedit_is_a_reversible_visual_overlay() {
 
     renderer.set_preedit("かな", 1.0);
     renderer.rebuild_overlay_layer(1.0);
-    assert!(renderer.top.glyphs.len() > baseline, "preedit drew no visible glyphs");
+    assert!(
+        renderer.top.glyphs.len() > baseline,
+        "preedit drew no visible glyphs"
+    );
     assert!(!renderer.preedit.is_empty());
 
     renderer.set_preedit("", 2.0);
     renderer.rebuild_overlay_layer(2.0);
-    assert_eq!(renderer.top.glyphs.len(), baseline, "clearing preedit left stale glyphs");
+    assert_eq!(
+        renderer.top.glyphs.len(),
+        baseline,
+        "clearing preedit left stale glyphs"
+    );
 }
 
 /// Every stop `UI scale` offers has to move the terminal's chrome.
@@ -230,13 +241,13 @@ fn submitting_a_command_reclaims_the_dock_before_the_child_starts() {
     }
     renderer.session = Some(session);
     renderer.sync_chrome();
-    assert!(renderer.layout.chrome.dock, "the setup never reserved the dock");
+    assert!(
+        renderer.layout.chrome.dock,
+        "the setup never reserved the dock"
+    );
     let reserved_rows = renderer.layout.rows;
 
-    fn pump_until(
-        renderer: &mut Renderer,
-        mut done: impl FnMut(&mut Renderer) -> bool,
-    ) -> bool {
+    fn pump_until(renderer: &mut Renderer, mut done: impl FnMut(&mut Renderer) -> bool) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while std::time::Instant::now() < deadline {
             renderer.poll_session(0.0);
@@ -277,7 +288,10 @@ fn submitting_a_command_reclaims_the_dock_before_the_child_starts() {
             .is_some_and(|session| !dock_command(session).0.is_empty())
     }));
     assert!(renderer.send_input(b"\r", 0.0, false));
-    assert!(renderer.layout.chrome.dock, "an ordinary command released the dock");
+    assert!(
+        renderer.layout.chrome.dock,
+        "an ordinary command released the dock"
+    );
     assert_eq!(renderer.layout.rows, reserved_rows);
 
     let mut saw_output = false;
@@ -288,7 +302,10 @@ fn submitting_a_command_reclaims_the_dock_before_the_child_starts() {
         }),
         "the setup command never ran"
     );
-    assert!(renderer.layout.chrome.dock, "plain output released the dock");
+    assert!(
+        renderer.layout.chrome.dock,
+        "plain output released the dock"
+    );
     assert_eq!(renderer.layout.rows, reserved_rows);
 
     // First launch of an unknown raw-input program: nothing is predicted at Return —
@@ -303,7 +320,10 @@ fn submitting_a_command_reclaims_the_dock_before_the_child_starts() {
         "a raw-input program never released the dock reactively"
     );
     assert!(renderer.layout.rows > reserved_rows);
-    assert!(agent_is_learned("mt_fake_agent"), "the confirmed name was not learned");
+    assert!(
+        agent_is_learned("mt_fake_agent"),
+        "the confirmed name was not learned"
+    );
 
     // Interrupt it: the band returns at the prompt, and the name survives — this
     // handoff was confirmed, not refuted.
@@ -343,21 +363,26 @@ fn submitting_a_command_reclaims_the_dock_before_the_child_starts() {
     learn_agent("mt_fake_tool");
     type_command(&mut renderer, "mt_fake_tool");
     assert!(renderer.send_input(b"\r", 0.0, false));
-    assert!(!renderer.layout.chrome.dock, "a learned name was not predicted");
+    assert!(
+        !renderer.layout.chrome.dock,
+        "a learned name was not predicted"
+    );
     assert!(
         pump_until(&mut renderer, |r| r.dock_is_input() && r.layout.chrome.dock),
         "the dock never returned after the mispredicted command"
     );
     assert_eq!(renderer.layout.rows, reserved_rows);
-    assert!(!agent_is_learned("mt_fake_tool"), "a refuted prediction stayed learned");
+    assert!(
+        !agent_is_learned("mt_fake_tool"),
+        "a refuted prediction stayed learned"
+    );
 }
 
 /// DECSET 1049 is the signal, and it is the only one that retires the padding.
 #[test]
 fn entering_the_alternate_screen_is_what_retires_the_padding() {
-    let a = mt_atlas::Atlas::new(
-        mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"),
-    );
+    let a =
+        mt_atlas::Atlas::new(mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"));
     // dock_owns_input now takes &Session, so the term needs a real Session around it;
     // advanced directly rather than through the pty for the same reason every other
     // OSC-injection test in this file is: deterministic, no dependency on the shell.
@@ -425,9 +450,8 @@ fn entering_the_alternate_screen_is_what_retires_the_padding() {
 /// is to fail on a *later* edit that re-keys padding onto the dock flag.
 #[test]
 fn ordinary_output_stands_the_dock_down_but_not_the_padding() {
-    let a = mt_atlas::Atlas::new(
-        mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"),
-    );
+    let a =
+        mt_atlas::Atlas::new(mt_atlas::FontSet::new(15.0, 2.0).expect("no usable monospace font"));
     let Ok(running) = mt_core::Session::spawn(WinSize {
         cols: 80,
         rows: 24,
@@ -861,7 +885,10 @@ fn a_dead_session_keeps_its_buffer_and_gains_a_footer() {
     renderer.cursor_source_ready = true;
     renderer.sync_exit_footer(0.0);
 
-    assert!(renderer.exit_footer.is_some(), "no footer for a dead session");
+    assert!(
+        renderer.exit_footer.is_some(),
+        "no footer for a dead session"
+    );
     assert!(
         renderer.chrome_wanted().dock,
         "the footer's band was handed back to the grid, so it would overdraw rows"
@@ -897,7 +924,10 @@ fn a_dead_session_keeps_its_buffer_and_gains_a_footer() {
     });
     renderer.chrome_dirty = false;
     renderer.sync_exit_footer(0.0);
-    let rebuilt = renderer.exit_footer.as_ref().expect("the footer was dropped");
+    let rebuilt = renderer
+        .exit_footer
+        .as_ref()
+        .expect("the footer was dropped");
     assert_eq!(
         rebuilt.failure, "7",
         "the footer did not pick the exit code up when waitpid finally answered"
@@ -1046,7 +1076,10 @@ fn a_program_echoing_a_keystroke_gets_the_keypress_entrance() {
         expected_to = col - 1;
     }
     let run = renderer.typed_run.expect("the run was dropped mid-word");
-    assert_eq!(run.to, expected_to, "the newest key must always be in the run");
+    assert_eq!(
+        run.to, expected_to,
+        "the newest key must always be in the run"
+    );
     assert_eq!(
         usize::from(run.to - run.from) + 1,
         MAX_LIVE_KEYPRESS,
@@ -1090,13 +1123,18 @@ fn caret_ghosts_are_measured_in_the_surface_the_caret_is_on() {
         face_set: 0,
     };
     renderer.dock_geometry = Some(geometry);
-    assert!(renderer.dock_is_input(), "the dock must own input for this test");
+    assert!(
+        renderer.dock_is_input(),
+        "the dock must own input for this test"
+    );
     assert!(
         geometry.text_x > renderer.layout.pad_x + 100.0,
         "the two spaces have to differ for the test to mean anything"
     );
 
-    renderer.cursor.set_variant(variants::CursorMotion::Smear, 1.0);
+    renderer
+        .cursor
+        .set_variant(variants::CursorMotion::Smear, 1.0);
     let dt = 1.0 / 60.0;
     let mut now = 0.0;
     for i in 0..12 {
@@ -1376,9 +1414,8 @@ fn the_dock_caret_arrives_in_the_same_frame_as_the_glyph() {
         eprintln!("no shell; skipping");
         return;
     };
-    let report = |text: &str| {
-        format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes()
-    };
+    let report =
+        |text: &str| format!("\x1b]7784;buf;{};{text}\x07", text.chars().count()).into_bytes();
     session.term_mut().advance(b"\x1b]133;A\x07", 0);
     session.term_mut().advance(&report("ec"), 0);
     renderer.session = Some(session);
@@ -1389,7 +1426,10 @@ fn the_dock_caret_arrives_in_the_same_frame_as_the_glyph() {
     renderer.motion_enabled = true;
 
     renderer.prepare_frame_unpaced(0.016, 0.016);
-    assert!(renderer.dock_is_input(), "the dock must own input for this test");
+    assert!(
+        renderer.dock_is_input(),
+        "the dock must own input for this test"
+    );
     let settled = renderer.cursor.position()[0];
     assert!(settled > 0.0, "the caret never reached the typed text");
 
@@ -1428,7 +1468,10 @@ fn the_feed_lift_is_not_a_displacement() {
     renderer.scroll.note_feed(3.0, 1.0, false);
     // `apply_scroll` is what pushes the animator's offset into the row shift.
     renderer.apply_scroll(1.0);
-    assert_ne!(renderer.scroll_shift, 0.0, "the lift never reached the rows");
+    assert_ne!(
+        renderer.scroll_shift, 0.0,
+        "the lift never reached the rows"
+    );
     assert!(
         (renderer.content_origin() - before).abs() < 1e-9,
         "arming a lift moved the content origin by {}",
@@ -1446,16 +1489,15 @@ fn the_feed_lift_is_not_a_displacement() {
     }
 }
 
-
-#[path = "tests/feed.rs"]
-mod feed;
 #[path = "tests/animation.rs"]
 mod animation;
-#[path = "tests/rows.rs"]
-mod rows;
-#[path = "tests/regrid.rs"]
-mod regrid;
-#[path = "tests/settings.rs"]
-mod settings;
+#[path = "tests/feed.rs"]
+mod feed;
 #[path = "tests/interaction.rs"]
 mod interaction;
+#[path = "tests/regrid.rs"]
+mod regrid;
+#[path = "tests/rows.rs"]
+mod rows;
+#[path = "tests/settings.rs"]
+mod settings;

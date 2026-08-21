@@ -16,7 +16,13 @@ impl Palette {
     /// iterated from the first line and the other skipped to the first *visible* one,
     /// from the same starting `y`, so the highlight sat a whole scroll-distance away
     /// from the pointer. Anything that needs to know where a line is asks here.
-    pub(super) fn line_box(&self, index: usize, list_top: f64, list_bottom: f64, scale: f64) -> Option<Rect> {
+    pub(super) fn line_box(
+        &self,
+        index: usize,
+        list_top: f64,
+        list_bottom: f64,
+        scale: f64,
+    ) -> Option<Rect> {
         let line = *self.lines.get(index)?;
         let height = match line {
             Line::Header(_) => HEADER_H_PT,
@@ -29,7 +35,12 @@ impl Palette {
         if y + height <= list_top || y + height > list_bottom {
             return None;
         }
-        Some(Rect { x: 0.0, y, w: 0.0, h: height })
+        Some(Rect {
+            x: 0.0,
+            y,
+            w: 0.0,
+            h: height,
+        })
     }
 
     /// The line under `point`, if the pointer is over one.
@@ -44,7 +55,12 @@ impl Palette {
 
     /// Moves the hover. Returns whether anything changed, so a pointer sliding inside one
     /// row does not rebuild the panel's geometry on every event it delivers.
-    pub(in crate::overlay) fn hover(&mut self, point: Option<[f64; 2]>, panel: Rect, scale: f64) -> bool {
+    pub(in crate::overlay) fn hover(
+        &mut self,
+        point: Option<[f64; 2]>,
+        panel: Rect,
+        scale: f64,
+    ) -> bool {
         self.pointer = point;
         let line = point
             .and_then(|point| self.line_at(point, panel, scale))
@@ -103,7 +119,14 @@ impl Palette {
 
     // ---- drawing (§7) -------------------------------------------------------
 
-    pub(in crate::overlay) fn draw(&self, kit: &mut Kit, panel: Rect, opacity: f64, now: f64, time_ms: u32) {
+    pub(in crate::overlay) fn draw(
+        &self,
+        kit: &mut Kit,
+        panel: Rect,
+        opacity: f64,
+        now: f64,
+        time_ms: u32,
+    ) {
         let scale = kit.metrics().scale;
         // The palette is always behind `scrim` (mod.rs), so its shadow needs the
         // stronger of the two alphas to still separate it from an already-dark backdrop.
@@ -112,14 +135,7 @@ impl Palette {
         self.draw_list(kit, panel, opacity, now, time_ms, scale);
     }
 
-    fn draw_query(
-        &self,
-        kit: &mut Kit,
-        panel: Rect,
-        opacity: f64,
-        time_ms: u32,
-        scale: f64,
-    ) {
+    fn draw_query(&self, kit: &mut Kit, panel: Rect, opacity: f64, time_ms: u32, scale: f64) {
         let left = panel.x + QUERY_PAD_X_PT * scale;
         let (baseline, line_h) = kit.text_metrics(QUERY_PT, WEIGHT_REGULAR);
         let baseline_y = panel.y + (QUERY_H_PT * scale - line_h) / 2.0 + baseline;
@@ -241,7 +257,12 @@ impl Palette {
             && let Some(box_) = self.line_box(hovered, list_top, list_bottom, scale)
         {
             kit.row_in(
-                Rect { x: left, y: box_.y, w: width, h: box_.h },
+                Rect {
+                    x: left,
+                    y: box_.y,
+                    w: width,
+                    h: box_.h,
+                },
                 ROW_RADIUS_PT * scale,
                 RowStyle::Hover,
             );
@@ -253,8 +274,7 @@ impl Palette {
             };
             match self.lines[index] {
                 Line::Header(group) => {
-                    let (baseline, _) =
-                        kit.text_metrics(controls::EYEBROW_PT, WEIGHT_MEDIUM);
+                    let (baseline, _) = kit.text_metrics(controls::EYEBROW_PT, WEIGHT_MEDIUM);
                     controls::eyebrow(
                         kit,
                         group.label(),
@@ -293,7 +313,11 @@ impl Palette {
         // the palette is how bindings are learned (§8).
         let mut budget = width - 2.0 * ROW_PAD_X_PT * scale;
         let confirming = matches!(self.confirm, Some((index, _)) if index == ranked.command);
-        let right_label = if confirming { Some("press again") } else { command.binding };
+        let right_label = if confirming {
+            Some("press again")
+        } else {
+            command.binding
+        };
         if let Some(label) = right_label {
             let w = kit.text_width(label, COUNTER_PT, WEIGHT_REGULAR);
             // §6.3: a destructive command renders its binding column in `error`.
@@ -322,7 +346,8 @@ impl Palette {
             budget -= w + 9.0 * scale;
         }
 
-        let cells = &self.cells[ranked.cells.0 as usize..(ranked.cells.0 + ranked.cells.1) as usize];
+        let cells =
+            &self.cells[ranked.cells.0 as usize..(ranked.cells.0 + ranked.cells.1) as usize];
         let cell_w = kit.body_width("0");
         // §5.1: the same `matchRun` buffer search, completion and fuzzy find call, so
         // consecutive matched cells merge into one run rather than into a row of chips.
@@ -347,7 +372,14 @@ impl Palette {
         };
         let accent = controls::ink(kit, Role::Accent, 1.0, opacity);
         draw_matched(
-            kit, &command.title, cells, [text_x, baseline_y], cell_w, accent, plain, budget,
+            kit,
+            &command.title,
+            cells,
+            [text_x, baseline_y],
+            cell_w,
+            accent,
+            plain,
+            budget,
         );
     }
 }

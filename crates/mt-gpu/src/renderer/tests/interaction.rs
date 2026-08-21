@@ -9,7 +9,10 @@ fn a_visible_match_does_not_move_the_view() {
     // Live row 0 on line 900, the view scrolled back to 800, twenty-four rows.
     assert_eq!(reveal_offset(800, 800, 900, 24), None);
     assert_eq!(reveal_offset(823, 800, 900, 24), None);
-    assert!(reveal_offset(824, 800, 900, 24).is_some(), "the row below the view");
+    assert!(
+        reveal_offset(824, 800, 900, 24).is_some(),
+        "the row below the view"
+    );
     // A zero-row viewport has nowhere to reveal anything.
     assert_eq!(reveal_offset(10, 800, 900, 0), None);
 }
@@ -23,27 +26,77 @@ fn a_match_becomes_one_run_per_row_it_covers() {
     let mut runs = Vec::new();
 
     // Wholly inside one row.
-    push_match_runs(Match { line: 105, col: 3, len: 4 }, 100, 24, 80, &mut runs);
+    push_match_runs(
+        Match {
+            line: 105,
+            col: 3,
+            len: 4,
+        },
+        100,
+        24,
+        80,
+        &mut runs,
+    );
     assert_eq!(runs, vec![(5, 3, 4)]);
 
     // Across a wrap: the tail of one row and the head of the next.
     runs.clear();
-    push_match_runs(Match { line: 105, col: 78, len: 5 }, 100, 24, 80, &mut runs);
+    push_match_runs(
+        Match {
+            line: 105,
+            col: 78,
+            len: 5,
+        },
+        100,
+        24,
+        80,
+        &mut runs,
+    );
     assert_eq!(runs, vec![(5, 78, 2), (6, 0, 3)]);
 
     // Half off the top edge: the visible half survives, as the selection band does.
     runs.clear();
-    push_match_runs(Match { line: 99, col: 78, len: 5 }, 100, 24, 80, &mut runs);
+    push_match_runs(
+        Match {
+            line: 99,
+            col: 78,
+            len: 5,
+        },
+        100,
+        24,
+        80,
+        &mut runs,
+    );
     assert_eq!(runs, vec![(0, 0, 3)]);
 
     // And a match nowhere near the view draws nothing at all.
     runs.clear();
-    push_match_runs(Match { line: 40, col: 0, len: 6 }, 100, 24, 80, &mut runs);
+    push_match_runs(
+        Match {
+            line: 40,
+            col: 0,
+            len: 6,
+        },
+        100,
+        24,
+        80,
+        &mut runs,
+    );
     assert!(runs.is_empty());
 
     // A run that reaches the bottom edge keeps only the rows that exist.
     runs.clear();
-    push_match_runs(Match { line: 123, col: 76, len: 8 }, 100, 24, 80, &mut runs);
+    push_match_runs(
+        Match {
+            line: 123,
+            col: 76,
+            len: 8,
+        },
+        100,
+        24,
+        80,
+        &mut runs,
+    );
     assert_eq!(runs, vec![(23, 76, 4)]);
 }
 
@@ -129,7 +182,6 @@ fn the_pacer_window_follows_the_chosen_variant() {
     // §9: Duration 0 is every row off, so there is nothing to stay awake for.
     assert_eq!(with(variants::Keypress::Heat, 0.0), 0.0);
     assert_eq!(with(variants::Keypress::Off, 1.0), 0.0);
-
 }
 
 /// The caret belongs to a cell. Scrolled back, it must travel down with its line
@@ -211,7 +263,12 @@ fn cursor_blink_state_is_read_by_the_renderer() {
     // And the reverse: a program asking for blink must win over a user setting of
     // solid, not just happen to agree with a `true` default.
     renderer.cursor_blink = false;
-    renderer.session.as_mut().unwrap().term_mut().advance(b"\x1b[1 q", 0);
+    renderer
+        .session
+        .as_mut()
+        .unwrap()
+        .term_mut()
+        .advance(b"\x1b[1 q", 0);
     assert!(
         renderer.resolved_cursor_blink(),
         "the program's DECSCUSR must override the user's own solid setting"
@@ -239,15 +296,15 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
         return;
     };
     const URL: &str = "https://example.dev/x";
-    session.term_mut().advance(b"see https://example.dev/x here", 0);
+    session
+        .term_mut()
+        .advance(b"see https://example.dev/x here", 0);
     renderer.session = Some(session);
     renderer.rebuild_grid();
 
     let underlined = |r: &Renderer| -> Vec<u16> {
         (0..r.layout.cols)
-            .filter(|&col| {
-                r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
-            })
+            .filter(|&col| r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0)
             .collect()
     };
     let span: Vec<u16> = (4..4 + URL.len() as u16).collect();
@@ -266,7 +323,11 @@ fn a_link_is_underlined_only_while_the_pointer_is_on_it() {
         renderer.set_link_hover(Some((6, 0)), 0.0),
         "the pointer is on the URL, so the cursor has to be told"
     );
-    assert_eq!(underlined(&renderer), span, "the hover marked the wrong cells");
+    assert_eq!(
+        underlined(&renderer),
+        span,
+        "the hover marked the wrong cells"
+    );
     assert_eq!(
         renderer.flag_rows.span(),
         Some((0, 0)),
@@ -324,9 +385,10 @@ fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
         return;
     };
     const URL: &str = "https://example.dev/ticket/42";
-    session
-        .term_mut()
-        .advance(b"see \x1b]8;;https://example.dev/ticket/42\x07click here\x1b]8;;\x07 ok", 0);
+    session.term_mut().advance(
+        b"see \x1b]8;;https://example.dev/ticket/42\x07click here\x1b]8;;\x07 ok",
+        0,
+    );
     renderer.session = Some(session);
     renderer.rebuild_grid();
 
@@ -350,9 +412,7 @@ fn an_osc_8_hyperlink_is_clickable_though_its_text_is_not_a_url() {
     // And the hover underlines exactly the linked run — no scan, the model knew.
     let underlined = |r: &Renderer| -> Vec<u16> {
         (0..r.layout.cols)
-            .filter(|&col| {
-                r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0
-            })
+            .filter(|&col| r.cells[usize::from(col)].flags & crate::grid::flags::UNDERLINE != 0)
             .collect()
     };
     assert!(renderer.set_link_hover(Some((6, 0)), 0.0));
@@ -401,8 +461,9 @@ fn a_concealed_run_draws_no_glyph_but_keeps_its_text() {
     assert_ne!(glyph(9), mt_atlas::BLANK_INDEX, "SGR 28 reopened the run");
 
     let session = renderer.session.as_ref().expect("no session");
-    let text: String =
-        (3..9).filter_map(|col| session.cell(col, 0).map(|c| c.ch)).collect();
+    let text: String = (3..9)
+        .filter_map(|col| session.cell(col, 0).map(|c| c.ch))
+        .collect();
     assert_eq!(text, "secret", "the model dropped what was concealed");
 }
 
@@ -469,10 +530,19 @@ fn a_blinking_run_draws_on_a_clock_and_costs_nothing_without_one() {
     let blinking = |r: &Renderer, col: usize| r.cells[col].flags & crate::grid::flags::BLINK != 0;
     assert!(!blinking(&renderer, 0), "`o` is not blinking");
     for col in 3..8 {
-        assert!(blinking(&renderer, col), "column {col} of the run is not marked");
+        assert!(
+            blinking(&renderer, col),
+            "column {col} of the run is not marked"
+        );
     }
-    assert!(!blinking(&renderer, 8), "SGR 25 left the rest of the row blinking");
-    assert!(renderer.flag_rows.any_blink(), "no row was counted as blinking");
+    assert!(
+        !blinking(&renderer, 8),
+        "SGR 25 left the rest of the row blinking"
+    );
+    assert!(
+        renderer.flag_rows.any_blink(),
+        "no row was counted as blinking"
+    );
 
     // The waveform, through the uniform the shader multiplies by. Both phases are
     // reachable inside one period, so this cannot pass by the value never moving.
@@ -549,9 +619,7 @@ fn a_session_started_in_a_directory_opens_there() {
     // window width, and the join is what puts it back together.
     let screen = |session: &mt_core::Session| {
         (0..session.rows())
-            .flat_map(|row| {
-                (0..session.cols()).map(move |col| (col, row))
-            })
+            .flat_map(|row| (0..session.cols()).map(move |col| (col, row)))
             .map(|(col, row)| session.cell(col, row).map_or(' ', |cell| cell.ch))
             .collect::<String>()
     };

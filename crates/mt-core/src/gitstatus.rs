@@ -105,7 +105,11 @@ impl GitStatusWatcher {
                 let _ = status_tx.send(status);
             }
         });
-        Self { cwd_tx, status_rx, last_cwd: None }
+        Self {
+            cwd_tx,
+            status_rx,
+            last_cwd: None,
+        }
     }
 
     /// Tells the background thread which directory to watch. A no-op when the directory
@@ -180,8 +184,14 @@ mod tests {
                     1 .M N... 100644 100644 100644 ccc ddd src/main.rs\n\
                     1 MM N... 100644 100644 100644 eee fff src/mod.rs\n";
         let status = parse_porcelain_v2(out);
-        assert_eq!(status.added, 2, "src/lib.rs and src/mod.rs have a staged half");
-        assert_eq!(status.modified, 2, "src/main.rs and src/mod.rs have an unstaged half");
+        assert_eq!(
+            status.added, 2,
+            "src/lib.rs and src/mod.rs have a staged half"
+        );
+        assert_eq!(
+            status.modified, 2,
+            "src/main.rs and src/mod.rs have an unstaged half"
+        );
     }
 
     #[test]
@@ -259,7 +269,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("mt-gitstatus-{unique}-{:?}", std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "mt-gitstatus-{unique}-{:?}",
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -273,7 +286,8 @@ mod tests {
     #[test]
     fn renamed_entries_use_the_type_2_prefix_and_still_count_as_staged() {
         // "2 <XY> <sub> ... <path>\t<origPath>" — renames are always a staged change.
-        let out = "# branch.head main\n2 R. N... 100644 100644 100644 aaa bbb R100 new.rs\told.rs\n";
+        let out =
+            "# branch.head main\n2 R. N... 100644 100644 100644 aaa bbb R100 new.rs\told.rs\n";
         assert_eq!(parse_porcelain_v2(out).added, 1);
     }
 

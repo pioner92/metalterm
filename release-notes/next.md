@@ -1,7 +1,7 @@
 ## What's new
 
 - Added ⌘A to select all terminal output, ⌘E to search the selection, and ⌘J to jump back to it.
-- Added a Settings button to the terminal header for quick access to the Settings screen.
+- Added update indicators and an Update action in Settings when an installation is available.
 
 ## Changed
 

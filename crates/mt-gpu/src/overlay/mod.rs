@@ -551,7 +551,11 @@ mod tests {
         overlay.toggle(Kind::Palette);
         while overlay.advance(1.0 / 120.0) {}
         overlay.toggle(Kind::Find);
-        assert_eq!(overlay.kind(), Kind::Palette, "the first one is still fading");
+        assert_eq!(
+            overlay.kind(),
+            Kind::Palette,
+            "the first one is still fading"
+        );
         for _ in 0..64 {
             overlay.advance(1.0 / 120.0);
         }

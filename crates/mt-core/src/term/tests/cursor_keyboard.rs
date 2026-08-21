@@ -14,7 +14,11 @@ fn origin_mode_addresses_rows_from_the_top_margin() {
     feed(&mut t, "\x1b[3;5r"); // region rows 3..5 (1-based) = index 2..=4
     feed(&mut t, "\x1b[?6h");
     feed(&mut t, "\x1b[1;1HX");
-    assert_eq!(line(&t, 2), "X", "row 1 under DECOM is the region's first row");
+    assert_eq!(
+        line(&t, 2),
+        "X",
+        "row 1 under DECOM is the region's first row"
+    );
     feed(&mut t, "\x1b[2;1HY");
     assert_eq!(line(&t, 3), "Y");
     // VPA addresses through the same origin. It moves the row alone, so the
@@ -31,7 +35,11 @@ fn origin_mode_confines_the_cursor_to_the_region() {
     let mut t = term(10, 6);
     feed(&mut t, "\x1b[3;5r\x1b[?6h");
     feed(&mut t, "\x1b[99;1H");
-    assert_eq!(t.cursor(), (0, 4), "CUP past the region stops at its bottom");
+    assert_eq!(
+        t.cursor(),
+        (0, 4),
+        "CUP past the region stops at its bottom"
+    );
     feed(&mut t, "\x1b[99B");
     assert_eq!(t.cursor(), (0, 4), "CUD cannot fall out of the region");
     feed(&mut t, "\x1b[99A");
@@ -75,9 +83,17 @@ fn cnl_and_cpl_move_like_cuu_and_cud_at_the_margins() {
         "with DECOM off CPL sails past the top margin, as CUU does"
     );
     feed(&mut t, "\x1b[?6h\x1b[99E");
-    assert_eq!(t.cursor(), (0, 4), "under DECOM CNL stops at the region's bottom");
+    assert_eq!(
+        t.cursor(),
+        (0, 4),
+        "under DECOM CNL stops at the region's bottom"
+    );
     feed(&mut t, "\x1b[99F");
-    assert_eq!(t.cursor(), (0, 2), "under DECOM CPL stops at the region's top");
+    assert_eq!(
+        t.cursor(),
+        (0, 2),
+        "under DECOM CPL stops at the region's top"
+    );
 }
 
 /// R4c-01's arity rule covers the new pair: a surplus parameter makes it a
@@ -108,9 +124,17 @@ fn addressing_is_absolute_again_once_origin_mode_is_off() {
 fn decstbm_homes_to_the_page_without_origin_mode_and_to_the_region_with_it() {
     let mut t = term(10, 6);
     feed(&mut t, "\x1b[4;6H\x1b[3;5r");
-    assert_eq!(t.cursor(), (0, 0), "without DECOM home is the page's top-left");
+    assert_eq!(
+        t.cursor(),
+        (0, 0),
+        "without DECOM home is the page's top-left"
+    );
     feed(&mut t, "\x1b[?6h\x1b[4;6H\x1b[2;4r");
-    assert_eq!(t.cursor(), (0, 1), "under DECOM home is the region's top-left");
+    assert_eq!(
+        t.cursor(),
+        (0, 1),
+        "under DECOM home is the region's top-left"
+    );
 }
 
 /// Switching the mode either way homes the cursor: the coordinates it was sitting
@@ -236,7 +260,11 @@ fn private_1048_saves_and_restores_the_cursor_without_switching_screens() {
 fn private_1049_restores_the_cursor_it_switched_away_from() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[3;7H\x1b[?1049h");
-    assert_eq!(t.cursor(), (0, 0), "the alternate screen starts at its home");
+    assert_eq!(
+        t.cursor(),
+        (0, 0),
+        "the alternate screen starts at its home"
+    );
     feed(&mut t, "\x1b[5;5H\x1b[?1049l");
     assert_eq!(t.cursor(), (6, 2), "1049 must put the cursor back");
 }
@@ -397,7 +425,11 @@ fn a_kitty_set_replaces_unions_and_clears_by_mode() {
     feed(&mut t, "\x1b[=17;1u");
     assert_eq!(t.state.keyboard_protocol().kitty_flags(), 17);
     feed(&mut t, "\x1b[=1u");
-    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 1, "bare = replaces");
+    assert_eq!(
+        t.state.keyboard_protocol().kitty_flags(),
+        1,
+        "bare = replaces"
+    );
     // 2 = set the named bits, 3 = clear them.
     feed(&mut t, "\x1b[=16;2u");
     assert_eq!(t.state.keyboard_protocol().kitty_flags(), 17);
@@ -463,7 +495,11 @@ fn kitty_flags_this_terminal_cannot_honour_are_refused() {
         kitty::SUPPORTED,
         "a program asking for all five is told which two it got"
     );
-    assert_eq!(kitty::SUPPORTED, 17, "1 | 16 — see the constant for each omission");
+    assert_eq!(
+        kitty::SUPPORTED,
+        17,
+        "1 | 16 — see the constant for each omission"
+    );
     feed(&mut t, "\x1b[=6;2u");
     assert_eq!(
         t.state.keyboard_protocol().kitty_flags(),
@@ -509,7 +545,11 @@ fn a_reset_clears_the_keyboard_protocol_and_a_soft_reset_keeps_the_stack() {
         "DECSTR does clear modifyOtherKeys, as wezterm's soft reset does"
     );
     feed(&mut t, "\x1b[>4;2m\x1bc");
-    assert_eq!(t.state.keyboard_protocol().kitty_flags(), 0, "RIS clears all");
+    assert_eq!(
+        t.state.keyboard_protocol().kitty_flags(),
+        0,
+        "RIS clears all"
+    );
     assert_eq!(t.state.keyboard_protocol().modify_other_keys(), 0);
 }
 
@@ -561,7 +601,10 @@ fn modify_other_keys_records_the_level_the_program_asked_for() {
 #[test]
 fn the_keyboard_protocol_sequences_never_reach_the_screen() {
     let mut t = term(20, 5);
-    feed(&mut t, "\x1b[31mab\x1b[?u\x1b[>1u\x1b[<u\x1b[=9;2u\x1b[>4;2mcd");
+    feed(
+        &mut t,
+        "\x1b[31mab\x1b[?u\x1b[>1u\x1b[<u\x1b[=9;2u\x1b[>4;2mcd",
+    );
     assert_eq!(line(&t, 0), "abcd");
     assert_eq!(t.cursor(), (4, 0));
     assert_eq!(

@@ -163,7 +163,10 @@ fn main() {
     expect(
         "⌘2 selects the second tab",
         claimed && is_selected(&one, &two),
-        format!("claimed={claimed}, second selected={}", is_selected(&one, &two)),
+        format!(
+            "claimed={claimed}, second selected={}",
+            is_selected(&one, &two)
+        ),
     );
 
     // 1. The folder reaches the tab. Both windows, because only the *key* pane writes a

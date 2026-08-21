@@ -149,21 +149,27 @@ impl Trio {
         );
         // The equaliser, and only this one — see the module comment.
         wez.advance_bytes(b"\x1b[?7h");
-        (Self {
-            mt: Term::new(cols, rows),
-            rio: Crosswords::new(
-                RioSize { cols: cols as usize, rows: rows as usize },
-                CursorShape::Block,
-                VoidListener,
-                WindowId::from(0u64),
-                0,
-                DEFAULT_SCROLLBACK_LIMIT,
-            ),
-            rio_parser: Processor::default(),
-            wez,
-            cols,
-            rows,
-        }, replies)
+        (
+            Self {
+                mt: Term::new(cols, rows),
+                rio: Crosswords::new(
+                    RioSize {
+                        cols: cols as usize,
+                        rows: rows as usize,
+                    },
+                    CursorShape::Block,
+                    VoidListener,
+                    WindowId::from(0u64),
+                    0,
+                    DEFAULT_SCROLLBACK_LIMIT,
+                ),
+                rio_parser: Processor::default(),
+                wez,
+                cols,
+                rows,
+            },
+            replies,
+        )
     }
 
     /// One operation: the same bytes into all three, in the same order as every other call.
@@ -176,7 +182,10 @@ impl Trio {
     /// The other operation, and the one that cannot be a byte.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.mt.resize(cols, rows);
-        self.rio.resize::<RioSize>(RioSize { cols: cols as usize, rows: rows as usize });
+        self.rio.resize::<RioSize>(RioSize {
+            cols: cols as usize,
+            rows: rows as usize,
+        });
         self.wez.resize(TerminalSize {
             rows: rows as usize,
             cols: cols as usize,
@@ -197,7 +206,9 @@ impl Trio {
     pub fn rio_rows(&self) -> Vec<Row> {
         (0..self.rows)
             .map(|r| {
-                (0..self.cols).map(|c| rio_cell(&self.rio, c as usize, i32::from(r))).collect()
+                (0..self.cols)
+                    .map(|c| rio_cell(&self.rio, c as usize, i32::from(r)))
+                    .collect()
             })
             .collect()
     }
@@ -273,7 +284,9 @@ impl Trio {
         let wez: Vec<String> = {
             let cols_u = cols as usize;
             let screen = self.wez.screen_mut();
-            let count = screen.scrollback_rows().saturating_sub(screen.physical_rows);
+            let count = screen
+                .scrollback_rows()
+                .saturating_sub(screen.physical_rows);
             (0..count)
                 .map(|phys| {
                     let line = screen.line_mut(phys);
@@ -293,7 +306,10 @@ impl Trio {
 
     pub fn cursors(&mut self) -> ((u16, u16), (u16, u16), (u16, u16)) {
         let m = self.mt.cursor();
-        let r = (self.rio.grid.cursor.pos.col.0 as u16, self.rio.grid.cursor.pos.row.0 as u16);
+        let r = (
+            self.rio.grid.cursor.pos.col.0 as u16,
+            self.rio.grid.cursor.pos.row.0 as u16,
+        );
         let w = {
             let c = self.wez.cursor_pos();
             (c.x as u16, c.y as u16)
@@ -346,7 +362,11 @@ pub fn ink(rows: &[Row]) -> Vec<(usize, usize, String)> {
 /// The same, flattened to the characters alone — what survives an operation that is allowed to
 /// move things but not to destroy them.
 pub fn text_of(rows: &[Row]) -> String {
-    rows.iter().flat_map(|r| r.iter()).filter(|c| *c != " ").cloned().collect()
+    rows.iter()
+        .flat_map(|r| r.iter())
+        .filter(|c| *c != " ")
+        .cloned()
+        .collect()
 }
 
 // ------------------------------------------------------------ the written corpus (Pass 5) ---
@@ -376,7 +396,10 @@ pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0x1234_5678))
+        Self(
+            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(0x1234_5678),
+        )
     }
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -401,8 +424,12 @@ pub fn sweep_ops(seed: u64, len: usize) -> Vec<Op> {
             0 => Op::Bytes(b"\r\n".to_vec()),
             1 => Op::Bytes(format!("\x1b[{}m", rng.below(38)).into_bytes()),
             2 => Op::Bytes(
-                format!("\x1b[{};{}H", rng.below(SWEEP_ROWS as usize) + 1, rng.below(SWEEP_COLS as usize) + 1)
-                    .into_bytes(),
+                format!(
+                    "\x1b[{};{}H",
+                    rng.below(SWEEP_ROWS as usize) + 1,
+                    rng.below(SWEEP_COLS as usize) + 1
+                )
+                .into_bytes(),
             ),
             3 => Op::Bytes(b"\x1b[K".to_vec()),
             4 => Op::Bytes(vec![b'a' + (rng.below(26) as u8)]),
@@ -443,7 +470,11 @@ pub fn sweep_ops(seed: u64, len: usize) -> Vec<Op> {
                 (rng.below(SWEEP_COLS as usize - 3) + 4) as u16,
                 (rng.below(SWEEP_ROWS as usize - 1) + 2) as u16,
             ),
-            11 => Op::Bytes(if rng.below(2) == 0 { b"\x1b[?1049h".to_vec() } else { b"\x1b[?1049l".to_vec() }),
+            11 => Op::Bytes(if rng.below(2) == 0 {
+                b"\x1b[?1049h".to_vec()
+            } else {
+                b"\x1b[?1049l".to_vec()
+            }),
             12 => Op::Bytes(match rng.below(3) {
                 0 => b"\t".to_vec(),
                 1 => b"\x1bH".to_vec(),
@@ -463,5 +494,8 @@ pub fn sweep_ops(seed: u64, len: usize) -> Vec<Op> {
 /// **A separate knob on purpose**: this corpus is a different alphabet, and sharing the name
 /// would let a number taken over one be read as a number over the other.
 pub fn sweep_seeds() -> u64 {
-    std::env::var("MT_SWEEP_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200)
+    std::env::var("MT_SWEEP_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
 }

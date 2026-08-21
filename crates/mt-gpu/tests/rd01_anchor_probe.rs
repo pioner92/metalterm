@@ -77,8 +77,18 @@ fn report(session: &Session, rows: u16, label: &str) {
 #[test]
 #[ignore = "spawns the real `claude`; probe, not an assertion"]
 fn rd01_the_bottom_stop_after_a_resize_under_a_real_ink_app() {
-    let before = WinSize { cols: 100, rows: 40, width_px: 1000, height_px: 800 };
-    let after = WinSize { cols: 90, rows: 30, width_px: 900, height_px: 600 };
+    let before = WinSize {
+        cols: 100,
+        rows: 40,
+        width_px: 1000,
+        height_px: 800,
+    };
+    let after = WinSize {
+        cols: 90,
+        rows: 30,
+        width_px: 900,
+        height_px: 600,
+    };
 
     let Ok(mut session) = Session::spawn(before) else {
         eprintln!("no shell; skipping");
@@ -105,7 +115,10 @@ fn rd01_the_bottom_stop_after_a_resize_under_a_real_ink_app() {
     let (_, blank, _) = anchor_gap(&session, after.rows);
     let reached = session.set_view_lines(blank.max(1));
     pump_for(&mut session, 0.3, epoch);
-    println!("one-pixel scroll -> set_view_lines({}) reached {reached}", blank.max(1));
+    println!(
+        "one-pixel scroll -> set_view_lines({}) reached {reached}",
+        blank.max(1)
+    );
     report(&session, after.rows, "after a 1px scroll");
 
     session.set_view_lines(0);

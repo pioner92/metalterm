@@ -164,8 +164,7 @@ fn a_newline_from_a_user_precmd_does_not_separate_the_prompt_mark_from_its_chevr
     TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = None);
 
     let mut now_ms = 0u32;
-    let mut pump_until = |session: &mut crate::Session,
-                          done: &dyn Fn(&crate::Session) -> bool| {
+    let mut pump_until = |session: &mut crate::Session, done: &dyn Fn(&crate::Session) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             now_ms = now_ms.wrapping_add(5);
@@ -179,9 +178,10 @@ fn a_newline_from_a_user_precmd_does_not_separate_the_prompt_mark_from_its_chevr
     };
     pump_until(&mut session, &|session| {
         session.edit_line().is_some()
-            && session.command_blocks().next_back().is_some_and(|block| {
-                block.input_start.is_some() && block.exit_code.is_none()
-            })
+            && session
+                .command_blocks()
+                .next_back()
+                .is_some_and(|block| block.input_start.is_some() && block.exit_code.is_none())
     });
 
     for (command, status) in [(b"false\r".as_slice(), 1), (b"true\r".as_slice(), 0)] {
@@ -192,9 +192,10 @@ fn a_newline_from_a_user_precmd_does_not_separate_the_prompt_mark_from_its_chevr
                 .command_blocks()
                 .find(|block| block.id == running)
                 .is_some_and(|block| block.exit_code == Some(status))
-                && session.command_blocks().next_back().is_some_and(|block| {
-                    block.id != running && block.input_start.is_some()
-                })
+                && session
+                    .command_blocks()
+                    .next_back()
+                    .is_some_and(|block| block.id != running && block.input_start.is_some())
                 && session.edit_line().is_some()
         });
     }
@@ -203,7 +204,11 @@ fn a_newline_from_a_user_precmd_does_not_separate_the_prompt_mark_from_its_chevr
         .command_blocks()
         .filter(|block| block.exit_code.is_some())
         .collect();
-    assert_eq!(completed.len(), 2, "expected the false and true command blocks");
+    assert_eq!(
+        completed.len(),
+        2,
+        "expected the false and true command blocks"
+    );
     for block in completed {
         let row = session
             .viewport_row(block.prompt_start.line)
@@ -268,7 +273,11 @@ fn a_zsh_session_gets_the_users_config_and_none_of_their_prompt() {
     .unwrap();
     // A variable exported from `.zshenv` has to arrive too — it is a different startup
     // phase, read from a different wrapper file.
-    fs::write(home.join(".zshenv"), "export MT_PROBE_ENV=probe-env-value\n").unwrap();
+    fs::write(
+        home.join(".zshenv"),
+        "export MT_PROBE_ENV=probe-env-value\n",
+    )
+    .unwrap();
 
     TEST_USER_ZDOTDIR.with(|dir| *dir.borrow_mut() = Some(home.clone()));
     let pty = Pty::spawn(size()).expect("could not spawn zsh");
@@ -386,9 +395,14 @@ fn every_zsh_startup_phase_is_mirrored_to_the_users_own_file() {
             wrapper.trim_end().ends_with("unset METALTERM_PHASE_DIR"),
             "{phase} wrapper leaks its scratch variable:\n{wrapper}"
         );
-        let restored = wrapper.find("ZDOTDIR=${METALTERM_ZDOTDIR:-$ZDOTDIR}").unwrap();
+        let restored = wrapper
+            .find("ZDOTDIR=${METALTERM_ZDOTDIR:-$ZDOTDIR}")
+            .unwrap();
         assert!(
-            restored > wrapper.find(&format!("source \"$METALTERM_PHASE_DIR/{phase}\"")).unwrap(),
+            restored
+                > wrapper
+                    .find(&format!("source \"$METALTERM_PHASE_DIR/{phase}\""))
+                    .unwrap(),
             "{phase} wrapper restores ZDOTDIR before sourcing:\n{wrapper}"
         );
     }
@@ -538,8 +552,8 @@ fn spawn_in_starts_the_child_in_the_directory_it_was_given() {
     // `getcwd` answers with the resolved path.
     let want = fs::canonicalize(&dir).unwrap();
     let want = want.to_str().unwrap().to_string();
-    let pty = Pty::spawn_in(size(), default_theme(), Some(dir.as_path()))
-        .expect("could not spawn a pty");
+    let pty =
+        Pty::spawn_in(size(), default_theme(), Some(dir.as_path())).expect("could not spawn a pty");
     pty.write(b"/bin/pwd\n").unwrap();
     let out = read_until(&pty, &want, Duration::from_secs(10));
     assert!(
@@ -613,9 +627,9 @@ fn a_program_that_execs_and_exits_at_once_is_still_a_successful_spawn() {
     drop(pty);
 }
 
-#[path = "tests/terminfo.rs"]
-mod terminfo;
-#[path = "tests/shell_protocol.rs"]
-mod shell_protocol;
 #[path = "tests/fd_env.rs"]
 mod fd_env;
+#[path = "tests/shell_protocol.rs"]
+mod shell_protocol;
+#[path = "tests/terminfo.rs"]
+mod terminfo;

@@ -86,9 +86,7 @@ fn main() -> ExitCode {
         "release" => cut_release(),
         "appcast" => appcast(),
         _ => {
-            eprintln!(
-                "usage: cargo xtask <bundle|run|release|appcast|gate|stress> [--release]"
-            );
+            eprintln!("usage: cargo xtask <bundle|run|release|appcast|gate|stress> [--release]");
             eprintln!("       cargo xtask stress --combined [--mb N] [--seconds N]");
             eprintln!("       cargo xtask gate --list");
             return ExitCode::FAILURE;
@@ -149,8 +147,11 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
         BundleKind::Universal => make_universal_binary(&executables, &bundled_exe)?,
     }
     let build = build_stamp(&root);
-    fs::write(app.join("Contents/Info.plist"), info_plist(&build, &build_number(&root)))
-        .map_err(|e| format!("writing Info.plist: {e}"))?;
+    fs::write(
+        app.join("Contents/Info.plist"),
+        info_plist(&build, &build_number(&root)),
+    )
+    .map_err(|e| format!("writing Info.plist: {e}"))?;
 
     // A metallib contains GPU code, not CPU instructions. Both target builds invoke the
     // same host `xcrun metal`, so one target's copy is the resource for the whole bundle.
@@ -331,7 +332,11 @@ fn nested_code(app: &Path) -> Vec<PathBuf> {
     if !version.is_dir() {
         return Vec::new();
     }
-    vec![version.join("Updater.app"), version.join("Autoupdate"), version]
+    vec![
+        version.join("Updater.app"),
+        version.join("Autoupdate"),
+        version,
+    ]
 }
 
 /// Signs the bundle: with a Developer ID when one is named, ad-hoc otherwise.
@@ -384,11 +389,18 @@ fn sign(app: &Path, root: &Path) -> Result<(), String> {
             .status()
             .map_err(|e| format!("codesign: {e}"))?;
         if !status.success() {
-            return Err(format!("codesign {} failed with {status}", target.display()));
+            return Err(format!(
+                "codesign {} failed with {status}",
+                target.display()
+            ));
         }
     }
 
-    let runtime = if harden { "hardened runtime on" } else { "hardened runtime off" };
+    let runtime = if harden {
+        "hardened runtime on"
+    } else {
+        "hardened runtime off"
+    };
     if identity.is_empty() {
         println!(
             "xtask: ad-hoc signed, {runtime} — runs here only. \
@@ -489,12 +501,18 @@ fn cut_release() -> Result<(), String> {
     submit(&archive, &profile)?;
     // Staple the bundle, not the archive: the ticket has to travel inside what the user
     // opens. The archive is rebuilt from the stapled bundle at the end.
-    run("xcrun", &["stapler".as_ref(), "staple".as_ref(), app.as_os_str()])?;
+    run(
+        "xcrun",
+        &["stapler".as_ref(), "staple".as_ref(), app.as_os_str()],
+    )?;
 
     let dmg = make_dmg(&app)?;
     sign_file(&dmg, &identity)?;
     submit(&dmg, &profile)?;
-    run("xcrun", &["stapler".as_ref(), "staple".as_ref(), dmg.as_os_str()])?;
+    run(
+        "xcrun",
+        &["stapler".as_ref(), "staple".as_ref(), dmg.as_os_str()],
+    )?;
 
     archive_bundle(&app, &archive)?;
 
@@ -513,17 +531,31 @@ fn cut_release() -> Result<(), String> {
 /// mistake.
 fn archive_bundle(app: &Path, archive: &Path) -> Result<(), String> {
     let _ = fs::remove_file(archive);
-    run("ditto", &[
-        "-c".as_ref(), "-k".as_ref(), "--sequesterRsrc".as_ref(), "--keepParent".as_ref(),
-        app.as_os_str(), archive.as_os_str(),
-    ])
+    run(
+        "ditto",
+        &[
+            "-c".as_ref(),
+            "-k".as_ref(),
+            "--sequesterRsrc".as_ref(),
+            "--keepParent".as_ref(),
+            app.as_os_str(),
+            archive.as_os_str(),
+        ],
+    )
 }
 
 fn submit(what: &Path, profile: &str) -> Result<(), String> {
-    run("xcrun", &[
-        "notarytool".as_ref(), "submit".as_ref(), what.as_os_str(),
-        "--keychain-profile".as_ref(), profile.as_ref(), "--wait".as_ref(),
-    ])
+    run(
+        "xcrun",
+        &[
+            "notarytool".as_ref(),
+            "submit".as_ref(),
+            what.as_os_str(),
+            "--keychain-profile".as_ref(),
+            profile.as_ref(),
+            "--wait".as_ref(),
+        ],
+    )
 }
 
 /// A compressed disk image holding the app and a symlink to `/Applications`, which is the
@@ -545,19 +577,35 @@ fn make_dmg(app: &Path) -> Result<PathBuf, String> {
 
     // `ditto` rather than a recursive copy: the signature is sealed over the bundle
     // including its extended attributes, and a copy that drops them is a broken signature.
-    run("ditto", &[app.as_os_str(), staging.join(format!("{APP_NAME}.app")).as_os_str()])?;
+    run(
+        "ditto",
+        &[
+            app.as_os_str(),
+            staging.join(format!("{APP_NAME}.app")).as_os_str(),
+        ],
+    )?;
     std::os::unix::fs::symlink("/Applications", staging.join("Applications"))
         .map_err(|e| format!("linking /Applications into the image: {e}"))?;
 
     let dmg = dist.join(format!("{APP_NAME}-{}.dmg", env!("CARGO_PKG_VERSION")));
     let _ = fs::remove_file(&dmg);
-    run("hdiutil", &[
-        "create".as_ref(), "-volname".as_ref(), APP_NAME.as_ref(),
-        "-srcfolder".as_ref(), staging.as_os_str(),
-        "-ov".as_ref(), "-fs".as_ref(), "HFS+".as_ref(),
-        "-format".as_ref(), "UDZO".as_ref(), "-quiet".as_ref(),
-        dmg.as_os_str(),
-    ])?;
+    run(
+        "hdiutil",
+        &[
+            "create".as_ref(),
+            "-volname".as_ref(),
+            APP_NAME.as_ref(),
+            "-srcfolder".as_ref(),
+            staging.as_os_str(),
+            "-ov".as_ref(),
+            "-fs".as_ref(),
+            "HFS+".as_ref(),
+            "-format".as_ref(),
+            "UDZO".as_ref(),
+            "-quiet".as_ref(),
+            dmg.as_os_str(),
+        ],
+    )?;
     let _ = fs::remove_dir_all(&staging);
     Ok(dmg)
 }
@@ -567,10 +615,16 @@ fn make_dmg(app: &Path) -> Result<PathBuf, String> {
 /// timestamp, because Gatekeeper assesses the image the user double-clicks, not only the
 /// app inside it.
 fn sign_file(file: &Path, identity: &str) -> Result<(), String> {
-    run("codesign", &[
-        "--force".as_ref(), "--sign".as_ref(), identity.as_ref(), "--timestamp".as_ref(),
-        file.as_os_str(),
-    ])
+    run(
+        "codesign",
+        &[
+            "--force".as_ref(),
+            "--sign".as_ref(),
+            identity.as_ref(),
+            "--timestamp".as_ref(),
+            file.as_os_str(),
+        ],
+    )
 }
 
 /// Where Sparkle will fetch the dmg from. One prefix for every entry generated in a run,
@@ -602,10 +656,12 @@ const PUBLIC_DOWNLOAD_URL_BASE: &str =
 /// here, never passed as an argument, and never written anywhere.
 fn appcast() -> Result<(), String> {
     if SPARKLE_PUBLIC_KEY.is_empty() {
-        return Err("SPARKLE_PUBLIC_KEY in xtask is empty, so the shipped app has no way to \
+        return Err(
+            "SPARKLE_PUBLIC_KEY in xtask is empty, so the shipped app has no way to \
                     check what this would sign. Run assets/sparkle-tools/generate_keys, put \
                     the public key in that constant, and cut a release with it"
-            .into());
+                .into(),
+        );
     }
     let archives = std::env::var("MT_APPCAST_DIR").map_err(|_| {
         "appcast needs MT_APPCAST_DIR — the checkout of metalterm-site that holds \
@@ -623,12 +679,18 @@ fn appcast() -> Result<(), String> {
         .join("dist")
         .join(format!("{APP_NAME}-{}.dmg", env!("CARGO_PKG_VERSION")));
     if !dmg.is_file() {
-        return Err(format!("no {} — run `cargo xtask release` first", dmg.display()));
+        return Err(format!(
+            "no {} — run `cargo xtask release` first",
+            dmg.display()
+        ));
     }
     // A feed entry pointing at an unstapled dmg is an update that fails to open on the
     // machine it lands on. Cheaper to catch here than in a tester's bug report.
-    run("xcrun", &["stapler".as_ref(), "validate".as_ref(), dmg.as_os_str()])
-        .map_err(|e| format!("the dmg carries no notarization ticket: {e}"))?;
+    run(
+        "xcrun",
+        &["stapler".as_ref(), "validate".as_ref(), dmg.as_os_str()],
+    )
+    .map_err(|e| format!("the dmg carries no notarization ticket: {e}"))?;
     reject_dirty_build(&root)?;
 
     require_ignored(&archives, "old_updates/")?;
@@ -647,12 +709,17 @@ fn appcast() -> Result<(), String> {
             tool.display()
         ));
     }
-    run(tool.to_string_lossy().as_ref(), &[
-        "--download-url-prefix".as_ref(), SPARKLE_DOWNLOAD_URL_PREFIX.as_ref(),
-        "--embed-release-notes".as_ref(),
-        "--link".as_ref(), "https://metalterm.dev".as_ref(),
-        archives.as_os_str(),
-    ])?;
+    run(
+        tool.to_string_lossy().as_ref(),
+        &[
+            "--download-url-prefix".as_ref(),
+            SPARKLE_DOWNLOAD_URL_PREFIX.as_ref(),
+            "--embed-release-notes".as_ref(),
+            "--link".as_ref(),
+            "https://metalterm.dev".as_ref(),
+            archives.as_os_str(),
+        ],
+    )?;
 
     // Copy the dmg somewhere it can be uploaded from, then take it back out of the site
     // checkout. "Do not commit the dmg" printed as advice is a step someone forgets on the
@@ -666,8 +733,14 @@ fn appcast() -> Result<(), String> {
     update_site_download(&archives, &ready)?;
 
     println!("xtask: appcast updated in {}", archives.display());
-    println!("  1. upload {} to the `downloads` release on metalterm-site", ready.display());
-    println!("  2. create the public `v{}` release with the same dmg", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  1. upload {} to the `downloads` release on metalterm-site",
+        ready.display()
+    );
+    println!(
+        "  2. create the public `v{}` release with the same dmg",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("  3. commit appcast.xml and index.html — the dmg is no longer in the checkout");
     Ok(())
 }
@@ -687,8 +760,14 @@ fn update_site_download(archives: &Path, dmg: &Path) -> Result<(), String> {
     if !page.is_file() {
         return Ok(());
     }
-    let name = dmg.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let bytes = fs::metadata(dmg).map_err(|e| format!("sizing the dmg: {e}"))?.len();
+    let name = dmg
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let bytes = fs::metadata(dmg)
+        .map_err(|e| format!("sizing the dmg: {e}"))?
+        .len();
     let facts = format!("{name} · {:.1} MB", bytes as f64 / (1024.0 * 1024.0));
 
     let html = fs::read_to_string(&page).map_err(|e| format!("reading {}: {e}", page.display()))?;
@@ -780,7 +859,9 @@ fn replace_between(
 /// build in the feed is worse than an absent one: entries are permanent, and this one would
 /// point at a dmg that never gets uploaded.
 fn reject_dirty_build(root: &Path) -> Result<(), String> {
-    let plist = root.join("dist").join(format!("{APP_NAME}.app/Contents/Info.plist"));
+    let plist = root
+        .join("dist")
+        .join(format!("{APP_NAME}.app/Contents/Info.plist"));
     let out = Command::new("plutil")
         .args(["-extract", "MTBuildCommit", "raw", "-o", "-"])
         .arg(&plist)
@@ -896,15 +977,24 @@ fn assess_quarantined(what: &Path, kind: &str) -> Result<(), String> {
     let copy = what.with_file_name(format!("quarantine-check-{name}"));
     let is_dir = what.is_dir();
     let clear = |p: &Path| {
-        let _ = if is_dir { fs::remove_dir_all(p) } else { fs::remove_file(p) };
+        let _ = if is_dir {
+            fs::remove_dir_all(p)
+        } else {
+            fs::remove_file(p)
+        };
     };
     clear(&copy);
 
     run("ditto", &[what.as_os_str(), copy.as_os_str()])?;
-    run("xattr", &[
-        "-w".as_ref(), "com.apple.quarantine".as_ref(), "0081;00000000;xtask;".as_ref(),
-        copy.as_os_str(),
-    ])?;
+    run(
+        "xattr",
+        &[
+            "-w".as_ref(),
+            "com.apple.quarantine".as_ref(),
+            "0081;00000000;xtask;".as_ref(),
+            copy.as_os_str(),
+        ],
+    )?;
 
     let mut args: Vec<&std::ffi::OsStr> =
         vec!["-a".as_ref(), "-vvv".as_ref(), "-t".as_ref(), kind.as_ref()];
@@ -996,7 +1086,9 @@ fn find_metallib(build_root: &Path, profile: &str) -> Result<PathBuf, String> {
     let build_dir = build_root.join(profile).join("build");
     let mut found: Option<(PathBuf, std::time::SystemTime)> = None;
 
-    for entry in fs::read_dir(&build_dir).map_err(|e| format!("reading {}: {e}", build_dir.display()))? {
+    for entry in
+        fs::read_dir(&build_dir).map_err(|e| format!("reading {}: {e}", build_dir.display()))?
+    {
         let Ok(entry) = entry else { continue };
         if !entry.file_name().to_string_lossy().starts_with("mt-gpu-") {
             continue;
@@ -1053,7 +1145,9 @@ fn embed_sparkle(root: &Path, app: &Path) -> Result<(), String> {
 /// Compile the iconset into the bundle. Hard-errors like the metallib copy does: a
 /// bundle that quietly falls back to the generic Dock icon is worse than a failed build.
 fn build_icon(root: &Path, resources: &Path) -> Result<(), String> {
-    let iconset = root.join("assets/icon").join(format!("{ICON_NAME}.iconset"));
+    let iconset = root
+        .join("assets/icon")
+        .join(format!("{ICON_NAME}.iconset"));
     if !iconset.is_dir() {
         return Err(format!("no iconset at {}", iconset.display()));
     }
@@ -1081,15 +1175,20 @@ fn launch(app: &Path) -> Result<(), String> {
     cmd.arg("-W");
     // `open` starts the app from launchd, which does not inherit this shell's
     // environment, so the bring-up variables have to be forwarded explicitly.
-    for key in ["MT_RUN_SECONDS", "MT_FORCE_ACTIVE", "MT_CLEAR", "MT_FONT_SIZE", "MT_INPUT", "MT_CURSOR", "MT_THEME"] {
+    for key in [
+        "MT_RUN_SECONDS",
+        "MT_FORCE_ACTIVE",
+        "MT_CLEAR",
+        "MT_FONT_SIZE",
+        "MT_INPUT",
+        "MT_CURSOR",
+        "MT_THEME",
+    ] {
         if let Ok(value) = env::var(key) {
             cmd.arg("--env").arg(format!("{key}={value}"));
         }
     }
-    let status = cmd
-        .arg(app)
-        .status()
-        .map_err(|e| format!("open: {e}"))?;
+    let status = cmd.arg(app).status().map_err(|e| format!("open: {e}"))?;
     if status.success() {
         Ok(())
     } else {
@@ -1194,9 +1293,8 @@ mod tests {
         let page = Path::new("index.html");
 
         // The first run migrates the button from the legacy Sparkle container.
-        let plain = format!(
-            "<a href=\"{SPARKLE_DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" download>x</a>"
-        );
+        let plain =
+            format!("<a href=\"{SPARKLE_DOWNLOAD_URL_PREFIX}Metalterm-0.1.0.dmg\" download>x</a>");
         let out = rewrite_download_link(&plain, "0.1.2", "Metalterm-0.1.2.dmg", page)
             .expect("plain form");
         assert!(
@@ -1211,7 +1309,10 @@ mod tests {
         );
         let out = rewrite_download_link(&escaped, "0.1.2", "Metalterm-0.1.2.dmg", page)
             .expect("escaped form");
-        assert!(out.contains("Metalterm-0.1.2.dmg"), "the escaped href was not rewritten: {out}");
+        assert!(
+            out.contains("Metalterm-0.1.2.dmg"),
+            "the escaped href was not rewritten: {out}"
+        );
         assert!(!out.contains("0.1.1"), "the old version survived: {out}");
         assert!(
             out.contains("dmg\\\" download"),
@@ -1273,8 +1374,14 @@ mod tests {
     #[test]
     fn a_library_stamped_above_the_floor_is_refused() {
         let error = check(26, 0).expect_err("macOS 26 shaders under a 14.0 floor must be refused");
-        assert!(error.contains("26.0"), "the error must name the stamp: {error}");
-        assert!(error.contains(MACOS_MIN), "the error must name the floor: {error}");
+        assert!(
+            error.contains("26.0"),
+            "the error must name the stamp: {error}"
+        );
+        assert!(
+            error.contains(MACOS_MIN),
+            "the error must name the floor: {error}"
+        );
     }
 
     /// The fix's own output, and the two neighbours that bracket it.
@@ -1301,7 +1408,10 @@ mod tests {
     fn a_library_for_another_platform_is_refused() {
         let error = check_platform(12, 0, 0x2)
             .expect_err("an iOS library must be refused however low its version reads");
-        assert!(error.contains("not macOS"), "the error must say why: {error}");
+        assert!(
+            error.contains("not macOS"),
+            "the error must say why: {error}"
+        );
         check_platform(17, 0, 0x7).expect_err("a simulator library is not shippable either");
     }
 
@@ -1335,15 +1445,36 @@ mod tests {
         )));
         assert!(out.contains("<span id=\"dlFacts\">Metalterm-0.2.0.dmg · 3.1 MB</span>"));
         assert!(!out.contains("0.1.0"), "the old version survived somewhere");
-        assert!(out.contains("id=\"downloadCta\" download>x</a>"), "the tag was damaged");
+        assert!(
+            out.contains("id=\"downloadCta\" download>x</a>"),
+            "the tag was damaged"
+        );
     }
 
     /// A redesign that drops a marker must stop the release, not leave a stale page.
     #[test]
     fn a_missing_marker_is_an_error_rather_than_a_silent_skip() {
         let page = Path::new("index.html");
-        assert!(replace_between("<p>no markers here</p>", "<span id=\"dlFacts\">", "</span>", "x", page).is_err());
-        assert!(replace_between("<span id=\"dlFacts\">unclosed", "<span id=\"dlFacts\">", "</span>", "x", page).is_err());
+        assert!(
+            replace_between(
+                "<p>no markers here</p>",
+                "<span id=\"dlFacts\">",
+                "</span>",
+                "x",
+                page
+            )
+            .is_err()
+        );
+        assert!(
+            replace_between(
+                "<span id=\"dlFacts\">unclosed",
+                "<span id=\"dlFacts\">",
+                "</span>",
+                "x",
+                page
+            )
+            .is_err()
+        );
     }
 }
 
@@ -1372,9 +1503,12 @@ fn stress() -> Result<(), String> {
             .unwrap_or(default)
     };
     for a in &args {
-        if a.starts_with("--") && !["--combined", "--mb", "--seconds", "--release"].contains(&a.as_str())
+        if a.starts_with("--")
+            && !["--combined", "--mb", "--seconds", "--release"].contains(&a.as_str())
         {
-            return Err(format!("unknown flag `{a}`; try --combined [--mb N] [--seconds N]"));
+            return Err(format!(
+                "unknown flag `{a}`; try --combined [--mb N] [--seconds N]"
+            ));
         }
     }
     // `--combined` is the documented spelling and the default behaviour: the corpora are

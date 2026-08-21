@@ -12,14 +12,22 @@ fn insert_mode_shifts_the_rest_of_the_line_right() {
     let mut t = term(10, 3);
     feed(&mut t, "abcd\r\x1b[4hXY");
     assert_eq!(line(&t, 0), "XYabcd");
-    assert_eq!(t.cursor(), (2, 0), "the cursor still advances by what it wrote");
+    assert_eq!(
+        t.cursor(),
+        (2, 0),
+        "the cursor still advances by what it wrote"
+    );
 }
 
 #[test]
 fn replace_mode_is_the_default_and_rmir_returns_to_it() {
     let mut t = term(10, 3);
     feed(&mut t, "abcd\rX");
-    assert_eq!(line(&t, 0), "Xbcd", "output must overwrite until IRM is set");
+    assert_eq!(
+        line(&t, 0),
+        "Xbcd",
+        "output must overwrite until IRM is set"
+    );
     feed(&mut t, "\x1b[4h\r\x1b[4lZ");
     assert_eq!(line(&t, 0), "Zbcd", "CSI 4 l must go back to overwriting");
 }
@@ -31,7 +39,11 @@ fn insert_mode_opens_two_columns_for_a_wide_character() {
     feed(&mut t, "abcd\r\x1b[4h中");
     assert_eq!(t.cell(0, 0).unwrap().ch, '中');
     assert!(t.cell(1, 0).unwrap().is_wide_trail());
-    assert_eq!(t.cell(2, 0).unwrap().ch, 'a', "the tail moved one column, not two");
+    assert_eq!(
+        t.cell(2, 0).unwrap().ch,
+        'a',
+        "the tail moved one column, not two"
+    );
 }
 
 /// The insert happens inside the row: what runs off the right edge is dropped, not
@@ -41,7 +53,11 @@ fn insert_mode_pushes_the_tail_off_the_right_edge() {
     let mut t = term(5, 3);
     feed(&mut t, "abcde\r\x1b[4hX");
     assert_eq!(line(&t, 0), "Xabcd");
-    assert_eq!(line(&t, 1), "", "insert mode must not spill onto the next row");
+    assert_eq!(
+        line(&t, 1),
+        "",
+        "insert mode must not spill onto the next row"
+    );
 }
 
 // --- LNM (CSI 20 h / CSI 20 l) ---
@@ -71,10 +87,16 @@ fn a_bare_line_feed_stays_in_its_column_by_default() {
 fn ansi_decrqm_reports_insert_mode() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[4h\x1b[4$p");
-    assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[4;1$y");
+    assert_eq!(
+        String::from_utf8(t.state.reply.clone()).unwrap(),
+        "\x1b[4;1$y"
+    );
     t.state.reply.clear();
     feed(&mut t, "\x1b[4l\x1b[4$p");
-    assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[4;2$y");
+    assert_eq!(
+        String::from_utf8(t.state.reply.clone()).unwrap(),
+        "\x1b[4;2$y"
+    );
 }
 
 /// SRM (12) is not implemented, and an unimplemented ANSI mode still has to answer
@@ -83,7 +105,10 @@ fn ansi_decrqm_reports_insert_mode() {
 fn ansi_decrqm_reports_a_mode_we_do_not_implement_as_zero() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[12$p");
-    assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[12;0$y");
+    assert_eq!(
+        String::from_utf8(t.state.reply.clone()).unwrap(),
+        "\x1b[12;0$y"
+    );
 }
 
 // --- focus reporting (?1004) ---
@@ -132,7 +157,10 @@ fn the_colour_scheme_query_answers_what_the_shell_last_set() {
     t.state.reply.clear();
     t.state.set_color_scheme(false);
     feed(&mut t, "\x1b[?996n");
-    assert_eq!(t.state.reply, b"\x1b[?997;2n", "light once the shell set light");
+    assert_eq!(
+        t.state.reply, b"\x1b[?997;2n",
+        "light once the shell set light"
+    );
 }
 
 /// The unsolicited half has `focus_report`'s shape: bytes owed on a theme flip,
@@ -217,7 +245,10 @@ fn decrqm_reports_grapheme_clustering_as_set_and_settable() {
     );
     t.state.reply.clear();
     feed(&mut t, "\x1b[?2027h\x1b[?2027$p");
-    assert_eq!(String::from_utf8(t.state.reply.clone()).unwrap(), "\x1b[?2027;1$y");
+    assert_eq!(
+        String::from_utf8(t.state.reply.clone()).unwrap(),
+        "\x1b[?2027;1$y"
+    );
 }
 
 /// And the mode **does** what it reports, which is the half a status byte cannot show:
@@ -271,25 +302,47 @@ fn none_of_this_sessions_sequences_reach_the_screen() {
     let plain = {
         let mut t = term(20, 5);
         feed(&mut t, "\x1b[31mab\x1b[32mcd");
-        (line(&t, 0), t.cursor(), t.cell(0, 0).unwrap().fg, t.cell(3, 0).unwrap().fg)
+        (
+            line(&t, 0),
+            t.cursor(),
+            t.cell(0, 0).unwrap().fg,
+            t.cell(3, 0).unwrap().fg,
+        )
     };
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[31mab");
     // The resets, the title stack, the size reports that need no query, and the
     // notification arms — interleaved with the drawing rather than bracketing it.
-    feed(&mut t, "\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
+    feed(
+        &mut t,
+        "\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\",
+    );
     feed(&mut t, "\x1b[22;0t\x1b[23;0t\x1b[21t\x1b[19t");
-    feed(&mut t, "\x1b]9;a build finished\x07\x1b]777;notify;mt;done\x1b\\");
+    feed(
+        &mut t,
+        "\x1b]9;a build finished\x07\x1b]777;notify;mt;done\x1b\\",
+    );
     feed(&mut t, "\x1b[32mcd");
     assert_eq!(
-        (line(&t, 0), t.cursor(), t.cell(0, 0).unwrap().fg, t.cell(3, 0).unwrap().fg),
+        (
+            line(&t, 0),
+            t.cursor(),
+            t.cell(0, 0).unwrap().fg,
+            t.cell(3, 0).unwrap().fg
+        ),
         plain,
         "one of this session's sequences reached the screen"
     );
-    assert_eq!(t.state.reply, b"", "none of them answers unasked — `21 t` least of all");
+    assert_eq!(
+        t.state.reply, b"",
+        "none of them answers unasked — `21 t` least of all"
+    );
     // The two that *do* leave state leave it where the shell can see it and the
     // screen cannot, which is the seam this whole group is built on.
-    assert!(t.state.notification.is_some(), "the notification arm was reached at all");
+    assert!(
+        t.state.notification.is_some(),
+        "the notification arm was reached at all"
+    );
 }
 
 // --- alternate scroll (?1007) ---
@@ -448,7 +501,10 @@ fn a_block_can_be_closed_from_outside_the_parser() {
     assert!(!t.state.synchronized_output());
 
     feed(&mut t, "\x1b[?2026l");
-    assert!(!t.state.synchronized_output(), "the late `l` changes nothing");
+    assert!(
+        !t.state.synchronized_output(),
+        "the late `l` changes nothing"
+    );
 }
 
 /// tmux and neovim both probe before they use it: a terminal that answers `0` gets
@@ -498,9 +554,16 @@ fn a_soft_reset_clears_insert_focus_and_synchronized_output() {
 fn a_soft_reset_keeps_newline_mode() {
     let mut t = term(20, 5);
     feed(&mut t, "\x1b[20h\x1b[!p");
-    assert!(t.state.newline_mode(), "DECSTR must leave LNM as it found it");
+    assert!(
+        t.state.newline_mode(),
+        "DECSTR must leave LNM as it found it"
+    );
     feed(&mut t, "\x1b[1;1Hq\nz");
-    assert_eq!(line(&t, 1), "z", "and the mode must still act: LF carries the carriage");
+    assert_eq!(
+        line(&t, 1),
+        "z",
+        "and the mode must still act: LF carries the carriage"
+    );
 }
 
 #[test]
@@ -509,10 +572,12 @@ fn ris_clears_insert_focus_and_newline_mode() {
     feed(&mut t, "\x1b[4h\x1b[20h\x1b[?1004h\x1b[?1007h\x1b[?2026h");
     feed(&mut t, "\x1bc"); // RIS
     assert_eq!(t.state.focus_report(true), None);
-    assert!(!t.state.synchronized_output(), "RIS must release the screen");
+    assert!(
+        !t.state.synchronized_output(),
+        "RIS must release the screen"
+    );
     feed(&mut t, "abcd\rX");
     assert_eq!(line(&t, 0), "Xbcd", "RIS must leave insert mode");
     feed(&mut t, "\r\nq\nz");
     assert_eq!(line(&t, 2), " z", "RIS must leave newline mode");
 }
-

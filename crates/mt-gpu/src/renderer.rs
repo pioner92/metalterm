@@ -21,9 +21,8 @@ use objc2_quartz_core::CAMetalDrawable;
 
 use mt_atlas::{Atlas, FontError, Style};
 use mt_core::{
-    Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase, Session, Theme, WinSize,
-    default_theme, mouse,
-    screen::Settle,
+    Button, Deletion, GridSource, MouseEvent, MouseModifiers, SemanticPhase, Session, Theme,
+    WinSize, default_theme, mouse, screen::Settle,
 };
 
 use crate::cadence::{Pacer, SyncGate};
@@ -930,7 +929,10 @@ fn push_match_runs(
     let (mut line, mut col, mut left) = (found.line, found.col, found.len);
     while left > 0 && col < cols {
         let take = left.min(u32::from(cols - col)) as u16;
-        if let Some(row) = line.checked_sub(top_line).filter(|row| *row < u64::from(rows)) {
+        if let Some(row) = line
+            .checked_sub(top_line)
+            .filter(|row| *row < u64::from(rows))
+        {
             out.push((row as u16, col, take));
         }
         left -= u32::from(take);
@@ -1181,6 +1183,8 @@ pub struct Renderer {
     settings_button_hover_from: f32,
     /// `None` once the short hover fade has arrived.
     settings_button_hover_start: Option<f64>,
+    /// Whether Sparkle has found an update the user can install.
+    settings_update_available: bool,
     /// Scratch for the one row a hover scans. Reused: a pointer crossing the screen
     /// samples up to 120 times a second and must not allocate for any of them.
     link_chars: Vec<char>,

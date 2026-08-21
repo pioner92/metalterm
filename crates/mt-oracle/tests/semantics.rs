@@ -104,7 +104,9 @@ fn our_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<String> {
 }
 
 fn our_rows_of(term: &Term, cols: u16, rows: u16) -> Vec<String> {
-    (0..rows).map(|row| (0..cols).map(|col| ours(term, col, row)).collect()).collect()
+    (0..rows)
+        .map(|row| (0..cols).map(|col| ours(term, col, row)).collect())
+        .collect()
 }
 
 fn rio_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<String> {
@@ -116,7 +118,10 @@ fn rio_rows(bytes: &[u8], cols: u16, rows: u16) -> Vec<String> {
 
 fn rio_term(cols: u16, rows: u16) -> Crosswords<VoidListener> {
     Crosswords::new(
-        Size { cols: cols as usize, rows: rows as usize },
+        Size {
+            cols: cols as usize,
+            rows: rows as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -127,7 +132,11 @@ fn rio_term(cols: u16, rows: u16) -> Crosswords<VoidListener> {
 
 fn rio_rows_of(term: &Crosswords<VoidListener>, cols: u16, rows: u16) -> Vec<String> {
     (0..rows)
-        .map(|row| (0..cols).map(|col| rio_cell(term, col as usize, i32::from(row))).collect())
+        .map(|row| {
+            (0..cols)
+                .map(|col| rio_cell(term, col as usize, i32::from(row)))
+                .collect()
+        })
         .collect()
 }
 
@@ -183,7 +192,10 @@ fn wez_rows_of(term: &mut Terminal, cols: u16, rows: u16) -> Vec<String> {
 // `qwertty-term-vt` is a port of ghostty's terminal core: a third architecture with a parser
 // of its own, and neither vte's nor wezterm's relative.
 
-fn qw_stream(cols: u16, rows: u16) -> qwertty_term_vt::stream::Stream<qwertty_term_vt::stream::TerminalHandler> {
+fn qw_stream(
+    cols: u16,
+    rows: u16,
+) -> qwertty_term_vt::stream::Stream<qwertty_term_vt::stream::TerminalHandler> {
     qwertty_term_vt::stream::Stream::new(qwertty_term_vt::stream::TerminalHandler::new(
         qwertty_term_vt::terminal::Terminal::new(qwertty_term_vt::terminal::Options {
             cols: cols as _,
@@ -210,7 +222,9 @@ fn qw_rows_of(term: &qwertty_term_vt::terminal::Terminal, rows: u16) -> Vec<Stri
     // oldest lines in the buffer and calls them the screen. Corrected by session R4b;
     // `control_the_qwertty_reader_reads_the_visible_screen_after_a_scroll` is the witness,
     // and it fails against `Tag::Screen`.
-    let dump = term.screen().dump_string(qwertty_term_vt::point::Tag::Active, false);
+    let dump = term
+        .screen()
+        .dump_string(qwertty_term_vt::point::Tag::Active, false);
     let mut out: Vec<String> = dump.split('\n').map(str::to_string).collect();
     out.resize(rows as usize, String::new());
     out
@@ -235,10 +249,17 @@ fn qw_cursor(bytes: &[u8], cols: u16, rows: u16) -> (u16, u16) {
 
 /// A ghostty terminal with the bytes already fed to it.
 #[cfg(feature = "ghostty")]
-fn gh_term(cols: u16, rows: u16, bytes: &[u8]) -> libghostty_vt::terminal::Terminal<'static, 'static> {
-    let mut term =
-        libghostty_vt::terminal::Terminal::new(libghostty_vt::terminal::Options { cols, rows, max_scrollback: 1 << 20 })
-            .expect("ghostty terminal");
+fn gh_term(
+    cols: u16,
+    rows: u16,
+    bytes: &[u8],
+) -> libghostty_vt::terminal::Terminal<'static, 'static> {
+    let mut term = libghostty_vt::terminal::Terminal::new(libghostty_vt::terminal::Options {
+        cols,
+        rows,
+        max_scrollback: 1 << 20,
+    })
+    .expect("ghostty terminal");
     term.vt_write(bytes);
     term
 }
@@ -263,7 +284,10 @@ fn gh_rows(bytes: &[u8], cols: u16, rows: u16) -> Option<Vec<String>> {
                     (0..cols)
                         .map(|col| {
                             let cell = term
-                                .grid_ref(Point::Active(PointCoordinate { x: col, y: u32::from(row) }))
+                                .grid_ref(Point::Active(PointCoordinate {
+                                    x: col,
+                                    y: u32::from(row),
+                                }))
                                 .and_then(|r| r.cell());
                             match cell.and_then(|c| c.codepoint()) {
                                 Ok(0) | Err(_) => ' ',
@@ -342,15 +366,32 @@ fn control_the_ghostty_readers_can_say_both_things() {
     let wrapped = gh_wraps(&wrapping, SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
     let flat = gh_wraps(&short, SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
     println!("control gh wraps: wrapping {wrapped:?}\n                  short    {flat:?}");
-    assert!(wrapped.iter().any(|&f| f), "the ghostty wrap reader never says true: {wrapped:?}");
-    assert!(!flat[0], "the ghostty wrap reader never says false: a five-character line reads wrapped");
+    assert!(
+        wrapped.iter().any(|&f| f),
+        "the ghostty wrap reader never says true: {wrapped:?}"
+    );
+    assert!(
+        !flat[0],
+        "the ghostty wrap reader never says false: a five-character line reads wrapped"
+    );
 
     let rows = gh_rows(b"hello", SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
-    assert_eq!(rows[0].trim_end(), "hello", "the ghostty row reader is not seeing plain text: {rows:?}");
+    assert_eq!(
+        rows[0].trim_end(),
+        "hello",
+        "the ghostty row reader is not seeing plain text: {rows:?}"
+    );
     let other = gh_rows(b"world", SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
-    assert_ne!(rows[0], other[0], "the ghostty row reader answers a constant");
+    assert_ne!(
+        rows[0], other[0],
+        "the ghostty row reader answers a constant"
+    );
 
-    assert_eq!(gh_cursor(b"", SWEEP_COLS, SWEEP_ROWS), Some((0, 0)), "ghostty cursor reader starts wrong");
+    assert_eq!(
+        gh_cursor(b"", SWEEP_COLS, SWEEP_ROWS),
+        Some((0, 0)),
+        "ghostty cursor reader starts wrong"
+    );
     assert_eq!(
         gh_cursor(b"\x1b[3;5H", SWEEP_COLS, SWEEP_ROWS),
         Some((4, 2)),
@@ -605,7 +646,9 @@ impl EventListener for Collector {
             // its `Crosswords` would, then formatted by the closure the engine supplied.
             RioEvent::ColorRequest(_route, index, formatter) => {
                 let colour = rio_default_colour(index);
-                self.0.borrow_mut().extend_from_slice(formatter(colour).as_bytes());
+                self.0
+                    .borrow_mut()
+                    .extend_from_slice(formatter(colour).as_bytes());
             }
             _ => {}
         }
@@ -623,20 +666,36 @@ fn rio_default_colour(index: usize) -> rio_vt::config::colors::ColorRgb {
         // The sixteen ANSI slots, spread so no two collide.
         0..=15 => {
             let n = index as u8;
-            ColorRgb { r: n.wrapping_mul(17), g: n.wrapping_mul(9), b: n.wrapping_mul(5) }
+            ColorRgb {
+                r: n.wrapping_mul(17),
+                g: n.wrapping_mul(9),
+                b: n.wrapping_mul(5),
+            }
         }
         // The 6×6×6 cube.
         16..=231 => {
             let i = (index - 16) as u8;
-            ColorRgb { r: (i / 36) * 51, g: ((i / 6) % 6) * 51, b: (i % 6) * 51 }
+            ColorRgb {
+                r: (i / 36) * 51,
+                g: ((i / 6) % 6) * 51,
+                b: (i % 6) * 51,
+            }
         }
         // The greyscale ramp.
         232..=255 => {
             let level = 8 + (index as u8 - 232) * 10;
-            ColorRgb { r: level, g: level, b: level }
+            ColorRgb {
+                r: level,
+                g: level,
+                b: level,
+            }
         }
         // Foreground, background, cursor and the rest of rio's named slots.
-        _ => ColorRgb { r: 0x80, g: 0x80, b: 0x80 },
+        _ => ColorRgb {
+            r: 0x80,
+            g: 0x80,
+            b: 0x80,
+        },
     }
 }
 
@@ -649,7 +708,10 @@ fn our_reply(bytes: &[u8]) -> Vec<u8> {
 fn rio_reply(bytes: &[u8]) -> Vec<u8> {
     let collector = Collector::default();
     let mut term = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         collector.clone(),
         WindowId::from(0u64),
@@ -667,7 +729,10 @@ struct WezReplies(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for WezReplies {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("the writer thread is the only other holder").extend_from_slice(buf);
+        self.0
+            .lock()
+            .expect("the writer thread is the only other holder")
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -716,7 +781,10 @@ fn wez_reply(bytes: &[u8]) -> Vec<u8> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         {
-            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            let buf = replies
+                .0
+                .lock()
+                .expect("the writer thread is the only other holder");
             if buf.ends_with(SENTINEL_ANSWER) {
                 return buf[..buf.len() - SENTINEL_ANSWER.len()].to_vec();
             }
@@ -731,7 +799,12 @@ fn wez_reply(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn three_replies(bytes: &[u8]) -> Three<Vec<u8>> {
-    Three { mt: our_reply(bytes), rio: rio_reply(bytes), wez: wez_reply(bytes), gh: None }
+    Three {
+        mt: our_reply(bytes),
+        rio: rio_reply(bytes),
+        wez: wez_reply(bytes),
+        gh: None,
+    }
 }
 
 fn show(bytes: &[u8]) -> String {
@@ -751,16 +824,25 @@ const SWEEP_ROWS: u16 = 6;
 /// reported unanimity here it would be reporting nothing at all.
 #[test]
 fn control_the_grid_reader_can_see_a_divergence() {
-    let three = three_rows("e\u{0300}\u{0301}\u{0302}\u{0303}".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    let three = three_rows(
+        "e\u{0300}\u{0301}\u{0302}\u{0303}".as_bytes(),
+        SWEEP_COLS,
+        SWEEP_ROWS,
+    );
     assert!(
         !three.unanimous(),
         "the grid reader reported three engines identical past our own mark cap — it is \
          measuring nothing.\n  mt  {:?}\n  rio {:?}\n  wez {:?}",
-        three.mt[0], three.rio[0], three.wez[0]
+        three.mt[0],
+        three.rio[0],
+        three.wez[0]
     );
     // And the other half of the control: on ordinary text it must *not* cry divergence.
     let plain = three_rows(b"hello", SWEEP_COLS, SWEEP_ROWS);
-    assert!(plain.unanimous(), "the grid reader called plain ASCII a divergence: {plain:?}");
+    assert!(
+        plain.unanimous(),
+        "the grid reader called plain ASCII a divergence: {plain:?}"
+    );
 }
 
 /// The fourth reader is wired to a live engine and is not answering a constant. Two
@@ -770,11 +852,18 @@ fn control_the_grid_reader_can_see_a_divergence() {
 #[test]
 fn control_the_qwertty_reader_reads_a_live_screen() {
     let hello = qw_rows(b"hello", SWEEP_COLS, SWEEP_ROWS);
-    assert_eq!(hello[0], "hello", "the qwertty reader is not seeing plain text: {hello:?}");
+    assert_eq!(
+        hello[0], "hello",
+        "the qwertty reader is not seeing plain text: {hello:?}"
+    );
     let other = qw_rows(b"world", SWEEP_COLS, SWEEP_ROWS);
     assert_ne!(hello[0], other[0], "the qwertty reader answers a constant");
     let placed = qw_cursor(b"\x1b[3;5H", SWEEP_COLS, SWEEP_ROWS);
-    assert_eq!(placed, (4, 2), "the qwertty cursor reader is not tracking CUP: {placed:?}");
+    assert_eq!(
+        placed,
+        (4, 2),
+        "the qwertty cursor reader is not tracking CUP: {placed:?}"
+    );
 }
 
 /// The half of the control above that was missing, and the failure it did not catch.
@@ -826,8 +915,15 @@ fn control_the_qwertty_reader_reads_the_visible_screen_after_a_scroll() {
 #[test]
 fn control_the_cursor_reader_can_see_both_answers() {
     let placed = three_cursor(b"\x1b[3;5H", SWEEP_COLS, SWEEP_ROWS);
-    assert_eq!(placed.mt, (4, 2), "our own CUP is not being read: {placed:?}");
-    assert!(placed.unanimous(), "CUP to an in-range cell disagreed: {placed:?}");
+    assert_eq!(
+        placed.mt,
+        (4, 2),
+        "our own CUP is not being read: {placed:?}"
+    );
+    assert!(
+        placed.unanimous(),
+        "CUP to an in-range cell disagreed: {placed:?}"
+    );
     let moved = three_cursor(b"\x1b[1;1H", SWEEP_COLS, SWEEP_ROWS);
     assert_ne!(placed.mt, moved.mt, "the cursor reader answers a constant");
 }
@@ -840,7 +936,10 @@ fn control_the_cursor_reader_can_see_both_answers() {
 fn control_the_reply_reader_sees_a_real_answer_from_each_engine() {
     let three = three_replies(b"\x1b[6n");
     for (name, reply) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
-        assert!(!reply.is_empty(), "{name} answered CPR with nothing — the reader is blind");
+        assert!(
+            !reply.is_empty(),
+            "{name} answered CPR with nothing — the reader is blind"
+        );
         assert!(
             reply.ends_with(b"R"),
             "{name} answered CPR with {:?}, which is not a CPR",
@@ -871,7 +970,10 @@ fn control_the_wez_sentinel_does_not_swallow_a_da1_answer() {
         show(&da1)
     );
     // Nothing asked, nothing answered — the sentinel's own reply must not leak through.
-    assert!(wez_reply(b"").is_empty(), "the sentinel's own answer leaked into the result");
+    assert!(
+        wez_reply(b"").is_empty(),
+        "the sentinel's own answer leaked into the result"
+    );
 }
 
 /// **The guard for the reserved cell**, and for the failure that already happened twice.
@@ -887,10 +989,16 @@ fn control_the_wez_sentinel_survives_a_probe_that_answers_like_it() {
     assert_eq!(dsr, b"\x1b[0n", "the DSR 5 answer was eaten again");
     // A CPR from a cell that is *not* the reserved one must come back whole.
     let cpr = wez_reply(b"\x1b[2;3H\x1b[6n");
-    assert_eq!(cpr, b"\x1b[2;3R", "an ordinary CPR was eaten by the CPR sentinel");
+    assert_eq!(
+        cpr, b"\x1b[2;3R",
+        "an ordinary CPR was eaten by the CPR sentinel"
+    );
     // And two answers in one batch must both survive, in order.
     let both = wez_reply(b"\x1b[5n\x1b[2;3H\x1b[6n");
-    assert_eq!(both, b"\x1b[0n\x1b[2;3R", "the sentinel truncated a multi-answer batch");
+    assert_eq!(
+        both, b"\x1b[0n\x1b[2;3R",
+        "the sentinel truncated a multi-answer batch"
+    );
 }
 
 // ======================================================= A. parser layer ===
@@ -925,8 +1033,16 @@ fn a4_eight_bit_csi_is_not_a_csi_introducer() {
     let eight_bit = b"\x9b31mX";
 
     let seven = three_rows(seven_bit, SWEEP_COLS, SWEEP_ROWS);
-    assert!(seven.unanimous(), "the 7-bit control case must agree first: {:?}", seven.mt[0]);
-    assert_eq!(seven.mt[0].trim_end(), "X", "7-bit CSI should consume the parameters");
+    assert!(
+        seven.unanimous(),
+        "the 7-bit control case must agree first: {:?}",
+        seven.mt[0]
+    );
+    assert_eq!(
+        seven.mt[0].trim_end(),
+        "X",
+        "7-bit CSI should consume the parameters"
+    );
 
     // Four engines, because rio cannot witness this one: it carries the same vte ground
     // dispatch we do, so its agreement is our own parser agreeing with itself.
@@ -942,7 +1058,10 @@ fn a4_eight_bit_csi_is_not_a_csi_introducer() {
     // wezterm keeps the legacy ECMA-48 8-bit reading. So the substantive question — *is a
     // raw C1 byte a control introducer* — is settled **against** wezterm by two independent
     // lineages, and we are with the majority.
-    assert_eq!(eight.wez[0], "X", "wezterm should honour 0x9B as an 8-bit CSI introducer");
+    assert_eq!(
+        eight.wez[0], "X",
+        "wezterm should honour 0x9B as an 8-bit CSI introducer"
+    );
     for (name, rows) in [("mt", &eight.mt), ("qw", &eight.qw)] {
         assert_eq!(
             rows[0], "\u{fffd}31mX",
@@ -960,7 +1079,10 @@ fn a4_eight_bit_csi_is_not_a_csi_introducer() {
     // rio is what makes this a residue question rather than a dispatch one: it carries the
     // same vte ground dispatch we do, so 0x9B is not a CSI introducer there either, and its
     // own `Perform` still drops the byte — the state we have just left.
-    assert_eq!(eight.rio[0], "31mX", "rio drops the byte vte handed it, as we used to");
+    assert_eq!(
+        eight.rio[0], "31mX",
+        "rio drops the byte vte handed it, as we used to"
+    );
 }
 
 /// **A2 — invalid UTF-8 → U+FFFD**, the row A4 turned out to constrain.
@@ -983,8 +1105,14 @@ fn a2_invalid_utf8_yields_fffd_in_and_out_of_the_c1_range() {
     // Outside the C1 range: a lone 0xFF is invalid under any reading.
     let outside = four_rows(b"a\xffb", SWEEP_COLS, SWEEP_ROWS);
     outside.report("A2 lone 0xFF");
-    assert_eq!(outside.mt[0], "a\u{fffd}b", "invalid UTF-8 outside C1 must give U+FFFD");
-    assert_eq!(outside.qw[0], outside.mt[0], "the independent lineage agrees on the ordinary case");
+    assert_eq!(
+        outside.mt[0], "a\u{fffd}b",
+        "invalid UTF-8 outside C1 must give U+FFFD"
+    );
+    assert_eq!(
+        outside.qw[0], outside.mt[0],
+        "the independent lineage agrees on the ordinary case"
+    );
 
     // Inside it: the same question, and now the same answer — on both engines.
     let inside = four_rows(b"a\x9bb", SWEEP_COLS, SWEEP_ROWS);
@@ -1012,7 +1140,11 @@ fn a2_invalid_utf8_yields_fffd_in_and_out_of_the_c1_range() {
         }
     }
     println!("A2 C1 sweep: {} of 32 answer U+FFFD", answered.len());
-    assert_eq!(answered.len(), 32, "every byte in the C1 range must announce itself");
+    assert_eq!(
+        answered.len(),
+        32,
+        "every byte in the C1 range must announce itself"
+    );
 }
 
 /// **A4, the other five introducers.** If the mechanism above is what governs, every 8-bit
@@ -1087,9 +1219,12 @@ fn a10_a11_k7_apc_pm_sos_are_consumed_not_painted() {
 /// hung.
 #[test]
 fn k7_unterminated_apc_pm_sos_swallow_the_rest() {
-    for (name, opener) in
-        [("APC", &b"\x1b_"[..]), ("PM", &b"\x1b^"[..]), ("SOS", &b"\x1bX"[..]), ("DCS", &b"\x1bP"[..])]
-    {
+    for (name, opener) in [
+        ("APC", &b"\x1b_"[..]),
+        ("PM", &b"\x1b^"[..]),
+        ("SOS", &b"\x1bX"[..]),
+        ("DCS", &b"\x1bP"[..]),
+    ] {
         let mut bytes = opener.to_vec();
         bytes.extend_from_slice(b"payload with no terminator and then VISIBLE");
         let three = three_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
@@ -1118,7 +1253,11 @@ fn a10_a_long_apc_string_still_ends_cleanly() {
         three.rio[0].trim_end(),
         three.wez[0].trim_end()
     );
-    assert_eq!(three.mt[0].trim_end(), "OK", "a long APC string left residue on our screen");
+    assert_eq!(
+        three.mt[0].trim_end(),
+        "OK",
+        "a long APC string left residue on our screen"
+    );
 }
 
 // ============================================================== D. tabs ===
@@ -1145,10 +1284,16 @@ fn tab_landing(bytes: &[u8]) -> Four<(u16, u16)> {
 fn control_the_tab_reader_moves_with_the_tab_count() {
     let one = tab_landing(b"\t");
     let two = tab_landing(b"\t\t");
-    for (name, a, b) in
-        [("mt", one.mt, two.mt), ("rio", one.rio, two.rio), ("wez", one.wez, two.wez), ("qw", one.qw, two.qw)]
-    {
-        assert_ne!(a, b, "{name}: one tab and two tabs landed in the same column — reader is stuck");
+    for (name, a, b) in [
+        ("mt", one.mt, two.mt),
+        ("rio", one.rio, two.rio),
+        ("wez", one.wez, two.wez),
+        ("qw", one.qw, two.qw),
+    ] {
+        assert_ne!(
+            a, b,
+            "{name}: one tab and two tabs landed in the same column — reader is stuck"
+        );
     }
     assert_eq!(one.mt, (8, 0), "our first tab stop should be column 8");
 }
@@ -1168,12 +1313,19 @@ fn d1_ht_landing_columns_agree() {
     let mut divergent = Vec::new();
     for (name, bytes) in cases {
         let four = tab_landing(bytes);
-        println!("D1 {name:>24}: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
+        println!(
+            "D1 {name:>24}: mt {:?} rio {:?} wez {:?} qw {:?}",
+            four.mt, four.rio, four.wez, four.qw
+        );
         if four.mt != four.rio || four.mt != four.wez || four.mt != four.qw {
             divergent.push(format!("{name}: {four:?}"));
         }
     }
-    assert!(divergent.is_empty(), "D1 tab landings diverged:\n  {}", divergent.join("\n  "));
+    assert!(
+        divergent.is_empty(),
+        "D1 tab landings diverged:\n  {}",
+        divergent.join("\n  ")
+    );
 }
 
 /// **D1, the deferred-wrap interaction.** A tab arriving while `wrap_pending` is set is one
@@ -1204,9 +1356,16 @@ fn d1_ht_at_the_deferred_wrap_column() {
         ("wez", &rows.wez, cursors.wez),
         ("qw", &rows.qw, cursors.qw),
     ] {
-        assert_eq!(row[0], "12345678901234567890", "{name} must keep the whole first row");
+        assert_eq!(
+            row[0], "12345678901234567890",
+            "{name} must keep the whole first row"
+        );
         assert_eq!(row[1], "X", "{name} must put the character on the next row");
-        assert_eq!(cursor, (1, 1), "{name} caret lands after the wrapped character");
+        assert_eq!(
+            cursor,
+            (1, 1),
+            "{name} caret lands after the wrapped character"
+        );
     }
 }
 
@@ -1218,10 +1377,16 @@ fn d1_ht_at_the_deferred_wrap_column() {
 fn d1_ht_with_no_stops_left() {
     let bytes = b"\x1b[3g\t";
     let four = tab_landing(bytes);
-    println!("D1 HT with all stops cleared: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
+    println!(
+        "D1 HT with all stops cleared: mt {:?} rio {:?} wez {:?} qw {:?}",
+        four.mt, four.rio, four.wez, four.qw
+    );
     // And twice, in case the first one is a special case of "already at the end".
     let twice = tab_landing(b"\x1b[3g\t\t");
-    println!("D1 HT twice, no stops:        mt {:?} rio {:?} wez {:?} qw {:?}", twice.mt, twice.rio, twice.wez, twice.qw);
+    println!(
+        "D1 HT twice, no stops:        mt {:?} rio {:?} wez {:?} qw {:?}",
+        twice.mt, twice.rio, twice.wez, twice.qw
+    );
     assert!(
         !four.ours_alone(),
         "three independent witnesses agree on where HT lands with no stops and we differ: {four:?}"
@@ -1234,13 +1399,22 @@ fn d1_ht_with_no_stops_left() {
 fn d2_d3_hts_and_tbc_zero() {
     // Set a stop at column 3 (1-based 4), then tab to it from column 0.
     let set = tab_landing(b"\x1b[1;4H\x1bH\x1b[1;1H\t");
-    println!("D2 HTS at col 3, then HT: mt {:?} rio {:?} wez {:?} qw {:?}", set.mt, set.rio, set.wez, set.qw);
-    assert!(!set.ours_alone(), "HTS diverged from three agreeing witnesses: {set:?}");
+    println!(
+        "D2 HTS at col 3, then HT: mt {:?} rio {:?} wez {:?} qw {:?}",
+        set.mt, set.rio, set.wez, set.qw
+    );
+    assert!(
+        !set.ours_alone(),
+        "HTS diverged from three agreeing witnesses: {set:?}"
+    );
 
     // Clear the default stop at column 8 with TBC 0 while sitting on it, then tab from 0:
     // the cursor should skip past 8 to the next surviving stop.
     let cleared = tab_landing(b"\x1b[1;9H\x1b[0g\x1b[1;1H\t");
-    println!("D3 TBC 0 at col 8, then HT: mt {:?} rio {:?} wez {:?} qw {:?}", cleared.mt, cleared.rio, cleared.wez, cleared.qw);
+    println!(
+        "D3 TBC 0 at col 8, then HT: mt {:?} rio {:?} wez {:?} qw {:?}",
+        cleared.mt, cleared.rio, cleared.wez, cleared.qw
+    );
 
     // **DEFECT D3-a, fixed 2026-08-17 (row R3-02).** This asserted `mt == (8, 0)`: `TBC 0`
     // was `tab_stops.retain(|&c| c != t.col)`, which could only remove an *explicit* `HTS`
@@ -1248,10 +1422,17 @@ fn d2_d3_hts_and_tbc_zero() {
     // list — so nothing was removed and the stop survived a sequence sent to clear it.
     // `mt-core` now keeps the dense table the oracles do, where a default stop is an
     // ordinary bit and clears like any other.
-    for (name, got) in
-        [("mt", cleared.mt), ("rio", cleared.rio), ("wez", cleared.wez), ("qw", cleared.qw)]
-    {
-        assert_eq!(got, (16, 0), "{name} clears the default stop and tabs on to 16");
+    for (name, got) in [
+        ("mt", cleared.mt),
+        ("rio", cleared.rio),
+        ("wez", cleared.wez),
+        ("qw", cleared.qw),
+    ] {
+        assert_eq!(
+            got,
+            (16, 0),
+            "{name} clears the default stop and tabs on to 16"
+        );
     }
 }
 
@@ -1270,8 +1451,15 @@ fn d3_tbc_one_and_two_are_ignored_by_everyone() {
     for ps in [1u16, 2] {
         let bytes = format!("\x1b[1;9H\x1b[{ps}g\x1b[1;1H\t").into_bytes();
         let four = tab_landing(&bytes);
-        println!("D3 TBC {ps}, then HT from col 0: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
-        assert_eq!(four.mt, (8, 0), "TBC {ps} should leave the horizontal stops alone on our side");
+        println!(
+            "D3 TBC {ps}, then HT from col 0: mt {:?} rio {:?} wez {:?} qw {:?}",
+            four.mt, four.rio, four.wez, four.qw
+        );
+        assert_eq!(
+            four.mt,
+            (8, 0),
+            "TBC {ps} should leave the horizontal stops alone on our side"
+        );
         assert!(
             !four.ours_alone(),
             "TBC {ps}: three independent witnesses agree against us — the row is a defect, \
@@ -1300,7 +1488,10 @@ fn d4_d5_cht_and_cbt_boundaries() {
     let mut divergent = Vec::new();
     for (name, bytes) in cases {
         let four = tab_landing(bytes);
-        println!("D4/D5 {name:>22}: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
+        println!(
+            "D4/D5 {name:>22}: mt {:?} rio {:?} wez {:?} qw {:?}",
+            four.mt, four.rio, four.wez, four.qw
+        );
         if four.ours_alone() {
             divergent.push(format!("{name}: {four:?}"));
         }
@@ -1327,7 +1518,10 @@ fn d_tab_stops_survive_a_resize() {
     term.advance(b"\r\t", 0);
     let narrow = term.cursor();
     println!("D tab stops after 20→40→20: at 40 cols {wide:?}, back at 20 cols {narrow:?}");
-    assert_eq!(wide.0, 32, "the widened screen should have stops every 8 columns out to 32");
+    assert_eq!(
+        wide.0, 32,
+        "the widened screen should have stops every 8 columns out to 32"
+    );
     assert_eq!(narrow, (8, 0), "the first stop must survive a shrink");
 }
 
@@ -1348,13 +1542,25 @@ fn d2_an_hts_stop_beyond_the_first_default_stop() {
     // A stop at column 12, with the default stop at 8 still standing in front of it.
     let bytes = b"\x1b[1;13H\x1bH\x1b[1;1H\t";
     let four = tab_landing(bytes);
-    println!("D2 HTS at col 12, then HT from col 0: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
+    println!(
+        "D2 HTS at col 12, then HT from col 0: mt {:?} rio {:?} wez {:?} qw {:?}",
+        four.mt, four.rio, four.wez, four.qw
+    );
 
     // **DEFECT D2-a, fixed 2026-08-17 (row R3-02).** This asserted `mt == (12, 0)` — an
     // explicit stop outranking a nearer default — against the three lineages' `(8, 0)`.
     // `mt-core` now keeps the same dense table they do, so all four are asserted together.
-    for (name, got) in [("mt", four.mt), ("rio", four.rio), ("wez", four.wez), ("qw", four.qw)] {
-        assert_eq!(got, (8, 0), "{name} honours the surviving default stop at 8");
+    for (name, got) in [
+        ("mt", four.mt),
+        ("rio", four.rio),
+        ("wez", four.wez),
+        ("qw", four.qw),
+    ] {
+        assert_eq!(
+            got,
+            (8, 0),
+            "{name} honours the surviving default stop at 8"
+        );
     }
 }
 
@@ -1365,14 +1571,26 @@ fn d2_an_hts_stop_beyond_the_first_default_stop() {
 fn d5_cbt_across_an_hts_stop_and_a_default() {
     let bytes = b"\x1b[1;5H\x1bH\x1b[1;20H\x1b[Z";
     let four = tab_landing(bytes);
-    println!("D5 HTS at col 4, CBT from col 19: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
+    println!(
+        "D5 HTS at col 4, CBT from col 19: mt {:?} rio {:?} wez {:?} qw {:?}",
+        four.mt, four.rio, four.wez, four.qw
+    );
 
     // **DEFECT D5-a, fixed 2026-08-17 (row R3-02) — it was the worst of the family.** This
     // asserted `mt == (4, 0)`: backwards, the sparse model skipped *two* surviving default
     // stops (16 and 8) to reach the single explicit one at 4, where forwards (D2-a) it
     // skipped one. Same root cause, and the dense table closes both.
-    for (name, got) in [("mt", four.mt), ("rio", four.rio), ("wez", four.wez), ("qw", four.qw)] {
-        assert_eq!(got, (16, 0), "{name} stops at the nearest default going back");
+    for (name, got) in [
+        ("mt", four.mt),
+        ("rio", four.rio),
+        ("wez", four.wez),
+        ("qw", four.qw),
+    ] {
+        assert_eq!(
+            got,
+            (16, 0),
+            "{name} stops at the nearest default going back"
+        );
     }
 }
 
@@ -1384,12 +1602,22 @@ fn d5_cbt_across_an_hts_stop_and_a_default() {
 fn d3_clear_all_then_set_custom_stops() {
     // Clear everything, put stops at columns 4 and 10, then walk them from column 0.
     let install = b"\x1b[3g\x1b[1;5H\x1bH\x1b[1;11H\x1bH\x1b[1;1H";
-    for (name, tabs) in [("one tab", &b"\t"[..]), ("two tabs", &b"\t\t"[..]), ("three tabs", &b"\t\t\t"[..])] {
+    for (name, tabs) in [
+        ("one tab", &b"\t"[..]),
+        ("two tabs", &b"\t\t"[..]),
+        ("three tabs", &b"\t\t\t"[..]),
+    ] {
         let mut bytes = install.to_vec();
         bytes.extend_from_slice(tabs);
         let four = tab_landing(&bytes);
-        println!("D3 custom table, {name:>10}: mt {:?} rio {:?} wez {:?} qw {:?}", four.mt, four.rio, four.wez, four.qw);
-        assert!(!four.ours_alone(), "the custom-stop path diverged at {name}: {four:?}");
+        println!(
+            "D3 custom table, {name:>10}: mt {:?} rio {:?} wez {:?} qw {:?}",
+            four.mt, four.rio, four.wez, four.qw
+        );
+        assert!(
+            !four.ours_alone(),
+            "the custom-stop path diverged at {name}: {four:?}"
+        );
     }
 }
 
@@ -1417,12 +1645,22 @@ fn edit_case(bytes: &[u8]) -> Four<Vec<String>> {
 #[test]
 fn control_the_editing_reader_sees_the_canvas_and_a_change() {
     let untouched = edit_case(b"");
-    assert_eq!(untouched.mt[0], "ABCDEFGHIJ", "the canvas is not reaching our grid");
-    for (name, rows) in [("rio", &untouched.rio), ("wez", &untouched.wez), ("qw", &untouched.qw)] {
+    assert_eq!(
+        untouched.mt[0], "ABCDEFGHIJ",
+        "the canvas is not reaching our grid"
+    );
+    for (name, rows) in [
+        ("rio", &untouched.rio),
+        ("wez", &untouched.wez),
+        ("qw", &untouched.qw),
+    ] {
         assert_eq!(rows[0], "ABCDEFGHIJ", "the canvas is not reaching {name}");
     }
     let erased = edit_case(b"\x1b[1;1H\x1b[2K");
-    assert_ne!(erased.mt[0], untouched.mt[0], "the editing reader cannot see an erase");
+    assert_ne!(
+        erased.mt[0], untouched.mt[0],
+        "the editing reader cannot see an erase"
+    );
 }
 
 /// Runs a table of cases and separates two outcomes that must never be confused: cases where
@@ -1433,7 +1671,10 @@ fn report_sweep(family: &str, cases: &[(&str, &[u8])]) {
     for (name, bytes) in cases {
         let four = edit_case(bytes);
         if four.ours_alone() {
-            ours_alone.push(format!("{family} {name}\n      mt  {:?}\n      all {:?}", four.mt, four.rio));
+            ours_alone.push(format!(
+                "{family} {name}\n      mt  {:?}\n      all {:?}",
+                four.mt, four.rio
+            ));
         } else if four.rio != four.wez || four.wez != four.qw {
             println!(
                 "{family} {name}: WITNESSES SPLIT\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
@@ -1452,23 +1693,26 @@ fn report_sweep(family: &str, cases: &[(&str, &[u8])]) {
 /// **E1 ICH, E2 DCH, E3 ECH** — the in-row primitives, at every boundary clause 7 names.
 #[test]
 fn e1_e2_e3_in_row_primitives() {
-    report_sweep("E1/E2/E3", &[
-        ("ICH default", b"\x1b[1;3H\x1b[@"),
-        ("ICH 0 (means 1)", b"\x1b[1;3H\x1b[0@"),
-        ("ICH 3", b"\x1b[1;3H\x1b[3@"),
-        ("ICH past the row", b"\x1b[1;3H\x1b[99@"),
-        ("ICH at the last column", b"\x1b[1;20H\x1b[3@"),
-        ("DCH default", b"\x1b[1;3H\x1b[P"),
-        ("DCH 0 (means 1)", b"\x1b[1;3H\x1b[0P"),
-        ("DCH 5", b"\x1b[1;3H\x1b[5P"),
-        ("DCH past the row", b"\x1b[1;3H\x1b[99P"),
-        ("DCH at the last column", b"\x1b[1;20H\x1b[3P"),
-        ("ECH default", b"\x1b[1;3H\x1b[X"),
-        ("ECH 0 (means 1)", b"\x1b[1;3H\x1b[0X"),
-        ("ECH 4", b"\x1b[1;3H\x1b[4X"),
-        ("ECH past the row", b"\x1b[1;3H\x1b[99X"),
-        ("ECH at the last column", b"\x1b[1;20H\x1b[9X"),
-    ]);
+    report_sweep(
+        "E1/E2/E3",
+        &[
+            ("ICH default", b"\x1b[1;3H\x1b[@"),
+            ("ICH 0 (means 1)", b"\x1b[1;3H\x1b[0@"),
+            ("ICH 3", b"\x1b[1;3H\x1b[3@"),
+            ("ICH past the row", b"\x1b[1;3H\x1b[99@"),
+            ("ICH at the last column", b"\x1b[1;20H\x1b[3@"),
+            ("DCH default", b"\x1b[1;3H\x1b[P"),
+            ("DCH 0 (means 1)", b"\x1b[1;3H\x1b[0P"),
+            ("DCH 5", b"\x1b[1;3H\x1b[5P"),
+            ("DCH past the row", b"\x1b[1;3H\x1b[99P"),
+            ("DCH at the last column", b"\x1b[1;20H\x1b[3P"),
+            ("ECH default", b"\x1b[1;3H\x1b[X"),
+            ("ECH 0 (means 1)", b"\x1b[1;3H\x1b[0X"),
+            ("ECH 4", b"\x1b[1;3H\x1b[4X"),
+            ("ECH past the row", b"\x1b[1;3H\x1b[99X"),
+            ("ECH at the last column", b"\x1b[1;20H\x1b[9X"),
+        ],
+    );
 }
 
 /// **E4 IL, E5 DL** — the line primitives, including the case the matrix claims is
@@ -1476,67 +1720,88 @@ fn e1_e2_e3_in_row_primitives() {
 /// *outside* the region, where implementations classically differ.
 #[test]
 fn e4_e5_line_primitives() {
-    report_sweep("E4/E5", &[
-        ("IL default", b"\x1b[2;1H\x1b[L"),
-        ("IL 0 (means 1)", b"\x1b[2;1H\x1b[0L"),
-        ("IL 2", b"\x1b[2;1H\x1b[2L"),
-        ("IL past the screen", b"\x1b[2;1H\x1b[99L"),
-        ("IL on the last row", b"\x1b[6;1H\x1b[2L"),
-        ("IL keeps the column", b"\x1b[2;5H\x1b[L"),
-        ("DL default", b"\x1b[2;1H\x1b[M"),
-        ("DL 0 (means 1)", b"\x1b[2;1H\x1b[0M"),
-        ("DL 3", b"\x1b[2;1H\x1b[3M"),
-        ("DL past the screen", b"\x1b[2;1H\x1b[99M"),
-        ("DL on the last row", b"\x1b[6;1H\x1b[2M"),
-        ("IL inside a region", b"\x1b[2;4r\x1b[3;1H\x1b[L"),
-        ("DL inside a region", b"\x1b[2;4r\x1b[3;1H\x1b[M"),
-        ("IL with the cursor above the region", b"\x1b[3;5r\x1b[1;1H\x1b[L"),
-        ("DL with the cursor above the region", b"\x1b[3;5r\x1b[1;1H\x1b[M"),
-        ("IL with the cursor below the region", b"\x1b[2;3r\x1b[5;1H\x1b[L"),
-        ("DL with the cursor below the region", b"\x1b[2;3r\x1b[5;1H\x1b[M"),
-    ]);
+    report_sweep(
+        "E4/E5",
+        &[
+            ("IL default", b"\x1b[2;1H\x1b[L"),
+            ("IL 0 (means 1)", b"\x1b[2;1H\x1b[0L"),
+            ("IL 2", b"\x1b[2;1H\x1b[2L"),
+            ("IL past the screen", b"\x1b[2;1H\x1b[99L"),
+            ("IL on the last row", b"\x1b[6;1H\x1b[2L"),
+            ("IL keeps the column", b"\x1b[2;5H\x1b[L"),
+            ("DL default", b"\x1b[2;1H\x1b[M"),
+            ("DL 0 (means 1)", b"\x1b[2;1H\x1b[0M"),
+            ("DL 3", b"\x1b[2;1H\x1b[3M"),
+            ("DL past the screen", b"\x1b[2;1H\x1b[99M"),
+            ("DL on the last row", b"\x1b[6;1H\x1b[2M"),
+            ("IL inside a region", b"\x1b[2;4r\x1b[3;1H\x1b[L"),
+            ("DL inside a region", b"\x1b[2;4r\x1b[3;1H\x1b[M"),
+            (
+                "IL with the cursor above the region",
+                b"\x1b[3;5r\x1b[1;1H\x1b[L",
+            ),
+            (
+                "DL with the cursor above the region",
+                b"\x1b[3;5r\x1b[1;1H\x1b[M",
+            ),
+            (
+                "IL with the cursor below the region",
+                b"\x1b[2;3r\x1b[5;1H\x1b[L",
+            ),
+            (
+                "DL with the cursor below the region",
+                b"\x1b[2;3r\x1b[5;1H\x1b[M",
+            ),
+        ],
+    );
 }
 
 /// **E6 SU, E7 SD** — scrolling, with and without a region, at their boundaries.
 #[test]
 fn e6_e7_scroll_up_and_down() {
-    report_sweep("E6/E7", &[
-        ("SU default", b"\x1b[S"),
-        ("SU 0 (means 1)", b"\x1b[0S"),
-        ("SU 3", b"\x1b[3S"),
-        ("SU past the screen", b"\x1b[99S"),
-        ("SD default", b"\x1b[T"),
-        ("SD 0 (means 1)", b"\x1b[0T"),
-        ("SD 3", b"\x1b[3T"),
-        ("SD past the screen", b"\x1b[99T"),
-        ("SU inside a region", b"\x1b[2;4r\x1b[S"),
-        ("SD inside a region", b"\x1b[2;4r\x1b[T"),
-        ("SU 99 inside a region", b"\x1b[2;4r\x1b[99S"),
-        ("SD 99 inside a region", b"\x1b[2;4r\x1b[99T"),
-        ("SU with a one-row region", b"\x1b[3;3r\x1b[S"),
-    ]);
+    report_sweep(
+        "E6/E7",
+        &[
+            ("SU default", b"\x1b[S"),
+            ("SU 0 (means 1)", b"\x1b[0S"),
+            ("SU 3", b"\x1b[3S"),
+            ("SU past the screen", b"\x1b[99S"),
+            ("SD default", b"\x1b[T"),
+            ("SD 0 (means 1)", b"\x1b[0T"),
+            ("SD 3", b"\x1b[3T"),
+            ("SD past the screen", b"\x1b[99T"),
+            ("SU inside a region", b"\x1b[2;4r\x1b[S"),
+            ("SD inside a region", b"\x1b[2;4r\x1b[T"),
+            ("SU 99 inside a region", b"\x1b[2;4r\x1b[99S"),
+            ("SD 99 inside a region", b"\x1b[2;4r\x1b[99T"),
+            ("SU with a one-row region", b"\x1b[3;3r\x1b[S"),
+        ],
+    );
 }
 
 /// **E8 ED, E10 EL**, every parameter including the invalid ones. E9's scrollback half is a
 /// separate test, since the engines spell history differently.
 #[test]
 fn e8_e10_erase_in_display_and_line() {
-    report_sweep("E8/E10", &[
-        ("ED default (0)", b"\x1b[3;5H\x1b[J"),
-        ("ED 0", b"\x1b[3;5H\x1b[0J"),
-        ("ED 1", b"\x1b[3;5H\x1b[1J"),
-        ("ED 2", b"\x1b[3;5H\x1b[2J"),
-        ("ED 4 (invalid)", b"\x1b[3;5H\x1b[4J"),
-        ("ED 0 at the home cell", b"\x1b[1;1H\x1b[0J"),
-        ("ED 1 at the last cell", b"\x1b[6;20H\x1b[1J"),
-        ("EL default (0)", b"\x1b[3;5H\x1b[K"),
-        ("EL 0", b"\x1b[3;5H\x1b[0K"),
-        ("EL 1", b"\x1b[3;5H\x1b[1K"),
-        ("EL 2", b"\x1b[3;5H\x1b[2K"),
-        ("EL 4 (invalid)", b"\x1b[3;5H\x1b[4K"),
-        ("EL 0 at column 0", b"\x1b[3;1H\x1b[0K"),
-        ("EL 1 at the last column", b"\x1b[3;20H\x1b[1K"),
-    ]);
+    report_sweep(
+        "E8/E10",
+        &[
+            ("ED default (0)", b"\x1b[3;5H\x1b[J"),
+            ("ED 0", b"\x1b[3;5H\x1b[0J"),
+            ("ED 1", b"\x1b[3;5H\x1b[1J"),
+            ("ED 2", b"\x1b[3;5H\x1b[2J"),
+            ("ED 4 (invalid)", b"\x1b[3;5H\x1b[4J"),
+            ("ED 0 at the home cell", b"\x1b[1;1H\x1b[0J"),
+            ("ED 1 at the last cell", b"\x1b[6;20H\x1b[1J"),
+            ("EL default (0)", b"\x1b[3;5H\x1b[K"),
+            ("EL 0", b"\x1b[3;5H\x1b[0K"),
+            ("EL 1", b"\x1b[3;5H\x1b[1K"),
+            ("EL 2", b"\x1b[3;5H\x1b[2K"),
+            ("EL 4 (invalid)", b"\x1b[3;5H\x1b[4K"),
+            ("EL 0 at column 0", b"\x1b[3;1H\x1b[0K"),
+            ("EL 1 at the last column", b"\x1b[3;20H\x1b[1K"),
+        ],
+    );
 }
 
 /// **E12 REP**, whose whole risk is *what* it repeats. The matrix says it repeats
@@ -1545,32 +1810,41 @@ fn e8_e10_erase_in_display_and_line() {
 /// cursor move, one after a wide character, and one that runs off the row.
 #[test]
 fn e12_rep_boundaries() {
-    report_sweep("E12", &[
-        ("REP with no prior print", b"\x1b[2J\x1b[1;1H\x1b[3b"),
-        ("REP default", b"\x1b[6;1HZ\x1b[b"),
-        ("REP 0 (means 1)", b"\x1b[6;1HZ\x1b[0b"),
-        ("REP 5", b"\x1b[6;1HZ\x1b[5b"),
-        ("REP past the row", b"\x1b[6;1HZ\x1b[99b"),
-        ("REP after a control", b"\x1b[6;1HZ\r\x1b[3b"),
-        ("REP after a CUP", b"\x1b[6;1HZ\x1b[6;5H\x1b[3b"),
-        ("REP after a wide char", "\x1b[6;1H世\x1b[3b".as_bytes()),
-        ("REP after SGR", b"\x1b[6;1HZ\x1b[31m\x1b[3b"),
-    ]);
+    report_sweep(
+        "E12",
+        &[
+            ("REP with no prior print", b"\x1b[2J\x1b[1;1H\x1b[3b"),
+            ("REP default", b"\x1b[6;1HZ\x1b[b"),
+            ("REP 0 (means 1)", b"\x1b[6;1HZ\x1b[0b"),
+            ("REP 5", b"\x1b[6;1HZ\x1b[5b"),
+            ("REP past the row", b"\x1b[6;1HZ\x1b[99b"),
+            ("REP after a control", b"\x1b[6;1HZ\r\x1b[3b"),
+            ("REP after a CUP", b"\x1b[6;1HZ\x1b[6;5H\x1b[3b"),
+            ("REP after a wide char", "\x1b[6;1H世\x1b[3b".as_bytes()),
+            ("REP after SGR", b"\x1b[6;1HZ\x1b[31m\x1b[3b"),
+        ],
+    );
 }
 
 /// **E13 IRM insert mode**, including the two interactions the matrix claims elsewhere: a
 /// wide character at the last column, and the deferred wrap.
 #[test]
 fn e13_insert_mode() {
-    report_sweep("E13", &[
-        ("IRM off (baseline)", b"\x1b[4l\x1b[1;3HXY"),
-        ("IRM on", b"\x1b[4h\x1b[1;3HXY"),
-        ("IRM on at column 0", b"\x1b[4h\x1b[1;1HXY"),
-        ("IRM on at the last column", b"\x1b[4h\x1b[1;20HXY"),
-        ("IRM on then off", b"\x1b[4h\x1b[1;3HX\x1b[4lY"),
-        ("IRM on with a wide char", "\x1b[4h\x1b[1;3H世".as_bytes()),
-        ("IRM on with a wide char at the last column", "\x1b[4h\x1b[1;20H世".as_bytes()),
-    ]);
+    report_sweep(
+        "E13",
+        &[
+            ("IRM off (baseline)", b"\x1b[4l\x1b[1;3HXY"),
+            ("IRM on", b"\x1b[4h\x1b[1;3HXY"),
+            ("IRM on at column 0", b"\x1b[4h\x1b[1;1HXY"),
+            ("IRM on at the last column", b"\x1b[4h\x1b[1;20HXY"),
+            ("IRM on then off", b"\x1b[4h\x1b[1;3HX\x1b[4lY"),
+            ("IRM on with a wide char", "\x1b[4h\x1b[1;3H世".as_bytes()),
+            (
+                "IRM on with a wide char at the last column",
+                "\x1b[4h\x1b[1;20H世".as_bytes(),
+            ),
+        ],
+    );
 }
 
 /// **A limit of the fourth reader, measured rather than assumed.**
@@ -1591,7 +1865,10 @@ fn control_the_qwertty_reader_drops_the_wide_char_spacer() {
     assert_eq!(four.mt[0], "世 X", "we spell the spacer as a space");
     assert_eq!(four.rio[0], "世 X", "so does rio");
     assert_eq!(four.wez[0], "世 X", "so does wezterm");
-    assert_eq!(four.qw[0], "世X", "qwertty's dump omits it — a reader artifact, not an engine one");
+    assert_eq!(
+        four.qw[0], "世X",
+        "qwertty's dump omits it — a reader artifact, not an engine one"
+    );
 }
 
 /// **E11 — EL 0 at the deferred-wrap column.** The matrix records this as already matched to
@@ -1631,12 +1908,23 @@ fn e9_ed3_clears_history_and_keeps_the_screen() {
     let rio_after = rio.grid.history_size();
     let rio_screen = rio_rows_of(&rio, SWEEP_COLS, SWEEP_ROWS);
 
-    println!("E9 history before→after: mt {history_before}→{history_after}, rio {rio_before}→{rio_after}");
-    assert!(history_before > 0 && rio_before > 0, "the fill produced no history — the reader is blind");
+    println!(
+        "E9 history before→after: mt {history_before}→{history_after}, rio {rio_before}→{rio_after}"
+    );
+    assert!(
+        history_before > 0 && rio_before > 0,
+        "the fill produced no history — the reader is blind"
+    );
     assert_eq!(history_after, 0, "ED 3 must drop our history");
     assert_eq!(rio_after, 0, "ED 3 must drop rio's history");
-    assert_eq!(screen_before, screen_after, "ED 3 must not touch the visible screen");
-    assert_eq!(screen_after, rio_screen, "the visible screen must survive identically");
+    assert_eq!(
+        screen_before, screen_after,
+        "ED 3 must not touch the visible screen"
+    );
+    assert_eq!(
+        screen_after, rio_screen,
+        "the visible screen must survive identically"
+    );
 }
 
 /// **E14 — protected areas.** The matrix calls this `PARTIAL`: `?J` / `?K` are accepted but
@@ -1671,8 +1959,14 @@ fn e14_decsel_is_ignored_because_protection_is_not_modelled() {
         "R3-08 branch (a): `?2K` must erase nothing at all. Read `\"\"` — the whole line, \
          protected text included — while the aliasing stood"
     );
-    assert_eq!(four.mt[0], four.rio[0], "rio ignores DECSEL; we now agree with it");
-    assert_eq!(four.mt[0], four.wez[0], "and with wezterm, which is the majority D-03 followed");
+    assert_eq!(
+        four.mt[0], four.rio[0],
+        "rio ignores DECSEL; we now agree with it"
+    );
+    assert_eq!(
+        four.mt[0], four.wez[0],
+        "and with wezterm, which is the majority D-03 followed"
+    );
     assert_eq!(
         four.qw[0], "PROT",
         "qwertty is the one engine that models protection — the R7-02 capability, not this row"
@@ -1682,8 +1976,14 @@ fn e14_decsel_is_ignored_because_protection_is_not_modelled() {
     // erase still erases. Without it this test would pass on a terminal that had stopped
     // implementing EL altogether.
     let unprotected = edit_case(b"\x1b[1;1HPROTXXXX\x1b[1;1H\x1b[2K");
-    println!("E14 the same erase with no DECSCA at all: mt {:?}", unprotected.mt[0]);
-    assert_eq!(unprotected.mt[0], "", "the standard `\\e[2K` must still clear the line");
+    println!(
+        "E14 the same erase with no DECSCA at all: mt {:?}",
+        unprotected.mt[0]
+    );
+    assert_eq!(
+        unprotected.mt[0], "",
+        "the standard `\\e[2K` must still clear the line"
+    );
 }
 
 // ================================================= I. device queries ===
@@ -1713,14 +2013,21 @@ fn i4_i5_positional_replies_are_byte_identical() {
     let dsr = report_replies("I4 DSR 5", b"\x1b[5n");
     assert_eq!(dsr.mt, b"\x1b[0n", "DSR 5 must answer 'ready'");
     assert_eq!(dsr.mt, dsr.rio, "DSR 5 is a fixed status — rio must match");
-    assert_eq!(dsr.mt, dsr.wez, "DSR 5 is a fixed status — wezterm must match");
+    assert_eq!(
+        dsr.mt, dsr.wez,
+        "DSR 5 is a fixed status — wezterm must match"
+    );
 
     // CPR from several positions, including the origin and the far corner.
     for (name, bytes, want) in [
         ("home", &b"\x1b[1;1H\x1b[6n"[..], &b"\x1b[1;1R"[..]),
         ("middle", &b"\x1b[3;5H\x1b[6n"[..], &b"\x1b[3;5R"[..]),
         ("last cell", &b"\x1b[6;20H\x1b[6n"[..], &b"\x1b[6;20R"[..]),
-        ("after CUP past the end", &b"\x1b[99;99H\x1b[6n"[..], &b"\x1b[6;20R"[..]),
+        (
+            "after CUP past the end",
+            &b"\x1b[99;99H\x1b[6n"[..],
+            &b"\x1b[6;20R"[..],
+        ),
     ] {
         let three = three_replies(bytes);
         assert_eq!(three.mt, want, "I5 CPR {name}: ours");
@@ -1736,7 +2043,10 @@ fn i4_i5_positional_replies_are_byte_identical() {
 fn i5_c14_cpr_at_the_deferred_wrap_column() {
     let bytes = b"12345678901234567890\x1b[6n";
     let three = report_replies("I5/C14 CPR with the wrap armed (20 cols)", bytes);
-    assert_eq!(three.mt, b"\x1b[1;20R", "we must report the column the caret still occupies");
+    assert_eq!(
+        three.mt, b"\x1b[1;20R",
+        "we must report the column the caret still occupies"
+    );
     assert_eq!(three.rio, three.mt, "rio must agree");
     assert_eq!(three.wez, three.mt, "wezterm must agree");
 }
@@ -1746,12 +2056,23 @@ fn i5_c14_cpr_at_the_deferred_wrap_column() {
 #[test]
 fn i6_decxcpr_private_cursor_report() {
     let three = report_replies("I6 DECXCPR \\e[?6n from row 2 col 3", b"\x1b[2;3H\x1b[?6n");
-    assert_eq!(three.mt, b"\x1b[?2;3;1R", "ours carries row, column and page");
+    assert_eq!(
+        three.mt, b"\x1b[?2;3;1R",
+        "ours carries row, column and page"
+    );
     // Recorded, not required: whether the oracles implement the private form at all.
     println!(
         "I6 oracle support: rio {}, wezterm {}",
-        if three.rio.is_empty() { "silent" } else { "answers" },
-        if three.wez.is_empty() { "silent" } else { "answers" }
+        if three.rio.is_empty() {
+            "silent"
+        } else {
+            "answers"
+        },
+        if three.wez.is_empty() {
+            "silent"
+        } else {
+            "answers"
+        }
     );
 }
 
@@ -1768,8 +2089,16 @@ fn i1_i2_device_attributes_are_well_formed_and_truthful() {
     let da1 = report_replies("I1 DA1 \\e[c", b"\x1b[c");
     for (name, reply) in [("mt", &da1.mt), ("rio", &da1.rio), ("wez", &da1.wez)] {
         assert!(!reply.is_empty(), "{name} did not answer DA1 at all");
-        assert!(reply.starts_with(b"\x1b[?"), "{name}'s DA1 is not a private CSI: {:?}", show(reply));
-        assert!(reply.ends_with(b"c"), "{name}'s DA1 does not end in 'c': {:?}", show(reply));
+        assert!(
+            reply.starts_with(b"\x1b[?"),
+            "{name}'s DA1 is not a private CSI: {:?}",
+            show(reply)
+        );
+        assert!(
+            reply.ends_with(b"c"),
+            "{name}'s DA1 does not end in 'c': {:?}",
+            show(reply)
+        );
     }
     // Truthfulness: we must not advertise sixel (`4`) while K3/N1 record it as absent.
     let ours = String::from_utf8_lossy(&da1.mt).to_string();
@@ -1778,19 +2107,35 @@ fn i1_i2_device_attributes_are_well_formed_and_truthful() {
         .trim_end_matches('c')
         .split(';')
         .collect();
-    assert!(!params.contains(&"4"), "DA1 advertises sixel (4) that N1 records as unimplemented");
-    assert!(params.contains(&"62"), "DA1 should claim a VT220-class level: {ours:?}");
+    assert!(
+        !params.contains(&"4"),
+        "DA1 advertises sixel (4) that N1 records as unimplemented"
+    );
+    assert!(
+        params.contains(&"62"),
+        "DA1 should claim a VT220-class level: {ours:?}"
+    );
 
     // DA2 and DA1 must not be confused with each other; both are `c`-final.
     let da2 = report_replies("I2 DA2 \\e[>c", b"\x1b[>c");
-    assert!(!da2.mt.is_empty() && da2.mt.ends_with(b"c"), "DA2 must answer");
+    assert!(
+        !da2.mt.is_empty() && da2.mt.ends_with(b"c"),
+        "DA2 must answer"
+    );
     assert_ne!(da2.mt, da1.mt, "DA2 must not repeat DA1's answer");
-    assert!(da2.mt.starts_with(b"\x1b[>"), "DA2 must use the secondary form: {:?}", show(&da2.mt));
+    assert!(
+        da2.mt.starts_with(b"\x1b[>"),
+        "DA2 must use the secondary form: {:?}",
+        show(&da2.mt)
+    );
 
     // I3 DA3 is a `NO` row; recorded here because the probe is free and confirms silence
     // rather than a malformed answer.
     let da3 = report_replies("I3 DA3 \\e[=c (a NO row)", b"\x1b[=c");
-    assert!(da3.mt.is_empty(), "we should stay silent on DA3, not answer badly");
+    assert!(
+        da3.mt.is_empty(),
+        "we should stay silent on DA3, not answer badly"
+    );
 }
 
 /// **I7 XTVERSION** — a DCS-framed identity. Same grading rule; what is checked is that the
@@ -1799,8 +2144,16 @@ fn i1_i2_device_attributes_are_well_formed_and_truthful() {
 fn i7_xtversion_is_a_well_formed_dcs() {
     let three = report_replies("I7 XTVERSION \\e[>q", b"\x1b[>q");
     assert!(!three.mt.is_empty(), "we must answer XTVERSION");
-    assert!(three.mt.starts_with(b"\x1bP>|"), "XTVERSION must open with DCS >| : {:?}", show(&three.mt));
-    assert!(three.mt.ends_with(b"\x1b\\"), "XTVERSION must close with ST: {:?}", show(&three.mt));
+    assert!(
+        three.mt.starts_with(b"\x1bP>|"),
+        "XTVERSION must open with DCS >| : {:?}",
+        show(&three.mt)
+    );
+    assert!(
+        three.mt.ends_with(b"\x1b\\"),
+        "XTVERSION must close with ST: {:?}",
+        show(&three.mt)
+    );
 }
 
 /// **I8 / K1 XTGETTCAP** — `PARTIAL` in the matrix: three capability names answered, `TN`
@@ -1812,25 +2165,46 @@ fn i7_xtversion_is_a_well_formed_dcs() {
 fn i8_k1_xtgettcap_answers_and_refusals_are_well_formed() {
     // `Co` = number of colours, hex-encoded as `436f`.
     let known = report_replies("I8 XTGETTCAP Co (known)", b"\x1bP+q436f\x1b\\");
-    assert!(known.mt.starts_with(b"\x1bP1+r"), "a known capability must answer DCS 1+r: {:?}", show(&known.mt));
-    assert!(known.mt.ends_with(b"\x1b\\"), "and close with ST: {:?}", show(&known.mt));
+    assert!(
+        known.mt.starts_with(b"\x1bP1+r"),
+        "a known capability must answer DCS 1+r: {:?}",
+        show(&known.mt)
+    );
+    assert!(
+        known.mt.ends_with(b"\x1b\\"),
+        "and close with ST: {:?}",
+        show(&known.mt)
+    );
 
     // `TN` = terminal name, hex `544e` — deliberately refused per the matrix.
-    let refused = report_replies("I8 XTGETTCAP TN (deliberately refused)", b"\x1bP+q544e\x1b\\");
+    let refused = report_replies(
+        "I8 XTGETTCAP TN (deliberately refused)",
+        b"\x1bP+q544e\x1b\\",
+    );
     assert!(
         !refused.mt.is_empty(),
         "a deliberate refusal must still be a reply — silence hangs a client that waits"
     );
-    assert!(refused.mt.starts_with(b"\x1bP0+r"), "a refusal must be DCS 0+r: {:?}", show(&refused.mt));
+    assert!(
+        refused.mt.starts_with(b"\x1bP0+r"),
+        "a refusal must be DCS 0+r: {:?}",
+        show(&refused.mt)
+    );
 
     // A name no engine has, hex for `zz`.
     let unknown = report_replies("I8 XTGETTCAP zz (unknown)", b"\x1bP+q7a7a\x1b\\");
-    assert!(unknown.mt.starts_with(b"\x1bP0+r"), "an unknown capability must be refused, not ignored");
+    assert!(
+        unknown.mt.starts_with(b"\x1bP0+r"),
+        "an unknown capability must be refused, not ignored"
+    );
 
     // Malformed payload: odd-length hex. The reply may be anything, but it must not hang or
     // leak the payload onto the screen.
     let malformed = report_replies("I8 XTGETTCAP malformed (odd hex)", b"\x1bP+q436\x1b\\");
-    println!("I8 malformed accepted without panic; ours {:?}", show(&malformed.mt));
+    println!(
+        "I8 malformed accepted without panic; ours {:?}",
+        show(&malformed.mt)
+    );
 }
 
 /// **I9 / K2 DECRQSS** — same shape of question. Three settings answered, the rest given an
@@ -1843,12 +2217,23 @@ fn i9_k2_decrqss_answers_and_refusals_are_well_formed() {
         ("DECSTBM (r)", &b"\x1bP$qr\x1b\\"[..], true),
         ("SGR (m)", &b"\x1bP$qm\x1b\\"[..], true),
         ("DECSCUSR ( q)", &b"\x1bP$q q\x1b\\"[..], true),
-        ("DECSLRM (s) — refused by design", &b"\x1bP$qs\x1b\\"[..], false),
-        ("DECSCL (\"p) — refused by design", &b"\x1bP$q\"p\x1b\\"[..], false),
+        (
+            "DECSLRM (s) — refused by design",
+            &b"\x1bP$qs\x1b\\"[..],
+            false,
+        ),
+        (
+            "DECSCL (\"p) — refused by design",
+            &b"\x1bP$q\"p\x1b\\"[..],
+            false,
+        ),
         ("nonsense (Zz)", &b"\x1bP$qZz\x1b\\"[..], false),
     ] {
         let three = report_replies(&format!("I9 DECRQSS {name}"), request);
-        assert!(!three.mt.is_empty(), "I9 {name}: silence hangs a client that waits for a reply");
+        assert!(
+            !three.mt.is_empty(),
+            "I9 {name}: silence hangs a client that waits for a reply"
+        );
         let prefix: &[u8] = if want_ok { b"\x1bP1$r" } else { b"\x1bP0$r" };
         assert!(
             three.mt.starts_with(prefix),
@@ -1856,7 +2241,10 @@ fn i9_k2_decrqss_answers_and_refusals_are_well_formed() {
             show(prefix),
             show(&three.mt)
         );
-        assert!(three.mt.ends_with(b"\x1b\\"), "I9 {name}: must close with ST");
+        assert!(
+            three.mt.ends_with(b"\x1b\\"),
+            "I9 {name}: must close with ST"
+        );
     }
 }
 
@@ -1866,10 +2254,16 @@ fn i9_k2_decrqss_answers_and_refusals_are_well_formed() {
 #[test]
 fn i9_decrqss_reports_the_setting_that_was_actually_set() {
     let stbm = our_reply(b"\x1b[2;5r\x1bP$qr\x1b\\");
-    assert_eq!(stbm, b"\x1bP1$r2;5r\x1b\\", "DECSTBM must read back the region that was set");
+    assert_eq!(
+        stbm, b"\x1bP1$r2;5r\x1b\\",
+        "DECSTBM must read back the region that was set"
+    );
 
     let cusr = our_reply(b"\x1b[4 q\x1bP$q q\x1b\\");
-    assert_eq!(cusr, b"\x1bP1$r4 q\x1b\\", "DECSCUSR must read back the shape that was set");
+    assert_eq!(
+        cusr, b"\x1bP1$r4 q\x1b\\",
+        "DECSCUSR must read back the shape that was set"
+    );
 }
 
 /// **I9's colour half — a defect no oracle can witness, so it is graded against the
@@ -1893,7 +2287,11 @@ fn i9_decrqss_reports_the_setting_that_was_actually_set() {
 fn i9_decrqss_sgr_readback_keeps_the_indexed_colour() {
     let body = |bytes: &[u8]| {
         let reply = our_reply(bytes);
-        assert!(reply.starts_with(b"\x1bP1$r") && reply.ends_with(b"m\x1b\\"), "not an SGR readback: {:?}", show(&reply));
+        assert!(
+            reply.starts_with(b"\x1bP1$r") && reply.ends_with(b"m\x1b\\"),
+            "not an SGR readback: {:?}",
+            show(&reply)
+        );
         String::from_utf8_lossy(&reply[5..reply.len() - 3]).to_string()
     };
 
@@ -1907,9 +2305,18 @@ fn i9_decrqss_sgr_readback_keeps_the_indexed_colour() {
     );
 
     // The parts that were already right, pinned so they cannot regress with the fix.
-    assert!(indexed.split(';').any(|p| p == "1"), "bold must survive the round trip: {indexed:?}");
-    assert!(indexed.starts_with('0'), "the answer should open with a reset: {indexed:?}");
-    assert_eq!(truecolour, "0;38;2;1;2;3", "an SGR that really was truecolour round-trips exactly");
+    assert!(
+        indexed.split(';').any(|p| p == "1"),
+        "bold must survive the round trip: {indexed:?}"
+    );
+    assert!(
+        indexed.starts_with('0'),
+        "the answer should open with a reset: {indexed:?}"
+    );
+    assert_eq!(
+        truecolour, "0;38;2;1;2;3",
+        "an SGR that really was truecolour round-trips exactly"
+    );
     assert_eq!(default, "0", "a default foreground reports nothing at all");
 
     // **DEFECT I9-a, fixed 2026-08-17 (R3-05).** `31` was reported as a theme-resolved RGB
@@ -1920,14 +2327,23 @@ fn i9_decrqss_sgr_readback_keeps_the_indexed_colour() {
     // No runtime witness exists either way (rio has no DECRQSS, wezterm refuses `m`), so what
     // this test now enforces is xterm's `ctlseqs` plus internal consistency: whatever comes
     // back must reproduce the state it describes, which a literal triple does not.
-    assert_eq!(indexed, "0;1;31", "SGR 31 must come back as 31: {indexed:?}");
-    assert_eq!(cube, "0;38;5;9", "SGR 38;5;9 must come back as 38;5;9, not as 91: {cube:?}");
+    assert_eq!(
+        indexed, "0;1;31",
+        "SGR 31 must come back as 31: {indexed:?}"
+    );
+    assert_eq!(
+        cube, "0;38;5;9",
+        "SGR 38;5;9 must come back as 38;5;9, not as 91: {cube:?}"
+    );
 
     // The replay half of "round trip", asserted rather than argued: feeding the answer back
     // must reproduce the answer. A report that resolved the index would pass the two
     // assertions above and fail this one the moment the palette moved beneath it.
     let replayed = body(format!("\x1b[{indexed}m\x1bP$qm\x1b\\").as_bytes());
-    assert_eq!(replayed, indexed, "the answer must be replayable into the same state");
+    assert_eq!(
+        replayed, indexed,
+        "the answer must be replayable into the same state"
+    );
 }
 
 /// What a DECRQM answer says, with each state's two spellings folded together — wezterm
@@ -1949,7 +2365,11 @@ fn parse_mode_answer(reply: &[u8], mode: u16, private: bool) -> ModeAnswer {
         return ModeAnswer::Silent;
     }
     let text = String::from_utf8_lossy(reply);
-    let prefix = if private { format!("\x1b[?{mode};") } else { format!("\x1b[{mode};") };
+    let prefix = if private {
+        format!("\x1b[?{mode};")
+    } else {
+        format!("\x1b[{mode};")
+    };
     let Some(rest) = text.strip_prefix(prefix.as_str()) else {
         return ModeAnswer::Malformed;
     };
@@ -1962,7 +2382,11 @@ fn parse_mode_answer(reply: &[u8], mode: u16, private: bool) -> ModeAnswer {
 }
 
 fn mode_answers(setup: &[u8], mode: u16, private: bool) -> Three<ModeAnswer> {
-    let q = if private { format!("\x1b[?{mode}$p") } else { format!("\x1b[{mode}$p") };
+    let q = if private {
+        format!("\x1b[?{mode}$p")
+    } else {
+        format!("\x1b[{mode}$p")
+    };
     let mut bytes = setup.to_vec();
     bytes.extend_from_slice(q.as_bytes());
     let replies = three_replies(&bytes);
@@ -1981,9 +2405,11 @@ fn mode_answers(setup: &[u8], mode: u16, private: bool) -> Three<ModeAnswer> {
 fn control_the_mode_reader_sees_a_flip_on_every_engine() {
     let on = mode_answers(b"\x1b[?25h", 25, true);
     let off = mode_answers(b"\x1b[?25l", 25, true);
-    for (name, a, b) in
-        [("mt", on.mt, off.mt), ("rio", on.rio, off.rio), ("wez", on.wez, off.wez)]
-    {
+    for (name, a, b) in [
+        ("mt", on.mt, off.mt),
+        ("rio", on.rio, off.rio),
+        ("wez", on.wez, off.wez),
+    ] {
         assert_eq!(a, ModeAnswer::Set, "{name} did not report ?25 set");
         assert_eq!(b, ModeAnswer::Reset, "{name} did not report ?25 reset");
     }
@@ -2004,21 +2430,30 @@ fn i11_ansi_decrqm_is_honest_about_what_it_does_not_model() {
         let reset = mode_answers(format!("\x1b[{mode}l").as_bytes(), mode, false);
         println!("I11 {name} ({mode}): set {:?} reset {:?}", set, reset);
         assert_eq!(set.mt, ModeAnswer::Set, "I11 {name} must report itself set");
-        assert_eq!(reset.mt, ModeAnswer::Reset, "I11 {name} must report itself reset");
+        assert_eq!(
+            reset.mt,
+            ModeAnswer::Reset,
+            "I11 {name} must report itself reset"
+        );
     }
 
     // The ones that are not modelled must be refused, never described.
-    for (mode, name) in [(2u16, "KAM"), (12, "SRM"), (
-        21, "GATM/unassigned",
-    )] {
+    for (mode, name) in [(2u16, "KAM"), (12, "SRM"), (21, "GATM/unassigned")] {
         let three = mode_answers(b"", mode, false);
-        println!("I11 {name} ({mode}) unmodelled: mt {:?} rio {:?} wez {:?}", three.mt, three.rio, three.wez);
+        println!(
+            "I11 {name} ({mode}) unmodelled: mt {:?} rio {:?} wez {:?}",
+            three.mt, three.rio, three.wez
+        );
         assert_ne!(
             three.mt,
             ModeAnswer::Silent,
             "I11 {name}: silence hangs a client that probes and waits"
         );
-        assert_ne!(three.mt, ModeAnswer::Malformed, "I11 {name}: the answer is not a DECRPM");
+        assert_ne!(
+            three.mt,
+            ModeAnswer::Malformed,
+            "I11 {name}: the answer is not a DECRPM"
+        );
         assert_eq!(
             three.mt,
             ModeAnswer::Unrecognized,
@@ -2040,16 +2475,36 @@ fn i11_ansi_decrqm_is_honest_about_what_it_does_not_model() {
 fn j2_osc4_query_framing_and_terminator_echo() {
     // ST-terminated request.
     let st = report_replies("J2 OSC 4 query index 1, ST-terminated", b"\x1b]4;1;?\x1b\\");
-    assert!(st.mt.starts_with(b"\x1b]4;1;rgb:"), "must echo the index and an rgb: spec: {:?}", show(&st.mt));
-    assert!(st.mt.ends_with(b"\x1b\\"), "an ST request must get an ST reply: {:?}", show(&st.mt));
+    assert!(
+        st.mt.starts_with(b"\x1b]4;1;rgb:"),
+        "must echo the index and an rgb: spec: {:?}",
+        show(&st.mt)
+    );
+    assert!(
+        st.mt.ends_with(b"\x1b\\"),
+        "an ST request must get an ST reply: {:?}",
+        show(&st.mt)
+    );
 
     // BEL-terminated request — the same query, the other spelling.
     let bel = report_replies("J2 OSC 4 query index 1, BEL-terminated", b"\x1b]4;1;?\x07");
-    assert!(bel.mt.starts_with(b"\x1b]4;1;rgb:"), "must echo the index: {:?}", show(&bel.mt));
-    assert!(bel.mt.ends_with(b"\x07"), "a BEL request must get a BEL reply: {:?}", show(&bel.mt));
+    assert!(
+        bel.mt.starts_with(b"\x1b]4;1;rgb:"),
+        "must echo the index: {:?}",
+        show(&bel.mt)
+    );
+    assert!(
+        bel.mt.ends_with(b"\x07"),
+        "a BEL request must get a BEL reply: {:?}",
+        show(&bel.mt)
+    );
 
     // The bodies must be the same colour in both spellings.
-    assert_eq!(&st.mt[..st.mt.len() - 2], &bel.mt[..bel.mt.len() - 1], "the terminator changed the colour");
+    assert_eq!(
+        &st.mt[..st.mt.len() - 2],
+        &bel.mt[..bel.mt.len() - 1],
+        "the terminator changed the colour"
+    );
 }
 
 /// **J2's substance — does a set actually take?** Set index 1 to a known colour, then read it
@@ -2068,7 +2523,11 @@ fn j2_osc4_set_then_query_round_trips() {
     // read it back, and see whether the value moved.
     let before = our_reply(b"\x1b]4;200;?\x1b\\");
     let after = our_reply(b"\x1b]4;200;rgb:ff/00/00\x1b\\\x1b]4;200;?\x1b\\");
-    println!("J2 index 200 before {:?}, after a set {:?}", show(&before), show(&after));
+    println!(
+        "J2 index 200 before {:?}, after a set {:?}",
+        show(&before),
+        show(&after)
+    );
     let rio_after = rio_reply(b"\x1b]4;200;rgb:ff/00/00\x1b\\\x1b]4;200;?\x1b\\");
     println!("J2 index 200 after a set, rio: {:?}", show(&rio_after));
 }
@@ -2086,8 +2545,14 @@ fn j2_osc4_boundaries_and_malformed_input() {
         ("index 99999", &b"\x1b]4;99999;?\x1b\\"[..]),
         ("no index", &b"\x1b]4;?\x1b\\"[..]),
         ("empty", &b"\x1b]4\x1b\\"[..]),
-        ("garbage spec", &b"\x1b]4;1;notacolour\x1b\\\x1b]4;1;?\x1b\\"[..]),
-        ("multi-pair set", &b"\x1b]4;1;rgb:11/22/33;2;rgb:44/55/66\x1b\\\x1b]4;2;?\x1b\\"[..]),
+        (
+            "garbage spec",
+            &b"\x1b]4;1;notacolour\x1b\\\x1b]4;1;?\x1b\\"[..],
+        ),
+        (
+            "multi-pair set",
+            &b"\x1b]4;1;rgb:11/22/33;2;rgb:44/55/66\x1b\\\x1b]4;2;?\x1b\\"[..],
+        ),
     ] {
         let three = three_replies(bytes);
         println!(
@@ -2112,7 +2577,10 @@ fn j2_osc4_boundaries_and_malformed_input() {
             "index {index} must answer, and answer about itself: {:?}",
             show(&three.mt)
         );
-        assert_eq!(three.mt, three.wez, "index {index}: our answer must be wezterm's, byte for byte");
+        assert_eq!(
+            three.mt, three.wez,
+            "index {index}: our answer must be wezterm's, byte for byte"
+        );
         assert!(!three.rio.is_empty(), "rio must answer index {index}");
         if three.rio != three.mt {
             rio_disagreed.push(index);
@@ -2132,13 +2600,19 @@ fn j2_osc4_boundaries_and_malformed_input() {
     for index in [16u16, 231, 232, 255] {
         let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
         let three = three_replies(&bytes);
-        assert_eq!(three.mt, three.rio, "index {index}: the cube's corners and the grey ramp are unanimous");
+        assert_eq!(
+            three.mt, three.rio,
+            "index {index}: the cube's corners and the grey ramp are unanimous"
+        );
     }
     // Two controls, because a reader stuck at "answer" passes as quietly as one stuck at
     // "silence" (METHOD §6). The indices we answered all along must still answer —
     for index in [0u16, 7, 15] {
         let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
-        assert!(!our_reply(&bytes).is_empty(), "index {index} must answer on our side");
+        assert!(
+            !our_reply(&bytes).is_empty(),
+            "index {index} must answer on our side"
+        );
     }
     // — and past the palette there is nothing to report, on any engine. `99999` is the one
     // that catches a bound checked after the cast rather than before it: as a `u8` it is 159,
@@ -2147,7 +2621,11 @@ fn j2_osc4_boundaries_and_malformed_input() {
         let bytes = format!("\x1b]4;{index};?\x1b\\").into_bytes();
         let three = three_replies(&bytes);
         for (name, reply) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
-            assert!(reply.is_empty(), "{name}: index {index} is past the palette: {:?}", show(reply));
+            assert!(
+                reply.is_empty(),
+                "{name}: index {index} is past the palette: {:?}",
+                show(reply)
+            );
         }
     }
 }
@@ -2194,12 +2672,18 @@ fn j5_osc_10_11_12_queries_and_sets() {
     // direction. The seam is that the core stores and reports; compositing stays the renderer's.
     for (osc, name) in [(10u16, "foreground"), (11, "background"), (12, "cursor")] {
         let before = our_reply(format!("\x1b]{osc};?\x1b\\").as_bytes());
-        let after = our_reply(format!("\x1b]{osc};rgb:12/34/56\x1b\\\x1b]{osc};?\x1b\\").as_bytes());
-        let wez_after = wez_reply(format!("\x1b]{osc};rgb:12/34/56\x1b\\\x1b]{osc};?\x1b\\").as_bytes());
+        let after =
+            our_reply(format!("\x1b]{osc};rgb:12/34/56\x1b\\\x1b]{osc};?\x1b\\").as_bytes());
+        let wez_after =
+            wez_reply(format!("\x1b]{osc};rgb:12/34/56\x1b\\\x1b]{osc};?\x1b\\").as_bytes());
         println!(
             "J5 OSC {osc} ({name}) set: ours {} | wezterm {}",
             if before == after { "IGNORED" } else { "took" },
-            if wez_after.windows(2).any(|w| w == b"12") { "took" } else { "IGNORED" }
+            if wez_after.windows(2).any(|w| w == b"12") {
+                "took"
+            } else {
+                "IGNORED"
+            }
         );
         assert_ne!(
             before, after,
@@ -2233,15 +2717,26 @@ fn j1_j3_osc_state_boundaries() {
     assert_eq!(plain, "hello", "OSC 0 must set the title");
     assert!(rev > 0, "and bump the revision so the UI can diff");
 
-    assert_eq!(title_of(b"\x1b]2;via osc 2\x07").0, "via osc 2", "OSC 2 is the same slot");
-    assert_eq!(title_of(b"\x1b]0;\x1b\\").0, "", "an empty title must clear it, not be ignored");
+    assert_eq!(
+        title_of(b"\x1b]2;via osc 2\x07").0,
+        "via osc 2",
+        "OSC 2 is the same slot"
+    );
+    assert_eq!(
+        title_of(b"\x1b]0;\x1b\\").0,
+        "",
+        "an empty title must clear it, not be ignored"
+    );
 
     // Unterminated: the title must not be set from a string that never ended.
     let (unterminated, unterminated_rev) = title_of(b"\x1b]0;never ends");
     println!("J1 unterminated OSC 0: title {unterminated:?}, revision {unterminated_rev}");
 
     // A control byte inside the payload — a sanitisation question, not a parsing one.
-    println!("J1 title with an embedded newline: {:?}", title_of(b"\x1b]0;a\nb\x1b\\").0);
+    println!(
+        "J1 title with an embedded newline: {:?}",
+        title_of(b"\x1b]0;a\nb\x1b\\").0
+    );
 
     // J3: OSC 7 keeps the path and discards the host, per the matrix.
     let cwd_of = |bytes: &[u8]| {
@@ -2249,10 +2744,20 @@ fn j1_j3_osc_state_boundaries() {
         t.advance(bytes, 0);
         t.state.cwd.clone()
     };
-    assert_eq!(cwd_of(b"\x1b]7;file://host/tmp/x\x1b\\"), Some("/tmp/x".into()), "host discarded, path kept");
-    println!("J3 OSC 7 with no scheme: {:?}", cwd_of(b"\x1b]7;/tmp/y\x1b\\"));
+    assert_eq!(
+        cwd_of(b"\x1b]7;file://host/tmp/x\x1b\\"),
+        Some("/tmp/x".into()),
+        "host discarded, path kept"
+    );
+    println!(
+        "J3 OSC 7 with no scheme: {:?}",
+        cwd_of(b"\x1b]7;/tmp/y\x1b\\")
+    );
     println!("J3 OSC 7 empty: {:?}", cwd_of(b"\x1b]7;\x1b\\"));
-    println!("J3 OSC 7 percent-encoded: {:?}", cwd_of(b"\x1b]7;file://h/tmp/a%20b\x1b\\"));
+    println!(
+        "J3 OSC 7 percent-encoded: {:?}",
+        cwd_of(b"\x1b]7;file://h/tmp/a%20b\x1b\\")
+    );
 }
 
 // ============================================== Q. reset, O/F. alt screen ===
@@ -2277,32 +2782,58 @@ fn q1_q2_reset_clears_the_right_things() {
         bytes.extend_from_slice(reset);
 
         // Modes, via DECRQM, on all three engines.
-        for (mode, private, label) in
-            [(7u16, true, "DECAWM"), (25, true, "DECTCEM"), (1, true, "DECCKM"), (6, true, "DECOM"), (4, false, "IRM"), (20, false, "LNM")]
-        {
+        for (mode, private, label) in [
+            (7u16, true, "DECAWM"),
+            (25, true, "DECTCEM"),
+            (1, true, "DECCKM"),
+            (6, true, "DECOM"),
+            (4, false, "IRM"),
+            (20, false, "LNM"),
+        ] {
             let three = mode_answers(&bytes, mode, private);
-            println!("{name} {label}: mt {:?} rio {:?} wez {:?}", three.mt, three.rio, three.wez);
+            println!(
+                "{name} {label}: mt {:?} rio {:?} wez {:?}",
+                three.mt, three.rio, three.wez
+            );
         }
 
         // Screen, cursor and the scroll region, ours against both witnesses.
         let rows = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
         let cursor = three_cursor(&bytes, SWEEP_COLS, SWEEP_ROWS);
-        println!("{name} grid row2: mt {:?} rio {:?} wez {:?} qw {:?}", rows.mt[2], rows.rio[2], rows.wez[2], rows.qw[2]);
-        println!("{name} cursor:   mt {:?} rio {:?} wez {:?}", cursor.mt, cursor.rio, cursor.wez);
+        println!(
+            "{name} grid row2: mt {:?} rio {:?} wez {:?} qw {:?}",
+            rows.mt[2], rows.rio[2], rows.wez[2], rows.qw[2]
+        );
+        println!(
+            "{name} cursor:   mt {:?} rio {:?} wez {:?}",
+            cursor.mt, cursor.rio, cursor.wez
+        );
 
         // Tab stops, probed the only way they are observable: tab and see where it lands.
         let mut probe = bytes.clone();
         probe.extend_from_slice(b"\x1b[1;1H\t");
         let tabs = tab_landing(&probe);
-        println!("{name} first tab stop after reset: mt {:?} rio {:?} wez {:?} qw {:?}", tabs.mt, tabs.rio, tabs.wez, tabs.qw);
+        println!(
+            "{name} first tab stop after reset: mt {:?} rio {:?} wez {:?} qw {:?}",
+            tabs.mt, tabs.rio, tabs.wez, tabs.qw
+        );
 
         // The scroll region, probed by scrolling and seeing what moves.
         let mut region = bytes.clone();
         region.extend_from_slice(b"\x1b[1;1HA\r\nB\r\nC\r\nD\r\nE\r\nF\r\nG");
         let after = four_rows(&region, SWEEP_COLS, SWEEP_ROWS);
-        println!("{name} region after reset (7 lines into 6 rows): mt {:?}", after.mt);
-        println!("{name}                                            rio {:?}", after.rio);
-        println!("{name}                                            wez {:?}", after.wez);
+        println!(
+            "{name} region after reset (7 lines into 6 rows): mt {:?}",
+            after.mt
+        );
+        println!(
+            "{name}                                            rio {:?}",
+            after.rio
+        );
+        println!(
+            "{name}                                            wez {:?}",
+            after.wez
+        );
     }
 }
 
@@ -2322,9 +2853,19 @@ fn q2_decstr_preserves_the_screen_where_ris_clears_it() {
     after_soft.report("Q2 DECSTR — the screen must survive");
     after_hard.report("Q1 RIS — the screen must go");
 
-    assert_eq!(after_soft.mt[0], "keep me", "DECSTR must not clear the screen");
-    for (name, rows) in [("rio", &after_soft.rio), ("wez", &after_soft.wez), ("qw", &after_soft.qw)] {
-        assert_eq!(rows[0], "keep me", "{name}: DECSTR must not clear the screen");
+    assert_eq!(
+        after_soft.mt[0], "keep me",
+        "DECSTR must not clear the screen"
+    );
+    for (name, rows) in [
+        ("rio", &after_soft.rio),
+        ("wez", &after_soft.wez),
+        ("qw", &after_soft.qw),
+    ] {
+        assert_eq!(
+            rows[0], "keep me",
+            "{name}: DECSTR must not clear the screen"
+        );
     }
     assert_eq!(after_hard.mt[0], "", "RIS must clear the screen");
 }
@@ -2342,11 +2883,21 @@ fn q2_decstr_preserves_the_screen_where_ris_clears_it() {
 fn q2_decstr_leaves_lnm_alone_where_ris_clears_it() {
     let soft = mode_answers(b"\x1b[20h\x1b[!p", 20, false);
     let hard = mode_answers(b"\x1b[20h\x1bc", 20, false);
-    println!("Q2-a LNM after DECSTR: mt {:?} rio {:?} wez {:?}", soft.mt, soft.rio, soft.wez);
-    println!("Q1   LNM after RIS:    mt {:?} rio {:?} wez {:?}", hard.mt, hard.rio, hard.wez);
+    println!(
+        "Q2-a LNM after DECSTR: mt {:?} rio {:?} wez {:?}",
+        soft.mt, soft.rio, soft.wez
+    );
+    println!(
+        "Q1   LNM after RIS:    mt {:?} rio {:?} wez {:?}",
+        hard.mt, hard.rio, hard.wez
+    );
 
     for (name, answer) in [("mt", soft.mt), ("wez", soft.wez)] {
-        assert_eq!(answer, ModeAnswer::Set, "{name}: DECSTR must leave LNM as it found it");
+        assert_eq!(
+            answer,
+            ModeAnswer::Set,
+            "{name}: DECSTR must leave LNM as it found it"
+        );
     }
     // The control that keeps the assertion above from passing on a terminal that answers
     // `Set` to everything: the same probe through RIS, which *is* specified to clear LNM.
@@ -2375,7 +2926,10 @@ fn q1_ris_and_the_scrollback_the_matrix_says_it_keeps() {
     let rio_after = rio.grid.history_size();
 
     println!("Q1 RIS scrollback: mt {before}→{after}, rio {rio_before}→{rio_after}");
-    assert!(before > 0 && rio_before > 0, "the fill produced no history — the reader is blind");
+    assert!(
+        before > 0 && rio_before > 0,
+        "the fill produced no history — the reader is blind"
+    );
 }
 
 /// **O5 / F6 — the alternate screen across a resize.** §6 names this unwitnessed, and it is
@@ -2408,26 +2962,49 @@ fn o5_f6_alternate_screen_resize_keeps_the_bottom_and_the_primary() {
     let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
     wez.advance_bytes(b"P1\r\nP2\r\nP3\r\nP4\r\nP5\r\nP6");
     wez.advance_bytes(setup);
-    wez.resize(TerminalSize { rows: 3, cols: SWEEP_COLS as usize, pixel_width: 0, pixel_height: 0, dpi: 0 });
+    wez.resize(TerminalSize {
+        rows: 3,
+        cols: SWEEP_COLS as usize,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    });
     let wez_alt = wez_rows_of(&mut wez, SWEEP_COLS, 3);
 
     let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
     let mut parser = Processor::default();
     parser.advance(&mut rio, b"P1\r\nP2\r\nP3\r\nP4\r\nP5\r\nP6");
     parser.advance(&mut rio, setup);
-    rio.resize(Size { cols: SWEEP_COLS as usize, rows: 3 });
+    rio.resize(Size {
+        cols: SWEEP_COLS as usize,
+        rows: 3,
+    });
     let rio_alt = rio_rows_of(&rio, SWEEP_COLS, 3);
 
-    println!("O5 alt after a 6→3 shrink:\n  mt  {alt_after:?}\n  rio {rio_alt:?}\n  wez {wez_alt:?}");
-    let trimmed = |rows: &[String]| rows.iter().map(|r| r.trim_end().to_string()).collect::<Vec<_>>();
+    println!(
+        "O5 alt after a 6→3 shrink:\n  mt  {alt_after:?}\n  rio {rio_alt:?}\n  wez {wez_alt:?}"
+    );
+    let trimmed = |rows: &[String]| {
+        rows.iter()
+            .map(|r| r.trim_end().to_string())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
         trimmed(&alt_after),
         vec!["A4", "A5", "A6"],
         "R3-09: the shrink must keep the last rows — the status line is on the last one. Read \
          [A1, A2, A3] while we dropped from the bottom"
     );
-    assert_eq!(trimmed(&rio_alt), trimmed(&alt_after), "rio keeps the same three rows");
-    assert_eq!(trimmed(&wez_alt), trimmed(&alt_after), "and so does wezterm — 2 of 2 measured");
+    assert_eq!(
+        trimmed(&rio_alt),
+        trimmed(&alt_after),
+        "rio keeps the same three rows"
+    );
+    assert_eq!(
+        trimmed(&wez_alt),
+        trimmed(&alt_after),
+        "and so does wezterm — 2 of 2 measured"
+    );
 
     // Back to the primary, at the original height, and the question that matters.
     ours.resize(SWEEP_COLS, SWEEP_ROWS);
@@ -2454,7 +3031,10 @@ fn f6_the_three_alt_screen_codes_are_distinguished() {
             cursor.mt, cursor.rio, cursor.wez, rows.mt[2]
         );
         // `\e[3;5H` is 1-based, so the text starts at column 4.
-        assert_eq!(rows.mt[2], "    primary", "the primary screen's text must come back after ?{code}l");
+        assert_eq!(
+            rows.mt[2], "    primary",
+            "the primary screen's text must come back after ?{code}l"
+        );
     }
 }
 
@@ -2469,7 +3049,14 @@ use mt_core::mouse::{Button, MouseEvent as MtMouse, MouseModifiers, Tracking, en
 use wezterm_term::input::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 /// What MetalTerm puts on the wire for one pointer event.
-fn mt_mouse(tracking: Tracking, kind: MtMouse, button: Button, col: u16, row: u16, mods: MouseModifiers) -> Vec<u8> {
+fn mt_mouse(
+    tracking: Tracking,
+    kind: MtMouse,
+    button: Button,
+    col: u16,
+    row: u16,
+    mods: MouseModifiers,
+) -> Vec<u8> {
     let mut out = Vec::new();
     encode(tracking, kind, button, col, row, mods, &mut out);
     out
@@ -2521,7 +3108,10 @@ fn wez_mouse_after(
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
         {
-            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            let buf = replies
+                .0
+                .lock()
+                .expect("the writer thread is the only other holder");
             if buf.len() > mark {
                 return buf[mark..].to_vec();
             }
@@ -2533,7 +3123,15 @@ fn wez_mouse_after(
     }
 }
 
-fn wez_mouse(modes: &[u8], kind: MouseEventKind, button: MouseButton, x: usize, y: i64, mods: KeyModifiers, cols: u16) -> Vec<u8> {
+fn wez_mouse(
+    modes: &[u8],
+    kind: MouseEventKind,
+    button: MouseButton,
+    x: usize,
+    y: i64,
+    mods: KeyModifiers,
+    cols: u16,
+) -> Vec<u8> {
     wez_mouse_after(modes, &[], kind, button, x, y, mods, cols)
 }
 
@@ -2541,99 +3139,354 @@ fn wez_mouse(modes: &[u8], kind: MouseEventKind, button: MouseButton, x: usize, 
 /// vacuous: an encoder that returns empty for everything, on either side.
 #[test]
 fn control_both_mouse_encoders_produce_bytes_and_vary() {
-    let sgr = Tracking { buttons: true, sgr: true, ..Default::default() };
-    let a = mt_mouse(sgr, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default());
-    let b = mt_mouse(sgr, MtMouse::Press, Button::Left, 9, 4, MouseModifiers::default());
-    assert!(!a.is_empty(), "our encoder produced nothing for a wanted event");
-    assert_ne!(a, b, "our encoder answers a constant — the column is not reaching it");
+    let sgr = Tracking {
+        buttons: true,
+        sgr: true,
+        ..Default::default()
+    };
+    let a = mt_mouse(
+        sgr,
+        MtMouse::Press,
+        Button::Left,
+        3,
+        4,
+        MouseModifiers::default(),
+    );
+    let b = mt_mouse(
+        sgr,
+        MtMouse::Press,
+        Button::Left,
+        9,
+        4,
+        MouseModifiers::default(),
+    );
+    assert!(
+        !a.is_empty(),
+        "our encoder produced nothing for a wanted event"
+    );
+    assert_ne!(
+        a, b,
+        "our encoder answers a constant — the column is not reaching it"
+    );
 
-    let w = wez_mouse(b"\x1b[?1000h\x1b[?1006h", MouseEventKind::Press, MouseButton::Left, 3, 4, KeyModifiers::NONE, SWEEP_COLS);
-    assert!(!w.is_empty(), "wezterm's encoder produced nothing — the writer is not wired");
+    let w = wez_mouse(
+        b"\x1b[?1000h\x1b[?1006h",
+        MouseEventKind::Press,
+        MouseButton::Left,
+        3,
+        4,
+        KeyModifiers::NONE,
+        SWEEP_COLS,
+    );
+    assert!(
+        !w.is_empty(),
+        "wezterm's encoder produced nothing — the writer is not wired"
+    );
     // And the off case: with no tracking mode, nothing may be sent.
-    let silent = mt_mouse(Tracking::default(), MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default());
-    assert!(silent.is_empty(), "we sent a report the child never asked for");
+    let silent = mt_mouse(
+        Tracking::default(),
+        MtMouse::Press,
+        Button::Left,
+        3,
+        4,
+        MouseModifiers::default(),
+    );
+    assert!(
+        silent.is_empty(),
+        "we sent a report the child never asked for"
+    );
 }
 
 /// **L2 `?1000`, L5 `?1006`, L11 wheel, L12 modifiers** — the encodings a program actually
 /// receives, ours against wezterm's byte for byte.
 #[test]
 fn l2_l5_l11_l12_sgr_and_legacy_encodings_match_wezterm() {
-    let sgr = Tracking { buttons: true, sgr: true, ..Default::default() };
-    let legacy = Tracking { buttons: true, ..Default::default() };
+    let sgr = Tracking {
+        buttons: true,
+        sgr: true,
+        ..Default::default()
+    };
+    let legacy = Tracking {
+        buttons: true,
+        ..Default::default()
+    };
     let sgr_modes: &[u8] = b"\x1b[?1000h\x1b[?1006h";
     let legacy_modes: &[u8] = b"\x1b[?1000h";
 
     let cases: Vec<(String, Vec<u8>, Vec<u8>)> = vec![
         (
             "SGR left press at (3,4)".into(),
-            mt_mouse(sgr, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default()),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::Left, 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Press,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR left release at (3,4)".into(),
-            mt_mouse(sgr, MtMouse::Release, Button::Left, 3, 4, MouseModifiers::default()),
-            wez_mouse_after(sgr_modes, &[(MouseEventKind::Press, MouseButton::Left)], MouseEventKind::Release, MouseButton::Left, 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Release,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse_after(
+                sgr_modes,
+                &[(MouseEventKind::Press, MouseButton::Left)],
+                MouseEventKind::Release,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR middle press".into(),
-            mt_mouse(sgr, MtMouse::Press, Button::Middle, 3, 4, MouseModifiers::default()),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::Middle, 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Press,
+                Button::Middle,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::Middle,
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR right press".into(),
-            mt_mouse(sgr, MtMouse::Press, Button::Right, 3, 4, MouseModifiers::default()),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::Right, 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Press,
+                Button::Right,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::Right,
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR wheel up (L11: own bank)".into(),
-            mt_mouse(sgr, MtMouse::Wheel, Button::WheelUp, 3, 4, MouseModifiers::default()),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::WheelUp(1), 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Wheel,
+                Button::WheelUp,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::WheelUp(1),
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR wheel down".into(),
-            mt_mouse(sgr, MtMouse::Wheel, Button::WheelDown, 3, 4, MouseModifiers::default()),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::WheelDown(1), 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Wheel,
+                Button::WheelDown,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::WheelDown(1),
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR shift+left (L12: modifier bits)".into(),
-            mt_mouse(sgr, MtMouse::Press, Button::Left, 3, 4, MouseModifiers { shift: true, ..Default::default() }),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::Left, 3, 4, KeyModifiers::SHIFT, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Press,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::SHIFT,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR ctrl+left".into(),
-            mt_mouse(sgr, MtMouse::Press, Button::Left, 3, 4, MouseModifiers { control: true, ..Default::default() }),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::Left, 3, 4, KeyModifiers::CTRL, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Press,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers {
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::CTRL,
+                SWEEP_COLS,
+            ),
         ),
         (
             "SGR alt+left".into(),
-            mt_mouse(sgr, MtMouse::Press, Button::Left, 3, 4, MouseModifiers { alt: true, ..Default::default() }),
-            wez_mouse(sgr_modes, MouseEventKind::Press, MouseButton::Left, 3, 4, KeyModifiers::ALT, SWEEP_COLS),
+            mt_mouse(
+                sgr,
+                MtMouse::Press,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+            wez_mouse(
+                sgr_modes,
+                MouseEventKind::Press,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::ALT,
+                SWEEP_COLS,
+            ),
         ),
         (
             "legacy left press at (3,4)".into(),
-            mt_mouse(legacy, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default()),
-            wez_mouse(legacy_modes, MouseEventKind::Press, MouseButton::Left, 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                legacy,
+                MtMouse::Press,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                legacy_modes,
+                MouseEventKind::Press,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "legacy left release at (3,4)".into(),
-            mt_mouse(legacy, MtMouse::Release, Button::Left, 3, 4, MouseModifiers::default()),
-            wez_mouse_after(legacy_modes, &[(MouseEventKind::Press, MouseButton::Left)], MouseEventKind::Release, MouseButton::Left, 3, 4, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                legacy,
+                MtMouse::Release,
+                Button::Left,
+                3,
+                4,
+                MouseModifiers::default(),
+            ),
+            wez_mouse_after(
+                legacy_modes,
+                &[(MouseEventKind::Press, MouseButton::Left)],
+                MouseEventKind::Release,
+                MouseButton::Left,
+                3,
+                4,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
         (
             "legacy at (0,0) — the coordinate origin".into(),
-            mt_mouse(legacy, MtMouse::Press, Button::Left, 0, 0, MouseModifiers::default()),
-            wez_mouse(legacy_modes, MouseEventKind::Press, MouseButton::Left, 0, 0, KeyModifiers::NONE, SWEEP_COLS),
+            mt_mouse(
+                legacy,
+                MtMouse::Press,
+                Button::Left,
+                0,
+                0,
+                MouseModifiers::default(),
+            ),
+            wez_mouse(
+                legacy_modes,
+                MouseEventKind::Press,
+                MouseButton::Left,
+                0,
+                0,
+                KeyModifiers::NONE,
+                SWEEP_COLS,
+            ),
         ),
     ];
 
     let mut differ = Vec::new();
     for (name, ours, theirs) in &cases {
-        println!("L {name:>40}: ours {:?} | wezterm {:?}", show(ours), show(theirs));
+        println!(
+            "L {name:>40}: ours {:?} | wezterm {:?}",
+            show(ours),
+            show(theirs)
+        );
         if ours != theirs {
-            differ.push(format!("{name}: ours {:?}, wezterm {:?}", show(ours), show(theirs)));
+            differ.push(format!(
+                "{name}: ours {:?}, wezterm {:?}",
+                show(ours),
+                show(theirs)
+            ));
         }
     }
-    assert!(differ.is_empty(), "mouse encodings differ from the only runtime witness:\n  {}", differ.join("\n  "));
+    assert!(
+        differ.is_empty(),
+        "mouse encodings differ from the only runtime witness:\n  {}",
+        differ.join("\n  ")
+    );
 }
 
 /// **L10 — the 223-column refusal**, the sharpest single probe in the family. The legacy
@@ -2646,26 +3499,79 @@ fn l2_l5_l11_l12_sgr_and_legacy_encodings_match_wezterm() {
 #[test]
 fn l10_the_legacy_encoding_past_223_columns() {
     const WIDE: u16 = 300;
-    let legacy = Tracking { buttons: true, ..Default::default() };
-    let sgr = Tracking { buttons: true, sgr: true, ..Default::default() };
+    let legacy = Tracking {
+        buttons: true,
+        ..Default::default()
+    };
+    let sgr = Tracking {
+        buttons: true,
+        sgr: true,
+        ..Default::default()
+    };
 
     for col in [221u16, 222, 223, 224, 250] {
-        let ours = mt_mouse(legacy, MtMouse::Press, Button::Left, col, 0, MouseModifiers::default());
-        let theirs = wez_mouse(b"\x1b[?1000h", MouseEventKind::Press, MouseButton::Left, col as usize, 0, KeyModifiers::NONE, WIDE);
+        let ours = mt_mouse(
+            legacy,
+            MtMouse::Press,
+            Button::Left,
+            col,
+            0,
+            MouseModifiers::default(),
+        );
+        let theirs = wez_mouse(
+            b"\x1b[?1000h",
+            MouseEventKind::Press,
+            MouseButton::Left,
+            col as usize,
+            0,
+            KeyModifiers::NONE,
+            WIDE,
+        );
         // The same column under SGR, which has no such limit and must always report.
-        let ours_sgr = mt_mouse(sgr, MtMouse::Press, Button::Left, col, 0, MouseModifiers::default());
+        let ours_sgr = mt_mouse(
+            sgr,
+            MtMouse::Press,
+            Button::Left,
+            col,
+            0,
+            MouseModifiers::default(),
+        );
         println!(
             "L10 col {col:>3}: legacy ours {:?} | wezterm {:?} || SGR ours {:?}",
             show(&ours),
             show(&theirs),
             show(&ours_sgr)
         );
-        assert!(!ours_sgr.is_empty(), "SGR has no coordinate limit and must report column {col}");
+        assert!(
+            !ours_sgr.is_empty(),
+            "SGR has no coordinate limit and must report column {col}"
+        );
     }
 
     // The contract, pinned: at and below the limit we report, past it we stay silent.
-    assert!(!mt_mouse(legacy, MtMouse::Press, Button::Left, 222, 0, MouseModifiers::default()).is_empty());
-    assert!(mt_mouse(legacy, MtMouse::Press, Button::Left, 223, 0, MouseModifiers::default()).is_empty(), "past the limit we must send nothing rather than a wrong coordinate");
+    assert!(
+        !mt_mouse(
+            legacy,
+            MtMouse::Press,
+            Button::Left,
+            222,
+            0,
+            MouseModifiers::default()
+        )
+        .is_empty()
+    );
+    assert!(
+        mt_mouse(
+            legacy,
+            MtMouse::Press,
+            Button::Left,
+            223,
+            0,
+            MouseModifiers::default()
+        )
+        .is_empty(),
+        "past the limit we must send nothing rather than a wrong coordinate"
+    );
 }
 
 /// **L1 `?9` X10, L3 `?1002`, L4 `?1003`** — the gating question: which events each mode
@@ -2673,51 +3579,187 @@ fn l10_the_legacy_encoding_past_223_columns() {
 /// no modifier bits, and `?1003` motion uses button 3 rather than a fake left-drag.
 #[test]
 fn l1_l3_l4_which_events_each_mode_reports() {
-    let x10 = Tracking { x10: true, ..Default::default() };
-    let buttons = Tracking { buttons: true, ..Default::default() };
-    let drag = Tracking { drag: true, ..Default::default() };
-    let any = Tracking { any_motion: true, ..Default::default() };
-    let shift = MouseModifiers { shift: true, ..Default::default() };
+    let x10 = Tracking {
+        x10: true,
+        ..Default::default()
+    };
+    let buttons = Tracking {
+        buttons: true,
+        ..Default::default()
+    };
+    let drag = Tracking {
+        drag: true,
+        ..Default::default()
+    };
+    let any = Tracking {
+        any_motion: true,
+        ..Default::default()
+    };
+    let shift = MouseModifiers {
+        shift: true,
+        ..Default::default()
+    };
 
-    for (name, tracking) in [("?9 X10", x10), ("?1000", buttons), ("?1002", drag), ("?1003", any)] {
-        let press = mt_mouse(tracking, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default());
-        let release = mt_mouse(tracking, MtMouse::Release, Button::Left, 3, 4, MouseModifiers::default());
-        let dragging = mt_mouse(tracking, MtMouse::Drag, Button::Left, 3, 4, MouseModifiers::default());
-        let motion = mt_mouse(tracking, MtMouse::Motion, Button::Left, 3, 4, MouseModifiers::default());
+    for (name, tracking) in [
+        ("?9 X10", x10),
+        ("?1000", buttons),
+        ("?1002", drag),
+        ("?1003", any),
+    ] {
+        let press = mt_mouse(
+            tracking,
+            MtMouse::Press,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default(),
+        );
+        let release = mt_mouse(
+            tracking,
+            MtMouse::Release,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default(),
+        );
+        let dragging = mt_mouse(
+            tracking,
+            MtMouse::Drag,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default(),
+        );
+        let motion = mt_mouse(
+            tracking,
+            MtMouse::Motion,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default(),
+        );
         println!(
             "L {name:>7}: press {:?} release {:?} drag {:?} motion {:?}",
-            show(&press), show(&release), show(&dragging), show(&motion)
+            show(&press),
+            show(&release),
+            show(&dragging),
+            show(&motion)
         );
     }
 
     // X10's three documented properties.
-    assert!(!mt_mouse(x10, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default()).is_empty(), "X10 reports presses");
-    assert!(mt_mouse(x10, MtMouse::Release, Button::Left, 3, 4, MouseModifiers::default()).is_empty(), "X10 has no release event");
+    assert!(
+        !mt_mouse(
+            x10,
+            MtMouse::Press,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default()
+        )
+        .is_empty(),
+        "X10 reports presses"
+    );
+    assert!(
+        mt_mouse(
+            x10,
+            MtMouse::Release,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default()
+        )
+        .is_empty(),
+        "X10 has no release event"
+    );
     assert_eq!(
         mt_mouse(x10, MtMouse::Press, Button::Left, 3, 4, shift),
-        mt_mouse(x10, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default()),
+        mt_mouse(
+            x10,
+            MtMouse::Press,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default()
+        ),
         "X10's byte has nowhere to put a modifier — setting the bits makes a shift-click decode as button 3"
     );
     // A child that asked for 1000 *as well* is not in the X10-only case and gets modifiers.
-    let both = Tracking { x10: true, buttons: true, ..Default::default() };
+    let both = Tracking {
+        x10: true,
+        buttons: true,
+        ..Default::default()
+    };
     assert_ne!(
         mt_mouse(both, MtMouse::Press, Button::Left, 3, 4, shift),
-        mt_mouse(both, MtMouse::Press, Button::Left, 3, 4, MouseModifiers::default()),
+        mt_mouse(
+            both,
+            MtMouse::Press,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default()
+        ),
         "?9 plus ?1000 must carry modifiers"
     );
 
     // L4: motion with no button uses button 3, not a fake left-drag.
     // `C` is 0x43; the wire value is `32 + code`, so code = 35 = 32 (the motion bit) + 3
     // (button 3, "no button"). A fake left-drag would be 32 + 0 = 32, i.e. a space.
-    let motion = mt_mouse(any, MtMouse::Motion, Button::Left, 3, 4, MouseModifiers::default());
-    assert_eq!(motion, b"\x1b[MC$%", "?1003 motion must report the no-button code, not button 0");
-    let dragging = mt_mouse(any, MtMouse::Drag, Button::Left, 3, 4, MouseModifiers::default());
-    assert_eq!(dragging, b"\x1b[M@$%", "a real drag is the motion bit plus button 0");
-    assert_ne!(motion, dragging, "button-free motion and a left-drag must not encode alike");
+    let motion = mt_mouse(
+        any,
+        MtMouse::Motion,
+        Button::Left,
+        3,
+        4,
+        MouseModifiers::default(),
+    );
+    assert_eq!(
+        motion, b"\x1b[MC$%",
+        "?1003 motion must report the no-button code, not button 0"
+    );
+    let dragging = mt_mouse(
+        any,
+        MtMouse::Drag,
+        Button::Left,
+        3,
+        4,
+        MouseModifiers::default(),
+    );
+    assert_eq!(
+        dragging, b"\x1b[M@$%",
+        "a real drag is the motion bit plus button 0"
+    );
+    assert_ne!(
+        motion, dragging,
+        "button-free motion and a left-drag must not encode alike"
+    );
 
     // The gate itself: ?1002 must not report button-free motion, ?1000 must not report drag.
-    assert!(mt_mouse(drag, MtMouse::Motion, Button::Left, 3, 4, MouseModifiers::default()).is_empty(), "?1002 does not report button-free motion");
-    assert!(mt_mouse(buttons, MtMouse::Drag, Button::Left, 3, 4, MouseModifiers::default()).is_empty(), "?1000 does not report drag");
+    assert!(
+        mt_mouse(
+            drag,
+            MtMouse::Motion,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default()
+        )
+        .is_empty(),
+        "?1002 does not report button-free motion"
+    );
+    assert!(
+        mt_mouse(
+            buttons,
+            MtMouse::Drag,
+            Button::Left,
+            3,
+            4,
+            MouseModifiers::default()
+        )
+        .is_empty(),
+        "?1000 does not report drag"
+    );
 }
 
 // ==================================================== G. SGR / rendition ===
@@ -2883,7 +3925,12 @@ fn three_under(bytes: &[u8], col: u16, row: u16) -> Three<UnderKind> {
         Some(cell) => wez_under(cell),
         None => UnderKind::None,
     };
-    Three { mt: our_under(&mine, col, row), rio: rio_under(&rio, col as usize, row as usize), wez: wez_kind, gh: None }
+    Three {
+        mt: our_under(&mine, col, row),
+        rio: rio_under(&rio, col as usize, row as usize),
+        wez: wez_kind,
+        gh: None,
+    }
 }
 
 // ---------------------------------------------------------- the ink axis ---
@@ -2950,7 +3997,11 @@ fn wez_inks(term: &mut Terminal, cols: u16, row: u16) -> Vec<String> {
     let screen = term.screen_mut();
     (0..cols)
         .map(|col| match screen.get_cell(col as usize, i64::from(row)) {
-            Some(cell) => format!("{:?}/{:?}", cell.attrs().foreground(), cell.attrs().background()),
+            Some(cell) => format!(
+                "{:?}/{:?}",
+                cell.attrs().foreground(),
+                cell.attrs().background()
+            ),
             None => "none/none".to_string(),
         })
         .collect()
@@ -2984,9 +4035,12 @@ fn three_same_ink(bytes: &[u8], a: (u16, u16), b: (u16, u16)) -> Three<bool> {
     let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
     wez.advance_bytes(bytes);
     Three {
-        mt: our_inks(&mine, SWEEP_COLS, a.1)[a.0 as usize] == our_inks(&mine, SWEEP_COLS, b.1)[b.0 as usize],
-        rio: rio_inks(&rio, SWEEP_COLS, a.1)[a.0 as usize] == rio_inks(&rio, SWEEP_COLS, b.1)[b.0 as usize],
-        wez: wez_inks(&mut wez, SWEEP_COLS, a.1)[a.0 as usize] == wez_inks(&mut wez, SWEEP_COLS, b.1)[b.0 as usize],
+        mt: our_inks(&mine, SWEEP_COLS, a.1)[a.0 as usize]
+            == our_inks(&mine, SWEEP_COLS, b.1)[b.0 as usize],
+        rio: rio_inks(&rio, SWEEP_COLS, a.1)[a.0 as usize]
+            == rio_inks(&rio, SWEEP_COLS, b.1)[b.0 as usize],
+        wez: wez_inks(&mut wez, SWEEP_COLS, a.1)[a.0 as usize]
+            == wez_inks(&mut wez, SWEEP_COLS, b.1)[b.0 as usize],
         gh: None,
     }
 }
@@ -3002,32 +4056,44 @@ fn three_rgb(bytes: &[u8], col: u16, row: u16) -> Three<Option<(u8, u8, u8)>> {
     mine.advance(bytes, 0);
     // `fg` is RGBA8 packed `(r << 24) | (g << 16) | (b << 8) | a` — `term.rs`'s `rgba`.
     let mt = mine.cell(col, row).map(|c| {
-        ((c.fg >> 24) as u8, ((c.fg >> 16) & 0xff) as u8, ((c.fg >> 8) & 0xff) as u8)
+        (
+            (c.fg >> 24) as u8,
+            ((c.fg >> 16) & 0xff) as u8,
+            ((c.fg >> 8) & 0xff) as u8,
+        )
     });
 
     let mut rio_t = rio_term(SWEEP_COLS, SWEEP_ROWS);
     Processor::default().advance(&mut rio_t, bytes);
     let square = rio_t.grid[Line(i32::from(row))][Column(col as usize)];
     let styles = rio_t.grid.style_set.styles();
-    let rio = styles.get(square.style_id() as usize).and_then(|s| match s.fg {
-        AnsiColor::Spec(rgb) => Some((rgb.r, rgb.g, rgb.b)),
-        _ => None,
-    });
+    let rio = styles
+        .get(square.style_id() as usize)
+        .and_then(|s| match s.fg {
+            AnsiColor::Spec(rgb) => Some((rgb.r, rgb.g, rgb.b)),
+            _ => None,
+        });
 
     let mut wez_t = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
     wez_t.advance_bytes(bytes);
-    let wez = wez_t.screen_mut().get_cell(col as usize, i64::from(row)).and_then(|c| {
-        match c.attrs().foreground() {
+    let wez = wez_t
+        .screen_mut()
+        .get_cell(col as usize, i64::from(row))
+        .and_then(|c| match c.attrs().foreground() {
             ColorAttribute::TrueColorWithDefaultFallback(t)
             | ColorAttribute::TrueColorWithPaletteFallback(t, _) => {
                 let (r, g, b, _) = t.to_srgb_u8();
                 Some((r, g, b))
             }
             _ => None,
-        }
-    });
+        });
 
-    Three { mt, rio, wez, gh: None }
+    Three {
+        mt,
+        rio,
+        wez,
+        gh: None,
+    }
 }
 
 // ------------------------------------------- the two one-witness axes ---
@@ -3054,7 +4120,11 @@ struct Rare {
 fn our_rare(term: &Term, col: u16, row: u16) -> Rare {
     use mt_core::screen::{ext_flags, flags};
     let Some(cell) = term.cell(col, row) else {
-        return Rare { blink_slow: false, blink_rapid: false, overline: false };
+        return Rare {
+            blink_slow: false,
+            blink_rapid: false,
+            overline: false,
+        };
     };
     Rare {
         // One bit for both, by design — SGR 6 sets the same flag SGR 5 does.
@@ -3084,7 +4154,11 @@ fn two_rare(bytes: &[u8], col: u16, row: u16) -> (Rare, Rare) {
     wez.advance_bytes(bytes);
     let theirs = match wez.screen_mut().get_cell(col as usize, i64::from(row)) {
         Some(cell) => wez_rare(cell),
-        None => Rare { blink_slow: false, blink_rapid: false, overline: false },
+        None => Rare {
+            blink_slow: false,
+            blink_rapid: false,
+            overline: false,
+        },
     };
     (our_rare(&mine, col, row), theirs)
 }
@@ -3100,17 +4174,39 @@ fn two_rare(bytes: &[u8], col: u16, row: u16) -> (Rare, Rare) {
 #[test]
 fn control_the_shared_attribute_readers_see_an_attribute_here_too() {
     let bytes = b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[9mS\x1b[0m\x1b[2mD\x1b[0m";
-    for (col, name) in [(0u16, "bold"), (1, "italic"), (2, "underline"), (3, "strike"), (4, "dim")] {
+    for (col, name) in [
+        (0u16, "bold"),
+        (1, "italic"),
+        (2, "underline"),
+        (3, "strike"),
+        (4, "dim"),
+    ] {
         let three = three_attrs(bytes, col, 0);
-        assert_ne!(three.mt, Attrs::default(), "our reader saw no {name} at col {col}");
-        assert_ne!(three.rio, Attrs::default(), "rio's reader saw no {name} at col {col}");
-        assert_ne!(three.wez, Attrs::default(), "wezterm's reader saw no {name} at col {col}");
+        assert_ne!(
+            three.mt,
+            Attrs::default(),
+            "our reader saw no {name} at col {col}"
+        );
+        assert_ne!(
+            three.rio,
+            Attrs::default(),
+            "rio's reader saw no {name} at col {col}"
+        );
+        assert_ne!(
+            three.wez,
+            Attrs::default(),
+            "wezterm's reader saw no {name} at col {col}"
+        );
         assert!(three.unanimous(), "{name}: the three disagreed — {three:?}");
     }
     // The other half: an untouched cell must read back as nothing on all three, or the
     // readers are stuck at "some attribute".
     let plain = three_attrs(b"x", 0, 0);
-    assert_eq!(plain.mt, Attrs::default(), "our reader invents an attribute on plain text");
+    assert_eq!(
+        plain.mt,
+        Attrs::default(),
+        "our reader invents an attribute on plain text"
+    );
     assert!(plain.unanimous(), "plain text disagreed: {plain:?}");
 }
 
@@ -3121,10 +4217,24 @@ fn control_the_shared_attribute_readers_see_an_attribute_here_too() {
 fn control_the_underline_kind_reader_can_tell_two_kinds_apart() {
     let single = three_under(b"\x1b[4mU", 0, 0);
     let curly = three_under(b"\x1b[4:3mU", 0, 0);
-    assert_eq!(single.mt, UnderKind::Single, "our reader cannot see a plain underline");
-    assert_eq!(curly.mt, UnderKind::Curly, "our reader folds 4:3 into a plain underline");
-    assert_ne!(single.rio, curly.rio, "rio's reader answers one kind for two");
-    assert_ne!(single.wez, curly.wez, "wezterm's reader answers one kind for two");
+    assert_eq!(
+        single.mt,
+        UnderKind::Single,
+        "our reader cannot see a plain underline"
+    );
+    assert_eq!(
+        curly.mt,
+        UnderKind::Curly,
+        "our reader folds 4:3 into a plain underline"
+    );
+    assert_ne!(
+        single.rio, curly.rio,
+        "rio's reader answers one kind for two"
+    );
+    assert_ne!(
+        single.wez, curly.wez,
+        "wezterm's reader answers one kind for two"
+    );
     let none = three_under(b"U", 0, 0);
     assert_eq!(
         (none.mt, none.rio, none.wez),
@@ -3141,13 +4251,23 @@ fn control_the_ink_class_reader_can_say_same_and_different() {
     // Three cells: red, default, red again. Same-different-same, on every engine.
     let three = three_ink_classes(b"\x1b[31mA\x1b[39mB\x1b[31mC", 0);
     for (name, row) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
-        assert_eq!(row[0], row[2], "{name}: two cells written under one SGR read as two inks");
-        assert_ne!(row[0], row[1], "{name}: a coloured cell and a default cell read as one ink");
+        assert_eq!(
+            row[0], row[2],
+            "{name}: two cells written under one SGR read as two inks"
+        );
+        assert_ne!(
+            row[0], row[1],
+            "{name}: a coloured cell and a default cell read as one ink"
+        );
     }
     // And the flat case: four cells, one ink, no partition at all.
     let flat = three_ink_classes(b"\x1b[31mABCD", 0);
     for (name, row) in [("mt", &flat.mt), ("rio", &flat.rio), ("wez", &flat.wez)] {
-        assert_eq!(&row[..4], &[0, 0, 0, 0], "{name}: one SGR run came back partitioned");
+        assert_eq!(
+            &row[..4],
+            &[0, 0, 0, 0],
+            "{name}: one SGR run came back partitioned"
+        );
     }
 }
 
@@ -3163,19 +4283,37 @@ fn control_the_truecolour_reader_reads_the_triple_and_knows_when_there_is_none()
         "the truecolour reader did not read back what was set: {set:?}"
     );
     let unset = three_rgb(b"\x1b[31mX", 0, 0);
-    assert_eq!(unset.rio, None, "rio reported a triple for an indexed colour");
-    assert_eq!(unset.wez, None, "wezterm reported a triple for an indexed colour");
+    assert_eq!(
+        unset.rio, None,
+        "rio reported a triple for an indexed colour"
+    );
+    assert_eq!(
+        unset.wez, None,
+        "wezterm reported a triple for an indexed colour"
+    );
 }
 
 /// The blink and overline readers are not stuck, on either engine that has them.
 #[test]
 fn control_the_blink_and_overline_readers_are_not_stuck() {
     let (mt_on, wez_on) = two_rare(b"\x1b[5m\x1b[53mX", 0, 0);
-    assert!(mt_on.blink_slow && mt_on.overline, "our reader sees neither blink nor overline");
-    assert!(wez_on.blink_slow && wez_on.overline, "wezterm's reader sees neither");
+    assert!(
+        mt_on.blink_slow && mt_on.overline,
+        "our reader sees neither blink nor overline"
+    );
+    assert!(
+        wez_on.blink_slow && wez_on.overline,
+        "wezterm's reader sees neither"
+    );
     let (mt_off, wez_off) = two_rare(b"X", 0, 0);
-    assert!(!mt_off.blink_slow && !mt_off.overline, "our reader is stuck on");
-    assert!(!wez_off.blink_slow && !wez_off.overline, "wezterm's reader is stuck on");
+    assert!(
+        !mt_off.blink_slow && !mt_off.overline,
+        "our reader is stuck on"
+    );
+    assert!(
+        !wez_off.blink_slow && !wez_off.overline,
+        "wezterm's reader is stuck on"
+    );
 }
 
 // ================================================== the fifteen G rows ===
@@ -3202,20 +4340,43 @@ fn g1_sgr_0_and_the_empty_parameter_reset_every_axis() {
     for (name, reset) in [("SGR 0", "0"), ("empty params", "")] {
         let bytes = ink_row(&[all, reset]);
         let three = three_attrs(&bytes, 1, 0);
-        assert_eq!(three.mt, Attrs::default(), "{name}: our flags survived the reset — {three:?}");
-        assert!(three.unanimous(), "{name}: the three disagree after a reset — {three:?}");
-        assert_eq!(three_under(&bytes, 1, 0).mt, UnderKind::None, "{name}: our underline survived");
+        assert_eq!(
+            three.mt,
+            Attrs::default(),
+            "{name}: our flags survived the reset — {three:?}"
+        );
+        assert!(
+            three.unanimous(),
+            "{name}: the three disagree after a reset — {three:?}"
+        );
+        assert_eq!(
+            three_under(&bytes, 1, 0).mt,
+            UnderKind::None,
+            "{name}: our underline survived"
+        );
 
         let (mine, wez) = two_rare(&bytes, 1, 0);
-        assert_eq!(mine, wez, "{name}: blink/overline disagree with wezterm after a reset");
-        assert!(!mine.blink_slow && !mine.overline, "{name}: our blink or overline survived");
+        assert_eq!(
+            mine, wez,
+            "{name}: blink/overline disagree with wezterm after a reset"
+        );
+        assert!(
+            !mine.blink_slow && !mine.overline,
+            "{name}: our blink or overline survived"
+        );
 
         // The ink half: a reset cell must share its ink with an untouched one, on all three.
         let with_plain = ink_row(&[all, reset, "39;49"]);
         let ink = three_ink_classes(&with_plain, 0);
         for (engine, row) in [("mt", &ink.mt), ("rio", &ink.rio), ("wez", &ink.wez)] {
-            assert_eq!(row[1], row[2], "{name}: {engine} — a reset cell does not carry default ink");
-            assert_ne!(row[0], row[1], "{name}: {engine} — the reader saw no colour to reset");
+            assert_eq!(
+                row[1], row[2],
+                "{name}: {engine} — a reset cell does not carry default ink"
+            );
+            assert_ne!(
+                row[0], row[1],
+                "{name}: {engine} — the reader saw no colour to reset"
+            );
         }
     }
 }
@@ -3241,7 +4402,11 @@ fn g2_intensity_is_one_axis_where_the_witnesses_allow_the_question() {
         ("dim then 22", "2;22", (false, false)),
     ] {
         let three = three_attrs(&ink_row(&[sgr]), 0, 0);
-        assert_eq!((three.mt.bold, three.mt.dim), want, "{name}: ours — {three:?}");
+        assert_eq!(
+            (three.mt.bold, three.mt.dim),
+            want,
+            "{name}: ours — {three:?}"
+        );
         assert!(three.unanimous(), "{name}: the three disagree — {three:?}");
     }
 
@@ -3257,20 +4422,34 @@ fn g2_intensity_is_one_axis_where_the_witnesses_allow_the_question() {
         let three = three_attrs(&ink_row(&[sgr]), 0, 0);
         println!(
             "G2 {name}: mt ({}, {}) rio ({}, {}) wez ({}, {})  [bold, dim]",
-            three.mt.bold, three.mt.dim, three.rio.bold, three.rio.dim, three.wez.bold, three.wez.dim
+            three.mt.bold,
+            three.mt.dim,
+            three.rio.bold,
+            three.rio.dim,
+            three.wez.bold,
+            three.wez.dim
         );
         assert!(
             three.witnesses_split(),
             "{name}: the witnesses agreed after all — this probe's premise, and the verdict \
              filed against it, need re-taking: {three:?}"
         );
-        assert!(!three.ours_alone(), "{name}: the consensus rule convicts us — {three:?}");
-        assert_eq!(three.mt, three.wez, "{name}: we no longer side with the one-axis engine — {three:?}");
+        assert!(
+            !three.ours_alone(),
+            "{name}: the consensus rule convicts us — {three:?}"
+        );
+        assert_eq!(
+            three.mt, three.wez,
+            "{name}: we no longer side with the one-axis engine — {three:?}"
+        );
         assert!(
             three.mt.bold ^ three.mt.dim,
             "{name}: ours holds both intensities, which is the thing the row says it does not"
         );
-        assert!(three.rio.bold && three.rio.dim, "{name}: rio no longer holds both — {three:?}");
+        assert!(
+            three.rio.bold && three.rio.dim,
+            "{name}: rio no longer holds both — {three:?}"
+        );
     }
 }
 
@@ -3288,12 +4467,22 @@ fn g3_g4_g9_g10_the_simple_axes_set_and_clear() {
     for (row, set, clear, read) in axes {
         let on = three_attrs(&ink_row(&[set]), 0, 0);
         assert!(read(&on.mt), "{row}: ours did not set it — {on:?}");
-        assert!(on.unanimous(), "{row}: the three disagree once set — {on:?}");
+        assert!(
+            on.unanimous(),
+            "{row}: the three disagree once set — {on:?}"
+        );
 
         let off = three_attrs(&ink_row(&[&format!("{set};{clear}")]), 0, 0);
         assert!(!read(&off.mt), "{row}: ours did not clear it — {off:?}");
-        assert_eq!(off.mt, Attrs::default(), "{row}: clearing it disturbed another axis — {off:?}");
-        assert!(off.unanimous(), "{row}: the three disagree once cleared — {off:?}");
+        assert_eq!(
+            off.mt,
+            Attrs::default(),
+            "{row}: clearing it disturbed another axis — {off:?}"
+        );
+        assert!(
+            off.unanimous(),
+            "{row}: the three disagree once cleared — {off:?}"
+        );
     }
 }
 
@@ -3315,28 +4504,62 @@ fn g5_underline_styles_are_distinguished_not_folded() {
         ("4:5", UnderKind::Dashed),
     ] {
         let three = three_under(&ink_row(&[param]), 0, 0);
-        assert_eq!(three.mt, want, "{param}: ours read the wrong kind — {three:?}");
-        assert!(three.unanimous(), "{param}: the three read different kinds — {three:?}");
+        assert_eq!(
+            three.mt, want,
+            "{param}: ours read the wrong kind — {three:?}"
+        );
+        assert!(
+            three.unanimous(),
+            "{param}: the three read different kinds — {three:?}"
+        );
         // And the shared `Attrs` sees the same cell as a plain bool, which is the point.
-        assert!(three_attrs(&ink_row(&[param]), 0, 0).mt.underline, "{param}: not underlined at all");
+        assert!(
+            three_attrs(&ink_row(&[param]), 0, 0).mt.underline,
+            "{param}: not underlined at all"
+        );
     }
 
     // `4:0` turns it off; it is not a sixth style.
     let off = three_under(&ink_row(&["4:3;4:0"]), 0, 0);
-    assert_eq!(off.mt, UnderKind::None, "4:0 left an underline standing — {off:?}");
-    assert!(off.unanimous(), "4:0 read differently across the three — {off:?}");
+    assert_eq!(
+        off.mt,
+        UnderKind::None,
+        "4:0 left an underline standing — {off:?}"
+    );
+    assert!(
+        off.unanimous(),
+        "4:0 read differently across the three — {off:?}"
+    );
 
     // `24` clears a styled underline, not just a plain one.
     let cleared = three_under(&ink_row(&["4:5;24"]), 0, 0);
-    assert_eq!(cleared.mt, UnderKind::None, "SGR 24 did not clear a dashed underline — {cleared:?}");
-    assert!(cleared.unanimous(), "SGR 24 read differently across the three — {cleared:?}");
+    assert_eq!(
+        cleared.mt,
+        UnderKind::None,
+        "SGR 24 did not clear a dashed underline — {cleared:?}"
+    );
+    assert!(
+        cleared.unanimous(),
+        "SGR 24 read differently across the three — {cleared:?}"
+    );
 
     // An unnamed style. `mt-core` documents "an unknown style still underlines"; measured, all
     // three go further and agree on *which* — they fold it to a plain single underline.
     let unknown = three_under(&ink_row(&["4:9"]), 0, 0);
-    assert_ne!(unknown.mt, UnderKind::None, "4:9 dropped the underline entirely on ours");
-    assert_eq!(unknown.mt, UnderKind::Single, "4:9 is no longer folded to a plain underline");
-    assert!(unknown.unanimous(), "4:9 is no longer read alike by the three — {unknown:?}");
+    assert_ne!(
+        unknown.mt,
+        UnderKind::None,
+        "4:9 dropped the underline entirely on ours"
+    );
+    assert_eq!(
+        unknown.mt,
+        UnderKind::Single,
+        "4:9 is no longer folded to a plain underline"
+    );
+    assert!(
+        unknown.unanimous(),
+        "4:9 is no longer read alike by the three — {unknown:?}"
+    );
 }
 
 /// **G7 — blink 5 / 6 / 25, with one witness.** rio's `StyleFlags` has no blink bit at all
@@ -3354,7 +4577,10 @@ fn g7_blink_folds_slow_and_rapid_where_wezterm_separates_them() {
     assert!(slow_wez.blink_slow, "SGR 5 is not slow blink on wezterm");
 
     let (rapid_mt, rapid_wez) = two_rare(&ink_row(&["6"]), 0, 0);
-    assert!(rapid_mt.blink_slow, "SGR 6 must set the same one bit SGR 5 does");
+    assert!(
+        rapid_mt.blink_slow,
+        "SGR 6 must set the same one bit SGR 5 does"
+    );
     assert!(!rapid_mt.blink_rapid, "we have no rapid bit to set");
     assert!(rapid_wez.blink_rapid, "SGR 6 is rapid blink on wezterm");
     println!(
@@ -3365,8 +4591,14 @@ fn g7_blink_folds_slow_and_rapid_where_wezterm_separates_them() {
     // SGR 25 clears both spellings, on both engines.
     for set in ["5", "6"] {
         let (mt, wez) = two_rare(&ink_row(&[&format!("{set};25")]), 0, 0);
-        assert!(!mt.blink_slow, "SGR 25 did not clear our blink after SGR {set}");
-        assert!(!wez.blink_slow && !wez.blink_rapid, "SGR 25 did not clear wezterm's after SGR {set}");
+        assert!(
+            !mt.blink_slow,
+            "SGR 25 did not clear our blink after SGR {set}"
+        );
+        assert!(
+            !wez.blink_slow && !wez.blink_rapid,
+            "SGR 25 did not clear wezterm's after SGR {set}"
+        );
     }
 }
 
@@ -3395,8 +4627,15 @@ fn g8_inverse_is_resolved_at_write_time_and_the_result_matches() {
         (plain.bg, plain.fg),
         "SGR 7 did not exchange the pair at write time"
     );
-    assert_eq!((back.fg, back.bg), (plain.fg, plain.bg), "SGR 27 did not put the pair back");
-    assert_ne!(plain.fg, plain.bg, "the probe needs a pen whose two halves differ");
+    assert_eq!(
+        (back.fg, back.bg),
+        (plain.fg, plain.bg),
+        "SGR 27 did not put the pair back"
+    );
+    assert_ne!(
+        plain.fg, plain.bg,
+        "the probe needs a pen whose two halves differ"
+    );
 
     // The witnesses: same fact, spelled as a bit, and their stored ink is *unchanged* — which
     // is exactly why the ink partition below reads differently on us than on them.
@@ -3405,21 +4644,40 @@ fn g8_inverse_is_resolved_at_write_time_and_the_result_matches() {
     let rio_flag = |col: usize| {
         use rio_vt::crosswords::style::StyleFlags;
         let square = rio.grid[Line(0)][Column(col)];
-        rio.grid.style_set.styles()[square.style_id() as usize].flags.contains(StyleFlags::INVERSE)
+        rio.grid.style_set.styles()[square.style_id() as usize]
+            .flags
+            .contains(StyleFlags::INVERSE)
     };
-    assert!(!rio_flag(0) && rio_flag(1) && !rio_flag(2), "rio's INVERSE bit does not follow 7/27");
+    assert!(
+        !rio_flag(0) && rio_flag(1) && !rio_flag(2),
+        "rio's INVERSE bit does not follow 7/27"
+    );
 
     let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
     wez.advance_bytes(&bytes);
     let screen = wez.screen_mut();
-    let wez_flag: Vec<bool> =
-        (0..3).map(|col| screen.get_cell(col, 0).map(|c| c.attrs().reverse()).unwrap_or(false)).collect();
-    assert_eq!(wez_flag, [false, true, false], "wezterm's reverse bit does not follow 7/27");
+    let wez_flag: Vec<bool> = (0..3)
+        .map(|col| {
+            screen
+                .get_cell(col, 0)
+                .map(|c| c.attrs().reverse())
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(
+        wez_flag,
+        [false, true, false],
+        "wezterm's reverse bit does not follow 7/27"
+    );
 
     // And the difference in kind, stated as a measurement rather than as a claim: ours
     // partitions the row into two inks, the witnesses into one.
     let ink = three_ink_classes(&bytes, 0);
-    assert_eq!(ink.mt[..3], [0, 1, 0], "ours must show the exchange as a different ink");
+    assert_eq!(
+        ink.mt[..3],
+        [0, 1, 0],
+        "ours must show the exchange as a different ink"
+    );
     assert_eq!(ink.rio[..3], [0, 0, 0], "rio stores one ink and a bit");
     assert_eq!(ink.wez[..3], [0, 0, 0], "wezterm stores one ink and a bit");
 }
@@ -3430,17 +4688,31 @@ fn g8_inverse_is_resolved_at_write_time_and_the_result_matches() {
 fn g11_overline_has_exactly_one_witness_and_agrees_with_it() {
     let (on_mt, on_wez) = two_rare(&ink_row(&["53"]), 0, 0);
     assert!(on_mt.overline, "SGR 53 did not set our overline");
-    assert_eq!(on_mt.overline, on_wez.overline, "SGR 53 disagrees with the only witness");
+    assert_eq!(
+        on_mt.overline, on_wez.overline,
+        "SGR 53 disagrees with the only witness"
+    );
 
     let (off_mt, off_wez) = two_rare(&ink_row(&["53;55"]), 0, 0);
     assert!(!off_mt.overline, "SGR 55 did not clear our overline");
-    assert_eq!(off_mt.overline, off_wez.overline, "SGR 55 disagrees with the only witness");
+    assert_eq!(
+        off_mt.overline, off_wez.overline,
+        "SGR 55 disagrees with the only witness"
+    );
 
     // 53 must not disturb the axes the shared reader can see — the cheap way this could be
     // wrong is a bit collision, and `flags::OVERLINE` sits next to `UNDERLINE_STYLE_MASK`.
     let three = three_attrs(&ink_row(&["53"]), 0, 0);
-    assert_eq!(three.mt, Attrs::default(), "SGR 53 set something else as well — {three:?}");
-    assert_eq!(three_under(&ink_row(&["53"]), 0, 0).mt, UnderKind::None, "SGR 53 set an underline");
+    assert_eq!(
+        three.mt,
+        Attrs::default(),
+        "SGR 53 set something else as well — {three:?}"
+    );
+    assert_eq!(
+        three_under(&ink_row(&["53"]), 0, 0).mt,
+        UnderKind::None,
+        "SGR 53 set an underline"
+    );
 }
 
 /// **G13 — the indexed banks: 30–37, 40–47, 90–97, 100–107.**
@@ -3456,26 +4728,56 @@ fn g11_overline_has_exactly_one_witness_and_agrees_with_it() {
 /// never collapse anything.
 #[test]
 fn g13_the_four_indexed_banks_are_sixteen_distinct_inks() {
-    for (bank, base) in [("fg normal", 30u16), ("bg normal", 40), ("fg bright", 90), ("bg bright", 100)] {
+    for (bank, base) in [
+        ("fg normal", 30u16),
+        ("bg normal", 40),
+        ("fg bright", 90),
+        ("bg bright", 100),
+    ] {
         let codes: Vec<String> = (0..8).map(|i| (base + i).to_string()).collect();
         let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
         let ink = three_ink_classes(&ink_row(&refs), 0);
-        assert_eq!(ink.mt[..8], [0, 1, 2, 3, 4, 5, 6, 7], "{bank}: ours does not give eight inks — {ink:?}");
-        assert!(ink.unanimous(), "{bank}: the three partition the bank differently — {ink:?}");
+        assert_eq!(
+            ink.mt[..8],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            "{bank}: ours does not give eight inks — {ink:?}"
+        );
+        assert!(
+            ink.unanimous(),
+            "{bank}: the three partition the bank differently — {ink:?}"
+        );
     }
 
     // Normal against bright, in one row: sixteen codes, sixteen inks, no collapse.
-    let codes: Vec<String> = (0..8).map(|i| (30 + i).to_string()).chain((0..8).map(|i| (90 + i).to_string())).collect();
+    let codes: Vec<String> = (0..8)
+        .map(|i| (30 + i).to_string())
+        .chain((0..8).map(|i| (90 + i).to_string()))
+        .collect();
     let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
     let ink = three_ink_classes(&ink_row(&refs), 0);
-    assert_eq!(ink.mt[..16], (0..16).collect::<Vec<_>>()[..], "the bright bank collides with the normal one — {ink:?}");
-    assert!(ink.unanimous(), "the three disagree about the two banks — {ink:?}");
+    assert_eq!(
+        ink.mt[..16],
+        (0..16).collect::<Vec<_>>()[..],
+        "the bright bank collides with the normal one — {ink:?}"
+    );
+    assert!(
+        ink.unanimous(),
+        "the three disagree about the two banks — {ink:?}"
+    );
 
     // The same code twice is one ink — the half that stops "sixteen classes" from meaning
     // "the reader gives every cell its own".
     let repeat = three_ink_classes(&ink_row(&["31", "32", "31"]), 0);
-    for (engine, row) in [("mt", &repeat.mt), ("rio", &repeat.rio), ("wez", &repeat.wez)] {
-        assert_eq!(row[..3], [0, 1, 0], "{engine}: one code gave two inks — {repeat:?}");
+    for (engine, row) in [
+        ("mt", &repeat.mt),
+        ("rio", &repeat.rio),
+        ("wez", &repeat.wez),
+    ] {
+        assert_eq!(
+            row[..3],
+            [0, 1, 0],
+            "{engine}: one code gave two inks — {repeat:?}"
+        );
     }
 }
 
@@ -3499,14 +4801,25 @@ fn g14_the_256_colour_space_partitions_the_same_way_on_three_engines() {
         let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
         let ink = three_ink_classes(&ink_row(&refs), 0);
         let want: Vec<usize> = (0..indices.len()).collect();
-        assert_eq!(ink.mt[..indices.len()], want[..], "{region}: ours collapsed two indices — {ink:?}");
-        assert!(ink.unanimous(), "{region}: the three partition it differently — {ink:?}");
+        assert_eq!(
+            ink.mt[..indices.len()],
+            want[..],
+            "{region}: ours collapsed two indices — {ink:?}"
+        );
+        assert!(
+            ink.unanimous(),
+            "{region}: the three partition it differently — {ink:?}"
+        );
     }
 
     // The background spelling, and a repeat, in one row.
     let bg = three_ink_classes(&ink_row(&["48;5;17", "48;5;18", "48;5;17"]), 0);
     for (engine, row) in [("mt", &bg.mt), ("rio", &bg.rio), ("wez", &bg.wez)] {
-        assert_eq!(row[..3], [0, 1, 0], "{engine}: `48;5` did not partition — {bg:?}");
+        assert_eq!(
+            row[..3],
+            [0, 1, 0],
+            "{engine}: `48;5` did not partition — {bg:?}"
+        );
     }
 }
 
@@ -3517,18 +4830,38 @@ fn g14_the_256_colour_space_partitions_the_same_way_on_three_engines() {
 /// only here — the values are the same question on all three and are asserted as such.
 #[test]
 fn g15_truecolour_is_carried_as_the_literal_triple() {
-    for triple in [(0u8, 0u8, 0u8), (1, 2, 3), (17, 34, 51), (255, 255, 255), (212, 130, 111)] {
+    for triple in [
+        (0u8, 0u8, 0u8),
+        (1, 2, 3),
+        (17, 34, 51),
+        (255, 255, 255),
+        (212, 130, 111),
+    ] {
         let (r, g, b) = triple;
         let three = three_rgb(&ink_row(&[&format!("38;2;{r};{g};{b}")]), 0, 0);
-        assert_eq!(three.mt, Some(triple), "ours did not keep the triple — {three:?}");
-        assert!(three.unanimous(), "the three read different triples for {triple:?} — {three:?}");
+        assert_eq!(
+            three.mt,
+            Some(triple),
+            "ours did not keep the triple — {three:?}"
+        );
+        assert!(
+            three.unanimous(),
+            "the three read different triples for {triple:?} — {three:?}"
+        );
     }
 
     // `48;2` as a partition, since the literal reader is a foreground one: two triples that
     // differ by one unit must not collapse anywhere.
-    let bg = three_ink_classes(&ink_row(&["48;2;10;20;30", "48;2;10;20;31", "48;2;10;20;30"]), 0);
+    let bg = three_ink_classes(
+        &ink_row(&["48;2;10;20;30", "48;2;10;20;31", "48;2;10;20;30"]),
+        0,
+    );
     for (engine, row) in [("mt", &bg.mt), ("rio", &bg.rio), ("wez", &bg.wez)] {
-        assert_eq!(row[..3], [0, 1, 0], "{engine}: two distinct backgrounds collapsed — {bg:?}");
+        assert_eq!(
+            row[..3],
+            [0, 1, 0],
+            "{engine}: two distinct backgrounds collapsed — {bg:?}"
+        );
     }
 }
 
@@ -3552,16 +4885,28 @@ fn g16_default_fg_and_bg_and_the_decrqss_readback_agree() {
     let bytes = ink_row(&["31;41", "39;49", "0"]);
     let ink = three_ink_classes(&bytes, 0);
     for (engine, row) in [("mt", &ink.mt), ("rio", &ink.rio), ("wez", &ink.wez)] {
-        assert_eq!(row[1], row[2], "{engine}: `39;49` and `0` left different ink");
-        assert_ne!(row[0], row[1], "{engine}: the reader saw nothing to return from");
+        assert_eq!(
+            row[1], row[2],
+            "{engine}: `39;49` and `0` left different ink"
+        );
+        assert_ne!(
+            row[0], row[1],
+            "{engine}: the reader saw nothing to return from"
+        );
     }
     // Each half on its own, so a probe that only ever moved both cannot pass by accident.
     let fg_only = three_ink_classes(&ink_row(&["31", "39", "0"]), 0);
     let bg_only = three_ink_classes(&ink_row(&["41", "49", "0"]), 0);
     for (name, three) in [("39", &fg_only), ("49", &bg_only)] {
         for (engine, row) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
-            assert_eq!(row[1], row[2], "{engine}: `{name}` did not restore the default");
-            assert_ne!(row[0], row[1], "{engine}: `{name}`'s probe set no colour to begin with");
+            assert_eq!(
+                row[1], row[2],
+                "{engine}: `{name}` did not restore the default"
+            );
+            assert_ne!(
+                row[0], row[1],
+                "{engine}: `{name}`'s probe set no colour to begin with"
+            );
         }
     }
 
@@ -3570,23 +4915,55 @@ fn g16_default_fg_and_bg_and_the_decrqss_readback_agree() {
     let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine.advance(&ink_row(&["0", "31", "39", "38;2;1;2;3"]), 0);
     let has_default = |col: u16| mine.cell(col, 0).expect("cell").flags & flags::DEFAULT_FG != 0;
-    assert!(has_default(0), "an untouched cell is not marked as theme-coloured");
-    assert!(!has_default(1), "an indexed foreground still claims to follow the theme");
-    assert!(has_default(2), "`39` did not put the cell back into the theme-following population");
-    assert!(!has_default(3), "a truecolour foreground still claims to follow the theme");
+    assert!(
+        has_default(0),
+        "an untouched cell is not marked as theme-coloured"
+    );
+    assert!(
+        !has_default(1),
+        "an indexed foreground still claims to follow the theme"
+    );
+    assert!(
+        has_default(2),
+        "`39` did not put the cell back into the theme-following population"
+    );
+    assert!(
+        !has_default(3),
+        "a truecolour foreground still claims to follow the theme"
+    );
 
     // The cross-check: the flag and the DECRQSS readback must name the same population.
     // wezterm refuses `$q m` and rio has no DECRQSS at all (`SEM-C:1585-1586`), so this half
     // is graded against internal consistency, exactly as I9 is — no oracle is implied.
     let sgr_of = |bytes: &[u8]| {
         let reply = our_reply(bytes);
-        assert!(reply.starts_with(b"\x1bP1$r") && reply.ends_with(b"m\x1b\\"), "not an SGR readback: {:?}", show(&reply));
+        assert!(
+            reply.starts_with(b"\x1bP1$r") && reply.ends_with(b"m\x1b\\"),
+            "not an SGR readback: {:?}",
+            show(&reply)
+        );
         String::from_utf8_lossy(&reply[5..reply.len() - 3]).to_string()
     };
-    assert_eq!(sgr_of(b"\x1bP$qm\x1b\\"), "0", "a fresh pen reports a foreground it does not have");
-    assert_eq!(sgr_of(b"\x1b[31m\x1bP$qm\x1b\\"), "0;31", "an indexed foreground is not reported as its index");
-    assert_eq!(sgr_of(b"\x1b[31m\x1b[39m\x1bP$qm\x1b\\"), "0", "`39` left a foreground in the readback");
-    assert_eq!(sgr_of(b"\x1b[41m\x1b[49m\x1bP$qm\x1b\\"), "0", "`49` left a background in the readback");
+    assert_eq!(
+        sgr_of(b"\x1bP$qm\x1b\\"),
+        "0",
+        "a fresh pen reports a foreground it does not have"
+    );
+    assert_eq!(
+        sgr_of(b"\x1b[31m\x1bP$qm\x1b\\"),
+        "0;31",
+        "an indexed foreground is not reported as its index"
+    );
+    assert_eq!(
+        sgr_of(b"\x1b[31m\x1b[39m\x1bP$qm\x1b\\"),
+        "0",
+        "`39` left a foreground in the readback"
+    );
+    assert_eq!(
+        sgr_of(b"\x1b[41m\x1b[49m\x1bP$qm\x1b\\"),
+        "0",
+        "`49` left a background in the readback"
+    );
 }
 
 /// **G19 — "an erased cell carries the pen's background", the B5 rule.**
@@ -3643,7 +5020,11 @@ fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
         // SU brings the blank row in at the bottom.
         ("SU", "\x1b[41m\x1b[S", (0, SWEEP_ROWS - 1)),
         // And so does a newline on the last row — the path ordinary output takes.
-        ("scroll by output", "\x1b[6;1H\x1b[41m\r\n", (0, SWEEP_ROWS - 1)),
+        (
+            "scroll by output",
+            "\x1b[6;1H\x1b[41m\r\n",
+            (0, SWEEP_ROWS - 1),
+        ),
     ];
     for (name, tail, (col, row)) in cases {
         let mut bytes = fill.clone();
@@ -3654,8 +5035,15 @@ fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
         mine.advance(&bytes, 0);
 
         let pen_bg = mine.cell(SWEEP_COLS - 1, 0).expect("the marker cell").bg;
-        assert_ne!(pen_bg, 0, "{name}: the pen's background is not set, so the probe measures nothing");
-        assert_eq!(ours(&mine, col, row), " ", "{name}: the cell under test was not blanked at all");
+        assert_ne!(
+            pen_bg, 0,
+            "{name}: the pen's background is not set, so the probe measures nothing"
+        );
+        assert_eq!(
+            ours(&mine, col, row),
+            " ",
+            "{name}: the cell under test was not blanked at all"
+        );
         assert_eq!(
             mine.cell(col, row).map(|c| c.bg),
             Some(pen_bg),
@@ -3667,15 +5055,24 @@ fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
         // under that pen", inside each engine's own representation, because the marker is on
         // another row and a per-row partition cannot reach across.
         let same = three_same_ink(&bytes, (col, row), (SWEEP_COLS - 1, 0));
-        assert!(same.mt, "{name}: our own reading disagrees with the `bg` field — the readers differ");
+        assert!(
+            same.mt,
+            "{name}: our own reading disagrees with the `bg` field — the readers differ"
+        );
         if same.witnesses_split() {
-            println!("G19 {name}: WITNESSES SPLIT — mt {} rio {} wez {}", same.mt, same.rio, same.wez);
+            println!(
+                "G19 {name}: WITNESSES SPLIT — mt {} rio {} wez {}",
+                same.mt, same.rio, same.wez
+            );
         } else {
             assert!(
                 !same.ours_alone(),
                 "{name}: both witnesses agree against us about the pen's background — {same:?}"
             );
-            assert!(same.unanimous(), "{name}: unreachable — split was ruled out above: {same:?}");
+            assert!(
+                same.unanimous(),
+                "{name}: unreachable — split was ruled out above: {same:?}"
+            );
         }
     }
 
@@ -3685,8 +5082,14 @@ fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
     let erased = b"\x1b[HXXXXXXXXXX\x1b[1;1H\x1b[41m\x1b[3X\x1b[1;8H\x1b[41mZ";
     let ink = three_ink_classes(erased, 0);
     for (engine, row) in [("mt", &ink.mt), ("rio", &ink.rio), ("wez", &ink.wez)] {
-        assert_eq!(row[0], row[7], "{engine}: an erased cell and a written one differ in ink");
-        assert_ne!(row[0], row[4], "{engine}: the erase reached further than three columns");
+        assert_eq!(
+            row[0], row[7],
+            "{engine}: an erased cell and a written one differ in ink"
+        );
+        assert_ne!(
+            row[0], row[4],
+            "{engine}: the erase reached further than three columns"
+        );
     }
 
     // **The B5 split, which is what "the B5 rule" in `MATRIX:270` actually names.** It is not
@@ -3708,11 +5111,16 @@ fn g19_every_path_that_blanks_a_cell_carries_the_pens_background() {
     let mut scrolled = fill.clone();
     scrolled.extend_from_slice(b"\x1b[1;4;41m\x1b[S");
     let scroll_blank = three_attrs(&scrolled, 0, SWEEP_ROWS - 1);
-    assert!(scroll_blank.mt.bold && scroll_blank.mt.underline, "a scroll did not hand the pen through");
+    assert!(
+        scroll_blank.mt.bold && scroll_blank.mt.underline,
+        "a scroll did not hand the pen through"
+    );
     let mut mine = Term::new(SWEEP_COLS, SWEEP_ROWS);
     mine.advance(&scrolled, 0);
     assert_ne!(
-        mine.cell(0, SWEEP_ROWS - 1).expect("the scrolled-in row").bg,
+        mine.cell(0, SWEEP_ROWS - 1)
+            .expect("the scrolled-in row")
+            .bg,
         0,
         "the row a scroll exposed did not take the pen's background either"
     );
@@ -3820,12 +5228,25 @@ fn report_cursor_sweep(family: &str, cases: &[(&str, &[u8])]) {
 #[test]
 fn control_the_four_cursor_reader_sees_agreement_a_move_and_a_split() {
     let placed = cursor_case(b"\x1b[3;5H");
-    assert_eq!(placed.mt, (4, 2), "our own CUP is not being read: {placed:?}");
-    assert!(placed.unanimous(), "CUP to an in-range cell disagreed: {placed:?}");
+    assert_eq!(
+        placed.mt,
+        (4, 2),
+        "our own CUP is not being read: {placed:?}"
+    );
+    assert!(
+        placed.unanimous(),
+        "CUP to an in-range cell disagreed: {placed:?}"
+    );
 
     let moved = cursor_case(b"\x1b[1;1H");
-    assert_ne!(placed.mt, moved.mt, "the four-cursor reader answers a constant");
-    assert!(moved.unanimous(), "CUP to the home cell disagreed: {moved:?}");
+    assert_ne!(
+        placed.mt, moved.mt,
+        "the four-cursor reader answers a constant"
+    );
+    assert!(
+        moved.unanimous(),
+        "CUP to the home cell disagreed: {moved:?}"
+    );
 
     // The split half, and it has to come from a *characterised* divergence rather than a
     // guess. `CSI 99;99H` is clamped by everyone and a deferred wrap turned out to be
@@ -3834,7 +5255,14 @@ fn control_the_four_cursor_reader_sees_agreement_a_move_and_a_split() {
     // column and wrap, which is a disagreement *among the witnesses* and therefore exactly
     // the outcome `witnesses_split` exists to report. If this could never fire, every
     // "no split" the sweeps print would be worth nothing.
-    let wide = cursor_case(&[b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize - 1), "宽".as_bytes()].concat());
+    let wide = cursor_case(
+        &[
+            b"\x1b[1;1H".as_slice(),
+            &b"x".repeat(SWEEP_COLS as usize - 1),
+            "宽".as_bytes(),
+        ]
+        .concat(),
+    );
     println!(
         "control: a wide pair at the last column (R2x-05) — mt {:?} rio {:?} wez {:?} qw {:?}",
         wide.mt, wide.rio, wide.wez, wide.qw
@@ -3869,8 +5297,17 @@ fn f1_decstbm_past_the_bottom_clamps_as_every_witness_does() {
         past.mt, past.rio, past.wez, past.qw
     );
 
-    assert_eq!(placed.mt, (6, 2), "the cursor did not start where this test believes it did");
-    for (name, seen) in [("mt", past.mt), ("rio", past.rio), ("wez", past.wez), ("qw", past.qw)] {
+    assert_eq!(
+        placed.mt,
+        (6, 2),
+        "the cursor did not start where this test believes it did"
+    );
+    for (name, seen) in [
+        ("mt", past.mt),
+        ("rio", past.rio),
+        ("wez", past.wez),
+        ("qw", past.qw),
+    ] {
         assert_eq!(
             seen,
             (0, 0),
@@ -3899,37 +5336,49 @@ fn f1_decstbm_past_the_bottom_clamps_as_every_witness_does() {
 /// margin, and what it does when the cursor starts outside the region.
 #[test]
 fn c1_relative_cursor_moves_at_their_boundaries() {
-    report_cursor_sweep("C1", &[
-        ("CUU default", b"\x1b[4;5H\x1b[A"),
-        ("CUU 0 (means 1)", b"\x1b[4;5H\x1b[0A"),
-        ("CUU 2", b"\x1b[4;5H\x1b[2A"),
-        ("CUU past the top", b"\x1b[4;5H\x1b[99A"),
-        ("CUU on the top row", b"\x1b[1;5H\x1b[A"),
-        ("CUD default", b"\x1b[2;5H\x1b[B"),
-        ("CUD 0 (means 1)", b"\x1b[2;5H\x1b[0B"),
-        ("CUD 3", b"\x1b[2;5H\x1b[3B"),
-        ("CUD past the bottom", b"\x1b[2;5H\x1b[99B"),
-        ("CUD on the last row", b"\x1b[6;5H\x1b[B"),
-        ("CUF default", b"\x1b[3;5H\x1b[C"),
-        ("CUF 0 (means 1)", b"\x1b[3;5H\x1b[0C"),
-        ("CUF 4", b"\x1b[3;5H\x1b[4C"),
-        ("CUF past the last column", b"\x1b[3;5H\x1b[99C"),
-        ("CUF on the last column", b"\x1b[3;20H\x1b[C"),
-        ("CUB default", b"\x1b[3;5H\x1b[D"),
-        ("CUB 0 (means 1)", b"\x1b[3;5H\x1b[0D"),
-        ("CUB 4", b"\x1b[3;5H\x1b[4D"),
-        ("CUB past column one", b"\x1b[3;5H\x1b[99D"),
-        ("CUB on column one", b"\x1b[3;1H\x1b[D"),
-        // The margin cases. A relative move must not leave the region it started inside.
-        ("CUU stops at the top margin", b"\x1b[2;5r\x1b[4;5H\x1b[99A"),
-        ("CUD stops at the bottom margin", b"\x1b[2;5r\x1b[3;5H\x1b[99B"),
-        ("CUU from above the region", b"\x1b[3;5r\x1b[1;5H\x1b[99A"),
-        ("CUD from below the region", b"\x1b[2;4r\x1b[6;5H\x1b[99B"),
-        ("CUU from below the region", b"\x1b[2;4r\x1b[6;5H\x1b[A"),
-        // Origin mode changes what "the top" means.
-        ("CUU past the top under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b[99A"),
-        ("CUD past the bottom under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[99B"),
-    ]);
+    report_cursor_sweep(
+        "C1",
+        &[
+            ("CUU default", b"\x1b[4;5H\x1b[A"),
+            ("CUU 0 (means 1)", b"\x1b[4;5H\x1b[0A"),
+            ("CUU 2", b"\x1b[4;5H\x1b[2A"),
+            ("CUU past the top", b"\x1b[4;5H\x1b[99A"),
+            ("CUU on the top row", b"\x1b[1;5H\x1b[A"),
+            ("CUD default", b"\x1b[2;5H\x1b[B"),
+            ("CUD 0 (means 1)", b"\x1b[2;5H\x1b[0B"),
+            ("CUD 3", b"\x1b[2;5H\x1b[3B"),
+            ("CUD past the bottom", b"\x1b[2;5H\x1b[99B"),
+            ("CUD on the last row", b"\x1b[6;5H\x1b[B"),
+            ("CUF default", b"\x1b[3;5H\x1b[C"),
+            ("CUF 0 (means 1)", b"\x1b[3;5H\x1b[0C"),
+            ("CUF 4", b"\x1b[3;5H\x1b[4C"),
+            ("CUF past the last column", b"\x1b[3;5H\x1b[99C"),
+            ("CUF on the last column", b"\x1b[3;20H\x1b[C"),
+            ("CUB default", b"\x1b[3;5H\x1b[D"),
+            ("CUB 0 (means 1)", b"\x1b[3;5H\x1b[0D"),
+            ("CUB 4", b"\x1b[3;5H\x1b[4D"),
+            ("CUB past column one", b"\x1b[3;5H\x1b[99D"),
+            ("CUB on column one", b"\x1b[3;1H\x1b[D"),
+            // The margin cases. A relative move must not leave the region it started inside.
+            ("CUU stops at the top margin", b"\x1b[2;5r\x1b[4;5H\x1b[99A"),
+            (
+                "CUD stops at the bottom margin",
+                b"\x1b[2;5r\x1b[3;5H\x1b[99B",
+            ),
+            ("CUU from above the region", b"\x1b[3;5r\x1b[1;5H\x1b[99A"),
+            ("CUD from below the region", b"\x1b[2;4r\x1b[6;5H\x1b[99B"),
+            ("CUU from below the region", b"\x1b[2;4r\x1b[6;5H\x1b[A"),
+            // Origin mode changes what "the top" means.
+            (
+                "CUU past the top under DECOM",
+                b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b[99A",
+            ),
+            (
+                "CUD past the bottom under DECOM",
+                b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[99B",
+            ),
+        ],
+    );
 }
 
 /// **C2 — CUP / HVP.** The one row in this block `oracle.rs`'s generator can already address
@@ -3939,46 +5388,70 @@ fn c1_relative_cursor_moves_at_their_boundaries() {
 /// origin-mode interaction were never generated.
 #[test]
 fn c2_cup_and_hvp_including_the_parameters_random_ops_never_emits() {
-    report_cursor_sweep("C2", &[
-        ("CUP no parameters (home)", b"\x1b[4;5H\x1b[H"),
-        ("CUP 0;0 (both mean 1)", b"\x1b[4;5H\x1b[0;0H"),
-        ("CUP 3;5", b"\x1b[3;5H"),
-        ("CUP row only", b"\x1b[4H"),
-        ("CUP column only", b"\x1b[;7H"),
-        ("CUP past both ends", b"\x1b[99;99H"),
-        ("CUP row past the end", b"\x1b[99;5H"),
-        ("CUP column past the end", b"\x1b[3;99H"),
-        ("HVP no parameters", b"\x1b[4;5H\x1b[f"),
-        ("HVP 0;0", b"\x1b[4;5H\x1b[0;0f"),
-        ("HVP 3;5", b"\x1b[3;5f"),
-        ("HVP past both ends", b"\x1b[99;99f"),
-        // CUP is absolute in the *page*, or in the *region*, depending on DECOM — and the
-        // clamp changes with it.
-        ("CUP 1;1 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[1;1H"),
-        ("CUP 3;1 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[3;1H"),
-        ("CUP past the region under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[99;1H"),
-        ("CUP 1;1 with a region and DECOM off", b"\x1b[2;5r\x1b[?6l\x1b[1;1H"),
-    ]);
+    report_cursor_sweep(
+        "C2",
+        &[
+            ("CUP no parameters (home)", b"\x1b[4;5H\x1b[H"),
+            ("CUP 0;0 (both mean 1)", b"\x1b[4;5H\x1b[0;0H"),
+            ("CUP 3;5", b"\x1b[3;5H"),
+            ("CUP row only", b"\x1b[4H"),
+            ("CUP column only", b"\x1b[;7H"),
+            ("CUP past both ends", b"\x1b[99;99H"),
+            ("CUP row past the end", b"\x1b[99;5H"),
+            ("CUP column past the end", b"\x1b[3;99H"),
+            ("HVP no parameters", b"\x1b[4;5H\x1b[f"),
+            ("HVP 0;0", b"\x1b[4;5H\x1b[0;0f"),
+            ("HVP 3;5", b"\x1b[3;5f"),
+            ("HVP past both ends", b"\x1b[99;99f"),
+            // CUP is absolute in the *page*, or in the *region*, depending on DECOM — and the
+            // clamp changes with it.
+            (
+                "CUP 1;1 under DECOM with a region",
+                b"\x1b[2;5r\x1b[?6h\x1b[1;1H",
+            ),
+            (
+                "CUP 3;1 under DECOM with a region",
+                b"\x1b[2;5r\x1b[?6h\x1b[3;1H",
+            ),
+            (
+                "CUP past the region under DECOM",
+                b"\x1b[2;5r\x1b[?6h\x1b[99;1H",
+            ),
+            (
+                "CUP 1;1 with a region and DECOM off",
+                b"\x1b[2;5r\x1b[?6l\x1b[1;1H",
+            ),
+        ],
+    );
 }
 
 /// **C3 — CHA / HPA**, the two spellings of "column, absolutely", which every engine is
 /// expected to treat as one behaviour under two finals.
 #[test]
 fn c3_cha_and_hpa_are_one_behaviour_under_two_finals() {
-    report_cursor_sweep("C3", &[
-        ("CHA default", b"\x1b[3;5H\x1b[G"),
-        ("CHA 0 (means 1)", b"\x1b[3;5H\x1b[0G"),
-        ("CHA 7", b"\x1b[3;5H\x1b[7G"),
-        ("CHA past the last column", b"\x1b[3;5H\x1b[99G"),
-        ("CHA on the last column", b"\x1b[3;5H\x1b[20G"),
-        ("HPA default", b"\x1b[3;5H\x1b[`"),
-        ("HPA 0 (means 1)", b"\x1b[3;5H\x1b[0`"),
-        ("HPA 7", b"\x1b[3;5H\x1b[7`"),
-        ("HPA past the last column", b"\x1b[3;5H\x1b[99`"),
-        // A column move must not disturb the row, including from a margin-relative position.
-        ("CHA keeps the row inside a region", b"\x1b[2;4r\x1b[?6h\x1b[2;5H\x1b[3G"),
-        ("HPA keeps the row inside a region", b"\x1b[2;4r\x1b[?6h\x1b[2;5H\x1b[3`"),
-    ]);
+    report_cursor_sweep(
+        "C3",
+        &[
+            ("CHA default", b"\x1b[3;5H\x1b[G"),
+            ("CHA 0 (means 1)", b"\x1b[3;5H\x1b[0G"),
+            ("CHA 7", b"\x1b[3;5H\x1b[7G"),
+            ("CHA past the last column", b"\x1b[3;5H\x1b[99G"),
+            ("CHA on the last column", b"\x1b[3;5H\x1b[20G"),
+            ("HPA default", b"\x1b[3;5H\x1b[`"),
+            ("HPA 0 (means 1)", b"\x1b[3;5H\x1b[0`"),
+            ("HPA 7", b"\x1b[3;5H\x1b[7`"),
+            ("HPA past the last column", b"\x1b[3;5H\x1b[99`"),
+            // A column move must not disturb the row, including from a margin-relative position.
+            (
+                "CHA keeps the row inside a region",
+                b"\x1b[2;4r\x1b[?6h\x1b[2;5H\x1b[3G",
+            ),
+            (
+                "HPA keeps the row inside a region",
+                b"\x1b[2;4r\x1b[?6h\x1b[2;5H\x1b[3`",
+            ),
+        ],
+    );
 }
 
 /// **C2 and C3's clamp cases have two witnesses, not three, and the sweep above cannot say
@@ -4013,9 +5486,16 @@ fn c2_c3_clamping_past_the_last_column_is_witnessed_by_two_engines_not_three() {
              coordinate space, so these four cases now have three witnesses and C2/C3 can be \
              graded on `ours_alone` after all: {four:?}"
         );
-        assert_eq!(four.mt.0, SWEEP_COLS - 1, "{name}: we do not clamp to the last column");
+        assert_eq!(
+            four.mt.0,
+            SWEEP_COLS - 1,
+            "{name}: we do not clamp to the last column"
+        );
         assert_eq!(four.mt, four.rio, "{name}: rio disagrees with us: {four:?}");
-        assert_eq!(four.mt, four.qw, "{name}: qwertty disagrees with us: {four:?}");
+        assert_eq!(
+            four.mt, four.qw,
+            "{name}: qwertty disagrees with us: {four:?}"
+        );
     }
 }
 
@@ -4023,18 +5503,33 @@ fn c2_c3_clamping_past_the_last_column_is_witnessed_by_two_engines_not_three() {
 /// DECOM cases are the substance rather than an extra.
 #[test]
 fn c4_vpa_is_row_absolute_and_origin_aware() {
-    report_cursor_sweep("C4", &[
-        ("VPA default", b"\x1b[3;5H\x1b[d"),
-        ("VPA 0 (means 1)", b"\x1b[3;5H\x1b[0d"),
-        ("VPA 4", b"\x1b[3;5H\x1b[4d"),
-        ("VPA past the last row", b"\x1b[3;5H\x1b[99d"),
-        ("VPA on the last row", b"\x1b[3;5H\x1b[6d"),
-        ("VPA keeps the column", b"\x1b[3;9H\x1b[2d"),
-        ("VPA 1 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b[1d"),
-        ("VPA 3 under DECOM with a region", b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[3d"),
-        ("VPA past the region under DECOM", b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[99d"),
-        ("VPA 1 with a region and DECOM off", b"\x1b[2;5r\x1b[?6l\x1b[3;5H\x1b[1d"),
-    ]);
+    report_cursor_sweep(
+        "C4",
+        &[
+            ("VPA default", b"\x1b[3;5H\x1b[d"),
+            ("VPA 0 (means 1)", b"\x1b[3;5H\x1b[0d"),
+            ("VPA 4", b"\x1b[3;5H\x1b[4d"),
+            ("VPA past the last row", b"\x1b[3;5H\x1b[99d"),
+            ("VPA on the last row", b"\x1b[3;5H\x1b[6d"),
+            ("VPA keeps the column", b"\x1b[3;9H\x1b[2d"),
+            (
+                "VPA 1 under DECOM with a region",
+                b"\x1b[2;5r\x1b[?6h\x1b[3;5H\x1b[1d",
+            ),
+            (
+                "VPA 3 under DECOM with a region",
+                b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[3d",
+            ),
+            (
+                "VPA past the region under DECOM",
+                b"\x1b[2;5r\x1b[?6h\x1b[1;5H\x1b[99d",
+            ),
+            (
+                "VPA 1 with a region and DECOM off",
+                b"\x1b[2;5r\x1b[?6l\x1b[3;5H\x1b[1d",
+            ),
+        ],
+    );
 }
 
 /// **C15 — RI (`ESC M`)**, read on both axes. The cursor half says where it went; the grid
@@ -4046,11 +5541,20 @@ fn c15_reverse_index_moves_and_scrolls() {
         ("RI in the middle", b"\x1b[3;5H\x1bM"),
         ("RI on the top row scrolls", b"\x1b[1;5H\x1bM"),
         ("RI twice on the top row", b"\x1b[1;5H\x1bM\x1bM"),
-        ("RI at the top margin scrolls the region", b"\x1b[2;4r\x1b[2;5H\x1bM"),
-        ("RI inside a region, not at its top", b"\x1b[2;4r\x1b[3;5H\x1bM"),
+        (
+            "RI at the top margin scrolls the region",
+            b"\x1b[2;4r\x1b[2;5H\x1bM",
+        ),
+        (
+            "RI inside a region, not at its top",
+            b"\x1b[2;4r\x1b[3;5H\x1bM",
+        ),
         ("RI above the region", b"\x1b[3;5r\x1b[1;5H\x1bM"),
         ("RI below the region", b"\x1b[2;3r\x1b[5;5H\x1bM"),
-        ("RI at the top under DECOM", b"\x1b[2;4r\x1b[?6h\x1b[1;5H\x1bM"),
+        (
+            "RI at the top under DECOM",
+            b"\x1b[2;4r\x1b[?6h\x1b[1;5H\x1bM",
+        ),
     ];
     report_cursor_sweep("C15 cursor", CASES);
     report_sweep("C15 grid", CASES);
@@ -4065,8 +5569,14 @@ fn c16_index_and_next_line_move_and_scroll() {
         ("IND in the middle", b"\x1b[3;5H\x1bD"),
         ("IND on the last row scrolls", b"\x1b[6;5H\x1bD"),
         ("IND twice on the last row", b"\x1b[6;5H\x1bD\x1bD"),
-        ("IND at the bottom margin scrolls the region", b"\x1b[2;4r\x1b[4;5H\x1bD"),
-        ("IND inside a region, not at its bottom", b"\x1b[2;4r\x1b[3;5H\x1bD"),
+        (
+            "IND at the bottom margin scrolls the region",
+            b"\x1b[2;4r\x1b[4;5H\x1bD",
+        ),
+        (
+            "IND inside a region, not at its bottom",
+            b"\x1b[2;4r\x1b[3;5H\x1bD",
+        ),
         ("IND below the region", b"\x1b[2;3r\x1b[5;5H\x1bD"),
         ("NEL in the middle resets the column", b"\x1b[3;5H\x1bE"),
         ("NEL on the last row scrolls", b"\x1b[6;5H\x1bE"),
@@ -4089,10 +5599,16 @@ fn f1_scroll_region_set_reset_and_the_invalid_forms() {
         ("DECSTBM top only", b"\x1b[3;7H\x1b[3r"),
         ("DECSTBM whole screen", b"\x1b[3;7H\x1b[1;6r"),
         ("DECSTBM inverted (invalid)", b"\x1b[3;7H\x1b[4;2r"),
-        ("DECSTBM equal top and bottom (one row)", b"\x1b[3;7H\x1b[3;3r"),
+        (
+            "DECSTBM equal top and bottom (one row)",
+            b"\x1b[3;7H\x1b[3;3r",
+        ),
         // "DECSTBM past the screen" is deliberately NOT here — it is the one case in this
         // block where three witnesses convict us, and it has its own test below.
-        ("DECSTBM then scroll past the bottom margin", b"\x1b[2;4r\x1b[4;1H\x1bD"),
+        (
+            "DECSTBM then scroll past the bottom margin",
+            b"\x1b[2;4r\x1b[4;1H\x1bD",
+        ),
         ("DECSTBM then SU inside it", b"\x1b[2;4r\x1b[S"),
         ("DECSTBM reset then SU", b"\x1b[2;4r\x1b[r\x1b[S"),
         ("DECSTBM homes under DECOM", b"\x1b[?6h\x1b[3;7H\x1b[2;4r"),
@@ -4111,10 +5627,22 @@ fn f2_origin_mode_homes_on_both_transitions_and_rebases_addressing() {
         ("DECOM set with no region", b"\x1b[3;7H\x1b[?6h"),
         ("DECOM reset with no region", b"\x1b[?6h\x1b[3;7H\x1b[?6l"),
         ("DECOM set twice", b"\x1b[2;4r\x1b[?6h\x1b[3;7H\x1b[?6h"),
-        ("addressing is region-relative", b"\x1b[2;4r\x1b[?6h\x1b[2;3H"),
-        ("addressing clamps to the region", b"\x1b[2;4r\x1b[?6h\x1b[9;3H"),
-        ("addressing is absolute again after reset", b"\x1b[2;4r\x1b[?6h\x1b[?6l\x1b[2;3H"),
-        ("DECOM survives a region change", b"\x1b[2;4r\x1b[?6h\x1b[3;5r\x1b[1;1H"),
+        (
+            "addressing is region-relative",
+            b"\x1b[2;4r\x1b[?6h\x1b[2;3H",
+        ),
+        (
+            "addressing clamps to the region",
+            b"\x1b[2;4r\x1b[?6h\x1b[9;3H",
+        ),
+        (
+            "addressing is absolute again after reset",
+            b"\x1b[2;4r\x1b[?6h\x1b[?6l\x1b[2;3H",
+        ),
+        (
+            "DECOM survives a region change",
+            b"\x1b[2;4r\x1b[?6h\x1b[3;5r\x1b[1;1H",
+        ),
     ];
     report_cursor_sweep("F2 cursor", CASES);
     report_sweep("F2 grid", CASES);
@@ -4131,24 +5659,45 @@ fn f2_origin_mode_homes_on_both_transitions_and_rebases_addressing() {
 /// cases are kept as the baseline that makes a cross-restore failure legible.
 #[test]
 fn c7_c8_c9_three_spellings_of_one_save_slot() {
-    report_cursor_sweep("C7/C8/C9 position", &[
-        ("DECSC then DECRC", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8"),
-        ("SCOSC then SCORC", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b[u"),
-        ("?1048 save then restore", b"\x1b[3;7H\x1b[?1048h\x1b[1;1H\x1b[?1048l"),
-        // The cross-restores. If the slot were not shared, each of these would restore
-        // something else — or nothing.
-        ("DECSC then SCORC", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b[u"),
-        ("SCOSC then DECRC", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b8"),
-        ("DECSC then ?1048 restore", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b[?1048l"),
-        ("?1048 save then DECRC", b"\x1b[3;7H\x1b[?1048h\x1b[1;1H\x1b8"),
-        ("SCOSC then ?1048 restore", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b[?1048l"),
-        // One slot means the second save overwrites the first, whatever spelled it.
-        ("the second save wins", b"\x1b[2;3H\x1b7\x1b[4;9H\x1b[s\x1b[1;1H\x1b8"),
-        ("restore twice yields the same place", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8\x1b[1;1H\x1b8"),
-        // Restore with nothing ever saved: home on every engine, or a divergence worth naming.
-        ("restore with nothing saved", b"\x1b[3;7H\x1b8"),
-        ("SCORC with nothing saved", b"\x1b[3;7H\x1b[u"),
-    ]);
+    report_cursor_sweep(
+        "C7/C8/C9 position",
+        &[
+            ("DECSC then DECRC", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8"),
+            ("SCOSC then SCORC", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b[u"),
+            (
+                "?1048 save then restore",
+                b"\x1b[3;7H\x1b[?1048h\x1b[1;1H\x1b[?1048l",
+            ),
+            // The cross-restores. If the slot were not shared, each of these would restore
+            // something else — or nothing.
+            ("DECSC then SCORC", b"\x1b[3;7H\x1b7\x1b[1;1H\x1b[u"),
+            ("SCOSC then DECRC", b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b8"),
+            (
+                "DECSC then ?1048 restore",
+                b"\x1b[3;7H\x1b7\x1b[1;1H\x1b[?1048l",
+            ),
+            (
+                "?1048 save then DECRC",
+                b"\x1b[3;7H\x1b[?1048h\x1b[1;1H\x1b8",
+            ),
+            (
+                "SCOSC then ?1048 restore",
+                b"\x1b[3;7H\x1b[s\x1b[1;1H\x1b[?1048l",
+            ),
+            // One slot means the second save overwrites the first, whatever spelled it.
+            (
+                "the second save wins",
+                b"\x1b[2;3H\x1b7\x1b[4;9H\x1b[s\x1b[1;1H\x1b8",
+            ),
+            (
+                "restore twice yields the same place",
+                b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8\x1b[1;1H\x1b8",
+            ),
+            // Restore with nothing ever saved: home on every engine, or a divergence worth naming.
+            ("restore with nothing saved", b"\x1b[3;7H\x1b8"),
+            ("SCORC with nothing saved", b"\x1b[3;7H\x1b[u"),
+        ],
+    );
 }
 
 /// The half of the slot that is **not** a coordinate, and the reason C7 cannot be verdicted on
@@ -4161,7 +5710,10 @@ fn c7_c8_c9_three_spellings_of_one_save_slot() {
 fn c7_the_save_slot_carries_the_pen_not_only_the_position() {
     // Bold on, save, reset the pen, restore, print. If the pen came back, the cell is bold.
     let restored = three_attrs(b"\x1b[1;1H\x1b[1m\x1b7\x1b[0m\x1b8X", 0, 0);
-    println!("C7 pen after DECSC/DECRC: mt {:?} rio {:?} wez {:?}", restored.mt, restored.rio, restored.wez);
+    println!(
+        "C7 pen after DECSC/DECRC: mt {:?} rio {:?} wez {:?}",
+        restored.mt, restored.rio, restored.wez
+    );
     assert!(
         !restored.ours_alone(),
         "both witnesses restore the pen with the cursor and we do not: {restored:?}"
@@ -4170,7 +5722,10 @@ fn c7_the_save_slot_carries_the_pen_not_only_the_position() {
     // The control this needs, or "they agree" could be three engines agreeing on a plain
     // cell: without the restore the same bytes must read back *differently*.
     let not_restored = three_attrs(b"\x1b[1;1H\x1b[1m\x1b7\x1b[0mX", 0, 0);
-    println!("C7 pen with no restore:   mt {:?} rio {:?} wez {:?}", not_restored.mt, not_restored.rio, not_restored.wez);
+    println!(
+        "C7 pen with no restore:   mt {:?} rio {:?} wez {:?}",
+        not_restored.mt, not_restored.rio, not_restored.wez
+    );
     assert_ne!(
         restored.mt, not_restored.mt,
         "our own pen reads the same with and without DECRC, so this probe is measuring nothing"
@@ -4178,10 +5733,19 @@ fn c7_the_save_slot_carries_the_pen_not_only_the_position() {
 
     // And the third thing the slot holds: origin mode. DECRC restores DECOM, so addressing
     // after a restore is relative or absolute depending on what was saved.
-    report_cursor_sweep("C7 origin mode in the slot", &[
-        ("DECOM saved on, restored", b"\x1b[2;5r\x1b[?6h\x1b7\x1b[?6l\x1b8\x1b[1;1H"),
-        ("DECOM saved off, restored", b"\x1b[2;5r\x1b[?6l\x1b7\x1b[?6h\x1b8\x1b[1;1H"),
-    ]);
+    report_cursor_sweep(
+        "C7 origin mode in the slot",
+        &[
+            (
+                "DECOM saved on, restored",
+                b"\x1b[2;5r\x1b[?6h\x1b7\x1b[?6l\x1b8\x1b[1;1H",
+            ),
+            (
+                "DECOM saved off, restored",
+                b"\x1b[2;5r\x1b[?6l\x1b7\x1b[?6h\x1b8\x1b[1;1H",
+            ),
+        ],
+    );
 }
 
 // ------------------------------- C10/C11/C12: the cursor's own appearance ---
@@ -4230,7 +5794,11 @@ fn four_visible(bytes: &[u8]) -> Four<bool> {
         // of that enum is computed by `Crosswords::cursor()` and never stored by `?25l`.
         rio: rio.mode().contains(rio_vt::crosswords::Mode::SHOW_CURSOR),
         wez: wez.cursor_pos().visibility == wezterm_surface::CursorVisibility::Visible,
-        qw: qw.handler.terminal.modes.get(qwertty_term_vt::modes::Mode::CursorVisible),
+        qw: qw
+            .handler
+            .terminal
+            .modes
+            .get(qwertty_term_vt::modes::Mode::CursorVisible),
         gh: None,
     }
 }
@@ -4266,11 +5834,13 @@ fn four_shape(bytes: &[u8]) -> Four<Shape> {
         },
         wez: match wez.cursor_pos().shape {
             wezterm_surface::CursorShape::Default => Shape::Default,
-            wezterm_surface::CursorShape::BlinkingBlock | wezterm_surface::CursorShape::SteadyBlock => Shape::Block,
-            wezterm_surface::CursorShape::BlinkingUnderline | wezterm_surface::CursorShape::SteadyUnderline => {
-                Shape::Underline
+            wezterm_surface::CursorShape::BlinkingBlock
+            | wezterm_surface::CursorShape::SteadyBlock => Shape::Block,
+            wezterm_surface::CursorShape::BlinkingUnderline
+            | wezterm_surface::CursorShape::SteadyUnderline => Shape::Underline,
+            wezterm_surface::CursorShape::BlinkingBar | wezterm_surface::CursorShape::SteadyBar => {
+                Shape::Bar
             }
-            wezterm_surface::CursorShape::BlinkingBar | wezterm_surface::CursorShape::SteadyBar => Shape::Bar,
         },
         qw: match qw.handler.terminal.screen().cursor.cursor_style {
             qwertty_term_vt::screen::cursor::CursorStyle::Block
@@ -4300,7 +5870,11 @@ fn three_blink(bytes: &[u8]) -> Three<Blink> {
             Some(true) => Blink::On,
             Some(false) => Blink::Off,
         },
-        rio: if rio.blinking_cursor { Blink::On } else { Blink::Off },
+        rio: if rio.blinking_cursor {
+            Blink::On
+        } else {
+            Blink::Off
+        },
         wez: match wez.cursor_pos().shape {
             wezterm_surface::CursorShape::Default => Blink::Unspecified,
             wezterm_surface::CursorShape::BlinkingBlock
@@ -4330,7 +5904,11 @@ fn control_the_cursor_appearance_readers_are_not_stuck() {
 
     let bar = four_shape(b"\x1b[5 q");
     let underline = four_shape(b"\x1b[3 q");
-    assert_eq!(bar.mt, Shape::Bar, "our shape reader does not see DECSCUSR 5");
+    assert_eq!(
+        bar.mt,
+        Shape::Bar,
+        "our shape reader does not see DECSCUSR 5"
+    );
     for (name, a, b) in [
         ("mt", bar.mt, underline.mt),
         ("rio", bar.rio, underline.rio),
@@ -4347,7 +5925,10 @@ fn control_the_cursor_appearance_readers_are_not_stuck() {
         ("rio", blinking.rio, steady.rio),
         ("wez", blinking.wez, steady.wez),
     ] {
-        assert_ne!(a, b, "{name}: the blink reader answers a constant across DECSCUSR 1 and 2");
+        assert_ne!(
+            a, b,
+            "{name}: the blink reader answers a constant across DECSCUSR 1 and 2"
+        );
     }
 }
 
@@ -4365,9 +5946,18 @@ fn c10_cursor_visibility_agrees_by_state_and_by_decrqm() {
         ("?25l twice", b"\x1b[?25l\x1b[?25l", false),
     ] {
         let four = four_visible(bytes);
-        println!("C10 {name}: mt {} rio {} wez {} qw {}", four.mt, four.rio, four.wez, four.qw);
-        assert!(!four.ours_alone(), "C10 {name}: three witnesses agree against us: {four:?}");
-        assert_eq!(four.mt, want, "C10 {name}: our own visibility is not what the row claims");
+        println!(
+            "C10 {name}: mt {} rio {} wez {} qw {}",
+            four.mt, four.rio, four.wez, four.qw
+        );
+        assert!(
+            !four.ours_alone(),
+            "C10 {name}: three witnesses agree against us: {four:?}"
+        );
+        assert_eq!(
+            four.mt, want,
+            "C10 {name}: our own visibility is not what the row claims"
+        );
     }
 
     // The protocol route. `?25` is the mode the existing mode-reader control already flips,
@@ -4377,7 +5967,10 @@ fn c10_cursor_visibility_agrees_by_state_and_by_decrqm() {
         ("?25h", b"\x1b[?25h", ModeAnswer::Set),
     ] {
         let answers = mode_answers(bytes, 25, true);
-        assert_eq!(answers.mt, want, "C10 {name}: our DECRQM readback contradicts our state");
+        assert_eq!(
+            answers.mt, want,
+            "C10 {name}: our DECRQM readback contradicts our state"
+        );
         assert!(
             !answers.ours_alone(),
             "C10 {name}: both witnesses report a different DECRQM state than we do: {answers:?}"
@@ -4437,8 +6030,14 @@ fn c11_c12_cursor_shape_and_blink_are_modelled_three_different_ways() {
         ("?12h after DECSCUSR 2", b"\x1b[2 q\x1b[?12h", Blink::On),
     ] {
         let blink = three_blink(bytes);
-        println!("C12 {name}: mt {:?} rio {:?} wez {:?} (one witness — wez cannot see ?12)", blink.mt, blink.rio, blink.wez);
-        assert_eq!(blink.mt, want, "C12 {name}: our own blink state did not follow the mode");
+        println!(
+            "C12 {name}: mt {:?} rio {:?} wez {:?} (one witness — wez cannot see ?12)",
+            blink.mt, blink.rio, blink.wez
+        );
+        assert_eq!(
+            blink.mt, want,
+            "C12 {name}: our own blink state did not follow the mode"
+        );
         assert_eq!(
             blink.mt, blink.rio,
             "C12 {name}: our only witness for `?12` disagrees with us: {blink:?}"
@@ -4447,7 +6046,10 @@ fn c11_c12_cursor_shape_and_blink_are_modelled_three_different_ways() {
 
     // The half that *does* have two witnesses: a later DECSCUSR overrides an earlier `?12`.
     let overridden = three_blink(b"\x1b[?12h\x1b[2 q");
-    println!("C12 DECSCUSR 2 after ?12h: mt {:?} rio {:?} wez {:?}", overridden.mt, overridden.rio, overridden.wez);
+    println!(
+        "C12 DECSCUSR 2 after ?12h: mt {:?} rio {:?} wez {:?}",
+        overridden.mt, overridden.rio, overridden.wez
+    );
     assert!(
         overridden.unanimous() && overridden.mt == Blink::Off,
         "all three engines let a later DECSCUSR win over an earlier `?12`: {overridden:?}"
@@ -4457,8 +6059,15 @@ fn c11_c12_cursor_shape_and_blink_are_modelled_three_different_ways() {
     // say "nothing has been asked for", so `mt Unspecified` against `rio Off` is a modelling
     // difference and not a divergence.
     let dflt = three_blink(b"");
-    println!("C12 default (modelling difference, not a divergence): mt {:?} rio {:?} wez {:?}", dflt.mt, dflt.rio, dflt.wez);
-    assert_eq!(dflt.mt, Blink::Unspecified, "our tri-state no longer starts unspecified");
+    println!(
+        "C12 default (modelling difference, not a divergence): mt {:?} rio {:?} wez {:?}",
+        dflt.mt, dflt.rio, dflt.wez
+    );
+    assert_eq!(
+        dflt.mt,
+        Blink::Unspecified,
+        "our tri-state no longer starts unspecified"
+    );
 }
 
 // ------------------------------------------------ C13: the deferred wrap ---
@@ -4510,14 +6119,24 @@ fn c13_the_deferred_wrap_cancellation_set() {
         let grid = four_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         println!(
             "C13 {name}: where Z landed — mt {:?} rio {:?} wez {:?} qw {:?}\n     rows mt {:?} rio {:?} wez {:?} qw {:?}",
-            cursor.mt, cursor.rio, cursor.wez, cursor.qw, grid.mt[0], grid.rio[0], grid.wez[0], grid.qw[0]
+            cursor.mt,
+            cursor.rio,
+            cursor.wez,
+            cursor.qw,
+            grid.mt[0],
+            grid.rio[0],
+            grid.wez[0],
+            grid.qw[0]
         );
         // The grid is the axis that carries the claim: a cancelled deferred wrap means `Z`
         // overwrote the last column, an honoured one means it opened row two. The cursor is
         // printed alongside because wezterm's column can read `20`, which is a
         // representation difference rather than a different landing place.
         if grid.ours_alone() {
-            ours_alone.push(format!("C13 {name}\n      mt  {:?}\n      all {:?}", grid.mt, grid.rio));
+            ours_alone.push(format!(
+                "C13 {name}\n      mt  {:?}\n      all {:?}",
+                grid.mt, grid.rio
+            ));
         } else if grid.witnesses_split() {
             println!(
                 "C13 {name}: WITNESSES SPLIT\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
@@ -4552,8 +6171,13 @@ fn c13_the_deferred_wrap_cancellation_set() {
 /// witnessed the defect; the name is kept here so a grep from `BACKLOG-CLOSED.md` finds it.
 #[test]
 fn c13_backspace_at_the_deferred_wrap_column_steps_back() {
-    let bytes: Vec<u8> =
-        [b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize), b"\x08", b"Z"].concat();
+    let bytes: Vec<u8> = [
+        b"\x1b[1;1H".as_slice(),
+        &b"x".repeat(SWEEP_COLS as usize),
+        b"\x08",
+        b"Z",
+    ]
+    .concat();
     let grid = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
     println!(
         "C13 BS at the deferred-wrap column —\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
@@ -4580,10 +6204,18 @@ fn c13_backspace_at_the_deferred_wrap_column_steps_back() {
     // One column short of the last is the control that keeps this specific: with no deferred
     // wrap armed, our backspace steps back like everyone's, so the divergence is the flag's
     // and not the backspace's.
-    let ordinary: Vec<u8> =
-        [b"\x1b[1;1H".as_slice(), &b"x".repeat(SWEEP_COLS as usize - 1), b"\x08", b"Z"].concat();
+    let ordinary: Vec<u8> = [
+        b"\x1b[1;1H".as_slice(),
+        &b"x".repeat(SWEEP_COLS as usize - 1),
+        b"\x08",
+        b"Z",
+    ]
+    .concat();
     let plain = four_rows(&ordinary, SWEEP_COLS, SWEEP_ROWS);
-    println!("C13 BS one column short —\n    mt  {:?}\n    all {:?}", plain.mt[0], plain.rio[0]);
+    println!(
+        "C13 BS one column short —\n    mt  {:?}\n    all {:?}",
+        plain.mt[0], plain.rio[0]
+    );
     assert!(
         plain.unanimous(),
         "a backspace with no deferred wrap armed already disagrees, so the case above is not \
@@ -4601,19 +6233,60 @@ fn f4_autowrap_off_pins_the_last_column() {
     let fill = |n: usize| -> Vec<u8> { [b"\x1b[1;1H".as_slice(), &b"x".repeat(n)].concat() };
 
     for (name, bytes) in [
-        ("?7l then overflow", [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize + 4)].concat()),
-        ("?7h then overflow", [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize + 4)].concat()),
-        ("?7l then ?7h mid-row", [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize), b"\x1b[?7hZ"].concat()),
-        ("?7h then ?7l mid-row", [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize), b"\x1b[?7lZ"].concat()),
-        ("?7l with a wide char at the last column", [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize - 1), "宽".as_bytes()].concat()),
-        ("?7h with a wide char at the last column", [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize - 1), "宽".as_bytes()].concat()),
+        (
+            "?7l then overflow",
+            [b"\x1b[?7l".as_slice(), &fill(SWEEP_COLS as usize + 4)].concat(),
+        ),
+        (
+            "?7h then overflow",
+            [b"\x1b[?7h".as_slice(), &fill(SWEEP_COLS as usize + 4)].concat(),
+        ),
+        (
+            "?7l then ?7h mid-row",
+            [
+                b"\x1b[?7l".as_slice(),
+                &fill(SWEEP_COLS as usize),
+                b"\x1b[?7hZ",
+            ]
+            .concat(),
+        ),
+        (
+            "?7h then ?7l mid-row",
+            [
+                b"\x1b[?7h".as_slice(),
+                &fill(SWEEP_COLS as usize),
+                b"\x1b[?7lZ",
+            ]
+            .concat(),
+        ),
+        (
+            "?7l with a wide char at the last column",
+            [
+                b"\x1b[?7l".as_slice(),
+                &fill(SWEEP_COLS as usize - 1),
+                "宽".as_bytes(),
+            ]
+            .concat(),
+        ),
+        (
+            "?7h with a wide char at the last column",
+            [
+                b"\x1b[?7h".as_slice(),
+                &fill(SWEEP_COLS as usize - 1),
+                "宽".as_bytes(),
+            ]
+            .concat(),
+        ),
     ] {
         let grid = four_rows(&bytes, SWEEP_COLS, SWEEP_ROWS);
         println!(
             "F4 {name}:\n    mt  {:?}\n    rio {:?}\n    wez {:?}\n    qw  {:?}",
             grid.mt[0], grid.rio[0], grid.wez[0], grid.qw[0]
         );
-        assert!(!grid.ours_alone(), "F4 {name}: three witnesses agree against us: {grid:?}");
+        assert!(
+            !grid.ours_alone(),
+            "F4 {name}: three witnesses agree against us: {grid:?}"
+        );
         if grid.witnesses_split() {
             println!("F4 {name}: WITNESSES SPLIT — no consensus to be wrong about");
         }
@@ -4621,13 +6294,23 @@ fn f4_autowrap_off_pins_the_last_column() {
 
     // The DECRQM half — `?7` is a mode, and a mode that is set but misreported is a defect a
     // grid probe cannot see.
-    for (name, bytes, want) in
-        [("?7l", b"\x1b[?7l".as_slice(), ModeAnswer::Reset), ("?7h", b"\x1b[?7h", ModeAnswer::Set)]
-    {
+    for (name, bytes, want) in [
+        ("?7l", b"\x1b[?7l".as_slice(), ModeAnswer::Reset),
+        ("?7h", b"\x1b[?7h", ModeAnswer::Set),
+    ] {
         let answers = mode_answers(bytes, 7, true);
-        println!("F4 {name} DECRQM: mt {:?} rio {:?} wez {:?}", answers.mt, answers.rio, answers.wez);
-        assert_eq!(answers.mt, want, "F4 {name}: our DECRQM readback contradicts the mode we set");
-        assert!(!answers.ours_alone(), "F4 {name}: both witnesses disagree with our readback: {answers:?}");
+        println!(
+            "F4 {name} DECRQM: mt {:?} rio {:?} wez {:?}",
+            answers.mt, answers.rio, answers.wez
+        );
+        assert_eq!(
+            answers.mt, want,
+            "F4 {name}: our DECRQM readback contradicts the mode we set"
+        );
+        assert!(
+            !answers.ours_alone(),
+            "F4 {name}: both witnesses disagree with our readback: {answers:?}"
+        );
     }
 }
 
@@ -4660,7 +6343,18 @@ fn our_history_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
             .expect("absolute_line answers over exactly the domain line_range names");
         chars.clear();
         line.write_chars(0, cols, &mut chars);
-        out.push(chars.iter().map(|&c| if c == '\0' { " ".to_string() } else { c.to_string() }).collect());
+        out.push(
+            chars
+                .iter()
+                .map(|&c| {
+                    if c == '\0' {
+                        " ".to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect(),
+        );
     }
     out
 }
@@ -4671,7 +6365,9 @@ fn rio_history_of(term: &Crosswords<VoidListener>, cols: u16) -> Vec<Vec<String>
         .rev()
         .map(|back| {
             let row = -(back as i32);
-            (0..cols).map(|col| rio_cell(term, col as usize, row)).collect()
+            (0..cols)
+                .map(|col| rio_cell(term, col as usize, row))
+                .collect()
         })
         .collect()
 }
@@ -4680,7 +6376,9 @@ fn wez_history_of(term: &mut Terminal, cols: u16) -> Vec<Vec<String>> {
     let screen = term.screen_mut();
     // `get_cell` clamps a negative row to zero, so it cannot reach past the viewport at all;
     // history is read by physical index instead, `0` being the oldest line still held.
-    let count = screen.scrollback_rows().saturating_sub(screen.physical_rows);
+    let count = screen
+        .scrollback_rows()
+        .saturating_sub(screen.physical_rows);
     (0..count)
         .map(|phys| {
             let line = screen.line_mut(phys);
@@ -4702,7 +6400,10 @@ fn three_history_at(bytes: &[u8], limit: usize) -> Three<Vec<Vec<String>>> {
     mine.advance(bytes, 0);
 
     let mut rio = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         VoidListener,
         WindowId::from(0u64),
@@ -4726,7 +6427,12 @@ fn three_history_at(bytes: &[u8], limit: usize) -> Three<Vec<Vec<String>>> {
     );
     wez.advance_bytes(bytes);
 
-    Three { mt: our_history_of(&mine, SWEEP_COLS), rio: rio_history_of(&rio, SWEEP_COLS), wez: wez_history_of(&mut wez, SWEEP_COLS), gh: None }
+    Three {
+        mt: our_history_of(&mine, SWEEP_COLS),
+        rio: rio_history_of(&rio, SWEEP_COLS),
+        wez: wez_history_of(&mut wez, SWEEP_COLS),
+        gh: None,
+    }
 }
 
 fn three_history(bytes: &[u8]) -> Three<Vec<Vec<String>>> {
@@ -4776,19 +6482,28 @@ fn three_wraps(bytes: &[u8]) -> Three<Vec<bool>> {
     let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
     wez.advance_bytes(bytes);
     let screen = wez.screen_mut();
-    let wez_flags =
-        (0..screen.scrollback_rows()).map(|phys| screen.line_mut(phys).last_cell_was_wrapped()).collect();
+    let wez_flags = (0..screen.scrollback_rows())
+        .map(|phys| screen.line_mut(phys).last_cell_was_wrapped())
+        .collect();
 
-    Three { mt, rio: rio_flags, wez: wez_flags, gh: gh_wraps(bytes, SWEEP_COLS, SWEEP_ROWS) }
+    Three {
+        mt,
+        rio: rio_flags,
+        wez: wez_flags,
+        gh: gh_wraps(bytes, SWEEP_COLS, SWEEP_ROWS),
+    }
 }
 
 /// Twelve numbered lines on a six-row screen: six leave the viewport, and every one of them
 /// is distinguishable from every other, so "history holds the wrong lines" and "history holds
 /// them in the wrong order" are different failures rather than one blur.
-const LADDER: &[u8] = b"L01\r\nL02\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\nL09\r\nL10\r\nL11\r\nL12";
+const LADDER: &[u8] =
+    b"L01\r\nL02\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\nL09\r\nL10\r\nL11\r\nL12";
 
 fn text_of(rows: &[Vec<String>]) -> Vec<String> {
-    rows.iter().map(|r| r.concat().trim_end().to_string()).collect()
+    rows.iter()
+        .map(|r| r.concat().trim_end().to_string())
+        .collect()
 }
 
 /// Positive control for the history reader — the `0 vs 0` failure METHOD §6 names, which on
@@ -4797,12 +6512,18 @@ fn text_of(rows: &[Vec<String>]) -> Vec<String> {
 fn control_the_history_reader_sees_lines_leave_the_viewport() {
     let none = three_history(b"L01\r\nL02");
     for (name, rows) in [("mt", &none.mt), ("rio", &none.rio), ("wez", &none.wez)] {
-        assert!(rows.is_empty(), "{name}: history is not empty on a screen nothing has left: {rows:?}");
+        assert!(
+            rows.is_empty(),
+            "{name}: history is not empty on a screen nothing has left: {rows:?}"
+        );
     }
 
     let some = three_history(LADDER);
     for (name, rows) in [("mt", &some.mt), ("rio", &some.rio), ("wez", &some.wez)] {
-        assert!(!rows.is_empty(), "{name}: nothing reached history after twelve lines on six rows");
+        assert!(
+            !rows.is_empty(),
+            "{name}: nothing reached history after twelve lines on six rows"
+        );
         assert_eq!(
             text_of(rows)[0],
             "L01",
@@ -4821,10 +6542,19 @@ fn control_the_wrap_reader_can_say_wrapped_and_not() {
     let bytes: Vec<u8> = [&b"w".repeat(SWEEP_COLS as usize + 4)[..], b"\r\nshort"].concat();
     let three = three_wraps(&bytes);
     for (name, flags) in [("mt", &three.mt), ("rio", &three.rio), ("wez", &three.wez)] {
-        assert!(flags.iter().any(|&f| f), "{name}: the wrap reader never says true: {flags:?}");
-        assert!(flags.iter().any(|&f| !f), "{name}: the wrap reader never says false: {flags:?}");
+        assert!(
+            flags.iter().any(|&f| f),
+            "{name}: the wrap reader never says true: {flags:?}"
+        );
+        assert!(
+            flags.iter().any(|&f| !f),
+            "{name}: the wrap reader never says false: {flags:?}"
+        );
     }
-    println!("control wrap flags: mt {:?} rio {:?} wez {:?} gh {:?}", three.mt, three.rio, three.wez, three.gh);
+    println!(
+        "control wrap flags: mt {:?} rio {:?} wez {:?} gh {:?}",
+        three.mt, three.rio, three.wez, three.gh
+    );
 }
 
 /// **F7 — scrollback history.** What scrolled off is reached by a different code path from
@@ -4834,10 +6564,22 @@ fn control_the_wrap_reader_can_say_wrapped_and_not() {
 fn f7_what_scrolled_off_is_the_same_on_three_engines() {
     for (name, bytes) in [
         ("a plain ladder", LADDER.to_vec()),
-        ("a ladder inside a scroll region", [b"\x1b[2;5r".as_slice(), LADDER].concat()),
-        ("SU pushes rows into history", [LADDER, b"\x1b[10S"].concat()),
-        ("a wrapped line crossing the boundary", [&b"w".repeat(SWEEP_COLS as usize * 3)[..], b"\r\n", LADDER].concat()),
-        ("erase in display does not rewrite history", [LADDER, b"\x1b[2J"].concat()),
+        (
+            "a ladder inside a scroll region",
+            [b"\x1b[2;5r".as_slice(), LADDER].concat(),
+        ),
+        (
+            "SU pushes rows into history",
+            [LADDER, b"\x1b[10S"].concat(),
+        ),
+        (
+            "a wrapped line crossing the boundary",
+            [&b"w".repeat(SWEEP_COLS as usize * 3)[..], b"\r\n", LADDER].concat(),
+        ),
+        (
+            "erase in display does not rewrite history",
+            [LADDER, b"\x1b[2J"].concat(),
+        ),
     ] {
         let three = three_history(&bytes);
         println!(
@@ -4873,7 +6615,10 @@ fn f8_the_scrollback_limit_evicts_the_oldest_lines_first() {
     for limit in [2usize, 4, 6] {
         let three = three_history_at(LADDER, limit);
         let seen = (text_of(&three.mt), text_of(&three.rio), text_of(&three.wez));
-        println!("F8 limit {limit}: mt {:?} rio {:?} wez {:?}", seen.0, seen.1, seen.2);
+        println!(
+            "F8 limit {limit}: mt {:?} rio {:?} wez {:?}",
+            seen.0, seen.1, seen.2
+        );
 
         assert!(
             three.mt.len() <= limit,
@@ -4888,8 +6633,9 @@ fn f8_the_scrollback_limit_evicts_the_oldest_lines_first() {
             limit.min(6),
             "our history length at limit {limit} is not what eviction predicts: {ours:?}"
         );
-        let expected: Vec<String> =
-            (0..limit.min(6)).map(|i| format!("L{:02}", 6 - limit.min(6) + i + 1)).collect();
+        let expected: Vec<String> = (0..limit.min(6))
+            .map(|i| format!("L{:02}", 6 - limit.min(6) + i + 1))
+            .collect();
         assert_eq!(ours, expected, "we did not keep the newest {limit} lines");
 
         if three.ours_alone() {
@@ -4919,7 +6665,12 @@ fn control_the_scrollback_limit_is_a_knob_and_not_a_constant() {
     }
     println!(
         "control limits 2 vs 6: mt {} vs {} · rio {} vs {} · wez {} vs {}",
-        tight.mt.len(), loose.mt.len(), tight.rio.len(), loose.rio.len(), tight.wez.len(), loose.wez.len()
+        tight.mt.len(),
+        loose.mt.len(),
+        tight.rio.len(),
+        loose.rio.len(),
+        tight.wez.len(),
+        loose.wez.len()
     );
 }
 
@@ -4933,20 +6684,30 @@ fn control_the_scrollback_limit_is_a_knob_and_not_a_constant() {
 fn f9_the_buffer_extent_and_ordering_agree_across_engines() {
     for (name, bytes) in [
         ("twelve lines on six rows", LADDER.to_vec()),
-        ("a scroll region feeding history", [b"\x1b[1;3r".as_slice(), LADDER].concat()),
+        (
+            "a scroll region feeding history",
+            [b"\x1b[1;3r".as_slice(), LADDER].concat(),
+        ),
         ("SU beyond the screen", [LADDER, b"\x1b[99S"].concat()),
         ("RIS empties the viewport", [LADDER, b"\x1bc"].concat()),
     ] {
         let three = three_history(&bytes);
         let lens = (three.mt.len(), three.rio.len(), three.wez.len());
-        println!("F9 {name}: history extent mt {} rio {} wez {}", lens.0, lens.1, lens.2);
+        println!(
+            "F9 {name}: history extent mt {} rio {} wez {}",
+            lens.0, lens.1, lens.2
+        );
 
         // Extent first — a reader that agrees on contents but not on how much there is has
         // not agreed about the buffer.
         if lens.1 == lens.2 && lens.0 != lens.1 {
             println!(
                 "F9 {name}: EXTENT DIVERGES — mt {} against both witnesses at {}\n  mt  {:?}\n  rio {:?}\n  wez {:?}",
-                lens.0, lens.1, text_of(&three.mt), text_of(&three.rio), text_of(&three.wez)
+                lens.0,
+                lens.1,
+                text_of(&three.mt),
+                text_of(&three.rio),
+                text_of(&three.wez)
             );
         }
         // Then ordering, over the overlap the three do share.
@@ -4981,17 +6742,53 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
     for (name, bytes) in [
         ("one wrapped line", b"w".repeat(SWEEP_COLS as usize + 4)),
         ("exactly one full row", b"w".repeat(SWEEP_COLS as usize)),
-        ("a full row then an explicit newline", [&b"w".repeat(SWEEP_COLS as usize)[..], b"\r\n"].concat()),
-        ("three rows of one logical line", b"w".repeat(SWEEP_COLS as usize * 3)),
-        ("a wrapped line pushed into history", [&b"w".repeat(SWEEP_COLS as usize * 2)[..], b"\r\n", LADDER].concat()),
+        (
+            "a full row then an explicit newline",
+            [&b"w".repeat(SWEEP_COLS as usize)[..], b"\r\n"].concat(),
+        ),
+        (
+            "three rows of one logical line",
+            b"w".repeat(SWEEP_COLS as usize * 3),
+        ),
+        (
+            "a wrapped line pushed into history",
+            [&b"w".repeat(SWEEP_COLS as usize * 2)[..], b"\r\n", LADDER].concat(),
+        ),
         // The case R3c's change is *about*: the flag now comes from the last column, so
         // erasing or overwriting that column is where a derived flag and a maintained one
         // part company.
-        ("the last column erased after wrapping", [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;20H\x1b[X"].concat()),
-        ("the last column overwritten after wrapping", [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;20H "].concat()),
-        ("EL to end of line on the wrapped row", [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;10H\x1b[K"].concat()),
-        ("a wide char wrapping the row", [&b"w".repeat(SWEEP_COLS as usize - 1)[..], wide].concat()),
-        ("autowrap off, no flag", [b"\x1b[?7l".as_slice(), &b"w".repeat(SWEEP_COLS as usize + 4)].concat()),
+        (
+            "the last column erased after wrapping",
+            [
+                &b"w".repeat(SWEEP_COLS as usize + 2)[..],
+                b"\x1b[1;20H\x1b[X",
+            ]
+            .concat(),
+        ),
+        (
+            "the last column overwritten after wrapping",
+            [&b"w".repeat(SWEEP_COLS as usize + 2)[..], b"\x1b[1;20H "].concat(),
+        ),
+        (
+            "EL to end of line on the wrapped row",
+            [
+                &b"w".repeat(SWEEP_COLS as usize + 2)[..],
+                b"\x1b[1;10H\x1b[K",
+            ]
+            .concat(),
+        ),
+        (
+            "a wide char wrapping the row",
+            [&b"w".repeat(SWEEP_COLS as usize - 1)[..], wide].concat(),
+        ),
+        (
+            "autowrap off, no flag",
+            [
+                b"\x1b[?7l".as_slice(),
+                &b"w".repeat(SWEEP_COLS as usize + 4),
+            ]
+            .concat(),
+        ),
     ] {
         let three = three_wraps(&bytes);
         println!(
@@ -5010,7 +6807,10 @@ fn f12_the_per_row_wrap_flag_after_r3cs_representation_change() {
         // sweep exists to catch and what it still catches.
         const CHARACTERISED: [&str; 1] = ["the last column overwritten after wrapping"];
         if three.ours_alone() && !CHARACTERISED.contains(&name) {
-            divergent.push(format!("F12 {name}\n      mt   {:?}\n      both {:?}", three.mt, three.rio));
+            divergent.push(format!(
+                "F12 {name}\n      mt   {:?}\n      both {:?}",
+                three.mt, three.rio
+            ));
         }
         if three.witnesses_split() {
             println!("F12 {name}: WITNESSES SPLIT — no consensus to be wrong about");
@@ -5076,8 +6876,14 @@ fn f12_overwriting_the_last_column_keeps_our_continuation_and_drops_theirs() {
         "F12 print a space over the last column: mt {:?} rio {:?} wez {:?} gh {:?}",
         overwritten.mt, overwritten.rio, overwritten.wez, overwritten.gh
     );
-    assert!(overwritten.mt[0], "we no longer keep the continuation over an overwrite");
-    assert!(!overwritten.rio[0] && !overwritten.wez[0], "a witness now keeps it too — re-measure");
+    assert!(
+        overwritten.mt[0],
+        "we no longer keep the continuation over an overwrite"
+    );
+    assert!(
+        !overwritten.rio[0] && !overwritten.wez[0],
+        "a witness now keeps it too — re-measure"
+    );
 
     // The neighbour that used to make the asymmetry visible, and now measures what closing it
     // cost: same column, erased instead of printed.
@@ -5168,7 +6974,11 @@ fn d10_the_fourth_witness_does_not_make_the_overwrite_case_unanimous() {
     match &overwritten.gh {
         // The feature is on: three witnesses, and ghostty is with us.
         Some(gh) => {
-            assert_eq!(overwritten.live_witnesses(), 3, "the third witness is not being counted");
+            assert_eq!(
+                overwritten.live_witnesses(),
+                3,
+                "the third witness is not being counted"
+            );
             assert!(
                 gh[0],
                 "libghostty now DROPS the continuation over an overwrite. That is 3-0 against \
@@ -5193,8 +7003,16 @@ fn d10_the_fourth_witness_does_not_make_the_overwrite_case_unanimous() {
         // Built without `--features ghostty`: two witnesses, and the old 2-0 reading stands.
         // Asserted rather than skipped, so this test cannot pass by seeing nothing.
         None => {
-            assert_eq!(overwritten.live_witnesses(), 2, "witness count without the feature");
-            assert_eq!(majority, Some(2), "without ghostty the two witnesses are a majority against us");
+            assert_eq!(
+                overwritten.live_witnesses(),
+                2,
+                "witness count without the feature"
+            );
+            assert_eq!(
+                majority,
+                Some(2),
+                "without ghostty the two witnesses are a majority against us"
+            );
         }
     }
 }
@@ -5301,8 +7119,12 @@ impl<T: PartialEq + std::fmt::Debug> Lineages<T> {
     /// two there, and that difference is `R4b-05`'s subject one layer out.
     fn independent_lineages(&self, surface: Surface) -> usize {
         match surface {
-            Surface::Parser => 1 + usize::from(self.gh.is_none() || self.gh.as_ref() == Some(&self.qw)),
-            Surface::Text => 2 + usize::from(self.gh.is_none() || self.gh.as_ref() == Some(&self.qw)),
+            Surface::Parser => {
+                1 + usize::from(self.gh.is_none() || self.gh.as_ref() == Some(&self.qw))
+            }
+            Surface::Text => {
+                2 + usize::from(self.gh.is_none() || self.gh.as_ref() == Some(&self.qw))
+            }
         }
     }
 
@@ -5384,10 +7206,26 @@ fn report_lineage_sweep(family: &str, surface: Surface, cases: &[(&str, &[u8])])
 fn control_the_lineage_container_reaches_all_four_of_its_outcomes() {
     // 1. Unanimous: plain ASCII, on both surfaces.
     let plain = lineage_rows(b"hello", SWEEP_COLS, SWEEP_ROWS);
-    assert!(plain.unanimous(Surface::Parser), "plain ASCII is not unanimous on the parser surface: {:?}", plain.mt);
-    assert!(plain.unanimous(Surface::Text), "plain ASCII is not unanimous on the text surface: {:?}", plain.mt);
-    assert_eq!(plain.independent_lineages(Surface::Parser), 2, "the parser surface should have wezterm and ghostty");
-    assert_eq!(plain.independent_lineages(Surface::Text), 3, "the text surface should add rio");
+    assert!(
+        plain.unanimous(Surface::Parser),
+        "plain ASCII is not unanimous on the parser surface: {:?}",
+        plain.mt
+    );
+    assert!(
+        plain.unanimous(Surface::Text),
+        "plain ASCII is not unanimous on the text surface: {:?}",
+        plain.mt
+    );
+    assert_eq!(
+        plain.independent_lineages(Surface::Parser),
+        2,
+        "the parser surface should have wezterm and ghostty"
+    );
+    assert_eq!(
+        plain.independent_lineages(Surface::Text),
+        3,
+        "the text surface should add rio"
+    );
 
     // 2. A conviction. `ESC # 8` (DECALN) is **`BEHAVIOR-MATRIX.md:433`, row R5, `NO` /
     //    `MISSING`** — a capability we knowingly do not have (`term.rs:4619` says so in as
@@ -5401,7 +7239,10 @@ fn control_the_lineage_container_reaches_all_four_of_its_outcomes() {
         "the container cannot produce a conviction on a case where every witness differs from us: {:?}",
         decaln.mt
     );
-    assert!(decaln.mt[0].is_empty(), "this control's premise moved — we now implement DECALN, and matrix row R5 says we do not");
+    assert!(
+        decaln.mt[0].is_empty(),
+        "this control's premise moved — we now implement DECALN, and matrix row R5 says we do not"
+    );
 
     // 3. The witnesses split. A raw 8-bit ST (`0x9C`) closing an OSC: wezterm honours it as
     //    C1, every other lineage treats it as invalid UTF-8. Established by A4 and by R3-03.
@@ -5411,12 +7252,19 @@ fn control_the_lineage_container_reaches_all_four_of_its_outcomes() {
         "the container cannot see a split among its own witnesses: {eight_bit_st:?}",
         eight_bit_st = eight_bit_st.mt
     );
-    assert!(!eight_bit_st.ours_alone(Surface::Parser), "a split must not read as a conviction");
+    assert!(
+        !eight_bit_st.ours_alone(Surface::Parser),
+        "a split must not read as a conviction"
+    );
 
     // 4. The ghostty family split against itself, which must cost it its vote rather than be
     //    silently resolved. Four combining marks: qwertty reports them, libghostty's row
     //    reader cannot see a mark at all (control below). One lineage, two answers.
-    let marks = lineage_rows("e\u{300}\u{301}\u{302}\u{303}".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
+    let marks = lineage_rows(
+        "e\u{300}\u{301}\u{302}\u{303}".as_bytes(),
+        SWEEP_COLS,
+        SWEEP_ROWS,
+    );
     if marks.gh.is_some() {
         assert_eq!(
             marks.ghostty_family().len(),
@@ -5456,11 +7304,22 @@ fn control_the_ghostty_row_reader_cannot_see_a_combining_mark() {
     // The reader is live on the same bytes: the base and the following character are both
     // there, and a different base reads back differently.
     let other = gh_rows("o\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
-    assert_eq!(other[0].trim_end(), "oX", "the ghostty row reader is not seeing the base character");
-    assert_ne!(marked[0], other[0], "the ghostty row reader answers a constant on this axis");
+    assert_eq!(
+        other[0].trim_end(),
+        "oX",
+        "the ghostty row reader is not seeing the base character"
+    );
+    assert_ne!(
+        marked[0], other[0],
+        "the ghostty row reader answers a constant on this axis"
+    );
     // And it is not blind to *all* non-ASCII: a wide character and its spacer come through.
     let wide = gh_rows("\u{65e5}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS).expect("feature is on");
-    assert_eq!(wide[0].trim_end(), "\u{65e5} X", "the ghostty row reader has lost the wide pair too");
+    assert_eq!(
+        wide[0].trim_end(),
+        "\u{65e5} X",
+        "the ghostty row reader has lost the wide pair too"
+    );
 }
 
 // ------------------------------------------------------ A1, A3, A5–A9 ---
@@ -5479,21 +7338,28 @@ fn control_the_ghostty_row_reader_cannot_see_a_combining_mark() {
 /// between them is measured by the sibling test below rather than assumed.
 #[test]
 fn a1_utf8_decode_of_printable_text_agrees_on_every_lineage() {
-    report_lineage_sweep("A1", Surface::Parser, &[
-        ("1-byte ASCII", b"hello, world"),
-        ("2-byte U+00E9", "caf\u{e9}!".as_bytes()),
-        ("2-byte U+0416 Cyrillic", "\u{416}\u{443}\u{43a}".as_bytes()),
-        ("3-byte U+03A9", "a\u{3a9}b".as_bytes()),
-        ("3-byte U+20AC euro", "a\u{20ac}b".as_bytes()),
-        ("4-byte U+1D518 astral", "a\u{1d518}b".as_bytes()),
-        ("4-byte U+10FFFF top of range", "a\u{10ffff}b".as_bytes()),
-        ("U+0080 as a 2-byte sequence", "a\u{80}b".as_bytes()),
-        ("U+07FF, the 2-byte ceiling", "a\u{7ff}b".as_bytes()),
-        ("U+0800, the 3-byte floor", "a\u{800}b".as_bytes()),
-        ("U+FFFF, the 3-byte ceiling", "a\u{ffff}b".as_bytes()),
-        ("U+10000, the 4-byte floor", "a\u{10000}b".as_bytes()),
-        ("mixed scripts in one run", "a\u{416}\u{3a9}\u{20ac}z".as_bytes()),
-    ]);
+    report_lineage_sweep(
+        "A1",
+        Surface::Parser,
+        &[
+            ("1-byte ASCII", b"hello, world"),
+            ("2-byte U+00E9", "caf\u{e9}!".as_bytes()),
+            ("2-byte U+0416 Cyrillic", "\u{416}\u{443}\u{43a}".as_bytes()),
+            ("3-byte U+03A9", "a\u{3a9}b".as_bytes()),
+            ("3-byte U+20AC euro", "a\u{20ac}b".as_bytes()),
+            ("4-byte U+1D518 astral", "a\u{1d518}b".as_bytes()),
+            ("4-byte U+10FFFF top of range", "a\u{10ffff}b".as_bytes()),
+            ("U+0080 as a 2-byte sequence", "a\u{80}b".as_bytes()),
+            ("U+07FF, the 2-byte ceiling", "a\u{7ff}b".as_bytes()),
+            ("U+0800, the 3-byte floor", "a\u{800}b".as_bytes()),
+            ("U+FFFF, the 3-byte ceiling", "a\u{ffff}b".as_bytes()),
+            ("U+10000, the 4-byte floor", "a\u{10000}b".as_bytes()),
+            (
+                "mixed scripts in one run",
+                "a\u{416}\u{3a9}\u{20ac}z".as_bytes(),
+            ),
+        ],
+    );
 
     // The decode must survive being cut in half between two writes, which is the shape a PTY
     // actually delivers and the one a `Vec<u8>` probe never exercises. The sweep above cannot
@@ -5531,16 +7397,39 @@ fn a1_a2_the_invalid_sequence_boundary_is_where_the_two_vte_versions_part() {
         ("out of range F5 80 80 80", &b"a\xf5\x80\x80\x80b"[..]),
     ] {
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
-        let count = |row: &str| row.chars().filter(|c| *c == char::REPLACEMENT_CHARACTER).count();
-        let (mt, rio, wez, qw) = (count(&seen.mt[0]), count(&seen.rio[0]), count(&seen.wez[0]), count(&seen.qw[0]));
+        let count = |row: &str| {
+            row.chars()
+                .filter(|c| *c == char::REPLACEMENT_CHARACTER)
+                .count()
+        };
+        let (mt, rio, wez, qw) = (
+            count(&seen.mt[0]),
+            count(&seen.rio[0]),
+            count(&seen.wez[0]),
+            count(&seen.qw[0]),
+        );
         let gh = seen.gh.as_ref().map(|r| count(&r[0]));
-        println!("A1/A2 {name}: U+FFFD count — mt {mt} · rio {rio} · wez {wez} · qw {qw} · gh {gh:?}");
-        assert_eq!(mt, qw, "{name}: we and the ghostty lineage should count subparts the same way");
+        println!(
+            "A1/A2 {name}: U+FFFD count — mt {mt} · rio {rio} · wez {wez} · qw {qw} · gh {gh:?}"
+        );
+        assert_eq!(
+            mt, qw,
+            "{name}: we and the ghostty lineage should count subparts the same way"
+        );
         if let Some(gh) = gh {
-            assert_eq!(mt, gh, "{name}: libghostty should agree with qwertty, its own architecture");
+            assert_eq!(
+                mt, gh,
+                "{name}: libghostty should agree with qwertty, its own architecture"
+            );
         }
-        assert!(mt > rio, "{name}: vte 0.14 should emit more replacement characters than 0.15, not fewer");
-        assert!(rio >= wez, "{name}: wezterm should be the most collapsing of the three");
+        assert!(
+            mt > rio,
+            "{name}: vte 0.14 should emit more replacement characters than 0.15, not fewer"
+        );
+        assert!(
+            rio >= wez,
+            "{name}: wezterm should be the most collapsing of the three"
+        );
         if seen.rio != seen.mt {
             ours_differs_from_rio += 1;
         }
@@ -5556,20 +7445,24 @@ fn a1_a2_the_invalid_sequence_boundary_is_where_the_two_vte_versions_part() {
 /// grid *and* on the cursor, because BEL and SO/SI change one and not the other.
 #[test]
 fn a3_every_c0_the_row_names_is_executed_on_every_lineage() {
-    report_lineage_sweep("A3", Surface::Parser, &[
-        ("BEL is not printed", b"a\x07b"),
-        ("BS at column 0 does not wrap back", b"\x08X"),
-        ("BS mid-row steps back", b"abc\x08X"),
-        ("HT from column 0", b"\x09X"),
-        ("LF at the last row scrolls", b"\x1b[6;1Ha\nX"),
-        ("VT behaves as LF", b"ab\x0bX"),
-        ("FF behaves as LF", b"ab\x0cX"),
-        ("CR returns to column 0", b"abc\rX"),
-        ("SO/SI switch to G1 and back", b"\x1b)0\x0eqqq\x0fqqq"),
-        ("SO with G1 left at ASCII", b"\x0eqqq\x0fzz"),
-        ("CR LF pair", b"abc\r\nX"),
-        ("a C0 inside a print run", b"ab\rcd"),
-    ]);
+    report_lineage_sweep(
+        "A3",
+        Surface::Parser,
+        &[
+            ("BEL is not printed", b"a\x07b"),
+            ("BS at column 0 does not wrap back", b"\x08X"),
+            ("BS mid-row steps back", b"abc\x08X"),
+            ("HT from column 0", b"\x09X"),
+            ("LF at the last row scrolls", b"\x1b[6;1Ha\nX"),
+            ("VT behaves as LF", b"ab\x0bX"),
+            ("FF behaves as LF", b"ab\x0cX"),
+            ("CR returns to column 0", b"abc\rX"),
+            ("SO/SI switch to G1 and back", b"\x1b)0\x0eqqq\x0fqqq"),
+            ("SO with G1 left at ASCII", b"\x0eqqq\x0fzz"),
+            ("CR LF pair", b"abc\r\nX"),
+            ("a C0 inside a print run", b"ab\rcd"),
+        ],
+    );
 
     // Cursor effects, which the grid cannot show for BEL or for SO/SI.
     for (name, bytes, expect) in [
@@ -5577,16 +7470,31 @@ fn a3_every_c0_the_row_names_is_executed_on_every_lineage() {
         ("BS at column 0 stays", &b"\x08"[..], (0, 0)),
         ("SO does not move the cursor", &b"ab\x0e"[..], (2, 0)),
         ("SI does not move the cursor", &b"ab\x0e\x0f"[..], (2, 0)),
-        ("VT advances a row and keeps the column", &b"ab\x0b"[..], (2, 1)),
-        ("FF advances a row and keeps the column", &b"ab\x0c"[..], (2, 1)),
+        (
+            "VT advances a row and keeps the column",
+            &b"ab\x0b"[..],
+            (2, 1),
+        ),
+        (
+            "FF advances a row and keeps the column",
+            &b"ab\x0c"[..],
+            (2, 1),
+        ),
         ("CR keeps the row", &b"ab\r"[..], (0, 0)),
     ] {
         let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
-        assert_eq!(seen.mt, expect, "A3 {name}: our own reading moved — {:?}", seen.mt);
+        assert_eq!(
+            seen.mt, expect,
+            "A3 {name}: our own reading moved — {:?}",
+            seen.mt
+        );
         assert!(
             seen.unanimous(Surface::Parser),
             "A3 {name}: not unanimous — mt {:?} wez {:?} qw {:?} gh {:?}",
-            seen.mt, seen.wez, seen.qw, seen.gh
+            seen.mt,
+            seen.wez,
+            seen.qw,
+            seen.gh
         );
     }
 }
@@ -5606,37 +7514,54 @@ fn a3_every_c0_the_row_names_is_executed_on_every_lineage() {
 /// same shape as `PARITY-ROADMAP.md` §5's I1/DA1 finding, one group over.
 #[test]
 fn a5_esc_dispatch_routes_every_intermediate_form_and_paints_none_of_them() {
-    report_lineage_sweep("A5", Surface::Parser, &[
-        // Implemented intermediates: the byte after the intermediate must change behaviour.
-        ("ESC ( 0 designates line drawing", b"\x1b(0qq\x1b(Bqq"),
-        ("ESC ) 0 designates G1", b"\x1b)0\x0eqq\x0fqq"),
-        ("ESC ( B returns to ASCII", b"\x1b(0q\x1b(Bq"),
-        ("ESC % G selects UTF-8", b"\x1b%Gab"),
-        // Unimplemented intermediate forms: consumed, never painted. This is the half no grid
-        // walk asks, and the half a dispatch defect would show up in.
-        ("ESC # 3 DECDHL top half", b"\x1b#3abc"),
-        ("ESC # 4 DECDHL bottom half", b"\x1b#4abc"),
-        ("ESC # 5 DECSWL", b"\x1b#5abc"),
-        ("ESC # 6 DECDWL", b"\x1b#6abc"),
-        ("ESC SP F selects 7-bit C1", b"\x1b F ab"),
-        ("ESC SP G selects 8-bit C1", b"\x1b G ab"),
-        ("ESC $ @ unknown intermediate", b"\x1b$@ab"),
-        ("ESC ( ( B two intermediates", b"\x1b((Bqq"),
-        ("ESC * 0 designates G2", b"\x1b*0qq"),
-        ("ESC + 0 designates G3", b"\x1b+0qq"),
-        ("an intermediate with no final", b"\x1b#"),
-    ]);
+    report_lineage_sweep(
+        "A5",
+        Surface::Parser,
+        &[
+            // Implemented intermediates: the byte after the intermediate must change behaviour.
+            ("ESC ( 0 designates line drawing", b"\x1b(0qq\x1b(Bqq"),
+            ("ESC ) 0 designates G1", b"\x1b)0\x0eqq\x0fqq"),
+            ("ESC ( B returns to ASCII", b"\x1b(0q\x1b(Bq"),
+            ("ESC % G selects UTF-8", b"\x1b%Gab"),
+            // Unimplemented intermediate forms: consumed, never painted. This is the half no grid
+            // walk asks, and the half a dispatch defect would show up in.
+            ("ESC # 3 DECDHL top half", b"\x1b#3abc"),
+            ("ESC # 4 DECDHL bottom half", b"\x1b#4abc"),
+            ("ESC # 5 DECSWL", b"\x1b#5abc"),
+            ("ESC # 6 DECDWL", b"\x1b#6abc"),
+            ("ESC SP F selects 7-bit C1", b"\x1b F ab"),
+            ("ESC SP G selects 8-bit C1", b"\x1b G ab"),
+            ("ESC $ @ unknown intermediate", b"\x1b$@ab"),
+            ("ESC ( ( B two intermediates", b"\x1b((Bqq"),
+            ("ESC * 0 designates G2", b"\x1b*0qq"),
+            ("ESC + 0 designates G3", b"\x1b+0qq"),
+            ("an intermediate with no final", b"\x1b#"),
+        ],
+    );
 
     // The one divergence on this axis, pinned so it reddens if it ever moves, and named as
     // row R5 rather than as an A5 defect.
     let decaln = lineage_rows(b"\x1b#8", SWEEP_COLS, SWEEP_ROWS);
-    decaln.report("A5/R5 DECALN — the only intermediate form where every other lineage differs from us");
-    assert!(decaln.mt[0].is_empty(), "we now implement DECALN — matrix row R5 (`NO`/`MISSING`) is stale");
+    decaln.report(
+        "A5/R5 DECALN — the only intermediate form where every other lineage differs from us",
+    );
+    assert!(
+        decaln.mt[0].is_empty(),
+        "we now implement DECALN — matrix row R5 (`NO`/`MISSING`) is stale"
+    );
     for (name, rows) in [("wez", &decaln.wez), ("qw", &decaln.qw)] {
-        assert_eq!(rows[0], "E".repeat(SWEEP_COLS as usize), "{name} should fill the screen with E");
+        assert_eq!(
+            rows[0],
+            "E".repeat(SWEEP_COLS as usize),
+            "{name} should fill the screen with E"
+        );
     }
     if let Some(gh) = &decaln.gh {
-        assert_eq!(gh[0], "E".repeat(SWEEP_COLS as usize), "libghostty should fill the screen with E");
+        assert_eq!(
+            gh[0],
+            "E".repeat(SWEEP_COLS as usize),
+            "libghostty should fill the screen with E"
+        );
     }
 }
 
@@ -5650,17 +7575,24 @@ fn a5_esc_dispatch_routes_every_intermediate_form_and_paints_none_of_them() {
 /// of **wezterm by name**, because `three_under` has no ghostty reader and rio is us here.
 #[test]
 fn a6_colon_subparameters_are_split_and_used_not_painted() {
-    report_lineage_sweep("A6", Surface::Parser, &[
-        ("SGR 4:3 curly underline", b"\x1b[4:3mX"),
-        ("SGR 4:0 underline off", b"\x1b[4:0mX"),
-        ("SGR 4::3 an empty sub-parameter", b"\x1b[4::3mX"),
-        ("SGR 38:2::255:0:0 colon truecolour", b"\x1b[38:2::255:0:0mX"),
-        ("SGR 38:5:196 colon indexed", b"\x1b[38:5:196mX"),
-        ("a colon in a non-SGR CSI", b"\x1b[1:2HX"),
-        ("colon and semicolon mixed", b"\x1b[1;4:3;31mX"),
-        ("a trailing colon", b"\x1b[4:mX"),
-        ("a lone colon parameter", b"\x1b[:mX"),
-    ]);
+    report_lineage_sweep(
+        "A6",
+        Surface::Parser,
+        &[
+            ("SGR 4:3 curly underline", b"\x1b[4:3mX"),
+            ("SGR 4:0 underline off", b"\x1b[4:0mX"),
+            ("SGR 4::3 an empty sub-parameter", b"\x1b[4::3mX"),
+            (
+                "SGR 38:2::255:0:0 colon truecolour",
+                b"\x1b[38:2::255:0:0mX",
+            ),
+            ("SGR 38:5:196 colon indexed", b"\x1b[38:5:196mX"),
+            ("a colon in a non-SGR CSI", b"\x1b[1:2HX"),
+            ("colon and semicolon mixed", b"\x1b[1;4:3;31mX"),
+            ("a trailing colon", b"\x1b[4:mX"),
+            ("a lone colon parameter", b"\x1b[:mX"),
+        ],
+    );
 
     // The attribute half. `4:3` must reach the curly arm and `4:0` must clear it — a parser
     // that dropped sub-parameters would fold both onto plain underline, and the grid would
@@ -5670,24 +7602,50 @@ fn a6_colon_subparameters_are_split_and_used_not_painted() {
     let plain = three_under(b"\x1b[4mX", 0, 0);
     let off = three_under(b"\x1b[4:0mX", 0, 0);
     println!("A6 underline kinds: 4:3 {curly:?} · 4:2 {double:?} · 4 {plain:?} · 4:0 {off:?}");
-    assert_ne!(curly.mt, plain.mt, "our parser folds `4:3` onto plain underline — the sub-parameter is not read");
-    assert_ne!(curly.mt, double.mt, "our parser folds `4:3` and `4:2` together");
-    assert_eq!(off.mt, three_under(b"X", 0, 0).mt, "`4:0` should leave no underline at all");
+    assert_ne!(
+        curly.mt, plain.mt,
+        "our parser folds `4:3` onto plain underline — the sub-parameter is not read"
+    );
+    assert_ne!(
+        curly.mt, double.mt,
+        "our parser folds `4:3` and `4:2` together"
+    );
+    assert_eq!(
+        off.mt,
+        three_under(b"X", 0, 0).mt,
+        "`4:0` should leave no underline at all"
+    );
     // **One witness, by name.** rio shares our ground dispatch, and there is no ghostty
     // underline reader in this file — `oracle.rs` owns that comparison, and duplicating it
     // here would make two witnesses out of one engine. So this is wezterm alone, and the row
     // is graded on that rather than on an apparent consensus.
-    assert_eq!(curly.wez, curly.mt, "wezterm reads `4:3` differently from us");
-    assert_eq!(double.wez, double.mt, "wezterm reads `4:2` differently from us");
+    assert_eq!(
+        curly.wez, curly.mt,
+        "wezterm reads `4:3` differently from us"
+    );
+    assert_eq!(
+        double.wez, double.mt,
+        "wezterm reads `4:2` differently from us"
+    );
     assert_eq!(off.wez, off.mt, "wezterm reads `4:0` differently from us");
 
     // The colon truecolour spelling must carry the literal triple, exactly as `38;2` does.
     let colon = three_rgb(b"\x1b[38:2::255:0:0mX", 0, 0);
     let semi = three_rgb(b"\x1b[38;2;255;0;0mX", 0, 0);
     println!("A6 truecolour: colon {colon:?} · semicolon {semi:?}");
-    assert_eq!(colon.mt, Some((255, 0, 0)), "the colon truecolour spelling did not reach our pen");
-    assert_eq!(colon.mt, semi.mt, "the two spellings of one colour disagree on our side");
-    assert_eq!(colon.wez, colon.mt, "wezterm disagrees with us about the colon truecolour spelling");
+    assert_eq!(
+        colon.mt,
+        Some((255, 0, 0)),
+        "the colon truecolour spelling did not reach our pen"
+    );
+    assert_eq!(
+        colon.mt, semi.mt,
+        "the two spellings of one colour disagree on our side"
+    );
+    assert_eq!(
+        colon.wez, colon.mt,
+        "wezterm disagrees with us about the colon truecolour spelling"
+    );
 }
 
 /// **A7 — a malformed or overlong CSI is honoured as ignored.** §17: *"the `ignore` flag's
@@ -5708,7 +7666,8 @@ fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
     // — the home cell — indistinguishable from the *ignored* one. It measured a threshold of 2
     // on a monotone quantity that has none. With `3;5` first, every extra parameter is surplus:
     // honoured lands the caret at (4,2) on every engine, ignored leaves it at (0,0).
-    let cup_with_filler = |n: usize| [b"\x1b[3;5".to_vec(), b";1".repeat(n), b"H".to_vec()].concat();
+    let cup_with_filler =
+        |n: usize| [b"\x1b[3;5".to_vec(), b";1".repeat(n), b"H".to_vec()].concat();
     let mut thresholds = Vec::new();
     for engine in ["mt", "rio", "wez", "qw", "gh"] {
         let mut first_ignored = None;
@@ -5727,23 +7686,48 @@ fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
         }
         thresholds.push(format!("{engine} {first_ignored:?}"));
     }
-    println!("A7 first filler count at which a CUP stops being honoured: {}", thresholds.join(" · "));
+    println!(
+        "A7 first filler count at which a CUP stops being honoured: {}",
+        thresholds.join(" · ")
+    );
 
     // **Half one — the parser-level `ignore` flag, which is A7's literal claim, and it holds.**
     // Past vte's parameter limit the sequence is dropped by every lineage. Both directions, so
     // the case cannot pass on an engine that drops everything.
     for (name, bytes, expect) in [
-        ("no filler at all, the control half", b"\x1b[3;5H".to_vec(), (4u16, 2u16)),
-        ("a CSI past the parameter limit is ignored", cup_with_filler(40), (0, 0)),
-        ("a CSI with three intermediates is ignored", b"\x1b[!!!3;5H".to_vec(), (0, 0)),
+        (
+            "no filler at all, the control half",
+            b"\x1b[3;5H".to_vec(),
+            (4u16, 2u16),
+        ),
+        (
+            "a CSI past the parameter limit is ignored",
+            cup_with_filler(40),
+            (0, 0),
+        ),
+        (
+            "a CSI with three intermediates is ignored",
+            b"\x1b[!!!3;5H".to_vec(),
+            (0, 0),
+        ),
         // Honoured, and clamped to the last row rather than dropped: an out-of-range value is
         // not a malformed sequence, and the two must not be confused.
-        ("a CSI with an out-of-range parameter still dispatches", b"\x1b[99999999;5H".to_vec(), (4, SWEEP_ROWS - 1)),
+        (
+            "a CSI with an out-of-range parameter still dispatches",
+            b"\x1b[99999999;5H".to_vec(),
+            (4, SWEEP_ROWS - 1),
+        ),
     ] {
         let seen = lineage_cursor(&bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7 {name}"));
-        assert_eq!(seen.mt, expect, "A7 {name}: our own reading is not what the case is for");
-        assert!(!seen.ours_alone(Surface::Parser), "A7 {name}: both independent lineages agree against us");
+        assert_eq!(
+            seen.mt, expect,
+            "A7 {name}: our own reading is not what the case is for"
+        );
+        assert!(
+            !seen.ours_alone(Surface::Parser),
+            "A7 {name}: both independent lineages agree against us"
+        );
     }
 
     // **Half two — the pen, and it runs the other way.** `SGR` is variadic, so 41 parameters
@@ -5757,20 +7741,46 @@ fn a7_the_ignore_flag_actually_suppresses_an_overlong_csi() {
     // this file can read a pen — `oracle.rs` owns the ghostty attribute comparison, and
     // duplicating it here would make two witnesses out of one engine. So this is wezterm
     // alone: a divergence recorded against a named engine, not a consensus conviction.
-    let overlong_sgr = [b"\x1b[".to_vec(), b"0;".repeat(40), b"31mAB\x1b[0mCD".to_vec()].concat();
+    let overlong_sgr = [
+        b"\x1b[".to_vec(),
+        b"0;".repeat(40),
+        b"31mAB\x1b[0mCD".to_vec(),
+    ]
+    .concat();
     let ignored = three_ink_classes(&overlong_sgr, 0);
     let honoured = three_ink_classes(b"\x1b[31mAB\x1b[0mCD", 0);
-    println!("A7 ink partitions — overlong {:?} · ordinary {:?}", &ignored.mt[..4], &honoured.mt[..4]);
+    println!(
+        "A7 ink partitions — overlong {:?} · ordinary {:?}",
+        &ignored.mt[..4],
+        &honoured.mt[..4]
+    );
     // The control half: the reader can see an SGR partition a row at all.
-    assert_ne!(honoured.mt[0], honoured.mt[2], "the control half: an honoured SGR must partition the row");
-    assert_eq!(honoured.wez[0] != honoured.wez[2], true, "the control half: wezterm's reader must see it too");
+    assert_ne!(
+        honoured.mt[0], honoured.mt[2],
+        "the control half: an honoured SGR must partition the row"
+    );
+    assert_eq!(
+        honoured.wez[0] != honoured.wez[2],
+        true,
+        "the control half: wezterm's reader must see it too"
+    );
     // The measured state, asserted in Pass 2's idiom so it reddens the day either side moves.
-    assert_eq!(ignored.mt[0], ignored.mt[2], "we now honour an overlong SGR — R4c-01's second direction is closed");
-    assert_ne!(ignored.wez[0], ignored.wez[2], "wezterm now drops an overlong SGR as we do");
+    assert_eq!(
+        ignored.mt[0], ignored.mt[2],
+        "we now honour an overlong SGR — R4c-01's second direction is closed"
+    );
+    assert_ne!(
+        ignored.wez[0], ignored.wez[2],
+        "wezterm now drops an overlong SGR as we do"
+    );
     // Compared over the four written cells only. Past them the readers disagree about
     // *unwritten* cells — ours carries a pen on every cell, rio's `style_id` does not — which
     // is a reader difference and not an engine one, and the G probes slice for the same reason.
-    assert_eq!(ignored.rio[..4], ignored.mt[..4], "rio left our lineage on the parameter cap — it shares vte's with us");
+    assert_eq!(
+        ignored.rio[..4],
+        ignored.mt[..4],
+        "rio left our lineage on the parameter cap — it shares vte's with us"
+    );
 }
 
 /// **A7's second half, and the one conviction this session produced: a *surplus* parameter on
@@ -5804,19 +7814,54 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
     // Caret cases. `lenient` is what vte's 32-parameter rule produced and what rio still
     // produces; `strict` is the arity answer, and ours since R3e.
     for (name, bytes, lenient, strict) in [
-        ("CUP with a third parameter", &b"\x1b[3;5;1H"[..], (4u16, 2u16), (0u16, 0u16)),
-        ("CUP with two surplus parameters", &b"\x1b[3;5;1;1H"[..], (4, 2), (0, 0)),
-        ("CHA with a second parameter", &b"\x1b[5;1G"[..], (4, 0), (0, 0)),
-        ("CUU with a second parameter", &b"\x1b[5;1H\x1b[2;1A"[..], (0, 2), (0, 4)),
+        (
+            "CUP with a third parameter",
+            &b"\x1b[3;5;1H"[..],
+            (4u16, 2u16),
+            (0u16, 0u16),
+        ),
+        (
+            "CUP with two surplus parameters",
+            &b"\x1b[3;5;1;1H"[..],
+            (4, 2),
+            (0, 0),
+        ),
+        (
+            "CHA with a second parameter",
+            &b"\x1b[5;1G"[..],
+            (4, 0),
+            (0, 0),
+        ),
+        (
+            "CUU with a second parameter",
+            &b"\x1b[5;1H\x1b[2;1A"[..],
+            (0, 2),
+            (0, 4),
+        ),
     ] {
         let seen = lineage_cursor(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7/R4c-01 {name}"));
-        assert_eq!(seen.mt, strict, "{name}: a surplus parameter is being honoured again — R4c-01 has regressed");
-        assert_eq!(seen.rio, lenient, "{name}: rio left the vte reading — R4c-01's minority is no longer us and rio");
-        assert_eq!(seen.wez, strict, "{name}: wezterm no longer rejects a surplus parameter");
-        assert_eq!(seen.qw, strict, "{name}: qwertty no longer rejects a surplus parameter");
+        assert_eq!(
+            seen.mt, strict,
+            "{name}: a surplus parameter is being honoured again — R4c-01 has regressed"
+        );
+        assert_eq!(
+            seen.rio, lenient,
+            "{name}: rio left the vte reading — R4c-01's minority is no longer us and rio"
+        );
+        assert_eq!(
+            seen.wez, strict,
+            "{name}: wezterm no longer rejects a surplus parameter"
+        );
+        assert_eq!(
+            seen.qw, strict,
+            "{name}: qwertty no longer rejects a surplus parameter"
+        );
         if let Some(gh) = seen.gh {
-            assert_eq!(gh, strict, "{name}: libghostty no longer rejects a surplus parameter");
+            assert_eq!(
+                gh, strict,
+                "{name}: libghostty no longer rejects a surplus parameter"
+            );
         }
         assert!(
             seen.unanimous(Surface::Parser),
@@ -5827,16 +7872,38 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
     // Content cases, which are the reason the row carried a severity at all: these were data
     // loss, not a misplaced caret.
     for (name, bytes, lenient, strict) in [
-        ("ICH with a second parameter no longer shifts a row", &b"abcde\x1b[1;1H\x1b[2;1@"[..], "  abcde", "abcde"),
-        ("EL with a second parameter no longer erases", &b"abcde\x1b[1;3H\x1b[0;1K"[..], "ab", "abcde"),
+        (
+            "ICH with a second parameter no longer shifts a row",
+            &b"abcde\x1b[1;1H\x1b[2;1@"[..],
+            "  abcde",
+            "abcde",
+        ),
+        (
+            "EL with a second parameter no longer erases",
+            &b"abcde\x1b[1;3H\x1b[0;1K"[..],
+            "ab",
+            "abcde",
+        ),
     ] {
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("A7/R4c-01 {name}"));
-        assert_eq!(seen.mt[0], strict, "{name}: a surplus parameter is changing content again — R4c-01 has regressed");
+        assert_eq!(
+            seen.mt[0], strict,
+            "{name}: a surplus parameter is changing content again — R4c-01 has regressed"
+        );
         assert_eq!(seen.rio[0], lenient, "{name}: rio left the vte reading");
-        assert_eq!(seen.wez[0], strict, "{name}: wezterm no longer rejects a surplus parameter");
-        assert_eq!(seen.qw[0], strict, "{name}: qwertty no longer rejects a surplus parameter");
-        assert!(seen.unanimous(Surface::Parser), "{name}: we and the parser-surface witnesses no longer agree");
+        assert_eq!(
+            seen.wez[0], strict,
+            "{name}: wezterm no longer rejects a surplus parameter"
+        );
+        assert_eq!(
+            seen.qw[0], strict,
+            "{name}: qwertty no longer rejects a surplus parameter"
+        );
+        assert!(
+            seen.unanimous(Surface::Parser),
+            "{name}: we and the parser-surface witnesses no longer agree"
+        );
     }
 
     // **What the file's existing rule would have said about `R4c-01`, measured.** This is the
@@ -5876,11 +7943,21 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
     // many parameters as it is given, and there every lineage agrees with us — so this is
     // "surplus relative to a fixed arity", not "we accept parameters others refuse".
     for (name, bytes) in [
-        ("SGR is variadic: three parameters are legal", &b"\x1b[1;4;31mX"[..]),
-        ("an unknown final is dropped by everyone", &b"\x1b[1;2;3YX"[..]),
+        (
+            "SGR is variadic: three parameters are legal",
+            &b"\x1b[1;4;31mX"[..],
+        ),
+        (
+            "an unknown final is dropped by everyone",
+            &b"\x1b[1;2;3YX"[..],
+        ),
     ] {
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
-        assert!(seen.unanimous(Surface::Parser), "A7 {name}: not unanimous — {:?}", (&seen.mt[0], &seen.wez[0], &seen.qw[0]));
+        assert!(
+            seen.unanimous(Surface::Parser),
+            "A7 {name}: not unanimous — {:?}",
+            (&seen.mt[0], &seen.wez[0], &seen.qw[0])
+        );
     }
 }
 
@@ -5891,20 +7968,30 @@ fn a7_a_surplus_parameter_is_ignored_by_us_and_rejects_the_whole_sequence_on_bot
 /// after it land on the grid?
 #[test]
 fn a8_osc_framing_ends_on_both_terminators_and_the_text_after_it_lands() {
-    report_lineage_sweep("A8", Surface::Parser, &[
-        ("BEL terminates", b"\x1b]0;title\x07X"),
-        ("ST terminates", b"\x1b]0;title\x1b\\X"),
-        ("an empty OSC, BEL", b"\x1b]\x07X"),
-        ("an empty OSC, ST", b"\x1b]\x1b\\X"),
-        ("a numeric-only OSC", b"\x1b]0\x07X"),
-        ("semicolons inside the payload", b"\x1b]0;a;b;c\x07X"),
-        ("an unknown OSC number", b"\x1b]99999;junk\x07X"),
-        ("OSC 8 hyperlink open and close", b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07X"),
-        ("CAN aborts the string", b"\x1b]0;title\x18X"),
-        ("SUB aborts the string", b"\x1b]0;title\x1aX"),
-        ("an unterminated OSC swallows the rest", b"\x1b]0;titleX"),
-        ("a long payload still ends cleanly", b"\x1b]0;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x07X"),
-    ]);
+    report_lineage_sweep(
+        "A8",
+        Surface::Parser,
+        &[
+            ("BEL terminates", b"\x1b]0;title\x07X"),
+            ("ST terminates", b"\x1b]0;title\x1b\\X"),
+            ("an empty OSC, BEL", b"\x1b]\x07X"),
+            ("an empty OSC, ST", b"\x1b]\x1b\\X"),
+            ("a numeric-only OSC", b"\x1b]0\x07X"),
+            ("semicolons inside the payload", b"\x1b]0;a;b;c\x07X"),
+            ("an unknown OSC number", b"\x1b]99999;junk\x07X"),
+            (
+                "OSC 8 hyperlink open and close",
+                b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07X",
+            ),
+            ("CAN aborts the string", b"\x1b]0;title\x18X"),
+            ("SUB aborts the string", b"\x1b]0;title\x1aX"),
+            ("an unterminated OSC swallows the rest", b"\x1b]0;titleX"),
+            (
+                "a long payload still ends cleanly",
+                b"\x1b]0;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x07X",
+            ),
+        ],
+    );
 
     // **The 8-bit terminator, and it is a decision rather than a defect.** `0x9C` is `ST` in
     // the ECMA-48 8-bit reading and invalid UTF-8 in ours. wezterm honours it; we, rio and
@@ -5914,10 +8001,22 @@ fn a8_osc_framing_ends_on_both_terminators_and_the_text_after_it_lands() {
     // each engine is on rather than calling either wrong.
     let eight = lineage_rows(b"\x1b]0;title\x9cX", SWEEP_COLS, SWEEP_ROWS);
     eight.report("A8 8-bit ST (0x9C) — A4's decision, seen from the OSC side");
-    assert_eq!(eight.wez[0], "X", "wezterm should honour 0x9C as an 8-bit ST");
-    assert!(eight.mt[0].is_empty(), "we should treat 0x9C as invalid UTF-8, not as ST (REMEDIATION §1.6 Group 1)");
-    assert_eq!(eight.qw[0], eight.mt[0], "the ghostty lineage should be on our side of A4's decision");
-    assert!(!eight.ours_alone(Surface::Parser), "we are not alone here: the ghostty lineage holds our reading");
+    assert_eq!(
+        eight.wez[0], "X",
+        "wezterm should honour 0x9C as an 8-bit ST"
+    );
+    assert!(
+        eight.mt[0].is_empty(),
+        "we should treat 0x9C as invalid UTF-8, not as ST (REMEDIATION §1.6 Group 1)"
+    );
+    assert_eq!(
+        eight.qw[0], eight.mt[0],
+        "the ghostty lineage should be on our side of A4's decision"
+    );
+    assert!(
+        !eight.ours_alone(Surface::Parser),
+        "we are not alone here: the ghostty lineage holds our reading"
+    );
 }
 
 /// **A9 — DCS hook / put / unhook framing.** §17: *"partly exercised through I8/I9's DCS
@@ -5925,37 +8024,56 @@ fn a8_osc_framing_ends_on_both_terminators_and_the_text_after_it_lands() {
 /// what the grid does, which is the half that can lose characters.
 #[test]
 fn a9_dcs_framing_consumes_the_payload_on_every_lineage() {
-    let over_the_payload_limit = [b"\x1bPq".to_vec(), vec![b'z'; 70_000], b"\x1b\\X".to_vec()].concat();
-    report_lineage_sweep("A9", Surface::Parser, &[
-        ("a known DCS, ST-terminated", b"\x1bP$q m\x1b\\X"),
-        ("an unknown final", b"\x1bP1;2|payload\x1b\\X"),
-        ("no parameters", b"\x1bPqpayload\x1b\\X"),
-        ("an empty payload", b"\x1bPq\x1b\\X"),
-        ("an empty DCS", b"\x1bP\x1b\\X"),
-        ("intermediates in the DCS", b"\x1bP0;1$rpayload\x1b\\X"),
-        ("ESC inside the payload is not ST", b"\x1bPq a\x1bb \x1b\\X"),
-        ("a payload containing a CSI", b"\x1bPq\x1b[31m\x1b\\X"),
-        ("CAN aborts the string", b"\x1bPqpayload\x18X"),
-        ("SUB aborts the string", b"\x1bPqpayload\x1aX"),
-        ("a payload past our DCS_PAYLOAD_LIMIT", &over_the_payload_limit),
-        ("two DCS strings in a row", b"\x1bPqa\x1b\\\x1bPqb\x1b\\X"),
-    ]);
+    let over_the_payload_limit =
+        [b"\x1bPq".to_vec(), vec![b'z'; 70_000], b"\x1b\\X".to_vec()].concat();
+    report_lineage_sweep(
+        "A9",
+        Surface::Parser,
+        &[
+            ("a known DCS, ST-terminated", b"\x1bP$q m\x1b\\X"),
+            ("an unknown final", b"\x1bP1;2|payload\x1b\\X"),
+            ("no parameters", b"\x1bPqpayload\x1b\\X"),
+            ("an empty payload", b"\x1bPq\x1b\\X"),
+            ("an empty DCS", b"\x1bP\x1b\\X"),
+            ("intermediates in the DCS", b"\x1bP0;1$rpayload\x1b\\X"),
+            ("ESC inside the payload is not ST", b"\x1bPq a\x1bb \x1b\\X"),
+            ("a payload containing a CSI", b"\x1bPq\x1b[31m\x1b\\X"),
+            ("CAN aborts the string", b"\x1bPqpayload\x18X"),
+            ("SUB aborts the string", b"\x1bPqpayload\x1aX"),
+            (
+                "a payload past our DCS_PAYLOAD_LIMIT",
+                &over_the_payload_limit,
+            ),
+            ("two DCS strings in a row", b"\x1bPqa\x1b\\\x1bPqb\x1b\\X"),
+        ],
+    );
 
     // BEL does **not** terminate a DCS — it terminates an OSC. A parser sharing one string
     // state between the two would end here and print the rest, and that is the failure this
     // asserts against. Unanimous on every lineage.
     let bel = lineage_rows(b"\x1bPqzzz\x07X", SWEEP_COLS, SWEEP_ROWS);
     bel.report("A9 BEL inside a DCS — an OSC terminator, not a DCS one");
-    assert!(bel.mt[0].is_empty(), "BEL ended our DCS and the trailing X printed");
-    assert!(bel.unanimous(Surface::Parser), "the lineages disagree about BEL inside a DCS");
+    assert!(
+        bel.mt[0].is_empty(),
+        "BEL ended our DCS and the trailing X printed"
+    );
+    assert!(
+        bel.unanimous(Surface::Parser),
+        "the lineages disagree about BEL inside a DCS"
+    );
 
     // An unterminated DCS swallows everything after it, on every lineage — the shape
     // `k7_unterminated_apc_pm_sos_swallow_the_rest` asserts for the other string types.
     let open = lineage_rows(b"\x1bPqzzzX", SWEEP_COLS, SWEEP_ROWS);
-    assert!(open.mt[0].is_empty(), "an unterminated DCS did not swallow the trailing text");
-    assert!(open.unanimous(Surface::Parser), "the lineages disagree about an unterminated DCS");
+    assert!(
+        open.mt[0].is_empty(),
+        "an unterminated DCS did not swallow the trailing text"
+    );
+    assert!(
+        open.unanimous(Surface::Parser),
+        "the lineages disagree about an unterminated DCS"
+    );
 }
-
 
 // -------------------------------------------- B1–B4, B6, B8, B9, B13 ---
 // Eight rows on the text layer, where **rio is a witness again** — width, marks and charset
@@ -5973,22 +8091,38 @@ fn a9_dcs_framing_consumes_the_payload_on_every_lineage() {
 #[test]
 fn b1_printable_ascii_lands_in_cells_and_wraps_identically() {
     let whole_range: Vec<u8> = (0x20u8..=0x7e).collect();
-    report_lineage_sweep("B1", Surface::Text, &[
-        ("the whole printable range", &whole_range),
-        ("a run that exactly fills a row", &b"a".repeat(SWEEP_COLS as usize)),
-        ("a run one character past a row", &b"a".repeat(SWEEP_COLS as usize + 1)),
-        ("a run that fills the screen", &b"b".repeat(SWEEP_COLS as usize * SWEEP_ROWS as usize)),
-        ("space is a printable character", b"a b"),
-        ("DEL is not printed", b"a\x7fb"),
-        ("a run interrupted by a CSI and resumed", b"abc\x1b[31mdef"),
-        ("a run interrupted by a cursor move", b"abc\x1b[1;1Hz"),
-    ]);
+    report_lineage_sweep(
+        "B1",
+        Surface::Text,
+        &[
+            ("the whole printable range", &whole_range),
+            (
+                "a run that exactly fills a row",
+                &b"a".repeat(SWEEP_COLS as usize),
+            ),
+            (
+                "a run one character past a row",
+                &b"a".repeat(SWEEP_COLS as usize + 1),
+            ),
+            (
+                "a run that fills the screen",
+                &b"b".repeat(SWEEP_COLS as usize * SWEEP_ROWS as usize),
+            ),
+            ("space is a printable character", b"a b"),
+            ("DEL is not printed", b"a\x7fb"),
+            ("a run interrupted by a CSI and resumed", b"abc\x1b[31mdef"),
+            ("a run interrupted by a cursor move", b"abc\x1b[1;1Hz"),
+        ],
+    );
 
     // The caret after a run that exactly fills a row: deferred wrap, not a new row. This is
     // the boundary a bulk writer gets wrong, and the grid alone cannot show it.
     let filled = lineage_cursor(&b"a".repeat(SWEEP_COLS as usize), SWEEP_COLS, SWEEP_ROWS);
     filled.report("B1 the caret after a run that exactly fills a row");
-    assert!(filled.unanimous(Surface::Text), "the lineages disagree about the deferred wrap after a full row");
+    assert!(
+        filled.unanimous(Surface::Text),
+        "the lineages disagree about the deferred wrap after a full row"
+    );
 }
 
 /// **B2 — a wide character occupies two columns.** `Three`, not `Four`: qwertty's
@@ -6001,21 +8135,47 @@ fn b2_a_wide_character_takes_two_columns_on_every_engine_that_can_say_so() {
         ("an ideograph between two letters", "a\u{65e5}b"),
         ("three ideographs in a row", "\u{65e5}\u{672c}\u{8a9e}"),
         ("a fullwidth form", "a\u{ff01}b"),
-        ("a wide character after a cursor move", "\u{1b}[1;5H\u{65e5}"),
-        ("a wide character overwritten by a narrow one", "\u{65e5}\u{1b}[1;1Hx"),
-        ("a narrow character overwritten by a wide one", "abcd\u{1b}[1;1H\u{65e5}"),
+        (
+            "a wide character after a cursor move",
+            "\u{1b}[1;5H\u{65e5}",
+        ),
+        (
+            "a wide character overwritten by a narrow one",
+            "\u{65e5}\u{1b}[1;1Hx",
+        ),
+        (
+            "a narrow character overwritten by a wide one",
+            "abcd\u{1b}[1;1H\u{65e5}",
+        ),
     ] {
         let seen = three_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
-        println!("B2 {name}: mt {:?} · rio {:?} · wez {:?} · gh {:?}", seen.mt[0], seen.rio[0], seen.wez[0], seen.gh.as_ref().map(|r| r[0].clone()));
-        assert!(!seen.ours_alone(), "B2 {name}: the witnesses agree against us — {:?}", seen.mt[0]);
+        println!(
+            "B2 {name}: mt {:?} · rio {:?} · wez {:?} · gh {:?}",
+            seen.mt[0],
+            seen.rio[0],
+            seen.wez[0],
+            seen.gh.as_ref().map(|r| r[0].clone())
+        );
+        assert!(
+            !seen.ours_alone(),
+            "B2 {name}: the witnesses agree against us — {:?}",
+            seen.mt[0]
+        );
     }
 
     // The column arithmetic itself, which the row is actually about: two columns consumed,
     // and the spacer is a spacer rather than a second copy.
     let caret = lineage_cursor("a\u{65e5}b".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     caret.report("B2 the caret after a · wide · b");
-    assert_eq!(caret.mt, (4, 0), "a wide character should consume two columns");
-    assert!(caret.unanimous(Surface::Text), "the lineages disagree about a wide character's column cost");
+    assert_eq!(
+        caret.mt,
+        (4, 0),
+        "a wide character should consume two columns"
+    );
+    assert!(
+        caret.unanimous(Surface::Text),
+        "the lineages disagree about a wide character's column cost"
+    );
 
     // **The last-column case is `R2x-05`, and the fourth lineage now answers it.** wezterm
     // places the pair split across the edge where every other engine blanks the column and
@@ -6024,13 +8184,25 @@ fn b2_a_wide_character_takes_two_columns_on_every_engine_that_can_say_so() {
     let edge = three_rows("\u{1b}[1;20H\u{65e5}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     println!(
         "B2/R2x-05 a wide pair at the last column: mt {:?} · rio {:?} · wez {:?} · gh {:?}",
-        edge.mt[0], edge.rio[0], edge.wez[0], edge.gh.as_ref().map(|r| r[0].clone())
+        edge.mt[0],
+        edge.rio[0],
+        edge.wez[0],
+        edge.gh.as_ref().map(|r| r[0].clone())
     );
-    assert!(edge.mt[0].trim_end().is_empty(), "we should blank the last column and wrap the pair");
+    assert!(
+        edge.mt[0].trim_end().is_empty(),
+        "we should blank the last column and wrap the pair"
+    );
     assert_eq!(edge.rio[0], edge.mt[0], "rio should wrap the pair as we do");
-    assert!(edge.wez[0].contains('\u{65e5}'), "wezterm should still split the pair at the edge (R2x-05)");
+    assert!(
+        edge.wez[0].contains('\u{65e5}'),
+        "wezterm should still split the pair at the edge (R2x-05)"
+    );
     if let Some(gh) = &edge.gh {
-        assert_eq!(gh[0], edge.mt[0], "libghostty should wrap the pair as we do — R2x-05 is 3-1, not 2-1");
+        assert_eq!(
+            gh[0], edge.mt[0],
+            "libghostty should wrap the pair as we do — R2x-05 is 3-1, not 2-1"
+        );
     }
 }
 
@@ -6050,9 +8222,15 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
         ("two marks on one base", "e\u{301}\u{308}X"),
         ("a mark on a non-breaking space", "\u{a0}\u{301}X"),
         ("a mark at the start of a row, no base at all", "\u{301}X"),
-        ("a mark on a blank the caret moved onto", "\u{1b}[1;5H\u{301}X"),
+        (
+            "a mark on a blank the caret moved onto",
+            "\u{1b}[1;5H\u{301}X",
+        ),
         ("a mark after a cursor move", "ab\u{1b}[1;1H\u{301}"),
-        ("a mark behind a deferred wrap", &("a".repeat(SWEEP_COLS as usize) + "\u{301}")),
+        (
+            "a mark behind a deferred wrap",
+            &("a".repeat(SWEEP_COLS as usize) + "\u{301}"),
+        ),
     ] {
         let seen = marks(bytes.as_bytes());
         seen.report(&format!("B3 {name}"));
@@ -6069,8 +8247,15 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     // see this even where the row reader cannot, so libghostty is a witness here.
     let caret = lineage_cursor("e\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
     caret.report("B3 the caret after e + acute + X");
-    assert_eq!(caret.mt, (2, 0), "a combining mark should consume no column");
-    assert!(caret.unanimous(Surface::Text), "the lineages disagree about a mark's column cost");
+    assert_eq!(
+        caret.mt,
+        (2, 0),
+        "a combining mark should consume no column"
+    );
+    assert!(
+        caret.unanimous(Surface::Text),
+        "the lineages disagree about a mark's column cost"
+    );
 
     // **`R4c-02`, fixed by session R3e — inverted here in the same change (REMEDIATION §1.4).**
     // This read `assert_eq!(on_a_space.mt[0], " X")` and `assert!(ours_alone(Text))`: a mark on
@@ -6080,11 +8265,27 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     // '\0'` test), so we answer what all three witnesses answer.
     let on_a_space = marks(" \u{301}X".as_bytes());
     on_a_space.report("B3/R4c-02 a mark on a plain space");
-    assert_eq!(on_a_space.mt.answer("mt")[0], " \u{301}X", "the mark on a plain space is being dropped again — R4c-02 has regressed");
-    for (name, rows) in [("rio", &on_a_space.rio), ("wez", &on_a_space.wez), ("qw", &on_a_space.qw)] {
-        assert_eq!(rows.answer(name)[0], " \u{301}X", "{name} no longer keeps a mark on a space");
+    assert_eq!(
+        on_a_space.mt.answer("mt")[0],
+        " \u{301}X",
+        "the mark on a plain space is being dropped again — R4c-02 has regressed"
+    );
+    for (name, rows) in [
+        ("rio", &on_a_space.rio),
+        ("wez", &on_a_space.wez),
+        ("qw", &on_a_space.qw),
+    ] {
+        assert_eq!(
+            rows.answer(name)[0],
+            " \u{301}X",
+            "{name} no longer keeps a mark on a space"
+        );
     }
-    assert_ne!(on_a_space.ours_alone(Surface::Text), Some(true), "we are alone on the mark-on-a-space case again — R4c-02 has regressed");
+    assert_ne!(
+        on_a_space.ours_alone(Surface::Text),
+        Some(true),
+        "we are alone on the mark-on-a-space case again — R4c-02 has regressed"
+    );
 
     // **The row-shape control.** A space with no mark is still a space on every lineage — this
     // pins the reading, not the predicate. The claim that the *predicate* was not widened into
@@ -6093,9 +8294,20 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     // be, in `mt-core`'s own `a_marked_trailing_space_does_not_extend_the_line` and by this
     // fix's injection leaving `mt-core --lib` unmoved.
     let plain = marks("  X".as_bytes());
-    println!("B3/R4c-02 negative control — two plain spaces: mt {:?}", plain.mt.answer("mt")[0]);
-    assert_eq!(plain.mt.answer("mt")[0], "  X", "an unmarked space became content — the fix was widened");
-    assert_eq!(plain.unanimous(Surface::Text), Some(true), "the lineages disagree about a plain space");
+    println!(
+        "B3/R4c-02 negative control — two plain spaces: mt {:?}",
+        plain.mt.answer("mt")[0]
+    );
+    assert_eq!(
+        plain.mt.answer("mt")[0],
+        "  X",
+        "an unmarked space became content — the fix was widened"
+    );
+    assert_eq!(
+        plain.unanimous(Surface::Text),
+        Some(true),
+        "the lineages disagree about a plain space"
+    );
 
     // **And what the file's existing rule would have said about `R4c-02`.** `Four` carries the
     // ghostty row reader, which cannot see a mark, so with `--features ghostty` on it answered
@@ -6133,7 +8345,11 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
         ("a background", "\u{1b}[41m \u{301}\u{1b}[0mX", true),
         ("an underline", "\u{1b}[4m \u{301}\u{1b}[0mX", true),
         ("a strike", "\u{1b}[9m \u{301}\u{1b}[0mX", true),
-        ("bold, which is not in VISIBLE_SPACE_ATTRS — the case R4c-02 was", "\u{1b}[1m \u{301}\u{1b}[0mX", true),
+        (
+            "bold, which is not in VISIBLE_SPACE_ATTRS — the case R4c-02 was",
+            "\u{1b}[1m \u{301}\u{1b}[0mX",
+            true,
+        ),
     ] {
         let row = trimmed(&our_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS))[0].clone();
         println!("B3/R4c-02 mechanism — space with {name}: {row:?}");
@@ -6148,15 +8364,23 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
     // Behind a wide trail: the mark must reach the *lead* cell, not the spacer. `Three`,
     // because a wide pair is involved.
     let behind_wide = three_rows("\u{65e5}\u{301}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
-    println!("B3 mark behind a wide trail: mt {:?} · rio {:?} · wez {:?}", behind_wide.mt[0], behind_wide.rio[0], behind_wide.wez[0]);
-    assert!(behind_wide.mt[0].starts_with("\u{65e5}\u{301}"), "the mark did not attach to the wide lead cell");
-    assert_eq!(behind_wide.rio[0], behind_wide.mt[0], "rio attaches the mark elsewhere");
-    assert_eq!(behind_wide.wez[0], behind_wide.mt[0], "wezterm attaches the mark elsewhere");
+    println!(
+        "B3 mark behind a wide trail: mt {:?} · rio {:?} · wez {:?}",
+        behind_wide.mt[0], behind_wide.rio[0], behind_wide.wez[0]
+    );
+    assert!(
+        behind_wide.mt[0].starts_with("\u{65e5}\u{301}"),
+        "the mark did not attach to the wide lead cell"
+    );
+    assert_eq!(
+        behind_wide.rio[0], behind_wide.mt[0],
+        "rio attaches the mark elsewhere"
+    );
+    assert_eq!(
+        behind_wide.wez[0], behind_wide.mt[0],
+        "wezterm attaches the mark elsewhere"
+    );
 }
-
-
-
-
 
 /// **B4 — combining-mark depth.** Pass 1 graded this `PARTIAL` and named the reason:
 /// `MAX_MARKS = 3` (`screen.rs:55`), *"deliberate and measured … paired with the atlas cap"*
@@ -6167,7 +8391,11 @@ fn b3_combining_marks_attach_to_the_base_cell_and_cost_no_column() {
 #[test]
 fn b4_the_three_mark_cap_keeps_exactly_three_and_drops_the_rest_cleanly() {
     let row_of = |bytes: &[u8]| trimmed(&our_rows(bytes, SWEEP_COLS, SWEEP_ROWS))[0].clone();
-    let marks_in = |row: &str| row.chars().filter(|c| ('\u{300}'..='\u{36f}').contains(c)).count();
+    let marks_in = |row: &str| {
+        row.chars()
+            .filter(|c| ('\u{300}'..='\u{36f}').contains(c))
+            .count()
+    };
 
     // The cap holds from below and at the boundary, and it clamps rather than corrupts.
     for (n, kept) in [(0usize, 0usize), (1, 1), (2, 2), (3, 3), (4, 3), (8, 3)] {
@@ -6177,9 +8405,19 @@ fn b4_the_three_mark_cap_keeps_exactly_three_and_drops_the_rest_cleanly() {
         }
         bytes.push('X');
         let row = row_of(bytes.as_bytes());
-        assert_eq!(marks_in(&row), kept, "{n} marks should leave {kept} on the cell — got {row:?}");
-        assert!(row.starts_with('e'), "{n} marks damaged the base character: {row:?}");
-        assert!(row.ends_with('X'), "{n} marks displaced the character after them: {row:?}");
+        assert_eq!(
+            marks_in(&row),
+            kept,
+            "{n} marks should leave {kept} on the cell — got {row:?}"
+        );
+        assert!(
+            row.starts_with('e'),
+            "{n} marks damaged the base character: {row:?}"
+        );
+        assert!(
+            row.ends_with('X'),
+            "{n} marks displaced the character after them: {row:?}"
+        );
     }
 
     // The surplus costs no column and moves no caret — the failure mode that would push a
@@ -6190,7 +8428,11 @@ fn b4_the_three_mark_cap_keeps_exactly_three_and_drops_the_rest_cleanly() {
             bytes.push(char::from_u32(0x300 + i as u32).expect("a combining mark"));
         }
         let seen = lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
-        assert_eq!(seen.mt, (1, 0), "{n} marks moved our caret off the base's column");
+        assert_eq!(
+            seen.mt,
+            (1, 0),
+            "{n} marks moved our caret off the base's column"
+        );
         assert!(
             seen.unanimous(Surface::Text),
             "{n} marks: the lineages disagree about a mark's column cost — {:?}",
@@ -6200,8 +8442,16 @@ fn b4_the_three_mark_cap_keeps_exactly_three_and_drops_the_rest_cleanly() {
 
     // The cap is `MAX_MARKS`, and the divergence past it is the documented one. Named so the
     // row's verdict cannot be read as "we match the oracles here" — we do not, deliberately.
-    let four = trimmed(&qw_rows("e\u{300}\u{301}\u{302}\u{303}".as_bytes(), SWEEP_COLS, SWEEP_ROWS));
-    assert_eq!(marks_in(&four[0]), 4, "qwertty should carry a fourth mark where we cap at three");
+    let four = trimmed(&qw_rows(
+        "e\u{300}\u{301}\u{302}\u{303}".as_bytes(),
+        SWEEP_COLS,
+        SWEEP_ROWS,
+    ));
+    assert_eq!(
+        marks_in(&four[0]),
+        4,
+        "qwertty should carry a fourth mark where we cap at three"
+    );
 }
 
 /// **The measurement `R4b-05` predicted, on a second axis, and it is the fourth witness that
@@ -6225,7 +8475,13 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
     let full = four_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
     full.report("B4/R4c-03 four combining marks");
 
-    let without_ghostty = Four { mt: full.mt.clone(), rio: full.rio.clone(), wez: full.wez.clone(), qw: full.qw.clone(), gh: None };
+    let without_ghostty = Four {
+        mt: full.mt.clone(),
+        rio: full.rio.clone(),
+        wez: full.wez.clone(),
+        qw: full.qw.clone(),
+        gh: None,
+    };
     assert!(
         without_ghostty.ours_alone(),
         "the premise moved: rio, wezterm and qwertty no longer agree against us past the mark cap"
@@ -6237,7 +8493,10 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
             "libghostty's row reader now sees combining marks — `R4c-03` is closed and this test \
              should be inverted along with the hand-set `gh: None` on every mark axis above"
         );
-        assert!(full.witnesses_split(), "with the ghostty reader present the witnesses should split");
+        assert!(
+            full.witnesses_split(),
+            "with the ghostty reader present the witnesses should split"
+        );
         println!(
             "B4/R4c-03 the same divergence, two verdicts: without libghostty ours_alone = true, \
              with it ours_alone = {} — the flag, not the code, decides",
@@ -6282,16 +8541,31 @@ fn b4_the_fourth_reader_withholds_the_conviction_the_other_three_produce() {
 #[test]
 fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
     for (name, bytes, ours) in [
-        ("VS15 text presentation on a heart", "\u{2764}\u{fe0e}X", (2u16, 0u16)),
-        ("VS16 emoji presentation on a heart", "\u{2764}\u{fe0f}X", (2, 0)),
+        (
+            "VS15 text presentation on a heart",
+            "\u{2764}\u{fe0e}X",
+            (2u16, 0u16),
+        ),
+        (
+            "VS16 emoji presentation on a heart",
+            "\u{2764}\u{fe0f}X",
+            (2, 0),
+        ),
         ("VS16 on a digit", "1\u{fe0f}X", (2, 0)),
-        ("VS16 on an already-wide character", "\u{65e5}\u{fe0f}X", (3, 0)),
+        (
+            "VS16 on an already-wide character",
+            "\u{65e5}\u{fe0f}X",
+            (3, 0),
+        ),
         ("a bare VS16 with no base", "\u{fe0f}X", (1, 0)),
     ] {
         let seen = lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("B6 {name}"));
         assert_eq!(seen.mt, ours, "B6 {name}: our measured state moved");
-        assert!(!seen.ours_alone(Surface::Text), "B6 {name}: every witness agrees against us");
+        assert!(
+            !seen.ours_alone(Surface::Text),
+            "B6 {name}: every witness agrees against us"
+        );
     }
 
     // The one engine that models it, named. rio widens a VS16 sequence to two columns;
@@ -6299,7 +8573,11 @@ fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
     // `PARTIAL` is real and it is a **1-of-4** capability, not a consensus we are missing —
     // which is what makes it an R7 ranking candidate rather than a defect.
     let vs16 = lineage_cursor("\u{2764}\u{fe0f}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS);
-    assert_eq!(vs16.rio, (3, 0), "rio no longer widens a VS16 sequence — B6's only witness has moved");
+    assert_eq!(
+        vs16.rio,
+        (3, 0),
+        "rio no longer widens a VS16 sequence — B6's only witness has moved"
+    );
     assert_eq!(vs16.wez, vs16.mt, "wezterm should hold our reading of VS16");
     assert_eq!(vs16.qw, vs16.mt, "qwertty should hold our reading of VS16");
     if let Some(gh) = vs16.gh {
@@ -6308,8 +8586,16 @@ fn b6_only_rio_switches_presentation_width_on_a_variation_selector() {
 
     // The storage half of Pass 1's description, asserted: the selector is kept as a
     // zero-width mark rather than dropped or given a column.
-    let row = trimmed(&our_rows("\u{2764}\u{fe0f}X".as_bytes(), SWEEP_COLS, SWEEP_ROWS))[0].clone();
-    assert_eq!(row, "\u{2764}\u{fe0f}X", "the variation selector is not being stored on the base cell");
+    let row = trimmed(&our_rows(
+        "\u{2764}\u{fe0f}X".as_bytes(),
+        SWEEP_COLS,
+        SWEEP_ROWS,
+    ))[0]
+        .clone();
+    assert_eq!(
+        row, "\u{2764}\u{fe0f}X",
+        "the variation selector is not being stored on the base cell"
+    );
 }
 
 /// **B8 — emoji presentation is two columns.** `Three`, not `Four`: an emoji is a wide pair,
@@ -6322,21 +8608,43 @@ fn b8_emoji_presentation_is_two_columns_on_every_engine_that_can_say_so() {
         ("a watch, wide since Unicode 9", "\u{231a}X"),
         ("an emoji between two letters", "a\u{1f600}b"),
         ("two emoji in a row", "\u{1f600}\u{1f680}"),
-        ("an emoji at the last column wraps", "\u{1b}[1;20H\u{1f600}X"),
+        (
+            "an emoji at the last column wraps",
+            "\u{1b}[1;20H\u{1f600}X",
+        ),
     ] {
         let seen = three_rows(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
         println!(
             "B8 {name}: mt {:?} · rio {:?} · wez {:?} · gh {:?}",
-            seen.mt[0], seen.rio[0], seen.wez[0], seen.gh.as_ref().map(|r| r[0].clone())
+            seen.mt[0],
+            seen.rio[0],
+            seen.wez[0],
+            seen.gh.as_ref().map(|r| r[0].clone())
         );
-        assert!(!seen.ours_alone(), "B8 {name}: the witnesses agree against us — {:?}", seen.mt[0]);
+        assert!(
+            !seen.ours_alone(),
+            "B8 {name}: the witnesses agree against us — {:?}",
+            seen.mt[0]
+        );
     }
 
     // The column arithmetic, which every reader including qwertty's caret can answer.
-    for (name, bytes) in [("grinning face", "\u{1f600}"), ("rocket", "\u{1f680}"), ("watch", "\u{231a}")] {
+    for (name, bytes) in [
+        ("grinning face", "\u{1f600}"),
+        ("rocket", "\u{1f680}"),
+        ("watch", "\u{231a}"),
+    ] {
         let seen = lineage_cursor(bytes.as_bytes(), SWEEP_COLS, SWEEP_ROWS);
-        assert_eq!(seen.mt, (2, 0), "B8 {name}: an emoji should consume two columns");
-        assert!(seen.unanimous(Surface::Text), "B8 {name}: the lineages disagree — {:?}", (seen.mt, seen.rio, seen.wez, seen.qw, seen.gh));
+        assert_eq!(
+            seen.mt,
+            (2, 0),
+            "B8 {name}: an emoji should consume two columns"
+        );
+        assert!(
+            seen.unanimous(Surface::Text),
+            "B8 {name}: the lineages disagree — {:?}",
+            (seen.mt, seen.rio, seen.wez, seen.qw, seen.gh)
+        );
     }
 }
 
@@ -6345,23 +8653,39 @@ fn b8_emoji_presentation_is_two_columns_on_every_engine_that_can_say_so() {
 /// *range* of ASCII and must leave everything outside it alone.
 #[test]
 fn b9_dec_special_graphics_maps_through_both_g0_and_g1() {
-    report_lineage_sweep("B9", Surface::Text, &[
-        ("G0 designated, no shift needed", b"\x1b(0lqk"),
-        ("G0 back to ASCII", b"\x1b(0lqk\x1b(Blqk"),
-        ("G1 designated, reached by SO", b"\x1b)0\x0elqk\x0flqk"),
-        ("SI returns to G0", b"\x1b)0\x0el\x0fl"),
-        ("G0 line drawing survives a cursor move", b"\x1b(0l\x1b[1;5Hq"),
-        ("the whole mapped range", b"\x1b(0jklmnqtuvwx"),
-        ("characters outside the mapped range", b"\x1b(0ABC123"),
-        ("a space is not remapped", b"\x1b(0l l"),
-        ("G0 line drawing across a wrap", &[b"\x1b(0".to_vec(), b"q".repeat(SWEEP_COLS as usize + 3)].concat()),
-    ]);
+    report_lineage_sweep(
+        "B9",
+        Surface::Text,
+        &[
+            ("G0 designated, no shift needed", b"\x1b(0lqk"),
+            ("G0 back to ASCII", b"\x1b(0lqk\x1b(Blqk"),
+            ("G1 designated, reached by SO", b"\x1b)0\x0elqk\x0flqk"),
+            ("SI returns to G0", b"\x1b)0\x0el\x0fl"),
+            (
+                "G0 line drawing survives a cursor move",
+                b"\x1b(0l\x1b[1;5Hq",
+            ),
+            ("the whole mapped range", b"\x1b(0jklmnqtuvwx"),
+            ("characters outside the mapped range", b"\x1b(0ABC123"),
+            ("a space is not remapped", b"\x1b(0l l"),
+            (
+                "G0 line drawing across a wrap",
+                &[b"\x1b(0".to_vec(), b"q".repeat(SWEEP_COLS as usize + 3)].concat(),
+            ),
+        ],
+    );
 
     // The mapping is real rather than a pass-through: `q` must not read back as `q`.
     let drawn = trimmed(&our_rows(b"\x1b(0q", SWEEP_COLS, SWEEP_ROWS))[0].clone();
-    assert_eq!(drawn, "\u{2500}", "`ESC ( 0` then `q` should draw a horizontal line, not the letter");
+    assert_eq!(
+        drawn, "\u{2500}",
+        "`ESC ( 0` then `q` should draw a horizontal line, not the letter"
+    );
     let plain = trimmed(&our_rows(b"q", SWEEP_COLS, SWEEP_ROWS))[0].clone();
-    assert_eq!(plain, "q", "the control half: without the designation `q` is a letter");
+    assert_eq!(
+        plain, "q",
+        "the control half: without the designation `q` is a letter"
+    );
 }
 
 /// **B13 — the width table.** Pass 1 recorded the source (`unicode-width` 0.2.2) at MEDIUM
@@ -6389,11 +8713,23 @@ fn b13_our_column_widths_are_the_table_we_declare() {
 
     let mut divergent = Vec::new();
     for c in [
-        'a', '\u{e9}', '\u{416}', '\u{2192}',           // ordinary narrow
-        '\u{65e5}', '\u{ff01}', '\u{1f600}', '\u{231a}', // wide
-        '\u{301}', '\u{200d}', '\u{fe0f}', '\u{fe0e}',   // zero width
-        '\u{ad}', '\u{2e3a}', '\u{1160}', '\u{a9}',      // the four the engines argue about
-        '\u{1f97a}',                                     // Unicode 11, the version-skew probe
+        'a',
+        '\u{e9}',
+        '\u{416}',
+        '\u{2192}', // ordinary narrow
+        '\u{65e5}',
+        '\u{ff01}',
+        '\u{1f600}',
+        '\u{231a}', // wide
+        '\u{301}',
+        '\u{200d}',
+        '\u{fe0f}',
+        '\u{fe0e}', // zero width
+        '\u{ad}',
+        '\u{2e3a}',
+        '\u{1160}',
+        '\u{a9}',    // the four the engines argue about
+        '\u{1f97a}', // Unicode 11, the version-skew probe
     ] {
         // Our grid must equal `char_width`, and `char_width` must equal the declared table
         // under its own documented mapping (`None`/`0` → 0, `1` → 1, anything else → 2).
@@ -6416,31 +8752,69 @@ fn b13_our_column_widths_are_the_table_we_declare() {
             c as u32,
             seen.mt.0 - 1
         );
-        let theirs = [("rio", seen.rio.0 - 1), ("wez", seen.wez.0 - 1), ("qw", seen.qw.0 - 1)];
+        let theirs = [
+            ("rio", seen.rio.0 - 1),
+            ("wez", seen.wez.0 - 1),
+            ("qw", seen.qw.0 - 1),
+        ];
         let gh = seen.gh.map(|c| c.0 - 1);
         if theirs.iter().any(|(_, w)| *w != table) || gh.is_some_and(|w| w != table) {
-            divergent.push(format!("U+{:04X} ours {table} · {theirs:?} · gh {gh:?}", c as u32));
+            divergent.push(format!(
+                "U+{:04X} ours {table} · {theirs:?} · gh {gh:?}",
+                c as u32
+            ));
         }
     }
-    println!("B13 codepoints where an engine's table differs from ours:\n    {}", divergent.join("\n    "));
+    println!(
+        "B13 codepoints where an engine's table differs from ours:\n    {}",
+        divergent.join("\n    ")
+    );
 
     // **The three divergences, pinned by name.** Each is the other engine's table answering a
     // different question from `unicode-width` 0.2.2 — not our code failing to read its own.
     // Asserted individually so a change in any engine reddens rather than passing under a count.
     let soft_hyphen = advance('\u{ad}');
-    assert_eq!(soft_hyphen.mt.0 - 1, 0, "U+00AD: `unicode-width` 0.2.2 says 0 and so should our grid");
-    assert_eq!(soft_hyphen.rio.0 - 1, 1, "U+00AD: rio's table no longer says 1");
+    assert_eq!(
+        soft_hyphen.mt.0 - 1,
+        0,
+        "U+00AD: `unicode-width` 0.2.2 says 0 and so should our grid"
+    );
+    assert_eq!(
+        soft_hyphen.rio.0 - 1,
+        1,
+        "U+00AD: rio's table no longer says 1"
+    );
     let two_em_dash = advance('\u{2e3a}');
-    assert_eq!(two_em_dash.mt.0 - 1, 1, "U+2E3A: `unicode-width` 0.2.2 says 1 and so should our grid");
-    assert_eq!(two_em_dash.qw.0 - 1, 2, "U+2E3A: the ghostty lineage's table no longer says 2");
+    assert_eq!(
+        two_em_dash.mt.0 - 1,
+        1,
+        "U+2E3A: `unicode-width` 0.2.2 says 1 and so should our grid"
+    );
+    assert_eq!(
+        two_em_dash.qw.0 - 1,
+        2,
+        "U+2E3A: the ghostty lineage's table no longer says 2"
+    );
     let hangul_filler = advance('\u{1160}');
-    assert_eq!(hangul_filler.mt.0 - 1, 0, "U+1160: `unicode-width` 0.2.2 says 0 and so should our grid");
+    assert_eq!(
+        hangul_filler.mt.0 - 1,
+        0,
+        "U+1160: `unicode-width` 0.2.2 says 0 and so should our grid"
+    );
 
     // The control METHOD §6 asks for: the reader can say all three widths, or "we match the
     // table" would be a reader stuck at one answer.
     assert_eq!(advance('a').mt.0 - 1, 1, "the width reader cannot report 1");
-    assert_eq!(advance('\u{65e5}').mt.0 - 1, 2, "the width reader cannot report 2");
-    assert_eq!(advance('\u{301}').mt.0 - 1, 0, "the width reader cannot report 0");
+    assert_eq!(
+        advance('\u{65e5}').mt.0 - 1,
+        2,
+        "the width reader cannot report 2"
+    );
+    assert_eq!(
+        advance('\u{301}').mt.0 - 1,
+        0,
+        "the width reader cannot report 0"
+    );
 }
 
 /// **"rio is us on the parser surface" is a claim about this repository's evidence base, so it is
@@ -6454,34 +8828,93 @@ fn b13_our_column_widths_are_the_table_we_declare() {
 /// `mt != rio` and that is false almost everywhere on this surface.
 #[test]
 fn rio_holds_our_answer_across_the_parser_corpus() {
-    let over_the_payload_limit = [b"\x1bPq".to_vec(), vec![b'z'; 70_000], b"\x1b\\X".to_vec()].concat();
+    let over_the_payload_limit =
+        [b"\x1bPq".to_vec(), vec![b'z'; 70_000], b"\x1b\\X".to_vec()].concat();
     let corpus: Vec<&[u8]> = vec![
         // A1
-        b"hello, world", "caf\u{e9}!".as_bytes(), "a\u{3a9}b".as_bytes(), "a\u{1d518}b".as_bytes(),
-        "a\u{10ffff}b".as_bytes(), "a\u{7ff}b".as_bytes(), "a\u{800}b".as_bytes(), "a\u{10000}b".as_bytes(),
+        b"hello, world",
+        "caf\u{e9}!".as_bytes(),
+        "a\u{3a9}b".as_bytes(),
+        "a\u{1d518}b".as_bytes(),
+        "a\u{10ffff}b".as_bytes(),
+        "a\u{7ff}b".as_bytes(),
+        "a\u{800}b".as_bytes(),
+        "a\u{10000}b".as_bytes(),
         // A3
-        b"a\x07b", b"\x08X", b"abc\x08X", b"\x09X", b"ab\x0bX", b"ab\x0cX", b"abc\rX",
-        b"\x1b)0\x0eqqq\x0fqqq", b"\x0eqqq\x0fzz", b"abc\r\nX",
+        b"a\x07b",
+        b"\x08X",
+        b"abc\x08X",
+        b"\x09X",
+        b"ab\x0bX",
+        b"ab\x0cX",
+        b"abc\rX",
+        b"\x1b)0\x0eqqq\x0fqqq",
+        b"\x0eqqq\x0fzz",
+        b"abc\r\nX",
         // A5
-        b"\x1b(0qq\x1b(Bqq", b"\x1b)0\x0eqq\x0fqq", b"\x1b%Gab", b"\x1b#3abc", b"\x1b#5abc",
-        b"\x1b F ab", b"\x1b G ab", b"\x1b$@ab", b"\x1b((Bqq", b"\x1b*0qq", b"\x1b+0qq", b"\x1b#8",
+        b"\x1b(0qq\x1b(Bqq",
+        b"\x1b)0\x0eqq\x0fqq",
+        b"\x1b%Gab",
+        b"\x1b#3abc",
+        b"\x1b#5abc",
+        b"\x1b F ab",
+        b"\x1b G ab",
+        b"\x1b$@ab",
+        b"\x1b((Bqq",
+        b"\x1b*0qq",
+        b"\x1b+0qq",
+        b"\x1b#8",
         // A6
-        b"\x1b[4:3mX", b"\x1b[4:0mX", b"\x1b[4::3mX", b"\x1b[38:2::255:0:0mX", b"\x1b[38:5:196mX",
-        b"\x1b[1:2HX", b"\x1b[1;4:3;31mX", b"\x1b[4:mX", b"\x1b[:mX",
+        b"\x1b[4:3mX",
+        b"\x1b[4:0mX",
+        b"\x1b[4::3mX",
+        b"\x1b[38:2::255:0:0mX",
+        b"\x1b[38:5:196mX",
+        b"\x1b[1:2HX",
+        b"\x1b[1;4:3;31mX",
+        b"\x1b[4:mX",
+        b"\x1b[:mX",
         // A7
-        b"\x1b[3;5H", b"\x1b[!!!3;5H", b"\x1b[99999999;5H", b"\x1b[3;5;1H", b"\x1b[5;1G",
-        b"abcde\x1b[1;1H\x1b[2;1@", b"abcde\x1b[1;3H\x1b[0;1K", b"\x1b[1;4;31mX", b"\x1b[1;2;3YX",
+        b"\x1b[3;5H",
+        b"\x1b[!!!3;5H",
+        b"\x1b[99999999;5H",
+        b"\x1b[3;5;1H",
+        b"\x1b[5;1G",
+        b"abcde\x1b[1;1H\x1b[2;1@",
+        b"abcde\x1b[1;3H\x1b[0;1K",
+        b"\x1b[1;4;31mX",
+        b"\x1b[1;2;3YX",
         // A8
-        b"\x1b]0;title\x07X", b"\x1b]0;title\x1b\\X", b"\x1b]\x07X", b"\x1b]0\x07X",
-        b"\x1b]0;a;b;c\x07X", b"\x1b]99999;junk\x07X", b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07X",
-        b"\x1b]0;title\x18X", b"\x1b]0;title\x1aX", b"\x1b]0;titleX", b"\x1b]0;title\x9cX",
+        b"\x1b]0;title\x07X",
+        b"\x1b]0;title\x1b\\X",
+        b"\x1b]\x07X",
+        b"\x1b]0\x07X",
+        b"\x1b]0;a;b;c\x07X",
+        b"\x1b]99999;junk\x07X",
+        b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07X",
+        b"\x1b]0;title\x18X",
+        b"\x1b]0;title\x1aX",
+        b"\x1b]0;titleX",
+        b"\x1b]0;title\x9cX",
         // A9
-        b"\x1bP$q m\x1b\\X", b"\x1bP1;2|payload\x1b\\X", b"\x1bPqpayload\x1b\\X", b"\x1bPq\x1b\\X",
-        b"\x1bP\x1b\\X", b"\x1bP0;1$rpayload\x1b\\X", b"\x1bPq a\x1bb \x1b\\X", b"\x1bPq\x1b[31m\x1b\\X",
-        b"\x1bPqpayload\x18X", b"\x1bPqpayload\x1aX", &over_the_payload_limit, b"\x1bPqa\x1b\\\x1bPqb\x1b\\X",
-        b"\x1bPqzzz\x07X", b"\x1bPqzzzX",
+        b"\x1bP$q m\x1b\\X",
+        b"\x1bP1;2|payload\x1b\\X",
+        b"\x1bPqpayload\x1b\\X",
+        b"\x1bPq\x1b\\X",
+        b"\x1bP\x1b\\X",
+        b"\x1bP0;1$rpayload\x1b\\X",
+        b"\x1bPq a\x1bb \x1b\\X",
+        b"\x1bPq\x1b[31m\x1b\\X",
+        b"\x1bPqpayload\x18X",
+        b"\x1bPqpayload\x1aX",
+        &over_the_payload_limit,
+        b"\x1bPqa\x1b\\\x1bPqb\x1b\\X",
+        b"\x1bPqzzz\x07X",
+        b"\x1bPqzzzX",
         // the exception, kept in so the count below is over everything
-        b"a\xc0\x80b", b"a\xed\xa0\x80b", b"a\xf5\x80\x80\x80b",
+        b"a\xc0\x80b",
+        b"a\xed\xa0\x80b",
+        b"a\xf5\x80\x80\x80b",
     ];
 
     let mut rio_differs = Vec::new();
@@ -6545,8 +8978,14 @@ fn rio_holds_our_answer_across_the_parser_corpus() {
     for (row, bytes) in [("R5/DECALN", &b"\x1b#8"[..])] {
         let seen = lineage_rows(bytes, SWEEP_COLS, SWEEP_ROWS);
         seen.report(&format!("parser-corpus control {row}"));
-        assert!(seen.ours_alone(Surface::Parser), "{row}: the corpus reader cannot see a conviction");
-        assert_ne!(seen.rio, seen.mt, "{row}: rio agrees with us, so this is not a conviction at all");
+        assert!(
+            seen.ours_alone(Surface::Parser),
+            "{row}: the corpus reader cannot see a conviction"
+        );
+        assert_ne!(
+            seen.rio, seen.mt,
+            "{row}: rio agrees with us, so this is not a conviction at all"
+        );
     }
 }
 
@@ -6722,23 +9161,45 @@ struct ModeRef {
     rio: Option<rio_vt::crosswords::Mode>,
 }
 
-const M_DECCKM: ModeRef =
-    ModeRef { number: 1, private: true, rio: Some(rio_vt::crosswords::Mode::APP_CURSOR) };
-const M_DECNKM: ModeRef =
-    ModeRef { number: 66, private: true, rio: Some(rio_vt::crosswords::Mode::APP_KEYPAD) };
-const M_FOCUS: ModeRef =
-    ModeRef { number: 1004, private: true, rio: Some(rio_vt::crosswords::Mode::FOCUS_IN_OUT) };
-const M_ALT_SCROLL: ModeRef =
-    ModeRef { number: 1007, private: true, rio: Some(rio_vt::crosswords::Mode::ALTERNATE_SCROLL) };
-const M_PASTE: ModeRef =
-    ModeRef { number: 2004, private: true, rio: Some(rio_vt::crosswords::Mode::BRACKETED_PASTE) };
+const M_DECCKM: ModeRef = ModeRef {
+    number: 1,
+    private: true,
+    rio: Some(rio_vt::crosswords::Mode::APP_CURSOR),
+};
+const M_DECNKM: ModeRef = ModeRef {
+    number: 66,
+    private: true,
+    rio: Some(rio_vt::crosswords::Mode::APP_KEYPAD),
+};
+const M_FOCUS: ModeRef = ModeRef {
+    number: 1004,
+    private: true,
+    rio: Some(rio_vt::crosswords::Mode::FOCUS_IN_OUT),
+};
+const M_ALT_SCROLL: ModeRef = ModeRef {
+    number: 1007,
+    private: true,
+    rio: Some(rio_vt::crosswords::Mode::ALTERNATE_SCROLL),
+};
+const M_PASTE: ModeRef = ModeRef {
+    number: 2004,
+    private: true,
+    rio: Some(rio_vt::crosswords::Mode::BRACKETED_PASTE),
+};
 /// `?2026` has **no bit in rio's mode word at all** — the `bitflags!` block runs
 /// `SHOW_CURSOR`..`GRAPHEME_CLUSTER` and synchronised output is not in it. That is why
 /// `oracle.rs`'s gate files 2026 as a mode with no live witness, and it is a fact about rio
 /// rather than about the reader.
-const M_SYNC: ModeRef = ModeRef { number: 2026, private: true, rio: None };
-const M_LNM: ModeRef =
-    ModeRef { number: 20, private: false, rio: Some(rio_vt::crosswords::Mode::LINE_FEED_NEW_LINE) };
+const M_SYNC: ModeRef = ModeRef {
+    number: 2026,
+    private: true,
+    rio: None,
+};
+const M_LNM: ModeRef = ModeRef {
+    number: 20,
+    private: false,
+    rio: Some(rio_vt::crosswords::Mode::LINE_FEED_NEW_LINE),
+};
 
 /// What one `DECRQM` answer means as a model bit. `Silent` and `Malformed` are **not**
 /// folded into `Unmodelled`: an engine that says nothing is an instrument failure or a hung
@@ -6748,8 +9209,12 @@ fn bit_of(answer: ModeAnswer, who: &str, at: &str) -> Bit {
         ModeAnswer::Set => Bit::Is(true),
         ModeAnswer::Reset => Bit::Is(false),
         ModeAnswer::Unrecognized => Bit::Unmodelled,
-        ModeAnswer::Silent => panic!("{who} said nothing at all to DECRQM {at} — a program that probes and waits hangs, and this reader must not record it as a capability"),
-        ModeAnswer::Malformed => panic!("{who}'s answer to DECRQM {at} is not a DECRPM — the reader is misparsing, not measuring"),
+        ModeAnswer::Silent => panic!(
+            "{who} said nothing at all to DECRQM {at} — a program that probes and waits hangs, and this reader must not record it as a capability"
+        ),
+        ModeAnswer::Malformed => panic!(
+            "{who}'s answer to DECRQM {at} is not a DECRPM — the reader is misparsing, not measuring"
+        ),
     }
 }
 
@@ -6770,7 +9235,11 @@ fn gh_mode_bit(bytes: &[u8], m: &ModeRef) -> Option<Bit> {
     {
         use libghostty_vt::terminal::{Mode, ModeKind};
         let term = gh_term(SWEEP_COLS, SWEEP_ROWS, bytes);
-        let kind = if m.private { ModeKind::Dec } else { ModeKind::Ansi };
+        let kind = if m.private {
+            ModeKind::Dec
+        } else {
+            ModeKind::Ansi
+        };
         Some(match term.mode(Mode::new(m.number, kind)) {
             Ok(value) => Bit::Is(value),
             // libghostty's own refusal: the mode is not in its table.
@@ -6786,8 +9255,16 @@ fn mode_bits(m: &ModeRef, setup: &[u8]) -> ModeBits {
     let mut asked = setup.to_vec();
     asked.extend_from_slice(query.as_bytes());
 
-    let mt = bit_of(parse_mode_answer(&our_reply(&asked), m.number, m.private), "mt-core", &at);
-    let wez = bit_of(parse_mode_answer(&wez_reply(&asked), m.number, m.private), "wezterm", &at);
+    let mt = bit_of(
+        parse_mode_answer(&our_reply(&asked), m.number, m.private),
+        "mt-core",
+        &at,
+    );
+    let wez = bit_of(
+        parse_mode_answer(&wez_reply(&asked), m.number, m.private),
+        "wezterm",
+        &at,
+    );
 
     let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
     Processor::default().advance(&mut rio, setup);
@@ -6800,7 +9277,13 @@ fn mode_bits(m: &ModeRef, setup: &[u8]) -> ModeBits {
     qw.feed(setup);
     let qw = qw_mode_bit(&qw.handler.terminal, m);
 
-    ModeBits { mt, rio, wez, qw, gh: gh_mode_bit(setup, m) }
+    ModeBits {
+        mt,
+        rio,
+        wez,
+        qw,
+        gh: gh_mode_bit(setup, m),
+    }
 }
 
 /// **Positive control for the mode-bit reader — METHOD §6.** Every engine that models a mode
@@ -6809,8 +9292,11 @@ fn mode_bits(m: &ModeRef, setup: &[u8]) -> ModeBits {
 /// because it certainly flips on all four.
 #[test]
 fn control_the_mode_bit_reader_sees_a_flip_on_every_engine_that_models_it() {
-    const M_VISIBLE: ModeRef =
-        ModeRef { number: 25, private: true, rio: Some(rio_vt::crosswords::Mode::SHOW_CURSOR) };
+    const M_VISIBLE: ModeRef = ModeRef {
+        number: 25,
+        private: true,
+        rio: Some(rio_vt::crosswords::Mode::SHOW_CURSOR),
+    };
     let on = mode_bits(&M_VISIBLE, b"\x1b[?25h");
     let off = mode_bits(&M_VISIBLE, b"\x1b[?25l");
     on.report("control ?25h");
@@ -6828,7 +9314,11 @@ fn control_the_mode_bit_reader_sees_a_flip_on_every_engine_that_models_it() {
         assert_eq!(a, Bit::Is(true), "gh did not read ?25 as set");
         assert_eq!(b, Bit::Is(false), "gh did not read ?25 as reset");
     }
-    assert_eq!(on.modelling_lineages(), 3, "?25 must be modelled by all three witness lineages");
+    assert_eq!(
+        on.modelling_lineages(),
+        3,
+        "?25 must be modelled by all three witness lineages"
+    );
     assert_eq!(on.unanimous(), Some(true), "?25 set must be unanimous");
 }
 
@@ -6853,15 +9343,35 @@ fn control_the_mode_bit_reader_says_unmodelled_only_where_the_engine_says_so() {
     // `?1007`: present on two lineages, absent from wezterm's table entirely.
     let scroll = mode_axis(&M_ALT_SCROLL);
     scroll.report("control ?1007");
-    assert_eq!(scroll.default.wez, Bit::Unmodelled, "wezterm has started modelling ?1007");
-    assert_eq!(scroll.after_h.rio, Bit::Is(true), "rio models ?1007 — the reader lost it");
-    assert_eq!(scroll.after_h.qw, Bit::Is(true), "qwertty models ?1007 — the reader lost it");
-    assert_eq!(scroll.default.modelling_lineages(), 2, "?1007 has two modelling lineages");
+    assert_eq!(
+        scroll.default.wez,
+        Bit::Unmodelled,
+        "wezterm has started modelling ?1007"
+    );
+    assert_eq!(
+        scroll.after_h.rio,
+        Bit::Is(true),
+        "rio models ?1007 — the reader lost it"
+    );
+    assert_eq!(
+        scroll.after_h.qw,
+        Bit::Is(true),
+        "qwertty models ?1007 — the reader lost it"
+    );
+    assert_eq!(
+        scroll.default.modelling_lineages(),
+        2,
+        "?1007 has two modelling lineages"
+    );
 
     // `?2026`: two silences from two different causes, and only one of them is an absence.
     let sync = mode_axis(&M_SYNC);
     sync.report("control ?2026");
-    assert_eq!(sync.after_h.rio, Bit::Unmodelled, "rio has grown a ?2026 bit");
+    assert_eq!(
+        sync.after_h.rio,
+        Bit::Unmodelled,
+        "rio has grown a ?2026 bit"
+    );
     assert_eq!(
         sync.after_h.wez,
         Bit::Pinned,
@@ -6872,8 +9382,14 @@ fn control_the_mode_bit_reader_says_unmodelled_only_where_the_engine_says_so() {
     // All three states reached, on live bytes, in one run.
     let seen = [scroll.after_h.rio, scroll.default.wez, sync.after_h.wez];
     assert!(seen.contains(&Bit::Is(true)), "the reader never said `Is`");
-    assert!(seen.contains(&Bit::Unmodelled), "the reader never said `Unmodelled`");
-    assert!(seen.contains(&Bit::Pinned), "the reader never said `Pinned`");
+    assert!(
+        seen.contains(&Bit::Unmodelled),
+        "the reader never said `Unmodelled`"
+    );
+    assert!(
+        seen.contains(&Bit::Pinned),
+        "the reader never said `Pinned`"
+    );
 
     // And the rule declines rather than acquitting: one lineage left, no verdict.
     assert_eq!(
@@ -6950,7 +9466,13 @@ fn mode_axis_spelled(m: &ModeRef, set: &[u8], reset: &[u8]) -> ModeAxis {
     let h = mode_bits(m, set);
     let l = mode_bits(m, reset);
 
-    let pin = |a: Bit, b: Bit, v: Bit| if a == b && a != Bit::Unmodelled { Bit::Pinned } else { v };
+    let pin = |a: Bit, b: Bit, v: Bit| {
+        if a == b && a != Bit::Unmodelled {
+            Bit::Pinned
+        } else {
+            v
+        }
+    };
     // Snapshot the two states the pin is computed from, so the three readings can be rewritten
     // without borrowing the values being rewritten.
     let (pmt, prio, pwez, pqw, pgh) = (h.mt, h.rio, h.wez, h.qw, h.gh);
@@ -6965,7 +9487,11 @@ fn mode_axis_spelled(m: &ModeRef, set: &[u8], reset: &[u8]) -> ModeAxis {
             (_, _, v) => v,
         },
     };
-    ModeAxis { default: apply(d), after_h: apply(h), after_l: apply(l) }
+    ModeAxis {
+        default: apply(d),
+        after_h: apply(h),
+        after_l: apply(l),
+    }
 }
 
 impl ModeAxis {
@@ -6995,8 +9521,16 @@ impl ModeAxis {
     /// least `min_lineages` of them. Panics with the witness list when it cannot.
     fn assert_tracks_and_agrees(&self, row: &str, min_lineages: usize) {
         self.assert_our_reader_is_not_stuck(row);
-        assert_eq!(self.after_h.mt, Bit::Is(true), "{row}: our own bit does not follow `h`");
-        assert_eq!(self.after_l.mt, Bit::Is(false), "{row}: our own bit does not follow `l`");
+        assert_eq!(
+            self.after_h.mt,
+            Bit::Is(true),
+            "{row}: our own bit does not follow `h`"
+        );
+        assert_eq!(
+            self.after_l.mt,
+            Bit::Is(false),
+            "{row}: our own bit does not follow `l`"
+        );
         let names = self.after_h.witnessing_lineages();
         assert!(
             names.len() >= min_lineages,
@@ -7005,9 +9539,11 @@ impl ModeAxis {
              failure of the code under test",
             names.len()
         );
-        for (case, bits) in
-            [("default", &self.default), ("after h", &self.after_h), ("after l", &self.after_l)]
-        {
+        for (case, bits) in [
+            ("default", &self.default),
+            ("after h", &self.after_h),
+            ("after l", &self.after_l),
+        ] {
             assert_eq!(
                 bits.ours_alone(),
                 Some(false),
@@ -7043,7 +9579,11 @@ fn h4_bracketed_paste_tracks_its_setter_on_every_lineage() {
     let axis = mode_axis(&M_PASTE);
     axis.report("H4 ?2004 bracketed paste");
     axis.assert_tracks_and_agrees("H4 ?2004", 3);
-    assert_eq!(axis.default.mt, Bit::Is(false), "H4: bracketed paste defaults off");
+    assert_eq!(
+        axis.default.mt,
+        Bit::Is(false),
+        "H4: bracketed paste defaults off"
+    );
 }
 
 /// **H5 — focus reporting `?1004`.** Three witnessing lineages on the bit, and — unusually
@@ -7054,7 +9594,11 @@ fn h5_focus_reporting_tracks_its_setter_on_every_lineage() {
     let axis = mode_axis(&M_FOCUS);
     axis.report("H5 ?1004 focus events");
     axis.assert_tracks_and_agrees("H5 ?1004", 3);
-    assert_eq!(axis.default.mt, Bit::Is(false), "H5: focus reporting defaults off");
+    assert_eq!(
+        axis.default.mt,
+        Bit::Is(false),
+        "H5: focus reporting defaults off"
+    );
 }
 
 /// **H8 — LNM, `CSI 20 h`, the ANSI form with no `?`.** Three witnessing lineages on the bit.
@@ -7097,8 +9641,14 @@ fn h8_lnm_makes_a_line_feed_return_the_carriage_on_every_lineage_but_rio() {
         !on.ours_alone(),
         "H8: every witness holds an answer that is not ours on LNM — {on:?}"
     );
-    assert_eq!(on.mt, on.wez, "H8: wezterm applies LNM to a bare LF and we must match it");
-    assert_eq!(on.mt, on.qw, "H8: the qwertty reading of LNM must match ours");
+    assert_eq!(
+        on.mt, on.wez,
+        "H8: wezterm applies LNM to a bare LF and we must match it"
+    );
+    assert_eq!(
+        on.mt, on.qw,
+        "H8: the qwertty reading of LNM must match ours"
+    );
     if let Some(gh) = on.gh.as_ref() {
         assert_eq!(&on.mt, gh, "H8: libghostty's LNM reading must match ours");
     }
@@ -7154,11 +9704,22 @@ fn h3_decnkm_and_deckpam_are_one_bit_under_two_spellings() {
         ("set", csi.after_h.mt, esc.after_h.mt),
         ("reset", csi.after_l.mt, esc.after_l.mt),
     ] {
-        assert_eq!(a, b, "H3 {case}: our two spellings of the keypad bit have drifted apart");
+        assert_eq!(
+            a, b,
+            "H3 {case}: our two spellings of the keypad bit have drifted apart"
+        );
     }
-    assert_eq!(csi.default.mt, Bit::Is(false), "H3: application keypad defaults off");
+    assert_eq!(
+        csi.default.mt,
+        Bit::Is(false),
+        "H3: application keypad defaults off"
+    );
     assert_eq!(csi.after_h.mt, Bit::Is(true), "H3: `?66h` must set our bit");
-    assert_eq!(csi.after_l.mt, Bit::Is(false), "H3: `?66l` must reset our bit");
+    assert_eq!(
+        csi.after_l.mt,
+        Bit::Is(false),
+        "H3: `?66l` must reset our bit"
+    );
 
     // The `?66` spelling has exactly one witnessing lineage. Pinned by name, because a
     // *widening* here — wezterm growing a `?66`, rio wiring it — changes what the verdict
@@ -7168,14 +9729,23 @@ fn h3_decnkm_and_deckpam_are_one_bit_under_two_spellings() {
         vec!["ghostty"],
         "H3: the `?66` spelling's witness set has changed"
     );
-    assert_eq!(csi.after_h.wez, Bit::Unmodelled, "H3: wezterm has grown a `?66`");
     assert_eq!(
-        csi.after_h.rio, Bit::Pinned,
+        csi.after_h.wez,
+        Bit::Unmodelled,
+        "H3: wezterm has grown a `?66`"
+    );
+    assert_eq!(
+        csi.after_h.rio,
+        Bit::Pinned,
         "H3: rio's `?66` used to move nothing — if it now does, rio has become a second witness"
     );
 
     // Compared by name against the one witness, in both states.
-    assert_eq!(csi.after_h.qw, Bit::Is(true), "H3: qwertty (ghostty's table) on `?66h`");
+    assert_eq!(
+        csi.after_h.qw,
+        Bit::Is(true),
+        "H3: qwertty (ghostty's table) on `?66h`"
+    );
     assert_eq!(csi.after_l.qw, Bit::Is(false), "H3: qwertty on `?66l`");
     if let Some(gh) = csi.after_h.gh {
         assert_eq!(gh, Bit::Is(true), "H3: libghostty on `?66h`");
@@ -7184,15 +9754,33 @@ fn h3_decnkm_and_deckpam_are_one_bit_under_two_spellings() {
     // The other spelling is witnessed by two lineages, and rio joins there — which is the
     // measurement that turns "rio does not model the keypad" into "rio implements one of the
     // two spellings". The distinction is the row's whole subject.
-    assert_eq!(esc.after_h.rio, Bit::Is(true), "H3: rio must reach APP_KEYPAD through `ESC =`");
-    assert_eq!(esc.after_l.rio, Bit::Is(false), "H3: rio must clear APP_KEYPAD on `ESC >`");
+    assert_eq!(
+        esc.after_h.rio,
+        Bit::Is(true),
+        "H3: rio must reach APP_KEYPAD through `ESC =`"
+    );
+    assert_eq!(
+        esc.after_l.rio,
+        Bit::Is(false),
+        "H3: rio must clear APP_KEYPAD on `ESC >`"
+    );
     assert!(
         esc.after_h.witnessing_lineages().len() >= 2,
         "H3: the `ESC =` spelling should have at least two witnessing lineages, got {:?}",
         esc.after_h.witnessing_lineages()
     );
-    assert_eq!(esc.after_h.ours_alone(), Some(false), "H3: `ESC =` — {:?}", esc.after_h);
-    assert_eq!(esc.after_l.ours_alone(), Some(false), "H3: `ESC >` — {:?}", esc.after_l);
+    assert_eq!(
+        esc.after_h.ours_alone(),
+        Some(false),
+        "H3: `ESC =` — {:?}",
+        esc.after_h
+    );
+    assert_eq!(
+        esc.after_l.ours_alone(),
+        Some(false),
+        "H3: `ESC >` — {:?}",
+        esc.after_l
+    );
 }
 
 /// **H6 — alternate scroll `?1007`, whose whole content is its default.**
@@ -7211,8 +9799,17 @@ fn h6_alternate_scroll_defaults_on_and_tracks_its_setter() {
 
     // The default is the row's claim, and it is what a pager depends on: `less` enters the
     // alternate screen and never sends `?1007h`.
-    assert_eq!(axis.default.mt, Bit::Is(true), "H6: `?1007` must default **on**");
-    assert_eq!(axis.default.ours_alone(), Some(false), "H6 default — {:?}", axis.default);
+    assert_eq!(
+        axis.default.mt,
+        Bit::Is(true),
+        "H6: `?1007` must default **on**"
+    );
+    assert_eq!(
+        axis.default.ours_alone(),
+        Some(false),
+        "H6 default — {:?}",
+        axis.default
+    );
     assert_eq!(
         axis.default.unanimous(),
         Some(true),
@@ -7220,7 +9817,11 @@ fn h6_alternate_scroll_defaults_on_and_tracks_its_setter() {
         axis.default
     );
     axis.assert_tracks_and_agrees("H6 ?1007", 2);
-    assert_eq!(axis.after_h.wez, Bit::Unmodelled, "H6: wezterm has grown a `?1007`");
+    assert_eq!(
+        axis.after_h.wez,
+        Bit::Unmodelled,
+        "H6: wezterm has grown a `?1007`"
+    );
 }
 
 /// **H7 — synchronised output `?2026`, the row that is different by design rather than
@@ -7243,9 +9844,21 @@ fn h7_synchronised_output_is_a_bit_a_program_can_probe_with_one_witness() {
     axis.report("H7 ?2026 synchronised output");
     axis.assert_our_reader_is_not_stuck("H7 ?2026");
 
-    assert_eq!(axis.default.mt, Bit::Is(false), "H7: no block is open before one is asked for");
-    assert_eq!(axis.after_h.mt, Bit::Is(true), "H7: `?2026h` must open a block we report");
-    assert_eq!(axis.after_l.mt, Bit::Is(false), "H7: `?2026l` must close it");
+    assert_eq!(
+        axis.default.mt,
+        Bit::Is(false),
+        "H7: no block is open before one is asked for"
+    );
+    assert_eq!(
+        axis.after_h.mt,
+        Bit::Is(true),
+        "H7: `?2026h` must open a block we report"
+    );
+    assert_eq!(
+        axis.after_l.mt,
+        Bit::Is(false),
+        "H7: `?2026l` must close it"
+    );
 
     // The witness set, pinned by name — the count is what the verdict's confidence rests on.
     assert_eq!(
@@ -7253,9 +9866,14 @@ fn h7_synchronised_output_is_a_bit_a_program_can_probe_with_one_witness() {
         vec!["ghostty"],
         "H7: the `?2026` witness set has changed"
     );
-    assert_eq!(axis.after_h.rio, Bit::Unmodelled, "H7: rio has grown a `?2026` bit");
     assert_eq!(
-        axis.after_h.wez, Bit::Pinned,
+        axis.after_h.rio,
+        Bit::Unmodelled,
+        "H7: rio has grown a `?2026` bit"
+    );
+    assert_eq!(
+        axis.after_h.wez,
+        Bit::Pinned,
         "H7: wezterm's `?2026` used to be a constant — if it now moves, it is a second witness"
     );
     assert_eq!(
@@ -7277,7 +9895,11 @@ fn h7_synchronised_output_is_a_bit_a_program_can_probe_with_one_witness() {
     // has to clear the bit too or DECRQM would tell the next program a block is still open.
     let after_ris = mode_bits(&M_SYNC, b"\x1b[?2026h\x1bc");
     after_ris.report("H7 ?2026 set, then RIS");
-    assert_eq!(after_ris.mt, Bit::Is(false), "H7: RIS must close an open synchronised block");
+    assert_eq!(
+        after_ris.mt,
+        Bit::Is(false),
+        "H7: RIS must close an open synchronised block"
+    );
 }
 
 // ------------------------------------------------- the consumers of the H bits ---
@@ -7314,7 +9936,10 @@ fn wez_focus(modes: &[u8], focused: bool) -> Vec<u8> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
         {
-            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            let buf = replies
+                .0
+                .lock()
+                .expect("the writer thread is the only other holder");
             if buf.len() > mark {
                 return buf[mark..].to_vec();
             }
@@ -7355,18 +9980,36 @@ fn gh_focus_bytes(focused: bool) -> Option<Vec<u8>> {
 fn control_the_focus_readers_produce_bytes_and_can_also_be_silent() {
     let mut ours = Term::new(SWEEP_COLS, SWEEP_ROWS);
     ours.advance(b"\x1b[?1004h", 0);
-    assert!(ours.state.focus_report(true).is_some(), "our focus reader produced nothing");
+    assert!(
+        ours.state.focus_report(true).is_some(),
+        "our focus reader produced nothing"
+    );
 
     let mut off = Term::new(SWEEP_COLS, SWEEP_ROWS);
-    assert!(off.state.focus_report(true).is_none(), "we report focus nobody asked for");
+    assert!(
+        off.state.focus_report(true).is_none(),
+        "we report focus nobody asked for"
+    );
     off.advance(b"\x1b[?1004h\x1b[?1004l", 0);
-    assert!(off.state.focus_report(true).is_none(), "`?1004l` did not silence us");
+    assert!(
+        off.state.focus_report(true).is_none(),
+        "`?1004l` did not silence us"
+    );
 
-    assert!(!wez_focus(b"\x1b[?1004h", true).is_empty(), "wezterm's focus reader is not wired");
-    assert!(wez_focus(b"", true).is_empty(), "wezterm reported focus with the mode off");
+    assert!(
+        !wez_focus(b"\x1b[?1004h", true).is_empty(),
+        "wezterm's focus reader is not wired"
+    );
+    assert!(
+        wez_focus(b"", true).is_empty(),
+        "wezterm reported focus with the mode off"
+    );
 
     if let Some(gained) = gh_focus_bytes(true) {
-        assert!(!gained.is_empty(), "ghostty's focus encoder produced nothing");
+        assert!(
+            !gained.is_empty(),
+            "ghostty's focus encoder produced nothing"
+        );
         assert_ne!(
             Some(gained),
             gh_focus_bytes(false),
@@ -7387,10 +10030,19 @@ fn h5_the_focus_report_bytes_agree_with_both_encoders() {
     ours.advance(b"\x1b[?1004h", 0);
 
     for (focused, name) in [(true, "gained"), (false, "lost")] {
-        let mine = ours.state.focus_report(focused).expect("the mode is set").to_vec();
+        let mine = ours
+            .state
+            .focus_report(focused)
+            .expect("the mode is set")
+            .to_vec();
         let wez = wez_focus(b"\x1b[?1004h", focused);
         let gh = gh_focus_bytes(focused);
-        println!("H5 focus {name}: mt {} · wez {} · gh {:?}", show(&mine), show(&wez), gh.as_deref().map(show));
+        println!(
+            "H5 focus {name}: mt {} · wez {} · gh {:?}",
+            show(&mine),
+            show(&wez),
+            gh.as_deref().map(show)
+        );
         assert_eq!(mine, wez, "H5 {name}: our bytes differ from wezterm's");
         if let Some(gh) = gh {
             assert_eq!(mine, gh, "H5 {name}: our bytes differ from ghostty's");
@@ -7400,8 +10052,14 @@ fn h5_the_focus_report_bytes_agree_with_both_encoders() {
     // The gating, which the byte comparison cannot show: nothing goes out unasked. A shell at
     // a prompt would *print* `^[[I` at the user, so this is the half with a user-visible cost.
     let quiet = Term::new(SWEEP_COLS, SWEEP_ROWS);
-    assert!(quiet.state.focus_report(true).is_none(), "H5: we report focus with the mode off");
-    assert!(wez_focus(b"", true).is_empty(), "H5: wezterm's gate has changed");
+    assert!(
+        quiet.state.focus_report(true).is_none(),
+        "H5: we report focus with the mode off"
+    );
+    assert!(
+        wez_focus(b"", true).is_empty(),
+        "H5: wezterm's gate has changed"
+    );
 }
 
 /// What wezterm puts on the wire for one key press, with the modes already set.
@@ -7411,12 +10069,16 @@ fn wez_key(modes: &[u8], key: wezterm_term::KeyCode) -> Vec<u8> {
     term.advance_bytes(modes);
     std::thread::sleep(std::time::Duration::from_millis(20));
     let mark = replies.0.lock().expect("sole other holder").len();
-    term.key_down(key, KeyModifiers::NONE).expect("wezterm rejected the key");
+    term.key_down(key, KeyModifiers::NONE)
+        .expect("wezterm rejected the key");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
         {
-            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            let buf = replies
+                .0
+                .lock()
+                .expect("the writer thread is the only other holder");
             if buf.len() > mark {
                 return buf[mark..].to_vec();
             }
@@ -7445,7 +10107,9 @@ fn gh_key_up_arrow(cursor_application: bool) -> Option<Vec<u8>> {
         let mut event = Event::new().expect("ghostty key event");
         event.set_action(Action::Press).set_key(Key::ArrowUp);
         let mut out = Vec::with_capacity(32);
-        encoder.encode_to_vec(&event, &mut out).expect("ghostty key encode");
+        encoder
+            .encode_to_vec(&event, &mut out)
+            .expect("ghostty key encode");
         Some(out)
     }
 }
@@ -7462,8 +10126,12 @@ fn control_the_arrow_encoders_say_both_csi_and_ss3() {
     // `?1049h` puts the alternate screen up, which is one of `alternate_scroll_keys`'s three
     // conditions; without it our reader answers `None` for every input.
     let csi = ours(b"\x1b[?1049h").expect("our arrow encoder produced nothing on the alt screen");
-    let ss3 = ours(b"\x1b[?1049h\x1b[?1h").expect("our arrow encoder produced nothing under DECCKM");
-    assert_ne!(csi, ss3, "our arrow encoder answers a constant — DECCKM is not reaching it");
+    let ss3 =
+        ours(b"\x1b[?1049h\x1b[?1h").expect("our arrow encoder produced nothing under DECCKM");
+    assert_ne!(
+        csi, ss3,
+        "our arrow encoder answers a constant — DECCKM is not reaching it"
+    );
 
     let w_csi = wez_key(b"", wezterm_term::KeyCode::UpArrow);
     let w_ss3 = wez_key(b"\x1b[?1h", wezterm_term::KeyCode::UpArrow);
@@ -7494,9 +10162,15 @@ fn h1_h6_the_arrow_spelling_deccm_selects_agrees_with_both_encoders() {
         t.state.alternate_scroll_keys(up).map(<[u8]>::to_vec)
     };
 
-    for (application, modes) in [(false, &b"\x1b[?1049h"[..]), (true, &b"\x1b[?1049h\x1b[?1h"[..])] {
+    for (application, modes) in [
+        (false, &b"\x1b[?1049h"[..]),
+        (true, &b"\x1b[?1049h\x1b[?1h"[..]),
+    ] {
         let mine = ours(modes, true).expect("the alternate screen is up, so the wheel is claimed");
-        let wez = wez_key(if application { b"\x1b[?1h" } else { b"" }, wezterm_term::KeyCode::UpArrow);
+        let wez = wez_key(
+            if application { b"\x1b[?1h" } else { b"" },
+            wezterm_term::KeyCode::UpArrow,
+        );
         let gh = gh_key_up_arrow(application);
         println!(
             "H1 up arrow, DECCKM {application}: mt {} · wez {} · gh {:?}",
@@ -7504,15 +10178,25 @@ fn h1_h6_the_arrow_spelling_deccm_selects_agrees_with_both_encoders() {
             show(&wez),
             gh.as_deref().map(show)
         );
-        assert_eq!(mine, wez, "H1: our arrow spelling differs from wezterm's under DECCKM {application}");
+        assert_eq!(
+            mine, wez,
+            "H1: our arrow spelling differs from wezterm's under DECCKM {application}"
+        );
         if let Some(gh) = gh {
-            assert_eq!(mine, gh, "H1: our arrow spelling differs from ghostty's under DECCKM {application}");
+            assert_eq!(
+                mine, gh,
+                "H1: our arrow spelling differs from ghostty's under DECCKM {application}"
+            );
         }
     }
 
     // Down as well as up, so the pair is not being read off one direction.
     let down = ours(b"\x1b[?1049h", false).expect("the alt screen is up");
-    assert_eq!(down, wez_key(b"", wezterm_term::KeyCode::DownArrow), "H1: the down arrow");
+    assert_eq!(
+        down,
+        wez_key(b"", wezterm_term::KeyCode::DownArrow),
+        "H1: the down arrow"
+    );
 
     // **H6's own half, and it is ours alone — no oracle models `?1007`'s gating.** Stated as
     // an internal-consistency assertion rather than a differential one: the three conditions
@@ -7559,7 +10243,10 @@ fn clipboard_writes(bytes: &[u8]) -> Three<Option<String>> {
     }
     let clip = RioClip::default();
     let mut rio = Crosswords::new(
-        Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize },
+        Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        },
         CursorShape::Block,
         clip.clone(),
         WindowId::from(0u64),
@@ -7587,7 +10274,12 @@ fn clipboard_writes(bytes: &[u8]) -> Three<Option<String>> {
 
     let rio_text = clip.0.borrow().clone();
     let wez_text = wez_clip.0.lock().expect("sole other holder").clone();
-    Three { mt: ours.state.clipboard_request.clone(), rio: rio_text, wez: wez_text, gh: None }
+    Three {
+        mt: ours.state.clipboard_request.clone(),
+        rio: rio_text,
+        wez: wez_text,
+        gh: None,
+    }
 }
 
 /// **Positive control for the clipboard readers.** Each must be seen delivering text *and*
@@ -7600,18 +10292,28 @@ fn control_the_clipboard_readers_see_a_write_and_its_absence() {
     let wrote = clipboard_writes(b"\x1b]52;c;aGVsbG8=\x07");
     println!("control OSC 52 write: {:?}", wrote);
     for (who, got) in [("mt", &wrote.mt), ("rio", &wrote.rio), ("wez", &wrote.wez)] {
-        assert!(got.is_some(), "{who}'s clipboard reader saw no write at all");
+        assert!(
+            got.is_some(),
+            "{who}'s clipboard reader saw no write at all"
+        );
     }
 
     let quiet = clipboard_writes(b"hello");
     println!("control no OSC at all: {:?}", quiet);
     for (who, got) in [("mt", &quiet.mt), ("rio", &quiet.rio), ("wez", &quiet.wez)] {
-        assert!(got.is_none(), "{who}'s clipboard reader invents a write from plain text");
+        assert!(
+            got.is_none(),
+            "{who}'s clipboard reader invents a write from plain text"
+        );
     }
 
     // And the text must reach the reader, not just a marker: a reader that reports `Some("")`
     // for everything would pass both checks above.
-    assert_eq!(wrote.mt.as_deref(), Some("hello"), "our reader lost the payload");
+    assert_eq!(
+        wrote.mt.as_deref(),
+        Some("hello"),
+        "our reader lost the payload"
+    );
 }
 
 /// **J6 — `OSC 52` clipboard write.** `MATRIX:323`: *"base64-decoded into a request"*.
@@ -7631,14 +10333,25 @@ fn j6_osc52_writes_decode_to_the_same_text_on_every_witness() {
         ("plain ascii", &b"\x1b]52;c;aGVsbG8=\x07"[..], Some("hello")),
         // ST-terminated as well as BEL-terminated: A8's two framings, on an OSC that carries
         // a payload rather than a colour.
-        ("ST-terminated", &b"\x1b]52;c;aGVsbG8=\x1b\\"[..], Some("hello")),
+        (
+            "ST-terminated",
+            &b"\x1b]52;c;aGVsbG8=\x1b\\"[..],
+            Some("hello"),
+        ),
         // UTF-8 through base64, which is where a byte-wise decoder and a char-wise one part.
-        ("utf-8 payload", &b"\x1b]52;c;0L/RgNC40LLQtdGC\x07"[..], Some("привет")),
+        (
+            "utf-8 payload",
+            &b"\x1b]52;c;0L/RgNC40LLQtdGC\x07"[..],
+            Some("привет"),
+        ),
         // The empty payload: a program clearing the selection.
         ("empty payload", &b"\x1b]52;c;\x07"[..], Some("")),
     ] {
         let seen = clipboard_writes(bytes);
-        println!("J6 {name}: mt {:?} · rio {:?} · wez {:?}", seen.mt, seen.rio, seen.wez);
+        println!(
+            "J6 {name}: mt {:?} · rio {:?} · wez {:?}",
+            seen.mt, seen.rio, seen.wez
+        );
         assert!(
             !seen.ours_alone(),
             "J6 {name}: both witnesses agree on a clipboard write that is not ours — {seen:?}"
@@ -7650,13 +10363,22 @@ fn j6_osc52_writes_decode_to_the_same_text_on_every_witness() {
     // `?`. Ours is `None`; the witnesses are free to answer it and this does not convict us —
     // J7 is `MT = NO` by decision, not by omission.
     let read = clipboard_writes(b"\x1b]52;c;?\x07");
-    println!("J6/J7 read request: mt {:?} · rio {:?} · wez {:?}", read.mt, read.rio, read.wez);
-    assert_eq!(read.mt, None, "J6: a `?` must never be decoded into a clipboard write");
+    println!(
+        "J6/J7 read request: mt {:?} · rio {:?} · wez {:?}",
+        read.mt, read.rio, read.wez
+    );
+    assert_eq!(
+        read.mt, None,
+        "J6: a `?` must never be decoded into a clipboard write"
+    );
 
     // Malformed base64 must be dropped, not half-decoded: a partial write would put arbitrary
     // bytes in the user's clipboard.
     let bad = clipboard_writes(b"\x1b]52;c;!!!!not base64!!!!\x07");
-    println!("J6 malformed: mt {:?} · rio {:?} · wez {:?}", bad.mt, bad.rio, bad.wez);
+    println!(
+        "J6 malformed: mt {:?} · rio {:?} · wez {:?}",
+        bad.mt, bad.rio, bad.wez
+    );
     assert_eq!(bad.mt, None, "J6: malformed base64 reached the clipboard");
 }
 
@@ -7736,7 +10458,12 @@ fn three_history_links(bytes: &[u8], uri_of: &str) -> Three<Vec<Vec<bool>>> {
             .collect()
     };
 
-    Three { mt, rio: rio_out, wez: wez_out, gh: None }
+    Three {
+        mt,
+        rio: rio_out,
+        wez: wez_out,
+        gh: None,
+    }
 }
 
 /// How many cells in a buffer reading carry the link — the plausibility number every link
@@ -7764,7 +10491,10 @@ fn control_the_history_link_readers_reach_a_line_that_left_the_viewport() {
              not reading history at all",
             rows.len()
         );
-        assert!(linked_cells(rows) > 0, "{who}'s reader found no linked cell anywhere");
+        assert!(
+            linked_cells(rows) > 0,
+            "{who}'s reader found no linked cell anywhere"
+        );
         // The absence half: the row below the link was never inside a run.
         assert!(
             rows.iter().any(|row| row.iter().all(|&b| !b)),
@@ -7826,15 +10556,25 @@ fn j4_a_hyperlink_survives_the_scroll_into_history_on_both_witnesses() {
         rows.iter()
             .enumerate()
             .flat_map(|(line, row)| {
-                row.iter().enumerate().filter(|&(_, &b)| b).map(move |(col, _)| (line, col))
+                row.iter()
+                    .enumerate()
+                    .filter(|&(_, &b)| b)
+                    .map(move |(col, _)| (line, col))
             })
             .collect()
     };
     let (mine, rio, wez) = (run(&seen.mt), run(&seen.rio), run(&seen.wez));
     println!("J4 run positions: mt {mine:?} · rio {rio:?} · wez {wez:?}");
     assert_eq!(mine, rio, "J4: our link run in history differs from rio's");
-    assert_eq!(mine, wez, "J4: our link run in history differs from wezterm's");
-    assert_eq!(mine, vec![(0, 0), (0, 1), (0, 2), (0, 3)], "J4: the run must be the four cells of `link` on the oldest line");
+    assert_eq!(
+        mine, wez,
+        "J4: our link run in history differs from wezterm's"
+    );
+    assert_eq!(
+        mine,
+        vec![(0, 0), (0, 1), (0, 2), (0, 3)],
+        "J4: the run must be the four cells of `link` on the oldest line"
+    );
 }
 
 /// **J13 — `OSC 7784`, the line-editor buffer. MetalTerm's own extension, and the evidence
@@ -7868,13 +10608,23 @@ fn j13_osc_7784_is_inert_on_every_other_engine_and_round_trips_on_ours() {
         seen.unanimous(),
         "J13: a private OSC must be consumed by every engine and paint nothing — {seen:?}"
     );
-    assert_eq!(seen.mt[0], "beforeafter", "J13: the OSC must not displace the text around it");
+    assert_eq!(
+        seen.mt[0], "beforeafter",
+        "J13: the OSC must not displace the text around it"
+    );
 
     // The ST-terminated spelling too: a private OSC that is only consumed under one
     // terminator would still corrupt a screen under the other.
-    let st = four_rows(b"before\x1b]7784;buf;5;cargo build\x1b\\after", SWEEP_COLS, SWEEP_ROWS);
+    let st = four_rows(
+        b"before\x1b]7784;buf;5;cargo build\x1b\\after",
+        SWEEP_COLS,
+        SWEEP_ROWS,
+    );
     st.report("J13 OSC 7784, ST-terminated");
-    assert!(st.unanimous(), "J13: ST-terminated 7784 must be consumed everywhere — {st:?}");
+    assert!(
+        st.unanimous(),
+        "J13: ST-terminated 7784 must be consumed everywhere — {st:?}"
+    );
 
     // The control the pair needs: `four_rows` must be able to see this payload if it *were*
     // painted, or "consumed by everyone" would be unfalsifiable here.
@@ -7888,16 +10638,29 @@ fn j13_osc_7784_is_inert_on_every_other_engine_and_round_trips_on_ours() {
     // 2. The contract, inside `mt-core`. A self-witness, and labelled as one.
     let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
     t.advance(b"\x1b]7784;buf;5;cargo build\x07", 0);
-    let line = t.edit_line().expect("J13: the report must reach the consumer");
+    let line = t
+        .edit_line()
+        .expect("J13: the report must reach the consumer");
     assert_eq!(line.text(), "cargo build", "J13: the buffer text");
-    assert_eq!(line.cursor(), 5, "J13: the cursor offset the shell reported");
+    assert_eq!(
+        line.cursor(),
+        5,
+        "J13: the cursor offset the shell reported"
+    );
     let after_report = t.edit_line_revision();
-    assert_ne!(after_report, 0, "J13: the revision must move, or no redraw is gated on it");
+    assert_ne!(
+        after_report, 0,
+        "J13: the revision must move, or no redraw is gated on it"
+    );
 
     // `off` retires the report, so the dock stops owning input.
     t.advance(b"\x1b]7784;off\x07", 0);
     assert!(t.edit_line().is_none(), "J13: `off` must retire the buffer");
-    assert_ne!(after_report, t.edit_line_revision(), "J13: retiring must move the revision");
+    assert_ne!(
+        after_report,
+        t.edit_line_revision(),
+        "J13: retiring must move the revision"
+    );
 
     // A sub-command that is neither `buf` nor `off` is ignored rather than half-applied: a
     // future spelling must not empty the dock on a terminal that predates it.
@@ -7915,7 +10678,10 @@ fn j13_osc_7784_is_inert_on_every_other_engine_and_round_trips_on_ours() {
     let mut t = Term::new(SWEEP_COLS, SWEEP_ROWS);
     t.advance(b"\x1b]7784;buf;5;cargo build\x07", 0);
     t.advance(b"\x1b]133;A\x07", 0);
-    assert!(t.edit_line().is_none(), "J13: a new prompt must forget the previous buffer");
+    assert!(
+        t.edit_line().is_none(),
+        "J13: a new prompt must forget the previous buffer"
+    );
 }
 
 /// What wezterm puts on the wire for a paste, with bracketed paste already set or not.
@@ -7930,7 +10696,10 @@ fn wez_paste(modes: &[u8], text: &str) -> Vec<u8> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
         {
-            let buf = replies.0.lock().expect("the writer thread is the only other holder");
+            let buf = replies
+                .0
+                .lock()
+                .expect("the writer thread is the only other holder");
             if buf.len() > mark {
                 return buf[mark..].to_vec();
             }
@@ -7967,10 +10736,16 @@ fn control_the_paste_encoders_bracket_and_do_not_bracket() {
     let plain = wez_paste(b"", "hi");
     let wrapped = wez_paste(b"\x1b[?2004h", "hi");
     assert_eq!(plain, b"hi", "wezterm's paste encoder is not wired");
-    assert_eq!(wrapped, b"\x1b[200~hi\x1b[201~", "wezterm did not bracket under `?2004h`");
+    assert_eq!(
+        wrapped, b"\x1b[200~hi\x1b[201~",
+        "wezterm did not bracket under `?2004h`"
+    );
 
     if let (Some(a), Some(b)) = (gh_paste("hi", false), gh_paste("hi", true)) {
-        assert_eq!(a, b"hi", "ghostty's paste encoder produced nothing recognisable");
+        assert_eq!(
+            a, b"hi",
+            "ghostty's paste encoder produced nothing recognisable"
+        );
         assert_ne!(a, b, "ghostty's paste encoder ignores the `bracketed` flag");
     }
 }
@@ -8018,7 +10793,11 @@ fn h4_both_input_lineages_deliver_a_bracketed_paste_payload_literally() {
     for (name, text) in [("bare LF", "one\ntwo"), ("CRLF", "one\r\ntwo")] {
         let wez = wez_paste(b"\x1b[?2004h", text);
         let gh = gh_paste(text, true);
-        println!("H4 bracketed paste, {name}: wez {} · gh {:?}", show(&wez), gh.as_deref().map(show));
+        println!(
+            "H4 bracketed paste, {name}: wez {} · gh {:?}",
+            show(&wez),
+            gh.as_deref().map(show)
+        );
 
         // Both witnesses keep the payload's own line endings inside the brackets.
         assert!(
@@ -8031,7 +10810,10 @@ fn h4_both_input_lineages_deliver_a_bracketed_paste_payload_literally() {
                 gh.contains(&b'\n'),
                 "H4 {name}: ghostty has started rewriting a bracketed payload's newlines"
             );
-            assert_eq!(wez, gh, "H4 {name}: the two input lineages must agree byte for byte");
+            assert_eq!(
+                wez, gh,
+                "H4 {name}: the two input lineages must agree byte for byte"
+            );
         }
     }
 
@@ -8042,7 +10824,11 @@ fn h4_both_input_lineages_deliver_a_bracketed_paste_payload_literally() {
     // re-derive it.
     let wez = wez_paste(b"\x1b[?2004h", "a\x1b[201~b");
     let gh = gh_paste("a\x1b[201~b", true);
-    println!("H4 embedded end-marker: wez {} · gh {:?}", show(&wez), gh.as_deref().map(show));
+    println!(
+        "H4 embedded end-marker: wez {} · gh {:?}",
+        show(&wez),
+        gh.as_deref().map(show)
+    );
     if let Some(gh) = gh {
         assert_ne!(
             wez, gh,
@@ -8373,23 +11159,46 @@ fn control_the_reader_registry_reaches_all_four_of_its_states() {
     // `Is` — three engines answer the mark axis. Established by `b3_…` and `b4_…`.
     let marks = panel_rows("e\u{300}\u{301}\u{302}\u{303}X".as_bytes(), true);
     marks.report("control: the mark axis, ghostty declared blind");
-    assert!(matches!(marks.rio, Seen::Is(_)), "rio stopped answering the mark axis");
-    assert!(matches!(marks.wez, Seen::Is(_)), "wezterm stopped answering the mark axis");
-    assert!(matches!(marks.qw, Seen::Is(_)), "qwertty stopped answering the mark axis");
+    assert!(
+        matches!(marks.rio, Seen::Is(_)),
+        "rio stopped answering the mark axis"
+    );
+    assert!(
+        matches!(marks.wez, Seen::Is(_)),
+        "wezterm stopped answering the mark axis"
+    );
+    assert!(
+        matches!(marks.qw, Seen::Is(_)),
+        "qwertty stopped answering the mark axis"
+    );
 
     // `Blind` with the feature, `Absent` without — and the container must not confuse them.
     // Cause: `control_the_ghostty_row_reader_cannot_see_a_combining_mark`.
     #[cfg(feature = "ghostty")]
-    assert_eq!(marks.gh, Seen::Blind, "the mark axis must declare libghostty's row reader blind");
+    assert_eq!(
+        marks.gh,
+        Seen::Blind,
+        "the mark axis must declare libghostty's row reader blind"
+    );
     #[cfg(not(feature = "ghostty"))]
-    assert_eq!(marks.gh, Seen::Absent, "without the feature there is no ghostty reader at all");
+    assert_eq!(
+        marks.gh,
+        Seen::Absent,
+        "without the feature there is no ghostty reader at all"
+    );
 
     // `Absent` — rio has no `?2026` bit in its mode word at all. Cause:
     // `control_the_mode_bit_reader_says_unmodelled_only_where_the_engine_says_so`.
-    let (sync_h, sync_l) =
-        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    let (sync_h, sync_l) = pinned_pair(
+        panel_of_mode(&M_SYNC, b"\x1b[?2026h"),
+        panel_of_mode(&M_SYNC, b"\x1b[?2026l"),
+    );
     sync_h.report("control: ?2026 after h, after the pin pass");
-    assert_eq!(sync_h.rio, Seen::Absent, "rio has grown a ?2026 bit — this control's premise moved");
+    assert_eq!(
+        sync_h.rio,
+        Seen::Absent,
+        "rio has grown a ?2026 bit — this control's premise moved"
+    );
 
     // `Pinned` — wezterm answers `?2026` from a hard-coded `false`, so its reply does not move
     // between `h` and `l`. **Measured here by this container's own pin pass**, not inherited
@@ -8400,12 +11209,24 @@ fn control_the_reader_registry_reaches_all_four_of_its_states() {
         "wezterm's ?2026 answer moved between h and l — it used to be a constant, and if it is \
          one no longer this control and `R4d`'s `Bit::Pinned` both need re-grading"
     );
-    assert_eq!(sync_l.wez, Seen::Pinned, "the pin must mark both readings, not only the first");
+    assert_eq!(
+        sync_l.wez,
+        Seen::Pinned,
+        "the pin must mark both readings, not only the first"
+    );
 
     // And our own slot is *not* pinned on the same axis, or "pinned" would just mean "this
     // probe does not move anything" and the detector would convict every row it touched.
-    assert_eq!(sync_h.mt, Seen::Is(true), "our ?2026 bit does not follow `h`");
-    assert_eq!(sync_l.mt, Seen::Is(false), "our ?2026 bit does not follow `l`");
+    assert_eq!(
+        sync_h.mt,
+        Seen::Is(true),
+        "our ?2026 bit does not follow `h`"
+    );
+    assert_eq!(
+        sync_l.mt,
+        Seen::Is(false),
+        "our ?2026 bit does not follow `l`"
+    );
     sync_h.assert_our_reader_is_not_stuck("control ?2026");
 }
 
@@ -8435,8 +11256,10 @@ fn control_the_registry_guard_is_loud_below_two_lineages_and_quiet_above() {
 
     // Loud: `?2026` after the pin pass. rio has no such bit, wezterm's answer is a constant,
     // and the ghostty family is all that is left — one lineage, no verdict.
-    let (sync_h, _) =
-        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    let (sync_h, _) = pinned_pair(
+        panel_of_mode(&M_SYNC, b"\x1b[?2026h"),
+        panel_of_mode(&M_SYNC, b"\x1b[?2026l"),
+    );
     assert_eq!(
         sync_h.live_lineages(Surface::Text),
         1,
@@ -8449,7 +11272,11 @@ fn control_the_registry_guard_is_loud_below_two_lineages_and_quiet_above() {
         "with one witnessing lineage the rule must decline, not return a quiet `false` — a \
          quiet `false` reads as an acquittal and is `R4b-05`'s failure exactly"
     );
-    assert_eq!(sync_h.unanimous(Surface::Text), None, "unanimity must decline for the same reason");
+    assert_eq!(
+        sync_h.unanimous(Surface::Text),
+        None,
+        "unanimity must decline for the same reason"
+    );
 }
 
 /// The other half of the same control: the guard **panics** rather than passing. Asserting
@@ -8458,8 +11285,10 @@ fn control_the_registry_guard_is_loud_below_two_lineages_and_quiet_above() {
 #[test]
 #[should_panic(expected = "only 1 witnessing lineage(s)")]
 fn control_the_registry_guard_actually_stops_a_caller_that_does_not_check() {
-    let (sync_h, _) =
-        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    let (sync_h, _) = pinned_pair(
+        panel_of_mode(&M_SYNC, b"\x1b[?2026h"),
+        panel_of_mode(&M_SYNC, b"\x1b[?2026l"),
+    );
     sync_h.assert_a_verdict_is_possible(Surface::Text, "control ?2026");
 }
 
@@ -8473,19 +11302,35 @@ fn control_the_registry_guard_actually_stops_a_caller_that_does_not_check() {
 #[test]
 fn control_the_subject_side_pin_fires_on_a_stuck_reader_and_not_on_a_live_one() {
     let live = panel_of_mode(&M_PASTE, b"\x1b[?2004h");
-    let (live_h, _) =
-        pinned_pair(panel_of_mode(&M_PASTE, b"\x1b[?2004h"), panel_of_mode(&M_PASTE, b"\x1b[?2004l"));
+    let (live_h, _) = pinned_pair(
+        panel_of_mode(&M_PASTE, b"\x1b[?2004h"),
+        panel_of_mode(&M_PASTE, b"\x1b[?2004l"),
+    );
     assert_eq!(live.mt, Seen::Is(true), "our ?2004 bit does not follow `h`");
-    assert_eq!(live_h.mt, Seen::Is(true), "a working setter must survive the pin pass unmarked");
+    assert_eq!(
+        live_h.mt,
+        Seen::Is(true),
+        "a working setter must survive the pin pass unmarked"
+    );
     live_h.assert_our_reader_is_not_stuck("control ?2004 live");
 
     // The same axis with our own answer frozen — what a dead setter looks like from here.
     let frozen = pinned_pair(
-        Panel { mt: Seen::Is(false), ..panel_of_mode(&M_PASTE, b"\x1b[?2004h") },
-        Panel { mt: Seen::Is(false), ..panel_of_mode(&M_PASTE, b"\x1b[?2004l") },
+        Panel {
+            mt: Seen::Is(false),
+            ..panel_of_mode(&M_PASTE, b"\x1b[?2004h")
+        },
+        Panel {
+            mt: Seen::Is(false),
+            ..panel_of_mode(&M_PASTE, b"\x1b[?2004l")
+        },
     )
     .0;
-    assert_eq!(frozen.mt, Seen::Pinned, "the pin pass did not mark a frozen subject reader");
+    assert_eq!(
+        frozen.mt,
+        Seen::Pinned,
+        "the pin pass did not mark a frozen subject reader"
+    );
     assert_eq!(
         frozen.ours_alone(Surface::Text),
         None,
@@ -8501,8 +11346,10 @@ fn control_the_subject_side_pin_fires_on_a_stuck_reader_and_not_on_a_live_one() 
 #[test]
 fn the_general_registry_agrees_with_the_narrow_one_on_the_axis_it_was_built_for() {
     let narrow = mode_axis(&M_SYNC);
-    let (general, _) =
-        pinned_pair(panel_of_mode(&M_SYNC, b"\x1b[?2026h"), panel_of_mode(&M_SYNC, b"\x1b[?2026l"));
+    let (general, _) = pinned_pair(
+        panel_of_mode(&M_SYNC, b"\x1b[?2026h"),
+        panel_of_mode(&M_SYNC, b"\x1b[?2026l"),
+    );
     assert_eq!(
         narrow.after_h.modelling_lineages(),
         general.live_lineages(Surface::Text),
@@ -8516,8 +11363,16 @@ fn the_general_registry_agrees_with_the_narrow_one_on_the_axis_it_was_built_for(
         "the two consensus rules disagree on the axis the narrow one was built for"
     );
     // And the pin agrees about *who* is pinned, which is the half a lineage count would hide.
-    assert_eq!(narrow.after_h.wez, Bit::Pinned, "the narrow rule stopped pinning wezterm's ?2026");
-    assert_eq!(general.wez, Seen::Pinned, "the general rule stopped pinning wezterm's ?2026");
+    assert_eq!(
+        narrow.after_h.wez,
+        Bit::Pinned,
+        "the narrow rule stopped pinning wezterm's ?2026"
+    );
+    assert_eq!(
+        general.wez,
+        Seen::Pinned,
+        "the general rule stopped pinning wezterm's ?2026"
+    );
 }
 
 /// **`Blind` is a declaration; `Pinned` is a measurement — and on the one axis where both are
@@ -8542,7 +11397,12 @@ fn the_registrys_blind_declaration_agrees_with_the_measured_pin() {
     );
     // The readers that are not blind all moved, or "pinned" would mean "this probe does not
     // distinguish anything" rather than "this reader cannot see the axis".
-    for (who, slot) in [("mt", &one.mt), ("rio", &one.rio), ("wez", &one.wez), ("qw", &one.qw)] {
+    for (who, slot) in [
+        ("mt", &one.mt),
+        ("rio", &one.rio),
+        ("wez", &one.wez),
+        ("qw", &one.qw),
+    ] {
         assert!(
             matches!(slot, Seen::Is(_)),
             "{who} did not distinguish two different combining marks — the probe, not the reader"
@@ -8604,7 +11464,11 @@ fn our_history_text_of(term: &Term, cols: u16) -> Vec<Vec<String>> {
         for col in 0..cols {
             let mut text = String::new();
             line.write_text(col, col + 1, &mut text);
-            row.push(if text.is_empty() { " ".to_string() } else { text });
+            row.push(if text.is_empty() {
+                " ".to_string()
+            } else {
+                text
+            });
         }
         out.push(row);
     }
@@ -8638,8 +11502,10 @@ fn three_history_text(bytes: &[u8]) -> Three<Vec<Vec<String>>> {
 /// Twelve lines on six rows, as `LADDER`, with line 2 replaced by the payload under test —
 /// so the marked line is the second oldest thing in history on every engine.
 fn mark_ladder(second_line: &str) -> Vec<u8> {
-    format!("L01\r\n{second_line}\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\nL09\r\nL10\r\nL11\r\nL12")
-        .into_bytes()
+    format!(
+        "L01\r\n{second_line}\r\nL03\r\nL04\r\nL05\r\nL06\r\nL07\r\nL08\r\nL09\r\nL10\r\nL11\r\nL12"
+    )
+    .into_bytes()
 }
 
 /// **The resize path had no witness reading at all until `R3g`** — `r3e01_…` above measures
@@ -8664,19 +11530,32 @@ fn r3g_a_marked_trailing_space_survives_a_resize_into_scrollback() {
 
     let mut rio = rio_term(SWEEP_COLS, SWEEP_ROWS);
     Processor::default().advance(&mut rio, bytes);
-    rio.resize(Size { cols: SWEEP_COLS as usize, rows: 2 });
+    rio.resize(Size {
+        cols: SWEEP_COLS as usize,
+        rows: 2,
+    });
 
     let mut wez = wez_term_raw(SWEEP_COLS, SWEEP_ROWS, Box::new(Vec::new()));
     wez.advance_bytes(bytes);
-    wez.resize(TerminalSize { rows: 2, cols: SWEEP_COLS as usize, pixel_width: 0, pixel_height: 0, dpi: 0 });
+    wez.resize(TerminalSize {
+        rows: 2,
+        cols: SWEEP_COLS as usize,
+        pixel_width: 0,
+        pixel_height: 0,
+        dpi: 0,
+    });
 
     let row = |rows: &Vec<Vec<String>>| {
-        rows.get(1).map(|r| r.concat().trim_end().to_string()).unwrap_or_default()
+        rows.get(1)
+            .map(|r| r.concat().trim_end().to_string())
+            .unwrap_or_default()
     };
     let mt = row(&our_history_text_of(&mine, SWEEP_COLS));
     let rio = row(&rio_history_of(&rio, SWEEP_COLS));
     let wez = row(&wez_history_of(&mut wez, SWEEP_COLS));
-    println!("R3g marked trailing space through a resize: mt {mt:?} · rio {rio:?} · wez {wez:?} · gh None");
+    println!(
+        "R3g marked trailing space through a resize: mt {mt:?} · rio {rio:?} · wez {wez:?} · gh None"
+    );
 
     assert_eq!(
         rio, wez,
@@ -8728,7 +11607,9 @@ fn control_the_history_readers_can_see_a_combining_mark_and_its_absence() {
     let marked = three_history_text(&mark_ladder("e\u{301}X"));
     let plain = three_history_text(&mark_ladder("eX"));
     let row = |rows: &Vec<Vec<String>>| {
-        rows.get(1).map(|r| r.concat().trim_end().to_string()).unwrap_or_default()
+        rows.get(1)
+            .map(|r| r.concat().trim_end().to_string())
+            .unwrap_or_default()
     };
     for (name, m, p) in [
         ("mt", row(&marked.mt), row(&plain.mt)),
@@ -8777,10 +11658,14 @@ fn control_the_history_readers_can_see_a_combining_mark_and_its_absence() {
 fn r3e01_a_marked_trailing_space_survives_into_scrollback() {
     let three = three_history_text(&mark_ladder("X \u{301}"));
     let row = |rows: &Vec<Vec<String>>| {
-        rows.get(1).map(|r| r.concat().trim_end().to_string()).unwrap_or_default()
+        rows.get(1)
+            .map(|r| r.concat().trim_end().to_string())
+            .unwrap_or_default()
     };
     let (mt, rio, wez) = (row(&three.mt), row(&three.rio), row(&three.wez));
-    println!("R3e-01 marked trailing space in history: mt {mt:?} · rio {rio:?} · wez {wez:?} · gh None");
+    println!(
+        "R3e-01 marked trailing space in history: mt {mt:?} · rio {rio:?} · wez {wez:?} · gh None"
+    );
     assert_eq!(
         rio, wez,
         "the two witnesses no longer agree about a marked trailing space in scrollback — this \
@@ -8824,7 +11709,9 @@ type RoundTrip = Vec<(String, Vec<Ink>)>;
 /// The row carrying the payload, located by its `X` rather than by index — the number of
 /// lines an engine restores on the way back up is exactly what this harness must not assume.
 fn r3h_payload_row(grid: &RoundTrip) -> Option<(usize, &(String, Vec<Ink>))> {
-    grid.iter().enumerate().find(|(_, (text, _))| text.starts_with('X'))
+    grid.iter()
+        .enumerate()
+        .find(|(_, (text, _))| text.starts_with('X'))
 }
 
 /// Overline and the six shared axes together. Overline is read here rather than through the
@@ -8849,12 +11736,15 @@ fn r3h_ours(bytes: &[u8], round_trip: bool) -> RoundTrip {
     (0..SWEEP_ROWS)
         .map(|row| {
             (
-                (0..SWEEP_COLS).map(|col| ours(&t, col, row)).collect::<String>(),
+                (0..SWEEP_COLS)
+                    .map(|col| ours(&t, col, row))
+                    .collect::<String>(),
                 (0..SWEEP_COLS)
                     .map(|col| Ink {
                         attrs: our_attrs(&t, col, row),
                         overline: Some(
-                            t.cell(col, row).is_some_and(|c| c.flags & flags::OVERLINE != 0),
+                            t.cell(col, row)
+                                .is_some_and(|c| c.flags & flags::OVERLINE != 0),
                         ),
                     })
                     .collect(),
@@ -8867,8 +11757,14 @@ fn r3h_rio(bytes: &[u8], round_trip: bool) -> RoundTrip {
     let mut t = rio_term(SWEEP_COLS, SWEEP_ROWS);
     Processor::default().advance(&mut t, bytes);
     if round_trip {
-        t.resize(Size { cols: SWEEP_COLS as usize, rows: 2 });
-        t.resize(Size { cols: SWEEP_COLS as usize, rows: SWEEP_ROWS as usize });
+        t.resize(Size {
+            cols: SWEEP_COLS as usize,
+            rows: 2,
+        });
+        t.resize(Size {
+            cols: SWEEP_COLS as usize,
+            rows: SWEEP_ROWS as usize,
+        });
     }
     (0..SWEEP_ROWS)
         .map(|row| {
@@ -8943,7 +11839,8 @@ fn probe_r3h_ink_on_a_trailing_space_through_a_rewrap() {
             u8::from(ink.attrs.strike),
             u8::from(ink.attrs.italic),
             u8::from(ink.attrs.hidden),
-            ink.overline.map_or("?".to_string(), |v| u8::from(v).to_string()),
+            ink.overline
+                .map_or("?".to_string(), |v| u8::from(v).to_string()),
         )
     };
     for (name, payload) in [
@@ -8965,7 +11862,9 @@ fn probe_r3h_ink_on_a_trailing_space_through_a_rewrap() {
             let before = read(false);
             let after = read(true);
             let col1 = |g: &RoundTrip| {
-                r3h_payload_row(g).map(|(_, (_, ink))| axis(&ink[1])).unwrap_or("GONE".into())
+                r3h_payload_row(g)
+                    .map(|(_, (_, ink))| axis(&ink[1]))
+                    .unwrap_or("GONE".into())
             };
             println!(
                 "{name} · {engine}: col1 before {} → after {}   (row {:?})",
@@ -9020,7 +11919,9 @@ fn control_the_round_trip_readers_see_ink_and_its_absence() {
              yes: {ink:?}"
         );
     }
-    println!("control R3h round trip: mid-line underline kept by all three, bare line clean on all three");
+    println!(
+        "control R3h round trip: mid-line underline kept by all three, bare line clean on all three"
+    );
 }
 
 /// **`R3g-01` — ink on a trailing space survives a resize, as it already survived a scroll.**
@@ -9076,7 +11977,10 @@ fn r3h_ink_on_a_trailing_space_survives_a_resize_into_scrollback() {
         (true, true),
         "the two witnesses no longer agree about a struck trailing space: rio {rio:?} wez {wez:?}"
     );
-    assert!(mt.attrs.strike, "the rewrap dropped the struck trailing space — `R3g-01`: {mt:?}");
+    assert!(
+        mt.attrs.strike,
+        "the rewrap dropped the struck trailing space — `R3g-01`: {mt:?}"
+    );
 
     let (mt, _, wez) = r3h_col1("\x1b[53mX \x1b[m", true);
     assert_eq!(
@@ -9107,7 +12011,9 @@ fn r3h_ink_on_a_trailing_space_survives_a_resize_into_scrollback() {
     // directions and would witness nothing (METHOD §5). Our half of the italic decision is
     // read in `mt-core` instead, at `reflow::tests::the_rewraps_extent_counts_ink_on_a_blank_
     // and_not_the_cursor`, where the predicate is isolated from everything downstream of it.
-    println!("R3h ink on a trailing space through a resize: mt/rio/wez agree on underline and strike, mt/wez on overline, and italic stays ours-alone by decision");
+    println!(
+        "R3h ink on a trailing space through a resize: mt/rio/wez agree on underline and strike, mt/wez on overline, and italic stays ours-alone by decision"
+    );
 }
 
 // ============================== G6 — SGR 58/59, the underline colour ===
@@ -9237,7 +12143,12 @@ fn four_ul_colours(bytes: &[u8]) -> [UlColour; 4] {
         .first()
         .map_or(UlColour::None, |cell| qw_ul_colour(&cell.style));
 
-    [our_ul_colour(&mt, 0, 0), rio_ul_colour(&rio, 0, 0), wez_answer, qw_answer]
+    [
+        our_ul_colour(&mt, 0, 0),
+        rio_ul_colour(&rio, 0, 0),
+        wez_answer,
+        qw_answer,
+    ]
 }
 
 /// **The positive control, and it is the one METHOD §6 asks for by name: the readers must be
@@ -9269,7 +12180,11 @@ fn control_the_underline_colour_readers_can_see_both_on_and_off() {
     // fail: an underline with no 58 must read `None` everywhere, not "the foreground".
     let plain = four_ul_colours(b"\x1b[4mx");
     println!("G6 control, plain underline: {plain:?}");
-    assert_eq!(plain, [UlColour::None; 4], "an SGR 4 with no 58 is not a colour");
+    assert_eq!(
+        plain,
+        [UlColour::None; 4],
+        "an SGR 4 with no 58 is not a colour"
+    );
 }
 
 /// **G6's verdict: `SGR 58/59` agree with three lineages over every spelling they share.**
@@ -9286,18 +12201,40 @@ fn control_the_underline_colour_readers_can_see_both_on_and_off() {
 #[test]
 fn g6_sgr_58_and_59_agree_with_three_lineages() {
     for (name, bytes, want) in [
-        ("58;2 semicolon", &b"\x1b[4;58;2;255;0;0mx"[..], UlColour::Rgb(255, 0, 0)),
-        ("58:2:: colon, empty colour space", &b"\x1b[4;58:2::0:255:0mx"[..], UlColour::Rgb(0, 255, 0)),
-        ("58:2: colon, no colour space", &b"\x1b[4;58:2:0:0:255mx"[..], UlColour::Rgb(0, 0, 255)),
-        ("59 resets", &b"\x1b[4;58;2;255;0;0m\x1b[59mx"[..], UlColour::None),
-        ("SGR 0 resets", &b"\x1b[4;58;2;255;0;0m\x1b[0m\x1b[4mx"[..], UlColour::None),
+        (
+            "58;2 semicolon",
+            &b"\x1b[4;58;2;255;0;0mx"[..],
+            UlColour::Rgb(255, 0, 0),
+        ),
+        (
+            "58:2:: colon, empty colour space",
+            &b"\x1b[4;58:2::0:255:0mx"[..],
+            UlColour::Rgb(0, 255, 0),
+        ),
+        (
+            "58:2: colon, no colour space",
+            &b"\x1b[4;58:2:0:0:255mx"[..],
+            UlColour::Rgb(0, 0, 255),
+        ),
+        (
+            "59 resets",
+            &b"\x1b[4;58;2;255;0;0m\x1b[59mx"[..],
+            UlColour::None,
+        ),
+        (
+            "SGR 0 resets",
+            &b"\x1b[4;58;2;255;0;0m\x1b[0m\x1b[4mx"[..],
+            UlColour::None,
+        ),
         ("no 58 at all", &b"\x1b[4mx"[..], UlColour::None),
     ] {
         let four = four_ul_colours(bytes);
-        println!("G6 {name}: mt {:?} rio {:?} wez {:?} qw {:?}", four[0], four[1], four[2], four[3]);
+        println!(
+            "G6 {name}: mt {:?} rio {:?} wez {:?} qw {:?}",
+            four[0], four[1], four[2], four[3]
+        );
         assert_eq!(
-            four,
-            [want; 4],
+            four, [want; 4],
             "G6 {name}: the four engines do not agree, or do not agree on {want:?}"
         );
     }
@@ -9325,11 +12262,19 @@ fn ours_resolve_the_indexed_form_and_that_is_the_axis_we_are_blind_on() {
     );
     // Presence, which every engine can answer.
     for (n, engine) in ["mt", "rio", "wez", "qw"].iter().enumerate() {
-        assert_ne!(four[n], UlColour::None, "{engine} lost an indexed underline colour");
+        assert_ne!(
+            four[n],
+            UlColour::None,
+            "{engine} lost an indexed underline colour"
+        );
     }
     // The three witnesses keep the index itself.
     for (n, engine) in [(1, "rio"), (2, "wez"), (3, "qw")] {
-        assert_eq!(four[n], UlColour::Indexed(1), "{engine} stopped keeping the index");
+        assert_eq!(
+            four[n],
+            UlColour::Indexed(1),
+            "{engine} stopped keeping the index"
+        );
     }
     // And ours is the resolved colour — the *same* one `\e[38;5;1m` resolves to, which is the
     // property that actually matters and the one a program can see. Read off our own palette
@@ -9349,7 +12294,11 @@ fn ours_resolve_the_indexed_form_and_that_is_the_axis_we_are_blind_on() {
     // After 59 the presence agreement holds in the other direction, which is what stops this
     // test passing on a reader stuck at "there is something there".
     let cleared = four_ul_colours(b"\x1b[4;58;5;1m\x1b[59mx");
-    assert_eq!(cleared, [UlColour::None; 4], "59 must clear the indexed form on every engine");
+    assert_eq!(
+        cleared,
+        [UlColour::None; 4],
+        "59 must clear the indexed form on every engine"
+    );
 }
 
 /// **The second axis we are narrower on, and it is a *read* mask rather than a storage gap.**
@@ -9377,7 +12326,11 @@ fn a_colour_with_no_underline_is_stored_and_not_reported() {
         "G6 58 with no 4: mt {:?} rio {:?} wez {:?} qw {:?}",
         bare[0], bare[1], bare[2], bare[3]
     );
-    assert_eq!(bare[0], UlColour::None, "our reader stopped masking the colour");
+    assert_eq!(
+        bare[0],
+        UlColour::None,
+        "our reader stopped masking the colour"
+    );
     assert_eq!(
         &bare[1..],
         &[UlColour::Rgb(255, 0, 0); 3],
@@ -9468,7 +12421,6 @@ fn a_scroll_exposed_row_keeps_the_underline_and_drops_its_colour_as_qwertty_does
     );
 }
 
-
 // ================================================ J8 — OSC colour resets (R7-02e) ===
 // `MATRIX:325` grades J8 `NO`/`MISSING`: *"`reset_color` in R and A; `ResetColors`/
 // `ResetDynamicColor` in W. RIS does restore the palette, but the OSC spellings are
@@ -9497,20 +12449,46 @@ fn reset_probe(prefix: &[u8], query: &[u8]) -> Three<Vec<u8>> {
 fn control_the_osc_colour_readback_can_see_a_set() {
     let mut rio_blind = Vec::new();
     for (name, set, query) in [
-        ("palette index 1", &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..], &b"\x1b]4;1;?\x1b\\"[..]),
-        ("default foreground", &b"\x1b]10;rgb:ff/00/00\x1b\\"[..], &b"\x1b]10;?\x1b\\"[..]),
-        ("default background", &b"\x1b]11;rgb:ff/00/00\x1b\\"[..], &b"\x1b]11;?\x1b\\"[..]),
-        ("cursor colour", &b"\x1b]12;rgb:ff/00/00\x1b\\"[..], &b"\x1b]12;?\x1b\\"[..]),
+        (
+            "palette index 1",
+            &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]4;1;?\x1b\\"[..],
+        ),
+        (
+            "default foreground",
+            &b"\x1b]10;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]10;?\x1b\\"[..],
+        ),
+        (
+            "default background",
+            &b"\x1b]11;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]11;?\x1b\\"[..],
+        ),
+        (
+            "cursor colour",
+            &b"\x1b]12;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]12;?\x1b\\"[..],
+        ),
     ] {
         let base = reset_probe(b"", query);
         let after = reset_probe(set, query);
         println!(
             "J8 control {name:>20}: mt {:?} -> {:?} | rio {:?} -> {:?} | wez {:?} -> {:?}",
-            show(&base.mt), show(&after.mt), show(&base.rio), show(&after.rio),
-            show(&base.wez), show(&after.wez)
+            show(&base.mt),
+            show(&after.mt),
+            show(&base.rio),
+            show(&after.rio),
+            show(&base.wez),
+            show(&after.wez)
         );
-        assert_ne!(base.mt, after.mt, "{name}: our own readback cannot see a set — it is measuring nothing");
-        assert_ne!(base.wez, after.wez, "{name}: wezterm's readback cannot see a set — the witness is blind");
+        assert_ne!(
+            base.mt, after.mt,
+            "{name}: our own readback cannot see a set — it is measuring nothing"
+        );
+        assert_ne!(
+            base.wez, after.wez,
+            "{name}: wezterm's readback cannot see a set — the witness is blind"
+        );
         if base.rio == after.rio {
             rio_blind.push(name);
         }
@@ -9519,7 +12497,12 @@ fn control_the_osc_colour_readback_can_see_a_set() {
     // ever starts reflecting a set here, this list shrinks and the row gains a second witness.
     assert_eq!(
         rio_blind,
-        ["palette index 1", "default foreground", "default background", "cursor colour"],
+        [
+            "palette index 1",
+            "default foreground",
+            "default background",
+            "cursor colour"
+        ],
         "rio's OSC-colour readback moved on an axis it used to answer a constant on — \
          re-take J8's differential, it now has two witnesses"
     );
@@ -9531,11 +12514,36 @@ fn control_the_osc_colour_readback_can_see_a_set() {
 #[test]
 fn j8_osc_colour_resets_return_each_engine_to_its_own_default() {
     for (name, set, reset, query) in [
-        ("104 bare", &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..], &b"\x1b]104\x1b\\"[..], &b"\x1b]4;1;?\x1b\\"[..]),
-        ("104;1", &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..], &b"\x1b]104;1\x1b\\"[..], &b"\x1b]4;1;?\x1b\\"[..]),
-        ("110", &b"\x1b]10;rgb:ff/00/00\x1b\\"[..], &b"\x1b]110\x1b\\"[..], &b"\x1b]10;?\x1b\\"[..]),
-        ("111", &b"\x1b]11;rgb:ff/00/00\x1b\\"[..], &b"\x1b]111\x1b\\"[..], &b"\x1b]11;?\x1b\\"[..]),
-        ("112", &b"\x1b]12;rgb:ff/00/00\x1b\\"[..], &b"\x1b]112\x1b\\"[..], &b"\x1b]12;?\x1b\\"[..]),
+        (
+            "104 bare",
+            &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]104\x1b\\"[..],
+            &b"\x1b]4;1;?\x1b\\"[..],
+        ),
+        (
+            "104;1",
+            &b"\x1b]4;1;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]104;1\x1b\\"[..],
+            &b"\x1b]4;1;?\x1b\\"[..],
+        ),
+        (
+            "110",
+            &b"\x1b]10;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]110\x1b\\"[..],
+            &b"\x1b]10;?\x1b\\"[..],
+        ),
+        (
+            "111",
+            &b"\x1b]11;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]111\x1b\\"[..],
+            &b"\x1b]11;?\x1b\\"[..],
+        ),
+        (
+            "112",
+            &b"\x1b]12;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]112\x1b\\"[..],
+            &b"\x1b]12;?\x1b\\"[..],
+        ),
     ] {
         let baseline = reset_probe(b"", query);
         let mut prefix = set.to_vec();
@@ -9543,22 +12551,48 @@ fn j8_osc_colour_resets_return_each_engine_to_its_own_default() {
         let after = reset_probe(&prefix, query);
         println!(
             "J8 {name:>9}: mt {:?} (baseline {:?}) | wez {:?} (baseline {:?})",
-            show(&after.mt), show(&baseline.mt), show(&after.wez), show(&baseline.wez)
+            show(&after.mt),
+            show(&baseline.mt),
+            show(&after.wez),
+            show(&baseline.wez)
         );
-        assert_eq!(after.mt, baseline.mt, "{name}: our reset must land back on our own default");
-        assert_eq!(after.wez, baseline.wez, "wezterm's {name} must land back on its default — the witness moved");
+        assert_eq!(
+            after.mt, baseline.mt,
+            "{name}: our reset must land back on our own default"
+        );
+        assert_eq!(
+            after.wez, baseline.wez,
+            "wezterm's {name} must land back on its default — the witness moved"
+        );
     }
 
     // The discriminating case: resetting index 2 must not touch index 1. Both engines agree,
     // and here they agree byte for byte because the value under test is the one *we* set.
-    let indexed = reset_probe(b"\x1b]4;1;rgb:ff/00/00\x1b\\\x1b]104;2\x1b\\", b"\x1b]4;1;?\x1b\\");
-    println!("J8 104;2 leaves index 1: mt {:?} | wez {:?}", show(&indexed.mt), show(&indexed.wez));
-    assert_eq!(indexed.mt, b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\", "104;2 reset an index it was not given");
-    assert_eq!(indexed.mt, indexed.wez, "104;2 must leave index 1 exactly where wezterm leaves it");
+    let indexed = reset_probe(
+        b"\x1b]4;1;rgb:ff/00/00\x1b\\\x1b]104;2\x1b\\",
+        b"\x1b]4;1;?\x1b\\",
+    );
+    println!(
+        "J8 104;2 leaves index 1: mt {:?} | wez {:?}",
+        show(&indexed.mt),
+        show(&indexed.wez)
+    );
+    assert_eq!(
+        indexed.mt, b"\x1b]4;1;rgb:ffff/0000/0000\x1b\\",
+        "104;2 reset an index it was not given"
+    );
+    assert_eq!(
+        indexed.mt, indexed.wez,
+        "104;2 must leave index 1 exactly where wezterm leaves it"
+    );
 
     // A reset with nothing to undo is a no-op, not a change — the other half of the control.
     let untouched = reset_probe(b"\x1b]110\x1b\\", b"\x1b]10;?\x1b\\");
-    assert_eq!(untouched.mt, reset_probe(b"", b"\x1b]10;?\x1b\\").mt, "110 moved a default nobody had set");
+    assert_eq!(
+        untouched.mt,
+        reset_probe(b"", b"\x1b]10;?\x1b\\").mt,
+        "110 moved a default nobody had set"
+    );
 }
 
 /// **RIS restores the dynamic colours too, and it did not before `R7-02e`.** The palette was
@@ -9569,9 +12603,21 @@ fn j8_osc_colour_resets_return_each_engine_to_its_own_default() {
 #[test]
 fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
     for (name, set, query) in [
-        ("foreground", &b"\x1b]10;rgb:ff/00/00\x1b\\"[..], &b"\x1b]10;?\x1b\\"[..]),
-        ("background", &b"\x1b]11;rgb:ff/00/00\x1b\\"[..], &b"\x1b]11;?\x1b\\"[..]),
-        ("cursor", &b"\x1b]12;rgb:ff/00/00\x1b\\"[..], &b"\x1b]12;?\x1b\\"[..]),
+        (
+            "foreground",
+            &b"\x1b]10;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]10;?\x1b\\"[..],
+        ),
+        (
+            "background",
+            &b"\x1b]11;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]11;?\x1b\\"[..],
+        ),
+        (
+            "cursor",
+            &b"\x1b]12;rgb:ff/00/00\x1b\\"[..],
+            &b"\x1b]12;?\x1b\\"[..],
+        ),
     ] {
         let baseline = reset_probe(b"", query);
         let mut prefix = set.to_vec();
@@ -9579,9 +12625,15 @@ fn j8_ris_restores_the_dynamic_colours_on_both_engines() {
         let after = reset_probe(&prefix, query);
         println!(
             "J8 RIS {name:>10}: mt {:?} (baseline {:?}) | wez {:?} (baseline {:?})",
-            show(&after.mt), show(&baseline.mt), show(&after.wez), show(&baseline.wez)
+            show(&after.mt),
+            show(&baseline.mt),
+            show(&after.wez),
+            show(&baseline.wez)
         );
         assert_eq!(after.mt, baseline.mt, "RIS must restore the default {name}");
-        assert_eq!(after.wez, baseline.wez, "wezterm's RIS must restore the default {name} — the witness moved");
+        assert_eq!(
+            after.wez, baseline.wez,
+            "wezterm's RIS must restore the default {name} — the witness moved"
+        );
     }
 }

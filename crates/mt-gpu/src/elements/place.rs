@@ -140,8 +140,7 @@ mod tests {
             y: 0.0,
             prev_y: 0.0,
             block: 4,
-            packed: u32::from(mt_core::row_flags::PROMPT)
-                | (37 << row_flags::OBJECT_SHIFT),
+            packed: u32::from(mt_core::row_flags::PROMPT) | (37 << row_flags::OBJECT_SHIFT),
             dx: 0.0,
             wipe: 1.0,
         }];
@@ -171,7 +170,11 @@ mod tests {
             -2.0 * CELL,
             "the box was anchored at the viewport edge instead of at the object's own top"
         );
-        assert_eq!(out[0].rect.h, 4.0 * CELL, "the box lost the rows above the fold");
+        assert_eq!(
+            out[0].rect.h,
+            4.0 * CELL,
+            "the box lost the rows above the fold"
+        );
     }
 
     /// The box is the **reserved** height, even when the tail has scrolled off the
@@ -184,7 +187,11 @@ mod tests {
         ];
         let mut out = Vec::new();
         visible_objects(&rows, CELL, 800.0, |_| 8, &mut out);
-        assert_eq!(out[0].rect.h, 8.0 * CELL, "the box shrank to what is on screen");
+        assert_eq!(
+            out[0].rect.h,
+            8.0 * CELL,
+            "the box shrank to what is on screen"
+        );
     }
 
     /// A screen with no objects — every session that never runs `ui` — costs one pass
@@ -192,8 +199,19 @@ mod tests {
     #[test]
     fn a_screen_without_objects_produces_none() {
         let rows = [row(0.0, 0), row(48.0, 0), row(96.0, 0)];
-        let mut out = vec![Placed { index: 9, rect: Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }];
+        let mut out = vec![Placed {
+            index: 9,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+        }];
         visible_objects(&rows, CELL, 800.0, |_| 3, &mut out);
-        assert!(out.is_empty(), "the previous frame's objects were left behind");
+        assert!(
+            out.is_empty(),
+            "the previous frame's objects were left behind"
+        );
     }
 }

@@ -8,7 +8,8 @@ use std::cell::{Cell, RefCell};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSBezierPath, NSCursor, NSEvent, NSScrollView, NSView,
+    NSAlert, NSAlertFirstButtonReturn, NSBezierPath, NSCursor, NSEvent, NSImage,
+    NSImageSymbolConfiguration, NSScrollView, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSEdgeInsets, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
@@ -151,6 +152,16 @@ impl RootView {
             band.retheme();
         }
         self.setNeedsDisplay(true);
+    }
+
+    /// Sparkle's result only changes the sidebar's optional Update button.
+    pub(crate) fn repaint_update_available(&self) {
+        if let Some(sidebar) = self.ivars().sidebar.borrow().as_ref() {
+            sidebar.setNeedsDisplay(true);
+            sidebar
+                .window()
+                .map(|window| window.invalidateCursorRectsForView(sidebar));
+        }
     }
 
     /// Shows the search list at `anchor` — already converted into this view's own space
@@ -398,7 +409,10 @@ impl PickerListView {
         let matches = owner.picker_matches();
         let scroll = owner.picker_scroll();
         let selected = owner.picker_selected();
-        let visible = matches.len().saturating_sub(scroll).min(PICKER_VISIBLE_ROWS);
+        let visible = matches
+            .len()
+            .saturating_sub(scroll)
+            .min(PICKER_VISIBLE_ROWS);
 
         let mut hits = Vec::with_capacity(visible);
         if matches.is_empty() {
@@ -479,6 +493,23 @@ pub struct SidebarIvars {
     /// Repainted with the tab, because its `⌘⇧R` hint names the tab.
     footer: Retained<BandView>,
     palette: RefCell<Palette>,
+    /// The optional Update button fires on release, like every other button in the window.
+    update_armed: Cell<bool>,
+}
+
+const UPDATE_BUTTON_SYMBOL: &str = "arrow.down.circle";
+const UPDATE_BUTTON_ICON_PT: f64 = 14.0;
+const UPDATE_BUTTON_ICON_GAP: f64 = 6.0;
+
+fn update_button_visible() -> bool {
+    crate::updater::update_available()
+}
+
+fn update_button_label() -> String {
+    crate::updater::update_version().map_or_else(
+        || "Update".to_string(),
+        |version| format!("Update to {version}"),
+    )
 }
 
 define_class!(
@@ -504,7 +535,32 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             guard("sidebar mouseDown:", || {
                 let point = self.convertPoint_fromView(event.locationInWindow(), None);
-                self.pick(point);
+                self.ivars().update_armed.set(self.update_button_hit(point));
+                if !self.ivars().update_armed.get() {
+                    self.pick(point);
+                }
+            });
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            guard("sidebar mouseUp:", || {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                if self.ivars().update_armed.replace(false) && self.update_button_hit(point) {
+                    self.install_update();
+                }
+            });
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            guard("sidebar resetCursorRects", || {
+                if update_button_visible() {
+                    self.addCursorRect_cursor(
+                        self.update_button_hit_rect(),
+                        &NSCursor::pointingHandCursor(),
+                    );
+                }
             });
         }
     }
@@ -522,6 +578,7 @@ impl SidebarView {
             scroll: scroll.retain(),
             footer: footer.retain(),
             palette: RefCell::new(Palette::for_theme(&super::current_theme())),
+            update_armed: Cell::new(false),
         });
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
     }
@@ -618,6 +675,55 @@ impl SidebarView {
         let renderer_y = bounds.size.height - sc(SIDEBAR_PAD_Y) - line_h;
         let version_y = renderer_y - gap - line_h;
 
+        if update_button_visible() {
+            let button = self.update_button_rect();
+            palette.accent.setFill();
+            unsafe {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    button,
+                    sc(SIDEBAR_UPDATE_RADIUS),
+                    sc(SIDEBAR_UPDATE_RADIUS),
+                )
+            }
+            .fill();
+            let label = update_button_label();
+            let label_font = fonts::medium(fonts::SUBLABEL_PT);
+            let label_w = text_width(&label, &label_font, &palette.bg);
+            let icon_size = sc(UPDATE_BUTTON_ICON_PT);
+            let content_w = icon_size + sc(UPDATE_BUTTON_ICON_GAP) + label_w;
+            let content_x = button.origin.x + (button.size.width - content_w) / 2.0;
+            let symbol = NSString::from_str(UPDATE_BUTTON_SYMBOL);
+            let description = NSString::from_str("Download update");
+            if let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &symbol,
+                Some(&description),
+            ) {
+                // SF Symbols otherwise draw in the system's default monochrome ink. Its
+                // hierarchical colour makes the circle and arrow follow the label exactly.
+                let configuration =
+                    NSImageSymbolConfiguration::configurationWithHierarchicalColor(&palette.bg);
+                let icon = icon
+                    .imageWithSymbolConfiguration(&configuration)
+                    .unwrap_or(icon);
+                icon.drawInRect(NSRect::new(
+                    NSPoint::new(
+                        content_x,
+                        button.origin.y + (button.size.height - icon_size) / 2.0,
+                    ),
+                    NSSize::new(icon_size, icon_size),
+                ));
+            }
+            draw_text(
+                &label,
+                NSPoint::new(
+                    content_x + icon_size + sc(UPDATE_BUTTON_ICON_GAP),
+                    button.origin.y + (button.size.height - sc(fonts::SUBLABEL_PT)) / 2.0 - 2.0,
+                ),
+                &label_font,
+                &palette.bg,
+            );
+        }
+
         palette.line.setFill();
         NSBezierPath::fillRect(NSRect::new(
             NSPoint::new(left, version_y - gap),
@@ -659,7 +765,65 @@ impl SidebarView {
             }
         }
     }
+
+    /// The accent action sits directly above the build identity, leaving that permanent
+    /// diagnostic block undisturbed when no update exists.
+    fn update_button_rect(&self) -> NSRect {
+        let bounds = self.bounds();
+        let line_h = sc(fonts::SUBLABEL_PT);
+        let gap = sc(6.0);
+        let renderer_y = bounds.size.height - sc(SIDEBAR_PAD_Y) - line_h;
+        let version_y = renderer_y - gap - line_h;
+        NSRect::new(
+            NSPoint::new(
+                sc(SIDEBAR_PAD_X),
+                version_y - gap - sc(SIDEBAR_UPDATE_GAP) - sc(SIDEBAR_UPDATE_H),
+            ),
+            NSSize::new(
+                (bounds.size.width - 2.0 * sc(SIDEBAR_PAD_X)).max(1.0),
+                sc(SIDEBAR_UPDATE_H),
+            ),
+        )
+    }
+
+    fn update_button_hit(&self, point: NSPoint) -> bool {
+        if !update_button_visible() {
+            return false;
+        }
+        let rect = self.update_button_hit_rect();
+        point.x >= rect.origin.x
+            && point.x < rect.origin.x + rect.size.width
+            && point.y >= rect.origin.y
+            && point.y < rect.origin.y + rect.size.height
+    }
+
+    /// The accent pill stays compact, while its clickable area follows the settings
+    /// window's 29 pt accessibility floor.
+    fn update_button_hit_rect(&self) -> NSRect {
+        let button = self.update_button_rect();
+        let height = button.size.height.max(sc(MIN_HIT));
+        NSRect::new(
+            NSPoint::new(
+                button.origin.x,
+                button.origin.y + (button.size.height - height) / 2.0,
+            ),
+            NSSize::new(button.size.width, height),
+        )
+    }
+
+    /// Sparkle owns the install prompt and download. Reusing the menu action means the
+    /// button follows the same signed-update path rather than trying to install a cached
+    /// item itself.
+    fn install_update(&self) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            crate::updater::check_for_updates(mtm);
+        }
+    }
 }
+
+const SIDEBAR_UPDATE_H: f64 = 24.0;
+const SIDEBAR_UPDATE_RADIUS: f64 = 6.0;
+const SIDEBAR_UPDATE_GAP: f64 = 10.0;
 
 /// Where the footer's three pieces go, given the two widths only a font can measure.
 ///
@@ -1046,7 +1210,7 @@ mod tests {
         assert!(
             (layout.pill.origin.x + layout.pill.size.width
                 - (bounds.size.width - sc(FOOTER_PAD_X)))
-                .abs()
+            .abs()
                 < 0.01,
             "the pill is not flush to the footer's right padding"
         );

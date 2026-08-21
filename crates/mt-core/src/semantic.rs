@@ -283,14 +283,20 @@ mod tests {
         tracker.marker(b'A', point(4, 0), 100, None);
         tracker.marker(b'B', point(4, 3), 110, None);
         tracker.marker(b'B', point(4, 9), 120, None);
-        assert_eq!(tracker.blocks().back().unwrap().input_start, Some(point(4, 3)));
+        assert_eq!(
+            tracker.blocks().back().unwrap().input_start,
+            Some(point(4, 3))
+        );
 
         // A new prompt is a new block, and it records its own start normally.
         tracker.marker(b'C', point(5, 0), 200, None);
         tracker.marker(b'D', point(6, 0), 275, Some(0));
         tracker.marker(b'A', point(7, 0), 300, None);
         tracker.marker(b'B', point(7, 2), 310, None);
-        assert_eq!(tracker.blocks().back().unwrap().input_start, Some(point(7, 2)));
+        assert_eq!(
+            tracker.blocks().back().unwrap().input_start,
+            Some(point(7, 2))
+        );
     }
 
     #[test]

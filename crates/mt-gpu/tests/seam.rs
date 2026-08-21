@@ -357,7 +357,10 @@ fn production_code_does_not_reach_through_session_into_term() {
     let dirs = ["src", "../mt-shell/src"];
     for dir in dirs {
         let files = walk(dir);
-        assert!(!files.is_empty(), "{dir} produced no .rs files — is the path still right?");
+        assert!(
+            !files.is_empty(),
+            "{dir} produced no .rs files — is the path still right?"
+        );
         for entry in files {
             match production_lines(&entry) {
                 Ok(lines) => {
@@ -369,7 +372,11 @@ fn production_code_does_not_reach_through_session_into_term() {
                             || cleaned.contains(".term_mut()")
                             || cleaned.contains("Session::term");
                         if hit {
-                            offenders.push(format!("{}:{line_no}: {}", entry.display(), line.trim()));
+                            offenders.push(format!(
+                                "{}:{line_no}: {}",
+                                entry.display(),
+                                line.trim()
+                            ));
                         }
                     }
                 }
@@ -377,7 +384,11 @@ fn production_code_does_not_reach_through_session_into_term() {
             }
         }
     }
-    assert!(offenders.is_empty(), "the seam leaked:\n{}", offenders.join("\n"));
+    assert!(
+        offenders.is_empty(),
+        "the seam leaked:\n{}",
+        offenders.join("\n")
+    );
 }
 
 fn walk(dir: &str) -> Vec<std::path::PathBuf> {

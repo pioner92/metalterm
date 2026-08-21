@@ -16,6 +16,14 @@ const SETTINGS_BUTTON_GLYPH: &str = "\u{2699}";
 const SETTINGS_BUTTON_SIZE_PT: f64 = 24.0;
 const SETTINGS_BUTTON_HIT_PT: f64 = 28.0;
 const SETTINGS_BUTTON_RIGHT_INSET_PT: f64 = 12.0;
+// const SETTINGS_UPDATE_BADGE_DIAMETER_PT: f64 = 5.0;
+const SETTINGS_UPDATE_BADGE_DIAMETER_PT: f64 = 6.0;
+/// Device pixels: a precise 1–2 px visual gap, independent of backing scale.
+const SETTINGS_UPDATE_BADGE_GAP_PX: f64 = 1.5;
+/// Optical correction for the gear's uneven outer teeth: its ink bounds extend farther
+/// right and higher than the visual mass, so the badge needs a small inward nudge.
+// const SETTINGS_UPDATE_BADGE_OPTICAL_OFFSET_PX: [f64; 2] = [-8.0, 2.0];
+const SETTINGS_UPDATE_BADGE_OPTICAL_OFFSET_PX: [f64; 2] = [-10.0, 2.0];
 
 /// Geometry shared by the header's drawing and its hit test.
 ///
@@ -72,6 +80,19 @@ fn settings_button_alpha(from: f32, hovered: bool, start: Option<f64>, now: f64)
     from + (target - from) * progress
 }
 
+fn settings_update_badge_geometry(glyph: [f64; 4], backing_scale: f64) -> [f64; 4] {
+    let diameter = SETTINGS_UPDATE_BADGE_DIAMETER_PT * backing_scale;
+    let [x, y, width, _] = glyph;
+    let [optical_x, optical_y] = SETTINGS_UPDATE_BADGE_OPTICAL_OFFSET_PX;
+    [
+        // The real ink bounds avoid both the wide text bearing and the gear itself.
+        x + width + SETTINGS_UPDATE_BADGE_GAP_PX + optical_x,
+        (y - diameter * 0.25 + optical_y).max(0.0),
+        diameter,
+        diameter,
+    ]
+}
+
 #[cfg(test)]
 mod settings_button_tests {
     use super::*;
@@ -95,7 +116,10 @@ mod settings_button_tests {
             settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.0),
             SETTINGS_BUTTON_INK_ALPHA,
         );
-        assert!((settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.06) - 0.53).abs() < 1e-6);
+        assert!(
+            (settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.06) - 0.53).abs()
+                < 1e-6
+        );
         assert_eq!(
             settings_button_alpha(SETTINGS_BUTTON_INK_ALPHA, true, Some(1.0), 1.12),
             SETTINGS_BUTTON_HOVER_INK_ALPHA,
@@ -104,6 +128,14 @@ mod settings_button_tests {
             settings_button_alpha(SETTINGS_BUTTON_HOVER_INK_ALPHA, false, Some(1.0), 1.12),
             SETTINGS_BUTTON_INK_ALPHA,
         );
+    }
+
+    #[test]
+    fn the_update_badge_sits_on_the_gears_upper_right_edge() {
+        let badge = settings_update_badge_geometry([100.0, 24.0, 32.0, 32.0], 2.0);
+        assert_eq!(badge[0], 123.5);
+        assert!((badge[1] - 23.0).abs() < 1e-9);
+        assert_eq!(badge[2..], [12.0, 12.0]);
     }
 }
 
@@ -218,7 +250,13 @@ impl Renderer {
         ) else {
             return;
         };
-        let ink = Role::Fg.at(&self.theme, self.settings_button_ink_alpha(self.clock.now()));
+        let ink = Role::Fg.at(
+            &self.theme,
+            self.settings_button_ink_alpha(self.clock.now()),
+        );
+        let badge_visible = self.settings_update_available;
+        let badge_scale = self.layout.scale;
+        let badge_color = mt_core::UPDATE_BADGE;
         let m = self.dock_metrics();
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
         let (baseline, line_height) = kit.text_metrics(
@@ -231,16 +269,36 @@ impl Renderer {
             crate::elements::kit::WEIGHT_REGULAR,
         );
         let [x, y, width, height] = geometry.icon;
+        let glyph_pen_x = x + (width - glyph_width) / 2.0;
+        let glyph_pen_y = y + (height - line_height) / 2.0 + baseline;
+        let glyph_bounds = kit.text_glyph_bounds(
+            '\u{2699}',
+            [glyph_pen_x, glyph_pen_y],
+            SETTINGS_BUTTON_SIZE_PT,
+            crate::elements::kit::WEIGHT_REGULAR,
+        );
         kit.text(
             SETTINGS_BUTTON_GLYPH,
-            [
-                x + (width - glyph_width) / 2.0,
-                y + (height - line_height) / 2.0 + baseline,
-            ],
+            [glyph_pen_x, glyph_pen_y],
             SETTINGS_BUTTON_SIZE_PT,
             crate::elements::kit::WEIGHT_REGULAR,
             ink,
         );
+        if let (Some(glyph), true) = (glyph_bounds, badge_visible) {
+            let [x, y, width, height] = settings_update_badge_geometry(glyph, badge_scale);
+            kit.push_shape(crate::shape::ShapeInstance {
+                origin: [x as f32, y as f32],
+                size: [width as f32, height as f32],
+                radius: (width / 2.0) as f32,
+                stroke_w: 0.0,
+                fill: badge_color,
+                stroke_col: 0,
+                grad_to: 0,
+                birth_ms: 0,
+                anim: 0,
+                square_corners: 0,
+            });
+        }
     }
 
     /// Whether a device-pixel point lands in the Settings gear's enlarged hit target.
@@ -269,6 +327,17 @@ impl Renderer {
             self.pacer
                 .note_animation(now, SETTINGS_BUTTON_HOVER_FADE_SECONDS);
         }
+    }
+
+    /// Applies Sparkle's last update-check result to the header without keeping a frame
+    /// loop alive. The caller wakes exactly one frame so an unfocused terminal updates too.
+    pub fn set_settings_update_available(&mut self, available: bool, now: f64) {
+        if self.settings_update_available == available {
+            return;
+        }
+        self.settings_update_available = available;
+        self.chrome_dirty = true;
+        self.pacer.wake_once(now);
     }
 
     fn settings_button_ink_alpha(&self, now: f64) -> f32 {
@@ -401,7 +470,12 @@ impl Renderer {
         }
         let g = self.rail_geometry()?;
         let pad = 6.0 * self.layout.scale * self.layout.ui_scale;
-        Some((g.x - pad, g.thumb_y - pad, g.width + 2.0 * pad, g.thumb_h + 2.0 * pad))
+        Some((
+            g.x - pad,
+            g.thumb_y - pad,
+            g.width + 2.0 * pad,
+            g.thumb_h + 2.0 * pad,
+        ))
     }
 
     /// Whether a device-pixel point falls inside [`Self::rail_hit_rect`].
@@ -547,19 +621,28 @@ impl Renderer {
             return;
         }
         let caret = self.input_method_rect();
-        let metrics = Metrics::new(
-            self.layout.scale,
-            self.layout.cell_w,
-            self.layout.cell_h,
-        )
-        .with_device_scale(self.layout.scale);
+        let metrics = Metrics::new(self.layout.scale, self.layout.cell_w, self.layout.cell_h)
+            .with_device_scale(self.layout.scale);
         let baseline = caret[1] + self.layout.baseline;
-        let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, metrics);
-        let width = kit.body(&self.preedit, [caret[0], baseline], Role::Fg.color(&self.theme));
+        let mut kit = Kit::new(
+            atlas,
+            &mut self.ui_faces,
+            &mut self.top,
+            &self.theme,
+            metrics,
+        );
+        let width = kit.body(
+            &self.preedit,
+            [caret[0], baseline],
+            Role::Fg.color(&self.theme),
+        );
         drop(kit);
         if width > 0.0 {
             self.top.shapes.push(ShapeInstance {
-                origin: [caret[0] as f32, (caret[1] + caret[3] - self.layout.rule_thickness) as f32],
+                origin: [
+                    caret[0] as f32,
+                    (caret[1] + caret[3] - self.layout.rule_thickness) as f32,
+                ],
                 size: [width as f32, self.layout.rule_thickness.max(1.0) as f32],
                 radius: 0.0,
                 stroke_w: 0.0,
@@ -595,7 +678,11 @@ impl Renderer {
             return;
         }
         let status = self.session.as_ref().and_then(mt_core::Session::child_exit);
-        if self.exit_footer.as_ref().is_some_and(|f| f.status == status) {
+        if self
+            .exit_footer
+            .as_ref()
+            .is_some_and(|f| f.status == status)
+        {
             return;
         }
         let shell = shell_name();
@@ -603,7 +690,11 @@ impl Renderer {
             crate::elements::exit_footer::shell_leaf(&shell),
             status,
         );
-        self.exit_footer = Some(ExitFooterText { lead, failure, status });
+        self.exit_footer = Some(ExitFooterText {
+            lead,
+            failure,
+            status,
+        });
         self.chrome_dirty = true;
         // The child dying is the last thing that will ever happen in this window, and
         // nothing else will wake the pacer afterwards — without this the footer would
@@ -996,9 +1087,10 @@ impl Renderer {
         // flipping it regrids and sends `SIGWINCH`. Measured: 27 rows before, 25 after,
         // and the dock visibly jumping at every startup. Whether a report is coming is
         // known at spawn, so ask that instead.
-        let has_dock = self.session.as_ref().is_some_and(|session| {
-            dock_can_render(session) || session.expects_edit_line()
-        });
+        let has_dock = self
+            .session
+            .as_ref()
+            .is_some_and(|session| dock_can_render(session) || session.expects_edit_line());
         Chrome {
             dock: (has_dock && !self.inline_agent_dock.releases_dock() && !alt)
                 || self.session_dead(),

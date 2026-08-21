@@ -164,5 +164,9 @@ pub fn ala_attrs(cell: &alacritty_terminal::term::cell::Cell) -> Attrs {
 /// is open and unowned, so the statement sits here, which both binaries already compile.
 #[allow(dead_code)] // read by `oracle.rs`; this module also compiles into `semantics.rs`
 pub fn our_attrs_expressible_on_an_unreported_blank() -> Attrs {
-    Attrs { underline: true, strike: true, ..Attrs::default() }
+    Attrs {
+        underline: true,
+        strike: true,
+        ..Attrs::default()
+    }
 }

@@ -1,4 +1,3 @@
-
 /// `design_alpha` has one job: reproduce what the mock shows. Pinned against the
 /// numbers measured off the palette spec's own reference — Metalterm's accent at
 /// the spec's `.15` is `(48, 36, 29)` there, and `(109, 75, 46)` if the figure is
@@ -64,8 +63,8 @@ fn the_conversion_depends_on_the_colour_it_is_given() {
     );
 }
 use super::*;
-use mt_core::default_theme;
 use mt_atlas::{Atlas, FontSet};
+use mt_core::default_theme;
 
 const SCALE: f64 = 2.0;
 
@@ -192,7 +191,10 @@ fn a_keycap_is_the_geometry_the_spec_states() {
 
     let label_w = 3.0 * 9.5 * 0.6 * SCALE; // 9.5 pt, 0.6 em advance
     let width = label_w + 14.0 * SCALE;
-    assert!((advance - (width + 7.0 * SCALE)).abs() < 1e-6, "advance = width + 7");
+    assert!(
+        (advance - (width + 7.0 * SCALE)).abs() < 1e-6,
+        "advance = width + 7"
+    );
 
     let c = list.shapes[0];
     assert_eq!(c.size[1], (17.0 * SCALE) as f32, "keycap height is 17");
@@ -214,7 +216,15 @@ fn a_caption_follows_its_element_down_the_buffer() {
     let offset = 300.0;
     {
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        kit.caption("x", Rect { x: 40.0, y: offset, w: 600.0, h: 200.0 });
+        kit.caption(
+            "x",
+            Rect {
+                x: 40.0,
+                y: offset,
+                w: 600.0,
+                h: 200.0,
+            },
+        );
     }
     let glyph = list.glyphs[0];
     assert_eq!(
@@ -223,7 +233,8 @@ fn a_caption_follows_its_element_down_the_buffer() {
         "the caption ignored the element's origin"
     );
     assert_eq!(
-        glyph.origin[0], (40.0 + m.pad) as f32,
+        glyph.origin[0],
+        (40.0 + m.pad) as f32,
         "the caption ignored the element's left edge"
     );
 }
@@ -267,7 +278,10 @@ fn a_row_is_inset_to_the_element_gutter() {
     kit.row(100.0, m.row_pitch, element_width, false);
     let r = list.shapes[0];
     assert_eq!(r.origin[0], (18.0 - 8.0) as f32 * SCALE as f32);
-    assert_eq!(r.size[0], (element_width - 2.0 * m.pad + 16.0 * SCALE) as f32);
+    assert_eq!(
+        r.size[0],
+        (element_width - 2.0 * m.pad + 16.0 * SCALE) as f32
+    );
     assert_eq!(r.radius, m.row_radius as f32);
 }
 
@@ -325,7 +339,15 @@ fn a_caption_that_fits_stays_at_full_size() {
     let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
     let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
 
-    let size = kit.caption("short", Rect { x: 0.0, y: 0.0, w: 600.0, h: 200.0 });
+    let size = kit.caption(
+        "short",
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 600.0,
+            h: 200.0,
+        },
+    );
     assert_eq!(size, 9.5);
 }
 
@@ -344,7 +366,15 @@ fn a_caption_too_wide_shrinks_to_a_size_that_fits() {
     let element_width = 300.0;
     let size = {
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        kit.caption(text, Rect { x: 0.0, y: 0.0, w: element_width, h: 200.0 })
+        kit.caption(
+            text,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: element_width,
+                h: 200.0,
+            },
+        )
     };
 
     assert!(
@@ -374,7 +404,12 @@ fn a_caption_stops_shrinking_at_the_floor() {
 
     let size = kit.caption(
         "matched cells get a quad — the string is never re-rasterised, ever",
-        Rect { x: 0.0, y: 0.0, w: 340.0, h: 200.0 },
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 340.0,
+            h: 200.0,
+        },
     );
     assert_eq!(size, 6.5);
 }
@@ -387,7 +422,15 @@ fn a_caption_sits_on_the_baseline_the_spec_gives_it() {
     let element_height = 200.0;
     {
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        kit.caption("x", Rect { x: 0.0, y: 0.0, w: 600.0, h: element_height });
+        kit.caption(
+            "x",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 600.0,
+                h: element_height,
+            },
+        );
     }
     assert_eq!(list.shapes.len(), 0, "a caption is text, not geometry");
     assert_eq!(
@@ -408,7 +451,16 @@ fn consecutive_matches_merge_into_one_rect() {
     let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
 
     // "re[nd]e[r]er": cells 2,3 are consecutive, cell 5 is separate.
-    kit.match_runs(&[2, 3, 5], 0.0, cell_w, 40.0, 48.0, Role::Accent, MatchMode::Fill, false);
+    kit.match_runs(
+        &[2, 3, 5],
+        0.0,
+        cell_w,
+        40.0,
+        48.0,
+        Role::Accent,
+        MatchMode::Fill,
+        false,
+    );
 
     assert_eq!(list.shapes.len(), 2, "two runs, not three chips");
     assert_eq!(list.shapes[0].origin[0], (2.0 * cell_w) as f32);
@@ -430,7 +482,16 @@ fn a_match_run_insets_by_a_hairline_and_rounds_slightly() {
     let h = 48.0;
     let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
 
-    kit.match_runs(&[0], 0.0, 18.0, 40.0, h, Role::Accent, MatchMode::Fill, false);
+    kit.match_runs(
+        &[0],
+        0.0,
+        18.0,
+        40.0,
+        h,
+        Role::Accent,
+        MatchMode::Fill,
+        false,
+    );
     let r = list.shapes[0];
     let inset = (h * 0.07_f64).max(0.5);
 
@@ -447,8 +508,26 @@ fn a_strong_match_is_the_same_shape_at_a_heavier_alpha() {
     let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
     {
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        kit.match_runs(&[0], 0.0, 18.0, 40.0, 48.0, Role::Accent, MatchMode::Fill, false);
-        kit.match_runs(&[0], 0.0, 18.0, 40.0, 48.0, Role::Accent, MatchMode::Fill, true);
+        kit.match_runs(
+            &[0],
+            0.0,
+            18.0,
+            40.0,
+            48.0,
+            Role::Accent,
+            MatchMode::Fill,
+            false,
+        );
+        kit.match_runs(
+            &[0],
+            0.0,
+            18.0,
+            40.0,
+            48.0,
+            Role::Accent,
+            MatchMode::Fill,
+            true,
+        );
     }
     let (plain, strong) = (list.shapes[0], list.shapes[1]);
     assert_eq!(plain.origin, strong.origin);
@@ -467,7 +546,16 @@ fn underline_mode_draws_a_bar_and_no_fill() {
     let h = 48.0;
     {
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        kit.match_runs(&[0], 0.0, 18.0, 40.0, h, Role::Accent, MatchMode::Underline, false);
+        kit.match_runs(
+            &[0],
+            0.0,
+            18.0,
+            40.0,
+            h,
+            Role::Accent,
+            MatchMode::Underline,
+            false,
+        );
     }
     assert_eq!(list.shapes.len(), 1, "the bar only");
     let bar = list.shapes[0];
@@ -485,7 +573,16 @@ fn tick_mode_is_the_fill_plus_the_bar() {
     let m = Metrics::new(SCALE, 9.0 * SCALE, 24.0 * SCALE);
     {
         let mut kit = Kit::new(&mut atlas, &mut faces, &mut list, &theme, m);
-        kit.match_runs(&[0], 0.0, 18.0, 40.0, 48.0, Role::Accent, MatchMode::Tick, false);
+        kit.match_runs(
+            &[0],
+            0.0,
+            18.0,
+            40.0,
+            48.0,
+            Role::Accent,
+            MatchMode::Tick,
+            false,
+        );
     }
     assert_eq!(list.shapes.len(), 2);
 }
@@ -516,7 +613,11 @@ fn the_seven_roles_are_the_theme_and_nothing_else() {
         (Role::Err, t.err),
         (Role::Link, t.link),
     ] {
-        assert_eq!(role.color(t), want, "{role:?} must be the theme's own colour");
+        assert_eq!(
+            role.color(t),
+            want,
+            "{role:?} must be the theme's own colour"
+        );
     }
 }
 
@@ -538,5 +639,9 @@ fn alpha_saturates_at_both_ends() {
     let t = &default_theme();
     assert_eq!(Role::Fg.at(t, 0.0) & 0xff, 0);
     assert_eq!(Role::Fg.at(t, 1.0) & 0xff, 255);
-    assert_eq!(Role::Fg.at(t, 2.0) & 0xff, 255, "an over-range alpha must clamp");
+    assert_eq!(
+        Role::Fg.at(t, 2.0) & 0xff,
+        255,
+        "an over-range alpha must clamp"
+    );
 }

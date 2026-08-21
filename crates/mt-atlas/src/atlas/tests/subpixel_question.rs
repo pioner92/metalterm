@@ -16,7 +16,11 @@ fn buckets_used(size: f64, scale: f64) -> (BTreeSet<u8>, f64) {
 #[test]
 fn an_integral_cell_width_only_ever_uses_bucket_zero() {
     let (buckets, cell_w) = buckets_used(15.0, 2.0);
-    assert_eq!(cell_w, cell_w.round(), "15 pt should give a whole-pixel cell");
+    assert_eq!(
+        cell_w,
+        cell_w.round(),
+        "15 pt should give a whole-pixel cell"
+    );
     assert_eq!(
         buckets,
         BTreeSet::from([0]),
@@ -28,7 +32,11 @@ fn an_integral_cell_width_only_ever_uses_bucket_zero() {
 fn a_fractional_cell_width_needs_every_bucket() {
     // 13 pt: 0.6 em × 13 × 2 = 15.6 device pixels.
     let (buckets, cell_w) = buckets_used(13.0, 2.0);
-    assert_ne!(cell_w, cell_w.round(), "13 pt should give a fractional cell");
+    assert_ne!(
+        cell_w,
+        cell_w.round(),
+        "13 pt should give a fractional cell"
+    );
     assert_eq!(
         buckets,
         BTreeSet::from([0, 1, 2]),
@@ -59,7 +67,10 @@ fn reachable_buckets_matches_what_the_columns_actually_use() {
     assert_eq!(Atlas::reachable_buckets(PAD_X, integral, 200), vec![0]);
 
     let fractional = Font::new(13.0, 2.0).unwrap().cell_width() * 2.0;
-    assert_eq!(Atlas::reachable_buckets(PAD_X, fractional, 200), vec![0, 1, 2]);
+    assert_eq!(
+        Atlas::reachable_buckets(PAD_X, fractional, 200),
+        vec![0, 1, 2]
+    );
 }
 
 /// Warming must respect the reachable set, or the app pays the 3× cost the previous

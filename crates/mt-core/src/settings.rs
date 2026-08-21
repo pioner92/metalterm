@@ -810,7 +810,8 @@ impl Settings {
                 .legacy_path()
                 .and_then(|(table, key)| self.document.get(table, key))
         });
-        let mut value = raw.and_then(|raw| parse_value(raw, &field.default_value()))
+        let mut value = raw
+            .and_then(|raw| parse_value(raw, &field.default_value()))
             .unwrap_or_else(|| field.default_value());
         // Clamp the Scrollback field to the UI slider's range so a hand-edited config
         // value cannot reach tens of GB. The slider is the canonical source of the range.

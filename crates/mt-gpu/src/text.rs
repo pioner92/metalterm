@@ -67,7 +67,12 @@ impl InstanceRing {
         data: &[T],
         generation: u64,
     ) -> Result<u32, GpuError> {
-        debug_assert_eq!(self.stride, size_of::<T>(), "{} ring got a foreign type", self.label);
+        debug_assert_eq!(
+            self.stride,
+            size_of::<T>(),
+            "{} ring got a foreign type",
+            self.label
+        );
         let slot = slot % FRAMES_IN_FLIGHT;
         if self.generations[slot] == generation {
             return Ok(0);
@@ -1092,7 +1097,6 @@ impl TextResources {
         }
         1
     }
-
 }
 
 impl TextResources {

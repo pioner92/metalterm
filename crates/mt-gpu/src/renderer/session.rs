@@ -38,7 +38,10 @@ impl Renderer {
     pub fn resize_state(&self) -> ResizeState {
         ResizeState {
             grid: (self.layout.cols, self.layout.rows),
-            session_grid: self.session.as_ref().map(|session| (session.cols(), session.rows())),
+            session_grid: self
+                .session
+                .as_ref()
+                .map(|session| (session.cols(), session.rows())),
             alternate: self
                 .session
                 .as_ref()
@@ -245,8 +248,7 @@ impl Renderer {
             .as_ref()
             .is_some_and(|session| session.is_alternate_screen());
         let reshape = should_resize_pty(live, self.pty_resize_pending, stale);
-        let notify_child =
-            should_notify_child(live, self.pty_resize_pending, stale, alternate);
+        let notify_child = should_notify_child(live, self.pty_resize_pending, stale, alternate);
         if (reshape || notify_child) && self.session.is_some() {
             // Mid-drag the history rewrap is bounded to what fills the screen; the
             // pass on mouse-up takes the rest.
@@ -513,8 +515,8 @@ impl Renderer {
                 }
             }
         }
-        let cancelling_submission = self.inline_agent_dock == InlineAgentDock::Submitted
-            && bytes.contains(&b'\x03');
+        let cancelling_submission =
+            self.inline_agent_dock == InlineAgentDock::Submitted && bytes.contains(&b'\x03');
         if cancelling_submission {
             self.inline_agent_dock = InlineAgentDock::Held;
             self.inline_agent_executable = None;
@@ -817,5 +819,4 @@ impl Renderer {
             a,
         ]
     }
-
 }

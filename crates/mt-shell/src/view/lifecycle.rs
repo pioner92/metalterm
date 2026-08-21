@@ -97,7 +97,9 @@ impl TerminalView {
         let (submitted_frames, display_ticks) = self.frame_counts();
         ResizeSnapshot {
             bounds_points: [bounds.width, bounds.height],
-            backing_scale: self.window().map_or(2.0, |window| window.backingScaleFactor()),
+            backing_scale: self
+                .window()
+                .map_or(2.0, |window| window.backingScaleFactor()),
             drawable_pixels: [drawable.width, drawable.height],
             viewport_pixels: renderer.layout().viewport,
             grid: state.grid,

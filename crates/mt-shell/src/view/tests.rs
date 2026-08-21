@@ -13,7 +13,9 @@
 #[test]
 fn a_notification_from_an_unbundled_process_posts_nothing() {
     assert!(
-        objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none(),
+        objc2_foundation::NSBundle::mainBundle()
+            .bundleIdentifier()
+            .is_none(),
         "the test binary has a bundle identifier — the notification guard is now live \
          in tests and this test is about to post a real banner"
     );
@@ -32,7 +34,12 @@ fn a_notification_from_an_unbundled_process_posts_nothing() {
 /// that was reported.
 #[test]
 fn the_chords_that_act_on_one_pane_are_all_claimed_as_pane_chords() {
-    let cmd = Modifiers { command: true, shift: false, control: false, option: false };
+    let cmd = Modifiers {
+        command: true,
+        shift: false,
+        control: false,
+        option: false,
+    };
     // The reported case, both directions.
     assert!(claims_pane_chord(vk::LEFT, cmd, "", true, false));
     assert!(claims_pane_chord(vk::RIGHT, cmd, "", true, false));
@@ -41,10 +48,16 @@ fn the_chords_that_act_on_one_pane_are_all_claimed_as_pane_chords() {
     assert!(claims_pane_chord(vk::DOWN, cmd, "", true, false));
     assert!(claims_pane_chord(vk::RETURN, cmd, "", true, false));
     for c in ["a", "c", "e", "f", "j", "k", "v", "d", "[", "]"] {
-        assert!(claims_pane_chord(0, cmd, c, true, false), "⌘{c} is a pane chord");
+        assert!(
+            claims_pane_chord(0, cmd, c, true, false),
+            "⌘{c} is a pane chord"
+        );
     }
     let shift = Modifiers { shift: true, ..cmd };
-    assert!(claims_pane_chord(0, shift, "d", true, false), "⌘⇧D splits a pane");
+    assert!(
+        claims_pane_chord(0, shift, "d", true, false),
+        "⌘⇧D splits a pane"
+    );
     assert!(claims_pane_chord(0, shift, "p", true, false));
 }
 
@@ -53,7 +66,12 @@ fn the_chords_that_act_on_one_pane_are_all_claimed_as_pane_chords() {
 /// already holds the keyboard the only one that could hand it over.
 #[test]
 fn moving_between_panes_is_not_itself_a_pane_chord() {
-    let both = Modifiers { command: true, option: true, shift: false, control: false };
+    let both = Modifiers {
+        command: true,
+        option: true,
+        shift: false,
+        control: false,
+    };
     assert!(!claims_pane_chord(vk::LEFT, both, "", false, false));
     assert!(!claims_pane_chord(vk::RIGHT, both, "", false, false));
     assert!(focus_direction(vk::LEFT, both).is_some());
@@ -70,7 +88,12 @@ fn moving_between_panes_is_not_itself_a_pane_chord() {
 /// so the chord "worked", by accident, only on the layout least likely to be default.
 #[test]
 fn settings_comma_is_never_a_pane_chord_so_the_menu_always_gets_it() {
-    let cmd = Modifiers { command: true, shift: false, control: false, option: false };
+    let cmd = Modifiers {
+        command: true,
+        shift: false,
+        control: false,
+        option: false,
+    };
     assert!(
         !claims_pane_chord(0, cmd, ",", true, false),
         "⌘, must reach NSApp.mainMenu on every layout, not just the ones where the \
@@ -82,36 +105,40 @@ fn settings_comma_is_never_a_pane_chord_so_the_menu_always_gets_it() {
 /// unconditionally it would have eaten a chord the terminal might want later.
 #[test]
 fn the_settings_reset_chord_is_only_claimed_while_that_screen_is_up() {
-    let shift = Modifiers { command: true, shift: true, control: false, option: false };
+    let shift = Modifiers {
+        command: true,
+        shift: true,
+        control: false,
+        option: false,
+    };
     assert!(!claims_pane_chord(0, shift, "r", true, false));
     assert!(claims_pane_chord(0, shift, "r", true, true));
 }
 
 use super::STARTUP_GRACE_SECONDS;
-use super::divider_position;
 use super::claims_pane_chord;
+use super::divider_position;
 use super::input_loss_is_audible;
-use mt_gpu::grid::TITLEBAR_POINTS;
 use super::{
     AUTOSCROLL_FULL_TILT_POINTS, AUTOSCROLL_MAX_LINES, AUTOSCROLL_MIN_LINES, Button,
-    ExitDisposition, FocusDirection, FontSizeChord, MouseEvent, NSEventModifierFlags,
-    PaneRect, PaneRemoval, ReleaseOwed, ScrollHistoryKey, SplitPlacement, SplitSide,
-    RESIZE_SPLIT_STEP_POINTS, TabTarget, autoscroll_lines_per_second,
-    display_frame_delta, divider_move, equalize_moves, exit_disposition, focus_direction,
-    font_size_chord, goto_tab, guard, is_maximize_chord,
-    effective_option_mode, is_us_input_source_id, legacy_us_dead_key, link_hover_armed,
-    maximize_moves, neighbour_pane, new_pane_slot, option_side_policy, pane_in_direction,
-    pane_owns_caret, pane_removal,
+    EffectiveOptionMode, ExitDisposition, FocusDirection, FontSizeChord, MouseEvent,
+    NSEventModifierFlags, PaneRect, PaneRemoval, RESIZE_SPLIT_STEP_POINTS, ReleaseOwed,
+    ScrollHistoryKey, SplitPlacement, SplitSide, TabTarget, autoscroll_lines_per_second,
+    display_frame_delta, divider_move, effective_option_mode, equalize_moves, exit_disposition,
+    focus_direction, font_size_chord, goto_tab, guard, is_maximize_chord, is_us_input_source_id,
+    legacy_us_dead_key, link_hover_armed, maximize_moves, neighbour_pane, new_pane_slot,
+    option_side_policy, pane_in_direction, pane_owns_caret, pane_removal,
     pane_to_focus_after_close, panic_message, release_report_cell, scroll_history_key,
     scroll_page_lines, selection_drag_started, selection_origin_at, settle_dividers,
     split_placement, tab_step, terminal_modifiers, text_input_owns_key, titlebar_contains_y,
-    wants_mouse_moved, window_is_opaque, EffectiveOptionMode,
+    wants_mouse_moved, window_is_opaque,
 };
 use super::{BellAction, bell_action};
 use super::{DEFAULT_TITLE, TitleUpdate, folder_label, title_update, window_title};
 use crate::keys::{Modifiers, vk};
 use mt_core::ChildExit;
 use mt_core::mouse::Tracking;
+use mt_gpu::grid::TITLEBAR_POINTS;
 
 /// Inside the grid nothing scrolls — this zero is what ends an autoscroll when the
 /// pointer comes back, and it has to be exactly zero rather than merely small.
@@ -222,7 +249,10 @@ fn terminal_alt_option_bypasses_the_input_method() {
 
 #[test]
 fn native_option_characters_reach_the_legacy_encoder_without_escape() {
-    let physical = Modifiers { option: true, ..Modifiers::default() };
+    let physical = Modifiers {
+        option: true,
+        ..Modifiers::default()
+    };
     let native = terminal_modifiers(physical, EffectiveOptionMode::Native, VK_F);
     assert!(!native.option);
     for (character, expected) in [
@@ -236,7 +266,10 @@ fn native_option_characters_reach_the_legacy_encoder_without_escape() {
         ("}", b"}".as_slice()),
         ("€", "€".as_bytes()),
     ] {
-        assert_eq!(crate::keys::encode(VK_F, character, native).as_deref(), Some(expected));
+        assert_eq!(
+            crate::keys::encode(VK_F, character, native).as_deref(),
+            Some(expected)
+        );
     }
 
     let esc = terminal_modifiers(physical, EffectiveOptionMode::Esc, VK_F);
@@ -396,11 +429,11 @@ fn a_drag_refreshes_an_owed_cell_without_creating_one() {
     assert_eq!(owed.take_owed(Button::Left), Some((5, 5)));
 }
 
-#[path = "tests/pane_layout.rs"]
-mod pane_layout;
 #[path = "tests/lifecycle.rs"]
 mod lifecycle;
 #[path = "tests/navigation.rs"]
 mod navigation;
+#[path = "tests/pane_layout.rs"]
+mod pane_layout;
 #[path = "tests/titles.rs"]
 mod titles;

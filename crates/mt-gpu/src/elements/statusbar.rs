@@ -135,32 +135,32 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &SessionStatus, cache: &mut Status
     // this bar four times too bright. Only the text below is ours.
     let flat = theme.material.is_none();
     if flat {
-    kit.push_shape(ShapeInstance {
-        origin: [rect.x as f32, rect.y as f32],
-        size: [rect.w as f32, rect.h as f32],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: theme.bg0(),
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: 0,
-        square_corners: 0,
-    });
+        kit.push_shape(ShapeInstance {
+            origin: [rect.x as f32, rect.y as f32],
+            size: [rect.w as f32, rect.h as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: theme.bg0(),
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: 0,
+        });
 
-    // §7: `top border 0.5 pt rgba(255,255,255,.06)`.
-    kit.push_shape(ShapeInstance {
-        origin: [rect.x as f32, rect.y as f32],
-        size: [rect.w as f32, (0.5 * m.device_scale).max(1.0) as f32],
-        radius: 0.0,
-        stroke_w: 0.0,
-        fill: rule(&theme, 1.0),
-        stroke_col: 0,
-        grad_to: 0,
-        birth_ms: 0,
-        anim: 0,
-        square_corners: 0,
-    });
+        // §7: `top border 0.5 pt rgba(255,255,255,.06)`.
+        kit.push_shape(ShapeInstance {
+            origin: [rect.x as f32, rect.y as f32],
+            size: [rect.w as f32, (0.5 * m.device_scale).max(1.0) as f32],
+            radius: 0.0,
+            stroke_w: 0.0,
+            fill: rule(&theme, 1.0),
+            stroke_col: 0,
+            grad_to: 0,
+            birth_ms: 0,
+            anim: 0,
+            square_corners: 0,
+        });
     }
 
     // 12 pt mono (spec called for 10), centred in the 28 pt band — not the grid's own size,
@@ -308,7 +308,12 @@ mod tests {
             let mut cache = StatusBarCache::default();
             draw(
                 &mut kit,
-                Rect { x: 0.0, y: 0.0, w: width, h: 28.0 * SCALE },
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: width,
+                    h: 28.0 * SCALE,
+                },
                 model,
                 &mut cache,
             );
@@ -340,7 +345,10 @@ mod tests {
 
     #[test]
     fn a_plain_directory_with_no_branch_draws_no_separator() {
-        let plain = SessionStatus { branch: "", ..model() };
+        let plain = SessionStatus {
+            branch: "",
+            ..model()
+        };
         let (list, theme) = draw_model(&plain, 900.0);
         let sep_colour = theme.d4();
         // The separator only ever appears alongside a branch; an empty branch must not
@@ -399,7 +407,10 @@ mod tests {
             .filter(|g| g.color == path_colour)
             .map(|g| g.origin[0])
             .fold(f32::MIN, f32::max);
-        assert!(rightmost < 420.0, "the path ran past the bar's own width: {rightmost}");
+        assert!(
+            rightmost < 420.0,
+            "the path ran past the bar's own width: {rightmost}"
+        );
     }
 
     /// (sep, ok, modified, dim2, dirty) — distinct sentinels, so a run that picked the
@@ -420,7 +431,10 @@ mod tests {
         assert_eq!(home_relative("/Users/alexander/src", home), None);
         assert_eq!(home_relative("/etc/passwd", home), None);
         // A trailing slash on $HOME must not change the answer.
-        assert_eq!(home_relative("/Users/alex/src", "/Users/alex/"), Some("/src"));
+        assert_eq!(
+            home_relative("/Users/alex/src", "/Users/alex/"),
+            Some("/src")
+        );
         // An unset $HOME leaves every path alone rather than matching everything.
         assert_eq!(home_relative("/Users/alex/src", ""), None);
     }
@@ -449,7 +463,11 @@ mod tests {
     #[test]
     fn drawing_the_same_model_twice_does_not_reallocate_the_git_run() {
         let mut cache = StatusBarCache::default();
-        let model = SessionStatus { branch: "main", added: 3, ..Default::default() };
+        let model = SessionStatus {
+            branch: "main",
+            added: 3,
+            ..Default::default()
+        };
         let (sep, ok, modified, dim2, dirty) = COLOURS;
         cache.git_run(&model, sep, ok, modified, dim2, dirty);
         let first_ptr = cache.run.as_ptr();
@@ -459,7 +477,10 @@ mod tests {
         // buffer, so the pointer alone cannot tell the two apart; `generation` can, since
         // it is only bumped on an actual rebuild.
         cache.git_run(&model, sep, ok, modified, dim2, dirty);
-        assert_eq!(cache.generation, generation_before, "unchanged model must not rebuild");
+        assert_eq!(
+            cache.generation, generation_before,
+            "unchanged model must not rebuild"
+        );
         assert_eq!(
             cache.run.as_ptr(),
             first_ptr,
@@ -471,8 +492,14 @@ mod tests {
     fn a_changed_branch_rebuilds_the_cached_run() {
         let mut cache = StatusBarCache::default();
         let (sep, ok, modified, dim2, dirty) = COLOURS;
-        let a = SessionStatus { branch: "main", ..Default::default() };
-        let b = SessionStatus { branch: "feature", ..Default::default() };
+        let a = SessionStatus {
+            branch: "main",
+            ..Default::default()
+        };
+        let b = SessionStatus {
+            branch: "feature",
+            ..Default::default()
+        };
         cache.git_run(&a, sep, ok, modified, dim2, dirty);
         let run = cache.git_run(&b, sep, ok, modified, dim2, dirty);
         assert!(run.iter().any(|(s, _)| s.contains("feature")));
@@ -483,11 +510,15 @@ mod tests {
         // A theme switch changes the resolved colours without touching the branch or
         // counts — the cache must not keep serving the old palette.
         let mut cache = StatusBarCache::default();
-        let model = SessionStatus { branch: "main", ..Default::default() };
+        let model = SessionStatus {
+            branch: "main",
+            ..Default::default()
+        };
         cache.git_run(&model, 1, 2, 3, 4, 5);
         let run = cache.git_run(&model, 10, 20, 30, 40, 50);
         assert!(
-            run.iter().any(|(s, colour)| s.contains("main") && *colour == 20),
+            run.iter()
+                .any(|(s, colour)| s.contains("main") && *colour == 20),
             "the branch kept the stale colour after the palette changed"
         );
     }
@@ -504,7 +535,12 @@ mod tests {
         let theme = default_theme();
         let m = Metrics::new(SCALE, 6.0 * SCALE, 16.0 * SCALE);
         let mut cache = StatusBarCache::default();
-        let rect = Rect { x: 0.0, y: 0.0, w: 900.0, h: 28.0 * SCALE };
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 900.0,
+            h: 28.0 * SCALE,
+        };
         let model = model();
 
         let mut cold = DrawList::default();
@@ -518,7 +554,10 @@ mod tests {
             // Same cache as above, same model: this call is the cache hit.
             draw(&mut kit, rect, &model, &mut cache);
         }
-        assert_eq!(cold.glyphs, warm.glyphs, "a warm cache drew different glyphs");
+        assert_eq!(
+            cold.glyphs, warm.glyphs,
+            "a warm cache drew different glyphs"
+        );
         assert_eq!(
             cold.shapes.len(),
             warm.shapes.len(),

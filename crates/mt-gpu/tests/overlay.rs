@@ -30,7 +30,9 @@ struct Harness {
 ///
 /// Returns `None` where there is no Metal device, like every other test in this crate.
 fn harness(name: &str) -> Option<Harness> {
-    let guard = CONFIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = CONFIG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = std::env::temp_dir().join(format!("mt-overlay-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).ok()?;
@@ -152,7 +154,8 @@ fn an_external_edit_is_reported_once_for_all_tabs_to_adopt() {
         ctx,
         settings: path,
         ..
-    }) = harness("external-broadcast") else {
+    }) = harness("external-broadcast")
+    else {
         eprintln!("no Metal device; skipping");
         return;
     };
@@ -165,13 +168,28 @@ fn an_external_edit_is_reported_once_for_all_tabs_to_adopt() {
     .expect("write external settings");
 
     renderer.poll_session(1.0);
-    assert_eq!(renderer.theme.key, "ember", "the observing tab did not reload");
-    assert!(renderer.took_setting_change(), "the reload requested no broadcast");
-    assert!(!renderer.took_setting_change(), "one reload requested two broadcasts");
-    assert_ne!(second.theme.key, "ember", "the fixture adopted without a broadcast");
+    assert_eq!(
+        renderer.theme.key, "ember",
+        "the observing tab did not reload"
+    );
+    assert!(
+        renderer.took_setting_change(),
+        "the reload requested no broadcast"
+    );
+    assert!(
+        !renderer.took_setting_change(),
+        "one reload requested two broadcasts"
+    );
+    assert_ne!(
+        second.theme.key, "ember",
+        "the fixture adopted without a broadcast"
+    );
 
     second.adopt_all_settings();
-    assert_eq!(second.theme.key, "ember", "the peer did not adopt the shared document");
+    assert_eq!(
+        second.theme.key, "ember",
+        "the peer did not adopt the shared document"
+    );
     assert_eq!(
         mt_gpu::settings_store::shared()
             .borrow()
@@ -191,7 +209,8 @@ fn running_a_theme_command_applies_it_and_writes_the_file() {
         mut renderer,
         settings: path,
         ..
-    }) = harness("theme") else {
+    }) = harness("theme")
+    else {
         eprintln!("no Metal device; skipping");
         return;
     };
@@ -206,9 +225,15 @@ fn running_a_theme_command_applies_it_and_writes_the_file() {
     type_query(&mut renderer, "use ember");
     let (outcome, shell) = renderer.overlay_key(Key::Enter, Mods::default(), 0.0);
     assert_eq!(outcome, KeyOutcome::Consumed);
-    assert!(shell.is_none(), "a theme change needs nothing from the window");
+    assert!(
+        shell.is_none(),
+        "a theme change needs nothing from the window"
+    );
 
-    assert_eq!(renderer.theme.key, "ember", "the palette did not apply the theme");
+    assert_eq!(
+        renderer.theme.key, "ember",
+        "the palette did not apply the theme"
+    );
     let written = std::fs::read_to_string(&path).expect("the settings file was not written");
     assert!(
         written.contains("theme = \"ember\""),
@@ -261,7 +286,8 @@ fn escape_leaves_no_trace() {
         mut renderer,
         settings: path,
         ..
-    }) = harness("escape") else {
+    }) = harness("escape")
+    else {
         eprintln!("no Metal device; skipping");
         return;
     };
@@ -272,7 +298,11 @@ fn escape_leaves_no_trace() {
     type_query(&mut renderer, "use abyss");
     let (outcome, shell) = renderer.overlay_key(Key::Escape, Mods::default(), 0.0);
 
-    assert_eq!(outcome, KeyOutcome::Consumed, "esc must not reach the session");
+    assert_eq!(
+        outcome,
+        KeyOutcome::Consumed,
+        "esc must not reach the session"
+    );
     assert!(shell.is_none());
     assert_eq!(renderer.theme.key, theme);
     assert_eq!(renderer.flags_mask, flags);
@@ -428,7 +458,10 @@ fn clearing_drops_the_scrollback_and_keeps_the_prompt() {
         0.0,
         "⌘K left history behind — that is `clear(1)`, not a clear"
     );
-    assert!(renderer.is_at_bottom(), "the viewport was left scrolled back");
+    assert!(
+        renderer.is_at_bottom(),
+        "the viewport was left scrolled back"
+    );
 }
 
 /// `⌘F` — the whole find loop through the real renderer: open, type, walk, dismiss.
@@ -451,7 +484,11 @@ fn the_find_panel_searches_and_esc_puts_the_caret_back() {
     let before = r.cursor_cell();
 
     type_query(r, "the");
-    assert_eq!(r.find_panel().query(), "the", "the panel dropped a character");
+    assert_eq!(
+        r.find_panel().query(),
+        "the",
+        "the panel dropped a character"
+    );
 
     // ⏎ walks; the panel is told where it landed so the counter can say `n/N`.
     let (outcome, _) = r.overlay_key(Key::Enter, Mods::default(), 0.0);
@@ -471,7 +508,10 @@ fn the_find_panel_searches_and_esc_puts_the_caret_back() {
     assert_eq!(outcome, KeyOutcome::Consumed);
     // `close` starts the fade — the panel is drawn out rather than cut, so `kind` is
     // still `Find` until it lands. What matters here is that it gave the keyboard back.
-    assert!(!r.overlay_has_focus(), "esc left the panel holding the keyboard");
+    assert!(
+        !r.overlay_has_focus(),
+        "esc left the panel holding the keyboard"
+    );
     assert_eq!(r.cursor_cell(), before, "the find panel moved the caret");
     // The panel keeps its text — every find bar returns you to what you last looked
     // for — while the renderer drops its own copy so the matches stop being marked.

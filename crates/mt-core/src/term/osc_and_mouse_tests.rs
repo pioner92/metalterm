@@ -20,7 +20,11 @@ fn placing_an_element_reserves_whole_rows_and_leaves_the_cursor_below() {
     term.place_object(anchor, InlineObject { kind: 11, rows: 3 });
 
     assert!(anchor > before, "the element did not start on a fresh line");
-    assert_eq!(term.cursor_line(), anchor + 3, "the cursor is not below the element");
+    assert_eq!(
+        term.cursor_line(),
+        anchor + 3,
+        "the cursor is not below the element"
+    );
 
     // Exactly the reserved lines carry the tag.
     assert!(term.objects().at(anchor).is_some());
@@ -29,7 +33,10 @@ fn placing_an_element_reserves_whole_rows_and_leaves_the_cursor_below() {
         term.objects().at(anchor + 3).is_none(),
         "the tag ran past the rows the element reserved"
     );
-    assert!(term.objects().at(before).is_none(), "the prompt line was claimed");
+    assert!(
+        term.objects().at(before).is_none(),
+        "the prompt line was claimed"
+    );
 }
 
 /// §5: an inline object lives at an absolute line, so it must die when that line
@@ -141,7 +148,10 @@ fn primary_da_claims_nothing_we_cannot_do() {
         .trim_end_matches('c')
         .split(';')
         .collect();
-    assert!(!params.contains(&"4"), "sixel claimed but not implemented: {reply}");
+    assert!(
+        !params.contains(&"4"),
+        "sixel claimed but not implemented: {reply}"
+    );
 }
 
 /// Three combining marks on one base survive, because real text has them.
@@ -200,7 +210,9 @@ fn a_third_mark_survives_the_trip_into_history() {
         feed(&mut t, "x\r\n");
     }
     let oldest = t.line_range().start;
-    let line = t.absolute_line(oldest).expect("the scrolled-off line is still readable");
+    let line = t
+        .absolute_line(oldest)
+        .expect("the scrolled-off line is still readable");
     let mut text = String::new();
     line.write_text(0, 20, &mut text);
     assert_eq!(
@@ -230,7 +242,10 @@ fn copying_a_cluster_yields_every_scalar_live_and_from_history() {
     t.absolute_line(t.line_range().start)
         .expect("the live line")
         .write_text(0, 20, &mut live);
-    assert_eq!(live, family, "a copy off the live grid lost part of the cluster");
+    assert_eq!(
+        live, family,
+        "a copy off the live grid lost part of the cluster"
+    );
 
     feed(&mut t, "\r\n");
     for _ in 0..6 {
@@ -241,7 +256,10 @@ fn copying_a_cluster_yields_every_scalar_live_and_from_history() {
     t.absolute_line(oldest)
         .expect("the scrolled-off line is still readable")
         .write_text(0, 20, &mut scrolled);
-    assert_eq!(scrolled, family, "history dropped part of a cluster the grid had kept");
+    assert_eq!(
+        scrolled, family,
+        "history dropped part of a cluster the grid had kept"
+    );
 }
 
 /// **The renderer's seam, asserted from the model side.**
@@ -258,10 +276,18 @@ fn a_cluster_reaches_the_render_seam_whole() {
     feed(&mut t, &format!("{family}M"));
 
     let lead = crate::source::GridSource::cell(&t, 0, 0).expect("the family's lead cell");
-    assert_ne!(lead.cluster, crate::screen::NO_CLUSTER, "no id on the lead cell");
-    assert_eq!(lead.ch, '\u{1F468}', "the lead keeps the first scalar as its character");
+    assert_ne!(
+        lead.cluster,
+        crate::screen::NO_CLUSTER,
+        "no id on the lead cell"
+    );
     assert_eq!(
-        lead.marks, crate::screen::NO_MARKS,
+        lead.ch, '\u{1F468}',
+        "the lead keeps the first scalar as its character"
+    );
+    assert_eq!(
+        lead.marks,
+        crate::screen::NO_MARKS,
         "the joiners must be in the cluster, not in `marks` — a cell carrying both takes \
          the stacking path in `fill_row` and draws the parts on top of each other"
     );
@@ -287,7 +313,11 @@ fn a_fourth_combining_mark_is_still_dropped() {
     feed(&mut t, "e\u{0300}\u{0301}\u{0302}\u{0303}");
     let cell = t.cell(0, 0).expect("the base landed on the first cell");
     let kept = cell.marks.iter().filter(|c| **c != '\0').count();
-    assert_eq!(kept, crate::screen::MAX_MARKS, "the cap is MAX_MARKS, whatever it is");
+    assert_eq!(
+        kept,
+        crate::screen::MAX_MARKS,
+        "the cap is MAX_MARKS, whatever it is"
+    );
 }
 
 /// DECRQM's status `0` is defined as **"not recognized"** — xterm's ctlseqs, on
@@ -344,8 +374,8 @@ fn decrqm_never_calls_a_mode_we_act_on_unrecognized() {
     assert_eq!(
         answered,
         vec![
-            1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049,
-            2004, 2026, 2027, 2031, 2048
+            1, 6, 7, 9, 12, 25, 47, 66, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1049, 2004, 2026,
+            2027, 2031, 2048
         ],
         "the set of DEC private modes DECRQM answers for changed. If a mode was added, \
          add it here; if one vanished, its `'p'` arm was dropped while its `'h'`/`'l'` \
@@ -439,7 +469,10 @@ fn decscusr_zero_returns_the_caret_to_the_user_setting() {
 fn a_bare_q_without_the_space_is_not_decscusr() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b[2q");
-    assert_eq!(t.state.cursor_shape, None, "DECSCUSR needs the SP intermediate");
+    assert_eq!(
+        t.state.cursor_shape, None,
+        "DECSCUSR needs the SP intermediate"
+    );
 }
 
 /// The report is the pinned input's only source once it arrives, so what lands in
@@ -496,13 +529,20 @@ fn the_high_water_line_only_moves_when_output_reaches_further() {
 
     // Output that scrolls the screen does reach further.
     feed(&mut t, "\x1b[4;1H\r\nfour\r\nfive");
-    assert!(t.high_line() > 2, "output past the last line must advance it");
+    assert!(
+        t.high_line() > 2,
+        "output past the last line must advance it"
+    );
 
     // A full-screen program owns its canvas and repaints it; nothing there arrives.
     let high = t.high_line();
     feed(&mut t, "\x1b[?1049h");
     feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf");
-    assert_eq!(t.high_line(), high, "the alternate screen has no history to extend");
+    assert_eq!(
+        t.high_line(),
+        high,
+        "the alternate screen has no history to extend"
+    );
 }
 
 #[test]
@@ -543,7 +583,10 @@ fn osc_7784_records_history_ghost_text_without_joining_it_to_the_command() {
 #[test]
 fn osc_7784_unescapes_the_separators_it_had_to_encode() {
     let mut t = term(80, 24);
-    feed(&mut t, "\x1b]7784;buf;0;for i in 1 2\\x3bdo echo $i\\ndone\x07");
+    feed(
+        &mut t,
+        "\x1b]7784;buf;0;for i in 1 2\\x3bdo echo $i\\ndone\x07",
+    );
     assert_eq!(
         t.edit_line().unwrap().text(),
         "for i in 1 2;do echo $i\ndone"
@@ -558,7 +601,11 @@ fn osc_7784_only_moves_its_revision_when_the_buffer_changes() {
     feed(&mut t, "\x1b]7784;buf;2;ls\x07");
     let revision = t.edit_line_revision();
     feed(&mut t, "\x1b]7784;buf;2;ls\x07");
-    assert_eq!(t.edit_line_revision(), revision, "an identical report is not news");
+    assert_eq!(
+        t.edit_line_revision(),
+        revision,
+        "an identical report is not news"
+    );
     feed(&mut t, "\x1b]7784;buf;3;ls \x07");
     assert_eq!(t.edit_line_revision(), revision + 1);
 }
@@ -572,7 +619,10 @@ fn a_new_prompt_forgets_the_reported_buffer() {
     feed(&mut t, "\x1b]7784;buf;2;ls\x07");
     assert!(t.edit_line().is_some());
     feed(&mut t, "\x1b]133;A\x07");
-    assert!(t.edit_line().is_none(), "the report outlived its shell's prompt");
+    assert!(
+        t.edit_line().is_none(),
+        "the report outlived its shell's prompt"
+    );
 
     // A shell that does report re-establishes it at once, and an empty buffer is a
     // report like any other — not a reason to fall back.
@@ -629,13 +679,27 @@ fn bold_and_faint_replace_each_other_rather_than_stacking() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b[1m\x1b[2ma");
     let faint = t.state.screen.cell(0, 0).unwrap();
-    assert!(faint.flags & flags::DIM != 0, "SGR 2 after SGR 1 set no faint");
-    assert_eq!(faint.flags & flags::BOLD, 0, "SGR 2 left the earlier bold standing");
+    assert!(
+        faint.flags & flags::DIM != 0,
+        "SGR 2 after SGR 1 set no faint"
+    );
+    assert_eq!(
+        faint.flags & flags::BOLD,
+        0,
+        "SGR 2 left the earlier bold standing"
+    );
 
     feed(&mut t, "\x1b[1mb");
     let bold = t.state.screen.cell(1, 0).unwrap();
-    assert!(bold.flags & flags::BOLD != 0, "SGR 1 after SGR 2 set no bold");
-    assert_eq!(bold.flags & flags::DIM, 0, "SGR 1 left the earlier faint standing");
+    assert!(
+        bold.flags & flags::BOLD != 0,
+        "SGR 1 after SGR 2 set no bold"
+    );
+    assert_eq!(
+        bold.flags & flags::DIM,
+        0,
+        "SGR 1 left the earlier faint standing"
+    );
 }
 
 /// SGR 5 and SGR 8 were parsed nowhere: `xterm-256color`, which this entry inherits
@@ -706,7 +770,10 @@ fn every_underline_style_is_parsed() {
         let mut t = term(80, 24);
         feed(&mut t, &format!("\x1b[4:{param}mx"));
         let cell = t.state.screen.cell(0, 0).unwrap();
-        assert!(cell.flags & flags::UNDERLINE != 0, "4:{param} set no underline");
+        assert!(
+            cell.flags & flags::UNDERLINE != 0,
+            "4:{param} set no underline"
+        );
         assert_eq!(UnderlineStyle::from_flags(cell.flags), want, "4:{param}");
     }
 }
@@ -753,12 +820,24 @@ fn sgr_58_reads_every_form_38_reads() {
 fn sgr_59_and_the_pen_resets_clear_the_underline_colour() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b[4;58;2;255;0;0mx\x1b[59my");
-    assert_eq!(t.state.screen.ul_colour_at(0, 0), 0xff00_00ff, "the fixture must set one");
-    assert_eq!(t.state.screen.ul_colour_at(1, 0), NO_UL_COLOUR, "SGR 59 did not clear it");
+    assert_eq!(
+        t.state.screen.ul_colour_at(0, 0),
+        0xff00_00ff,
+        "the fixture must set one"
+    );
+    assert_eq!(
+        t.state.screen.ul_colour_at(1, 0),
+        NO_UL_COLOUR,
+        "SGR 59 did not clear it"
+    );
 
     let mut t = term(80, 24);
     feed(&mut t, "\x1b[4;58;2;255;0;0mx\x1b[0m\x1b[4my");
-    assert_eq!(t.state.screen.ul_colour_at(1, 0), NO_UL_COLOUR, "SGR 0 did not clear it");
+    assert_eq!(
+        t.state.screen.ul_colour_at(1, 0),
+        NO_UL_COLOUR,
+        "SGR 0 did not clear it"
+    );
 
     // DECSC with no colour, set one, DECRC: the restore must take the colour away.
     let mut t = term(80, 24);
@@ -790,7 +869,11 @@ fn a_run_of_characters_all_carry_the_underline_colour() {
     // And the run resumes once the colour is cleared, with nothing left behind.
     feed(&mut t, "\x1b[59m\r\nijkl");
     for col in 0..4 {
-        assert_eq!(t.state.screen.ul_colour_at(col, 1), NO_UL_COLOUR, "column {col}");
+        assert_eq!(
+            t.state.screen.ul_colour_at(col, 1),
+            NO_UL_COLOUR,
+            "column {col}"
+        );
     }
 }
 
@@ -802,7 +885,10 @@ fn a_bare_underline_reads_back_as_single() {
     feed(&mut t, "\x1b[4mx");
     let cell = t.state.screen.cell(0, 0).unwrap();
     assert!(cell.flags & flags::UNDERLINE != 0);
-    assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
+    assert_eq!(
+        UnderlineStyle::from_flags(cell.flags),
+        UnderlineStyle::Single
+    );
 }
 
 /// C2: the counters count damage *events*, not calls and not dirty rows.
@@ -932,7 +1018,11 @@ fn a_blank_cannot_inherit_a_structural_bit() {
     let smuggled = flags::WIDE | flags::WIDE_TRAIL | flags::CURSOR_CELL | flags::DEFAULT_FG;
     let blank = Blank::new(7, smuggled | flags::UNDERLINE, 0);
     assert_eq!(blank.flags & smuggled, 0, "a structural bit rode along");
-    assert_ne!(blank.flags & flags::UNDERLINE, 0, "the attribute was dropped");
+    assert_ne!(
+        blank.flags & flags::UNDERLINE,
+        0,
+        "the attribute was dropped"
+    );
 }
 
 /// `4:0` is off, not a style — so it cannot simply OR the flag in.
@@ -941,7 +1031,11 @@ fn underline_zero_turns_it_off() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b[4:3m\x1b[4:0mx");
     let cell = t.state.screen.cell(0, 0).unwrap();
-    assert_eq!(cell.flags & flags::UNDERLINE, 0, "4:0 must clear the underline");
+    assert_eq!(
+        cell.flags & flags::UNDERLINE,
+        0,
+        "4:0 must clear the underline"
+    );
 }
 
 /// An unknown style still means "this text is marked". Dropping it would lose that.
@@ -951,7 +1045,10 @@ fn an_unknown_underline_style_still_underlines() {
     feed(&mut t, "\x1b[4:9mx");
     let cell = t.state.screen.cell(0, 0).unwrap();
     assert!(cell.flags & flags::UNDERLINE != 0);
-    assert_eq!(UnderlineStyle::from_flags(cell.flags), UnderlineStyle::Single);
+    assert_eq!(
+        UnderlineStyle::from_flags(cell.flags),
+        UnderlineStyle::Single
+    );
 }
 
 /// SGR 24 has to take the style with it, or the next bare `4` inherits a curl.
@@ -972,7 +1069,10 @@ fn overline_is_set_and_cleared() {
     let mut t = term(80, 24);
     feed(&mut t, "\x1b[53mx\x1b[55my");
     assert!(t.state.screen.cell(0, 0).unwrap().flags & flags::OVERLINE != 0);
-    assert_eq!(t.state.screen.cell(1, 0).unwrap().flags & flags::OVERLINE, 0);
+    assert_eq!(
+        t.state.screen.cell(1, 0).unwrap().flags & flags::OVERLINE,
+        0
+    );
 }
 
 /// The style lives in bits the mask has to carry, or it is stripped on write — the
@@ -1016,9 +1116,7 @@ fn osc_8_opens_and_closes_a_link_without_printing_it() {
     feed(&mut t, "\x1b]8;;https://example.com\x07text\x1b]8;;\x07");
 
     assert_eq!(t.state.link_id, NO_LINK, "the empty uri closes the link");
-    let line: String = (0..4)
-        .map(|c| t.cell(c, 0).map_or(' ', |x| x.ch))
-        .collect();
+    let line: String = (0..4).map(|c| t.cell(c, 0).map_or(' ', |x| x.ch)).collect();
     assert_eq!(line, "text", "the uri leaked into the grid");
 }
 
@@ -1083,7 +1181,11 @@ fn overwriting_a_linked_cell_drops_its_link() {
 fn a_hyperlink_survives_the_scroll_into_history() {
     let mut t = Term::new(40, 5);
     feed(&mut t, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
-    let before = t.state.screen.link_span(0, 0).expect("the link was written");
+    let before = t
+        .state
+        .screen
+        .link_span(0, 0)
+        .expect("the link was written");
 
     // Off the top of the screen. The line keeps its absolute number as it goes.
     for _ in 0..8 {
@@ -1099,7 +1201,10 @@ fn a_hyperlink_survives_the_scroll_into_history() {
         .screen
         .link_span(0, 0)
         .expect("the id was dropped on the row's way into history");
-    assert_eq!(after, before, "the scroll into history changed the link's run");
+    assert_eq!(
+        after, before,
+        "the scroll into history changed the link's run"
+    );
     assert_eq!(t.state.links.uri(after.2), Some("https://example.com"));
 }
 
@@ -1114,8 +1219,15 @@ fn a_hyperlink_survives_the_scroll_into_history() {
 #[test]
 fn a_hyperlink_survives_the_resize_that_rewraps_its_line() {
     let mut t = Term::new(20, 5);
-    feed(&mut t, "\x1b]8;;https://example.com/a\x07one two three four\x1b]8;;\x07");
-    let before = t.state.screen.link_span(0, 0).expect("the link was written");
+    feed(
+        &mut t,
+        "\x1b]8;;https://example.com/a\x07one two three four\x1b]8;;\x07",
+    );
+    let before = t
+        .state
+        .screen
+        .link_span(0, 0)
+        .expect("the link was written");
 
     // Narrow enough that the line has to wrap, which is what makes this a rewrap
     // rather than a truncation.

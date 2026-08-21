@@ -144,8 +144,14 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
     /// buffer, in the same order, still one logical line each.
     fn tail(renderer: &Renderer) -> Vec<String> {
         let lines = logical_lines(renderer);
-        let mut tail: Vec<String> =
-            lines.iter().filter(|(text, _)| !text.is_empty()).rev().take(2).cloned().map(|(text, _)| text).collect();
+        let mut tail: Vec<String> = lines
+            .iter()
+            .filter(|(text, _)| !text.is_empty())
+            .rev()
+            .take(2)
+            .cloned()
+            .map(|(text, _)| text)
+            .collect();
         tail.reverse();
         tail
     }
@@ -166,9 +172,8 @@ fn a_regrid_keeps_the_scrollback_and_the_line_under_the_caret() {
     // moment something else takes that place. Measured, not supposed: under a
     // full-suite run this test failed `"❯" vs ""` once in seven, having snapshotted
     // the half-drawn bottom and then found the prompt on it.
-    let prompt_back = |renderer: &Renderer| {
-        tail(renderer).last().is_some_and(|line| line != "line 120")
-    };
+    let prompt_back =
+        |renderer: &Renderer| tail(renderer).last().is_some_and(|line| line != "line 120");
     for _ in 0..600 {
         now += 0.01;
         renderer.poll_session(now);
@@ -422,7 +427,11 @@ fn narrowing_the_window_rewraps_the_output_instead_of_cutting_it() {
     // Long enough to need most of the width, so halving it must wrap.
     let width = usize::from(renderer.layout.cols).saturating_sub(12);
     let body = "=".repeat(width.saturating_sub(11));
-    renderer.send_input(format!("printf 'HEAD{body}TAIL\\n'\r").as_bytes(), 0.0, false);
+    renderer.send_input(
+        format!("printf 'HEAD{body}TAIL\\n'\r").as_bytes(),
+        0.0,
+        false,
+    );
 
     /// Every visible row, joined — the cheapest way to ask "is this text still here".
     fn visible(renderer: &Renderer) -> String {
@@ -609,10 +618,22 @@ fn a_wide_drag_does_not_duplicate_the_output_behind_it() {
 
 #[test]
 fn the_settle_eases_out_and_reports_settled_when_idle() {
-    assert_eq!(settle_progress(None, 12.0), 1.0, "nothing settling is settled");
-    assert_eq!(settle_progress(Some(1.0), 1.0), 0.0, "starts at the old layout");
+    assert_eq!(
+        settle_progress(None, 12.0),
+        1.0,
+        "nothing settling is settled"
+    );
+    assert_eq!(
+        settle_progress(Some(1.0), 1.0),
+        0.0,
+        "starts at the old layout"
+    );
     assert_eq!(settle_progress(Some(1.0), 1.0 + SETTLE_SECONDS), 1.0);
-    assert_eq!(settle_progress(Some(1.0), 99.0), 1.0, "clamped past the end");
+    assert_eq!(
+        settle_progress(Some(1.0), 99.0),
+        1.0,
+        "clamped past the end"
+    );
     // Cubic ease-out: half the time is well past half the distance.
     let half = settle_progress(Some(0.0), SETTLE_SECONDS / 2.0);
     assert!((0.8..0.9).contains(&half), "not an ease-out: {half}");
@@ -723,13 +744,21 @@ fn the_old_layout_reaches_the_row_and_cell_buffers() {
 
     let width = usize::from(renderer.layout.cols).saturating_sub(12);
     let body = "=".repeat(width.saturating_sub(11));
-    renderer.send_input(format!("printf 'HEAD{body}TAIL\\n'\r").as_bytes(), 0.0, false);
+    renderer.send_input(
+        format!("printf 'HEAD{body}TAIL\\n'\r").as_bytes(),
+        0.0,
+        false,
+    );
     let mut now = 0.0;
     for _ in 0..600 {
         now += 0.01;
         renderer.poll_session(now);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        if renderer.session.as_ref().is_some_and(|s| s.cursor_line() > 1) {
+        if renderer
+            .session
+            .as_ref()
+            .is_some_and(|s| s.cursor_line() > 1)
+        {
             break;
         }
     }
@@ -753,6 +782,9 @@ fn the_old_layout_reaches_the_row_and_cell_buffers() {
             }),
         "no cell reports having changed column"
     );
-    assert_eq!(renderer.uniforms().reflow_p, 0.0, "the settle starts at the old layout");
+    assert_eq!(
+        renderer.uniforms().reflow_p,
+        0.0,
+        "the settle starts at the old layout"
+    );
 }
-

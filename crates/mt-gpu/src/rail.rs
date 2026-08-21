@@ -56,7 +56,11 @@ pub struct Rail {
 
 impl Default for Rail {
     fn default() -> Self {
-        Self { last_scroll: f64::NEG_INFINITY, opacity: 0.0, dragging: false }
+        Self {
+            last_scroll: f64::NEG_INFINITY,
+            opacity: 0.0,
+            dragging: false,
+        }
     }
 }
 
@@ -127,7 +131,10 @@ mod tests {
         // True because the hide timer has not elapsed, not because opacity is moving —
         // `advance` must keep requesting frames through the whole hold window so the
         // hide check itself keeps running.
-        assert!(tick.keep_awake, "advance stopped requesting frames inside the hold window");
+        assert!(
+            tick.keep_awake,
+            "advance stopped requesting frames inside the hold window"
+        );
     }
 
     #[test]
@@ -167,7 +174,10 @@ mod tests {
         rail.note_scroll(0.8);
         let tick = rail.advance(0.85, 0.05);
         assert!(tick.keep_awake, "the renewed hold window was not honoured");
-        assert!(rail.opacity() > 0.0, "opacity collapsed despite the renewed scroll");
+        assert!(
+            rail.opacity() > 0.0,
+            "opacity collapsed despite the renewed scroll"
+        );
     }
 
     /// The whole point of splitting `Tick` in two: a settled hold must stay silent on
@@ -186,8 +196,14 @@ mod tests {
         }
         assert_eq!(rail.opacity(), 1.0, "not settled yet — test setup is wrong");
         let tick = rail.advance(now + 1.0 / 120.0, 1.0 / 120.0);
-        assert!(tick.keep_awake, "must still ask to stay awake, to catch the hide timer");
-        assert!(!tick.redraw, "a settled, unmoving rail asked for a redraw anyway");
+        assert!(
+            tick.keep_awake,
+            "must still ask to stay awake, to catch the hide timer"
+        );
+        assert!(
+            !tick.redraw,
+            "a settled, unmoving rail asked for a redraw anyway"
+        );
     }
 
     #[test]
@@ -209,7 +225,11 @@ mod tests {
             now += 1.0 / 120.0;
             rail.advance(now, 1.0 / 120.0);
         }
-        assert_eq!(rail.opacity(), 1.0, "a live drag let the rail fade out under the cursor");
+        assert_eq!(
+            rail.opacity(),
+            1.0,
+            "a live drag let the rail fade out under the cursor"
+        );
     }
 
     #[test]
@@ -221,7 +241,10 @@ mod tests {
         // Immediately after release the rail must still be visible — release is itself
         // a gesture, not a cue to vanish on the spot.
         let tick = rail.advance(5.05, 0.05);
-        assert!(rail.opacity() > 0.0, "the rail vanished the instant the drag ended");
+        assert!(
+            rail.opacity() > 0.0,
+            "the rail vanished the instant the drag ended"
+        );
         assert!(tick.keep_awake);
     }
 }

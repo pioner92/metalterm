@@ -158,8 +158,7 @@ fn image_file_in(pasteboard: &NSPasteboard, dir: &std::path::Path) -> Materialis
         (unsafe { NSPasteboardTypeTIFF }, "tiff"),
     ]
     .into_iter()
-    .find_map(|(kind, extension)| pasteboard.dataForType(kind).map(|d| (d, extension)))
-    else {
+    .find_map(|(kind, extension)| pasteboard.dataForType(kind).map(|d| (d, extension))) else {
         return Materialised::Absent;
     };
 
@@ -240,7 +239,9 @@ fn image_path(dir: &std::path::Path, extension: &str) -> std::path::PathBuf {
         .map_or(0, |since| since.as_secs());
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    dir.join(format!("metalterm-paste-{stamp}-{pid}-{serial}.{extension}"))
+    dir.join(format!(
+        "metalterm-paste-{stamp}-{pid}-{serial}.{extension}"
+    ))
 }
 
 /// Writes `bytes` to a path that must not exist yet.
@@ -317,21 +318,28 @@ mod tests {
         pasteboard
     }
 
-    fn item(kind: &NSPasteboardType, value: &str) -> Retained<ProtocolObject<dyn NSPasteboardWriting>>
-    {
+    fn item(
+        kind: &NSPasteboardType,
+        value: &str,
+    ) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
         let it = NSPasteboardItem::new();
         it.setString_forType(&NSString::from_str(value), kind);
         ProtocolObject::from_retained(it)
     }
 
-    fn data_item(kind: &NSPasteboardType, bytes: &[u8]) -> Retained<ProtocolObject<dyn NSPasteboardWriting>>
-    {
+    fn data_item(
+        kind: &NSPasteboardType,
+        bytes: &[u8],
+    ) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
         let it = NSPasteboardItem::new();
         it.setData_forType(&NSData::with_bytes(bytes), kind);
         ProtocolObject::from_retained(it)
     }
 
-    fn write(pasteboard: &NSPasteboard, items: &[Retained<ProtocolObject<dyn NSPasteboardWriting>>]) {
+    fn write(
+        pasteboard: &NSPasteboard,
+        items: &[Retained<ProtocolObject<dyn NSPasteboardWriting>>],
+    ) {
         pasteboard.writeObjects(&NSArray::from_retained_slice(items));
     }
 
@@ -350,7 +358,10 @@ mod tests {
     #[test]
     fn a_file_url_arrives_as_its_filesystem_path() {
         let pb = scratch();
-        write(&pb, &[item(file_url_type(), "file:///Users/test/document.txt")]);
+        write(
+            &pb,
+            &[item(file_url_type(), "file:///Users/test/document.txt")],
+        );
         assert_eq!(
             prompt_paste(&pb),
             Some(PromptPaste::Words("/Users/test/document.txt".into()))
@@ -363,7 +374,10 @@ mod tests {
         let pb = scratch();
         write(
             &pb,
-            &[item(file_url_type(), "file:///Users/test/my%20file%20(1).txt")],
+            &[item(
+                file_url_type(),
+                "file:///Users/test/my%20file%20(1).txt",
+            )],
         );
         assert_eq!(
             prompt_paste(&pb),
@@ -440,7 +454,10 @@ mod tests {
         let pb = scratch();
         write(
             &pb,
-            &[data_item(png_type(), b"\x89PNG\r\n\x1a\n"), item(string_type(), "some text")],
+            &[
+                data_item(png_type(), b"\x89PNG\r\n\x1a\n"),
+                item(string_type(), "some text"),
+            ],
         );
         assert_eq!(
             prompt_paste(&pb),
@@ -517,7 +534,10 @@ mod tests {
         let pb = scratch();
         write(
             &pb,
-            &[item(file_url_type(), "file:///Users/test/my%20file%20(1).txt")],
+            &[item(
+                file_url_type(),
+                "file:///Users/test/my%20file%20(1).txt",
+            )],
         );
         assert_eq!(
             panel_paste(&pb),
@@ -561,7 +581,6 @@ mod tests {
     fn an_image_is_written_to_a_path_that_did_not_exist() {
         let dir = scratch_dir("write-new");
         let path = dir.join("fresh.png");
-
 
         assert!(write_new(&path, b"pixels"), "a fresh path is written");
         assert_eq!(std::fs::read(&path).expect("written"), b"pixels");

@@ -17,10 +17,18 @@ fn a_screen_with_no_underline_colour_pays_nothing() {
     }
     // Underlined text and no colour is the case that matters: the array must not be
     // allocated by the *underline*, only by a colour.
-    assert_eq!(s.ul_colour_storage_bytes(), 0, "no SGR 58, no per-cell array");
+    assert_eq!(
+        s.ul_colour_storage_bytes(),
+        0,
+        "no SGR 58, no per-cell array"
+    );
     // And the setter's own early return, which is what keeps the print path free.
     s.set_ul_colour(0, 0, NO_UL_COLOUR);
-    assert_eq!(s.ul_colour_storage_bytes(), 0, "clearing a colour must not allocate");
+    assert_eq!(
+        s.ul_colour_storage_bytes(),
+        0,
+        "clearing a colour must not allocate"
+    );
 }
 
 /// Fact two: the first colour allocates the grid, and that is what it costs — four
@@ -75,12 +83,20 @@ fn a_rewritten_cell_loses_its_underline_colour() {
     s.set_ul_colour(0, 0, RED);
     assert_eq!(s.ul_colour_at(0, 0), RED);
     s.put(0, 0, 'f', FG, 0, flags::UNDERLINE, 100);
-    assert_eq!(s.ul_colour_at(0, 0), NO_UL_COLOUR, "the write must clear the colour");
+    assert_eq!(
+        s.ul_colour_at(0, 0),
+        NO_UL_COLOUR,
+        "the write must clear the colour"
+    );
 
     // And an erase, through the same `clear_side` call.
     s.set_ul_colour(0, 0, RED);
     s.erase_cells(0, 0, 1, Blank::NONE);
-    assert_eq!(s.ul_colour_at(0, 0), NO_UL_COLOUR, "the erase must clear the colour");
+    assert_eq!(
+        s.ul_colour_at(0, 0),
+        NO_UL_COLOUR,
+        "the erase must clear the colour"
+    );
 }
 
 /// Fact five: a sideways shift carries it, which is `side_copy_within`'s contract and
@@ -92,5 +108,9 @@ fn inserting_cells_carries_the_colour_with_them() {
     s.set_ul_colour(0, 0, RED);
     s.insert_cells(0, 0, 2, Blank::NONE);
     assert_eq!(s.ul_colour_at(2, 0), RED, "the colour moved with its cell");
-    assert_eq!(s.ul_colour_at(0, 0), NO_UL_COLOUR, "the opened columns are blank");
+    assert_eq!(
+        s.ul_colour_at(0, 0),
+        NO_UL_COLOUR,
+        "the opened columns are blank"
+    );
 }

@@ -333,13 +333,13 @@ pub fn preview(material: Material, accent: u32, w: usize, h: usize, out: &mut [u
             let p = [x as f64 + 0.5, y as f64 + 0.5];
 
             let tb = match material.base_kind() {
-                Base::Radial => (((p[0] - f64::from(geometry[0]) * sw)
-                    / (f64::from(geometry[2]) * sw))
-                .powi(2)
-                    + ((p[1] - f64::from(geometry[1]) * sh) / (f64::from(geometry[3]) * sh))
-                        .powi(2))
-                .sqrt()
-                .clamp(0.0, 1.0),
+                Base::Radial => {
+                    (((p[0] - f64::from(geometry[0]) * sw) / (f64::from(geometry[2]) * sw)).powi(2)
+                        + ((p[1] - f64::from(geometry[1]) * sh) / (f64::from(geometry[3]) * sh))
+                            .powi(2))
+                    .sqrt()
+                    .clamp(0.0, 1.0)
+                }
                 Base::Linear => grad_t(p, f64::from(geometry[0])).clamp(0.0, 1.0),
             };
             let mid = f64::from(geometry[4]);
@@ -393,7 +393,11 @@ pub fn preview(material: Material, accent: u32, w: usize, h: usize, out: &mut [u
                     };
                     c = over(c, [0.93, 0.95, 1.0], a);
                     let t2 = 1.0 - p[1] / sh;
-                    c = over(c, [0.89, 0.85, 0.79], 0.028 * (1.0 - (t2 / 0.26).clamp(0.0, 1.0)));
+                    c = over(
+                        c,
+                        [0.89, 0.85, 0.79],
+                        0.028 * (1.0 - (t2 / 0.26).clamp(0.0, 1.0)),
+                    );
                 }
                 Material::CarbonSurface => {
                     // Two 122° sheets, with the empty band held open between them.
@@ -413,7 +417,11 @@ pub fn preview(material: Material, accent: u32, w: usize, h: usize, out: &mut [u
                     };
                     c = over(c, [0.808, 0.878, 1.0], a);
                     let t2 = grad_t(p, 300.0);
-                    c = over(c, [0.886, 0.847, 0.788], 0.030 * (1.0 - (t2 / 0.26).clamp(0.0, 1.0)));
+                    c = over(
+                        c,
+                        [0.886, 0.847, 0.788],
+                        0.030 * (1.0 - (t2 / 0.26).clamp(0.0, 1.0)),
+                    );
                     // The glass edge catching light, top and bottom.
                     if p[1] < 1.0 {
                         c = over(c, white(1.0), 0.07);
@@ -455,7 +463,11 @@ pub fn preview(material: Material, accent: u32, w: usize, h: usize, out: &mut [u
                         c = over(c, white(1.0), 0.90);
                     }
                     let t = ((sh - p[1]) / (0.0725 * sh).max(1.0)).clamp(0.0, 1.0);
-                    c = over(c, [120.0 / 255.0, 100.0 / 255.0, 78.0 / 255.0], 0.10 * (1.0 - t));
+                    c = over(
+                        c,
+                        [120.0 / 255.0, 100.0 / 255.0, 78.0 / 255.0],
+                        0.10 * (1.0 - t),
+                    );
                 }
                 Material::ColdPressed => {
                     // One 150° sheet at 50 %, dead by 40 %. No depth layer at all: §6.2
@@ -571,9 +583,13 @@ mod tests {
             buf.fill(0);
             preview(m, 0xffb4_6eff, w, h, &mut buf);
             assert!(buf.chunks_exact(4).all(|p| p[3] == 255), "{m:?} left holes");
-            let mean: f64 = buf.chunks_exact(4).map(|p| f64::from(p[1])).sum::<f64>()
-                / (w * h) as f64;
-            let band = if m.is_light() { 200.0..251.0 } else { 4.0..40.0 };
+            let mean: f64 =
+                buf.chunks_exact(4).map(|p| f64::from(p[1])).sum::<f64>() / (w * h) as f64;
+            let band = if m.is_light() {
+                200.0..251.0
+            } else {
+                4.0..40.0
+            };
             assert!(
                 band.contains(&mean),
                 "{m:?} previews at a mean green of {mean:.1}, outside {band:?}"
@@ -667,7 +683,10 @@ mod tests {
                 );
             } else {
                 assert!(m.ao_tint().is_none(), "{m:?} is dark and carries an AO hue");
-                assert!((0.50..=0.60).contains(&amount), "{m:?} occludes at {amount}");
+                assert!(
+                    (0.50..=0.60).contains(&amount),
+                    "{m:?} occludes at {amount}"
+                );
             }
         }
     }

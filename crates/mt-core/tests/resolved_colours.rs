@@ -69,7 +69,11 @@ fn check(theme: &Theme, want: &Resolved) {
         ("--bg0", theme.bg0(), want.bg0),
         ("--bgUp", theme.bg_up(), want.bg_up),
         ("--bg1", theme.bg1(), want.bg1),
-        ("--accentSurface", theme.accent_surface(), want.accent_surface),
+        (
+            "--accentSurface",
+            theme.accent_surface(),
+            want.accent_surface,
+        ),
         ("--modal", theme.modal(), want.modal),
         ("--line", theme.line(), want.line),
         ("--line2", theme.line2(), want.line2),
@@ -115,7 +119,10 @@ fn every_derived_token_matches_the_resolved_handoff() {
 fn the_dark_material_palettes_resolve_to_the_same_ladder() {
     let want = &RESOLVED[0];
     let mut seen = 0;
-    for theme in THEMES.iter().filter(|t| t.material.is_some() && t.is_dark()) {
+    for theme in THEMES
+        .iter()
+        .filter(|t| t.material.is_some() && t.is_dark())
+    {
         check(theme, want);
         seen += 1;
     }
@@ -158,7 +165,6 @@ fn the_values_section_zero_calls_out_resolve_correctly() {
     assert_eq!(rgb(t.ok), 0x8fa896, "the footer branch");
 }
 
-
 /// The four dark material palettes resolve the same sixteen ANSI colours as Metalterm.
 ///
 /// They carry its ink, so the design lists one row for all of them.
@@ -170,7 +176,10 @@ fn the_dark_material_palettes_share_metalterms_ansi_table() {
     let reference = mt_core::theme::by_key("metalterm")
         .expect("no such palette")
         .ansi();
-    for theme in THEMES.iter().filter(|t| t.material.is_some() && t.is_dark()) {
+    for theme in THEMES
+        .iter()
+        .filter(|t| t.material.is_some() && t.is_dark())
+    {
         assert_eq!(
             theme.ansi(),
             reference,
@@ -193,7 +202,9 @@ fn the_dark_material_palettes_share_metalterms_ansi_table() {
 fn the_light_material_palettes_share_one_readable_ansi_table() {
     let lights: Vec<_> = THEMES.iter().filter(|t| !t.is_dark()).collect();
     assert_eq!(lights.len(), 4, "the light set changed size");
-    let metalterm = mt_core::theme::by_key("metalterm").expect("no such palette").ansi();
+    let metalterm = mt_core::theme::by_key("metalterm")
+        .expect("no such palette")
+        .ansi();
     for theme in &lights {
         let a = theme.ansi();
         // Blue, magenta and cyan are the three the hue table owns, and the only three
@@ -239,7 +250,6 @@ fn no_palettes_hue_table_loses_its_blue_channel() {
     }
 }
 
-
 /// The design's shell-colour classes reach the screen on a machine with nothing installed.
 ///
 /// The design names its classes in roles — directory `l` bold, symlink `a`, executable `ok` —
@@ -267,7 +277,11 @@ fn the_ls_rewrite_lands_section_six_on_a_stock_machine() {
 
     // Each class must own its slot, or the rewrite cannot tell two classes apart.
     let slots = value("export LSCOLORS=");
-    assert_eq!(slots.len(), 24, "LSCOLORS is twelve foreground/background pairs");
+    assert_eq!(
+        slots.len(),
+        24,
+        "LSCOLORS is twelve foreground/background pairs"
+    );
     let at = |n: usize| slots.as_bytes()[n * 2] as char;
     let (dir, link, exec) = (at(0), at(1), at(4));
     assert_ne!(dir, link, "directory and symlink share a slot");
@@ -285,9 +299,21 @@ fn the_ls_rewrite_lands_section_six_on_a_stock_machine() {
     // And the rewrite targets are §6's roles, built from the same `MT_*` the app exports.
     let theme = mt_core::theme::by_key("metalterm").expect("no such palette");
     for (line, role, name) in [
-        ("typeset -g _metalterm_ls_to_dir=", theme.link, "directory `l`"),
-        ("typeset -g _metalterm_ls_to_link=", theme.accent, "symlink `a`"),
-        ("typeset -g _metalterm_ls_to_exec=", theme.ok, "executable `ok`"),
+        (
+            "typeset -g _metalterm_ls_to_dir=",
+            theme.link,
+            "directory `l`",
+        ),
+        (
+            "typeset -g _metalterm_ls_to_link=",
+            theme.accent,
+            "symlink `a`",
+        ),
+        (
+            "typeset -g _metalterm_ls_to_exec=",
+            theme.ok,
+            "executable `ok`",
+        ),
     ] {
         let source = integration
             .lines()
@@ -311,7 +337,10 @@ fn the_ls_rewrite_lands_section_six_on_a_stock_machine() {
     // The directory rewrite carries §6's `bold`, which is part of the class.
     let dir_line = integration
         .lines()
-        .find(|l| l.trim_start().starts_with("typeset -g _metalterm_ls_to_dir="))
+        .find(|l| {
+            l.trim_start()
+                .starts_with("typeset -g _metalterm_ls_to_dir=")
+        })
         .expect("no directory rewrite");
     assert!(dir_line.contains("1;"), "§6's directory class is bold");
 }
@@ -449,8 +478,7 @@ print -r -- $EZA_COLORS"#,
 
     let legacy = probe(None, Some("*.legacy=33"));
     assert_eq!(
-        legacy[0],
-        ".*=38;2;1;2;3:*.lock=38;2;1;2;3:*.legacy=33",
+        legacy[0], ".*=38;2;1;2;3:*.lock=38;2;1;2;3:*.legacy=33",
         "the legacy EXA_COLORS fallback was discarded"
     );
 }

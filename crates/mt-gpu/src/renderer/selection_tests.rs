@@ -51,7 +51,10 @@ fn select_all_covers_history_and_the_occupied_live_screen() {
         eprintln!("no Metal device or no shell; skipping");
         return;
     };
-    assert!(renderer.scroll_drag(8.0, 0.0), "the fixture did not enter history");
+    assert!(
+        renderer.scroll_drag(8.0, 0.0),
+        "the fixture did not enter history"
+    );
     let offset_before = renderer.view_lines_back();
     let (first, last) = {
         let session = renderer.session.as_ref().expect("no session");
@@ -77,7 +80,10 @@ fn select_all_covers_history_and_the_occupied_live_screen() {
         "select all moved the viewport"
     );
     let copied = renderer.selected_text().expect("select all copied nothing");
-    assert!(copied.starts_with("line-"), "history was not at the start: {copied:?}");
+    assert!(
+        copied.starts_with("line-"),
+        "history was not at the start: {copied:?}"
+    );
 }
 
 /// `⌘J` reveals the closest edge of an off-screen selection and leaves the endpoints
@@ -97,7 +103,10 @@ fn scroll_to_selection_reveals_the_band_without_rewriting_it() {
     renderer.selection_anchor = Some(point(first, 0));
     renderer.selection_head = Some(point(first + 1, 8));
     let endpoints = (renderer.selection_anchor, renderer.selection_head);
-    assert!(renderer.selection_in_view().is_none(), "fixture selection is already visible");
+    assert!(
+        renderer.selection_in_view().is_none(),
+        "fixture selection is already visible"
+    );
 
     assert!(renderer.scroll_to_selection(1.0));
     for frame in 0..180 {
@@ -108,8 +117,14 @@ fn scroll_to_selection_reveals_the_band_without_rewriting_it() {
             renderer.apply_scroll(1.0 + f64::from(frame) / 60.0);
         }
     }
-    assert!(renderer.selection_in_view().is_some(), "selection never entered the viewport");
-    assert_eq!((renderer.selection_anchor, renderer.selection_head), endpoints);
+    assert!(
+        renderer.selection_in_view().is_some(),
+        "selection never entered the viewport"
+    );
+    assert_eq!(
+        (renderer.selection_anchor, renderer.selection_head),
+        endpoints
+    );
 }
 
 /// `⌘E` replaces the query, opens the real Find surface and keeps the selected text.
@@ -214,7 +229,10 @@ fn a_selection_survives_a_resize_that_does_not_rewrap() {
     // Taller window, same width: `GridLayout` gives back more rows at the same
     // column count, so `rewrap` re-emits every line where it already was.
     renderer.resize(1200.0, 900.0, 2.0);
-    assert_eq!(renderer.layout.cols, cols_before, "the width moved after all");
+    assert_eq!(
+        renderer.layout.cols, cols_before,
+        "the width moved after all"
+    );
     assert!(
         renderer.layout.rows > 0,
         "the taller window produced no rows"
@@ -263,7 +281,10 @@ fn a_resize_that_rewraps_keeps_the_selection_on_its_own_text() {
         return;
     };
     let chosen = row_text(&renderer, start);
-    assert!(renderer.select_line((0, start), 0.0), "nothing was selected");
+    assert!(
+        renderer.select_line((0, start), 0.0),
+        "nothing was selected"
+    );
     let cols_before = renderer.layout.cols;
     let head_before = renderer.selection_head.expect("no head");
 
@@ -275,7 +296,9 @@ fn a_resize_that_rewraps_keeps_the_selection_on_its_own_text() {
         "the width did not narrow: {} against {cols_before}",
         renderer.layout.cols
     );
-    let head = renderer.selection_head.expect("the rewrap cleared the selection");
+    let head = renderer
+        .selection_head
+        .expect("the rewrap cleared the selection");
     assert_ne!(
         (head.line, head.col),
         (head_before.line, head_before.col),
@@ -343,7 +366,10 @@ fn a_selection_survives_a_drag_across_several_widths() {
         return;
     };
     let chosen = row_text(&renderer, start);
-    assert!(renderer.select_line((0, start), 0.0), "nothing was selected");
+    assert!(
+        renderer.select_line((0, start), 0.0),
+        "nothing was selected"
+    );
 
     renderer.set_live_resizing(true);
     for width in [1100.0, 1000.0, 900.0, 820.0] {
@@ -409,9 +435,8 @@ fn autoscroll_stops_when_the_history_runs_out() {
         eprintln!("no Metal device or no shell; skipping");
         return;
     };
-    let below = renderer.layout.pad_y
-        + f64::from(renderer.layout.rows) * renderer.layout.cell_h
-        + 40.0;
+    let below =
+        renderer.layout.pad_y + f64::from(renderer.layout.rows) * renderer.layout.cell_h + 40.0;
     assert!(renderer.grid_overshoot(below) > 0.0, "the sign is inverted");
     renderer.begin_selection((0, 12), 0.0);
     assert!(
@@ -717,8 +742,9 @@ fn a_wide_character_does_not_throw_the_anchors_off() {
     // pair does not fit the tail of the first row, so a column goes to waste.
     let map = map_of_a_rewrap("abcdefg漢hijklmn", 16, 9);
     let after = base(0, 9, 6);
-    let moved = selection_after_reflow(point(0, 0), point(0, 11), base(0, 16, 6), after, Some(&map))
-        .expect("a rewrap with a map dropped the selection");
+    let moved =
+        selection_after_reflow(point(0, 0), point(0, 11), base(0, 16, 6), after, Some(&map))
+            .expect("a rewrap with a map dropped the selection");
     // Column 11 is `j`: 7 narrow + 2 for the pair + `h` + `i` puts it eleventh, and
     // the wasted column moves the second row's contents along by one.
     assert_eq!(moved.0, point(0, 0));

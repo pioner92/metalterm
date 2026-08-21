@@ -33,11 +33,25 @@ fn only_another_terminals_leftovers_are_dropped_from_the_child_environment() {
         "STY",
         "TERMINOLOGY",
     ] {
-        assert!(inherited_lie(key.as_bytes()), "{key} is passed on to the child");
+        assert!(
+            inherited_lie(key.as_bytes()),
+            "{key} is passed on to the child"
+        );
     }
     for key in [
-        "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "USER",
-        "TMPDIR", "SSH_AUTH_SOCK", "EDITOR", "TERMINFO", "COLUMNS_PER_PAGE",
+        "PATH",
+        "HOME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_COLLATE",
+        "USER",
+        "TMPDIR",
+        "SSH_AUTH_SOCK",
+        "EDITOR",
+        "TERMINFO",
+        "COLUMNS_PER_PAGE",
     ] {
         assert!(!inherited_lie(key.as_bytes()), "{key} is wrongly dropped");
     }
@@ -79,9 +93,13 @@ fn zsh_loads_a_live_palette_before_the_next_command() {
     let ember = crate::theme::by_key("ember").unwrap();
     let pty = Pty::spawn_with_theme(size(), metalterm).expect("could not spawn zsh");
     pty.set_theme(ember).unwrap();
-    pty.write(b"printf 'LIVE_THEME=%s\\n' \"$MT_THEME\"\n").unwrap();
+    pty.write(b"printf 'LIVE_THEME=%s\\n' \"$MT_THEME\"\n")
+        .unwrap();
     let out = read_until(&pty, "LIVE_THEME=ember", Duration::from_secs(10));
-    assert!(out.contains("LIVE_THEME=ember"), "live palette was stale:\n{out}");
+    assert!(
+        out.contains("LIVE_THEME=ember"),
+        "live palette was stale:\n{out}"
+    );
 }
 
 #[test]
@@ -97,7 +115,10 @@ fn zsh_completion_is_ready_before_the_first_command() {
     pty.write(b"printf 'COMPDEF=%s\\n' ${+functions[compdef]}\n")
         .unwrap();
     let out = read_until(&pty, "COMPDEF=1", Duration::from_secs(10));
-    assert!(out.contains("COMPDEF=1"), "zsh completion was not initialised:\n{out}");
+    assert!(
+        out.contains("COMPDEF=1"),
+        "zsh completion was not initialised:\n{out}"
+    );
 }
 
 #[test]
@@ -112,11 +133,7 @@ fn zsh_history_suggestion_reports_and_accepts_without_changing_the_command_early
     let pty = Pty::spawn(size()).expect("could not spawn zsh");
     pty.write(b"echo METALTERM_HISTORY_COMPLETION_918273\n")
         .unwrap();
-    let _ = read_until(
-        &pty,
-        "\x1b]7784;buf;0;;\x07",
-        Duration::from_secs(10),
-    );
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
     // A test-only widget exposes whether the suggestion leaked into ZLE's display
     // suffix. Metalterm reports its private suffix to the dock; POSTDISPLAY must
     // remain empty or Enter will preserve the unaccepted text in the committed row.
@@ -124,30 +141,18 @@ fn zsh_history_suggestion_reports_and_accepts_without_changing_the_command_early
         b"_metalterm_test_postdisplay() { printf '\\e]7798;postdisplay;%d\\a' ${#POSTDISPLAY}; }; zle -N _metalterm_test_postdisplay; bindkey '^X^P' _metalterm_test_postdisplay\n",
     )
     .unwrap();
-    let _ = read_until(
-        &pty,
-        "\x1b]7784;buf;0;;\x07",
-        Duration::from_secs(10),
-    );
+    let _ = read_until(&pty, "\x1b]7784;buf;0;;\x07", Duration::from_secs(10));
 
     let prefix = "echo METALTERM_HISTORY_";
     pty.write(prefix.as_bytes()).unwrap();
-    let offered = read_until(
-        &pty,
-        ";COMPLETION_918273\x07",
-        Duration::from_secs(10),
-    );
+    let offered = read_until(&pty, ";COMPLETION_918273\x07", Duration::from_secs(10));
     assert!(
         offered.contains(&format!(";{prefix};COMPLETION_918273\x07")),
         "history was not reported as a separate suffix:\n{offered}"
     );
 
     pty.write(b"\x18\x10").unwrap();
-    let display = read_until(
-        &pty,
-        "\x1b]7798;postdisplay;0\x07",
-        Duration::from_secs(10),
-    );
+    let display = read_until(&pty, "\x1b]7798;postdisplay;0\x07", Duration::from_secs(10));
     assert!(
         display.contains("\x1b]7798;postdisplay;0\x07"),
         "history suggestion leaked into the shell grid:\n{display}"
@@ -333,13 +338,8 @@ fn integration_speaks_osc_133(shell: &str) {
         eprintln!("no {shell}; skipping");
         return;
     }
-    let pty = Pty::spawn_shell(
-        size(),
-        default_theme(),
-        None,
-        std::ffi::OsStr::new(shell),
-    )
-    .expect("could not spawn a pty");
+    let pty = Pty::spawn_shell(size(), default_theme(), None, std::ffi::OsStr::new(shell))
+        .expect("could not spawn a pty");
     let prompt = read_until(&pty, "\x1b]133;B\x07", Duration::from_secs(10));
     assert!(
         prompt.contains("\x1b]133;A\x07") && prompt.contains("\x1b]133;B\x07"),
@@ -395,9 +395,18 @@ fn fish_integration_emits_osc_133_command_boundaries() {
 fn the_bash_wrapper_sources_the_users_own_rc() {
     let rcfile = prepare_bash_integration().expect("wrapper");
     let text = fs::read_to_string(&rcfile).expect("readable");
-    assert!(text.contains(".bashrc"), "the user's rc is not sourced:\n{text}");
-    assert!(text.contains(".bash_profile"), "a login shell's rc is not sourced:\n{text}");
-    assert!(text.contains("set +o posix"), "posix mode is never turned back off:\n{text}");
+    assert!(
+        text.contains(".bashrc"),
+        "the user's rc is not sourced:\n{text}"
+    );
+    assert!(
+        text.contains(".bash_profile"),
+        "a login shell's rc is not sourced:\n{text}"
+    );
+    assert!(
+        text.contains("set +o posix"),
+        "posix mode is never turned back off:\n{text}"
+    );
     assert!(
         text.contains("metalterm-integration.bash"),
         "the integration itself is not sourced:\n{text}"
@@ -410,7 +419,10 @@ fn the_bash_wrapper_sources_the_users_own_rc() {
 fn the_fish_snippet_lands_where_fish_looks_for_it() {
     let dir = prepare_fish_integration().expect("data dir");
     assert!(
-        dir.join("fish").join("vendor_conf.d").join("metalterm.fish").exists(),
+        dir.join("fish")
+            .join("vendor_conf.d")
+            .join("metalterm.fish")
+            .exists(),
         "nothing at {}/fish/vendor_conf.d/metalterm.fish",
         dir.display()
     );

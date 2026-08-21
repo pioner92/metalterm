@@ -65,11 +65,7 @@ const fn is_shade(c: char) -> bool {
 /// invisible where a darker seam column would not be.
 #[must_use]
 pub fn cell_size(c: char, cell_w_px: f64, cell_h_px: f64) -> (u32, u32) {
-    let round = if is_shade(c) {
-        f64::floor
-    } else {
-        f64::ceil
-    };
+    let round = if is_shade(c) { f64::floor } else { f64::ceil };
     (
         (round(cell_w_px).max(1.0)) as u32,
         (round(cell_h_px).max(1.0)) as u32,
@@ -270,16 +266,40 @@ fn line(buf: &mut [u8], w: u32, h: u32, cp: u32) {
     // Every arm runs to its own cell edge — that is the hard-edge rule — and past the
     // centre to the far side of the junction, which is what closes corners.
     if up != N {
-        fill(buf, w, band(w, thick(up, light, heavy)), (0, centre_y.1), 255);
+        fill(
+            buf,
+            w,
+            band(w, thick(up, light, heavy)),
+            (0, centre_y.1),
+            255,
+        );
     }
     if down != N {
-        fill(buf, w, band(w, thick(down, light, heavy)), (centre_y.0, h), 255);
+        fill(
+            buf,
+            w,
+            band(w, thick(down, light, heavy)),
+            (centre_y.0, h),
+            255,
+        );
     }
     if left != N {
-        fill(buf, w, (0, centre_x.1), band(h, thick(left, light, heavy)), 255);
+        fill(
+            buf,
+            w,
+            (0, centre_x.1),
+            band(h, thick(left, light, heavy)),
+            255,
+        );
     }
     if right != N {
-        fill(buf, w, (centre_x.0, w), band(h, thick(right, light, heavy)), 255);
+        fill(
+            buf,
+            w,
+            (centre_x.0, w),
+            band(h, thick(right, light, heavy)),
+            255,
+        );
     }
 
     carve_doubles(buf, w, h, (up, right, down, left), light, heavy);
@@ -384,10 +404,7 @@ fn arc(buf: &mut [u8], w: u32, h: u32, cp: u32) {
     let (light, _) = strokes(h);
     let (fw, fh) = (f64::from(w), f64::from(h));
     let (bx, by) = (band(w, light), band(h, light));
-    let (mid_x, mid_y) = (
-        f64::from(bx.0 + bx.1) / 2.0,
-        f64::from(by.0 + by.1) / 2.0,
-    );
+    let (mid_x, mid_y) = (f64::from(bx.0 + bx.1) / 2.0, f64::from(by.0 + by.1) / 2.0);
     let right = matches!(cp, 0x256D | 0x2570); // ╭ ╰ carry the right arm
     let down = matches!(cp, 0x256D | 0x256E); // ╭ ╮ carry the down arm
 
@@ -541,7 +558,11 @@ fn powerline(buf: &mut [u8], w: u32, h: u32, cp: u32) {
             Box::new(move |p| {
                 let d1 = side(p, top, tip);
                 let d2 = side(p, tip, bottom);
-                let inside = if right { d1 <= 0.0 && d2 <= 0.0 } else { d1 >= 0.0 && d2 >= 0.0 };
+                let inside = if right {
+                    d1 <= 0.0 && d2 <= 0.0
+                } else {
+                    d1 >= 0.0 && d2 >= 0.0
+                };
                 (inside, d1.abs().min(d2.abs()))
             })
         }
@@ -619,10 +640,10 @@ fn seal_powerline(buf: &mut [u8], w: u32, h: u32, cp: u32) {
     let (left, right, top, bottom) = match cp {
         0xE0B0 | 0xE0B4 => (true, false, false, false),
         0xE0B2 | 0xE0B6 => (false, true, false, false),
-        0xE0B8 => (true, false, false, true),  //  lower left
-        0xE0BA => (false, true, false, true),  //  lower right
-        0xE0BC => (true, false, true, false),  //  upper left
-        0xE0BE => (false, true, true, false),  //  upper right
+        0xE0B8 => (true, false, false, true), //  lower left
+        0xE0BA => (false, true, false, true), //  lower right
+        0xE0BC => (true, false, true, false), //  upper left
+        0xE0BE => (false, true, true, false), //  upper right
         _ => return,
     };
     if left {
@@ -739,9 +760,11 @@ mod tests {
             .collect();
         // Guards against a vacuous pass: a filter chain that quietly matched nothing would
         // report "no blank codepoints" and mean it.
-        let expected = (LAST as u32 - FIRST as u32 + 1) + (POWERLINE_LAST as u32 - POWERLINE_FIRST as u32 + 1);
+        let expected =
+            (LAST as u32 - FIRST as u32 + 1) + (POWERLINE_LAST as u32 - POWERLINE_FIRST as u32 + 1);
         assert_eq!(
-            claimed.len() as u32, expected,
+            claimed.len() as u32,
+            expected,
             "is_synthesised claims {} codepoints, not the {expected} in its own ranges",
             claimed.len()
         );
@@ -1017,8 +1040,15 @@ mod tests {
                 .filter(|&(x, y)| at(buf, w, x, y) != 0)
                 .count()
         };
-        assert_eq!(sweep(&sharp), 0, "`┌` has no sweep, so that quadrant is empty");
-        assert!(sweep(&round) > 0, "`╭` never leaves its bands — it is not an arc");
+        assert_eq!(
+            sweep(&sharp),
+            0,
+            "`┌` has no sweep, so that quadrant is empty"
+        );
+        assert!(
+            sweep(&round) > 0,
+            "`╭` never leaves its bands — it is not an arc"
+        );
     }
 
     /// The bug Alex saw: the stroke bulged where the curve flattened out. A quarter
@@ -1227,7 +1257,11 @@ mod tests {
             let (left, _, _) = draw_pl('\u{E0B2}');
             let mid = h / 2;
             assert_eq!(at(&right, w, 0, mid), 255, "`` is solid at its left edge");
-            assert_eq!(at(&left, w, w - 1, mid), 255, "`` is solid at its right edge");
+            assert_eq!(
+                at(&left, w, w - 1, mid),
+                255,
+                "`` is solid at its right edge"
+            );
             assert_eq!(at(&right, w, w - 1, 0), 0, "``'s top-right corner is empty");
             assert_eq!(at(&left, w, 0, 0), 0, "``'s top-left corner is empty");
         }

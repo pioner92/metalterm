@@ -569,7 +569,11 @@ impl Screen {
         ext: u8,
         now_ms: u32,
     ) {
-        debug_assert!(bytes.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' '));
+        debug_assert!(
+            bytes
+                .iter()
+                .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        );
         self.put_run_inner(
             col,
             row,
