@@ -178,6 +178,7 @@ pub(crate) fn broadcast_update_available(available: bool) {
     for view in views {
         view.set_update_available(available);
     }
+    crate::settings_ui::repaint_update_available();
 }
 
 /// The shared GPU context, built on first use.

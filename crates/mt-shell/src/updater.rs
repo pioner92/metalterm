@@ -30,6 +30,8 @@ thread_local! {
     static DELEGATE: RefCell<Option<Retained<UpdateDelegate>>> = const { RefCell::new(None) };
     /// Last successful Sparkle discovery result. New panes read this when they register.
     static UPDATE_AVAILABLE: Cell<bool> = const { Cell::new(false) };
+    /// Display version of the update Sparkle last accepted, for Settings' update action.
+    static UPDATE_VERSION: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -42,8 +44,8 @@ define_class!(
 
     impl UpdateDelegate {
         #[unsafe(method(updater:didFindValidUpdate:))]
-        fn did_find_valid_update(&self, _updater: &AnyObject, _item: &AnyObject) {
-            set_update_available(true);
+        fn did_find_valid_update(&self, _updater: &AnyObject, item: &AnyObject) {
+            set_update_available_with_version(true, appcast_display_version(item));
         }
 
         #[unsafe(method(updaterDidNotFindUpdate:))]
@@ -75,11 +77,44 @@ pub fn update_available() -> bool {
     UPDATE_AVAILABLE.with(Cell::get)
 }
 
+/// Version of the available update, when Sparkle's appcast supplied one.
+pub fn update_version() -> Option<String> {
+    UPDATE_VERSION.with(|version| version.borrow().clone())
+}
+
 fn set_update_available(available: bool) {
+    set_update_available_with_version(available, None);
+}
+
+/// Keeps availability and its label together: a new appcast item can replace the version
+/// while availability remains true, and the already-open Settings window must still redraw.
+fn set_update_available_with_version(available: bool, version: Option<String>) {
     let changed = UPDATE_AVAILABLE.with(|state| state.replace(available) != available);
-    if changed {
+    let version = available.then_some(version).flatten();
+    let version_changed = UPDATE_VERSION.with(|state| {
+        let mut state = state.borrow_mut();
+        if *state == version {
+            false
+        } else {
+            *state = version;
+            true
+        }
+    });
+    if changed || version_changed {
         crate::app::broadcast_update_available(available);
     }
+}
+
+/// Sparkle's public `displayVersionString`; queried dynamically because this crate does
+/// not link Sparkle. The appcast item stays alive throughout the delegate call, so the
+/// borrowed Objective-C string is copied into Rust before returning.
+fn appcast_display_version(item: &AnyObject) -> Option<String> {
+    guard_with("SUAppcastItem displayVersionString", None, || {
+        let raw: *const NSString = unsafe { msg_send![item, displayVersionString] };
+        unsafe { raw.as_ref() }
+            .map(NSString::to_string)
+            .filter(|version| !version.is_empty())
+    })
 }
 
 /// An `Info.plist` string, empty when absent.
@@ -236,5 +271,14 @@ mod tests {
         set_update_available(false);
         assert!(!update_available());
         set_update_available(before);
+    }
+
+    #[test]
+    fn an_available_update_keeps_its_display_version() {
+        let before_available = update_available();
+        let before_version = update_version();
+        set_update_available_with_version(true, Some("0.1.4".to_string()));
+        assert_eq!(update_version().as_deref(), Some("0.1.4"));
+        set_update_available_with_version(before_available, before_version);
     }
 }

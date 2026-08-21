@@ -401,6 +401,15 @@ pub(crate) fn repaint_open_window() {
     with_root(|root| root.retheme());
 }
 
+/// Repaints just the update affordance in the sidebar after Sparkle reports a result.
+///
+/// This is deliberately separate from [`repaint_open_window`]: availability does not
+/// change the palette or layout, and a one-view invalidation avoids touching the document
+/// while a user may be editing a setting.
+pub(crate) fn repaint_update_available() {
+    with_root(|root| root.repaint_update_available());
+}
+
 /// Re-lays out and repaints the open window. For a change that moves the geometry — the
 /// UI scale — rather than only the colours.
 ///
