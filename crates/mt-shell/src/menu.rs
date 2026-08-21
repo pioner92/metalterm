@@ -14,8 +14,8 @@ use std::cell::RefCell;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, Sel};
 use objc2::{MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSWorkspace};
+use objc2_foundation::{MainThreadMarker, NSString, NSURL};
 
 use crate::view::{guard, guard_with};
 
@@ -56,6 +56,22 @@ define_class!(
                 if let Some(mtm) = MainThreadMarker::new() {
                     crate::updater::check_for_updates(mtm);
                 }
+            });
+        }
+
+        /// Opens Metalterm's GitHub issue tracker in the user's default browser.
+        #[unsafe(method(reportIssue:))]
+        fn report_issue(&self, _sender: Option<&AnyObject>) {
+            guard("reportIssue:", || {
+                open_web_url("https://github.com/pioner92/metalterm-site/issues");
+            });
+        }
+
+        /// Opens the published release notes in the user's default browser.
+        #[unsafe(method(viewReleaseNotes:))]
+        fn view_release_notes(&self, _sender: Option<&AnyObject>) {
+            guard("viewReleaseNotes:", || {
+                open_web_url("https://github.com/pioner92/metalterm-site/releases");
             });
         }
 
@@ -146,6 +162,15 @@ fn menu_target(mtm: MainThreadMarker) -> Retained<MenuTarget> {
         slot.get_or_insert_with(|| unsafe { msg_send![MenuTarget::alloc(mtm), init] })
             .clone()
     })
+}
+
+/// Opens a web address with the browser the user has chosen as their default.
+fn open_web_url(address: &str) {
+    let address = NSString::from_str(address);
+    let Some(url) = NSURL::URLWithString(&address) else {
+        return;
+    };
+    NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
 pub struct Item {
@@ -442,6 +467,28 @@ pub const VIEW: &[Item] = &[
     },
 ];
 
+/// Links to the public support and release history for Metalterm.
+pub const HELP: &[Item] = &[
+    Item {
+        title: "Report an Issue…",
+        selector: "reportIssue:",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Release Notes",
+        selector: "viewReleaseNotes:",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+];
+
 /// `Select Split ▸` — the pane the keyboard moves to, by direction.
 ///
 /// **Two items, not Ghostty's four.** Above and Below are the axis this app does not
@@ -631,6 +678,8 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "orderFrontStandardAboutPanel:" => sel!(orderFrontStandardAboutPanel:),
         "checkForUpdates:" => sel!(checkForUpdates:),
         "openSettings:" => sel!(openSettings:),
+        "reportIssue:" => sel!(reportIssue:),
+        "viewReleaseNotes:" => sel!(viewReleaseNotes:),
         "newWindow:" => sel!(newWindow:),
         "newTab:" => sel!(newTab:),
         "splitRight:" => sel!(splitRight:),
@@ -674,14 +723,21 @@ pub fn selector_of(name: &str) -> Option<Sel> {
 /// and it also greys those out by itself the moment no terminal is in the chain, which is
 /// what should happen while the settings window is key.
 ///
-/// The five here are the ones that must survive exactly that state: four because they
-/// belong to the application rather than to any window — an update is about the app, not
-/// about whichever window is frontmost — and Close All Windows because a chain with no
-/// terminal on it is precisely when "close everything" still means something.
+/// The seven here are the ones that must survive exactly that state: six because they
+/// belong to the application rather than to any window — an update, issue report or release
+/// history is about the app, not about whichever window is frontmost — and Close All Windows
+/// because a chain with no terminal on it is precisely when "close everything" still means
+/// something.
 fn has_explicit_target(selector: &str) -> bool {
     matches!(
         selector,
-        "openSettings:" | "newWindow:" | "newTab:" | "closeAllWindows:" | "checkForUpdates:"
+        "openSettings:"
+            | "newWindow:"
+            | "newTab:"
+            | "closeAllWindows:"
+            | "checkForUpdates:"
+            | "reportIssue:"
+            | "viewReleaseNotes:"
     )
 }
 
@@ -748,11 +804,18 @@ pub fn install(mtm: MainThreadMarker, app: &NSApplication) {
     bar.addItem(&submenu(mtm, "View", VIEW));
     let window_item = submenu(mtm, "Window", WINDOW);
     bar.addItem(&window_item);
+    let help_item = submenu(mtm, "Help", HELP);
+    bar.addItem(&help_item);
     app.setMainMenu(Some(&bar));
     if let Some(menu) = window_item.submenu() {
         // Lets AppKit add the tab commands and the window list to the menu it manages.
         app.setWindowsMenu(Some(&menu));
     }
+    // AppKit otherwise chooses the visible menu titled "Help" for its Spotlight search
+    // field. Point it at an uninstalled menu instead, keeping our Help menu a plain list
+    // of support links.
+    let spotlight_help_menu = NSMenu::new(mtm);
+    app.setHelpMenu(Some(&spotlight_help_menu));
 }
 
 #[cfg(test)]
@@ -777,7 +840,7 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        for menu in [APP, FILE, EDIT, VIEW, WINDOW] {
+        for menu in [APP, FILE, EDIT, VIEW, WINDOW, HELP] {
             walk(menu, &mut out);
         }
         out
@@ -857,6 +920,14 @@ mod tests {
         assert!(!new_tab.shift, "⌘T takes no shift");
     }
 
+    #[test]
+    fn the_help_menu_links_to_issue_reporting_and_release_notes() {
+        assert_eq!(HELP[0].title, "Report an Issue…");
+        assert_eq!(HELP[0].selector, "reportIssue:");
+        assert_eq!(HELP[1].title, "Release Notes");
+        assert_eq!(HELP[1].selector, "viewReleaseNotes:");
+    }
+
     fn item(menu: &'static [Item], selector: &str) -> &'static Item {
         menu.iter()
             .find(|item| item.selector == selector)
@@ -883,7 +954,7 @@ mod tests {
     /// behind them.
     #[test]
     fn there_is_no_split_down_or_up_while_there_is_no_horizontal_axis() {
-        for menu in [APP, FILE, EDIT, VIEW, WINDOW] {
+        for menu in [APP, FILE, EDIT, VIEW, WINDOW, HELP] {
             for entry in menu {
                 assert!(
                     !matches!(entry.title, "Split Down" | "Split Up"),

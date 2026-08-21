@@ -581,6 +581,9 @@ fn menu_skip_reason(selector: &str) -> Option<&'static str> {
         "hideOtherApplications:" => "would hide the developer's other windows",
         "closeAllWindows:" => "tears down every fixture at once; covered by its own scenario",
         "orderFrontStandardAboutPanel:" => "puts a real panel on the developer's screen",
+        "reportIssue:" | "viewReleaseNotes:" => {
+            "opens the developer's default browser; covered by the menu table tests instead"
+        }
         "copy:" | "paste:" => {
             "reads and writes the developer's real NSPasteboard, which cannot be restored \
              losslessly — cover the selection model instead"
@@ -595,7 +598,7 @@ fn menu_skip_reason(selector: &str) -> Option<&'static str> {
 struct MenuEntry {
     path: String,
     action: Sel,
-    /// `Some` for the four items `MTMenuTarget` owns explicitly, `None` for the ones
+    /// `Some` for the items `MTMenuTarget` owns explicitly, `None` for the ones
     /// deliberately left to the responder chain.
     target: Option<Retained<AnyObject>>,
     /// The key equivalent as the built item carries it — empty for an item with no chord.
@@ -606,11 +609,11 @@ struct MenuEntry {
 /// Walks the menu the app really builds, rather than the tables it builds it from.
 ///
 /// This catches a table entry that never made it into the menu, and it gets each item's
-/// routing right without a second copy of it: four selectors (`openSettings:`,
-/// `newWindow:`, `newTab:`, `closeAllWindows:`) are targeted at `MTMenuTarget` on purpose,
-/// because the responder chain is exactly what goes missing when no terminal window is key.
-/// The rest carry no target and go down the chain. A sweep that sent everything the same
-/// way would report the four as broken, which they are not.
+/// routing right without a second copy of it: app-level selectors such as `openSettings:`,
+/// `newWindow:` and `reportIssue:` are targeted at `MTMenuTarget` on purpose, because the
+/// responder chain is exactly what goes missing when no terminal window is key. The rest
+/// carry no target and go down the chain. A sweep that sent everything the same way would
+/// report the targeted entries as broken, which they are not.
 fn menu_entries(menu: &NSMenu, prefix: &str, out: &mut Vec<MenuEntry>) {
     for item in menu.itemArray().iter() {
         let title = item.title().to_string();
@@ -668,7 +671,7 @@ fn menu_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) 
         report.run(&scenario, || {
             let fixture = Fixture::new(mtm, ctx, "menu-sweep");
             let handled = match &entry.target {
-                // Explicitly targeted: exactly what AppKit does for these four.
+                // Explicitly targeted: exactly what AppKit does for these application actions.
                 Some(target) => unsafe {
                     app.sendAction_to_from(entry.action, Some(target), Some(&*fixture.pane))
                 },
