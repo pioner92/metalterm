@@ -8,8 +8,8 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
+    NSScreen, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -125,6 +125,7 @@ pub(crate) fn register_view(view: &TerminalView) {
             views.push(view.retain());
         }
     });
+    view.set_update_available(crate::updater::update_available());
 }
 
 pub(crate) fn unregister_view(view: &TerminalView) {
@@ -171,6 +172,14 @@ pub(crate) fn broadcast_settings() {
     }
 }
 
+/// Tells every open terminal whether Sparkle has found an installable update.
+pub(crate) fn broadcast_update_available(available: bool) {
+    let views = LIVE_VIEWS.with_borrow(|views| views.clone());
+    for view in views {
+        view.set_update_available(available);
+    }
+}
+
 /// The shared GPU context, built on first use.
 ///
 /// A tab or split that cannot reach this has nothing to draw with, so the error is
@@ -198,10 +207,7 @@ pub(crate) fn try_context() -> Result<Rc<GpuContext>, mt_gpu::GpuError> {
                 Ok(ctx)
             }
             Err(error) => {
-                crate::diag::log(format_args!(
-                    "gpu: {} failed: {error}",
-                    error.stage()
-                ));
+                crate::diag::log(format_args!("gpu: {} failed: {error}", error.stage()));
                 Err(error)
             }
         }
@@ -350,7 +356,9 @@ pub fn run() {
         let frame = window.frame();
         let screen_h = window
             .screen()
-            .map_or(frame.origin.y + frame.size.height, |s| s.frame().size.height);
+            .map_or(frame.origin.y + frame.size.height, |s| {
+                s.frame().size.height
+            });
         println!(
             "window-rect {:.0} {:.0} {:.0} {:.0}",
             frame.origin.x,

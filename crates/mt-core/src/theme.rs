@@ -279,6 +279,10 @@ const fn c(rgb: u32) -> u32 {
     (rgb << 8) | 0xff
 }
 
+/// Product-wide update availability signal. Unlike an error, this indicator describes
+/// the application itself, so its pink-red hue remains recognisable across palettes.
+pub const UPDATE_BADGE: u32 = c(0xef5b79);
+
 /// The design's ladders, as the share of the first colour mixed into `bg`.
 ///
 /// Every surface and text tier outside the grid is one of these — the design is explicit that
@@ -359,7 +363,9 @@ macro_rules! theme {
      $material:expr) => {
         Theme {
             material: Some($material),
-            ..theme!($key, $name, $note, $bg, $fg, $dim, $accent, $link, $warn, $err, $ok)
+            ..theme!(
+                $key, $name, $note, $bg, $fg, $dim, $accent, $link, $warn, $err, $ok
+            )
         }
     };
 }
@@ -912,7 +918,11 @@ impl Theme {
             "bone-china" | "cold-pressed" | "sunlit-alabaster" | "brushed-aluminium" => {
                 [0x496c9b, 0x8b5990, 0x2f7570]
             }
-            _ => [self.link >> 8, self.accent >> 8, mix(self.link, self.fg, 0.35) >> 8],
+            _ => [
+                self.link >> 8,
+                self.accent >> 8,
+                mix(self.link, self.fg, 0.35) >> 8,
+            ],
         };
         [c(hues[0]), c(hues[1]), c(hues[2])]
     }

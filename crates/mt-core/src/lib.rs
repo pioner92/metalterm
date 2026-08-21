@@ -31,13 +31,13 @@ pub use mouse::{Button, MouseEvent, MouseModifiers, Tracking};
 pub use pty::{Pty, ShellSettings, WinSize, set_shell_settings, shell_settings_declared};
 pub use reflow::ReflowMap;
 pub use screen::{
-    BatchAnimations, ClusterId, Deletion, LinkId, NO_CLUSTER, NO_LINK, Reflowed, Screen, ScreenMode,
-    ext_flags, flags,
+    BatchAnimations, ClusterId, Deletion, LinkId, NO_CLUSTER, NO_LINK, Reflowed, Screen,
+    ScreenMode, ext_flags, flags,
 };
 pub use semantic::{CommandBlock, SemanticPhase, SemanticPoint};
 pub use session::{ChildExit, Session};
 pub use settings::{Apply, Field, Section, Settings, Value};
 pub use source::{GridSource, RowSemantic, SourceCell, StaticGrid, row_flags, row_object};
 pub use term::{CursorShape, Notification, Term};
-pub use theme::{THEMES, Theme, default_theme};
+pub use theme::{THEMES, Theme, UPDATE_BADGE, default_theme};
 pub use width::{char_width, is_combining};

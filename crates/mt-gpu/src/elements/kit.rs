@@ -4,7 +4,7 @@
 //! written against: if `pill` exists once, no element can hand-roll a variant with a
 //! different radius, inset or alpha.
 
-use mt_atlas::{Atlas, Style};
+use mt_atlas::{Atlas, BLANK_INDEX, Style};
 use mt_core::Theme;
 
 use crate::motion::{CellMetrics, CursorShape};
@@ -95,11 +95,7 @@ impl RowEase {
         }
         let age = (now - self.birth).max(0.0);
         let left = self.delta * (-ROW_EASE_RATE * age).exp();
-        if left.abs() < SETTLED {
-            0.0
-        } else {
-            left
-        }
+        if left.abs() < SETTLED { 0.0 } else { left }
     }
 
     #[must_use]
@@ -219,7 +215,6 @@ pub enum Align {
     Leading,
     Trailing,
 }
-
 
 /// §4's layout metrics, resolved once to **device pixels** so emitting a primitive
 /// costs no multiply.
@@ -365,7 +360,6 @@ impl<'a> Kit<'a> {
         self.list.glyphs.len()
     }
 
-
     /// A caret, in one of the DECSCUSR shapes — or `hollow`, which is the
     /// **unfocused-window** shape rather than a fifth mode (§6, `cursor`).
     ///
@@ -393,7 +387,11 @@ impl<'a> Kit<'a> {
         blink: bool,
     ) {
         let thickness = (thickness_pt * self.m.scale).round().max(1.0);
-        let anim = if blink { shape_anim::PULSE } else { shape_anim::NONE };
+        let anim = if blink {
+            shape_anim::PULSE
+        } else {
+            shape_anim::NONE
+        };
 
         if hollow {
             // §6: a 1.25 pt outline against the bar's 2.5 — half the weight.
@@ -506,14 +504,7 @@ impl<'a> Kit<'a> {
     /// the size to be a parameter. The face is opened once and cached in [`UiFaces`],
     /// so a size that has been asked for before costs a linear scan over a handful of
     /// entries. Returns the advance.
-    pub fn text(
-        &mut self,
-        text: &str,
-        pen: [f64; 2],
-        size: f64,
-        weight: f64,
-        color: u32,
-    ) -> f64 {
+    pub fn text(&mut self, text: &str, pen: [f64; 2], size: f64, weight: f64, color: u32) -> f64 {
         let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         f64::from(push_run(
@@ -578,7 +569,10 @@ impl<'a> Kit<'a> {
         let size = size * self.m.zoom;
         let set = self.faces.get_or_open(self.atlas, size, weight);
         let face = self.atlas.face_set(set).primary();
-        (face.baseline() * face.scale(), face.cell_height() * face.scale())
+        (
+            face.baseline() * face.scale(),
+            face.cell_height() * face.scale(),
+        )
     }
 
     /// §3.7's synthesised frame: a stroked rect, never a run of box-drawing glyphs.
@@ -629,7 +623,10 @@ impl<'a> Kit<'a> {
         // The element's own background, so the stroke disappears under the text.
         let bg = self.theme.bg;
         self.list.shapes.push(ShapeInstance {
-            origin: [(x - m.cell_w * 0.5) as f32, (edge_y - m.cell_h * 0.5) as f32],
+            origin: [
+                (x - m.cell_w * 0.5) as f32,
+                (edge_y - m.cell_h * 0.5) as f32,
+            ],
             size: [(width + m.cell_w) as f32, m.cell_h as f32],
             radius: 0.0,
             stroke_w: 0.0,
@@ -654,6 +651,36 @@ impl<'a> Kit<'a> {
         let index = self.atlas.index_for(c, Style::Regular, 0);
         let entry = *self.atlas.entries().get(index as usize)?;
         (entry.size[1] > 0.0).then(|| (f64::from(entry.offset[1]), f64::from(entry.size[1])))
+    }
+
+    /// A chrome glyph's complete ink bounds in device pixels.
+    ///
+    /// This follows [`Self::text`] through its UI face and subpixel bucket, rather than
+    /// looking the character up in the terminal grid's font. A neighbouring chrome
+    /// affordance can therefore align with the picture that was actually drawn.
+    pub fn text_glyph_bounds(
+        &mut self,
+        c: char,
+        pen: [f64; 2],
+        size: f64,
+        weight: f64,
+    ) -> Option<[f64; 4]> {
+        let size = size * self.m.zoom;
+        let set = self.faces.get_or_open(self.atlas, size, weight);
+        let (whole_x, bucket) = Atlas::split_pen(pen[0]);
+        let index = self.atlas.index_for_in(set, c, Style::Regular, bucket);
+        if index == BLANK_INDEX {
+            return None;
+        }
+        let entry = *self.atlas.entries().get(index as usize)?;
+        (entry.size[0] > 0.0 && entry.size[1] > 0.0).then(|| {
+            [
+                whole_x + f64::from(entry.offset[0]),
+                pen[1] + f64::from(entry.offset[1]),
+                f64::from(entry.size[0]),
+                f64::from(entry.size[1]),
+            ]
+        })
     }
 
     /// Appends a shape an element built itself — the caret, a synthesised frame edge.
