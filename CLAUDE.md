@@ -58,12 +58,24 @@ into sibling files, most legitimate implementation files still sit 700–1,800 l
 was warning on nearly everything and 1,200 was failing files with no more test weight left
 to shed.
 
-`crates/mt-gpu/src/renderer.rs` is a **documented exception**, not a violation to chase down:
-even after every method of `impl Renderer` is relocated, ~1,600 lines remain from the
-`Renderer` struct's own fields plus the free functions and constants that precede the impl
-block — a floor no amount of *moving* methods can cross without restructuring what the type
-itself holds, which is a materially bigger change than this convention asks for. Getting it
-under the cap for real is future work, not a rule to bend today.
+Two files are **documented exceptions**, not violations to chase down:
+
+- `crates/mt-gpu/src/renderer.rs` — even after every method of `impl Renderer` is relocated,
+  ~1,600 lines remain from the `Renderer` struct's own fields plus the free functions and
+  constants that precede the impl block, a floor no amount of *moving* methods can cross
+  without restructuring what the type itself holds.
+- `crates/mt-core/src/term.rs` — the escape-sequence dispatcher, `impl Perform for
+  Performer<'_>`, is 1,327 lines on its own and cannot be split: Rust's coherence rule allows
+  exactly one `impl Trait for Type` per crate, so unlike an inherent `impl Type` block (freely
+  splittable across sibling files — see `term/state.rs` and `term/api.rs`, both inherent), a
+  trait impl's methods must stay in one block, one file. Add the type definitions and parsing
+  helpers that belong beside it and the floor lands at ~2,500 lines, over the cap even after
+  every inherent impl in the file has already moved out.
+
+Both floors are a *kind* of content — struct-field bulk, trait-impl coherence — that moving
+methods cannot cross. Getting either file under the cap for real needs restructuring what the
+type holds or how the dispatch logic is built, not just relocating existing units; that is
+future work, not a rule to bend today.
 
 See `docs/superpowers/plans/2026-08-21-file-size-split.md` for the audited candidate list,
 the split-tests-first / split-impl-second staging, and the per-file status.
