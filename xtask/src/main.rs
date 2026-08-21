@@ -118,6 +118,11 @@ fn workspace_root() -> PathBuf {
 fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     let root = workspace_root();
     let profile = if release { "release" } else { "debug" };
+    // Test builds need to exercise Sparkle's "newer than" path without publishing a new
+    // release. Resolve these before replacing the existing bundle, so a mistyped override
+    // cannot delete a working local app.
+    let version = bundle_version()?;
+    let number = build_number(&root)?;
 
     let executables = match kind {
         BundleKind::Native => vec![cargo_build(&root, release, None)?],
@@ -154,7 +159,7 @@ fn bundle(release: bool, kind: BundleKind) -> Result<PathBuf, String> {
     let build = build_stamp(&root);
     fs::write(
         app.join("Contents/Info.plist"),
-        info_plist(&build, &build_number(&root)),
+        info_plist(&build, &version, &number),
     )
     .map_err(|e| format!("writing Info.plist: {e}"))?;
 
@@ -453,8 +458,15 @@ fn build_stamp(root: &Path) -> String {
 ///
 /// Falls back to `0` outside a checkout, which is deliberately the lowest possible value:
 /// a build with no history is not a build anyone should be able to update *to*.
-fn build_number(root: &Path) -> String {
-    Command::new("git")
+///
+/// `MT_BUILD_NUMBER` is deliberately an explicit local-test escape hatch. It lets a build
+/// containing a newly-added update affordance pretend to predate an already-published feed
+/// entry, without changing the repository history. `cut_release` rejects it.
+fn build_number(root: &Path) -> Result<String, String> {
+    if let Ok(value) = env::var("MT_BUILD_NUMBER") {
+        return positive_integer("MT_BUILD_NUMBER", &value);
+    }
+    Ok(Command::new("git")
         .args(["rev-list", "--count", "HEAD"])
         .current_dir(root)
         .output()
@@ -462,7 +474,41 @@ fn build_number(root: &Path) -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "0".to_owned())
+        .unwrap_or_else(|| "0".to_owned()))
+}
+
+/// The human-facing counterpart to [`build_number`]'s local testing override.
+///
+/// Keeping this separate from Cargo's package version avoids dirtying manifests merely to
+/// make a test bundle identify itself as an older release. The strict dotted-integer shape
+/// also keeps an environment value from being interpolated into `Info.plist` as markup.
+fn bundle_version() -> Result<String, String> {
+    match env::var("MT_BUNDLE_VERSION") {
+        Ok(value) => dotted_version("MT_BUNDLE_VERSION", &value),
+        Err(_) => Ok(env!("CARGO_PKG_VERSION").to_owned()),
+    }
+}
+
+fn positive_integer(name: &str, value: &str) -> Result<String, String> {
+    if value.parse::<u64>().is_ok_and(|number| number > 0) {
+        Ok(value.to_owned())
+    } else {
+        Err(format!("{name} must be a positive integer, got `{value}`"))
+    }
+}
+
+fn dotted_version(name: &str, value: &str) -> Result<String, String> {
+    if value.split('.').count() == 3
+        && value
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "{name} must be a three-part numeric version, got `{value}`"
+        ))
+    }
 }
 
 /// The whole release: build, sign, notarize, staple, package, and verify — ending with a
@@ -479,6 +525,11 @@ fn build_number(root: &Path) -> String {
 /// the least reproducible bug report imaginable. The second round trip costs a few minutes
 /// once per release.
 fn cut_release() -> Result<(), String> {
+    for key in ["MT_BUILD_NUMBER", "MT_BUNDLE_VERSION"] {
+        if env::var_os(key).is_some() {
+            return Err(format!("release refuses local test override {key}"));
+        }
+    }
     let identity = std::env::var("MT_SIGN_IDENTITY").unwrap_or_default();
     if identity.is_empty() {
         return Err(
@@ -1236,7 +1287,7 @@ fn usage_descriptions() -> String {
     .collect()
 }
 
-fn info_plist(build: &str, number: &str) -> String {
+fn info_plist(build: &str, version: &str, number: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1257,7 +1308,7 @@ fn info_plist(build: &str, number: &str) -> String {
 {sparkle}{usage}</dict>
 </plist>
 "#,
-        version = env!("CARGO_PKG_VERSION"),
+        version = version,
         build = build,
         number = number,
         sparkle = sparkle_keys(),
@@ -1285,6 +1336,21 @@ fn sparkle_keys() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bundle_overrides_are_strict_and_safe_for_plist_interpolation() {
+        assert_eq!(positive_integer("MT_BUILD_NUMBER", "629").unwrap(), "629");
+        assert!(positive_integer("MT_BUILD_NUMBER", "0").is_err());
+        assert!(positive_integer("MT_BUILD_NUMBER", "629.1").is_err());
+        assert!(positive_integer("MT_BUILD_NUMBER", "<629>").is_err());
+
+        assert_eq!(
+            dotted_version("MT_BUNDLE_VERSION", "0.1.3").unwrap(),
+            "0.1.3"
+        );
+        assert!(dotted_version("MT_BUNDLE_VERSION", "0.1").is_err());
+        assert!(dotted_version("MT_BUNDLE_VERSION", "0.1.<3>").is_err());
+    }
 
     #[test]
     fn native_flag_keeps_a_release_bundle_local() {

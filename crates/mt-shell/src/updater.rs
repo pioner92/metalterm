@@ -174,9 +174,10 @@ fn controller(_mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
         }
         let class = updater_class()?;
         let delegate = delegate(_mtm);
-        // `startingUpdater: true` hands Sparkle the schedule as well as the manual check,
-        // so background checks need no separate call. Both delegates are nil: the defaults
-        // present the standard UI, and there is nothing here that wants to override it.
+        // `startingUpdater: true` hands Sparkle the schedule as well as the manual check.
+        // `start` additionally requests one background check at launch; it still leaves the
+        // recurring schedule with Sparkle. Both user-driver delegates are nil, so Sparkle's
+        // standard UI owns downloads and installation.
         let built: Option<Retained<AnyObject>> = guard("SPUStandardUpdaterController init", || {
             // Raw pointers rather than objc2's typed `alloc`/`init`: the class is resolved
             // at runtime and has no Rust type, so the retain-semantics machinery has
@@ -205,12 +206,45 @@ fn controller(_mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
     })
 }
 
-/// Starts the background schedule, if this build has one.
+/// Starts the background schedule and requests its first check, if this build has one.
 ///
-/// Called once at launch. It only warms what [`check_for_updates`] would build anyway; the
-/// point is that the periodic check begins without the user opening a menu.
+/// Sparkle's regular schedule can wait up to its daily interval after a recent check. The
+/// one launch-time background request means an update affordance can appear in the header and
+/// Settings while the first window is open, without putting Sparkle's modal manual-check UI on
+/// the launch path. The user's automatic-check preference remains authoritative.
 pub fn start(mtm: MainThreadMarker) {
-    let _ = controller(mtm);
+    let Some(controller) = controller(mtm) else {
+        return;
+    };
+    check_for_updates_in_background(&controller);
+}
+
+/// Requests Sparkle's non-modal launch check through the controller's updater.
+///
+/// This lives beside [`check_for_updates`] because the two selectors have deliberately
+/// different UX contracts: `checkForUpdates:` is for the user's menu action and may present
+/// UI, while `checkForUpdatesInBackground` only feeds the delegate that updates the badge.
+fn check_for_updates_in_background(controller: &AnyObject) {
+    guard("checkForUpdatesInBackground", || {
+        // `SPUStandardUpdaterController` owns this updater for as long as `controller` is
+        // retained in `CONTROLLER`, so borrowing the dynamically-returned object for these two
+        // messages is sufficient.
+        let updater: *mut AnyObject = unsafe { msg_send![controller, updater] };
+        let Some(updater) = (unsafe { updater.as_ref() }) else {
+            return;
+        };
+        // Match Sparkle's documented launch-check contract: never override a preference that
+        // disabled automatic checks, even though this app currently enables them by default.
+        let automatically_checks: Bool =
+            unsafe { msg_send![updater, automaticallyChecksForUpdates] };
+        if !automatically_checks.as_bool() {
+            return;
+        }
+        let _: () = unsafe { msg_send![updater, checkForUpdatesInBackground] };
+        crate::diag::log(format_args!(
+            "updater: requested background check at launch"
+        ));
+    });
 }
 
 /// The Check for Updates… menu item.
