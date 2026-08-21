@@ -14,7 +14,7 @@ const APP_NAME: &str = "Metalterm";
 const BUNDLE_ID: &str = "dev.metalterm.Metalterm";
 const UNIVERSAL_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BundleKind {
     Native,
     Universal,
@@ -44,8 +44,10 @@ const FEED_URL: &str = "https://metalterm.dev/appcast.xml";
 const SPARKLE_PUBLIC_KEY: &str = "yM00BD3uKrSpYJ9Xfl4AKLqUVlp6lHFhoy/eXCeqYsU=";
 
 fn main() -> ExitCode {
-    let task = env::args().nth(1).unwrap_or_default();
-    let release = env::args().any(|a| a == "--release");
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let task = args.first().cloned().unwrap_or_default();
+    let release = args.iter().any(|a| a == "--release");
+    let native = args.iter().any(|a| a == "--native");
 
     // `gate` gets its own arm: it is the one task whose verdict has three states, not two,
     // and folding PARTIAL into the same `Ok(())` the others use is exactly what made GAT-04
@@ -72,21 +74,14 @@ fn main() -> ExitCode {
         // architectures. `run` stays native even with release optimizations: making a
         // developer compile the other architecture before every local launch buys no
         // coverage, because the process still runs on this machine's GPU and OS.
-        "bundle" => bundle(
-            release,
-            if release {
-                BundleKind::Universal
-            } else {
-                BundleKind::Native
-            },
-        )
-        .map(|_| ()),
+        "bundle" => bundle(release, bundle_kind(release, native)).map(|_| ()),
         "run" => bundle(release, BundleKind::Native).and_then(|app| launch(&app)),
         "stress" => stress(),
         "release" => cut_release(),
         "appcast" => appcast(),
         _ => {
-            eprintln!("usage: cargo xtask <bundle|run|release|appcast|gate|stress> [--release]");
+            eprintln!("usage: cargo xtask bundle [--release] [--native]");
+            eprintln!("       cargo xtask run [--release]");
             eprintln!("       cargo xtask stress --combined [--mb N] [--seconds N]");
             eprintln!("       cargo xtask gate --list");
             return ExitCode::FAILURE;
@@ -99,6 +94,16 @@ fn main() -> ExitCode {
             eprintln!("xtask: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Release artifacts are universal by default. `--native` is deliberately an explicit opt-out
+/// for local profiling and UI work on one architecture; it must not be used for distribution.
+fn bundle_kind(release: bool, native: bool) -> BundleKind {
+    if release && !native {
+        BundleKind::Universal
+    } else {
+        BundleKind::Native
     }
 }
 
@@ -1280,6 +1285,13 @@ fn sparkle_keys() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_flag_keeps_a_release_bundle_local() {
+        assert_eq!(bundle_kind(false, false), BundleKind::Native);
+        assert_eq!(bundle_kind(true, false), BundleKind::Universal);
+        assert_eq!(bundle_kind(true, true), BundleKind::Native);
+    }
 
     /// Both spellings of the button, and the page that carries neither.
     ///

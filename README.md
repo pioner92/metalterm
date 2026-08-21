@@ -80,6 +80,15 @@ Bundle without launching:
 cargo xtask bundle --release
 ```
 
+For a local, single-architecture release bundle — useful for profiling or UI work when the
+other Rust target is not installed — use:
+
+```bash
+cargo xtask bundle --release --native
+```
+
+`--native` is not a distributable artifact: it omits the other macOS architecture.
+
 The bundle lands in `dist/Metalterm.app`. A release bundle compiles both macOS targets and
 joins them into one universal `arm64 + x86_64` executable; a debug bundle and `xtask run`
 stay native for fast local iteration. `build.rs` compiles `shaders/*.metal` into a single,
