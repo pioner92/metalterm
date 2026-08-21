@@ -68,22 +68,26 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     # colour-capable `TERM` before it will decide it can. `-C` and `COLUMNS` keep the
     # layout it would have chosen for the terminal; "$@" comes after `-C` so a user's own
     # `-l` or `-1` still wins.
-    local out
-    out=$(CLICOLOR_FORCE=1 COLUMNS=${COLUMNS:-80} command ls -G -C "$@")
-    local result=$?
-    [[ -z $out ]] && return $result
+    # Stream through a native byte filter instead of capturing the complete listing in a
+    # zsh variable. The old command substitution hid every byte until `ls` exited, then
+    # copied the result five times for the palette replacements. On a recursive listing
+    # that meant minutes of apparent freezing, a large temporary allocation, and no
+    # interruptible foreground job. `sed` keeps memory flat and forwards each line as it
+    # arrives.
+    #
+    # The script is assembled when the first theme arrives. Before that, fall back to
+    # plain `ls`; passing an empty script to BSD sed is an error and would hide the listing.
+    if (( ${#_metalterm_ls_sed} == 0 )); then
+      command ls "$@"
+      return $?
+    fi
 
-    # Bold forms first: `\e[33m` is a substring of `\e[1m\e[33m`, so replacing the plain
-    # one first would leave a stray bold and the wrong colour behind it. The patterns are
-    # quoted, which is what makes zsh read them as literal text — `[` is a glob
-    # metacharacter here, and unquoted these would match nothing.
-    out=${out//"$_metalterm_ls_from_dir"/$_metalterm_ls_to_dir}
-    out=${out//"$_metalterm_ls_from_link"/$_metalterm_ls_to_link}
-    out=${out//"$_metalterm_ls_from_exec"/$_metalterm_ls_to_exec}
-    out=${out//"$_metalterm_ls_from_special"/$_metalterm_ls_to_special}
-    out=${out//"$_metalterm_ls_from_privilege"/$_metalterm_ls_to_privilege}
-    print -r -- $out
-    return $result
+    # Match bytes rather than locale characters. Mounted filesystems may expose names
+    # that are not valid UTF-8; BSD sed otherwise aborts the whole stream on them.
+    CLICOLOR_FORCE=1 COLUMNS=${COLUMNS:-80} command ls -G -C "$@" \
+      | LC_ALL=C command sed "${_metalterm_ls_sed[@]}"
+    # Preserve `ls`'s status rather than returning the rewriter's status.
+    return ${pipestatus[1]}
   }
 
   # Bound once. An alias beats a function in zsh's lookup, so the `eza`/`gls` aliases
@@ -175,6 +179,21 @@ if [[ -z ${METALTERM_SHELL_INTEGRATION_ACTIVE-} ]]; then
     typeset -g _metalterm_ls_to_exec=$'\e['"${ok}m"
     typeset -g _metalterm_ls_to_special=$'\e['"${special}m"
     typeset -g _metalterm_ls_to_privilege=$'\e['"${b};${privilege_bg}m"
+
+    # Assemble the streaming rewrite once per theme change. Bold forms stay first:
+    # `\e[33m` is a suffix of `\e[1m\e[33m`, so replacing the plain token first would
+    # leave a stray bold attribute. `[` is the only BRE metacharacter in these tokens.
+    typeset -ga _metalterm_ls_sed=()
+    local _mt_from _mt_to
+    for _mt_from _mt_to in \
+      "$_metalterm_ls_from_dir" "$_metalterm_ls_to_dir" \
+      "$_metalterm_ls_from_link" "$_metalterm_ls_to_link" \
+      "$_metalterm_ls_from_exec" "$_metalterm_ls_to_exec" \
+      "$_metalterm_ls_from_special" "$_metalterm_ls_to_special" \
+      "$_metalterm_ls_from_privilege" "$_metalterm_ls_to_privilege"
+    do
+      _metalterm_ls_sed+=(-e "s/${_mt_from//\[/\\[}/${_mt_to}/g")
+    done
 
     # `eza` and GNU `ls` read `LS_COLORS`, so they land §6 exactly — including the
     # extension classes BSD `ls` cannot express. Prefer them when present; the wrapper is

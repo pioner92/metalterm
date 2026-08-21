@@ -722,12 +722,25 @@ impl Renderer {
         if session.high_line() <= before || session.is_alternate_screen() {
             return 0;
         }
+        let arrived = session.high_line() - before;
+
+        // An entrance describes one line arriving, not a parser batch racing through
+        // several of them. Slide and Stagger both begin with transparent glyphs. If a
+        // flood re-arms the event for every multi-line pump, every visible row gets a
+        // fresh zero-age birth before the previous entrance can draw; a fast producer can
+        // therefore look frozen until EOF and then appear all at once. Settle a burst
+        // immediately instead. The feed animator still accounts for the scrolling
+        // displacement, and sparse one-line output retains the selected entrance unchanged.
+        if arrived > 1 {
+            self.new_rows = (u32::MAX, 0);
+            return arrived;
+        }
         // The first line past the old high-water mark, wherever it now sits on screen.
         // It may have scrolled off the top already in a batch that printed more than a
         // screenful, and then every visible row is new.
         let first = session.viewport_row(before + 1).unwrap_or(0);
         self.new_rows = (u32::from(first), self.clock.time_ms());
-        session.high_line() - before
+        arrived
     }
 
     /// Hands the dock's band, or the window's padding, to the program — or takes them

@@ -11,3 +11,6 @@
   line-storage reuse, and no dormant glyph-animation state.
 
 ## Fixed
+
+- High-volume command output now remains visibly streaming instead of appearing frozen
+  until the command finishes.

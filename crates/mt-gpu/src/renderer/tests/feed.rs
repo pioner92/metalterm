@@ -447,6 +447,44 @@ impl FeedProbe {
     }
 }
 
+/// A multi-line parser batch must never restart a transparent New line entrance for
+/// every visible row. Under sustained output that starves the animation indefinitely:
+/// the terminal looks frozen until EOF, then reveals the final screen in one frame.
+#[test]
+fn a_multiline_output_burst_is_visible_without_waiting_for_its_entrance() {
+    let Some(mut probe) = FeedProbe::new(1200.0, 700.0) else {
+        return;
+    };
+
+    let feed = |probe: &mut FeedProbe, bytes: &[u8]| {
+        let before = probe.renderer.session.as_ref().unwrap().high_line();
+        probe.renderer.session.as_mut().unwrap().feed_bytes(bytes);
+        probe.now += FeedProbe::DT;
+        probe.renderer.poll_session(probe.now);
+        let after = probe.renderer.session.as_ref().unwrap().high_line();
+        after - before
+    };
+
+    let one = feed(&mut probe, b"one\r\n");
+    assert_eq!(one, 1, "the control did not advance by exactly one line");
+    assert_ne!(
+        probe.renderer.new_rows.0,
+        u32::MAX,
+        "sparse output lost its configured New line entrance"
+    );
+
+    let many = feed(&mut probe, b"two\r\nthree\r\nfour\r\n");
+    assert!(
+        many > 1,
+        "the burst did not reach multiple lines in one pump"
+    );
+    assert_eq!(
+        probe.renderer.new_rows,
+        (u32::MAX, 0),
+        "a multi-line burst can keep transparent entrances alive until EOF"
+    );
+}
+
 /// The report through a **real shell**: `git`, then `1`, `2`, `3`, `4`, `1`, `2`.
 ///
 /// The synthetic byte stream lands a command's output in one pump. A real `zsh` does

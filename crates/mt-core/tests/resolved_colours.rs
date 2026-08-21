@@ -478,3 +478,33 @@ fn the_ls_wrapper_gets_out_of_the_way_when_stdout_is_not_a_terminal() {
         "the wrapper must reach the real `ls`, not recurse into itself"
     );
 }
+
+/// Recursive output must stay a foreground stream. A command substitution buffers the
+/// complete listing before the first byte reaches the terminal and makes every following
+/// zsh replacement another full-size copy.
+#[test]
+fn the_ls_wrapper_never_buffers_a_terminal_listing_in_zsh() {
+    let integration = include_str!("../src/shell_integration.zsh");
+    let body = integration
+        .split("_metalterm_ls() {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  }\n").next())
+        .expect("the integration defines the wrapper");
+
+    assert!(
+        !body.contains("out=$("),
+        "the wrapper captures the complete listing before showing it"
+    );
+    assert!(
+        body.contains("| LC_ALL=C command sed"),
+        "the palette rewrite is not a constant-memory byte stream"
+    );
+    assert!(
+        body.contains("return ${pipestatus[1]}"),
+        "the streaming pipeline no longer preserves the real ls status"
+    );
+    assert!(
+        integration.contains("typeset -ga _metalterm_ls_sed=()"),
+        "the reusable sed program is not rebuilt with the terminal theme"
+    );
+}
