@@ -222,7 +222,8 @@ fn a_stale_alias_is_replaced_even_when_nothing_needs_recompiling() {
 /// `tic` will not replace it — measured, and the reason [`file_the_alias`] exists — so
 /// without that step the alias keeps answering with the *old* capabilities while the
 /// primary name has the new ones, and a `TERM=metalterm` inherited from a session
-/// started before the upgrade quietly gets neither `rep` nor `Smulx`.
+/// started before the upgrade quietly gets neither `Smulx` nor the other capabilities
+/// added since.
 #[test]
 fn an_older_builds_alias_is_replaced_by_this_entry() {
     let (db, temp_dir) = scratch_terminfo_dirs("alias");
@@ -436,13 +437,13 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     // sequence at all, which is the state G6 was filed against.
     //
     // The second row is the batch this entry had been understating since the features
-    // themselves landed: strikeout, `REP`, the title, SGR mouse, bracketed paste,
-    // focus reporting, the palette reset and the kitty keyboard protocol all work, and
-    // all of them were invisible to any program that reads the database first.
+    // themselves landed: strikeout, the title, SGR mouse, bracketed paste, focus
+    // reporting, the palette reset and the kitty keyboard protocol all work, and all of
+    // them were invisible to any program that reads the database first.
     for capability in [
         "E3", "Setulc", "Setulc1", "Smulx", "Su", "Sync", "Tc", //
-        "smxx", "rmxx", "rep", "hs", "tsl", "fsl", "dsl", "XM", "xm", "BE", "BD", "PS", "PE", "fe",
-        "fd", "kxIN", "kxOUT", "oc", "fullkbd",
+        "smxx", "rmxx", "hs", "tsl", "fsl", "dsl", "XM", "xm", "BE", "BD", "PS", "PE", "fe", "fd",
+        "kxIN", "kxOUT", "oc", "fullkbd",
     ] {
         assert!(
             tokens.contains(capability),
@@ -481,13 +482,29 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     // an answer it was handed and could not read.
     for capability in [
         "Cr", "Cs", "RV", "XR", "ccc", "flash", "initc", "mc0", "mc4", "mc5", "mc5i", "meml",
-        "memu", "ol", "rmm", "smm",
+        "memu", "ol", "rep", "rmm", "smm",
     ] {
         assert!(
             !tokens.contains(capability),
             "{capability} is advertised but Metalterm does not implement it completely"
         );
     }
+    // The field failure behind `rep@`: a Unicode shade is U+2591, but terminfo's `%c`
+    // expansion can carry only one 8-bit character. Advertising `rep` therefore let a
+    // client turn `░░░░░` into `0x91 CSI 4 b`; the UTF-8 bytes E2 96 91 were already
+    // unrecoverable before the stream reached the parser. Ask through the same `tput`
+    // surface the failing application used, rather than merely trusting the source's
+    // cancellation spelling.
+    let unicode_repeat = std::process::Command::new("tput")
+        .env("TERMINFO", &dir)
+        .args(["-T", TERM_NAME, "rep", "9617", "5"])
+        .output()
+        .expect("tput");
+    assert!(
+        !unicode_repeat.status.success() && unicode_repeat.stdout.is_empty(),
+        "rep is still callable and expanded U+2591 to {:?}",
+        unicode_repeat.stdout
+    );
     let erase_saved = std::process::Command::new("tput")
         .env("TERMINFO", &dir)
         .args(["-T", TERM_NAME, "E3"])
@@ -534,9 +551,8 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
         );
     }
     // The same pinning for the capabilities that carry more than one parameter, which
-    // are the ones an entry gets subtly wrong. `rep` prints the character once and
-    // repeats it `n-1` times, which is what `CSI b`'s arm does with `last_printed`,
-    // and `XM` asks for exactly the two modes `Tracking` implements.
+    // are the ones an entry gets subtly wrong. `XM` asks for exactly the two modes
+    // `Tracking` implements.
     //
     // **`xm` expands with a trailing `;` that our own reports do not carry** —
     // `\x1b[<0;4;5;M` here against `mouse.rs`'s `\x1b[<0;4;5M` — and the difference is
@@ -548,7 +564,6 @@ fn the_entry_declares_the_extended_capabilities_the_terminal_implements() {
     // would differ from the one every consumer compares against, and would be
     // measuring our own guess instead of the ecosystem's contract.
     for (capability, parameters, expected) in [
-        ("rep", &["65", "5"][..], &b"A\x1b[4b"[..]),
         ("xm", &["3", "4", "0", "1"][..], &b"\x1b[<0;4;5;M"[..]),
         ("XM", &["1"][..], &b"\x1b[?1006;1000h"[..]),
         ("XM", &["0"][..], &b"\x1b[?1006;1000l"[..]),

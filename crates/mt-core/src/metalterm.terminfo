@@ -24,6 +24,7 @@ xterm-metalterm|metalterm|MetalTerm terminal emulator,
 	flash@,
 	ccc@,
 	initc@,
+	rep@,
 	mc5i@,
 	mc0@,
 	mc4@,
@@ -76,9 +77,13 @@ xterm-metalterm|metalterm|MetalTerm terminal emulator,
 #	declares is never emitted, which is the same dead end as an undeclared one.
 	smxx=\E[9m,
 	rmxx=\E[29m,
-#	REP — `CSI Ps b`, repeat the last printed character. ncurses reaches for it to compress
-#	a run rather than sending the character n times.
-	rep=%p1%c\E[%p2%{1}%-%db,
+#	REP stays implemented in the parser for programs that emit `CSI Ps b` themselves, but
+#	it is deliberately not advertised through terminfo. `rep` has to carry the character
+#	through `%c`; ncurses documents terminfo strings as encoding-less 8-bit data, so a
+#	client that uses it for a Unicode run truncates the scalar instead of sending its UTF-8.
+#	The following `CSI b` then repeats the replacement or preceding glyph across the row.
+#	Cancellation, rather than mere omission, also keeps a newer `xterm-256color` base from
+#	reintroducing the unsafe capability through `use=`.
 #	The window title, which `OSC 0`/`1`/`2` sets. tmux and screen write a title through to
 #	the terminal underneath them with `tsl`/`fsl`, and without `hs` they take it that there
 #	is nowhere to write one at all.
