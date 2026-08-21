@@ -476,20 +476,41 @@ pub(super) enum SplitPlacement {
     Unknown,
 }
 
-/// Which side of the pane being split the new terminal takes.
+/// The axis a split divides. This follows AppKit's naming: a vertical split has a vertical
+/// divider and panes beside one another; a horizontal split stacks panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitAxis {
+    Vertical,
+    Horizontal,
+}
+
+impl SplitAxis {
+    pub(super) fn is_vertical(self) -> bool {
+        self == Self::Vertical
+    }
+}
+
+/// iTerm2's split pair: `⌘D` beside the pane, `⌘⇧D` below it.
+pub(super) fn split_chord(chars: &str, mods: Modifiers) -> Option<SplitAxis> {
+    if !mods.command || mods.control || mods.option || !chars.eq_ignore_ascii_case("d") {
+        return None;
+    }
+    Some(if mods.shift {
+        SplitAxis::Horizontal
+    } else {
+        SplitAxis::Vertical
+    })
+}
+
+/// Which side of the pane being split the new terminal takes along [`SplitAxis`].
 ///
-/// Only one axis exists — `PaneSplitView` is vertical-only — so this is left and right and
-/// nothing else. Split Down and Split Up are deliberately absent rather than mapped onto
-/// this: an item that silently made a side-by-side split would be worse than no item, and
-/// the moment a horizontal axis lands they are an axis argument beside this one, not a
-/// second pair of variants here.
+/// Keeping order separate from axis is what lets the ownership-sensitive tree surgery in
+/// `split_terminal` stay one path: Right and Down are both `After`, while Left and Up are
+/// both `Before`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitSide {
-    /// `⌘D` and Split Right: the new pane takes the space on the right.
-    Right,
-    /// Split Left: the new pane goes in *before* the pane being split, so the existing
-    /// one moves right. No chord — Ghostty and Warp give it none either.
-    Left,
+    After,
+    Before,
 }
 
 /// Which of the new split's two slots the new pane takes.
@@ -500,8 +521,8 @@ pub(crate) enum SplitSide {
 /// two identical panes.
 pub(super) fn new_pane_slot(side: SplitSide) -> usize {
     match side {
-        SplitSide::Right => 1,
-        SplitSide::Left => 0,
+        SplitSide::After => 1,
+        SplitSide::Before => 0,
     }
 }
 
@@ -961,31 +982,54 @@ pub(super) fn goto_tab(chars: &str, mods: Modifiers) -> Option<TabTarget> {
 /// share one, so the caller converts before asking.
 pub(super) type PaneRect = [f64; 4];
 
+/// Whether a pane reaches the content view's top edge and therefore owns the window
+/// header. Rectangles are in AppKit's window coordinates, where y grows upward.
+pub(super) fn pane_owns_header(pane: PaneRect, content: PaneRect) -> bool {
+    const EDGE_TOLERANCE_POINTS: f64 = 1.0;
+    let pane_top = pane[1] + pane[3];
+    let content_top = content[1] + content[3];
+    (pane_top - content_top).abs() <= EDGE_TOLERANCE_POINTS
+}
+
+/// Whether this pane owns the window-level controls drawn over the shared header.
+///
+/// Every pane touching the top still reserves and paints the header band so terminal
+/// content starts on the same row. Only the top-right leaf owns controls such as Settings:
+/// a vertical split must not turn one window header into one header per pane.
+pub(super) fn pane_owns_header_controls(pane: PaneRect, content: PaneRect) -> bool {
+    const EDGE_TOLERANCE_POINTS: f64 = 1.0;
+    let pane_right = pane[0] + pane[2];
+    let content_right = content[0] + content[2];
+    pane_owns_header(pane, content) && (pane_right - content_right).abs() <= EDGE_TOLERANCE_POINTS
+}
+
 /// Half a point: below the width of the thinnest divider AppKit draws, and above the
-/// rounding `adjustSubviews` leaves in a frame. Without it two panes whose edges differ by
-/// a fraction of a point read as "one is nearer" and the overlap rule below never runs.
+/// rounding `adjustSubviews` leaves in a frame.
 pub(super) const PANE_EDGE_TOLERANCE_POINTS: f64 = 0.5;
 
-/// How far `cand` sits past the focused pane's edge in `direction`, and how much of the
-/// perpendicular axis the two share. A negative gap means it is not on that side at all.
-pub(super) fn gap_and_overlap(
-    from: &PaneRect,
-    cand: &PaneRect,
-    direction: FocusDirection,
-) -> (f64, f64) {
+fn valid_pane_rect(rect: &PaneRect) -> bool {
+    rect.iter().all(|value| value.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0
+}
+
+/// Ghostty's directional split navigation first keeps panes entirely on the requested
+/// side, then picks the one whose top-left corner is nearest to the focused pane's
+/// top-left corner. Window coordinates are y-up here, unlike Ghostty's view coordinates.
+fn pane_lies_in_direction(from: &PaneRect, cand: &PaneRect, direction: FocusDirection) -> bool {
     let (fx0, fy0, fx1, fy1) = (from[0], from[1], from[0] + from[2], from[1] + from[3]);
     let (cx0, cy0, cx1, cy1) = (cand[0], cand[1], cand[0] + cand[2], cand[1] + cand[3]);
-    let (gap, from_low, from_high, cand_low, cand_high) = match direction {
-        FocusDirection::Left => (fx0 - cx1, fy0, fy1, cy0, cy1),
-        FocusDirection::Right => (cx0 - fx1, fy0, fy1, cy0, cy1),
-        // Window coordinates are y-up, so what is above has the larger y.
-        FocusDirection::Up => (cy0 - fy1, fx0, fx1, cx0, cx1),
-        FocusDirection::Down => (fy0 - cy1, fx0, fx1, cx0, cx1),
-    };
-    (
-        gap,
-        (from_high.min(cand_high) - from_low.max(cand_low)).max(0.0),
-    )
+    match direction {
+        FocusDirection::Left => cx1 <= fx0 + PANE_EDGE_TOLERANCE_POINTS,
+        FocusDirection::Right => cx0 + PANE_EDGE_TOLERANCE_POINTS >= fx1,
+        // Window coordinates are y-up, so an upper pane's bottom is above our top.
+        FocusDirection::Up => cy0 + PANE_EDGE_TOLERANCE_POINTS >= fy1,
+        FocusDirection::Down => cy1 <= fy0 + PANE_EDGE_TOLERANCE_POINTS,
+    }
+}
+
+fn top_left_distance_squared(from: &PaneRect, cand: &PaneRect) -> f64 {
+    let dx = cand[0] - from[0];
+    let dy = (cand[1] + cand[3]) - (from[1] + from[3]);
+    dx.mul_add(dx, dy * dy)
 }
 
 /// The pane a `⌘⌥` arrow moves the keyboard to, as an index into `rects`.
@@ -995,54 +1039,39 @@ pub(super) fn gap_and_overlap(
 /// answer is not the neighbouring index. Pure over frames so it is testable without a
 /// view, the way `split_placement` and `pane_removal` are.
 ///
-/// Nearest edge first, and a tie goes to the pane sharing most of the perpendicular axis —
-/// so a wide pane below two narrow ones goes up to the one the caret is actually beside.
-/// No wrap-around: an arrow at the edge does nothing, which is what every tiling terminal
-/// does and what `⌘[`/`⌘]` already covers for cycling.
+/// This deliberately follows Ghostty's spatial rule: keep panes wholly in the requested
+/// direction and choose the nearest top-left corner. It handles nested, asymmetric split
+/// trees without coupling navigation to the tree shape. No wrap-around: `⌘[`/`⌘]` already
+/// cover cycling.
 pub(super) fn pane_in_direction(
     rects: &[PaneRect],
     focused: usize,
     direction: FocusDirection,
 ) -> Option<usize> {
     let from = rects.get(focused)?;
-    let mut best: Option<(usize, f64, f64)> = None;
-    for (index, cand) in rects.iter().enumerate() {
-        // Explicit rather than left to the side test below: a pane caught mid-layout can
-        // carry a zero or duplicated frame, and that must be a no-op, not a jump.
-        if index == focused {
-            continue;
-        }
-        let (gap, overlap) = gap_and_overlap(from, cand, direction);
-        if gap < -PANE_EDGE_TOLERANCE_POINTS {
-            continue;
-        }
-        // Panes meeting only at a corner are not neighbours in either direction.
-        if overlap <= 0.0 {
-            continue;
-        }
-        let better = match best {
-            None => true,
-            Some((_, best_gap, best_overlap)) => {
-                if (gap - best_gap).abs() > PANE_EDGE_TOLERANCE_POINTS {
-                    gap < best_gap
-                } else {
-                    overlap > best_overlap
-                }
-            }
-        };
-        if better {
-            best = Some((index, gap, overlap));
-        }
+    if !valid_pane_rect(from) {
+        return None;
     }
-    best.map(|(index, _, _)| index)
+    rects
+        .iter()
+        .enumerate()
+        .filter(|(index, cand)| {
+            *index != focused
+                && valid_pane_rect(cand)
+                && pane_lies_in_direction(from, cand, direction)
+        })
+        .min_by(|(_, left), (_, right)| {
+            top_left_distance_squared(from, left).total_cmp(&top_left_distance_squared(from, right))
+        })
+        .map(|(index, _)| index)
 }
 
 /// Every terminal under `view`, depth first.
 ///
-/// A pane never contains a pane, so the walk stops at one. Depth-first order *is*
-/// left-to-right order here: splits are vertical-only, and a vertical `NSSplitView` lays
-/// its subviews out in that direction. A horizontal split would break that correspondence,
-/// and this is the function that would have to answer for it.
+/// A pane never contains a pane, so the walk stops at one. Depth-first order follows each
+/// split from its leading child to its trailing child — left-to-right or top-to-bottom.
+/// Directional navigation uses window-space rectangles instead, and `panes_in_window`
+/// sorts this traversal by pane creation sequence before previous/next navigation.
 pub(super) fn collect_panes(view: &NSView, out: &mut Vec<Retained<TerminalView>>) {
     if let Some(pane) = view.downcast_ref::<TerminalView>() {
         out.push(pane.retain());

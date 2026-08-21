@@ -121,6 +121,10 @@ enum EffectiveOptionMode {
 /// another `TerminalView` that reads the same environment.
 static SPLIT_TEST_FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Monotonic pane identity for Ghostty-compatible previous/next navigation. View-tree
+/// order changes when a pane is split in place; creation order does not.
+static NEXT_PANE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Grid lines per wheel notch. Three is the platform convention and what every other
 /// terminal on this machine does.
 pub(crate) const SCROLL_LINES_PER_NOTCH: f64 = 3.0;
@@ -281,6 +285,7 @@ pub(crate) fn guard<T: Default>(what: &'static str, f: impl FnOnce() -> T) -> T 
 pub struct Ivars {
     layer: Retained<CAMetalLayer>,
     renderer: RefCell<Renderer>,
+    pane_sequence: u64,
     /// Display-link timestamp of the previous frame, for `dt`.
     last_timestamp: Cell<f64>,
     /// Set once the layer has a non-zero drawable size.
@@ -414,8 +419,13 @@ pub struct PaneChrome {
     /// The band the pane actually paints, in points. `chrome_top` is device pixels and
     /// carries the interface-scale setting; `TITLEBAR_POINTS` does not.
     pub band_points: f64,
-    /// One cell, in points — a minimum pane width measured in columns needs it.
-    pub cell_points: f64,
+    /// Cell dimensions in points — divider minimums are measured in columns or rows
+    /// according to their axis.
+    pub cell_width_points: f64,
+    pub cell_height_points: f64,
+    /// Reserved chrome below the grid, in points. A horizontal minimum adds this and the
+    /// header to its usable rows rather than counting chrome as terminal content.
+    pub bottom_points: f64,
     /// The live palette, not `default_theme()`: settings can change it.
     pub theme: mt_core::Theme,
 }
@@ -432,6 +442,9 @@ pub struct ResizeSnapshot {
     pub backing_scale: f64,
     pub drawable_pixels: [f64; 2],
     pub viewport_pixels: [f64; 2],
+    pub chrome_top_pixels: f64,
+    pub header_controls_visible: bool,
+    pub reflow_settling: bool,
     pub grid: (u16, u16),
     pub session_grid: Option<(u16, u16)>,
     pub alternate: bool,
@@ -718,7 +731,8 @@ define_class!(
                     self.perform_shell_action(mt_gpu::ShellAction::OpenSettings);
                     return;
                 }
-                if titlebar_contains_y(self.bounds().size.height, point.y) {
+                let has_header = iv.renderer.borrow().layout().chrome_top > 0.0;
+                if has_header && titlebar_contains_y(self.bounds().size.height, point.y) {
                     iv.selection_origin.set(None);
                     iv.selection_dragging.set(false);
                     iv.autoscroll_from.set(None);
@@ -1453,20 +1467,38 @@ define_class!(
             });
         }
 
-        /// The File menu's Split Right and Split Left.
+        /// The File menu's four split directions.
         ///
-        /// Both items carry no target, so the responder chain brings them here — to the
+        /// All four items carry no target, so the responder chain brings them here — to the
         /// pane that has the keyboard. A menu item holding a particular view would split
         /// whichever pane happened to exist when the menu was built, and go on splitting
         /// that one after focus moved.
         #[unsafe(method(splitRight:))]
         fn menu_split_right(&self, _sender: Option<&AnyObject>) {
-            guard("splitRight:", || self.split_terminal(SplitSide::Right));
+            guard("splitRight:", || {
+                self.split_terminal(SplitAxis::Vertical, SplitSide::After)
+            });
         }
 
         #[unsafe(method(splitLeft:))]
         fn menu_split_left(&self, _sender: Option<&AnyObject>) {
-            guard("splitLeft:", || self.split_terminal(SplitSide::Left));
+            guard("splitLeft:", || {
+                self.split_terminal(SplitAxis::Vertical, SplitSide::Before)
+            });
+        }
+
+        #[unsafe(method(splitDown:))]
+        fn menu_split_down(&self, _sender: Option<&AnyObject>) {
+            guard("splitDown:", || {
+                self.split_terminal(SplitAxis::Horizontal, SplitSide::After)
+            });
+        }
+
+        #[unsafe(method(splitUp:))]
+        fn menu_split_up(&self, _sender: Option<&AnyObject>) {
+            guard("splitUp:", || {
+                self.split_terminal(SplitAxis::Horizontal, SplitSide::Before)
+            });
         }
 
         /// `⌘⇧↩` and the Window menu's item, which is the same call the chord makes.
@@ -1527,6 +1559,20 @@ define_class!(
             });
         }
 
+        #[unsafe(method(selectSplitAbove:))]
+        fn menu_select_split_above(&self, _sender: Option<&AnyObject>) {
+            guard("selectSplitAbove:", || {
+                self.focus_pane_toward(FocusDirection::Up)
+            });
+        }
+
+        #[unsafe(method(selectSplitBelow:))]
+        fn menu_select_split_below(&self, _sender: Option<&AnyObject>) {
+            guard("selectSplitBelow:", || {
+                self.focus_pane_toward(FocusDirection::Down)
+            });
+        }
+
         /// `Resize Split ▸ Move Divider Left` / `Right` — `⌃⌘←` and `⌃⌘→`.
         ///
         /// New in `R9f-01`, and the menu is the only path: `⌃⌘` was spent on nothing in
@@ -1535,12 +1581,30 @@ define_class!(
         /// the item is what runs — which is also what makes it discoverable.
         #[unsafe(method(resizeSplitLeft:))]
         fn menu_resize_split_left(&self, _sender: Option<&AnyObject>) {
-            guard("resizeSplitLeft:", || self.resize_split(-1.0));
+            guard("resizeSplitLeft:", || {
+                self.resize_split(SplitAxis::Vertical, -1.0)
+            });
         }
 
         #[unsafe(method(resizeSplitRight:))]
         fn menu_resize_split_right(&self, _sender: Option<&AnyObject>) {
-            guard("resizeSplitRight:", || self.resize_split(1.0));
+            guard("resizeSplitRight:", || {
+                self.resize_split(SplitAxis::Vertical, 1.0)
+            });
+        }
+
+        #[unsafe(method(resizeSplitUp:))]
+        fn menu_resize_split_up(&self, _sender: Option<&AnyObject>) {
+            guard("resizeSplitUp:", || {
+                self.resize_split(SplitAxis::Horizontal, -1.0)
+            });
+        }
+
+        #[unsafe(method(resizeSplitDown:))]
+        fn menu_resize_split_down(&self, _sender: Option<&AnyObject>) {
+            guard("resizeSplitDown:", || {
+                self.resize_split(SplitAxis::Horizontal, 1.0)
+            });
         }
 
         /// `Resize Split ▸ Equalize Splits` — `⌃⌘=`. Ghostty's `equalize_splits`, and the

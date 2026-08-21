@@ -599,7 +599,8 @@ fn an_unfocused_pane_parks_its_caret_and_a_lone_pane_never_notices() {
 }
 
 /// The other half of the same cue: the pane that is not being typed into wears a
-/// wash of its own background, and the focused one encodes nothing at all.
+/// wash of its own background below the window-wide header, and the focused one
+/// encodes nothing at all.
 ///
 /// The assertion that matters is the colour, not the presence. The wash is mixed
 /// into a drawable whose background is already premultiplied by `window_opacity`, so
@@ -632,8 +633,13 @@ fn an_unfocused_pane_washes_itself_in_its_own_background() {
         let wash = renderer
             .unfocused_wash(viewport, 0.0)
             .expect("an unfocused pane draws the wash");
-        assert_eq!(wash.origin, [0.0, 0.0]);
-        assert_eq!(wash.size, viewport, "the wash has to cover the whole pane");
+        let header = renderer.layout.chrome_top.round() as f32;
+        assert_eq!(wash.origin, [0.0, header]);
+        assert_eq!(
+            wash.size,
+            [viewport[0], viewport[1] - header],
+            "split focus must not tint one section of the shared window header"
+        );
         assert_eq!(
             wash.color[3], UNFOCUSED_WASH,
             "the wash's own alpha is the mix, not the window's"
@@ -649,6 +655,33 @@ fn an_unfocused_pane_washes_itself_in_its_own_background() {
             );
         }
     }
+}
+
+#[test]
+fn header_controls_are_independent_from_the_reserved_header_band() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no renderer; skipping");
+        return;
+    };
+    renderer.resize_with_header_controls(1200.0, 700.0, 2.0, true, false);
+    let header = renderer.layout.chrome_top;
+    assert!(header > 0.0, "the top split stopped reserving the header");
+    let gear = [renderer.layout.viewport[0] - 48.0, header / 2.0];
+    assert!(
+        !renderer.settings_button_hit_test(gear),
+        "a non-owner pane kept a second Settings target"
+    );
+
+    renderer.resize_with_header_controls(1200.0, 700.0, 2.0, true, true);
+    assert_eq!(renderer.layout.chrome_top, header);
+    assert!(
+        renderer.settings_button_hit_test(gear),
+        "the top-right pane did not own the Settings target"
+    );
 }
 
 /// The wash travels rather than snapping, and it stops costing anything the moment

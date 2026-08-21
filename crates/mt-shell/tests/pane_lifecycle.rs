@@ -224,9 +224,37 @@ fn main() {
         .contentView()
         .and_then(|content| content.downcast::<NSSplitView>().ok())
         .expect("the first split did not install an NSSplitView");
+    for pane in panes(&window) {
+        pane.force_active_for_test();
+    }
     let before_resize = divider_position(&split).expect("the split has no divider");
+    let submitted_before: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().submitted_frames)
+        .collect();
     let both = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
     let resized = send_menu_chord(&app, &window, "\u{f703}", 124, both);
+    let immediate = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot())
+        .collect::<Vec<_>>();
+    let presented_in_action = immediate.len() == submitted_before.len()
+        && immediate
+            .iter()
+            .zip(&submitted_before)
+            .all(|(after, before)| after.submitted_frames > *before);
+    let sizes_match = immediate.iter().all(|snapshot| {
+        (snapshot.drawable_pixels[0] - snapshot.bounds_points[0] * snapshot.backing_scale).abs()
+            < 0.5
+            && (snapshot.drawable_pixels[1] - snapshot.bounds_points[1] * snapshot.backing_scale)
+                .abs()
+                < 0.5
+    });
+    let ticks_after_action: Vec<u64> = immediate
+        .iter()
+        .map(|snapshot| snapshot.display_ticks)
+        .collect();
+    let reflow_landed = immediate.iter().all(|snapshot| !snapshot.reflow_settling);
     pump(0.3);
     let after_resize = divider_position(&split).expect("the resized split lost its divider");
     expect(
@@ -234,20 +262,170 @@ fn main() {
         resized && (after_resize - before_resize - 10.0).abs() < 0.5,
         format!("claimed={resized}, {before_resize:.1} → {after_resize:.1}"),
     );
+    expect(
+        "divider resize presents matching pane textures before the action returns",
+        presented_in_action && sizes_match,
+        format!(
+            "submitted before {submitted_before:?}, immediate {:?}, sizes_match={sizes_match}",
+            immediate
+                .iter()
+                .map(|snapshot| snapshot.submitted_frames)
+                .collect::<Vec<_>>()
+        ),
+    );
+    expect(
+        "keyboard divider resize lands without a reflow settle",
+        reflow_landed,
+        format!(
+            "reflow_settling={:?}",
+            immediate
+                .iter()
+                .map(|s| s.reflow_settling)
+                .collect::<Vec<_>>()
+        ),
+    );
+    let ticks_after_pump: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().display_ticks)
+        .collect();
+    expect(
+        "divider resize restores every display link",
+        ticks_after_pump
+            .iter()
+            .zip(&ticks_after_action)
+            .all(|(after, before)| after > before),
+        format!("ticks {ticks_after_action:?} → {ticks_after_pump:?}"),
+    );
+    let submitted_before_equalize: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().submitted_frames)
+        .collect();
     let equalized = send_menu_chord(&app, &window, "=", 24, both);
+    let immediate_equalize = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot())
+        .collect::<Vec<_>>();
+    let equalize_presented = immediate_equalize
+        .iter()
+        .zip(&submitted_before_equalize)
+        .all(|(after, before)| after.submitted_frames > *before);
+    let equalize_landed = immediate_equalize
+        .iter()
+        .all(|snapshot| !snapshot.reflow_settling);
+    let equalize_sizes_match = immediate_equalize.iter().all(|snapshot| {
+        (snapshot.drawable_pixels[0] - snapshot.bounds_points[0] * snapshot.backing_scale).abs()
+            < 0.5
+            && (snapshot.drawable_pixels[1] - snapshot.bounds_points[1] * snapshot.backing_scale)
+                .abs()
+                < 0.5
+    });
     pump(0.3);
     let after_equalize = divider_position(&split).expect("the equalized split lost its divider");
     expect(
-        "⌃⌘= puts the real divider back on the even share",
-        equalized && (after_equalize - before_resize).abs() < 0.5,
-        format!("claimed={equalized}, {after_equalize:.1} vs even {before_resize:.1}"),
+        "⌃⌘= equalizes without an intermediate scale or reflow settle",
+        equalized
+            && (after_equalize - before_resize).abs() < 0.5
+            && equalize_presented
+            && equalize_landed
+            && equalize_sizes_match,
+        format!(
+            "claimed={equalized}, {after_equalize:.1} vs even {before_resize:.1}, \
+             presented={equalize_presented}, no settle={equalize_landed}, \
+             sizes_match={equalize_sizes_match}"
+        ),
     );
 
-    // ⌘D #2 — a split nested inside a parent that is *already* in the window, so the two
-    // panes move in rather than out. The other half of the same surgery.
+    // Restoring a maximized pane changes every split before the requested divider can
+    // move. The restore and nudge must still be one immediate transaction; otherwise the
+    // old scale/reflow flash survives only in this easy-to-miss state transition.
+    let first_pane = panes(&window)
+        .into_iter()
+        .next()
+        .expect("the split lost its first pane");
+    window.makeFirstResponder(Some(&*first_pane));
+    let maximized = send_menu_chord(
+        &app,
+        &window,
+        "\r",
+        36,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    pump(0.3);
+    let maximized_position = divider_position(&split).expect("maximize lost the divider");
+    let no_axis_resize = send_menu_chord(&app, &window, "\u{f700}", 126, both);
+    let after_no_axis = divider_position(&split).expect("no-axis resize lost the divider");
+    expect(
+        "a resize arrow with no matching split axis leaves maximize intact",
+        maximized && no_axis_resize && (after_no_axis - maximized_position).abs() < 0.5,
+        format!(
+            "maximized={maximized}, claimed={no_axis_resize}, \
+             divider {maximized_position:.1} → {after_no_axis:.1}"
+        ),
+    );
+    for pane in panes(&window) {
+        pane.force_active_for_test();
+    }
+    let submitted_before_restore: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().submitted_frames)
+        .collect();
+    let resized_from_maximized = send_menu_chord(&app, &window, "\u{f703}", 124, both);
+    let restored = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot())
+        .collect::<Vec<_>>();
+    let restored_presented = restored
+        .iter()
+        .zip(&submitted_before_restore)
+        .all(|(after, before)| after.submitted_frames > *before);
+    let restored_landed = restored.iter().all(|snapshot| !snapshot.reflow_settling);
+    let restored_sizes_match = restored.iter().all(|snapshot| {
+        (snapshot.drawable_pixels[0] - snapshot.bounds_points[0] * snapshot.backing_scale).abs()
+            < 0.5
+            && (snapshot.drawable_pixels[1] - snapshot.bounds_points[1] * snapshot.backing_scale)
+                .abs()
+                < 0.5
+    });
+    let restored_position = divider_position(&split).expect("restore lost the divider");
+    expect(
+        "resize from a maximized pane restores and nudges in one transaction",
+        maximized
+            && resized_from_maximized
+            && (restored_position - before_resize - 10.0).abs() < 0.5
+            && restored_presented
+            && restored_landed
+            && restored_sizes_match,
+        format!(
+            "maximized={maximized}, resized={resized_from_maximized}, \
+             position={restored_position:.1}, presented={restored_presented}, \
+             no settle={restored_landed}, sizes_match={restored_sizes_match}"
+        ),
+    );
+    let _ = send_menu_chord(&app, &window, "=", 24, both);
+    pump(0.3);
+    let submitted_before_noop: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().submitted_frames)
+        .collect();
+    let noop_equalize = send_menu_chord(&app, &window, "=", 24, both);
+    let submitted_after_noop: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().submitted_frames)
+        .collect();
+    expect(
+        "equalizing an already even layout is a render no-op",
+        noop_equalize && submitted_after_noop == submitted_before_noop,
+        format!(
+            "claimed={noop_equalize}, frames {submitted_before_noop:?} → {submitted_after_noop:?}"
+        ),
+    );
+
+    // ⇧⌘D #2 — a split on the other axis, nested inside a parent that is *already* in
+    // the window, so the two panes move in rather than out. The other half of the same
+    // surgery and the mixed tree real users build.
     let before = guard_failures();
     if let Some(second) = panes(&window).last() {
-        let _: () = unsafe { msg_send![&**second, splitRight: std::ptr::null::<AnyObject>()] };
+        let _: () = unsafe { msg_send![&**second, splitDown: std::ptr::null::<AnyObject>()] };
     }
     pump(0.6);
     expect(
@@ -260,6 +438,62 @@ fn main() {
         panes(&window).len() == 3,
         format!("{} panes (want 3)", panes(&window).len()),
     );
+    let pane_headers: Vec<f64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().chrome_top_pixels)
+        .collect();
+    let visible_headers = pane_headers.iter().filter(|height| **height > 0.5).count();
+    expect(
+        "only panes on the window top edge retain headers",
+        visible_headers == 2 && pane_headers.iter().any(|height| *height <= 0.5),
+        format!("header heights {pane_headers:?} (want two visible, one hidden)"),
+    );
+    let header_control_owners = panes(&window)
+        .iter()
+        .filter(|pane| pane.resize_snapshot().header_controls_visible)
+        .count();
+    expect(
+        "the split tree leaves one window-level Settings control in the header",
+        header_control_owners == 1,
+        format!("{header_control_owners} panes own header controls (want 1)"),
+    );
+
+    for pane in panes(&window) {
+        pane.force_active_for_test();
+    }
+    let before_vertical_nudge: Vec<u64> = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot().submitted_frames)
+        .collect();
+    let resized_down = send_menu_chord(&app, &window, "\u{f701}", 125, both);
+    let after_vertical_nudge = panes(&window)
+        .iter()
+        .map(|pane| pane.resize_snapshot())
+        .collect::<Vec<_>>();
+    let newly_presented = after_vertical_nudge
+        .iter()
+        .zip(&before_vertical_nudge)
+        .filter(|(after, before)| after.submitted_frames > **before)
+        .count();
+    let vertical_sizes_match = after_vertical_nudge.iter().all(|snapshot| {
+        (snapshot.drawable_pixels[0] - snapshot.bounds_points[0] * snapshot.backing_scale).abs()
+            < 0.5
+            && (snapshot.drawable_pixels[1] - snapshot.bounds_points[1] * snapshot.backing_scale)
+                .abs()
+                < 0.5
+    });
+    let vertical_reflow_landed = after_vertical_nudge
+        .iter()
+        .all(|snapshot| !snapshot.reflow_settling);
+    expect(
+        "⌃⌘↓ transactionally presents a horizontal split without a reflow settle",
+        resized_down && newly_presented == 2 && vertical_sizes_match && vertical_reflow_landed,
+        format!(
+            "claimed={resized_down}, newly presented {newly_presented}, \
+             sizes_match={vertical_sizes_match}, no settle={vertical_reflow_landed}"
+        ),
+    );
+    pump(0.3);
 
     // A pane that is not a drop target fails silently — the drag just shows a no-entry
     // cursor over that half of the window, and nothing anywhere reports it. Registration

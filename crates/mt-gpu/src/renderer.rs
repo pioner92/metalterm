@@ -1079,6 +1079,13 @@ pub struct Renderer {
     pub hud: Hud,
     text: TextResources,
     layout: GridLayout,
+    /// Whether this pane reaches the window's top edge and therefore owns titlebar chrome.
+    /// Stored because font, UI-scale, dock, and alternate-screen changes all rebuild the
+    /// layout independently of AppKit geometry callbacks.
+    header_visible: bool,
+    /// Whether this pane owns controls in the window-wide header. Top-row split panes
+    /// still reserve the band, but only the rightmost one draws and hit-tests Settings.
+    header_controls_visible: bool,
     /// Subpixel glyph bucket per column. Recomputed only with the layout; dirty-row
     /// updates reuse it instead of allocating and filling a `Vec` for every PTY pump.
     column_buckets: Vec<u8>,
@@ -1255,6 +1262,9 @@ pub struct Renderer {
     /// produced a stack of twenty prompts. Real terminals reflow, which hides it; until
     /// reflow lands the fix is to ask the shell once, at the end.
     live_resizing: bool,
+    /// A keyboard divider step needs the final reflow but not the 420 ms transition from
+    /// its previous positions. Scoped by the shell's split-resize transaction.
+    split_resize_immediate: bool,
     pty_resize_pending: bool,
     /// The settle. The layout the last rewrap moved away from, and when it started.
     ///

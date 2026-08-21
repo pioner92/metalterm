@@ -1,12 +1,67 @@
 use super::*;
 
 impl TerminalView {
+    /// Gives a discrete split-layout transaction temporary ownership of drawable
+    /// acquisition. Returns whether a running link has to be restored afterwards.
+    pub(super) fn suspend_display_link_for_split_resize(&self) -> bool {
+        let Some(link) = self.ivars().link.borrow_mut().take() else {
+            return false;
+        };
+        link.invalidate();
+        true
+    }
+
+    /// Couples the next drawable presentation to the Core Animation transaction that
+    /// changes this pane's bounds. The normal asynchronous path remains the steady state.
+    pub(super) fn set_split_resize_transactional(&self, transactional: bool) {
+        self.ivars().layer.setPresentsWithTransaction(transactional);
+        self.ivars()
+            .renderer
+            .borrow_mut()
+            .set_split_resize_immediate(transactional);
+    }
+
+    /// Presents one already-resized frame while the display link is suspended.
+    /// `Present::Deferred` waits only until the GPU schedules the command buffer, not
+    /// until it finishes executing.
+    pub(super) fn present_split_resize_frame(&self) -> bool {
+        let iv = self.ivars();
+        if iv.link.borrow().is_some() || !iv.sized.get() {
+            return false;
+        }
+        let now = current_time();
+        let mut renderer = iv.renderer.borrow_mut();
+        renderer.poll_session(now);
+        self.encode_deferred_resize_frame(&mut renderer, now)
+    }
+
+    /// Restores the ordinary one-frame-latency display path after a split transaction.
+    pub(super) fn resume_display_link_after_split_resize(&self, was_running: bool) {
+        if was_running {
+            self.start_display_link();
+        }
+    }
+
+    fn encode_deferred_resize_frame(&self, renderer: &mut Renderer, now: f64) -> bool {
+        let iv = self.ivars();
+        let Some(cpu_start) = renderer.prepare_frame(now, 0.0) else {
+            return false;
+        };
+        let Some(drawable) = iv.layer.nextDrawable() else {
+            return false;
+        };
+        renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
+        iv.submitted.set(iv.submitted.get() + 1);
+        true
+    }
+
     pub fn new(mtm: MainThreadMarker, frame: NSRect, renderer: Renderer) -> Retained<Self> {
         let layer = CAMetalLayer::new();
         configure_layer(&layer, &renderer.gpu().device);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             layer,
             renderer: RefCell::new(renderer),
+            pane_sequence: NEXT_PANE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             last_timestamp: Cell::new(0.0),
             sized: Cell::new(false),
             layer_bg: Cell::new(None),
@@ -84,6 +139,16 @@ impl TerminalView {
         (self.ivars().submitted.get(), self.ivars().ticks.get())
     }
 
+    /// Makes an offscreen AppKit fixture eligible to render. Production derives these
+    /// two flags from window notifications; lifecycle tests deliberately keep their
+    /// windows away from the user's active app and therefore need an explicit witness.
+    #[doc(hidden)]
+    pub fn force_active_for_test(&self) {
+        let mut renderer = self.ivars().renderer.borrow_mut();
+        renderer.pacer.set_occluded(false);
+        renderer.pacer.set_key(true);
+    }
+
     /// Captures the view, layer, renderer and PTY geometry without retaining a borrow.
     pub fn resize_snapshot(&self) -> ResizeSnapshot {
         let iv = self.ivars();
@@ -102,6 +167,9 @@ impl TerminalView {
                 .map_or(2.0, |window| window.backingScaleFactor()),
             drawable_pixels: [drawable.width, drawable.height],
             viewport_pixels: renderer.layout().viewport,
+            chrome_top_pixels: renderer.layout().chrome_top,
+            header_controls_visible: renderer.header_controls_visible(),
+            reflow_settling: renderer.reflow_settling(),
             grid: state.grid,
             session_grid: state.session_grid,
             alternate: state.alternate,
@@ -195,7 +263,9 @@ impl TerminalView {
         let scale = layout.scale.max(1.0);
         Some(PaneChrome {
             band_points: layout.chrome_top / scale,
-            cell_points: layout.cell_w / scale,
+            cell_width_points: layout.cell_w / scale,
+            cell_height_points: layout.cell_h / scale,
+            bottom_points: layout.chrome_bottom / scale,
             theme: renderer.theme,
         })
     }
@@ -319,7 +389,8 @@ impl TerminalView {
 
     pub(super) fn resize_drawable(&self) {
         let iv = self.ivars();
-        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        let window = self.window();
+        let scale = window.as_ref().map_or(2.0, |w| w.backingScaleFactor());
         let bounds = self.bounds();
         let px = NSSize::new(bounds.size.width * scale, bounds.size.height * scale);
 
@@ -341,7 +412,37 @@ impl TerminalView {
         // Before the resize, not after: this is the moment the stale texture stops
         // covering the whole layer, so the colour behind it has to be right already.
         self.sync_layer_background(renderer.theme.bg);
-        renderer.resize(px.width, px.height, scale);
+        let (header_visible, header_controls_visible) = window
+            .as_ref()
+            .and_then(|window| window.contentView())
+            .map_or((true, true), |content| {
+                let pane = self.convertRect_toView(bounds, None);
+                let content_bounds = content.bounds();
+                let content = content.convertRect_toView(content_bounds, None);
+                let pane = [
+                    pane.origin.x,
+                    pane.origin.y,
+                    pane.size.width,
+                    pane.size.height,
+                ];
+                let content = [
+                    content.origin.x,
+                    content.origin.y,
+                    content.size.width,
+                    content.size.height,
+                ];
+                (
+                    pane_owns_header(pane, content),
+                    pane_owns_header_controls(pane, content),
+                )
+            });
+        renderer.resize_with_header_controls(
+            px.width,
+            px.height,
+            scale,
+            header_visible,
+            header_controls_visible,
+        );
         let now = current_time();
         renderer.pacer.note_activity(now);
 
@@ -364,12 +465,7 @@ impl TerminalView {
             // SIGWINCH a full-screen program gets is inert without it: the child writes
             // its repaint and nobody reads it until the drag ends.
             renderer.poll_session(now);
-            if let Some(cpu_start) = renderer.prepare_frame(now, 0.0)
-                && let Some(drawable) = iv.layer.nextDrawable()
-            {
-                renderer.encode_frame(now, cpu_start, &drawable, mt_gpu::Present::Deferred);
-                iv.submitted.set(iv.submitted.get() + 1);
-            }
+            self.encode_deferred_resize_frame(&mut renderer, now);
         }
         drop(renderer);
 

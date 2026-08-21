@@ -24,6 +24,48 @@ fn side_by_side() -> Vec<PaneRect> {
     vec![[0.0, 0.0, 399.5, 600.0], [400.5, 0.0, 399.5, 600.0]]
 }
 
+/// One `⌘⇧D`: two panes stacked in the same window.
+fn stacked() -> Vec<PaneRect> {
+    vec![[0.0, 300.5, 800.0, 299.5], [0.0, 0.0, 800.0, 299.5]]
+}
+
+#[test]
+fn only_panes_touching_the_window_top_own_a_header() {
+    let content = [0.0, 0.0, 800.0, 600.0];
+    let side_by_side = side_by_side();
+    assert!(pane_owns_header(side_by_side[0], content));
+    assert!(pane_owns_header(side_by_side[1], content));
+
+    let stacked = stacked();
+    assert!(pane_owns_header(stacked[0], content));
+    assert!(!pane_owns_header(stacked[1], content));
+    assert!(
+        pane_owns_header([0.0, 300.0, 800.0, 299.5], content),
+        "sub-point AppKit rounding at the shared edge is tolerated"
+    );
+}
+
+#[test]
+fn only_the_top_right_pane_owns_window_header_controls() {
+    let content = [0.0, 0.0, 800.0, 600.0];
+    let side_by_side = side_by_side();
+    assert!(!pane_owns_header_controls(side_by_side[0], content));
+    assert!(pane_owns_header_controls(side_by_side[1], content));
+
+    let stacked = stacked();
+    assert!(pane_owns_header_controls(stacked[0], content));
+    assert!(!pane_owns_header_controls(stacked[1], content));
+
+    assert!(pane_owns_header_controls(
+        [400.5, 300.5, 399.0, 299.0],
+        content,
+    ));
+    assert!(
+        !pane_owns_header_controls([0.0, 300.5, 399.5, 299.0], content),
+        "a nested top-left pane must not duplicate the window control"
+    );
+}
+
 /// The chord itself. `⌥←` alone must stay with the shell — it is `ESC b`, readline's
 /// word motion — and bare `⌘←` is macOS's beginning-of-line.
 #[test]
@@ -164,8 +206,8 @@ fn an_arrow_at_the_edge_of_the_window_finds_nothing() {
     );
 }
 
-/// Splits are vertical-only today, so up and down have nothing to find. A clean
-/// no-op rather than a panic or a jump sideways is the whole requirement.
+/// A side-by-side split still has nothing above or below. A clean no-op rather than a
+/// jump sideways is the whole requirement.
 #[test]
 fn vertical_splits_have_no_pane_above_or_below() {
     let panes = side_by_side();
@@ -175,8 +217,16 @@ fn vertical_splits_have_no_pane_above_or_below() {
     }
 }
 
-/// Nearest edge first. The far pane shares the whole of the focused pane's height and
-/// still loses to the near one, or an arrow would skip the pane it is pointing at.
+/// The horizontal axis makes the already-bound up/down focus pair useful.
+#[test]
+fn an_arrow_crosses_a_horizontal_divider() {
+    let panes = stacked();
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Down), Some(1));
+    assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Up), Some(0));
+}
+
+/// Ghostty measures from top-left corner to top-left corner. The farther pane shares the
+/// whole focused height and still loses to the spatially nearer one.
 #[test]
 fn the_nearer_pane_wins_even_when_a_farther_one_overlaps_more() {
     let panes = vec![
@@ -189,10 +239,10 @@ fn the_nearer_pane_wins_even_when_a_farther_one_overlaps_more() {
     assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
 }
 
-/// Two panes stacked beyond one divider: the edges are equidistant, so the tie goes to
-/// the one sharing most of the perpendicular axis — the pane the caret is beside.
+/// Two panes stacked beyond one divider: Ghostty's top-left rule chooses the upper pane
+/// from the wide pane, independent of overlap size.
 #[test]
-fn equidistant_panes_go_to_the_one_the_caret_is_beside() {
+fn top_left_distance_matches_ghostty_for_asymmetric_splits() {
     let panes = vec![
         [0.0, 0.0, 300.0, 400.0],
         // The upper quarter.
@@ -200,7 +250,7 @@ fn equidistant_panes_go_to_the_one_the_caret_is_beside() {
         // The lower three quarters, which is what the caret is next to.
         [301.0, 0.0, 200.0, 300.0],
     ];
-    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(2));
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
     // And from either of them, back to the one wide pane.
     assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Left), Some(0));
     assert_eq!(pane_in_direction(&panes, 2, FocusDirection::Left), Some(0));
@@ -209,12 +259,23 @@ fn equidistant_panes_go_to_the_one_the_caret_is_beside() {
     assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Down), Some(2));
 }
 
-/// A pane offset diagonally shares no edge with the focused one. Moving to it would
-/// send the keyboard somewhere the arrow was not pointing.
+/// Ghostty treats a diagonally offset pane as reachable when it lies completely in the
+/// requested direction; perpendicular edge overlap is not required.
 #[test]
-fn a_pane_touching_only_at_a_corner_is_not_a_neighbour() {
+fn a_corner_candidate_is_spatially_reachable_like_ghostty() {
     let panes = vec![[0.0, 0.0, 300.0, 200.0], [301.0, 200.0, 300.0, 200.0]];
-    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), None);
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(1));
+}
+
+#[test]
+fn invalid_transient_pane_frames_are_ignored() {
+    let panes = vec![
+        [0.0, 0.0, 300.0, 200.0],
+        [301.0, 0.0, 0.0, 200.0],
+        [301.0, 0.0, 300.0, 200.0],
+    ];
+    assert_eq!(pane_in_direction(&panes, 0, FocusDirection::Right), Some(2));
+    assert_eq!(pane_in_direction(&panes, 1, FocusDirection::Right), None);
 }
 
 #[test]

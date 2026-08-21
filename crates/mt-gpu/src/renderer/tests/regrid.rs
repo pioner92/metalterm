@@ -675,6 +675,60 @@ fn a_drag_does_not_arm_the_settle_but_the_release_does() {
     );
 }
 
+/// A keyboard divider nudge is discrete for PTY correctness, but visually it should
+/// land like a drag sample: directly in the final grid, without 420 ms of rows travelling
+/// from their previous wrap positions.
+#[test]
+fn a_keyboard_split_resize_keeps_the_reflow_and_skips_only_its_settle() {
+    let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+    renderer.resize(1200.0, 700.0, 2.0);
+    renderer.start_session();
+    if renderer.startup_error.is_some() {
+        eprintln!("no shell; skipping");
+        return;
+    }
+    renderer.start_clock(0.0);
+
+    renderer.resize(900.0, 700.0, 2.0);
+    assert!(
+        renderer.settle_start.is_some(),
+        "test setup did not arm an ordinary discrete settle"
+    );
+
+    renderer.set_split_resize_immediate(true);
+    assert!(
+        renderer.settle_start.is_none(),
+        "entering the keyboard transaction left an old settle moving"
+    );
+    renderer.resize(600.0, 700.0, 2.0);
+    assert!(
+        renderer.settle_start.is_none(),
+        "the keyboard divider step armed a reflow settle"
+    );
+    assert_eq!(
+        renderer
+            .session
+            .as_ref()
+            .map(|session| (session.cols(), session.rows())),
+        Some((renderer.layout.cols, renderer.layout.rows)),
+        "suppressing the transition also suppressed the required PTY reflow"
+    );
+
+    renderer.set_split_resize_immediate(false);
+    renderer.resize(500.0, 700.0, 2.0);
+    assert!(
+        renderer.settle_start.is_some(),
+        "the scoped keyboard mode leaked into an ordinary resize"
+    );
+}
+
 /// Mouse-up runs the final *unbounded* rewrap, so every cell on screen can change and
 /// `rebuild_grid` rebuilds all of them. Staleness is per slot, though, and the release
 /// only ever set `grid_dirty` — one bool, consumed by one frame. A drag long enough to

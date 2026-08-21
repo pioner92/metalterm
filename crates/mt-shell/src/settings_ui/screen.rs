@@ -370,6 +370,7 @@ pub static TABS: &[Tab] = &[
                 needs_material: false,
                 rows: &[
                     Row::stub("Split right", "", Stub::Keycap("\u{2318}D")),
+                    Row::stub("Split down", "", Stub::Keycap("\u{21e7}\u{2318}D")),
                     Row::stub("Select previous split", "", Stub::Keycap("\u{2318}[")),
                     Row::stub("Select next split", "", Stub::Keycap("\u{2318}]")),
                     Row::stub(
@@ -383,6 +384,16 @@ pub static TABS: &[Tab] = &[
                         Stub::Keycap("\u{2325}\u{2318}\u{2192}"),
                     ),
                     Row::stub(
+                        "Select the split above",
+                        "",
+                        Stub::Keycap("\u{2325}\u{2318}\u{2191}"),
+                    ),
+                    Row::stub(
+                        "Select the split below",
+                        "",
+                        Stub::Keycap("\u{2325}\u{2318}\u{2193}"),
+                    ),
+                    Row::stub(
                         "Move the divider left",
                         "",
                         Stub::Keycap("\u{2303}\u{2318}\u{2190}"),
@@ -391,6 +402,16 @@ pub static TABS: &[Tab] = &[
                         "Move the divider right",
                         "",
                         Stub::Keycap("\u{2303}\u{2318}\u{2192}"),
+                    ),
+                    Row::stub(
+                        "Move the divider up",
+                        "",
+                        Stub::Keycap("\u{2303}\u{2318}\u{2191}"),
+                    ),
+                    Row::stub(
+                        "Move the divider down",
+                        "",
+                        Stub::Keycap("\u{2303}\u{2318}\u{2193}"),
                     ),
                     Row::stub("Equalize splits", "", Stub::Keycap("\u{2303}\u{2318}=")),
                     Row::stub(
@@ -549,7 +570,9 @@ mod tests {
         out.push('\u{2318}');
         out.push_str(&match item.key {
             "\r" => "\u{23ce}".to_owned(),
-            // The two arrow key equivalents are AppKit's private-use codepoints.
+            // Arrow key equivalents are AppKit's private-use codepoints.
+            "\u{f700}" => "\u{2191}".to_owned(),
+            "\u{f701}" => "\u{2193}".to_owned(),
             "\u{f702}" => "\u{2190}".to_owned(),
             "\u{f703}" => "\u{2192}".to_owned(),
             // A real minus sign on the keycap, a hyphen in the key equivalent: the first

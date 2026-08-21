@@ -69,6 +69,21 @@ fn the_session_chrome_is_the_geometry_new_used_to_build() {
     );
 }
 
+#[test]
+fn a_lower_split_gives_the_header_band_back_to_its_grid() {
+    let a = atlas();
+    let visible = GridLayout::session_with_header(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0, true);
+    let hidden = GridLayout::session_with_header(&a, 1600.0, 1000.0, Chrome::SESSION, 1.0, false);
+    assert!(visible.chrome_top > 0.0);
+    assert_eq!(hidden.chrome_top, 0.0);
+    assert_eq!(hidden.chrome_bottom, visible.chrome_bottom);
+    assert_eq!(hidden.cols, visible.cols, "only the vertical axis changes");
+    assert!(
+        hidden.rows > visible.rows,
+        "the removed header must become usable terminal rows"
+    );
+}
+
 /// A full-screen program draws its own frame; every point we inset is a column it
 /// cannot use.
 #[test]

@@ -262,19 +262,13 @@ pub const APP: &[Item] = &[
     },
 ];
 
-/// New Window, New Tab, and the two splits. A File menu is where every other macOS terminal
+/// New Window, New Tab, and the four split directions. A File menu is where every other macOS terminal
 /// (Terminal.app, iTerm2) puts the first pair, and this app has none yet — inventing a home
 /// for them in Edit or Window would be less idiomatic than the one menu Cocoa apps already
 /// expect them in, not more. Ghostty and Warp both list their splits here beside them.
 ///
-/// **Split Down and Split Up are deliberately not here.** They mean a horizontal split, the
-/// axis this app does not have (W2-26); an item that quietly made a side-by-side split
-/// instead would be worse than no item, and a disabled one that never enables is a promise
-/// the menu cannot keep. They go in — as `⌘⇧D` and no chord, wired to the same selectors
-/// with the axis argument — the moment `PaneSplitView` can be horizontal.
-///
-/// `⌘D` is also claimed by `TerminalView::performKeyEquivalent:`, which reaches the pane
-/// that has the keyboard directly. The item still carries the chord: a badge next to the
+/// `⌘D` and `⌘⇧D` are also claimed by `TerminalView::performKeyEquivalent:`, which reaches the pane
+/// that has the keyboard directly. The items still carry their chords: a badge next to the
 /// name is how anyone finds out it exists, which is the whole reason this section is here.
 pub const FILE: &[Item] = &[
     Item {
@@ -309,6 +303,25 @@ pub const FILE: &[Item] = &[
     Item {
         title: "Split Left",
         selector: "splitLeft:",
+        key: "",
+        shift: false,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Split Down",
+        selector: "splitDown:",
+        key: "d",
+        shift: true,
+        option: false,
+        control: false,
+        children: &[],
+    },
+    // No chord: the menu is the discoverable path to the opposite direction.
+    Item {
+        title: "Split Up",
+        selector: "splitUp:",
         key: "",
         shift: false,
         option: false,
@@ -491,13 +504,6 @@ pub const HELP: &[Item] = &[
 
 /// `Select Split ▸` — the pane the keyboard moves to, by direction.
 ///
-/// **Two items, not Ghostty's four.** Above and Below are the axis this app does not
-/// have: `collect_panes` documents splits as vertical-only and `PaneSplitView` is built
-/// that way, so `⌥⌘↑`/`⌥⌘↓` could never reach a pane. That is the same rule Split Down
-/// and Split Up are kept out by (`there_is_no_split_down_or_up_while_there_is_no_horizontal_axis`)
-/// and the same rule the row followed everywhere else: a chord that fires nothing is
-/// worse than an absent one. `⌘[`/`⌘]` above already cycle every pane, whatever the axis.
-///
 /// The chords are live in `TerminalView::performKeyEquivalent:` already — `focus_direction`
 /// has claimed them since the split work. What was missing is any way to find out they
 /// exist, which is what a menu is for.
@@ -523,15 +529,31 @@ const SELECT_SPLIT: &[Item] = &[
         control: false,
         children: &[],
     },
+    Item {
+        title: "Above",
+        selector: "selectSplitAbove:",
+        key: "\u{f700}",
+        shift: false,
+        option: true,
+        control: false,
+        children: &[],
+    },
+    Item {
+        title: "Below",
+        selector: "selectSplitBelow:",
+        key: "\u{f701}",
+        shift: false,
+        option: true,
+        control: false,
+        children: &[],
+    },
 ];
 
 /// `Resize Split ▸` — where the divider goes, and the one chord that puts every divider
 /// back on an even share.
 ///
-/// Two arrows rather than four, for the reason `SELECT_SPLIT` gives: a divider this app
-/// can move is always a vertical one. Ghostty's own titles are *Move Divider Left* and
-/// *Move Divider Right*, which is the honest description — the divider moves, and which
-/// pane grows depends on which side of it you are.
+/// The direction names the divider's motion. The focused pane chooses the innermost split
+/// on that axis, so a mixed nested layout never moves a divider the chord did not name.
 const RESIZE_SPLIT: &[Item] = &[
     Item {
         title: "Equalize Splits",
@@ -555,6 +577,24 @@ const RESIZE_SPLIT: &[Item] = &[
         title: "Move Divider Right",
         selector: "resizeSplitRight:",
         key: "\u{f703}",
+        shift: false,
+        option: false,
+        control: true,
+        children: &[],
+    },
+    Item {
+        title: "Move Divider Up",
+        selector: "resizeSplitUp:",
+        key: "\u{f700}",
+        shift: false,
+        option: false,
+        control: true,
+        children: &[],
+    },
+    Item {
+        title: "Move Divider Down",
+        selector: "resizeSplitDown:",
+        key: "\u{f701}",
         shift: false,
         option: false,
         control: true,
@@ -684,6 +724,8 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "newTab:" => sel!(newTab:),
         "splitRight:" => sel!(splitRight:),
         "splitLeft:" => sel!(splitLeft:),
+        "splitDown:" => sel!(splitDown:),
+        "splitUp:" => sel!(splitUp:),
         "hide:" => sel!(hide:),
         "hideOtherApplications:" => sel!(hideOtherApplications:),
         "terminate:" => sel!(terminate:),
@@ -700,8 +742,12 @@ pub fn selector_of(name: &str) -> Option<Sel> {
         "selectNextSplit:" => sel!(selectNextSplit:),
         "selectSplitLeft:" => sel!(selectSplitLeft:),
         "selectSplitRight:" => sel!(selectSplitRight:),
+        "selectSplitAbove:" => sel!(selectSplitAbove:),
+        "selectSplitBelow:" => sel!(selectSplitBelow:),
         "resizeSplitLeft:" => sel!(resizeSplitLeft:),
         "resizeSplitRight:" => sel!(resizeSplitRight:),
+        "resizeSplitUp:" => sel!(resizeSplitUp:),
+        "resizeSplitDown:" => sel!(resizeSplitDown:),
         "equalizeSplits:" => sel!(equalizeSplits:),
         "showFind:" => sel!(showFind:),
         "findNext:" => sel!(findNext:),
@@ -934,35 +980,23 @@ mod tests {
             .unwrap_or_else(|| panic!("no item for `{selector}`"))
     }
 
-    /// The splits were invisible: two chords and no menu, so nobody who had not been told
-    /// knew they existed. Right carries `⌘D`, Left carries nothing — which is what both
-    /// Ghostty and Warp do with it.
+    /// Both axes are discoverable. The forward directions carry iTerm2's two chords; the
+    /// opposite directions remain menu-only.
     #[test]
-    fn the_file_menu_lists_both_splits() {
+    fn the_file_menu_lists_both_split_axes() {
         let right = item(FILE, "splitRight:");
         assert_eq!(right.key, "d");
         assert!(!right.shift && !right.option, "⌘D takes no other modifier");
 
         let left = item(FILE, "splitLeft:");
         assert_eq!(left.key, "", "Split Left has no chord in either app");
-    }
 
-    /// Split Down and Split Up stay out while the axis they mean does not exist. Not
-    /// disabled — an item that can never become enabled is a promise the menu cannot keep,
-    /// and one that silently made a side-by-side split would be worse still. This test is
-    /// what fails when the axis lands and they are added without a horizontal split view
-    /// behind them.
-    #[test]
-    fn there_is_no_split_down_or_up_while_there_is_no_horizontal_axis() {
-        for menu in [APP, FILE, EDIT, VIEW, WINDOW, HELP] {
-            for entry in menu {
-                assert!(
-                    !matches!(entry.title, "Split Down" | "Split Up"),
-                    "`{}` needs a horizontal `PaneSplitView` behind it first",
-                    entry.title
-                );
-            }
-        }
+        let down = item(FILE, "splitDown:");
+        assert_eq!(down.key, "d");
+        assert!(down.shift && !down.option, "⌘⇧D opens below");
+
+        let up = item(FILE, "splitUp:");
+        assert_eq!(up.key, "", "Split Up is menu-only");
     }
 
     /// Ghostty's four, and the modifier each adds. `⌘W` was the only one this app had, so
@@ -1091,10 +1125,12 @@ mod tests {
         assert_eq!(next.key, "]");
         assert!(!next.shift && !next.option && !next.control);
 
-        // `⌥⌘←`/`⌥⌘→`, which `focus_direction` has claimed all along.
+        // All four `⌥⌘` arrows, which `focus_direction` has claimed all along.
         for (selector, key) in [
             ("selectSplitLeft:", "\u{f702}"),
             ("selectSplitRight:", "\u{f703}"),
+            ("selectSplitAbove:", "\u{f700}"),
+            ("selectSplitBelow:", "\u{f701}"),
         ] {
             let entry = item(SELECT_SPLIT, selector);
             assert_eq!(entry.key, key);
@@ -1103,42 +1139,21 @@ mod tests {
         }
     }
 
-    /// `⌃⌘` was spent on nothing in this app before the row, so the three new chords take
-    /// nothing away — and Equalize Splits is the only one of the seven Ghostty binds that
-    /// this app had no action for at all until `equalize_moves`.
+    /// `⌃⌘` was spent on nothing in this app before the row, so the divider chords take
+    /// nothing away. Equalize applies across both axes through the same geometry path.
     #[test]
-    fn the_resize_split_submenu_is_the_three_control_command_chords() {
+    fn the_resize_split_submenu_covers_both_axes() {
         for (selector, key) in [
             ("equalizeSplits:", "="),
             ("resizeSplitLeft:", "\u{f702}"),
             ("resizeSplitRight:", "\u{f703}"),
+            ("resizeSplitUp:", "\u{f700}"),
+            ("resizeSplitDown:", "\u{f701}"),
         ] {
             let entry = item(RESIZE_SPLIT, selector);
             assert_eq!(entry.key, key);
             assert!(entry.control, "{selector} is a ⌃⌘ chord");
             assert!(!entry.shift && !entry.option);
-        }
-    }
-
-    /// Ghostty puts four items in each of these submenus. Two of each are the horizontal
-    /// axis this app does not have, and an item that can never fire is exactly what
-    /// `there_is_no_split_down_or_up_while_there_is_no_horizontal_axis` already refuses
-    /// one menu up. This is that rule, applied where the row would otherwise have copied
-    /// the reference literally.
-    ///
-    /// It is also the test that fails when the axis lands — which is when Above/Below and
-    /// Move Divider Up/Down should go in, and the only moment anyone will remember them.
-    #[test]
-    fn no_split_item_points_at_the_axis_this_app_does_not_have() {
-        for item in every_item() {
-            assert!(
-                !matches!(
-                    item.title,
-                    "Above" | "Below" | "Move Divider Up" | "Move Divider Down"
-                ),
-                "`{}` needs a horizontal `PaneSplitView` behind it first",
-                item.title
-            );
         }
     }
 
@@ -1174,6 +1189,8 @@ mod tests {
         for selector in [
             "splitRight:",
             "splitLeft:",
+            "splitDown:",
+            "splitUp:",
             "toggleMaximizePane:",
             "closeTab:",
             "closeWindow:",
@@ -1186,8 +1203,12 @@ mod tests {
             "selectNextSplit:",
             "selectSplitLeft:",
             "selectSplitRight:",
+            "selectSplitAbove:",
+            "selectSplitBelow:",
             "resizeSplitLeft:",
             "resizeSplitRight:",
+            "resizeSplitUp:",
+            "resizeSplitDown:",
             "equalizeSplits:",
         ] {
             assert!(

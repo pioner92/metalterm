@@ -102,8 +102,8 @@ fn main() {
     let middle = pane(mtm);
     let right = pane(mtm);
 
-    let outer = PaneSplitView::new(mtm, bounds);
-    let inner = PaneSplitView::new(mtm, bounds);
+    let outer = PaneSplitView::new(mtm, bounds, true);
+    let inner = PaneSplitView::new(mtm, bounds, true);
     outer.addSubview(&left);
     outer.addSubview(&inner);
     inner.addSubview(&middle);
@@ -133,7 +133,7 @@ fn main() {
     println!(
         "window {W:.0}x{H:.0} pt · divider {:.1} pt · minimum pane {:.0} pt (20 columns)",
         outer_split.dividerThickness(),
-        chrome.cell_points * 20.0
+        chrome.cell_width_points * 20.0
     );
     // Whether the shells really are behind these panes, rather than assumed to be. `pgrep`
     // never matches itself, so this is the sessions and nothing else: it must read 3.
@@ -174,7 +174,7 @@ fn main() {
                 survivors.join(" ")
             );
             // What the maximized pane's session is asked to reflow to, and back from.
-            let columns = |points: f64| (points / chrome.cell_points).floor();
+            let columns = |points: f64| (points / chrome.cell_width_points).floor();
             println!(
                 "  the maximized pane's grid goes {} columns -> {} and back",
                 columns(before.1[0]),

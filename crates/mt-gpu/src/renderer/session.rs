@@ -81,7 +81,7 @@ impl Renderer {
         };
         let alternate = session.is_alternate_screen();
         let settle = session.take_settle();
-        if live_resizing || !self.motion_enabled || alternate {
+        if live_resizing || self.split_resize_immediate || !self.motion_enabled || alternate {
             // Under Reduce Motion the grid is simply in its new shape.
             // The table is still drained, or the next discrete resize would animate
             // against a layout from several resizes ago.
@@ -100,6 +100,53 @@ impl Renderer {
 
     /// Recomputes the grid for a new drawable size.
     pub fn resize(&mut self, width_px: f64, height_px: f64, scale: f64) {
+        self.resize_with_header_controls(
+            width_px,
+            height_px,
+            scale,
+            self.header_visible,
+            self.header_controls_visible,
+        );
+    }
+
+    /// Recomputes the grid and records whether this pane owns the window header.
+    pub fn resize_with_header(
+        &mut self,
+        width_px: f64,
+        height_px: f64,
+        scale: f64,
+        header_visible: bool,
+    ) {
+        self.resize_with_header_controls(
+            width_px,
+            height_px,
+            scale,
+            header_visible,
+            header_visible,
+        );
+    }
+
+    /// Recomputes the grid while keeping window-header controls independent from the
+    /// band every top-row pane must reserve. A vertical split has multiple top panes but
+    /// exactly one top-right owner for Settings.
+    pub fn resize_with_header_controls(
+        &mut self,
+        width_px: f64,
+        height_px: f64,
+        scale: f64,
+        header_visible: bool,
+        header_controls_visible: bool,
+    ) {
+        if self.header_controls_visible != header_controls_visible {
+            self.header_controls_visible = header_controls_visible;
+            if !header_controls_visible {
+                self.settings_button_hovered = false;
+                self.settings_button_hover_start = None;
+            }
+            self.chrome_dirty = true;
+            self.mark_dirty();
+        }
+        self.header_visible = header_visible;
         // A window dragged to a display with a different backing scale needs glyphs
         // rasterized for that scale. The context keys its atlases on scale, so this is
         // a lookup that usually finds an existing one rather than a rebuild.
@@ -123,9 +170,18 @@ impl Renderer {
             }
         }
         let chrome = self.chrome_wanted();
-        let layout = GridLayout::session(&self.atlas(), width_px, height_px, chrome, self.ui_zoom);
+        let layout = GridLayout::session_with_header(
+            &self.atlas(),
+            width_px,
+            height_px,
+            chrome,
+            self.ui_zoom,
+            self.header_visible,
+        );
         if (layout.cols, layout.rows) != (self.layout.cols, self.layout.rows)
             || layout.viewport != self.layout.viewport
+            || layout.chrome_top != self.layout.chrome_top
+            || layout.chrome_bottom != self.layout.chrome_bottom
         {
             write_column_buckets(&layout, &mut self.column_buckets);
             self.layout = layout;

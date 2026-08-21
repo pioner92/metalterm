@@ -78,7 +78,7 @@ fn main() {
     unsafe { window.setReleasedWhenClosed(false) };
 
     let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(W, H));
-    let split = PaneSplitView::new(mtm, bounds);
+    let split = PaneSplitView::new(mtm, bounds, true);
     let panes: Vec<_> = (0..2)
         .map(|_| {
             let renderer = Renderer::new(std::rc::Rc::clone(&ctx), 2.0).expect("no renderer");
@@ -103,8 +103,8 @@ fn main() {
         split.dividerThickness(),
         split.isFlipped(),
         chrome.band_points,
-        chrome.cell_points,
-        chrome.cell_points * 20.0
+        chrome.cell_width_points,
+        chrome.cell_width_points * 20.0
     );
     let frames: Vec<String> = split
         .subviews()

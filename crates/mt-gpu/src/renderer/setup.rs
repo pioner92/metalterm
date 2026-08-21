@@ -58,6 +58,8 @@ impl Renderer {
             hud: Hud::new(),
             text,
             layout,
+            header_visible: true,
+            header_controls_visible: true,
             column_buckets,
             cells: Vec::new(),
             cell_ul: crate::grid::UnderlineColours::new(),
@@ -124,6 +126,7 @@ impl Renderer {
             repaints: 0,
             batches: 0,
             live_resizing: false,
+            split_resize_immediate: false,
             pty_resize_pending: true,
             settle: Settle::default(),
             settle_start: None,
@@ -817,12 +820,13 @@ impl Renderer {
                 // `Ref` into the shared cell, and holding it across the write would
                 // borrow `self` twice.
                 let chrome = self.chrome_wanted();
-                let layout = GridLayout::session(
+                let layout = GridLayout::session_with_header(
                     &self.atlas(),
                     viewport[0],
                     viewport[1],
                     chrome,
                     self.ui_zoom,
+                    self.header_visible,
                 );
                 self.layout = layout;
                 write_column_buckets(&self.layout, &mut self.column_buckets);
@@ -890,7 +894,14 @@ impl Renderer {
         let chrome = self.chrome_wanted();
         let layout = {
             let atlas = self.atlas();
-            GridLayout::session(&atlas, viewport[0], viewport[1], chrome, ui_scale)
+            GridLayout::session_with_header(
+                &atlas,
+                viewport[0],
+                viewport[1],
+                chrome,
+                ui_scale,
+                self.header_visible,
+            )
         };
         self.layout = layout;
         write_column_buckets(&self.layout, &mut self.column_buckets);

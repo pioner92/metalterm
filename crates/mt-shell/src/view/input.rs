@@ -340,17 +340,14 @@ impl TerminalView {
             return;
         }
 
-        // `⌘D` is iTerm2's split and the habit most people arrive with. `⌘⇧D` is iTerm2's
-        // *horizontal* split, which this app does not have yet, so it keeps making the
-        // side-by-side one — a chord that does nothing is worse than one that does the
-        // near thing, and this is the arm the horizontal-split task splits in two.
-        if mods.command && !mods.control && !mods.option && chars.eq_ignore_ascii_case("d") {
-            self.split_terminal(SplitSide::Right);
+        // iTerm2's pair: `⌘D` opens on the right and `⌘⇧D` opens below. The order is the
+        // same on both axes, so session creation and view-tree ownership stay on one path.
+        if let Some(axis) = split_chord(&chars, mods) {
+            self.split_terminal(axis, SplitSide::After);
             return;
         }
 
-        // Split Left has no chord in Ghostty or Warp either, and none here: the File menu
-        // is where it lives.
+        // Split Left and Split Up have no chord; the File menu is where they live.
 
         // No `⌘T` arm. New Tab is a File menu item with its own target and this chord as
         // its key equivalent; the claim in `performKeyEquivalent:` went with this arm, so
@@ -392,9 +389,8 @@ impl TerminalView {
 
         // `⌘]` and `⌘[` move between panes, the way `⌘⇧]` and `⌘⇧[` above move between
         // tabs. iTerm2's pairing, and the one this app committed to the moment it gave the
-        // shifted brackets to tabs. Cyclic rather than directional (⌘⌥ and an arrow):
-        // splitting is vertical-only, so there is no pane above or below any other, and a
-        // binding that promised one would have nothing to do three quarters of the time.
+        // shifted brackets to tabs. Cyclic rather than directional; `⌘⌥` and an arrow is
+        // the directional family on either split axis.
         if mods.command
             && !mods.control
             && !mods.option
@@ -1045,7 +1041,7 @@ impl TerminalView {
             && !SPLIT_TEST_FIRED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             let width_before = self.bounds().size.width;
-            self.split_terminal(SplitSide::Right);
+            self.split_terminal(SplitAxis::Vertical, SplitSide::After);
             println!(
                 "split right: pane {width_before:.0} -> {:.0} pt",
                 self.bounds().size.width

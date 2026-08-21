@@ -230,12 +230,46 @@ fn a_split_with_one_pane_has_no_dividers_to_move() {
     assert_eq!(Split::new(&[500.0], 1.0).settle(&[]), 0);
 }
 
-/// Split Left is the same split with the two children the other way round — the new
-/// pane before the one being split, so the existing pane moves right.
+/// Before and after mean the same slot on both axes. That is what keeps all four split
+/// directions on one ownership-sensitive tree path.
 #[test]
-fn split_left_puts_the_new_pane_in_front_of_the_one_being_split() {
-    assert_eq!(new_pane_slot(SplitSide::Right), 1);
-    assert_eq!(new_pane_slot(SplitSide::Left), 0);
+fn split_order_is_independent_of_axis() {
+    assert_eq!(new_pane_slot(SplitSide::After), 1);
+    assert_eq!(new_pane_slot(SplitSide::Before), 0);
+    assert!(SplitAxis::Vertical.is_vertical());
+    assert!(!SplitAxis::Horizontal.is_vertical());
+}
+
+/// The shortcut's one distinguishing modifier selects the stacked axis; unrelated
+/// modifiers leave the chord available for another binding.
+#[test]
+fn shift_command_d_selects_the_horizontal_axis() {
+    let command = Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    assert_eq!(split_chord("d", command), Some(SplitAxis::Vertical));
+    assert_eq!(
+        split_chord(
+            "d",
+            Modifiers {
+                shift: true,
+                ..command
+            }
+        ),
+        Some(SplitAxis::Horizontal)
+    );
+    assert_eq!(split_chord("d", Modifiers::default()), None);
+    assert_eq!(
+        split_chord(
+            "d",
+            Modifiers {
+                option: true,
+                ..command
+            }
+        ),
+        None
+    );
 }
 
 /// `⌘⇧↩` maximizes; `⌘⏎` folds. The fold arm does not look at shift, so without the
@@ -343,7 +377,7 @@ fn every_chord_that_worked_before_this_row_is_still_claimed() {
         (0, "[", cmd_shift, false),         // ⌘⇧[  previous tab
         (0, "]", cmd_shift, false),         // ⌘⇧]  next tab
         (0, "p", cmd_shift, false),         // ⌘⇧P  command palette
-        (0, "d", cmd_shift, false),         // ⌘⇧D  split (the axis it has)
+        (0, "d", cmd_shift, false),         // ⌘⇧D  split down
         (0, "r", cmd_shift, true),          // ⌘⇧R  reset the settings section on screen
         (vk::UP, "", cmd, false),           // ⌘↑   previous command block
         (vk::DOWN, "", cmd, false),         // ⌘↓   next command block

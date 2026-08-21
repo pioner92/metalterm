@@ -204,6 +204,9 @@ impl Renderer {
     pub(super) fn draw_header_rule(&mut self, atlas: &mut mt_atlas::Atlas) {
         let scale = self.layout.scale;
         let y = self.layout.chrome_top.round();
+        if y <= 0.0 {
+            return;
+        }
         let width = self.layout.viewport[0];
         let m = self.dock_metrics();
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
@@ -243,6 +246,9 @@ impl Renderer {
     /// Draws the settings gear over the header in the same subdued ink as the Settings
     /// screen's `saved on change` note.
     fn draw_settings_button(&mut self, atlas: &mut mt_atlas::Atlas) {
+        if !self.header_controls_visible {
+            return;
+        }
         let Some(geometry) = settings_button_geometry(
             self.layout.viewport[0],
             self.layout.chrome_top,
@@ -303,12 +309,22 @@ impl Renderer {
 
     /// Whether a device-pixel point lands in the Settings gear's enlarged hit target.
     pub fn settings_button_hit_test(&self, point: [f64; 2]) -> bool {
+        if !self.header_controls_visible {
+            return false;
+        }
         settings_button_geometry(
             self.layout.viewport[0],
             self.layout.chrome_top,
             self.layout.scale,
         )
         .is_some_and(|geometry| geometry.contains(point))
+    }
+
+    /// Exposes header-control ownership to the AppKit lifecycle probe without deriving
+    /// it from a sampled pixel or duplicating renderer state in the view.
+    #[doc(hidden)]
+    pub fn header_controls_visible(&self) -> bool {
+        self.header_controls_visible
     }
 
     /// Sets the header gear's hover target and arms the finite 120 ms fade.
@@ -869,12 +885,13 @@ impl Renderer {
             return false;
         }
         let viewport = self.layout.viewport;
-        let layout = GridLayout::session(
+        let layout = GridLayout::session_with_header(
             &self.atlas(),
             viewport[0],
             viewport[1],
             wanted,
             self.ui_zoom,
+            self.header_visible,
         );
         let rewrapped = layout.cols != self.layout.cols;
         write_column_buckets(&layout, &mut self.column_buckets);
@@ -1058,9 +1075,14 @@ impl Renderer {
         }
         let bg = self.clear_srgb;
         let a = self.window_opacity as f32;
+        let header = self.layout.chrome_top.round() as f32;
+        let height = (viewport[1] - header).max(0.0);
+        if height <= 0.0 {
+            return None;
+        }
         Some(CursorQuad {
-            origin: [0.0, 0.0],
-            size: viewport,
+            origin: [0.0, header],
+            size: [viewport[0], height],
             color: [
                 srgb_to_linear(bg[0]) as f32 * a,
                 srgb_to_linear(bg[1]) as f32 * a,

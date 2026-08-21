@@ -1048,6 +1048,30 @@ impl Renderer {
         self.live_resizing
     }
 
+    /// Makes a discrete keyboard divider step land directly in its final reflowed
+    /// geometry. Unlike `live_resizing`, this does not bound model work, coalesce
+    /// `SIGWINCH`, or change alternate-screen policy; it suppresses only the visual
+    /// 420 ms settle transition.
+    pub fn set_split_resize_immediate(&mut self, immediate: bool) {
+        if self.split_resize_immediate == immediate {
+            return;
+        }
+        self.split_resize_immediate = immediate;
+        if immediate && self.settle_start.take().is_some() {
+            self.settle = Settle::default();
+            self.refresh_row_infos();
+            self.slot_dirty.mark_row_info();
+            self.mark_dirty();
+        }
+    }
+
+    /// Whether rows are currently interpolating from a previous wrap. Used by the
+    /// AppKit split lifecycle test to verify the shell scoped the renderer mode.
+    #[doc(hidden)]
+    pub fn reflow_settling(&self) -> bool {
+        self.settle_start.is_some()
+    }
+
     pub fn note_keystroke(&mut self, now: f64) {
         self.cursor.note_keystroke(now);
     }

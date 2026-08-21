@@ -593,6 +593,19 @@ impl GridLayout {
         chrome: Chrome,
         ui_scale: f64,
     ) -> Self {
+        Self::session_with_header(atlas, width_px, height_px, chrome, ui_scale, true)
+    }
+
+    /// The session layout, optionally reserving the window header. Split panes below the
+    /// window's top edge do not own titlebar chrome, so their grid can use that band too.
+    pub fn session_with_header(
+        atlas: &Atlas,
+        width_px: f64,
+        height_px: f64,
+        chrome: Chrome,
+        ui_scale: f64,
+        header_visible: bool,
+    ) -> Self {
         let ui_scale = effective_ui_scale(ui_scale);
         let band = if chrome.dock {
             // The same band `card_band` draws, from the same constants: this reserves the
@@ -605,7 +618,11 @@ impl GridLayout {
             atlas,
             width_px,
             height_px,
-            CHROME_TOP_POINTS * ui_scale,
+            if header_visible {
+                CHROME_TOP_POINTS * ui_scale
+            } else {
+                0.0
+            },
             if chrome.alt {
                 0.0
             } else {

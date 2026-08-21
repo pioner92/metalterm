@@ -1,15 +1,75 @@
 use super::*;
 
+/// One compositor transaction for every terminal whose bounds an `NSSplitView` divider
+/// nudge changes. Display links are absent only for the duration of the menu action, so
+/// there is no steady-state cost.
+struct SplitResizeTransaction {
+    panes: Vec<(Retained<TerminalView>, bool)>,
+    open: bool,
+}
+
+impl SplitResizeTransaction {
+    fn begin(panes: Vec<Retained<TerminalView>>) -> Self {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        // Make the guard live before borrowing a renderer or changing a layer. A panic in
+        // either operation now commits the CA transaction and restores every display link
+        // already recorded instead of stranding a half-open resize.
+        let mut transaction = Self {
+            panes: Vec::with_capacity(panes.len()),
+            open: true,
+        };
+        for pane in panes {
+            let was_running = pane.suspend_display_link_for_split_resize();
+            transaction.panes.push((pane, was_running));
+        }
+        for (pane, _) in &transaction.panes {
+            pane.set_split_resize_transactional(true);
+        }
+        transaction
+    }
+
+    fn present(mut self) {
+        // `setPosition:` has already driven `setFrameSize:` on the leaves. Asking once
+        // more after the whole nested layout settled is cheap when the dimensions agree,
+        // and ensures an intermediate ancestor layout is never what gets presented.
+        for (pane, _) in &self.panes {
+            pane.resize_drawable();
+            pane.present_split_resize_frame();
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if !self.open {
+            return;
+        }
+        CATransaction::commit();
+        self.open = false;
+        for (pane, was_running) in &self.panes {
+            pane.set_split_resize_transactional(false);
+            pane.resume_display_link_after_split_resize(*was_running);
+        }
+    }
+}
+
+impl Drop for SplitResizeTransaction {
+    fn drop(&mut self) {
+        // Restore every link even if AppKit raises while moving or laying out the split.
+        self.finish();
+    }
+}
+
 impl TerminalView {
     /// `MT_SPLITS=n` splits n times at startup and prints how many panes came out.
     ///
-    /// Bring-up only, for the same reason `MT_SETTINGS_WINDOW` exists: ⌘⇧D is a chord, and
+    /// Bring-up only, for the same reason `MT_SETTINGS_WINDOW` exists: ⌘D is a chord, and
     /// what it does is an AppKit *ownership* question — whether the previous split view
     /// stayed alive — which no unit test in this crate can reach. `panes 3` after two
     /// splits is the whole assertion; the bug this was written for printed `panes 2`.
     pub(crate) fn split_for_bring_up(&self, count: usize) {
         for _ in 0..count {
-            self.split_terminal(SplitSide::Right);
+            self.split_terminal(SplitAxis::Vertical, SplitSide::After);
         }
         // SAFETY: main thread, and reading the view tree mutates nothing.
         let panes = unsafe { self.superview() }
@@ -20,9 +80,9 @@ impl TerminalView {
         let _ = std::io::stdout().flush();
     }
 
-    /// Splits *this pane*: a second terminal beside it, drawing through the same context —
+    /// Splits *this pane*: a second terminal inside its rectangle, drawing through the same context —
     /// same device, same pipelines, same 16 MB glyph atlas. Panes elsewhere in the window
-    /// are not touched, so `⌘⇧D` twice gives three terminals, as it does in every other
+    /// are not touched, so two splits give three terminals, as they do in every other
     /// terminal that splits.
     ///
     /// # Ownership
@@ -57,10 +117,10 @@ impl TerminalView {
     /// never becomes nil and none of its per-window runtime (observers, model pump, display
     /// link) is torn down and rebuilt underneath it.
     ///
-    /// `side` decides which of the new split's two slots the new pane takes, and nothing
-    /// else: both slots are inside the rectangle this pane already held, so neither the
+    /// `axis` orients the split and `side` decides which of its two slots the new pane
+    /// takes. Both slots are inside the rectangle this pane already held, so neither the
     /// parent's dividers nor its other panes can tell the two apart.
-    pub(super) fn split_terminal(&self, side: SplitSide) {
+    pub(super) fn split_terminal(&self, axis: SplitAxis, side: SplitSide) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -113,11 +173,12 @@ impl TerminalView {
             // or the parent's dividers move.
             _ => self.frame(),
         };
-        // The subclass, not a bare `NSSplitView`: its divider stops at the header band.
+        // The subclass, not a bare `NSSplitView`: its divider handles the header band and
+        // keeps a usable drag target on either axis.
         // `close_pane` and `split_placement` reach a parent by downcasting to
         // `NSSplitView`, which a subclass still satisfies — asserted in `divider_probe`
         // rather than assumed, because both of those paths fail silently.
-        let split = PaneSplitView::new(mtm, frame);
+        let split = PaneSplitView::new(mtm, frame, axis.is_vertical());
         let second = TerminalView::new(mtm, frame, renderer);
 
         match placement {
@@ -536,7 +597,9 @@ impl TerminalView {
         tab.makeKeyAndOrderFront(None);
     }
 
-    /// Every terminal in this pane's window, left to right.
+    /// Every terminal in this pane's window, in creation order. Ghostty defines
+    /// previous/next split navigation in this order; sorting is necessary because
+    /// splitting an existing pane inserts a nested view before panes created earlier.
     pub(super) fn panes_in_window(&self) -> Vec<Retained<TerminalView>> {
         let mut panes = Vec::new();
         if let Some(window) = self.window()
@@ -544,6 +607,7 @@ impl TerminalView {
         {
             collect_panes(&content, &mut panes);
         }
+        panes.sort_by_key(|pane| pane.ivars().pane_sequence);
         panes
     }
 
@@ -644,32 +708,55 @@ impl TerminalView {
         self.maximize_pane();
     }
 
-    /// `⌃⌘←` / `⌃⌘→`: moves one divider by [`RESIZE_SPLIT_STEP_POINTS`].
+    /// Moves one divider on `axis` by [`RESIZE_SPLIT_STEP_POINTS`].
     ///
     /// **The divider, not the pane.** Ghostty's own menu calls these *Move Divider Left*
     /// and *Move Divider Right*, which is the honest description: which pane grows
     /// depends on which side of the divider it is, and a title promising "grow this pane"
     /// would be wrong for half the panes in the window.
     ///
-    /// The divider is the one on the focused pane's trailing edge — its right, since
-    /// splits are vertical — and the one on its leading edge when it is the last pane and
-    /// has no trailing divider of its own. In the innermost split it sits in: an outer
-    /// divider moves whole subtrees, which is not what the hand asking for a nudge meant.
+    /// The divider is the one on the focused pane's trailing edge, or the one on its
+    /// leading edge when it is the last pane. It comes from the innermost ancestor on the
+    /// requested axis: an outer divider moves whole subtrees, which is not what the hand
+    /// asking for a nudge meant, and a divider on the other axis moves the wrong way.
     ///
     /// The clamp is AppKit's. `setPosition:ofDividerAtIndex:` runs the split delegate's
-    /// `constrainMinCoordinate:`, which is where `MIN_PANE_COLUMNS` lives, so a target
-    /// past a neighbour's minimum lands on the minimum rather than through it.
-    pub(super) fn resize_split(&self, direction: f64) {
+    /// `constrainMinCoordinate:`, which is where the pane minimum lives, so a target past
+    /// a neighbour's minimum lands on the minimum rather than through it.
+    pub(super) fn resize_split(&self, axis: SplitAxis, direction: f64) {
+        // Do not un-maximize for an arrow that has no divider on its axis. The split tree
+        // remains present while maximized, so this applicability check is valid before
+        // anything moves.
+        if !self
+            .split_chain()
+            .iter()
+            .any(|(split, _)| split.isVertical() == axis.is_vertical())
+        {
+            return;
+        }
+
         // A maximized pane's saved positions describe the splits as they were, and moving
         // a divider makes them describe a layout that no longer exists — the very state
         // `restore_maximized_in_window`'s own doc says not to leave a pane in. Un-maximize
         // first, so `⌃⌘→` after `⌘⇧↩` nudges the layout the user can see rather than
         // editing one they cannot, and the next `⌘⇧↩` maximizes instead of undoing them.
-        self.restore_maximized_in_window();
+        // Restoration changes every pane, so it joins the same compositor transaction as
+        // the nudge. The ordinary path still scopes the transaction to the affected
+        // subtree and pays nothing for panes whose bounds cannot change.
+        let restoring = self.window_has_maximized();
+        let mut transaction =
+            restoring.then(|| SplitResizeTransaction::begin(self.panes_in_window()));
+        if restoring {
+            self.restore_maximized_in_window();
+        }
         let chain = self.split_chain();
-        // An unsplit window has no divider. Silently, like `focus_pane` with nowhere to
-        // go: the chord does not apply here rather than having failed.
-        let Some((split, index)) = chain.first() else {
+        let Some((split, index)) = chain
+            .iter()
+            .find(|(split, _)| split.isVertical() == axis.is_vertical())
+        else {
+            if let Some(transaction) = transaction {
+                transaction.present();
+            }
             return;
         };
         let positions = divider_positions(split);
@@ -679,9 +766,27 @@ impl TerminalView {
             direction * RESIZE_SPLIT_STEP_POINTS,
             split_length(split),
         ) else {
+            if let Some(transaction) = transaction {
+                transaction.present();
+            }
             return;
         };
+        if (target - positions[divider]).abs() < 0.01 {
+            if let Some(transaction) = transaction {
+                transaction.present();
+            }
+            return;
+        }
+
+        let transaction = transaction.take().unwrap_or_else(|| {
+            let mut panes = Vec::new();
+            let split_view: &NSView = split;
+            collect_panes(split_view, &mut panes);
+            SplitResizeTransaction::begin(panes)
+        });
         split.setPosition_ofDividerAtIndex(target, divider as isize);
+        split.layoutSubtreeIfNeeded();
+        transaction.present();
     }
 
     /// `⌃⌘=`: every divider in the window back onto an even share.
@@ -695,10 +800,36 @@ impl TerminalView {
     /// `settle_dividers` then does the sweeping, because one pass of `setPosition:` moves
     /// width only between the two panes touching each divider.
     pub(super) fn equalize_splits(&self) {
+        let splits = self.splits_in_window();
+        if splits.is_empty() {
+            return;
+        }
+        let restoring = self.window_has_maximized();
+        let needs_equalize = splits.iter().any(|split| {
+            let targets = equalize_moves(
+                split_length(split),
+                split.subviews().len(),
+                split.dividerThickness(),
+            );
+            divider_positions(split)
+                .iter()
+                .zip(targets)
+                .any(|(position, target)| (position - target).abs() >= 0.01)
+        });
+        if !restoring && !needs_equalize {
+            return;
+        }
+
+        // Equalize is one window operation, even for a mixed nested tree. Suspending and
+        // presenting each pane once avoids exposing any outer-before-inner intermediate
+        // geometry and gives `⌃⌘=` the same immediate landing as the arrow commands.
+        let transaction = SplitResizeTransaction::begin(self.panes_in_window());
         // Same reason as `resize_split`: equalizing over a maximized pane leaves a saved
         // layout the next `⌘⇧↩` would restore, silently throwing the equalize away.
-        self.restore_maximized_in_window();
-        for split in self.splits_in_window() {
+        if restoring {
+            self.restore_maximized_in_window();
+        }
+        for split in splits {
             let panes = split.subviews().len();
             let targets = equalize_moves(split_length(&split), panes, split.dividerThickness());
             if targets.is_empty() {
@@ -709,7 +840,9 @@ impl TerminalView {
                 || divider_positions(&split),
                 |index, position| split.setPosition_ofDividerAtIndex(position, index as isize),
             );
+            split.layoutSubtreeIfNeeded();
         }
+        transaction.present();
     }
 
     /// Every split in this pane's window, outermost first.
@@ -825,6 +958,19 @@ impl TerminalView {
         }
     }
 
+    fn window_has_maximized(&self) -> bool {
+        fn descend(view: &NSView) -> bool {
+            if let Some(pane) = view.downcast_ref::<TerminalView>() {
+                return pane.ivars().maximized.borrow().is_some();
+            }
+            view.subviews().iter().any(|child| descend(&child))
+        }
+
+        self.window()
+            .and_then(|window| window.contentView())
+            .is_some_and(|content| descend(&content))
+    }
+
     /// Whether this pane holds the window's keyboard focus.
     pub(super) fn is_key_pane(&self) -> bool {
         self.window()
@@ -926,7 +1072,7 @@ impl TerminalView {
             }
             // The palette's row, and `⌘D`'s side: the palette is a second way to reach an
             // action, never a second answer about what it does.
-            ShellAction::SplitPane => self.split_terminal(SplitSide::Right),
+            ShellAction::SplitPane => self.split_terminal(SplitAxis::Vertical, SplitSide::After),
             // The Find overlay, the same surface `⌘F` toggles. There used to be a
             // second one — a hidden `NSSearchField` in the view — and a window with two
             // text inputs in it has no answer to "where does typing go".

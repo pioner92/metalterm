@@ -53,7 +53,7 @@ fn selection_requires_a_real_pointer_drag() {
     assert!(selection_drag_started([100.0, 80.0], [103.0, 80.0]));
 }
 
-/// The first `⌘⇧D`: the pane is the window's whole content, and the split takes its
+/// The first split: the pane is the window's whole content, and the split takes its
 /// place. Unchanged behaviour, asserted so the fix cannot have moved it.
 #[test]
 fn the_first_split_still_becomes_the_windows_content_view() {
@@ -104,7 +104,7 @@ fn closing_the_only_pane_in_a_window_is_closing_the_window() {
     );
 }
 
-/// One `⌘⇧D` then `⌘W`: the split is left holding one pane and a divider with nothing
+/// One split then `⌘W`: the split is left holding one pane and a divider with nothing
 /// beyond it, so the survivor has to take the split's place as the window's content.
 #[test]
 fn the_survivor_of_the_last_split_becomes_the_windows_content_view() {

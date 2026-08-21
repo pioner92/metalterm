@@ -12,9 +12,8 @@
 //! window and run it again — with no terminal on the chain, the pane commands must go grey
 //! and the application-wide ones must not.
 //!
-//! Last, Split Left: `MT_SPLITS` only ever splits right, so the one behavioural claim the
-//! File menu makes about it is checked here by sending the menu's own selector and reading
-//! the subview order back.
+//! Last, Split Left and Split Down: send the menu's own selectors and read both subview
+//! order and split orientation back.
 //!
 //! `Prohibited` activation policy and a window parked off screen. Nothing appears, and no
 //! keystroke is synthesised anywhere in it.
@@ -152,7 +151,8 @@ fn main() {
 
     dump(&app, "with a terminal on the responder chain", Some(&pane));
     println!(
-        "want: no NOBODY anywhere — Split Right ⌘D, Split Left with no chord, Toggle \
+        "want: no NOBODY anywhere — Split Right ⌘D, Split Down ⌘⇧D, the opposite \
+         directions with no chord, Toggle \
          Maximize Active Pane ⌘⇧↩, Close ⌘W, Close Tab ⌥⌘W and Close Window ⇧⌘W all \
          answered by the pane; Close All Windows ⌥⇧⌘W by MTMenuTarget"
     );
@@ -178,6 +178,31 @@ fn main() {
                 .collect();
             println!("  subviews, left to right: {order:?}");
             println!("  want the new pane first — that is the whole of what Split Left means");
+        }
+        None => println!("  the pane has no split parent: the split did not happen"),
+    }
+
+    // Split Down subdivides the same pane on the other axis rather than replacing the
+    // vertical split around it.
+    println!("\n=== Split Down ===");
+    let _: () = unsafe { msg_send![&*pane, splitDown: std::ptr::null::<AnyObject>()] };
+    let parent = unsafe { pane_view.superview() };
+    match parent.and_then(|view| view.downcast::<NSSplitView>().ok()) {
+        Some(split) => {
+            println!("  isVertical {} (want false)", split.isVertical());
+            let order: Vec<&str> = split
+                .subviews()
+                .iter()
+                .map(|sub| {
+                    if std::ptr::eq(&*sub, pane_view) {
+                        "the pane that was split"
+                    } else {
+                        "the new pane"
+                    }
+                })
+                .collect();
+            println!("  subviews, top to bottom: {order:?}");
+            println!("  want the existing pane first and the new pane below it");
         }
         None => println!("  the pane has no split parent: the split did not happen"),
     }

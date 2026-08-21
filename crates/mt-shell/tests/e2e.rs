@@ -36,7 +36,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSMenu,
+    NSMenu, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSNotFound, NSPoint, NSRange, NSSize, NSString};
 
@@ -775,10 +775,31 @@ fn chord_sweep(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report)
     }
 }
 
-/// Splits nested three deep and unwound again, which is the surgery `⌘D` and `⌘W` perform
-/// on the view tree in both directions.
+fn responder_is(window: &NSWindow, pane: &TerminalView) -> bool {
+    window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<TerminalView>().ok())
+        .is_some_and(|responder| std::ptr::eq(&*responder, pane))
+}
+
+fn pane_created_after(
+    panes: Vec<Retained<TerminalView>>,
+    known: &[&TerminalView],
+) -> Option<Retained<TerminalView>> {
+    panes
+        .into_iter()
+        .find(|pane| !known.iter().any(|known| std::ptr::eq(&**pane, *known)))
+}
+
+/// Splits nested three deep and unwound again, which is the surgery `⌘D`, `⇧⌘D`, and
+/// `⌘W` perform on the view tree in all four directions.
 fn split_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Report) {
-    for (name, selector) in [("right", "splitRight:"), ("left", "splitLeft:")] {
+    for (name, selector) in [
+        ("right", "splitRight:"),
+        ("left", "splitLeft:"),
+        ("down", "splitDown:"),
+        ("up", "splitUp:"),
+    ] {
         report.run(
             &format!("split {name} × 3, then close back to one"),
             || {
@@ -821,6 +842,76 @@ fn split_scenarios(mtm: MainThreadMarker, ctx: &Rc<GpuContext>, report: &mut Rep
             },
         );
     }
+
+    report.run(
+        "mixed 2×2 split navigation follows geometry and creation order",
+        || {
+            let fixture = Fixture::new(mtm, ctx, "split-navigation");
+            let outcome = (|| {
+                let a = fixture.pane.clone();
+                let split_right = menu::selector_of("splitRight:").expect("selector");
+                let split_down = menu::selector_of("splitDown:").expect("selector");
+
+                let _: bool = unsafe { a.tryToPerform_with(split_right, Some(&*a)) };
+                pump(0.25);
+                let b = pane_created_after(fixture.panes(), &[&a])
+                    .ok_or_else(|| "split right did not create B".to_owned())?;
+
+                let _: bool = unsafe { a.tryToPerform_with(split_down, Some(&*a)) };
+                pump(0.25);
+                let c = pane_created_after(fixture.panes(), &[&a, &b])
+                    .ok_or_else(|| "split down did not create C".to_owned())?;
+
+                let _: bool = unsafe { b.tryToPerform_with(split_down, Some(&*b)) };
+                pump(0.25);
+                let d = pane_created_after(fixture.panes(), &[&a, &b, &c])
+                    .ok_or_else(|| "second split down did not create D".to_owned())?;
+
+                for (from, selector, want, label) in [
+                    (&*b, "selectSplitLeft:", &*a, "B ← A"),
+                    (&*c, "selectSplitRight:", &*d, "C → D"),
+                    (&*a, "selectSplitBelow:", &*c, "A ↓ C"),
+                    (&*d, "selectSplitAbove:", &*b, "D ↑ B"),
+                ] {
+                    fixture.window.makeFirstResponder(Some(from));
+                    let action = menu::selector_of(selector).expect("selector");
+                    let _: bool = unsafe { from.tryToPerform_with(action, Some(from)) };
+                    pump(0.05);
+                    if !responder_is(&fixture.window, want) {
+                        return Err(format!("directional focus failed at {label}"));
+                    }
+                }
+
+                // Tree order is A,C,B,D for this construction; creation order is A,B,C,D.
+                // Ghostty specifies previous/next in the latter order.
+                let next = menu::selector_of("selectNextSplit:").expect("selector");
+                for (from, want, label) in [
+                    (&*a, &*b, "A → B"),
+                    (&*b, &*c, "B → C"),
+                    (&*c, &*d, "C → D"),
+                    (&*d, &*a, "D → A wrap"),
+                ] {
+                    fixture.window.makeFirstResponder(Some(from));
+                    let _: bool = unsafe { from.tryToPerform_with(next, Some(from)) };
+                    pump(0.05);
+                    if !responder_is(&fixture.window, want) {
+                        return Err(format!("creation-order focus failed at {label}"));
+                    }
+                }
+                let previous = menu::selector_of("selectPreviousSplit:").expect("selector");
+                fixture.window.makeFirstResponder(Some(&*a));
+                let _: bool = unsafe { a.tryToPerform_with(previous, Some(&*a)) };
+                pump(0.05);
+                if !responder_is(&fixture.window, &d) {
+                    return Err("previous did not wrap A → D".to_owned());
+                }
+
+                Ok("directions B←A, C→D, A↓C, D↑B; cycle A→B→C→D→A".to_owned())
+            })();
+            fixture.close();
+            outcome
+        },
+    );
 }
 
 /// The action and target the built menu carries for one selector, so a scenario invokes it
