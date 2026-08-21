@@ -66,6 +66,10 @@ pub struct Dock<'a> {
     /// starts, so without this the hint flashes in under the command that is still
     /// flying out of the dock.
     pub committing: bool,
+    /// Half-open character span selected in `command`. It is resolved against the
+    /// visible window here, where the exact same Unicode cell arithmetic as the glyphs
+    /// is available.
+    pub selection: Option<(usize, usize)>,
 }
 
 /// The slice of `command` to draw and where the caret sits inside it, both in
@@ -203,6 +207,12 @@ pub struct DockGeometry {
     /// scatter, which is placed from the character's offset in the *buffer* — is wrong by
     /// exactly this much without it, and on a long line that is off the end of the row.
     pub hidden_cells: f64,
+    /// Byte bounds of the command slice drawn in this frame. Mouse hit-testing begins
+    /// here rather than rescanning a long command from byte zero on every drag sample.
+    pub visible_byte_start: usize,
+    pub visible_byte_end: usize,
+    /// Character offset corresponding to `visible_byte_start`.
+    pub hidden_chars: usize,
     /// The atlas size class the command text was drawn in — the one an effect that
     /// scatters those same characters has to look them up in.
     pub face_set: u8,
@@ -272,6 +282,49 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
     let (visible, caret) = window(&flat, model.cursor, budget);
     let run = &flat[visible.clone()];
     let hidden_chars = flat[..visible.start].chars().count();
+
+    if let Some((first, last)) = model.selection {
+        let visible_chars = run.chars().count();
+        let visible_first = hidden_chars;
+        let visible_end = hidden_chars + visible_chars;
+        let selected_first = first.max(visible_first);
+        let selected_end = last.min(visible_end);
+        if selected_first < selected_end {
+            let skip = selected_first - visible_first;
+            let take = selected_end - selected_first;
+            let before_cells: f64 = run
+                .chars()
+                .take(skip)
+                .map(|ch| f64::from(char_width(ch)))
+                .sum();
+            let selected_cells: f64 = run
+                .chars()
+                .skip(skip)
+                .take(take)
+                .map(|ch| f64::from(char_width(ch)))
+                .sum();
+            if selected_cells > 0.0 {
+                kit.push_shape(ShapeInstance {
+                    origin: [
+                        (text_x + before_cells * cell) as f32,
+                        (row_top(rect, &m) + (m.cell_h - (m.cell_h * 0.8).round()) * 0.5) as f32,
+                    ],
+                    size: [
+                        (selected_cells * cell) as f32,
+                        (m.cell_h * 0.8).round() as f32,
+                    ],
+                    radius: m.chip_radius as f32,
+                    stroke_w: 0.0,
+                    fill: Role::Accent.at(kit.theme(), crate::renderer::SELECTION_ALPHA),
+                    stroke_col: 0,
+                    grad_to: 0,
+                    birth_ms: 0,
+                    anim: 0,
+                    square_corners: 0,
+                });
+            }
+        }
+    }
 
     // §4 runs on the characters still arriving, and on nothing else — the rest of the
     // line settled long ago. So the run is split around them: the settled text between
@@ -390,6 +443,9 @@ pub fn draw(kit: &mut Kit, rect: Rect, model: &Dock) -> DockGeometry {
             .chars()
             .map(|ch| f64::from(char_width(ch)))
             .sum(),
+        visible_byte_start: visible.start,
+        visible_byte_end: visible.end,
+        hidden_chars,
         text_x,
         baseline: text_y,
         cell,
@@ -803,6 +859,27 @@ mod tests {
             list.glyphs.len() < 4000,
             "the whole buffer was drawn instead of a window onto it"
         );
+    }
+
+    #[test]
+    fn an_input_selection_is_one_width_aware_quad_behind_the_text() {
+        let (list, theme) = draw_dock(&Dock {
+            command: "a日本z",
+            cursor: 4,
+            selection: Some((1, 3)),
+            ..Dock::default()
+        });
+        let color = Role::Accent.at(&theme, crate::renderer::SELECTION_ALPHA);
+        let bands: Vec<_> = list
+            .shapes
+            .iter()
+            .filter(|shape| shape.fill == color)
+            .collect();
+        assert_eq!(bands.len(), 1, "selection was not a single cached quad");
+        // Two CJK characters, two cells each. The prompt and the top rule are unrelated
+        // shapes and must not change the selected width.
+        let cell = 9.0 * SCALE;
+        assert!((f64::from(bands[0].size[0]) - 4.0 * cell).abs() < 0.01);
     }
 
     #[test]

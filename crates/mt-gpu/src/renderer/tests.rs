@@ -822,13 +822,11 @@ fn input_method_anchors_to_the_visible_dock_caret() {
     renderer.session = Some(session);
     renderer.dock_geometry = Some(crate::elements::dock::DockGeometry {
         text_x: 100.0,
-        baseline: 240.0,
         cell: 12.0,
         row_h: 28.0,
         row_top: 220.0,
         caret_cells: 3.0,
-        hidden_cells: 0.0,
-        face_set: 0,
+        ..Default::default()
     });
 
     assert_eq!(renderer.input_method_rect(), [136.0, 220.0, 12.0, 28.0]);
@@ -1114,13 +1112,11 @@ fn caret_ghosts_are_measured_in_the_surface_the_caret_is_on() {
     renderer.session = Some(session);
     let geometry = crate::elements::dock::DockGeometry {
         text_x: 300.0,
-        baseline: 240.0,
         cell: 12.0,
         row_h: 28.0,
         row_top: 220.0,
         caret_cells: 20.0,
-        hidden_cells: 0.0,
-        face_set: 0,
+        ..Default::default()
     };
     renderer.dock_geometry = Some(geometry);
     assert!(

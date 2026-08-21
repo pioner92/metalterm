@@ -741,6 +741,7 @@ impl Renderer {
             // No geometry, so the shared caret has nothing to travel to — the same reason
             // the branch below clears it.
             self.dock_geometry = None;
+            self.dock_selection = None;
             self.draw_exit_footer(atlas);
             return;
         }
@@ -750,6 +751,7 @@ impl Renderer {
         // §6's chevron and caret stand there with nothing typed.
         if !self.dock_is_input() {
             self.dock_geometry = None;
+            self.dock_selection = None;
             return;
         }
         // C2. The dock is about to draw the edit line; `pin_input_card` was supposed to
@@ -773,6 +775,7 @@ impl Renderer {
         let m = self.dock_metrics();
 
         let (command, cursor, suggestion) = self.session.as_ref().map_or(("", 0, ""), dock_command);
+        let selection = self.dock_selection.map(DockSelection::ordered);
         let now_ms = self.clock.time_ms();
 
         let mut kit = Kit::new(atlas, &mut self.ui_faces, &mut self.top, &self.theme, m);
@@ -787,6 +790,7 @@ impl Renderer {
                 echo: self.dock_echo,
                 typed: &self.dock_typed,
                 committing: self.commit_active,
+                selection,
             },
         );
         self.dock_geometry = Some(geometry);

@@ -293,12 +293,29 @@ impl Renderer {
     /// being replaced.
     pub(super) fn diff_dock_text(&mut self) {
         let dock_is_input = self.dock_is_input();
-        let text = self
+        let (text, cursor) = self
             .session
             .as_ref()
             .and_then(|s| s.edit_line())
-            .map_or("", mt_core::EditLine::text);
+            .map_or(("", 0), |line| (line.text(), line.cursor()));
         self.dock_removed.clear();
+        if self.dock_text != text && self.dock_selection.take().is_some() {
+            // A selection names the exact reported buffer it was made against. Once the
+            // shell changes that buffer, retaining the indices would copy different text
+            // under a band that merely happened to remain in range.
+            self.chrome_dirty = true;
+        } else {
+            // Shift-navigation sends the same unshifted motion to the shell. Follow the
+            // resulting report instead of predicting ZLE/readline word boundaries here.
+            let cursor = cursor.min(text.chars().count());
+            if self
+                .dock_selection
+                .as_mut()
+                .is_some_and(|selection| selection.follow_cursor(cursor))
+            {
+                self.chrome_dirty = true;
+            }
+        }
 
         let head = self
             .dock_text

@@ -420,7 +420,7 @@ const RESYNC_INTERVAL: f64 = 1.0;
 const ATLAS_RESET_COOLDOWN: f64 = 2.0;
 /// Selection wash. Unchanged from what shipped — the move onto the shape pipeline is
 /// about draw order and about sharing `matchRun`, not about restyling selection.
-const SELECTION_ALPHA: f32 = 0.20;
+pub(crate) const SELECTION_ALPHA: f32 = 0.20;
 /// How far two selection runs may drift and still count as touching. Half a device
 /// pixel: settled rows land within float noise of each other, and anything a fold or a
 /// scroll has genuinely pulled apart is further away than this.
@@ -1125,6 +1125,10 @@ pub struct Renderer {
     /// without it the initial word loses its tail the moment the drag reverses.
     selection_grain: SelectionGrain,
     selection_anchor_span: (u16, u16),
+    /// Selection in the custom input dock. Mutually exclusive with the grid selection;
+    /// it is separate because edit-line character offsets and absolute terminal rows are
+    /// different coordinate spaces and must never be made to masquerade as one another.
+    dock_selection: Option<DockSelection>,
     search_query: String,
     /// Selection wash and search highlights, as element geometry. They ride the shape
     /// pipeline so a search hit is drawn by the *same* `matchRun` that fuzzy find and
@@ -1610,8 +1614,10 @@ mod setup;
 #[path = "renderer/session.rs"]
 mod session;
 
+mod dock_selection;
 #[path = "renderer/interaction.rs"]
 mod interaction;
+use dock_selection::DockSelection;
 
 #[path = "renderer/model.rs"]
 mod model;

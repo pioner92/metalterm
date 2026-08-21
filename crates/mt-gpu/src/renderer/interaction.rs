@@ -474,6 +474,9 @@ impl Renderer {
     /// truncating", and the band the user drew is per row.
     #[must_use]
     pub fn selected_text(&self) -> Option<String> {
+        if let Some(text) = self.selected_dock_text() {
+            return Some(text);
+        }
         let (anchor, head) = (self.selection_anchor?, self.selection_head?);
         let (start, end) = if anchor.key() <= head.key() {
             (anchor, head)
@@ -548,6 +551,9 @@ impl Renderer {
         }
 
         self.selection_grain = SelectionGrain::Cell;
+        if self.dock_selection.take().is_some() {
+            self.chrome_dirty = true;
+        }
         self.selection_anchor_span = (0, 0);
         self.selection_alternate = self.on_alternate_screen();
         self.selection_anchor = Some(SelectionPoint {
@@ -730,6 +736,9 @@ impl Renderer {
     }
 
     pub fn begin_selection(&mut self, cell: (u16, u16), now: f64) {
+        if self.dock_selection.take().is_some() {
+            self.chrome_dirty = true;
+        }
         let point = self.selection_point(cell);
         self.selection_grain = SelectionGrain::Cell;
         self.selection_anchor_span = (cell.0, cell.0);
@@ -749,6 +758,9 @@ impl Renderer {
             return false;
         };
         let (first, last) = word_bounds(session, self.layout.cols, cell.0, cell.1);
+        if self.dock_selection.take().is_some() {
+            self.chrome_dirty = true;
+        }
         self.selection_grain = SelectionGrain::Word;
         self.selection_anchor_span = (first, last);
         self.selection_alternate = self.on_alternate_screen();
@@ -770,6 +782,9 @@ impl Renderer {
             self.clear_selection(now);
             return false;
         };
+        if self.dock_selection.take().is_some() {
+            self.chrome_dirty = true;
+        }
         self.selection_grain = SelectionGrain::Line;
         self.selection_anchor_span = (first, last);
         self.selection_alternate = self.on_alternate_screen();
@@ -783,10 +798,16 @@ impl Renderer {
     pub fn clear_selection(&mut self, now: f64) {
         let had_anchor = self.selection_anchor.take().is_some();
         let had_head = self.selection_head.take().is_some();
-        if !had_anchor && !had_head {
+        let had_dock = self.dock_selection.take().is_some();
+        if had_dock {
+            self.chrome_dirty = true;
+        }
+        if !had_anchor && !had_head && !had_dock {
             return;
         }
-        self.rebuild_overlays();
+        if had_anchor || had_head {
+            self.rebuild_overlays();
+        }
         self.pacer.note_activity(now);
     }
 

@@ -62,6 +62,81 @@ fn only_command_option_arrows_move_the_focus() {
     assert_eq!(focus_direction(vk::RETURN, cmd_option), None);
 }
 
+#[test]
+fn shift_arrows_arm_dock_selection() {
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    assert!(dock_selection_arrow(vk::LEFT, shift));
+    assert!(dock_selection_arrow(
+        vk::RIGHT,
+        Modifiers {
+            option: true,
+            ..shift
+        }
+    ));
+    assert!(dock_selection_arrow(
+        vk::LEFT,
+        Modifiers {
+            command: true,
+            ..shift
+        }
+    ));
+}
+
+#[test]
+fn dock_selection_sends_the_same_motion_as_the_unshifted_chord() {
+    for shifted in [
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        Modifiers {
+            shift: true,
+            option: true,
+            ..Default::default()
+        },
+        Modifiers {
+            shift: true,
+            command: true,
+            ..Default::default()
+        },
+    ] {
+        let actual = dock_selection_terminal_modifiers(shifted, true);
+        let expected = Modifiers {
+            shift: false,
+            ..shifted
+        };
+        for key in [vk::LEFT, vk::RIGHT] {
+            assert_eq!(
+                crate::keys::encode(key, "", actual),
+                crate::keys::encode(key, "", expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn control_and_command_option_shift_arrows_stay_terminal_or_pane_chords() {
+    for mods in [
+        Modifiers {
+            shift: true,
+            control: true,
+            ..Default::default()
+        },
+        Modifiers {
+            shift: true,
+            command: true,
+            option: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(!dock_selection_arrow(vk::LEFT, mods));
+        assert!(!dock_selection_arrow(vk::RIGHT, mods));
+    }
+}
+
 /// The pair a single split makes, in both directions.
 #[test]
 fn an_arrow_crosses_the_divider_to_the_pane_beside_it() {

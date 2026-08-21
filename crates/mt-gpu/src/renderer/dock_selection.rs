@@ -1,0 +1,587 @@
+use super::*;
+
+/// A selection in the shell-reported edit line.
+///
+/// Character indices, not bytes or cells: zsh reports its caret in characters, while
+/// rendering derives cells from Unicode width. Keeping the same authority prevents a
+/// multibyte command from making copy and the painted band disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DockSelection {
+    /// Caret boundary where the gesture began, in `0..=text.chars().count()`.
+    anchor: usize,
+    /// Moving caret boundary. Equal to `anchor` is a valid, empty keyboard selection.
+    head: usize,
+    grain: SelectionGrain,
+    anchor_span: (usize, usize),
+    /// Keyboard selections follow the shell-reported caret. Pointer selections do not:
+    /// dragging in the dock must never mutate or depend on the shell editor's cursor.
+    follows_cursor: bool,
+}
+
+impl DockSelection {
+    pub(super) fn ordered(self) -> (usize, usize) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// Follows an authoritative shell-cursor report for keyboard selections.
+    pub(super) fn follow_cursor(&mut self, cursor: usize) -> bool {
+        if !self.follows_cursor || self.head == cursor {
+            return false;
+        }
+        self.head = cursor;
+        true
+    }
+}
+
+/// The inclusive character span of the dock word under `index`.
+///
+/// This is the string equivalent of the grid's `word_bounds`, with one extra rule the
+/// grid gets for free from its cell model: zero-width marks stay with their base
+/// character. It walks the string once in either direction and allocates nothing;
+/// double-click is the only path that calls it.
+pub(super) fn dock_word_bounds(text: &str, index: usize) -> Option<(usize, usize)> {
+    let (clicked_byte, clicked) = text.char_indices().nth(index)?;
+    let class = if mt_core::char_width(clicked) == 0 {
+        text[..clicked_byte]
+            .chars()
+            .rev()
+            .find(|ch| mt_core::char_width(*ch) != 0)
+            .map_or_else(|| word_class(clicked), word_class)
+    } else {
+        word_class(clicked)
+    };
+
+    let mut first = index;
+    let mut before = index;
+    for (_, ch) in text[..clicked_byte].char_indices().rev() {
+        before -= 1;
+        if mt_core::char_width(ch) == 0 {
+            continue;
+        }
+        if word_class(ch) != class {
+            break;
+        }
+        first = before;
+    }
+
+    let mut last = index;
+    let clicked_end = clicked_byte + clicked.len_utf8();
+    for (offset, ch) in text[clicked_end..].chars().enumerate() {
+        let at = index + 1 + offset;
+        if mt_core::char_width(ch) == 0 {
+            last = at;
+            continue;
+        }
+        if word_class(ch) != class {
+            break;
+        }
+        last = at;
+    }
+    Some((first, last))
+}
+
+/// Copies a dock selection from the original edit-line string.
+///
+/// Allocation happens here and therefore only when an action actually asks for the
+/// selected text. The settled selection and every drag sample carry indices alone.
+pub(super) fn dock_selection_text(text: &str, selection: DockSelection) -> Option<String> {
+    let chars = text.chars().count();
+    let (first, mut end) = selection.ordered();
+    if first >= chars || first >= end {
+        return None;
+    }
+    end = end.min(chars);
+    // A combining mark is painted in the base's cell. Copying that painted cell without
+    // its marks would silently change the character the user selected.
+    for ch in text.chars().skip(end) {
+        if mt_core::char_width(ch) != 0 {
+            break;
+        }
+        end += 1;
+    }
+    let start = text
+        .char_indices()
+        .nth(first)
+        .map_or(text.len(), |(byte, _)| byte);
+    let end = text
+        .char_indices()
+        .nth(end)
+        .map_or(text.len(), |(byte, _)| byte);
+    Some(text[start..end].to_owned())
+}
+
+/// Character under a device-space point in the custom input dock.
+///
+/// The geometry carries the already-windowed byte span, so a drag over a 100,000-character
+/// edit line scans at most the characters visible in the dock. Wide characters occupy two
+/// hit cells and zero-width marks occupy their base's cell, matching `uitext::push_run`.
+fn dock_index_at(
+    text: &str,
+    geometry: &crate::elements::dock::DockGeometry,
+    band: (f64, f64),
+    viewport_width: f64,
+    point: [f64; 2],
+    clamp_tail: bool,
+) -> Option<usize> {
+    if text.is_empty()
+        || point[0] < geometry.text_x
+        || point[0] >= viewport_width
+        || point[1] < band.0
+        || point[1] >= band.0 + band.1
+    {
+        return None;
+    }
+    let visible = text.get(geometry.visible_byte_start..geometry.visible_byte_end)?;
+    let target = ((point[0] - geometry.text_x) / geometry.cell.max(1.0)).max(0.0);
+    let mut cells = 0.0;
+    let mut last = None;
+    for (offset, ch) in visible.chars().enumerate() {
+        let width = f64::from(mt_core::char_width(ch));
+        if width == 0.0 {
+            continue;
+        }
+        let index = geometry.hidden_chars + offset;
+        last = Some(index);
+        if target < cells + width {
+            return Some(index);
+        }
+        cells += width;
+    }
+    if clamp_tail {
+        last.or_else(|| {
+            (geometry.hidden_chars < text.chars().count()).then_some(geometry.hidden_chars)
+        })
+    } else {
+        None
+    }
+}
+
+impl Renderer {
+    pub(super) fn selected_dock_text(&self) -> Option<String> {
+        let selection = self.dock_selection.filter(|_| self.dock_is_input())?;
+        let text = self.session.as_ref()?.edit_line()?.text();
+        dock_selection_text(text, selection)
+    }
+
+    /// Character under a point in the custom input dock, or `None` outside its band.
+    /// Public only to the AppKit event bridge; the renderer remains the sole owner of
+    /// layout, windowing and Unicode width arithmetic.
+    pub fn dock_text_index_at(&self, point: [f64; 2]) -> Option<usize> {
+        let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
+        let text = self.session.as_ref()?.edit_line()?.text();
+        dock_index_at(
+            text,
+            &geometry,
+            self.layout.card_band(),
+            self.layout.viewport[0],
+            point,
+            false,
+        )
+    }
+
+    /// Drag variant of [`Self::dock_text_index_at`]. Once a gesture began in the dock,
+    /// leaving its band must not drop samples: x clamps to the visible text window and y
+    /// is kept inside the band, like a terminal selection held past a row edge.
+    pub fn dock_text_drag_index_at(&self, mut point: [f64; 2]) -> Option<usize> {
+        let geometry = self.dock_geometry.filter(|_| self.dock_is_input())?;
+        let text = self.session.as_ref()?.edit_line()?.text();
+        let band = self.layout.card_band();
+        point[0] = point[0].clamp(
+            geometry.text_x,
+            (self.layout.viewport[0] - f64::EPSILON).max(geometry.text_x),
+        );
+        point[1] = band.0 + band.1 * 0.5;
+        dock_index_at(text, &geometry, band, self.layout.viewport[0], point, true)
+    }
+
+    /// Begins a character-grained drag in the input dock.
+    pub fn begin_dock_selection(&mut self, index: usize, now: f64) -> bool {
+        let len = self
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+            .map_or(0, |line| line.text().chars().count());
+        if index >= len || !self.dock_is_input() {
+            return false;
+        }
+        let had_grid =
+            self.selection_anchor.take().is_some() | self.selection_head.take().is_some();
+        if had_grid {
+            self.rebuild_overlays();
+        }
+        self.dock_selection = Some(DockSelection {
+            anchor: index,
+            head: index + 1,
+            grain: SelectionGrain::Cell,
+            anchor_span: (index, index + 1),
+            follows_cursor: false,
+        });
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Double click in the input dock: selects a word and makes later drag samples snap
+    /// by words, exactly as the terminal-buffer selection does.
+    pub fn select_dock_word(&mut self, index: usize, now: f64) -> bool {
+        let Some((first, last)) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+            .and_then(|line| dock_word_bounds(line.text(), index))
+        else {
+            return false;
+        };
+        let had_grid =
+            self.selection_anchor.take().is_some() | self.selection_head.take().is_some();
+        if had_grid {
+            self.rebuild_overlays();
+        }
+        self.dock_selection = Some(DockSelection {
+            anchor: first,
+            head: last + 1,
+            grain: SelectionGrain::Word,
+            anchor_span: (first, last + 1),
+            follows_cursor: false,
+        });
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Triple click in the one-row input dock: selects the complete logical edit line,
+    /// including characters currently outside its horizontal window.
+    pub fn select_dock_line(&mut self, now: f64) -> bool {
+        let len = self
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+            .map_or(0, |line| line.text().chars().count());
+        if len == 0 || !self.dock_is_input() {
+            self.clear_selection(now);
+            return false;
+        }
+        let had_grid =
+            self.selection_anchor.take().is_some() | self.selection_head.take().is_some();
+        if had_grid {
+            self.rebuild_overlays();
+        }
+        self.dock_selection = Some(DockSelection {
+            anchor: 0,
+            head: len,
+            grain: SelectionGrain::Line,
+            anchor_span: (0, len),
+            follows_cursor: false,
+        });
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Extends an input-dock selection to the character under the drag head.
+    pub fn update_dock_selection(&mut self, index: usize, now: f64) {
+        let Some(mut selection) = self.dock_selection else {
+            return;
+        };
+        let Some(text) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+            .map(mt_core::EditLine::text)
+        else {
+            return;
+        };
+        let len = text.chars().count();
+        if len == 0 {
+            return;
+        }
+        let index = index.min(len - 1);
+        let (start, end) = selection.anchor_span;
+        let backwards = index < start;
+        selection.anchor = if backwards { end } else { start };
+        selection.head = match selection.grain {
+            SelectionGrain::Cell => {
+                if backwards {
+                    index
+                } else {
+                    index + 1
+                }
+            }
+            SelectionGrain::Word => dock_word_bounds(text, index).map_or(index, |(first, last)| {
+                if backwards { first } else { last + 1 }
+            }),
+            SelectionGrain::Line => {
+                if backwards {
+                    0
+                } else {
+                    len
+                }
+            }
+        };
+        if self.dock_selection == Some(selection) {
+            return;
+        }
+        self.dock_selection = Some(selection);
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
+    }
+
+    /// Arms a selection whose moving edge follows the shell's real caret.
+    ///
+    /// The AppKit bridge still sends the arrow's ordinary, unshifted bytes after this.
+    /// Consequently ZLE/readline remains the sole authority on character and word motion;
+    /// the selection merely records the span the cursor actually crossed.
+    pub fn begin_dock_keyboard_selection(&mut self, now: f64) -> bool {
+        if !self.dock_is_input() {
+            return false;
+        }
+        let Some(line) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.edit_line())
+        else {
+            return false;
+        };
+        let cursor = line.cursor().min(line.text().chars().count());
+        let next = self
+            .dock_selection
+            .filter(|selection| selection.follows_cursor)
+            .map_or(
+                DockSelection {
+                    anchor: cursor,
+                    head: cursor,
+                    grain: SelectionGrain::Cell,
+                    anchor_span: (cursor, cursor),
+                    follows_cursor: true,
+                },
+                |mut selection| {
+                    selection.head = cursor;
+                    selection
+                },
+            );
+        if self.dock_selection == Some(next) {
+            return true;
+        }
+        let had_grid =
+            self.selection_anchor.take().is_some() | self.selection_head.take().is_some();
+        if had_grid {
+            self.rebuild_overlays();
+        }
+        self.dock_selection = Some(next);
+        self.chrome_dirty = true;
+        self.pacer.note_activity(now);
+        true
+    }
+
+    /// Clears only the custom input selection before an unshifted caret movement.
+    pub fn clear_dock_selection(&mut self, now: f64) {
+        if self.dock_selection.take().is_some() {
+            self.chrome_dirty = true;
+            self.pacer.note_activity(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_use_the_terminal_selection_boundaries() {
+        let text = "git src/main.rs:42 --short";
+        assert_eq!(dock_word_bounds(text, 8), Some((4, 17)));
+        assert_eq!(&text[4..18], "src/main.rs:42");
+
+        let decomposed = "cafe\u{301} noir";
+        assert_eq!(dock_word_bounds(decomposed, 3), Some((0, 4)));
+    }
+
+    #[test]
+    fn copy_is_unicode_safe_and_expands_combining_marks() {
+        let text = "a日e\u{301}z";
+        let selected = DockSelection {
+            anchor: 2,
+            head: 3,
+            grain: SelectionGrain::Cell,
+            anchor_span: (2, 3),
+            follows_cursor: false,
+        };
+        assert_eq!(
+            dock_selection_text(text, selected).as_deref(),
+            Some("e\u{301}")
+        );
+
+        let reverse = DockSelection {
+            anchor: 5,
+            head: 1,
+            grain: SelectionGrain::Cell,
+            anchor_span: (4, 5),
+            follows_cursor: false,
+        };
+        assert_eq!(
+            dock_selection_text(text, reverse).as_deref(),
+            Some("日e\u{301}z")
+        );
+    }
+
+    #[test]
+    fn word_drag_and_line_copy_follow_the_reported_input() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;16;alpha beta gamma\x07", 0);
+        renderer.session = Some(session);
+
+        assert!(renderer.select_dock_word(7, 1.0));
+        assert_eq!(renderer.selected_text().as_deref(), Some("beta"));
+        renderer.update_dock_selection(1, 2.0);
+        assert_eq!(renderer.selected_text().as_deref(), Some("alpha beta"));
+
+        assert!(renderer.select_dock_word(7, 3.0));
+        renderer.update_dock_selection(13, 4.0);
+        assert_eq!(renderer.selected_text().as_deref(), Some("beta gamma"));
+
+        assert!(renderer.select_dock_line(5.0));
+        assert_eq!(
+            renderer.selected_text().as_deref(),
+            Some("alpha beta gamma")
+        );
+    }
+
+    #[test]
+    fn keyboard_selection_keeps_its_anchor_while_it_contracts_and_reverses() {
+        let Ok(ctx) = crate::context::GpuContext::new(crate::gpu::DRAWABLE_FORMAT) else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let Ok(mut renderer) = Renderer::new(std::rc::Rc::clone(&ctx), 2.0) else {
+            eprintln!("no renderer; skipping");
+            return;
+        };
+        renderer.resize(1200.0, 700.0, 2.0);
+        let Ok(mut session) = mt_core::Session::spawn(renderer.win_size()) else {
+            eprintln!("no shell; skipping");
+            return;
+        };
+        session
+            .term_mut()
+            .advance(b"\x1b]133;A\x07\x1b]7784;buf;6;alpha beta gamma\x07", 0);
+        renderer.session = Some(session);
+
+        renderer.diff_dock_text();
+        assert!(renderer.begin_dock_keyboard_selection(1.0));
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(b"\x1b]7784;buf;16;alpha beta gamma\x07", 0);
+        renderer.diff_dock_text();
+        assert_eq!(renderer.selected_text().as_deref(), Some("beta gamma"));
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(b"\x1b]7784;buf;11;alpha beta gamma\x07", 0);
+        renderer.diff_dock_text();
+        assert_eq!(renderer.selected_text().as_deref(), Some("beta "));
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(b"\x1b]7784;buf;6;alpha beta gamma\x07", 0);
+        renderer.diff_dock_text();
+        assert_eq!(
+            renderer.selected_text(),
+            None,
+            "selection contracted to anchor"
+        );
+        renderer
+            .session
+            .as_mut()
+            .unwrap()
+            .term_mut()
+            .advance(b"\x1b]7784;buf;0;alpha beta gamma\x07", 0);
+        renderer.diff_dock_text();
+        assert_eq!(renderer.selected_text().as_deref(), Some("alpha "));
+
+        renderer.clear_dock_selection(5.0);
+        assert_eq!(renderer.selected_text(), None);
+    }
+
+    fn geometry() -> crate::elements::dock::DockGeometry {
+        crate::elements::dock::DockGeometry {
+            text_x: 100.0,
+            baseline: 40.0,
+            cell: 10.0,
+            row_h: 18.0,
+            row_top: 20.0,
+            caret_cells: 0.0,
+            hidden_cells: 4.0,
+            visible_byte_start: 4,
+            visible_byte_end: "left日本right".len(),
+            hidden_chars: 4,
+            face_set: 0,
+        }
+    }
+
+    #[test]
+    fn hit_testing_starts_at_the_cached_visible_span() {
+        let text = "left日本right";
+        let geometry = geometry();
+        let band = (10.0, 40.0);
+
+        assert_eq!(
+            dock_index_at(text, &geometry, band, 300.0, [100.0, 20.0], false),
+            Some(4)
+        );
+        assert_eq!(
+            dock_index_at(text, &geometry, band, 300.0, [119.0, 20.0], false),
+            Some(4)
+        );
+        assert_eq!(
+            dock_index_at(text, &geometry, band, 300.0, [121.0, 20.0], false),
+            Some(5)
+        );
+        assert_eq!(
+            dock_index_at(text, &geometry, band, 300.0, [299.0, 20.0], false),
+            None
+        );
+        assert_eq!(
+            dock_index_at(text, &geometry, band, 300.0, [299.0, 20.0], true),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn a_press_outside_the_band_cannot_start_a_selection() {
+        let text = "left日本right";
+        let geometry = geometry();
+        assert_eq!(
+            dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [99.0, 20.0], false),
+            None
+        );
+        assert_eq!(
+            dock_index_at(text, &geometry, (10.0, 40.0), 300.0, [120.0, 50.0], false),
+            None
+        );
+    }
+}

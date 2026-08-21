@@ -366,7 +366,10 @@ pub(super) fn selection_origin_at(
     point: [f64; 2],
     cell: Option<(u16, u16)>,
 ) -> Option<SelectionOrigin> {
-    cell.map(|cell| SelectionOrigin { point, cell })
+    cell.map(|cell| SelectionOrigin {
+        point,
+        target: SelectionTarget::Grid(cell),
+    })
 }
 
 /// Where a release is reported: under the pointer, or — once the pointer has left the
@@ -842,6 +845,28 @@ pub(super) fn focus_direction(key_code: u16, mods: Modifiers) -> Option<FocusDir
         keys::vk::DOWN => Some(FocusDirection::Down),
         _ => None,
     }
+}
+
+/// Shift-arrow gestures owned by the custom command input.
+///
+/// Control remains a terminal modifier, and Command+Option is reserved for pane
+/// navigation rather than repurposed as text selection. The caller still asks the
+/// renderer whether the dock owns input; outside it these keys continue down the
+/// terminal encoding path.
+pub(super) fn dock_selection_arrow(key_code: u16, mods: Modifiers) -> bool {
+    if !mods.shift || mods.control || (mods.command && mods.option) {
+        return false;
+    }
+    matches!(key_code, keys::vk::LEFT | keys::vk::RIGHT)
+}
+
+/// Shift has already armed the dock selection; the child must receive exactly the
+/// modifiers the same cursor gesture has without Shift.
+pub(super) fn dock_selection_terminal_modifiers(mut mods: Modifiers, armed: bool) -> Modifiers {
+    if armed {
+        mods.shift = false;
+    }
+    mods
 }
 
 /// What a font-size chord asked for.

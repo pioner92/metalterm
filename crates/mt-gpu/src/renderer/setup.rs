@@ -81,6 +81,7 @@ impl Renderer {
             selection_alternate: false,
             selection_grain: SelectionGrain::Cell,
             selection_anchor_span: (0, 0),
+            dock_selection: None,
             search_query: String::new(),
             overlays: Vec::new(),
             overlay_generation: 0,

@@ -137,7 +137,13 @@ const AUTOSCROLL_FULL_TILT_POINTS: f64 = 120.0;
 #[derive(Clone, Copy)]
 struct SelectionOrigin {
     point: [f64; 2],
-    cell: (u16, u16),
+    target: SelectionTarget,
+}
+
+#[derive(Clone, Copy)]
+enum SelectionTarget {
+    Grid((u16, u16)),
+    Dock(usize),
 }
 
 /// The message a panic carried, from the payload `catch_unwind` hands back.
@@ -743,6 +749,33 @@ define_class!(
                     return;
                 }
                 let now = current_time();
+                // The dock is a terminal-owned input surface drawn over the grid's
+                // reserved band. Route it before mouse reporting so a drag that begins
+                // there can never leak a synthetic press into the child underneath.
+                let dock_index = iv.renderer.borrow().dock_text_index_at(device);
+                if let Some(index) = dock_index {
+                    iv.selection_origin.set(Some(SelectionOrigin {
+                        point: [point.x, point.y],
+                        target: SelectionTarget::Dock(index),
+                    }));
+                    let clicks = event.clickCount();
+                    let mut renderer = iv.renderer.borrow_mut();
+                    match clicks % 3 {
+                        2 => {
+                            renderer.select_dock_word(index, now);
+                            iv.selection_dragging.set(true);
+                        }
+                        0 if clicks >= 3 => {
+                            renderer.select_dock_line(now);
+                            iv.selection_dragging.set(true);
+                        }
+                        _ => {
+                            renderer.clear_selection(now);
+                            iv.selection_dragging.set(false);
+                        }
+                    }
+                    return;
+                }
                 // A program running the mouse owns the pointer: reporting the press and
                 // also starting a selection would have the terminal fighting it.
                 //
@@ -825,6 +858,26 @@ define_class!(
                         .rail_drag_to(device[1] - offset, current_time());
                     return;
                 }
+                if let Some(origin) = iv.selection_origin.get()
+                    && let SelectionTarget::Dock(index) = origin.target
+                {
+                    if !iv.selection_dragging.get()
+                        && !selection_drag_started(origin.point, [point.x, point.y])
+                    {
+                        return;
+                    }
+                    let now = current_time();
+                    let mut renderer = iv.renderer.borrow_mut();
+                    if !iv.selection_dragging.replace(true)
+                        && !renderer.begin_dock_selection(index, now)
+                    {
+                        return;
+                    }
+                    if let Some(head) = renderer.dock_text_drag_index_at(self.device_point(point)) {
+                        renderer.update_dock_selection(head, now);
+                    }
+                    return;
+                }
                 // Whether the child took the drag, not whether it is running the mouse at
                 // all: with 1000 alone it asked for presses and releases and never for
                 // motion, so `report_mouse` declines and the drag is the terminal's own
@@ -860,7 +913,10 @@ define_class!(
                 let now = current_time();
                 let mut renderer = iv.renderer.borrow_mut();
                 if !iv.selection_dragging.replace(true) {
-                    renderer.begin_selection(origin.cell, now);
+                    let SelectionTarget::Grid(cell) = origin.target else {
+                        return;
+                    };
+                    renderer.begin_selection(cell, now);
                 }
                 match cell {
                     Some(cell) => {

@@ -327,6 +327,9 @@ impl Renderer {
             }
         }
         let dock_ownership_changed = self.dock_is_input() != dock_owned_before;
+        if dock_ownership_changed && !self.dock_is_input() && self.dock_selection.take().is_some() {
+            self.chrome_dirty = true;
+        }
         if semantic_changed
             || committed_block.is_some()
             || feed_anchor_changed

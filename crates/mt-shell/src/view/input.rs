@@ -413,6 +413,40 @@ impl TerminalView {
             return;
         }
 
+        // Shift adds a local selection to the dock's ordinary cursor movement. The
+        // renderer arms a stable anchor, then the encoder below sends the *unshifted*
+        // equivalent to the child. Its next edit-line report moves both the real caret
+        // and the selection head, so ZLE/readline remains the authority on word motion.
+        let dock_selection_arrow = if dock_selection_arrow(key_code, mods) {
+            let now = current_time();
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .begin_dock_keyboard_selection(now)
+        } else {
+            false
+        };
+
+        // Any unshifted caret/history movement ends the dock selection immediately rather
+        // than waiting for a text report (cursor movement may not change the text, and a
+        // duplicate history entry need not either). App-level navigation returned above.
+        if !mods.shift
+            && matches!(
+                key_code,
+                keys::vk::LEFT
+                    | keys::vk::RIGHT
+                    | keys::vk::UP
+                    | keys::vk::DOWN
+                    | keys::vk::HOME
+                    | keys::vk::END
+            )
+        {
+            self.ivars()
+                .renderer
+                .borrow_mut()
+                .clear_dock_selection(current_time());
+        }
+
         // No `⌘F` arm here. The overlay toggle above claims it, unshifted; this one
         // took *any* shift state and opened the legacy search field, so `⌘⇧F` fell past
         // the toggle and landed on a second input surface nothing documented.
@@ -529,7 +563,10 @@ impl TerminalView {
         // encoder gets the resolved policy: native Option text must use AppKit's
         // layout-produced characters and must never acquire an Escape prefix. Editing
         // keys and multi-modifier chords remain terminal keys even in native mode.
-        let terminal_mods = terminal_modifiers(mods, option_mode, key_code);
+        let terminal_mods = dock_selection_terminal_modifiers(
+            terminal_modifiers(mods, option_mode, key_code),
+            dock_selection_arrow,
+        );
         let native_chars;
         let encoded_chars = if mods.option && !terminal_mods.option {
             native_chars = event
