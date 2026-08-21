@@ -330,6 +330,9 @@ struct Chord {
 /// tables do not describe. Both input bugs found by hand in this app — the leftmost pane
 /// claiming every chord, and `⌘←`/`⌘→` dead in a split's right pane — lived here, and
 /// nothing else tests this routing.
+///
+/// **Hand-maintained together with `key_code_for`.** Add a chord here and its character
+/// there in the same change; an unknown character is a test failure, not a skip.
 const PANE_CHORDS: &[Chord] = &[
     Chord { name: "⌘D split right", chars: "d", shift: false, option: false, control: false, command: true },
     Chord { name: "⌘⌥← focus left", chars: "\u{f702}", shift: false, option: true, control: false, command: true },
