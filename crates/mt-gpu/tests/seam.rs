@@ -13,6 +13,17 @@
 //! has to walk the whole chain. It does, because the outer loop just keeps going: there is
 //! no separate "the rest of the file is test code" branch to get wrong.
 //!
+//! **A file whose own first line is `#![cfg(test)]` is skipped whole, unscanned.** This is
+//! the shape a `#[cfg(test)] #[path = "…"] mod tests;` declaration produces: the outer
+//! attribute lives in the *parent* file, on the `mod` item, not in the child file that is
+//! the module's body — so a child file split out this way carries no `#[cfg(test)]` line of
+//! its own for the brace-balanced skip above to find, and every `Term` it legitimately builds
+//! as a fixture would read as a leak. The inner attribute closes that gap by making the file
+//! self-declaring: `#![cfg(test)]` as its own first line means "this whole file only exists
+//! under `cfg(test)`" regardless of how something elsewhere includes it, which is also true
+//! independent of this scanner — cargo itself will not compile the file into a non-test
+//! build even if the parent's own gate were ever dropped by mistake.
+//!
 //! **What counts as an offender**, on every surviving (non-gated) line, *after* stripping
 //! `"…"`/raw-string interiors and `//` comment text from it (so a real name only spelled in
 //! prose or in a string literal doesn't fail the build — `search.rs` has a doc comment that
@@ -77,6 +88,16 @@ enum Mode {
 fn production_lines(path: &Path) -> Result<Vec<(usize, String)>, String> {
     let text = fs::read_to_string(path).expect("read source");
     let lines: Vec<&str> = text.lines().collect();
+    // A whole-file gate: the first substantive line (leading blank lines and `//`-comment
+    // lines don't count) is `#![cfg(test)]`. See the module doc comment for why this exists
+    // — it is the shape a `#[cfg(test)] #[path = "…"] mod tests;` split produces, where the
+    // outer attribute lives in the parent file and this file has none of its own.
+    let first_real = lines
+        .iter()
+        .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"));
+    if first_real.is_some_and(|l| l.trim() == "#![cfg(test)]") {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
